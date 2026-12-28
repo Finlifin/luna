@@ -88,6 +88,10 @@ unsafe impl Send for EarlyExitKind {}
 unsafe impl Sync for EarlyExitKind {}
 
 impl EarlyExitKind {
+    -- The first three exit words belong to the return ABI (including
+    -- aggregate metadata). Control exits carry a distinct fourth word.
+    pub pure fn control_header(self) -> Array<u32, 4usize> = [FLOW_RET_ABI_SCALAR, 0u32, 0u32, self.code()];
+
     pub pure fn code(self) -> u32 {
         self match {
             .ret_val => 0u32,
@@ -806,6 +810,9 @@ impl SimdMemMode {
 -- `<= 8B` 小聚合打包 aux 头哨兵（`"PKAG"`）：`aux = [FLOW_AGG_PACK_MAGIC, num_fields, desc0, ...]`
 -- 其中 `desc_i = bit_off(u8) | (bit_width(u8) << 8)`。
 pub const FLOW_AGG_PACK_MAGIC: u32 = 0x504B_4147u32;
+
+-- Inline cleanup record: prev, thunk and frame words, then mask and kind.
+pub const OSDC_DROP_BYTES: u32 = 32u32;
 
 pub pure fn pack_agg_field_desc(bit_off: u8, bit_width: u8) -> u32 {
     builtin.math.bit_or(bit_off.as(u32), builtin.math.wrapping_shl(bit_width.as(u32), 8u32))

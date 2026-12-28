@@ -8,6 +8,8 @@
 use luna_base.{Digest128, SymId}
 use luna_fcu.Fcu;
 use luna_flow_ir.FlowGraph;
+use luna_flow_ir.native_lower.SyntheticFlowUnit;
+use luna_flow_ir.native_symbols.{SymSet, resolve_extern_c_imports}
 use luna_hydrate.merge_wasm32_modules;
 use luna_iir.IirUnit;
 use luna_mach_ir.{
@@ -54,36 +56,34 @@ use luna_target_aarch64.{
     lower_flow_to_mach_aarch64,
     mark_immediate_remats as aarch64_mark_immediate_remats,
 }
-use luna_target_wasm.{WasmLowerConfig, lower_flow_to_wasm}
+use luna_target_wasm.{WasmFunction, WasmLowerConfig, lower_wasm_program}
 use luna_target_x86_64.{
     CallingConv,
     EmitMachConfig,
     IselConfig,
     TpdeConfig,
-    x86_post_ra_desc,
-    x86_pre_ra_latency,
     compile_flow_tpde,
     emit_mach_func_x86,
     lower_flow_to_mach_x86,
     mark_immediate_remats,
     try_fold_byte_masks,
-    try_thread_boolean_joins,
     try_sink_frame_addresses,
     try_sink_guarded_arithmetic,
+    try_thread_boolean_joins,
+    x86_post_ra_desc,
+    x86_pre_ra_latency,
 }
 use native_attrs.{aarch64_features_for, x86_features_for}
-use luna_flow_ir.native_lower.SyntheticFlowUnit;
 use native_pipeline_lower.{LoweredFlowUnit, LoweredSession}
-use luna_flow_ir.native_symbols.{SymSet, resolve_extern_c_imports}
 use native_rt.{
     CompiledUserMeta,
     PulledRtSummary,
     certify_user_closure_bounds,
     finalize_user_product_pre_seal,
 }
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use requests.{BackendKind, DriverErr, SessionOptions, TargetCpuProfile}
 use std.prelude.*;
-use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use std.sync.Send;
 use target_backend.{microarch_for_target, pull_rt_cgus_for_target}
 
@@ -162,6 +162,20 @@ where
 
 fn format_verify_err(e: VerifyAllocErr) -> String {
     e match {
+        .InvalidEdit { block, position } => {
+            std.fmt.format("InvalidEdit(bb={}, position={})", block, position)
+        },
+        .InvalidBlock { block } => std.fmt.format("InvalidBlock(bb={})", block),
+        .InvalidOperand { block, inst } => { std
+            .fmt
+            .format("InvalidOperand(bb={}, inst={})", block, inst) },
+        .InvalidAssignment { vreg } => std.fmt.format("InvalidAssignment(v={})", vreg),
+        .OverlappingDefinitions { block, inst } => {
+            std.fmt.format("OverlappingDefinitions(bb={}, inst={})", block, inst)
+        },
+        .InvalidEdgeCopy { from_block, succ_pos } => {
+            std.fmt.format("InvalidEdgeCopy(from={}, successor={})", from_block, succ_pos)
+        },
         .UseValueMismatch { block, inst, expected_vreg } => {
             std.fmt.format("UseValueMismatch(bb={}, inst={}, v={})", block, inst, expected_vreg)
         },
@@ -235,7 +249,9 @@ fn compile_flow_to_allocated_mach_x86(
     let threaded = try_thread_boolean_joins(mfunc.ref)! {
         _ => return error fail_mach_stage(fc, decl, "max-opt branch threading", "mach CFG"),
     }
-    if threaded { let _ = eliminate_dead_mach_insts(mfunc.ref); }
+    if threaded {
+        let _ = eliminate_dead_mach_insts(mfunc.ref);
+    }
     let _ = try_sink_guarded_arithmetic(mfunc.ref)! {
         _ => return error fail_mach_stage(fc, decl, "max-opt guarded arithmetic", "mach CFG"),
     }
@@ -312,7 +328,7 @@ fn compile_flow_to_allocated_mach_x86(
     for bi in 0usize..mfunc.block_count() {
         let bid = MachBlockId.from_index(bi).unwrap();
         continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-        let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, .target = reg_target)! {
+        let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, reg_target)! {
             e => {
                 let dmsg = std.fmt.format("schedule_post_ra failed: {}", e'tag_name);
                 return error fail_mach_stage(fc, decl, "max-opt post_ra_sched", dmsg.as_str());
@@ -320,7 +336,7 @@ fn compile_flow_to_allocated_mach_x86(
         }
         apply_post_ra_schedule(mfunc.ref, bid, post.ref);
     }
-    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
+    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, reg_target);
     if verify_ra {
         verify_allocation(mfunc.ref, reg_target)! {
             e => {
@@ -407,9 +423,15 @@ fn emit_user_x86(
     -- Preserve explicit linkage and nonordinary entry points before
     -- lowering them to the same ELF symbol class as internal functions.
     let link = u.link_attrs.*;
-    let pinned = link.no_mangle or link.export_c or link.is_weak or link.is_test
-        or link.is_variadic or link.call_conv != .flurry_fast
-        or item.plan.is_naked.* or not item.plan.multiversion.is_empty();
+    let pinned =
+        link.no_mangle
+            or link.export_c
+            or link.is_weak
+            or link.is_test
+            or link.is_variadic
+            or link.call_conv != .flurry_fast
+            or item.plan.is_naked.*
+            or not item.plan.multiversion.is_empty();
     if backend == .tpde or needs_baseline_vector_emitter(item.flow, x86_feats) {
         let tcfg = TpdeConfig {
             key: item.atom_key.*,
@@ -511,13 +533,16 @@ fn emit_batch(
         let item = session.lowered[i];
         continue while item.cached_bundle_idx.*.is_some();
         weights.push(item.flow.node_count().max(1usize).as(u32));
-        tasks.push(EmitJob {
-            unit: session.units[item.unit_idx.*],
-            item: item,
-            opts: opts,
-            backend: backend,
-            output: session.emissions[i],
-        });
+        tasks
+            .push(
+                EmitJob {
+                    unit: session.units[item.unit_idx.*],
+                    item: item,
+                    opts: opts,
+                    backend: backend,
+                    output: session.emissions[i],
+                }
+            );
     }
     let to_emit = weights.len();
     let workers = requests.effective_workers(opts.jobs)!.min(to_emit);
@@ -544,7 +569,14 @@ fn compile_x86_synth_unit(
         domain: DomainId.HOST_NATIVE,
         role: if su.is_rt_helper.* { EntryRole.rt_primitive } else { EntryRole.normal_fn },
         kind: AtomKind.fn_unit,
-        augment_hash: Digest128.ZERO,
+        augment_hash: luna_pipeline
+            .AtomBuild
+            .bind(
+                target_backend.atom_build(opts, backend),
+                Digest128.ZERO,
+                su.graph.physical_key.dispatch_hash.*,
+                fc.strings.get(su.sym.*).unwrap_or("<synth>"),
+            ),
         physical: su.graph.physical_key.*,
     }
     let cc = if su.is_rt_helper.* { CallingConv.sysv64 } else { CallingConv.flurry_fast }
@@ -603,7 +635,9 @@ fn compile_x86_synth_unit(
     let threaded = try_thread_boolean_joins(mfunc.ref)! {
         _ => return error codegen.failure(fc, decl, "synth branch threading", sname),
     }
-    if threaded { let _ = eliminate_dead_mach_insts(mfunc.ref); }
+    if threaded {
+        let _ = eliminate_dead_mach_insts(mfunc.ref);
+    }
     let _ = try_sink_guarded_arithmetic(mfunc.ref)! {
         _ => return error codegen.failure(fc, decl, "synth guarded arithmetic", sname),
     }
@@ -641,12 +675,12 @@ fn compile_x86_synth_unit(
     for bi in 0usize..mfunc.block_count() {
         let bid = MachBlockId.from_index(bi).unwrap();
         continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-        let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, .target = reg_target)! {
+        let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, reg_target)! {
             _ => return error codegen.failure(fc, decl, "synth post_ra_sched", sname),
         }
         apply_post_ra_schedule(mfunc.ref, bid, post.ref);
     }
-    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
+    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, reg_target);
     if verify_ra {
         verify_allocation(mfunc.ref, reg_target)! {
             _ => return error codegen.failure(fc, decl, "synth verify_ra_post", sname),
@@ -680,11 +714,12 @@ fn compile_x86_synth_unit(
 }
 
 -- ── AArch64 Native Codegen (Track-1 TPDE & Track-2 max-opt) ──────────────────
-
 fn aarch64_calling_conv_for(unit: *IirUnit, target: luna_base.TargetSpec) -> Aarch64CallingConv {
     unit.link_attrs.call_conv.* match {
-        .c_abi or .sysv64 =>
-            if target.os == .macos { Aarch64CallingConv.darwin_aapcs64 } else { Aarch64CallingConv.aapcs64 },
+        .c_abi
+        or .sysv64 =>
+            if target.os
+                == .macos { Aarch64CallingConv.darwin_aapcs64 } else { Aarch64CallingConv.aapcs64 },
         .cold_cc => Aarch64CallingConv.cold_cc,
         _ => Aarch64CallingConv.flurry_fast,
     }
@@ -797,7 +832,7 @@ fn compile_flow_to_allocated_mach_aarch64(
             bid,
             uarch,
             aarch64_post_ra_desc,
-            .target = reg_target,
+            reg_target,
             .macro_fuse_hook = aarch64_macro_fuse_hook,
         )! {
             e => {
@@ -807,7 +842,7 @@ fn compile_flow_to_allocated_mach_aarch64(
         }
         apply_post_ra_schedule(mfunc.ref, bid, post.ref);
     }
-    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
+    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, reg_target);
     if verify_ra {
         verify_allocation(mfunc.ref, reg_target)! {
             e => {
@@ -854,9 +889,15 @@ fn emit_user_aarch64(
     let decl = u.key.decl.*;
     let cc = aarch64_calling_conv_for(u, opts.target);
     let link = u.link_attrs.*;
-    let pinned = link.no_mangle or link.export_c or link.is_weak or link.is_test
-        or link.is_variadic or link.call_conv != .flurry_fast
-        or item.plan.is_naked.* or not item.plan.multiversion.is_empty();
+    let pinned =
+        link.no_mangle
+            or link.export_c
+            or link.is_weak
+            or link.is_test
+            or link.is_variadic
+            or link.call_conv != .flurry_fast
+            or item.plan.is_naked.*
+            or not item.plan.multiversion.is_empty();
     if backend == .tpde {
         let tcfg = Aarch64TpdeConfig {
             key: item.atom_key.*,
@@ -921,11 +962,22 @@ fn compile_aarch64_synth_unit(
         domain: DomainId.HOST_NATIVE,
         role: if su.is_rt_helper.* { EntryRole.rt_primitive } else { EntryRole.normal_fn },
         kind: AtomKind.fn_unit,
-        augment_hash: Digest128.ZERO,
+        augment_hash: luna_pipeline
+            .AtomBuild
+            .bind(
+                target_backend.atom_build(opts, backend),
+                Digest128.ZERO,
+                su.graph.physical_key.dispatch_hash.*,
+                fc.strings.get(su.sym.*).unwrap_or("<synth>"),
+            ),
         physical: su.graph.physical_key.*,
     }
     let cc = if su.is_rt_helper.* {
-        if opts.target.os == .macos { Aarch64CallingConv.darwin_aapcs64 } else { Aarch64CallingConv.aapcs64 }
+        if opts.target.os == .macos {
+            Aarch64CallingConv.darwin_aapcs64
+        } else {
+            Aarch64CallingConv.aapcs64
+        }
     } else {
         Aarch64CallingConv.flurry_fast
     }
@@ -950,8 +1002,15 @@ fn compile_aarch64_synth_unit(
         }
         var prod = out.product;
         finalize_user_product_pre_seal(
-            fc, prod.ref, null, null, false, su.import_syms,
-            feat_superset, extern_c, .target = opts.target,
+            fc,
+            prod.ref,
+            null,
+            null,
+            false,
+            su.import_syms,
+            feat_superset,
+            extern_c,
+            .target = opts.target,
         )!;
         return (prod, PulledRtSummary { sym: su.sym.*, frame_bytes: out.frame_bytes });
     }
@@ -986,8 +1045,13 @@ fn compile_aarch64_synth_unit(
     let uarch = microarch_for_target(opts.target, opts.target_cpu);
     let verify_ra = timings.verify_ra_enabled();
     let _hyb = allocate_hybrid_3tier(
-        mfunc.ref, reg_target, uarch, aarch64_post_ra_desc,
-        .spl_cfg = SplDpConfig {}, .auto_select = true, .verify = true,
+        mfunc.ref,
+        reg_target,
+        uarch,
+        aarch64_post_ra_desc,
+        .spl_cfg = SplDpConfig {},
+        .auto_select = true,
+        .verify = true,
     )! {
         e => {
             let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
@@ -998,14 +1062,18 @@ fn compile_aarch64_synth_unit(
         let bid = MachBlockId.from_index(bi).unwrap();
         continue while mfunc.block_inst_slice(bid).len() <= 1usize;
         let post = schedule_post_ra(
-            mfunc.ref, bid, uarch, aarch64_post_ra_desc,
-            .target = reg_target, .macro_fuse_hook = aarch64_macro_fuse_hook,
+            mfunc.ref,
+            bid,
+            uarch,
+            aarch64_post_ra_desc,
+            reg_target,
+            .macro_fuse_hook = aarch64_macro_fuse_hook,
         )! {
             _ => return error codegen.failure(fc, decl, "AArch64 synth post_ra_sched", sname),
         }
         apply_post_ra_schedule(mfunc.ref, bid, post.ref);
     }
-    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
+    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, reg_target);
     if verify_ra {
         verify_allocation(mfunc.ref, reg_target)! {
             _ => return error codegen.failure(fc, decl, "AArch64 synth verify_ra_post", sname),
@@ -1024,8 +1092,16 @@ fn compile_aarch64_synth_unit(
     }
     var prod = out.product;
     finalize_user_product_pre_seal(
-        fc, prod.ref, null, null, false, su.import_syms,
-        feat_superset, extern_c, .compact_imports = true, .target = opts.target,
+        fc,
+        prod.ref,
+        null,
+        null,
+        false,
+        su.import_syms,
+        feat_superset,
+        extern_c,
+        .compact_imports = true,
+        .target = opts.target,
     )!;
     (prod, PulledRtSummary { sym: su.sym.*, frame_bytes: out.layout.total_frame_bytes })
 }
@@ -1078,11 +1154,15 @@ where
     var names = SymSet.with_capacity(session.lowered.len());
     for i in 0usize..session.lowered.len() {
         let syms = session.lowered[i].import_syms.as_slice();
-        for k in 0usize..syms.len() { names.ref.insert(syms[k].*); }
+        for k in 0usize..syms.len() {
+            names.ref.insert(syms[k].*);
+        }
     }
     for i in 0usize..session.synth_helpers.len() {
         let syms = session.synth_helpers[i].import_syms.as_slice();
-        for k in 0usize..syms.len() { names.ref.insert(syms[k].*); }
+        for k in 0usize..syms.len() {
+            names.ref.insert(syms[k].*);
+        }
     }
     let extern_c = resolve_extern_c_imports(fc, names.ref);
     for i in 0usize..session.lowered.len() {
@@ -1099,9 +1179,16 @@ where
                 } else {
                     0u32
                 }
-                user_metas.push(build_compiled_user_meta(
-                    item, u.key.decl.*, cached_prod.header.ipra.actual_frame_bytes, cbytes, cached_prod.header.wire.cgu_digest,
-                ));
+                user_metas
+                    .push(
+                        build_compiled_user_meta(
+                            item,
+                            u.key.decl.*,
+                            cached_prod.header.ipra.actual_frame_bytes,
+                            cbytes,
+                            cached_prod.header.wire.cgu_digest,
+                        )
+                    );
                 products.push(cached_prod);
                 continue;
             }
@@ -1122,12 +1209,21 @@ where
             feat_superset,
             extern_c.ref,
             .compact_imports = backend != .tpde,
-            .cold_hint = item.inline_hint.* == .cold or u.link_attrs.is_cold.* or u.link_attrs.call_conv.* == .cold_cc,
+            .cold_hint = item.inline_hint.* == .cold
+                or u.link_attrs.is_cold.*
+                or u.link_attrs.call_conv.* == .cold_cc,
             .target = opts.target,
         )!;
-        user_metas.push(build_compiled_user_meta(
-            item, u.key.decl.*, raw.frame_bytes, raw.code_bytes, prod.header.wire.cgu_digest,
-        ));
+        user_metas
+            .push(
+                build_compiled_user_meta(
+                    item,
+                    u.key.decl.*,
+                    raw.frame_bytes,
+                    raw.code_bytes,
+                    prod.header.wire.cgu_digest,
+                )
+            );
         products.push(prod);
     }
 
@@ -1139,12 +1235,29 @@ where
     for si in 0usize..session.synth_helpers.len() {
         let su = session.synth_helpers[si];
         let (sprod, ssum) =
-            compile_aarch64_synth_unit(fc, su, fallback_decl, backend, opts, aarch64_feats, feat_superset, extern_c.ref)!;
+            compile_aarch64_synth_unit(
+                fc,
+                su,
+                fallback_decl,
+                backend,
+                opts,
+                aarch64_feats,
+                feat_superset,
+                extern_c.ref,
+            )!;
         synth_rt.push(ssum);
         products.push(sprod);
     }
 
-    var ro_vec = native_rodata.emit_products(session.rodata, fc, DomainId.HOST_NATIVE, .target = opts.target)!;
+    var ro_vec =
+        native_rodata
+            .emit_products(
+                session.rodata,
+                fc,
+                DomainId.HOST_NATIVE,
+                target_backend.atom_build(opts, backend),
+                .target = opts.target,
+            )!;
     ro_vec.reverse();
     while ro_vec.pop() is rp? do {
         products.push(rp);
@@ -1206,11 +1319,15 @@ where
     var names = SymSet.with_capacity(session.lowered.len());
     for i in 0usize..session.lowered.len() {
         let syms = session.lowered[i].import_syms.as_slice();
-        for k in 0usize..syms.len() { names.ref.insert(syms[k].*); }
+        for k in 0usize..syms.len() {
+            names.ref.insert(syms[k].*);
+        }
     }
     for i in 0usize..session.synth_helpers.len() {
         let syms = session.synth_helpers[i].import_syms.as_slice();
-        for k in 0usize..syms.len() { names.ref.insert(syms[k].*); }
+        for k in 0usize..syms.len() {
+            names.ref.insert(syms[k].*);
+        }
     }
     let extern_c = resolve_extern_c_imports(fc, names.ref);
     for i in 0usize..session.lowered.len() {
@@ -1227,9 +1344,16 @@ where
                 } else {
                     0u32
                 }
-                user_metas.push(build_compiled_user_meta(
-                    item, u.key.decl.*, cached_prod.header.ipra.actual_frame_bytes, cbytes, cached_prod.header.wire.cgu_digest,
-                ));
+                user_metas
+                    .push(
+                        build_compiled_user_meta(
+                            item,
+                            u.key.decl.*,
+                            cached_prod.header.ipra.actual_frame_bytes,
+                            cbytes,
+                            cached_prod.header.wire.cgu_digest,
+                        )
+                    );
                 products.push(cached_prod);
                 continue;
             }
@@ -1250,12 +1374,21 @@ where
             feat_superset,
             extern_c.ref,
             .compact_imports = backend != .tpde,
-            .cold_hint = item.inline_hint.* == .cold or u.link_attrs.is_cold.* or u.link_attrs.call_conv.* == .cold_cc,
+            .cold_hint = item.inline_hint.* == .cold
+                or u.link_attrs.is_cold.*
+                or u.link_attrs.call_conv.* == .cold_cc,
             .target = opts.target,
         )!;
-        user_metas.push(build_compiled_user_meta(
-            item, u.key.decl.*, raw.frame_bytes, raw.code_bytes, prod.header.wire.cgu_digest,
-        ));
+        user_metas
+            .push(
+                build_compiled_user_meta(
+                    item,
+                    u.key.decl.*,
+                    raw.frame_bytes,
+                    raw.code_bytes,
+                    prod.header.wire.cgu_digest,
+                )
+            );
         products.push(prod);
     }
 
@@ -1268,13 +1401,30 @@ where
     for si in 0usize..session.synth_helpers.len() {
         let su = session.synth_helpers[si];
         let (sprod, ssum) =
-            compile_x86_synth_unit(fc, su, fallback_decl, backend, opts, x86_feats, feat_superset, extern_c.ref)!;
+            compile_x86_synth_unit(
+                fc,
+                su,
+                fallback_decl,
+                backend,
+                opts,
+                x86_feats,
+                feat_superset,
+                extern_c.ref,
+            )!;
         synth_rt.push(ssum);
         products.push(sprod);
     }
 
     -- 2. Emit deduplicated `.rodata` `AtomKind.data_unit` CGUs for string literals & constants.
-    var ro_vec = native_rodata.emit_products(session.rodata, fc, DomainId.HOST_NATIVE, .target = opts.target)!;
+    var ro_vec =
+        native_rodata
+            .emit_products(
+                session.rodata,
+                fc,
+                DomainId.HOST_NATIVE,
+                target_backend.atom_build(opts, backend),
+                .target = opts.target,
+            )!;
     ro_vec.reverse();
     while ro_vec.pop() is rp? do {
         products.push(rp);
@@ -1307,28 +1457,63 @@ fn compile_wasm_products(
     fc: *Fcu,
     session: *LoweredSession,
 ) -> !DriverErr Tuple<Vec<luna_target_wasm.WasmModule>, Vec<CguProduct>> {
-    var modules = Vec<luna_target_wasm.WasmModule>.with_capacity(session.lowered.len());
-    var products = Vec<CguProduct>.with_capacity(session.lowered.len());
+    return error DriverErr.LinkFailed while session.lowered.is_empty();
+    -- FlowIR uses per-unit import indices. Bind the complete program
+    -- before lowering any call, including calls to lifted closures.
+    let int128_runtime = fc.strings.lookup("flurry_int128");
+    var units = Vec<WasmFunction>.with_capacity(session.lowered.len() + session.synth_helpers.len());
     for i in 0usize..session.lowered.len() {
         let item = session.lowered[i];
         let u = session.units[item.unit_idx.*];
-        let sym_str = fc.strings.get(item.flow.symbol.*).unwrap_or("main");
-        let wcfg = WasmLowerConfig {
-            key: item.atom_key.*,
-            hydrate_group: item.plan.hydrate_group.*,
-            export_name: sym_str,
-            enable_simd128: true,
-            tier1_plugin: false,
-            interface_hash: u.abi_sig_hash.*,
-        }
-        let out = lower_flow_to_wasm(item.flow, wcfg)! {
-            _ =>
-                return error codegen
-                    .failure(fc, u.key.decl.*, "Wasm32 lowering", "failed to emit Wasm32 module"),
-        }
-        modules.push(out.module);
-        products.push(out.product);
+        let name = fc.strings.get(item.flow.symbol.*).ok_or(DriverErr.LinkFailed)!;
+        units
+            .push(
+                WasmFunction {
+                    graph: item.flow,
+                    imports: item.import_syms.as_slice(),
+                    config: WasmLowerConfig {
+                        key: item.atom_key.*,
+                        hydrate_group: item.plan.hydrate_group.*,
+                        export_name: name,
+                        int128_runtime: int128_runtime,
+                        interface_hash: u.abi_sig_hash.*,
+                    },
+                }
+            );
     }
+    let first = session.lowered[0usize];
+    for i in 0usize..session.synth_helpers.len() {
+        let helper = session.synth_helpers[i];
+        let name = fc.strings.get(helper.sym.*).ok_or(DriverErr.LinkFailed)!;
+        units
+            .push(
+                WasmFunction {
+                    graph: helper.graph,
+                    imports: helper.import_syms.as_slice(),
+                    exported: false,
+                    config: WasmLowerConfig {
+                        key: first.atom_key.*,
+                        hydrate_group: first.plan.hydrate_group.*,
+                        export_name: name,
+                        int128_runtime: int128_runtime,
+                    },
+                }
+            );
+    }
+    let out = lower_wasm_program(units.as_slice(), session.rodata.entries.as_slice())! {
+        _ =>
+            return error codegen
+                .failure(
+                    fc,
+                    session.units[first.unit_idx.*].key.decl.*,
+                    "Wasm32 lowering",
+                    "failed to bind or emit the Wasm32 program",
+                ),
+    }
+    var modules = Vec<luna_target_wasm.WasmModule>.with_capacity(1usize);
+    var products = Vec<CguProduct>.with_capacity(1usize);
+    modules.push(out.module);
+    products.push(out.product);
     (modules, products)
 }
 

@@ -97,13 +97,12 @@ test containment_preserves_cycles_and_lifetime_roots {
     let forever = Place { root: .immortal, ordinal: 0u32 }
     let global = Place { root: .global, ordinal: 2u32 }
     let heap = Place { root: .heap, ordinal: 0u32 }
-    let edges =
-        [
-            Fact { action: .sub_view, place: a, target: b },
-            Fact { action: .sub_view, place: b, target: a },
-            Fact { action: .sub_view, place: b, target: c },
-            Fact { action: .separated, place: c, target: d },
-        ];
+    let edges = [
+        Fact { action: .sub_view, place: a, target: b },
+        Fact { action: .sub_view, place: b, target: a },
+        Fact { action: .sub_view, place: b, target: c },
+        Fact { action: .separated, place: c, target: d },
+    ];
     let facts = edges.as_slice();
     std.panic.assert(contains(facts, a, c));
     std.panic.assert(not contains(facts, c, a));
@@ -122,12 +121,11 @@ test subviews_inherit_permissions_but_not_alignment {
     let aligned: AccessRequirement = .alignment(16u32);
     let access = Place { root: .external, ordinal: write.code().unwrap() }
     let address = Place { root: .external, ordinal: aligned.code().unwrap() }
-    var rules =
-        [
-            Fact { action: .sub_view, place: sub, target: owner },
-            Fact { action: .capability, place: owner, target: access },
-            Fact { action: .capability, place: owner, target: address },
-        ];
+    var rules = [
+        Fact { action: .sub_view, place: sub, target: owner },
+        Fact { action: .capability, place: owner, target: access },
+        Fact { action: .capability, place: owner, target: address },
+    ];
     std.panic.assert(entails(rules.as_slice(), sub, write));
     std.panic.assert(entails(rules.as_slice(), sub, read));
     std.panic.assert(entails(rules.as_slice(), owner, .alignment(8u32)));

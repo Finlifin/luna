@@ -187,7 +187,9 @@ unsafe fn decode_b32_tail(chunk: *Array<u8, 8>, chunk_len: usize, strict_trailin
     4usize
 }
 
-pub fn encode_base32_into(input: Slice<u8>, out: *W, .config: Base32Config = Base32Config.new()) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+pub fn encode_base32_into(input: Slice<u8>, out: *W, .config: Base32Config = Base32Config.new()) -> ![CodecErr, W.Err] void
+where W :- ByteWriter, requires separated(input, out)
+{
     let len = input.len();
     return while len == 0usize;
 
@@ -418,7 +420,9 @@ impl Base32StdCodec {
 }
 
 impl WireEncode<.base32_std> for Base32StdCodec {
-    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void
+    where W :- ByteWriter, requires separated(input, out)
+    {
         encode_base32_into(input, out, .config = self.config.*)
     }
 
@@ -442,7 +446,9 @@ impl Base32CrockfordCodec {
 }
 
 impl WireEncode<.base32_crockford> for Base32CrockfordCodec {
-    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void
+    where W :- ByteWriter, requires separated(input, out)
+    {
         encode_base32_into(input, out, .config = self.config.*)
     }
 

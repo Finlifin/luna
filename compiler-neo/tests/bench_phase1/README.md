@@ -109,3 +109,40 @@ on every record.
 
 Report this streaming parse separately from the six-file matrix above.
 It does not measure DOM construction or serialization.
+
+### Incremental correctness and reproducibility on Linux
+
+Run the probes sequentially from the repository root. Use a fresh output
+directory for each command. Set `LUNA` to the x86-64 native compiler under
+test. All compiler and workload commands use the shared four-slot
+`development/luna_safe.py` queue with a 1200 MiB process-tree cap.
+
+```bash
+probes=compiler-neo/tests/bench_phase1
+python3 -B "$probes/bench_incremental.py" --luna "$LUNA" \
+  --out target/incremental --jobs 4 1 16 --rounds 2
+python3 -B "$probes/bench_freight.py" --luna "$LUNA" --out target/freight
+python3 -B "$probes/compare_artifacts.py" --out target/compare \
+  "$STAGE2" "$STAGE3" "$CACHE1" "$CACHE2"
+```
+
+The first probe requires equal executable bytes and observable runtime
+checksums across warm, edited, restored and independent rebuilds. It also
+switches a populated native cache to LLVM. LLVM reuse counts only reads
+of both an unchanged object and its checksum during the edit, with the
+object bytes checked against a clean build. The denominator excludes one
+edited leaf. Native reuse uses the compiler's lowering counters, since
+the native pipeline does not publish LLVM objects.
+
+The compiler timing table reports cold wall medians, child CPU time
+including wrapper overhead, and peak RSS. Parallel jobs use separate cold
+caches in alternating order. Treat these measurements as a comparison
+on this workload. A full bootstrap benchmark requires separate runs.
+
+The freight probe changes one dispatch estimate in a private demo copy.
+It compares full ledgers for the standard 1,500-tick corpus and requires
+hot and edited builds within 0.5 s and 1 s respectively. Inspect each
+probe's `report.json`, including `complete` and `failures`, and the per-build
+logs. The standalone comparator checks two distinct executable files
+and sorted relative manifests of nonempty caches containing `.flimg`,
+`.flobj`, `.flbc` or `.o` artifacts. It does not run the bootstrap itself.

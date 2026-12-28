@@ -26,6 +26,15 @@ struct Operation {
 
 derive Copy, Clone for Operation;
 
+struct AsyncScope {
+    guard: ExprId,
+    id: ExprId,
+    spawn: DeclId,
+    runtime: TypeRef,
+}
+
+derive Clone, Copy for AsyncScope;
+
 fn is_effect_decl(fc: *Fcu, input: UnitInput, d: DeclId) -> bool {
     if input.for_decl(d) is scope? do {
         if scope.owner(d) is owner? do {
@@ -219,7 +228,8 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         let sig? = self.callable(self.signature(id)!) else { return error ElabErr.InvalidType; }
         let (abi, count, continuation) = operation_shape(fc, input, id)!;
-        var caller = sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
+        var caller =
+            sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
 
         -- Group parameters are bound by the enclosing declaration.
         -- The operation identity and callable signature stay distinct.
@@ -254,7 +264,10 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let key = if terms.is_empty() {
             0u32
         } else {
-            fc.pool.effect_result(TermId.ty_void, id, terms.as_slice(), .local = self.pt.*.pool_local).raw_u32()
+            fc
+                .pool
+                .effect_result(TermId.ty_void, id, terms.as_slice(), .local = self.pt.*.pool_local)
+                .raw_u32()
         }
 
         let specialized = if terms.is_empty() {
@@ -416,7 +429,14 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         for i in 1usize..fc.pool.extra_slice(op.sig).len_usize() {
             words.push(fc.pool.extra_word(op.sig, i).ok_or(ElabErr.InvalidType)!);
         }
-        fc.pool.intern(RawTermTag.function, fc.pool.data_of(op.sig), words.as_slice(), .local = self.pt.*.pool_local)
+        fc
+            .pool
+            .intern(
+                RawTermTag.function,
+                fc.pool.data_of(op.sig),
+                words.as_slice(),
+                .local = self.pt.*.pool_local,
+            )
     }
 
     fn request(*self, n: HirNode, call: HirNode, op: Operation, slot: u32) -> !ElabErr ExprId {
@@ -537,16 +557,23 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         operation_ref(fc, self.input.*, head).ok_or(ElabErr.UnknownName)
     }
 
+    -- Pattern resolution may grow the unit's evidence and alias tables.
+    -- Borrow their current contents only after resolving nested arguments.
+    fn arm_binder(*self) -> !ElabErr sigs.Binder {
+        var binder =
+            sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
+        binder.evidence = self.unit.*;
+        if self.input.default_owner.*.is_none() {
+            binder.alias_args = sigs.unit_alias_args(self.unit.*);
+        }
+        binder
+    }
+
     fn arm_type_arg(*self, id: HirNodeId, depth: u32) -> !ElabErr ?TermId {
         return error ElabErr.BudgetExhausted while depth >= 64u32;
         let node = self.node(id);
         if node.element is .pattern(p) do {
             let tag = self.input.hir.*.pat_tag(p).unwrap();
-            var binder = sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
-            binder.evidence = self.unit.*;
-            if self.input.default_owner.*.is_none() {
-                binder.alias_args = sigs.unit_alias_args(self.unit.*);
-            }
             if tag == .nf_pat and not node.children.is_empty() {
                 let head = self.child(node, 0usize)!;
                 let head_node = self.node(head);
@@ -557,6 +584,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     let arg? = self.arm_type_arg(self.child(node, k)!, depth + 1u32)! else { return null; }
                     arg_terms.push(arg);
                 }
+                var binder = self.arm_binder()!;
                 return binder
                     .ref
                     .apply_terms(
@@ -568,6 +596,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
             if tag == .binding {
                 if node.name is name? do {
+                    var binder = self.arm_binder()!;
                     if binder.ref.binding(name)! is bound? do {
                         return bound;
                     }
@@ -587,6 +616,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             if self.resolve_pattern_type(id)! is resolved? do {
                 return null while resolved.has_runtime_env();
                 if self.nominal(resolved.core) is decl? do {
+                    var binder = self.arm_binder()!;
                     if binder.ref.defaulted_head(decl) {
                         return binder.ref.named(decl)!;
                     }
@@ -657,13 +687,114 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
     }
 
+    fn scope_member(
+        *self,
+        n: HirNode,
+        subject: TypeRef,
+        name: str,
+        receiver: ?ExprId,
+    ) -> !ElabErr ExprId {
+        let key? = fc.strings.lookup(name) else {
+            return error self
+                .reject(.InvalidDeclaration, luna_base.diag_codes.E2901, "missing async scope method");
+        }
+        var member? = self.inherent_member(subject, key, false)! else {
+            let msg = std.fmt.format("missing AsyncScopeGuard.{} in the builtin runtime", name);
+            return error self.reject(.InvalidDeclaration, luna_base.diag_codes.E2901, msg.as_str());
+        }
+        let callee = self.inherent_callee(n, member.ref, subject)!;
+        let sig = self.callable(self.value_type(callee).core).ok_or(ElabErr.InvalidCall)!;
+        var args = Vec<ExprId>.new();
+        if receiver is local? do {
+            args.push(self.handler_pointer(n, local, subject, subject, 0usize)!);
+            return error ElabErr.InvalidType while self.signature_term(sig, 2usize)!
+                != self.pointer_to(subject).core;
+        }
+        return error ElabErr.InvalidType while fc.pool.extra_word(sig, 1usize) != args.len().as(u32);
+        let result = ty(self.signature_term(sig, 0usize)!);
+        self.unit.*.body.call(callee, args.as_slice(), result, .span = n.span)! {
+            _ => return error ElabErr.InvalidCall,
+        }
+    }
+
+    fn begin_async_scope(*self, n: HirNode) -> !ElabErr Tuple<AsyncScope, Vec<ExprId>> {
+        var steps = Vec<ExprId>.new();
+        let d? = ingest.builtin_record(fc, self.input.*, "AsyncScopeGuard") else {
+            return error self
+                .reject(.InvalidDeclaration, luna_base.diag_codes.E2901, "missing builtin AsyncScopeGuard");
+        }
+        let subject =
+            ty(fc.pool.alloc_term(RawTermTag.nominal_nullary, d.raw_u32(), .local = self.pt.*.pool_local));
+        let enter = self.scope_member(n, subject, "enter", null)!;
+        let runtime = self.value_type(enter);
+        let entered = self.run_computation(n, enter)!;
+        return error ElabErr.InvalidType while self.value_type(entered) != subject;
+        let guard = self.materialize(n, entered, .mutable = true)!.append(steps.ref);
+        let get_id = self.scope_member(n, subject, "id", guard)!;
+        return error ElabErr.InvalidType while self.value_type(get_id) != ty(TermId.ty_usize);
+        let id = self.materialize(n, get_id)!.append(steps.ref);
+        let registered = if self.input.*.language_items is items? do {
+            items.async_spawn_task()
+        } else {
+            let catalog = ingest.LanguageItems.collect(fc, self.input.*);
+            catalog.ref.async_spawn_task()
+        }
+        let spawn? = registered else {
+            return error self
+                .reject(
+                    .InvalidDeclaration,
+                    luna_base.diag_codes.E2901,
+                    "missing builtin async_spawn_task",
+                );
+        }
+        (AsyncScope { guard: guard, id: id, spawn: spawn, runtime: runtime }, steps)
+    }
+
+    fn async_branch(
+        *self,
+        n: HirNode,
+        target: TypeRef,
+        scope: AsyncScope,
+    ) -> !ElabErr ExprId {
+        let ops = self.operations(scope.runtime)!;
+        let source = self.child(n, 1usize)!;
+        let (thunk, output, context) = self.async_thunk(n, source, target, ops, .child_task = true)!;
+        let params = [output, context];
+        let raw = sigs.function_core(fc, self.signature(scope.spawn)!).ok_or(ElabErr.InvalidCall)!;
+        let sig = fc.pool.try_instantiate(ty(raw), params.as_slice(), .open_function = true)! {
+            _ => return error ElabErr.InvalidType,
+        }
+        return error ElabErr.InvalidType while fc.pool.extra_word(sig.core, 1usize) != 2u32
+            or self.signature_term(sig.core, 2usize)! != TermId.ty_usize;
+        let words = [
+            BodyOperand.word(2u32),
+            BodyOperand.env(sig.env),
+            BodyOperand.ty(output),
+            BodyOperand.ty(context),
+        ];
+        let callee = self.packet(n, RawOp.function_instance, .decl(scope.spawn), words.as_slice(), sig)!;
+        let result = self.component(sig, self.signature_term(sig.core, 0usize)!);
+        let args = [scope.id, thunk];
+        let call = self.unit.*.body.call(callee, args.as_slice(), result, .span = n.span)! {
+            _ => return error ElabErr.InvalidCall,
+        }
+        self.run_computation(n, call)
+    }
+
     fn handle_arm(
         *self,
         arm: HirNode,
         op: Operation,
         result: TypeRef,
         domains: *PatternDomains,
-    ) -> !ElabErr luna_body_ir.MatchArm {
+        scope: ?AsyncScope,
+    ) -> !ElabErr luna_body_ir.MatchArm
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         let mark = self.unit.*.slots.len();
         self.check_arm_phase(arm, op)!;
         let (app, _, condition) = self.arm_pattern(arm)!;
@@ -678,25 +809,17 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             _ => return error ElabErr.InvalidPattern,
         }
 
-        let guard: ?ExprId = if condition is id? do {
-            self.check(id, ty(TermId.ty_bool))!
-        } else {
-            null
-        }
+        let guard: ?ExprId = if condition is id? do { self.check(id, ty(TermId.ty_bool))! } else { null }
         let target = if op.abi != 2u32 { ty(self.signature_term(op.sig, 0usize)!) } else { result }
-        let outer = self.resume_type.*;
-        let outer_returns = self.returns.*;
-        self.resume_type.* = ty(self.signature_term(op.sig, 0usize)!);
-        if op.abi == 3u32 {
-            self.returns.* = target;
+        let branch = if op.abi == 3u32 {
+            self.async_branch(arm, target, scope.ok_or(ElabErr.InvalidExpression)!)!
+        } else {
+            let outer = self.resume_type.*;
+            self.resume_type.* = ty(self.signature_term(op.sig, 0usize)!);
+            let checked = self.check(self.child(arm, 1usize)!, target, .deliver_value = true);
+            self.resume_type.* = outer;
+            checked!
         }
-
-        -- An arm runs outside its own boundary. Deliver Y by routing any
-        -- computation through the ambient row before coercing its value.
-        let checked = self.check(self.child(arm, 1usize)!, target, .deliver_value = true);
-        self.resume_type.* = outer;
-        self.returns.* = outer_returns;
-        let branch = checked!;
         self.unit.*.slots.truncate(mark);
         luna_body_ir.MatchArm { pattern: pat, guard: guard, body: branch }
     }
@@ -709,14 +832,21 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         op: Operation,
         arms: Slice<luna_body_ir.MatchArm>,
         domains: *PatternDomains,
-    ) -> !ElabErr bool {
-        let evidence = luna_body_ir.try_extract_domain_evidence(
-            self.unit.*.body.body,
-            fc.pool,
-            op.sig,
-            .pointer_bits = fc.target.pointer_bits.*.as(u32),
-            .literal_types = domains.literal_types.as_slice(),
-        )! {
+    ) -> !ElabErr bool
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
+        let evidence = luna_body_ir
+            .try_extract_domain_evidence(
+                self.unit.*.body.body,
+                fc.pool,
+                op.sig,
+                .pointer_bits = fc.target.pointer_bits.*.as(u32),
+                .literal_types = domains.literal_types.as_slice(),
+            )! {
             _ => return error ElabErr.InvalidPattern,
         }
         let mark = self.unit.*.body.checkpoint();
@@ -785,7 +915,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let file = if input.files is files? do { files[i] } else { input.hir }
             continue while file.pkg.*.index() >= input.sysroot_count;
             let pkg = if input.package_names is names? do {
-                names.get(file.pkg.*.index())
+                names.values.get(file.pkg.*.index())
             } else {
                 input.package_name
             }
@@ -828,13 +958,12 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let buffer = self.pointer_to(ty(TermId.ty_u8));
         let size = ty(TermId.ty_usize);
         let result = if acquiring { buffer } else { ty(TermId.ty_void) }
-        let inputs =
-            [
-                self.pointer_to(subject),
-                if acquiring { size } else { buffer },
-                if acquiring { self.pointer_to(size) } else { size },
-                self.pointer_to(receipt),
-            ];
+        let inputs = [
+            self.pointer_to(subject),
+            if acquiring { size } else { buffer },
+            if acquiring { self.pointer_to(size) } else { size },
+            self.pointer_to(receipt),
+        ];
         return error ElabErr.InvalidType while self.signature_term(target, 0usize)! != result.core
             or fc.pool.extra_word(target, 1usize) != inputs.len().as(u32);
         for i in 0usize..inputs.len() {
@@ -959,10 +1088,12 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     }
                     continue while not closed or errs.is_empty();
                     let base = if inner_r == TermId.ty_noreturn { TermId.ty_noreturn } else { ok_ty.core }
-                    let cand = TypeRef.with_env(
-                        pool.error_result(base, errs.as_slice(), .local = self.pt.*.pool_local),
-                        ok_ty.env,
-                    );
+                    let cand =
+                        TypeRef
+                            .with_env(
+                                pool.error_result(base, errs.as_slice(), .local = self.pt.*.pool_local),
+                                ok_ty.env,
+                            );
                     push_unique_type(candidates.ref, cand);
                 }
             }
@@ -1002,9 +1133,9 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let computation = self.child(n, 0usize)!;
         let provider = self.child(n, 1usize)!;
         let work = self.check(computation, null)!;
-        let row = self.value_operand(self.value_type(work)).ok_or(ElabErr.InvalidType)!;
+        let source = self.value_operand(self.value_type(work)).ok_or(ElabErr.InvalidType)!;
 
-        if fc.pool.tag_of(row.core) != RawTermTag.error_qualified {
+        if fc.pool.tag_of(source.core) != RawTermTag.error_qualified {
             return error self
                 .reject(
                     .InvalidCall,
@@ -1015,6 +1146,10 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 );
         }
 
+        -- A row producer is a comptime list, not an error payload. Build
+        -- dispatches for the same finite domain as ordinary catch arms.
+        -- The source operand retains its delayed row for specialization.
+        let row = self.handler_domain(source)!;
         let ok_ty = self.component(row, self.signature_term(row.core, 0usize)!);
         let unit = self.unit.*;
         let handler_type = self.value_type(root.value);
@@ -1022,6 +1157,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var dispatches = Vec<ErrorDispatch>.new();
         var out_errors = Vec<TermId>.new();
         var handled = false;
+        var forwarded = Vec<TermId>.new();
 
         for i in 2usize..count {
             let term = self.signature_term(row.core, i)!;
@@ -1049,7 +1185,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     }
                 }
             } else {
-                push_unique_term(out_errors.ref, term);
+                forwarded.push(term);
             }
 
             dispatches
@@ -1082,6 +1218,38 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     "catch",
                     .at = self.input.*.span(provider),
                 );
+        }
+
+        -- Forward an untouched producer verbatim so that specialization
+        -- can still erase its row. If only part of the possible domain
+        -- survives, include just those unhandled alternatives in the bound.
+        for i in 2usize..fc.pool.extra_slice(source.core).len_usize() {
+            let term = self.signature_term(source.core, i)!;
+            if fc.pool.sort(term) != .comptime_val {
+                if forwarded.contains(term) {
+                    push_unique_term(out_errors.ref, term);
+                }
+                continue;
+            }
+            let flags = unit.body.body.flags;
+            flags.has_residual_comptime.* = true;
+            let recipe = TypeRef.with_env(term, source.env);
+            var members = Vec<TermId>.new();
+            self.recipe_members(recipe, members.ref)!;
+            var untouched = true;
+            for k in 0usize..members.len() {
+                untouched = untouched and forwarded.contains(members.get(k).unwrap());
+            }
+            if untouched {
+                push_unique_term(out_errors.ref, term);
+            } else {
+                for k in 0usize..members.len() {
+                    let member = members.get(k).unwrap();
+                    if forwarded.contains(member) {
+                        push_unique_term(out_errors.ref, member);
+                    }
+                }
+            }
         }
 
         let setup = [root.binding];
@@ -1126,10 +1294,11 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             return self.finish_steps(n, setup.as_slice(), value);
         }
 
-        let out_ty = TypeRef.with_env(
-            fc.pool.error_result(ok_ty.core, out_errors.as_slice(), .local = self.pt.*.pool_local),
-            ok_ty.env,
-        );
+        -- Row-only origins need not occur in the success payload.
+        -- Build under the source numbering before compacting unused holes.
+        let payload = self.signature_term(source.core, 0usize)!;
+        let out_row = fc.pool.error_result(payload, out_errors.as_slice(), .local = self.pt.*.pool_local);
+        let out_ty = self.component(source, out_row);
         var domains = PatternDomains {}
         var arms = Vec<luna_body_ir.MatchArm>.new();
         var row_errors = Vec<TermId>.new();
@@ -1152,13 +1321,13 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             row_errors.push(d.term);
 
             let slot = self.declare(SymId.empty, d.error_type, false, false)!;
-            let _ = unit.slots.pop();
-            let wild = unit.body.push_pattern(luna_body_ir.RawPatOp.wild, 0u64, .span = n.span);
-            let bind = unit.body.bind_pattern(slot, wild, .span = n.span)! {
+            let _ = self.unit.*.slots.pop();
+            let wild = self.unit.*.body.push_pattern(luna_body_ir.RawPatOp.wild, 0u64, .span = n.span);
+            let bind = self.unit.*.body.bind_pattern(slot, wild, .span = n.span)! {
                 _ => return error ElabErr.InvalidPattern,
             }
             let err_pat = self.result_pattern(n, row.core, bind, d.term.raw_u32(), domains.ref);
-            let local = unit.body.local_read(slot, .span = n.span)! {
+            let local = self.unit.*.body.local_read(slot, .span = n.span)! {
                 _ => return error ElabErr.InvalidExpression,
             }
 
@@ -1176,7 +1345,9 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             arms.push(luna_body_ir.MatchArm { pattern: err_pat, body: arm_body });
         }
 
-        let plan = unit
+        let plan = self
+            .unit
+            .*
             .body
             .compile_match(
                 self.value_type(work),
@@ -1186,7 +1357,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             )! {
             _ => return error ElabErr.InvalidPattern,
         }
-        let matched = unit.body.match_expr(work, plan, out_ty, .span = n.span)! {
+        let matched = self.unit.*.body.match_expr(work, plan, out_ty, .span = n.span)! {
             _ => return error ElabErr.InvalidPattern,
         }
         self.finish_steps(n, setup.as_slice(), matched)
@@ -1217,13 +1388,145 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
     }
 
+    -- Both the runtime entry and each async operation deliver a
+    -- zero-argument computation with its own captures and return target.
+    fn async_thunk(
+        *self,
+        n: HirNode,
+        computation: HirNodeId,
+        inner_want: ?TypeRef,
+        async_ops: Vec<Operation>,
+        .child_task: bool = false,
+    ) -> !ElabErr Tuple<ExprId, TypeRef, TypeRef> {
+        let ambient_row = self.make_effect_row(ty(TermId.ty_void), async_ops.as_slice());
+        let mark = self.unit.*.slots.len();
+        let outer_result = self.returns.*;
+        let outer_loop = self.loop_floor.*;
+        let outer_effects = self.ambient.*;
+        let outer_exit = self.template_exit.*;
+        let outer_resume = self.resume_type.*;
+        self.template_exit.* = null;
+        self.resume_type.* = null;
+        -- A handler child executes with the evidence inherited at spawn.
+        -- An ordinary .use(runtime) body only sees the installed operations.
+        self.ambient.* = if child_task { outer_effects } else { ambient_row }
+        self.loop_floor.* = self.loops.len();
+
+        self.returns.* = inner_want;
+
+        let base = self.unit.*.body.body.locals_slice().len();
+        self.frames.push(closures.Frame { base: base, captures: Vec<LocalIdx>.new() });
+        let checked = self.check(computation, inner_want, .deliver_value = child_task);
+
+        self.ambient.* = outer_effects;
+        self.resume_type.* = outer_resume;
+        self.template_exit.* = outer_exit;
+        self.returns.* = outer_result;
+        self.loop_floor.* = outer_loop;
+        self.unit.*.slots.truncate(mark);
+
+        let frame = self.frames.pop().unwrap();
+        let raw_body = checked!;
+        let val_ty = inner_want.unwrap_or(self.value_type(raw_body));
+
+        var pending = Vec<Tuple<HirNodeId, TypeRef>>.new();
+        for i in 0usize..frame.pending.len() {
+            let entry = frame.pending.get_ref(i).unwrap();
+            pending.push((entry.site.*, entry.row.*));
+        }
+
+        var clos_packet = Vec<BodyOperand>.new();
+        clos_packet.push(.word(0u32));
+        clos_packet.push(.word(frame.captures.len().as(u32)));
+        var context = Vec<TypeRef>.new();
+        for j in 0usize..frame.captures.len() {
+            let local = frame.captures.get(j).unwrap();
+            let t = self.unit.*.body.body.locals_slice()[local.index()].ty.*;
+            clos_packet.push(.local(local));
+            clos_packet.push(.ty(t));
+            clos_packet.push(frame.initial(j));
+            context.push(t);
+        }
+
+        for i in 0usize..pending.len() {
+            let (site, row) = pending.get(i).unwrap();
+            self.accepts_row(val_ty, row)! {
+                err => {
+                    self.site.* = site;
+                    return error self
+                        .propagate_failure(
+                            err,
+                            "inferred async computation result does not cover this error",
+                        );
+                },
+            }
+        }
+
+        let comp_row = self.make_effect_row(val_ty, async_ops.as_slice());
+        -- A spawned thunk has the runtime's callable ABI, but its
+        -- requests and run-slot indices were checked in the spawning
+        -- scope. Preserve that complete lexical row in the body packet.
+        let entries = if child_task {
+            self.operations(outer_effects.ok_or(ElabErr.InvalidType)!)!
+        } else {
+            async_ops
+        }
+        var comp_packet = Vec<BodyOperand>.new();
+        comp_packet.push(.word(entries.len().as(u32)));
+        for i in 0usize..entries.len() {
+            let op = entries[i].*;
+            comp_packet.push(.decl(op.id));
+            comp_packet.push(.word(op.key));
+        }
+        let comp_body =
+            self
+                .packet(
+                    self.node(computation),
+                    RawOp.effect_computation,
+                    .expr(raw_body),
+                    comp_packet.as_slice(),
+                    comp_row,
+                )!;
+
+        let fn_words =
+            [fc.pool.try_bound(1u32, 0u32, 0u32, .local = self.pt.*.pool_local).unwrap().raw_u32(), 0u32];
+        let fn_core =
+            fc.pool.intern(RawTermTag.function, 0u32, fn_words.as_slice(), .local = self.pt.*.pool_local);
+        let fn_inputs = [comp_row];
+        let inferred = fc.pool.subst_term(fn_core, fn_inputs.as_slice(), .local = self.pt.*.pool_local);
+        let thunk_ty = closures.contextual(fc.pool, inferred, context.as_slice());
+        let thunk = self
+            .unit
+            .*
+            .body
+            .packet_expr(
+                RawOp.closure,
+                .expr(comp_body),
+                clos_packet.as_slice(),
+                thunk_ty,
+                .span = n.span,
+            )! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+
+        let closure_ctx = if fc.pool.tag_of(thunk_ty.core) == RawTermTag.contextual_closure {
+            let raw_ctx = TermId.from_raw(fc.pool.extra_word(thunk_ty.core, 0usize).unwrap()).unwrap();
+            self.component(thunk_ty, raw_ctx)
+        } else {
+            ty(TermId.val_empty_closure_ctx)
+        }
+
+        return (thunk, val_ty, closure_ctx);
+    }
+
     fn async_runtime_application(
         *self,
         n: HirNode,
-        root: *expr_sequences.Temporary,
+        root: ExprId,
+        binding: ExprId,
         want: ?TypeRef,
     ) -> !ElabErr ?ExprId {
-        let handler_type = self.value_type(root.value.*);
+        let handler_type = self.value_type(root);
         var subject = handler_type;
         var depth = 0usize;
         while not (self.probe_async_runtime(subject)!) {
@@ -1249,22 +1552,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         return error ElabErr.InvalidType while fc.pool.tag_of(trait_body_ret)
             != RawTermTag.effect_qualified;
         let async_ops = self.operations(ty(trait_body_ret))!;
-        let ambient_row = self.make_effect_row(ty(TermId.ty_void), async_ops.as_slice());
-
-        -- Elaborate `computation` inside a zero-argument thunk closure with
-        -- `#AsyncRuntimeOps` installed in `self.ambient`.
         let computation = self.child(n, 0usize)!;
-        let mark = self.unit.*.slots.len();
-        let outer_result = self.returns.*;
-        let outer_loop = self.loop_floor.*;
-        let outer_effects = self.ambient.*;
-        let outer_exit = self.template_exit.*;
-        let outer_resume = self.resume_type.*;
-        self.template_exit.* = null;
-        self.resume_type.* = null;
-        self.ambient.* = ambient_row;
-        self.loop_floor.* = self.loops.len();
-
         let inner_want: ?TypeRef = if want is w? do {
             let base = self.value_operand(w).unwrap_or(w);
             if fc.pool.tag_of(base.core) == RawTermTag.effect_qualified {
@@ -1275,93 +1563,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         } else {
             null
         }
-        self.returns.* = inner_want;
-
-        let base = self.unit.*.body.body.locals_slice().len();
-        self.frames.push(closures.Frame { base: base, captures: Vec<LocalIdx>.new() });
-        let checked = self.check(computation, inner_want);
-
-        self.ambient.* = outer_effects;
-        self.resume_type.* = outer_resume;
-        self.template_exit.* = outer_exit;
-        self.returns.* = outer_result;
-        self.loop_floor.* = outer_loop;
-        self.unit.*.slots.truncate(mark);
-
-        let frame = self.frames.pop().unwrap();
-        let raw_body = checked!;
-        let val_ty = inner_want.unwrap_or(self.value_type(raw_body));
-
-        for i in 0usize..frame.pending.len() {
-            let obligation = frame.pending.get_ref(i).unwrap();
-            self.accepts_row(val_ty, obligation.row.*)! {
-                err => {
-                    self.site.* = obligation.site.*;
-                    return error self
-                        .propagate_failure(
-                            err,
-                            "inferred async computation result does not cover this error",
-                        );
-                },
-            }
-        }
-
-        let comp_row = self.make_effect_row(val_ty, async_ops.as_slice());
-        var comp_packet = Vec<BodyOperand>.new();
-        comp_packet.push(.word(async_ops.len().as(u32)));
-        for i in 0usize..async_ops.len() {
-            let op = async_ops.get(i).unwrap();
-            comp_packet.push(.decl(op.id));
-            comp_packet.push(.word(op.key));
-        }
-        let comp_body =
-            self
-                .packet(
-                    self.node(computation),
-                    RawOp.effect_computation,
-                    .expr(raw_body),
-                    comp_packet.as_slice(),
-                    comp_row,
-                )!;
-
-        var clos_packet = Vec<BodyOperand>.new();
-        clos_packet.push(.word(0u32));
-        clos_packet.push(.word(frame.captures.len().as(u32)));
-        var context = Vec<TypeRef>.new();
-        for j in 0usize..frame.captures.len() {
-            let local = frame.captures.get(j).unwrap();
-            let t = self.unit.*.body.body.locals_slice()[local.index()].ty.*;
-            clos_packet.push(.local(local));
-            clos_packet.push(.ty(t));
-            clos_packet.push(.absent);
-            context.push(t);
-        }
-
-        let fn_words = [fc.pool.try_bound(1u32, 0u32, 0u32, .local = self.pt.*.pool_local).unwrap().raw_u32(), 0u32];
-        let fn_core = fc.pool.intern(RawTermTag.function, 0u32, fn_words.as_slice(), .local = self.pt.*.pool_local);
-        let fn_inputs = [comp_row];
-        let inferred = fc.pool.subst_term(fn_core, fn_inputs.as_slice(), .local = self.pt.*.pool_local);
-        let thunk_ty = closures.contextual(fc.pool, inferred, context.as_slice());
-        let thunk = self
-            .unit
-            .*
-            .body
-            .packet_expr(
-                RawOp.closure,
-                .expr(comp_body),
-                clos_packet.as_slice(),
-                thunk_ty,
-                .span = n.span,
-            )! {
-            _ => return error ElabErr.InvalidExpression,
-        }
-
-        let closure_ctx = if fc.pool.tag_of(thunk_ty.core) == RawTermTag.contextual_closure {
-            let raw_ctx = TermId.from_raw(fc.pool.extra_word(thunk_ty.core, 0usize).unwrap()).unwrap();
-            self.component(thunk_ty, raw_ctx)
-        } else {
-            ty(TermId.val_empty_closure_ctx)
-        }
+        let (thunk, val_ty, closure_ctx) = self.async_thunk(n, computation, inner_want, async_ops)!;
 
         let call = self.protocol_call(subject, .async_runtime, self.phase(), Slice<TypeRef>.empty())!;
         let record = call.record;
@@ -1383,7 +1585,8 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             ret_term = TermId.from_raw(fc.pool.extra_word(ret_term, 0usize).unwrap()).unwrap();
         }
         return error ElabErr.InvalidType while not (fc.pool.tag_of(ret_term)
-            matches .bound or .bound_large);
+            matches .bound
+            or .bound_large);
         let (r_depth, r_slot, _) = fc.pool.bound_parts(ret_term);
         return error ElabErr.InvalidType while r_depth != 0u32;
         let body_param_tag = fc.pool.tag_of(body_param);
@@ -1423,11 +1626,11 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             method_args.push(val_ty);
         }
 
-        let pointer = self.handler_pointer(n, root.value.*, handler_type, subject, depth)!;
+        let pointer = self.handler_pointer(n, root, handler_type, subject, depth)!;
         let member = self.protocol_member_many(n, call, "run_async", method_args.as_slice())!;
         let actuals = [pointer, thunk];
         let dispatched = self.protocol_apply(n, call, member, actuals.as_slice())!;
-        let setup = [root.binding.*];
+        let setup = [binding];
         let done = self.finish_steps(n, setup.as_slice(), dispatched)!;
         done
     }
@@ -1436,7 +1639,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         return error ElabErr.InvalidCall while self.phase() != .runtime_phase;
         let provider = self.check(self.child(n, 1usize)!, null)!;
         let root = self.materialize(n, provider)!;
-        if self.async_runtime_application(n, root.ref, want)! is dispatched? do {
+        if self.async_runtime_application(n, root.value, root.binding, want)! is dispatched? do {
             return dispatched;
         }
         let protocol = self.runtime_export("StackPool")! {
@@ -1497,10 +1700,18 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
             }
         }
-        TypeRef.with_env(
-            fc.pool.intern(RawTermTag.effect_qualified, 0u32, words.as_slice(), .local = self.pt.*.pool_local),
-            result.env,
-        )
+        TypeRef
+            .with_env(
+                fc
+                    .pool
+                    .intern(
+                        RawTermTag.effect_qualified,
+                        0u32,
+                        words.as_slice(),
+                        .local = self.pt.*.pool_local,
+                    ),
+                result.env,
+            )
     }
 
     fn handler_block_ops(*self, n: HirNode) -> !ElabErr Vec<Operation> {
@@ -1654,7 +1865,13 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
                 return TypeRef
                     .with_env(
-                        fc.pool.alloc_term(RawTermTag.optional, concrete.core.raw_u32(), .local = self.pt.*.pool_local),
+                        fc
+                            .pool
+                            .alloc_term(
+                                RawTermTag.optional,
+                                concrete.core.raw_u32(),
+                                .local = self.pt.*.pool_local,
+                            ),
                         concrete.env,
                     );
             }
@@ -1667,7 +1884,11 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         n: HirNode,
         want: ?TypeRef,
         .observed_result: ?*?TypeRef = null,
-    ) -> !ElabErr ExprId {
+    ) -> !ElabErr ExprId
+    where
+        requires separated(observed_result'reach, self.unit.*.trial_state_view()),
+        requires separated(observed_result'reach, self.input.*.meta_session'reach),
+    {
         let source = self.child(n, 0usize)!;
         let value = if self.kind(source) == .block_expr {
             self.handled_block(n, source, want)!
@@ -1696,6 +1917,8 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var matches_count = 0usize;
         var count = 0u32;
 
+        var steps = Vec<ExprId>.new();
+        var scope: ?AsyncScope = null;
         for i in 0usize..slots.len() {
             let op = slots.get(i).unwrap();
             let id = op.id;
@@ -1721,11 +1944,19 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             handled.push(.word(op.key));
             handled.push(.word(op.abi));
             let signature = self.request_signature(op)!;
+            if op.abi == 3u32 and scope.is_none() {
+                let (active, prefix) = self.begin_async_scope(n)!;
+                scope = active;
+                steps = prefix;
+            }
             var domains = PatternDomains {}
             var rows = Vec<luna_body_ir.MatchArm>.with_capacity(arms.len());
             for j in 0usize..arms.len() {
                 let source_arm = self.node(arms.get(j).unwrap());
-                rows.push(self.handle_arm(source_arm, op, result, domains.ref)!);
+                let row = self.handle_arm(source_arm, op, result, domains.ref, scope)!;
+                return error ElabErr.TypeMismatch while op.abi == 3u32
+                    and self.value_type(row.body).core != self.signature_term(signature, 0usize)!;
+                rows.push(row);
             }
             if (self.handler_exhaustive(op, rows.as_slice(), domains.ref)!) {
                 handled.push(.absent);
@@ -1754,7 +1985,14 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         packet.push(.word(forwarded.len().as(u32) / 2u32));
         packet.extend_from_slice(handled.as_slice());
         packet.extend_from_slice(forwarded.as_slice());
-        self.packet(n, RawOp.effect_handle, .expr(value), packet.as_slice(), result)
+        let handled_body = self.packet(n, RawOp.effect_handle, .expr(value), packet.as_slice(), result)!;
+        -- Finish only after the result has been produced. A non-local
+        -- exit drops the still-active guard and cancels its children.
+        let active? = scope else { return handled_body; }
+        let saved = self.materialize(n, handled_body)!.append(steps.ref);
+        let finish = self.scope_member(n, self.value_type(active.guard), "finish", active.guard)!;
+        steps.push(self.run_computation(n, finish)!);
+        self.finish_steps(n, steps.as_slice(), saved)
     }
 
     fn handler(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
@@ -1783,7 +2021,13 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     retry_ty =
                         TypeRef
                             .with_env(
-                                fc.pool.alloc_term(RawTermTag.optional, base.core.raw_u32(), .local = self.pt.*.pool_local),
+                                fc
+                                    .pool
+                                    .alloc_term(
+                                        RawTermTag.optional,
+                                        base.core.raw_u32(),
+                                        .local = self.pt.*.pool_local,
+                                    ),
                                 base.env,
                             );
                 }
@@ -2156,6 +2400,12 @@ test async_handler_arms_check_against_operation_output_not_handler_result {
         "pub struct AsyncHandle where T { value: T, } "
         "struct Pair { a: u32, b: u32, } "
         "inline effect tick(); "
+        "pub struct AsyncScopeGuard { slot:usize, } "
+        "impl AsyncScopeGuard { pub fn enter() -> #tick Self { Self { slot: 1usize } } "
+        "pub fn id(*self) -> usize { self.slot.* } "
+        "pub fn finish(*self) -> #tick void { tick()#; } } "
+        "pub fn async_spawn_task(scope: usize, work: %c fn() -> #tick Y) -> #tick AsyncHandle<Y> "
+        "where Y, c: Type.vars.Closure { AsyncHandle<Y> { value: work()# } } "
         "pub trait Await { assoc Output: Type; fn await_value(self) -> #tick Self.Output; } "
         "impl Await for AsyncHandle<T> where T { assoc Output: Type = T; "
         "fn await_value(self) -> #tick T { self.value } } "
@@ -2177,7 +2427,10 @@ test async_handler_arms_check_against_operation_output_not_handler_result {
                 "async double(x) => x * 2u32, }} }}",
                 defs,
             );
-    let _ = expr_tests.program(ok_tuple.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    let lowered = expr_tests.program(ok_tuple.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(lowered.ref, RawOp.closure));
+    std.panic.assert(expr_tests.contains(lowered.ref, RawOp.function_instance));
+    std.panic.assert(expr_tests.contains(lowered.ref, RawOp.effect_run));
     std.panic.assert_eq(code, 0u16);
 
     let ok_void =
@@ -2250,6 +2503,51 @@ test async_handler_arms_check_against_operation_output_not_handler_result {
             expr_tests.program(wrong_arm.as_str(), code.ref, .builtin_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
+
+    code = 0u16;
+    let inherited =
+        std
+            .fmt
+            .format(
+                "{}effect offset() -> u32; fn run() -> #[tick, offset] u32 {{ "
+                "do {{ double(3u32)#.await }}# {{ async double(x) => x + offset()#, }} }}",
+                defs,
+            );
+    let _ = expr_tests.program(inherited.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    let indirect =
+        std
+            .fmt
+            .format(
+                "{}effect offset() -> u32; fn read() -> #offset u32 {{ offset()# }} "
+                "fn run() -> #[tick, offset] u32 {{ "
+                "do {{ double(3u32)#.await }}# {{ async double(x) => x + read()#, }} }}",
+                defs,
+            );
+    let body = expr_tests.program(indirect.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    var found = false;
+    for i in 0usize..body.expr_count() {
+        let node = luna_body_ir.BodyExprView<.body = body.ref> { id: ExprId.new(i.as(u32)).unwrap() }
+        let .closure(c) = node else { continue; }
+        let work = luna_body_ir.BodyExprView<.body = body.ref> { id: c.body }
+        let .effect_op(.computation { body: _, effects }) = work else {
+            std.panic.panic("missing task computation");
+        }
+        std.panic.assert_eq(effects.len_usize(), 4usize);
+        found = true;
+    }
+    std.panic.assert(found);
+
+    let absent =
+        std
+            .fmt
+            .format(
+                "{}effect offset() -> u32; fn run() -> #tick u32 {{ "
+                "do {{ double(3u32)#.await }}# {{ async double(x) => x + offset()#, }} }}",
+                defs,
+            );
+    std.panic.assert(expr_tests.program(absent.as_str(), code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2243.number);
 
     -- Control: `catch k` continuation arms (`abi == 2`) still check against handler block result.
     let ok_catch =
@@ -2453,12 +2751,15 @@ test effect_handler_guard_binds_the_candidate_and_preserves_the_forwarding_slot 
         var code = 0u16;
         let row = if complete { "" } else { "#[earlier,ask] " }
         let last = if complete { "ask(_) => 2u32," } else { "" }
-        let input = std.fmt.format(
-            "{}fn run(x: bool) -> {}u32 {{ ask_once(x)# {{ ask(v) if v => 1u32, {} }} }}",
-            defs,
-            row,
-            last,
-        );
+        let input =
+            std
+                .fmt
+                .format(
+                    "{}fn run(x: bool) -> {}u32 {{ ask_once(x)# {{ ask(v) if v => 1u32, {} }} }}",
+                    defs,
+                    row,
+                    last,
+                );
         let body = expr_tests.program(input.as_str(), code.ref)! {
             e => std.panic.panic("handler guard failed {} {}", code, e'tag_name),
         }

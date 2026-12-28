@@ -53,3 +53,16 @@ where
     state.copy_from_slice(frame.slice(HEADER, body).unwrap()).unwrap();
     tick
 }
+
+test checksum_failure_preserves_destination {
+    let payload = [11u8, 17u8, 31u8, 43u8];
+    var frame = Array<u8, 32>.from_repeat(0u8);
+    let size = save(frame.as_slice(), 7u32, 19u64, payload.as_slice()).unwrap();
+    std.panic.assert(size == 32usize);
+    var restored = [0u8, 0u8, 0u8, 0u8];
+    let tick = restore(frame.as_slice(), 7u32, restored.as_slice()).unwrap();
+    std.panic.assert(tick == 19u64 and restored[0usize].* == 11u8);
+    frame[24usize].* = 9u8;
+    std.panic.assert(restore(frame.as_slice(), 7u32, restored.as_slice()) matches error SnapshotErr.Checksum);
+    std.panic.assert(restored[0usize].* == 11u8);
+}

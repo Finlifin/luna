@@ -67,10 +67,13 @@ pub fn compute_rflags_live_out(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes read(func, alloc) and heap_effect(),
+    outcomes read(func) and heap_effect(),
 {
     let n_blocks = func.block_count();
-    if n_blocks == 1usize and func.block_succ_slice(MachBlockId.from_index(0usize).unwrap()).len() == 0usize {
+    if
+        n_blocks == 1usize
+            and func.block_succ_slice(MachBlockId.from_index(0usize).unwrap()).len() == 0usize
+    {
         var single = Vec<bool>.with_capacity(1usize);
         single.push(false);
         return single;
@@ -900,7 +903,7 @@ where
 -- Returns total number of instructions and no-op moves removed.
 pub fn elide_redundant_post_ra_moves(
     func: *MachFunc<.A = A, .allocator = alloc>,
-    .target: RegTargetConfig = RegTargetConfig.x86_64_sysv(),
+    target: RegTargetConfig,
 ) -> u32
 where
     A :- Allocator,
@@ -1075,10 +1078,19 @@ where
             if deleted {
                 if alias_dv is adv? do {
                     if alias_src is asrc? do {
-                        func.set_vreg_orig_alias(adv, asrc);
+                        func.try_set_vreg_orig_alias(adv, asrc)! {
+                            _ => {
+                                -- Retain the original copy when recording its
+                                -- equivalence would exhaust the undo log.
+                                keep.set(ii, true);
+                                removed_in_block -= 1u32;
+                                deleted = false;
+                            },
+                        }
                     }
                 }
-            } else {
+            }
+            if not deleted {
                 if writes_f {
                     rflags_live = false;
                 }
@@ -1086,6 +1098,9 @@ where
                     rflags_live = true;
                 }
 
+                -- The alias update can grow the transaction log, or
+                -- fail and leave this instruction live. Reload its operands.
+                let ops = func.inst_operands(iid);
                 -- Backward physical register transfer: defs/clobbers kill first, then uses mark live.
                 for oi in 0usize..ops.len() {
                     let op = ops[oi].*;

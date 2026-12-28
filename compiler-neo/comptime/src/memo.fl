@@ -219,7 +219,7 @@ impl Query {
 fn closed(pool: *SemanticPool, term: TermId, depth: usize) -> bool {
     return false while depth > 128usize or not pool.contains(term);
     let tag = pool.tag_of(term);
-    return false while (tag matches .val_store_handle or .comptime_call)
+    return false while (tag matches .val_store_handle or .comptime_call or .normal_argument)
         or (tag matches .hole or .bound or .bound_large or .rigid_type or .rigid_value or .rigid_runtime);
     if luna_pool.data_is_term(tag) {
         return closed(pool, TermId.from_raw(pool.data_of(term)).unwrap(), depth + 1usize);
@@ -261,7 +261,17 @@ where
     }
     var observed = Vec<Observation>.new();
     let answer =
-        compute(cache, fcu.pool, body, args, budget, revision, replay.ref, observed.ref, .local = pt.pool_local)#;
+        compute(
+            cache,
+            fcu.pool,
+            body,
+            args,
+            budget,
+            revision,
+            replay.ref,
+            observed.ref,
+            .local = pt.pool_local,
+        )#;
     for i in 0usize..observed.len() {
         pt.observe(observed.get(i).unwrap());
     }
@@ -288,13 +298,16 @@ fn compute(
         eligible = eligible and closed(pool, args[i].*, 0usize);
     }
 
+    let session = pool.session_id();
+    let decl = body.owner.*;
+    let limits = budget.*;
     let key = Query {
-        session: pool.session_id(),
-        decl: body.owner.*,
+        session: session,
+        decl: decl,
         revision: revision,
         args: args,
         deps: deps,
-        limits: budget.*,
+        limits: limits,
     }
 
     let hash = key.hash();
@@ -314,6 +327,12 @@ fn compute(
         }
     }
 
+    -- Finishing a value may grow the binding tables that supplied
+    -- the argument slice. Cache hits never need the owned snapshot.
+    var saved_args = Vec<TermId>.new();
+    if eligible {
+        saved_args.extend_from_slice(args);
+    }
     let argv = values(args);
     var code = bytecode.create(body.owner.*);
     let compiled = flags.has_loops or body.expr_count() > 64usize;
@@ -326,7 +345,7 @@ fn compute(
     let output = if compiled {
         tier1.run(vm.ref, code.ref, argv.as_slice())#
     } else {
-        tier0.run(vm.ref, body, code.ref, argv.as_slice())#
+        tier0.run(vm.ref, body, code.ref, argv)#
     }
 
     budget.max_steps.* -= vm.spent;
@@ -336,7 +355,15 @@ fn compute(
 
     let term = vm.finish(output, ty.core, cache)!;
     if eligible and replayable and closed(pool, term, 0usize) {
-        key.publish(cache, hash, term, spent, observed.as_slice());
+        let published = Query {
+            session: session,
+            decl: decl,
+            revision: revision,
+            args: saved_args.as_slice(),
+            deps: deps,
+            limits: limits,
+        }
+        published.publish(cache, hash, term, spent, observed.as_slice());
     }
     term
 }

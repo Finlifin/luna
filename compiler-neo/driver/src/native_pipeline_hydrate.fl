@@ -7,7 +7,6 @@
 -}
 use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, SymId, deliver_domain_alloc, str_as_bytes}
 use luna_fcu.Fcu;
-use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
 use luna_hydrate.{
     DirtyCguPatch,
     HOTPATCH_MAX_DIRTY_PCT,
@@ -30,6 +29,7 @@ use luna_hydrate.{
     serialize_hotpatch_state,
     sort_indices_by_cgu_key,
 }
+use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
 use luna_pipeline.{
     CguAtomKey,
     CguProduct,
@@ -163,8 +163,7 @@ where
         sorted_hdrs.push(products.get_ref(orig_i).unwrap().header);
     }
 
-    let plan = deliver_domain_alloc<
-        DefaultAllocator.default>(
+    let plan = deliver_domain_alloc<DefaultAllocator.default>(
         HydrateErr,
         compute_global_link_plan(sorted_hdrs.as_slice(), fc.strings, link_cfg),
     )! {
@@ -193,15 +192,14 @@ where
     var entries = Vec<HotpatchCguEntry>.with_capacity(n);
     var total_alloc: u64 = 0u64;
     for si in 0usize..n {
-        let orig_i = order[si].*;
-        let p = products.get_ref(orig_i).unwrap();
-        let exp_sym = if not p.header.exports.is_empty() {
-            p.header.exports.get(0usize).unwrap().name
+        let h = sorted_hdrs.get(si).unwrap();
+        let exp_sym = if not h.exports.is_empty() {
+            h.exports.get(0usize).unwrap().name
         } else {
             SymId.empty
         }
-        let pwire = p.header.wire.*;
-        let ipra = p.header.ipra.*;
+        let pwire = h.wire.*;
+        let ipra = h.ipra.*;
         let bound_val: ?u32 = if ipra.certified_bound_bytes > 0u32 {
             ipra.certified_bound_bytes
         } else {
@@ -212,7 +210,7 @@ where
         var alloc_cap: u64 = 0u64;
         var text_len: u64 = 0u64;
         let base_sec = plan.cgu_sec_base.get(si).unwrap();
-        if not p.header.section_tocs.is_empty() and base_sec < plan.placed_sections.len() {
+        if not h.section_tocs.is_empty() and base_sec < plan.placed_sections.len() {
             let placed = plan.placed_sections.get(base_sec).unwrap();
             if placed.alive and is_text_section_kind(placed.kind) and placed.file_off > 0u64 {
                 vaddr = placed.vaddr;
@@ -225,7 +223,7 @@ where
         entries
             .push(
                 HotpatchCguEntry {
-                    key: p.header.key.*,
+                    key: h.key.*,
                     export_sym: exp_sym,
                     interface_hash: pwire.interface_hash,
                     digest: pwire.cgu_digest,
@@ -352,7 +350,7 @@ fn hydrate_streaming_darwin(
     image_digest: ?*Digest128,
 ) -> !DriverErr void
 where
-    requires separated(fc, products),
+    requires separated(fc, union_view(products, image_digest'reach)),
 {
     var encoded = Vec<Vec<u8>>.with_capacity(products.len());
     for i in 0usize..products.len() {
@@ -379,14 +377,9 @@ where
         max_chunk_bytes: budget_bytes.min(16_777_216usize),
         separate_debug: opts.separate_debug,
     }
-    -- The wire products and link configuration carry names by value.
-    -- Decode into a link-local pool. Only image bytes and their digest
-    -- leave this stage. Diagnostics still refer to the original products.
-    var link_strings = luna_base.StringPool.new();
-    let out = deliver_domain_alloc<
-        DefaultAllocator.default>(
+    let out = deliver_domain_alloc<DefaultAllocator.default>(
         HydrateErr,
-        hydrate_link_streaming(slices.as_slice(), link_strings.ref, scfg),
+        hydrate_link_streaming(slices.as_slice(), fc.strings, scfg),
     )! {
         e => {
             if e == HydrateErr.UnresolvedSymbol {
@@ -461,12 +454,15 @@ where
         max_chunk_bytes: budget_bytes.min(16_777_216usize),
         separate_debug: opts.separate_debug,
     }
-    let _stream_out = deliver_domain_alloc<
-        DefaultAllocator.default>(
+    let _stream_out = deliver_domain_alloc<DefaultAllocator.default>(
         HydrateErr,
         link_path_streaming_to_file(
-            Slice<Slice<u8>>.empty(), fc.strings, output_path, scfg,
-            .products = pointers.as_slice(), .native_icf = true,
+            Slice<Slice<u8>>.empty(),
+            fc.strings,
+            output_path,
+            scfg,
+            .products = pointers.as_slice(),
+            .native_icf = true,
         ),
     )! {
         e => {
@@ -583,7 +579,10 @@ fn canonical_product_digest(fc: *Fcu, p: *CguProduct) -> Digest256 {
                     .imported { index } => {
                         h.write_u32(1u32);
                         let imp_name = if index.as(usize) < p.header.imports.len() {
-                            fc.strings.get(p.header.imports.get(index.as(usize)).unwrap().symbol).unwrap_or("")
+                            fc
+                                .strings
+                                .get(p.header.imports.get(index.as(usize)).unwrap().symbol)
+                                .unwrap_or("")
                         } else {
                             ""
                         }
@@ -703,7 +702,7 @@ fn hydrate_and_publish_elf64_inner(
     link_args: ?Slice<str>,
 ) -> !DriverErr void
 where
-    requires separated(fc, products),
+    requires separated(fc, union_view(products, image_digest'reach)),
 {
     let eff_mode = opts.hydrate_mode match {
         .auto_mode =>
@@ -741,13 +740,12 @@ where
             i += 1usize;
         }
     }
-    var link_cfg = (if backend == .tpde or (eff_mode == .hotpatch and not is_darwin) {
-        LinkConfig.default_debug()
-    } else {
-        LinkConfig.default_exec()
-    })
-        .with_arch(elf_arch)
-        .with_os(hydrate_os);
+    var link_cfg =
+        (if backend == .tpde or (eff_mode == .hotpatch and not is_darwin) {
+            LinkConfig.default_debug()
+        } else {
+            LinkConfig.default_exec()
+        }).with_arch(elf_arch).with_os(hydrate_os);
     link_cfg.extra_search_dirs = extra_dirs.as_slice();
     link_cfg.extra_libs = extra_libs.as_slice();
     if is_darwin {
@@ -774,10 +772,15 @@ where
     }
     -- Amortize thread startup on ordinary small executable links.
     let workers = requests.effective_workers(opts.jobs)!.min(1usize + products.len() / 256usize);
-    let out = deliver_domain_alloc<
-        DefaultAllocator.default>(
+    let out = deliver_domain_alloc<DefaultAllocator.default>(
         HydrateErr,
-        hydrate_link_parallel_products(prod_ptrs.as_slice(), fc.strings, link_cfg, .jobs = workers, .native_icf = true),
+        hydrate_link_parallel_products(
+            prod_ptrs.as_slice(),
+            fc.strings,
+            link_cfg,
+            .jobs = workers,
+            .native_icf = true,
+        ),
     )! {
         e => {
             if e == HydrateErr.UnresolvedSymbol {
@@ -809,8 +812,10 @@ where
 
     if eff_mode == .hotpatch and not is_darwin {
         let hp_state = build_rebased_hotpatch_state(fc, products, order, link_cfg)!;
-        let hp_blob = deliver_domain_alloc<
-            DefaultAllocator.default>(HydrateErr, serialize_hotpatch_state(hp_state.ref))! {
+        let hp_blob = deliver_domain_alloc<DefaultAllocator.default>(
+            HydrateErr,
+            serialize_hotpatch_state(hp_state.ref),
+        )! {
             e => {
                 let dmsg = std.fmt.format("serialize_hotpatch_state failed: {}", e'tag_name);
                 return error fail_hydrate(fc, "hydrate hotpatch", dmsg.as_str());
@@ -831,7 +836,7 @@ fn hydrate_and_publish_elf64(
     .link_args: ?Slice<str> = null,
 ) -> !DriverErr void
 where
-    requires separated(fc, products),
+    requires separated(fc, union_view(products, image_digest'reach)),
 {
     var saved = Vec<CguAtomKey>.with_capacity(products.len());
     let order = canonicalize_keys_for_hydrate(fc, products, saved.ref);

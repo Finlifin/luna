@@ -172,15 +172,15 @@ fn emit_record(out: *String, map: *SourceMap, diag: *CompilerDiag, event: bool) 
 fn concise(out: *String, map: *SourceMap, diag: *CompilerDiag) {
     let span = diag.primary.*;
     if location(map, span.file, span.start.as(usize)) is (line, col)? do {
-        std.fmt.format_into(out, "{}:{}:{}: ", map.name(span.file).unwrap_or(""), line, col);
+        out.push_str(std.fmt.format("{}:{}:{}: ", map.name(span.file).unwrap_or(""), line, col).as_str());
     }
     out.push_str(severity(diag.severity.*));
     if diag.code.* != DiagCode.USER_MESSAGE {
-        std.fmt.format_into(out, "[{}]", diag.code.*.format_code().as_str());
+        out.push_str(std.fmt.format("[{}]", diag.code.*.format_code().as_str()).as_str());
     }
-    std.fmt.format_into(out, ": {}\n", diag.message.as_str());
+    out.push_str(std.fmt.format(": {}\n", diag.message.as_str()).as_str());
     if diag.helps.get_ref(0usize) is first? do {
-        std.fmt.format_into(out, "  help: {}\n", first.as_str());
+        out.push_str(std.fmt.format("  help: {}\n", first.as_str()).as_str());
     }
 }
 
@@ -266,11 +266,13 @@ fn summary(
     if reply.analysis.blocked_at.* is barrier? do {
         out.push_str("Check incomplete");
         if reply.analysis.entry.* is entry? do {
-            if reply.sources.name(entry).is_some() {
-                std.fmt.format_into(out, " for {}", reply.sources.name(entry).unwrap());
+            if reply.sources.name(entry) is name? do {
+                out.push_str(std.fmt.format(" for {}", name).as_str());
             }
         }
-        std.fmt.format_into(out, ": {} failed.\n", barrier.description());
+        out.push_str(": ");
+        out.push_str(barrier.description());
+        out.push_str(" failed.\n");
         out.push_str("  The normal function body pass did not run.");
         reply.analysis.recovery_summary(out);
         out.push_str(" Fix the prerequisite errors and check again.\n");
@@ -290,17 +292,20 @@ fn summary(
 
     let errors = if values.errors == 1usize { "error" } else { "errors" }
     let warnings = if values.warnings == 1usize { "warning" } else { "warnings" }
-    std
-        .fmt
-        .format_into(
-            out,
-            "{}: {} ({} {}, {} {}, ",
-            command,
-            if ok { "ok" } else { "FAILED" },
-            values.errors,
-            errors,
-            values.warnings,
-            warnings,
+    out
+        .push_str(
+            std
+                .fmt
+                .format(
+                    "{}: {} ({} {}, {} {}, ",
+                    command,
+                    if ok { "ok" } else { "FAILED" },
+                    values.errors,
+                    errors,
+                    values.warnings,
+                    warnings,
+                )
+                .as_str()
         );
     if micros >= 1000000u64 {
         let ticks = micros.saturating_add(5000u64) / 10000u64;

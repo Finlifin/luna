@@ -9,9 +9,9 @@ use luna_pool.{ConstructorView, RawTermTag, SemanticPool, TermId, TypeRef, data_
 use ptc.{
     Assertion,
     FormulaAssumption,
-    PtcSolver,
     PtcOutcome,
     PtcProp,
+    PtcSolver,
     PtcUnknownReason,
 }
 use ptc_integer.{BvLeItem, BvWidthEqItem, IntCmpItem, IntCongItem, IntConstraints, check_integer_and_bitvec}
@@ -293,13 +293,14 @@ impl TheoryGraph {
         let tag_b = view_b.tag;
         return .consistent while not constructor(tag_a) or not constructor(tag_b);
         return .conflict while tag_a != tag_b;
-        return .consistent while tag_a == RawTermTag.error_qualified or tag_a == RawTermTag.effect_qualified;
+        return .consistent while tag_a == RawTermTag.error_qualified
+            or tag_a == RawTermTag.effect_qualified;
         let na = view_a.len;
         let nb = view_b.len;
         return .conflict while na != nb;
         if na == 0usize {
             return if pool.data_of(ta.core) == pool.data_of(tb.core) { .consistent } else { .conflict }
-                while not data_is_term(tag_a);
+            while not data_is_term(tag_a);
             let ca = TermId.from_raw(pool.data_of(ta.core)).unwrap();
             let cb = TermId.from_raw(pool.data_of(tb.core)).unwrap();
             let ia = self.node_ids.get(TypeRef.with_env(ca, ta.env)).unwrap();
@@ -381,9 +382,7 @@ fn check_signed_literals(
     lits: Slice<SignedLit>,
     solver: *PtcSolver<.A = A, .allocator = alloc>,
     fuel: u32,
-) -> SatResult
-where A :- Allocator, quote alloc: lift *A
-{
+) -> SatResult where A :- Allocator, quote alloc: lift *A {
     var g = TheoryGraph.new(fuel);
     var int_c = IntConstraints.new();
     var row_c = RowConstraints.new();
@@ -545,7 +544,10 @@ where A :- Allocator, quote alloc: lift *A
                     }
                     pred_args.push(ia);
                 }
-                preds.push(PredEntry { decl: decl, args_start: start, args_len: r.len_usize(), truth: truth });
+                preds
+                    .push(
+                        PredEntry { decl: decl, args_start: start, args_len: r.len_usize(), truth: truth },
+                    );
             },
             .has_kind(term, kind) => {
                 let it? = g.ref.intern_term(pool, term) else {
@@ -601,7 +603,9 @@ where A :- Allocator, quote alloc: lift *A
                 let ir? = g.ref.intern_term(pool, right) else {
                     return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
-                int_c.bv_les.push(BvLeItem { width: width, signed: false, left: il, right: ir, truth: truth });
+                int_c
+                    .bv_les
+                    .push(BvLeItem { width: width, signed: false, left: il, right: ir, truth: truth });
             },
             .bv_signed_le { left, right, width } => {
                 let il? = g.ref.intern_term(pool, left) else {
@@ -610,7 +614,9 @@ where A :- Allocator, quote alloc: lift *A
                 let ir? = g.ref.intern_term(pool, right) else {
                     return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
-                int_c.bv_les.push(BvLeItem { width: width, signed: true, left: il, right: ir, truth: truth });
+                int_c
+                    .bv_les
+                    .push(BvLeItem { width: width, signed: true, left: il, right: ir, truth: truth });
             },
             .error_row_subset(left, right) => {
                 let il? = g.ref.intern_term(pool, left) else {
@@ -717,7 +723,16 @@ where A :- Allocator, quote alloc: lift *A
             for pj in 0usize..preds.len() {
                 let b = preds.get(pj).unwrap();
                 continue while b.truth or a.decl != b.decl;
-                if same_pred_args(g.ref, pred_args.as_slice(), a.args_start, a.args_len, b.args_start, b.args_len) {
+                if
+                    same_pred_args(
+                        g.ref,
+                        pred_args.as_slice(),
+                        a.args_start,
+                        a.args_len,
+                        b.args_start,
+                        b.args_len,
+                    )
+                {
                     return SatResult { status: .conflict, fuel: g.fuel };
                 }
             }
@@ -779,7 +794,6 @@ where A :- Allocator, quote alloc: lift *A
 }
 
 -- ── Boolean Formula Tableau / DPLL Satisfiability ────────────────────────────
-
 struct SignedFormula {
     id: u32,
     truth: bool,
@@ -801,11 +815,10 @@ fn check_formula_sat_rec(
     solver: *PtcSolver<.A = A, .allocator = alloc>,
     fuel_in: u32,
     depth: usize,
-) -> SatResult
-where A :- Allocator, quote alloc: lift *A
-{
+) -> SatResult where A :- Allocator, quote alloc: lift *A {
     var fuel = fuel_in;
-    return SatResult { status: .unknown(.budget_exhausted), fuel: 0u32 } while depth >= 16usize or fuel == 0u32;
+    return SatResult { status: .unknown(.budget_exhausted), fuel: 0u32 } while depth >= 16usize
+        or fuel == 0u32;
     let saved_lits = lits.len();
     var work = Vec<SignedFormula>.new();
     for i in 0usize..pending_in.len() {
@@ -874,12 +887,13 @@ where A :- Allocator, quote alloc: lift *A
     }
 
     -- 2. Check theory consistency of the current literal conjunction immediately.
-    let base_status = check_signed_literals(
-        pool,
-        lits.as_slice(),
-        solver,
-        fuel,
-    );
+    let base_status =
+        check_signed_literals(
+            pool,
+            lits.as_slice(),
+            solver,
+            fuel,
+        );
     if base_status.status != .consistent {
         lits.truncate(saved_lits);
         return base_status;
@@ -932,14 +946,15 @@ where A :- Allocator, quote alloc: lift *A
         for ti in 0usize..tail.len() {
             next_pending.push(tail.get(ti).unwrap());
         }
-        let branch_res = check_formula_sat_rec(
-            pool,
-            next_pending.as_slice(),
-            lits,
-            solver,
-            fuel,
-            depth + 1usize,
-        );
+        let branch_res =
+            check_formula_sat_rec(
+                pool,
+                next_pending.as_slice(),
+                lits,
+                solver,
+                fuel,
+                depth + 1usize,
+            );
         fuel = branch_res.fuel;
         branch_res.status match {
             .consistent => {
@@ -970,9 +985,7 @@ fn prove_theory_prop(
     solver: *PtcSolver<.A = A, .allocator = alloc>,
     prop: PtcProp,
     fuel_in: u32,
-) -> PtcOutcome
-where A :- Allocator, quote alloc: lift *A
-{
+) -> PtcOutcome where A :- Allocator, quote alloc: lift *A {
     return .unknown(.unsupported_fragment) while prop matches .unsupported_fragment;
     let p? = pool else { return .unknown(.unsupported_fragment); }
     var fuel = fuel_in;
@@ -992,14 +1005,15 @@ where A :- Allocator, quote alloc: lift *A
     }
 
     -- 1. Check if active context alone is inconsistent.
-    let ctx_res = check_formula_sat_rec(
-        p,
-        base_formulas.as_slice(),
-        base_lits.ref,
-        solver,
-        fuel,
-        0usize,
-    );
+    let ctx_res =
+        check_formula_sat_rec(
+            p,
+            base_formulas.as_slice(),
+            base_lits.ref,
+            solver,
+            fuel,
+            0usize,
+        );
     fuel = ctx_res.fuel;
     ctx_res.status match {
         .conflict => return .refuted(0u32),
@@ -1010,14 +1024,15 @@ where A :- Allocator, quote alloc: lift *A
 
     -- 2. Refutation test for validity: `context ∧ ¬prop` UNSAT => `proved`!
     base_lits.push(SignedLit { prop: prop, truth: false });
-    let neg_res = check_formula_sat_rec(
-        p,
-        base_formulas.as_slice(),
-        base_lits.ref,
-        solver,
-        fuel,
-        0usize,
-    );
+    let neg_res =
+        check_formula_sat_rec(
+            p,
+            base_formulas.as_slice(),
+            base_lits.ref,
+            solver,
+            fuel,
+            0usize,
+        );
     fuel = neg_res.fuel;
     let _ = base_lits.pop();
     neg_res.status match {
@@ -1029,14 +1044,15 @@ where A :- Allocator, quote alloc: lift *A
 
     -- 3. Refutation test for refutability: `context ∧ prop` UNSAT => `refuted`!
     base_lits.push(SignedLit { prop: prop, truth: true });
-    let pos_res = check_formula_sat_rec(
-        p,
-        base_formulas.as_slice(),
-        base_lits.ref,
-        solver,
-        fuel,
-        0usize,
-    );
+    let pos_res =
+        check_formula_sat_rec(
+            p,
+            base_formulas.as_slice(),
+            base_lits.ref,
+            solver,
+            fuel,
+            0usize,
+        );
     let _ = base_lits.pop();
     pos_res.status match {
         .conflict => return .refuted(0u32),
@@ -1067,9 +1083,7 @@ fn prove_formula_in(
     solver: *PtcSolver<.A = A, .allocator = alloc>,
     formula_id: u32,
     fuel_in: u32,
-) -> PtcOutcome
-where A :- Allocator, quote alloc: lift *A
-{
+) -> PtcOutcome where A :- Allocator, quote alloc: lift *A {
     let p? = pool else { return .unknown(.unsupported_fragment); }
     var fuel = fuel_in;
     return .unknown(.budget_exhausted) while fuel == 0u32;
@@ -1087,14 +1101,15 @@ where A :- Allocator, quote alloc: lift *A
         base_formulas.push(SignedFormula { id: fa.formula, truth: true });
     }
 
-    let ctx_res = check_formula_sat_rec(
-        p,
-        base_formulas.as_slice(),
-        base_lits.ref,
-        solver,
-        fuel,
-        0usize,
-    );
+    let ctx_res =
+        check_formula_sat_rec(
+            p,
+            base_formulas.as_slice(),
+            base_lits.ref,
+            solver,
+            fuel,
+            0usize,
+        );
     fuel = ctx_res.fuel;
     ctx_res.status match {
         .conflict => return .refuted(0u32),
@@ -1104,14 +1119,15 @@ where A :- Allocator, quote alloc: lift *A
     }
 
     base_formulas.push(SignedFormula { id: formula_id, truth: false });
-    let neg_res = check_formula_sat_rec(
-        p,
-        base_formulas.as_slice(),
-        base_lits.ref,
-        solver,
-        fuel,
-        0usize,
-    );
+    let neg_res =
+        check_formula_sat_rec(
+            p,
+            base_formulas.as_slice(),
+            base_lits.ref,
+            solver,
+            fuel,
+            0usize,
+        );
     fuel = neg_res.fuel;
     let _ = base_formulas.pop();
     neg_res.status match {
@@ -1122,14 +1138,15 @@ where A :- Allocator, quote alloc: lift *A
     }
 
     base_formulas.push(SignedFormula { id: formula_id, truth: true });
-    let pos_res = check_formula_sat_rec(
-        p,
-        base_formulas.as_slice(),
-        base_lits.ref,
-        solver,
-        fuel,
-        0usize,
-    );
+    let pos_res =
+        check_formula_sat_rec(
+            p,
+            base_formulas.as_slice(),
+            base_lits.ref,
+            solver,
+            fuel,
+            0usize,
+        );
     let _ = base_formulas.pop();
     pos_res.status match {
         .conflict => return .refuted(0u32),
@@ -1149,9 +1166,7 @@ fn is_satisfiable_in(
     solver: *PtcSolver<.A = A, .allocator = alloc>,
     formula_id: u32,
     fuel_in: u32,
-) -> PtcOutcome
-where A :- Allocator, quote alloc: lift *A
-{
+) -> PtcOutcome where A :- Allocator, quote alloc: lift *A {
     let p? = pool else { return .unknown(.unsupported_fragment); }
     return .unknown(.budget_exhausted) while fuel_in == 0u32;
 
@@ -1168,14 +1183,15 @@ where A :- Allocator, quote alloc: lift *A
         base_formulas.push(SignedFormula { id: fa.formula, truth: true });
     }
     base_formulas.push(SignedFormula { id: formula_id, truth: true });
-    let res = check_formula_sat_rec(
-        p,
-        base_formulas.as_slice(),
-        base_lits.ref,
-        solver,
-        fuel_in,
-        0usize,
-    );
+    let res =
+        check_formula_sat_rec(
+            p,
+            base_formulas.as_slice(),
+            base_lits.ref,
+            solver,
+            fuel_in,
+            0usize,
+        );
     res.status match {
         .consistent => .proved(0u32),
         .conflict => .refuted(0u32),

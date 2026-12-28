@@ -576,6 +576,13 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        verification.modify(graph, reg_nodes, vals, seed_store_pos)
+            and verification.read(alloc)
+            and std.mem.realloc_effect(tree, tree.storage_view(), alloc)
+            and std.mem.realloc_effect(absorbed_loads, absorbed_loads.storage_view(), alloc)
+            and std.mem.realloc_effect(absorbed_alu, absorbed_alu.storage_view(), alloc)
+            and std.mem.realloc_effect(load_metas, load_metas.storage_view(), alloc),
 {
     return null while depth > max_depth or vals.len() < 2usize;
     let lane_bits = elem_bytes * 8u32;
@@ -583,7 +590,10 @@ where
     -- 1. 全路等值广播 `splat`
     if match_all_splat(graph, vals.as_slice()) is (sv, cimm)? do {
         let ty = if not sv.is_region_arg() {
-            FlowNodeId.from_index(sv.slot_index()).and_then(|n| graph.result_ty_of(n))
+            FlowNodeId.from_index(sv.slot_index()) match {
+                n? => graph.result_ty_of(n),
+                null => null,
+            }
         } else {
             null
         }
@@ -1194,11 +1204,8 @@ where
         let mid_is_write =
             hot.op.code() == FlowOpKind.mem_store.code()
                 or (hot.op.code() == FlowOpKind.simd_mem.code()
-                    and graph
-                        .packet_aux(mid_pkt, 0usize)
-                        .and_then(|m| SimdMemMode.decode(m))
-                        .map(|m| m.is_store())
-                        .unwrap_or(true));
+                    and graph.packet_aux(mid_pkt, 0usize).and_then(|m|
+                SimdMemMode.decode(m)).map(|m| m.is_store()).unwrap_or(true));
 
         -- First try fast HO-DOSL state-chain disjointness; fall back to structural
         -- root / disjoint-offset separation (`ho_dosl.mem_accesses_separated`).
@@ -1288,6 +1295,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes graph.mutate_outcomes(alloc) and verification.read(alloc) and verification.modify(report),
 {
     let reg_nodes = try_collect_region_node_ids(graph, region)!;
     return false while reg_nodes.len() < 2usize;
@@ -1653,7 +1661,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes graph.mutate_outcomes(alloc),
+    outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
     var report = SlpReport.EMPTY;
     report.regions_scanned = 1u32;
@@ -1702,7 +1710,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes graph.mutate_outcomes(alloc),
+    outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_slp_vectorize_region(graph, region, .config = config))
 }
@@ -1716,7 +1724,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes graph.mutate_outcomes(alloc),
+    outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
     var total = SlpReport.EMPTY;
     let init_regs = graph.region_count();
@@ -1742,7 +1750,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes graph.mutate_outcomes(alloc),
+    outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_slp_vectorize_graph(graph, .config = config))
 }

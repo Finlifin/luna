@@ -1,0 +1,203 @@
+{-
+    Shared roots for sparse driver snapshots and atomic CGU fingerprints.
+    Traverse pool edges iteratively. Reachable declaration metadata may
+    introduce more terms and recursive nominal fields can form cycles.
+-}
+use luna_base.DeclId;
+use luna_pool.{SemanticPool, TermId}
+use std.collections.HashMap;
+use std.prelude.*;
+use unit.{IirInstId, IirUnit}
+use views.IirInstView;
+
+pub struct CodegenReach {
+    pub pending: Vec<DeclId> = Vec<DeclId>.new(),
+    indexed: bool = false,
+    terms: HashMap<TermId, bool> = HashMap<TermId, bool>.new(),
+    stack: Vec<TermId> = Vec<TermId>.new(),
+    subjects: Vec<TermId> = Vec<TermId>.new(),
+    sites: Vec<IirInstId> = Vec<IirInstId>.new(),
+}
+
+impl CodegenReach {
+    pub fn new() -> Self = Self {}
+
+    pub spec fn term_view(*self) -> MemoryView =
+        union_view(
+            self.terms.buffer(),
+            self.stack.storage_view(),
+            self.pending.buffer(),
+            self.subjects.buffer(),
+        );
+
+    pub fn term(*self, pool: *SemanticPool, root: TermId)
+    where
+        outcomes
+            read(pool)
+                and modify(self)
+                and kill(self.term_view())
+                and heap_effect()
+                and read(.external)
+                and write(.external),
+    {
+        return while self.terms.contains_key(root);
+        self.stack.push(root);
+        while self.stack.pop() is id? do {
+            continue while self.terms.insert(id, true).is_some();
+            if self.indexed.* {
+                self.subjects.push(id);
+            }
+            continue while id.is_preinterned() or not pool.contains(id);
+            let tag = pool.tag_of(id);
+            let raw = pool.data_of(id);
+            if luna_pool.data_is_decl(tag) or tag.is_runtime_global() {
+                if DeclId.new(raw) is decl? do {
+                    self.pending.push(decl);
+                }
+            } else if luna_pool.data_is_term(tag) {
+                if TermId.from_raw(raw) is child? do {
+                    self.stack.push(child);
+                }
+            }
+            let n = pool.extra_slice(id).len_usize();
+            for i in 0usize..n {
+                let word? = pool.extra_word(id, i) else { continue; }
+                if pool.extra_is_decl(id, i) {
+                    if DeclId.new(word) is decl? do {
+                        self.pending.push(decl);
+                    }
+                } else if pool.extra_is_term(id, i) {
+                    if TermId.from_raw(word) is child? do {
+                        self.stack.push(child);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn method(*self, pool: *SemanticPool, row: *pipeline.CodegenMethod)
+    where
+        outcomes
+            read(pool, row)
+                and modify(self)
+                and kill(self.term_view())
+                and heap_effect()
+                and read(.external)
+                and write(.external),
+    {
+        self.term(pool, row.subject.*);
+        self.term(pool, row.interface_type.*);
+        self.pending.push(row.impl_decl.*);
+        self.pending.push(row.iface.*);
+        row.body.* match {
+            .invoke { member, target, signature } => {
+                self.term(pool, signature);
+                self.pending.push(target.decl);
+                self.pending.push(member);
+            },
+            .destructor => {
+                for i in 0usize..row.steps.len() {
+                    let step = row.steps.get(i).unwrap();
+                    self.term(pool, step.ty);
+                    if step.target is target? do {
+                        self.pending.push(target.decl);
+                    }
+                }
+            },
+        }
+    }
+
+    pub fn unit(*self, pool: *SemanticPool, u: *IirUnit)
+    where
+        outcomes
+            read(pool, u)
+                and modify(self)
+                and kill(self.term_view(), self.sites.buffer())
+                and heap_effect()
+                and read(.external)
+                and write(.external),
+    {
+        self.pending.push(u.key.decl.*);
+        self.term(pool, u.return_ty.*.term());
+        for i in 0usize..u.params.len() {
+            self.term(pool, u.params[i].ty.*.term());
+        }
+        for i in 0usize..u.env_params.len() {
+            self.term(pool, u.env_params[i].ty.*);
+        }
+        for i in 0usize..u.locals.len() {
+            self.term(pool, u.locals[i].core.*);
+        }
+        for i in 0usize..u.nominals.len() {
+            self.term(pool, u.nominals[i].*);
+        }
+        for i in 0usize..u.callees.len() {
+            self.pending.push(u.callees[i].decl.*);
+        }
+        self.pending.extend_from_slice(u.statics.as_slice());
+        for i in 0usize..u.deliveries.len() {
+            let item = u.deliveries.get(i).unwrap();
+            if item.source is .from_global_static(storage) or .from_global_val(storage) do {
+                if DeclId.new(storage.raw_u32()) is decl? do {
+                    self.pending.push(decl);
+                }
+            }
+        }
+        for i in 0usize..u.instance_drops.len() {
+            self.pending.push(u.instance_drops[i].method.*);
+            self.term(pool, u.instance_drops[i].subject.core.*);
+        }
+        for i in 0usize..u.drop_types.len() {
+            self.term(pool, u.drop_types[i].core.*);
+        }
+        for i in 0usize..u.switch_tag_calls.len() {
+            let call = u.switch_tag_calls[i].*;
+            self.pending.push(call.method);
+            self.pending.push(call.iface);
+            self.term(pool, call.subject.core);
+            self.term(pool, call.tag_term);
+        }
+        for i in 0usize..u.pattern_count() {
+            let pat = luna_body_ir.PatId.from_index(i).unwrap();
+            continue while u.pattern_op(pat) != luna_body_ir.RawPatOp.lit_term;
+            let raw = u.pattern_data(pat).unwrap();
+            if TermId.from_raw(raw'bitvec[0..32].as(u32)) is term? do {
+                self.term(pool, term);
+            }
+        }
+        for i in 0usize..u.inst_count() {
+            let id = IirInstId.from_index(i).unwrap();
+            self.term(pool, u.ty_of(id).unwrap().term());
+            let view = IirInstView<.unit = u> { id: id }
+            view match {
+                .lit_term(term) => self.term(pool, term),
+                .static_addr(decl) or .fn_ref(decl) => self.pending.push(decl),
+                .const_addr(addr) => self.pending.push(addr.decl),
+                .call_direct(call) => self.pending.push(call.target),
+                .intrinsic(call) => {
+                    self.pending.push(call.target);
+                    if self.indexed.* {
+                        self.sites.push(id);
+                    }
+                },
+                .dyn_cast(cast) => {
+                    self.pending.push(cast.iface);
+                    self.pending.push(cast.selected);
+                    self.term(pool, cast.subject.core);
+                    if self.indexed.* {
+                        self.sites.push(id);
+                    }
+                },
+                .dyn_call(call) => {
+                    self.pending.push(call.iface);
+                    self.pending.push(call.member);
+                },
+                .record_value(m)
+                or .variant_unit(m)
+                or .variant_value(m)
+                or .union_init(m) => self.pending.push(m.decl),
+                _ => {},
+            }
+        }
+    }
+}

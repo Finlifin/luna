@@ -3,20 +3,92 @@ use isa.IsaFeatureMask;
 use isel.X86MachOp;
 use luna_base.SymId;
 use luna_mach_ir.{
-    EditMove, MachBlockId, MachFunc, MachInstFlags, MachInstId, MachOperand,
-    PReg, PhysLoc, RegTargetConfig, SpillSlotDesc, VReg,
+    EditMove,
+    MachBlockId,
+    MachFunc,
+    MachInstFlags,
+    MachInstId,
+    MachOperand,
+    PReg,
+    PhysLoc,
+    RegTargetConfig,
+    SpillSlotDesc,
+    VReg,
 }
 use luna_pipeline.HydrateGroupId;
 use std.prelude.*;
 use tests.{assert_bytes_eq, make_test_cgu_key}
 
+test drop_anchor_defines_the_address_of_the_reserved_cleanup_node {
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block().unwrap();
+    let slot =
+        f
+            .add_spill_slot(
+                SpillSlotDesc {
+                    size_bytes: 32u32,
+                    align_bytes: 8u32,
+                    kind: .osdc_drop_node,
+                }
+            )
+            .unwrap();
+    let node = f.new_vreg(.gpr64).unwrap();
+    f.assign_vreg(node, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+    var flags = MachInstFlags.empty();
+    flags.has_side_effect = true;
+    let anchor_inst =
+        f
+            .push_inst(
+                X86MachOp.osdc_drop_anchor.code(),
+                [
+                    MachOperand.def_reg(node, .gpr64),
+                    MachOperand.slot_ref(slot, .gpr64),
+                ].as_slice(),
+                .flags = flags
+            )
+            .unwrap();
+    flags = MachInstFlags.empty();
+    flags.is_terminator = true;
+    let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = flags).unwrap();
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f.set_block_contents(entry, [anchor_inst, ret].as_slice(), regs, blocks, blocks, regs).unwrap();
+    let out =
+        emit_mach_func_x86(
+            f.ref,
+            EmitMachConfig {
+                key: make_test_cgu_key(),
+                hydrate_group: HydrateGroupId.primary,
+                target: RegTargetConfig.x86_64_flurry_fast(),
+                features: IsaFeatureMask.x86_64_v3(),
+            }
+        )
+            .unwrap();
+    let head = out.product.header.bb_layout.get(entry.index()).unwrap();
+    let .native_sections { sections, ... } = out.product.payload.ref else {
+        std.panic.panic("expected native code");
+    }
+    let bytes = sections[0usize].bytes.as_slice();
+    let p = head.rel_offset.as(usize);
+    -- lea rax, [rbp-32]. The very next store through rax publishes
+    -- the cleanup chain, so a frame reservation on its own is insufficient.
+    assert_bytes_eq(bytes.slice(p, p + 4usize).unwrap(), [0x48u8, 0x8Du8, 0x45u8, 0xE0u8].as_slice());
+}
+
 test fixed_frame_addresses_include_saved_register_pushes_and_reject_stack_changes {
     for mode in 0usize..3usize {
         var f = MachFunc.new(SymId.empty);
         let entry = f.add_block().unwrap();
-        let home = f.add_spill_slot(SpillSlotDesc {
-            size_bytes: 248u32, align_bytes: 8u32, kind: .spill,
-        }).unwrap();
+        let home =
+            f
+                .add_spill_slot(
+                    SpillSlotDesc {
+                        size_bytes: 248u32,
+                        align_bytes: 8u32,
+                        kind: .spill,
+                    }
+                )
+                .unwrap();
         let rbx = PhysLoc.from_reg(PReg.gp(3u8).unwrap());
         let a = f.new_vreg(.gpr64).unwrap();
         let b = f.new_vreg(.gpr64).unwrap();
@@ -24,28 +96,71 @@ test fixed_frame_addresses_include_saved_register_pushes_and_reject_stack_change
         f.assign_vreg(b, rbx).unwrap();
         var body = Vec<MachInstId>.new();
         if mode == 1usize {
-            body.push(f.push_inst(X86MachOp.sub_rsp_imm32.code(),
-                [MachOperand.imm_i32(16i32)].as_slice()).unwrap());
+            body
+                .push(
+                    f
+                        .push_inst(X86MachOp.sub_rsp_imm32.code(), [MachOperand.imm_i32(16i32)].as_slice())
+                        .unwrap(),
+                );
         }
         if mode == 2usize {
-            body.push(f.push_inst(X86MachOp.nop.code(), [
-                MachOperand.clobber(PReg.gp(4u8).unwrap(), .gpr64),
-            ].as_slice()).unwrap());
+            body
+                .push(
+                    f
+                        .push_inst(
+                            X86MachOp.nop.code(),
+                            [
+                                MachOperand.clobber(PReg.gp(4u8).unwrap(), .gpr64),
+                            ].as_slice()
+                        )
+                        .unwrap()
+                );
         }
-        f.try_record_edit(EditMove {
-            block: entry, pos_in_block: body.len().as(u32), before_inst: true,
-            src: PhysLoc.from_reg(PReg.gp(0u8).unwrap()),
-            dst: PhysLoc.from_stack(home.raw_u32()).unwrap(), reg_class: .gpr64,
-        }).unwrap();
-        body.push(f.push_inst(X86MachOp.lea_disp.code(), [
-            MachOperand.def_reg(a, .gpr64), MachOperand.slot_ref(home, .gpr64), MachOperand.imm_i32(127i32),
-        ].as_slice()).unwrap());
-        body.push(f.push_inst(X86MachOp.lea_disp.code(), [
-            MachOperand.def_reg(b, .gpr64), MachOperand.slot_ref(home, .gpr64), MachOperand.imm_i32(128i32),
-        ].as_slice()).unwrap());
+        f
+            .try_record_edit(
+                EditMove {
+                    block: entry,
+                    pos_in_block: body.len().as(u32),
+                    before_inst: true,
+                    src: PhysLoc.from_reg(PReg.gp(0u8).unwrap()),
+                    dst: PhysLoc.from_stack(home.raw_u32()).unwrap(),
+                    reg_class: .gpr64,
+                }
+            )
+            .unwrap();
+        body
+            .push(
+                f
+                    .push_inst(
+                        X86MachOp.lea_disp.code(),
+                        [
+                            MachOperand.def_reg(a, .gpr64),
+                            MachOperand.slot_ref(home, .gpr64),
+                            MachOperand.imm_i32(127i32),
+                        ].as_slice()
+                    )
+                    .unwrap()
+            );
+        body
+            .push(
+                f
+                    .push_inst(
+                        X86MachOp.lea_disp.code(),
+                        [
+                            MachOperand.def_reg(b, .gpr64),
+                            MachOperand.slot_ref(home, .gpr64),
+                            MachOperand.imm_i32(128i32),
+                        ].as_slice()
+                    )
+                    .unwrap()
+            );
         if mode == 1usize {
-            body.push(f.push_inst(X86MachOp.add_rsp_imm32.code(),
-                [MachOperand.imm_i32(16i32)].as_slice()).unwrap());
+            body
+                .push(
+                    f
+                        .push_inst(X86MachOp.add_rsp_imm32.code(), [MachOperand.imm_i32(16i32)].as_slice())
+                        .unwrap(),
+                );
         }
         var term = MachInstFlags.empty();
         term.is_terminator = true;
@@ -53,12 +168,17 @@ test fixed_frame_addresses_include_saved_register_pushes_and_reject_stack_change
         let regs = Slice<VReg>.empty();
         let blocks = Slice<MachBlockId>.empty();
         f.set_block_contents(entry, body.as_slice(), regs, blocks, blocks, regs).unwrap();
-        let out = emit_mach_func_x86(f.ref, EmitMachConfig {
-            key: make_test_cgu_key(),
-            hydrate_group: HydrateGroupId.primary,
-            target: RegTargetConfig.x86_64_flurry_fast(),
-            features: IsaFeatureMask.x86_64_v3(),
-        }).unwrap();
+        let out =
+            emit_mach_func_x86(
+                f.ref,
+                EmitMachConfig {
+                    key: make_test_cgu_key(),
+                    hydrate_group: HydrateGroupId.primary,
+                    target: RegTargetConfig.x86_64_flurry_fast(),
+                    features: IsaFeatureMask.x86_64_v3(),
+                }
+            )
+                .unwrap();
         std.panic.assert_eq(f.spill_slots[0usize].rbp_offset.*, -256i32);
         let head = out.product.header.bb_layout.get(entry.index()).unwrap();
         let .native_sections { sections, ... } = out.product.payload.ref else {
@@ -68,18 +188,125 @@ test fixed_frame_addresses_include_saved_register_pushes_and_reject_stack_change
         let pos = head.rel_offset.as(usize);
         if mode == 0usize {
             -- [rsp], [rsp + 127] and the shorter [rbp - 128].
-            assert_bytes_eq(bytes.slice(pos, pos + 13usize).unwrap(), [
-                0x48u8, 0x89u8, 0x04u8, 0x24u8,
-                0x48u8, 0x8Du8, 0x5Cu8, 0x24u8, 0x7Fu8,
-                0x48u8, 0x8Du8, 0x5Du8, 0x80u8,
-            ].as_slice());
+            assert_bytes_eq(
+                bytes.slice(pos, pos + 13usize).unwrap(),
+                [
+                    0x48u8,
+                    0x89u8,
+                    0x04u8,
+                    0x24u8,
+                    0x48u8,
+                    0x8Du8,
+                    0x5Cu8,
+                    0x24u8,
+                    0x7Fu8,
+                    0x48u8,
+                    0x8Du8,
+                    0x5Du8,
+                    0x80u8,
+                ].as_slice()
+            );
         } else {
             let start = if mode == 1usize { pos + 4usize } else { pos }
-            assert_bytes_eq(bytes.slice(start, start + 18usize).unwrap(), [
-                0x48u8, 0x89u8, 0x85u8, 0u8, 0xFFu8, 0xFFu8, 0xFFu8,
-                0x48u8, 0x8Du8, 0x9Du8, 0x7Fu8, 0xFFu8, 0xFFu8, 0xFFu8,
-                0x48u8, 0x8Du8, 0x5Du8, 0x80u8,
-            ].as_slice());
+            assert_bytes_eq(
+                bytes.slice(start, start + 18usize).unwrap(),
+                [
+                    0x48u8,
+                    0x89u8,
+                    0x85u8,
+                    0u8,
+                    0xFFu8,
+                    0xFFu8,
+                    0xFFu8,
+                    0x48u8,
+                    0x8Du8,
+                    0x9Du8,
+                    0x7Fu8,
+                    0xFFu8,
+                    0xFFu8,
+                    0xFFu8,
+                    0x48u8,
+                    0x8Du8,
+                    0x5Du8,
+                    0x80u8,
+                ].as_slice()
+            );
         }
     }
+}
+
+test realigned_frame_loads_the_first_stack_argument_from_the_original_frame {
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block().unwrap();
+    let _ =
+        f
+            .add_spill_slot(
+                SpillSlotDesc {
+                    size_bytes: 17u32,
+                    align_bytes: 64u32,
+                    kind: .local_var,
+                }
+            )
+            .unwrap();
+    let a = f.new_vreg(.gpr64).unwrap();
+    f.assign_vreg(a, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+    let load =
+        f
+            .push_inst(
+                X86MachOp.load_stack_arg.code(),
+                [
+                    MachOperand.def_reg(a, .gpr64),
+                    MachOperand.imm_i32(0i32),
+                ].as_slice()
+            )
+            .unwrap();
+    var flags = MachInstFlags.empty();
+    flags.is_terminator = true;
+    let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = flags).unwrap();
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f.set_block_contents(entry, [load, ret].as_slice(), regs, blocks, blocks, regs).unwrap();
+    let out =
+        emit_mach_func_x86(
+            f.ref,
+            EmitMachConfig {
+                key: make_test_cgu_key(),
+                hydrate_group: HydrateGroupId.primary,
+                target: RegTargetConfig.x86_64_flurry_fast(),
+                features: IsaFeatureMask.x86_64_v3(),
+            }
+        )
+            .unwrap();
+    let head = out.product.header.bb_layout.get(entry.index()).unwrap();
+    let .native_sections { sections, ... } = out.product.payload.ref else {
+        std.panic.panic("expected native code");
+    }
+    let bytes = sections[0usize].bytes.as_slice();
+    let p = head.rel_offset.as(usize);
+    -- The two loads recover the original frame, then fetch the stack argument.
+    assert_bytes_eq(
+        bytes.slice(p, p + 8usize).unwrap(),
+        [
+            0x48u8,
+            0x8Bu8,
+            0x45u8,
+            0x10u8,
+            0x48u8,
+            0x8Bu8,
+            0x40u8,
+            0x10u8,
+        ].as_slice()
+    );
+    -- mov rsp, [rbp+16]; pop rbp; ret
+    assert_bytes_eq(
+        bytes.slice(p + 11usize, p + 17usize).unwrap(),
+        [
+            0x48u8,
+            0x8Bu8,
+            0x65u8,
+            0x10u8,
+            0x5Du8,
+            0xC3u8,
+        ].as_slice()
+    );
 }

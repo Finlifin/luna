@@ -376,18 +376,13 @@ impl ErasedVec<T> where T {
     }
 
     fn swap_remove(*self, idx: usize) -> T {
-        let cur_len = self.len.*;
-        let last = cur_len - 1usize;
-        let dst = self.at(idx);
-        let removed = unsafe { dst.read_ptr() }
+        let last = self.len.* - 1usize;
         if idx != last {
-            let src = self.at(last);
             unsafe {
-                dst.write_ptr(src.read_ptr());
+                builtin.mem.swap(self.at(idx), self.at(last));
             }
         }
-        self.len.* = last;
-        removed
+        self.pop().unwrap()
     }
 
     fn free_buf(*self, alloc_addr: usize, dealloc_fn: unsafe fn(usize, RawBlock)) {
@@ -2324,7 +2319,14 @@ where
         }
     }
 
-    pub fn block_on(*self, body: %c fn() -> #AsyncRuntimeOps R) -> &body()'call_view R where R, c: Type.vars.Closure {
+    -- Spawning links stable task slots to their ancestor handlers. The
+    -- links stay within this arena, independently of the caller's views.
+    pub fn block_on(*self, body: %c fn() -> #AsyncRuntimeOps R) -> &body()'call_view R
+    where
+        R,
+        c: Type.vars.Closure,
+        outcomes modify(self) and connect(self.state, self.state) and io_effect() and body()'call_outcomes,
+    {
         let state = self.state_ptr();
         let pool_nn = self.pool.* match {
             p? => p,
@@ -2589,7 +2591,14 @@ where
         }
     }
 
-    pub fn block_on(*self, body: %c fn() -> #AsyncRuntimeOps R) -> &body()'call_view R where R, c: Type.vars.Closure {
+    -- Spawning links stable task slots to their ancestor handlers. The
+    -- links stay within this arena, independently of the caller's views.
+    pub fn block_on(*self, body: %c fn() -> #AsyncRuntimeOps R) -> &body()'call_view R
+    where
+        R,
+        c: Type.vars.Closure,
+        outcomes modify(self) and connect(self.state, self.state) and io_effect() and body()'call_outcomes,
+    {
         let state = self.state_ptr();
         let rp_nn = self.root_pool.* match {
             p? => p,
@@ -2667,4 +2676,55 @@ where
             null => {},
         }
     }
+}
+
+test cached_stack_reuse_selects_non_tail_without_losing_smaller_slots {
+    let addr = unsafe { ptr_addr(DefaultAllocator.default) }
+    var pool = CustomStackPool.new(
+        1024usize,
+        false,
+        addr,
+        |ctx: usize, layout: Layout| -> !AllocErr RawBlock { erased_allocate<DefaultAllocator>(ctx, layout) },
+        |ctx: usize, block: RawBlock| -> void { unsafe { erased_deallocate<DefaultAllocator>(ctx, block); } },
+    );
+    let large = pool.acquire_stack(4096usize)! { _ => builtin.control.runtime_abort(), }
+    let small = pool.acquire_stack(1024usize)! { _ => builtin.control.runtime_abort(), }
+    let large_addr = large.base_addr();
+    let small_addr = small.base_addr();
+    unsafe {
+        pool.release_stack(large);
+        pool.release_stack(small);
+    }
+    let big_again = pool.acquire_stack(2048usize)! { _ => builtin.control.runtime_abort(), }
+    let small_again = pool.acquire_stack(1024usize)! { _ => builtin.control.runtime_abort(), }
+    std.panic.assert_eq(big_again.base_addr(), large_addr);
+    std.panic.assert_eq(small_again.base_addr(), small_addr);
+    unsafe {
+        pool.release_stack(big_again);
+        pool.release_stack(small_again);
+    }
+    std.panic.assert_eq(pool.active_slots(), 0usize);
+}
+
+test guarded_stack_cache_reuses_descriptors_and_retires_small_mappings {
+    var pool = GuardedStackPool.with_max_cached(65536usize, 1usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let small = pool.acquire_stack(65536usize)! { _ => builtin.control.runtime_abort(), }
+    unsafe { pool.release_stack(small); }
+    std.panic.assert_eq(pool.cached_slots(), 1usize);
+    let bigger = pool.acquire_stack(524288usize)! { _ => builtin.control.runtime_abort(), }
+    std.panic.assert(bigger.size_bytes() >= 524288usize);
+    std.panic.assert_eq(pool.cached_slots(), 0usize);
+    let base = bigger.base_addr();
+    unsafe { pool.release_stack(bigger); }
+    let reused = pool.acquire_stack(65536usize)! { _ => builtin.control.runtime_abort(), }
+    let extra = pool.acquire_stack(65536usize)! { _ => builtin.control.runtime_abort(), }
+    std.panic.assert_eq(reused.base_addr(), base);
+    unsafe {
+        pool.release_stack(reused);
+        pool.release_stack(extra);
+    }
+    std.panic.assert_eq(pool.cached_slots(), 1usize);
+    std.panic.assert_eq(pool.active_slots(), 0usize);
 }

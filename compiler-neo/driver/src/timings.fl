@@ -19,12 +19,12 @@ fn parse_env_flag(val: str) -> bool = not val.is_empty() and val != "0" and val 
 
 static VERIFY_ENV_CACHE: AtomicU32 = static_atomic_u32(0u32);
 
-fn enabled_flag(state: *AtomicU32, key: str) -> bool {
+fn enabled_flag(state: *AtomicU32, key: str, .fallback: bool = false) -> bool {
     let cached = state.load(AtomicOrdering.relaxed);
     return cached == 2u32 while cached != 0u32;
     let enabled = env_var(key) match {
         val! => parse_env_flag(val.as_str()),
-        error _ => false,
+        error _ => fallback,
     }
     state.store(enabled.select(2u32, 1u32), AtomicOrdering.relaxed);
     enabled
@@ -70,7 +70,11 @@ fn analysis_unit(
     let name = fc.strings.get(owner.name).unwrap_or("");
     eprintln(
         "[analysis] phase={} elapsed_us={} decl={} module={} name={}",
-        phase, elapsed, decl.raw_u32(), module, name,
+        phase,
+        elapsed,
+        decl.raw_u32(),
+        module,
+        name,
     )! {
         _ => {},
     }
@@ -82,7 +86,9 @@ fn opt_enabled() -> bool = enabled_flag(OPT_ENV_CACHE.ref, "LUNA_OPT_STATS");
 
 static VERIFY_RA_ENV_CACHE: AtomicU32 = static_atomic_u32(0u32);
 
-fn verify_ra_enabled() -> bool = enabled_flag(VERIFY_RA_ENV_CACHE.ref, "LUNA_VERIFY_RA");
+-- Scheduling and post-RA edits can invalidate an otherwise valid assignment.
+-- Check the final allocation unless the caller explicitly disables the gate.
+fn verify_ra_enabled() -> bool = enabled_flag(VERIFY_RA_ENV_CACHE.ref, "LUNA_VERIFY_RA", .fallback = true);
 
 -- Per-graph events remain local to the current compilation. The same
 -- declaration may have distinct instances and specialized producers.

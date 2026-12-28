@@ -1028,9 +1028,8 @@ where
                     if graph.region_row(then_rid) is trow? do {
                         for ai in 0usize..trow.args.len_usize() {
                             if
-                                graph
-                                    .extra_word(trow.args.start_usize() + ai)
-                                    .and_then(|w: u32| FlowValId.new(w)) is av? do
+                                graph.extra_word(trow.args.start_usize() + ai).and_then(|w: u32|
+                                    FlowValId.new(w)) is av? do
                             {
                                 if graph.packet_val_in(pkt, 1usize + ai) is iv? do {
                                     let il =
@@ -1077,9 +1076,8 @@ where
                     if graph.region_row(else_rid) is erow? do {
                         for ai in 0usize..erow.args.len_usize() {
                             if
-                                graph
-                                    .extra_word(erow.args.start_usize() + ai)
-                                    .and_then(|w: u32| FlowValId.new(w)) is av? do
+                                graph.extra_word(erow.args.start_usize() + ai).and_then(|w: u32|
+                                    FlowValId.new(w)) is av? do
                             {
                                 if graph.packet_val_in(pkt, 1usize + ai) is iv? do {
                                     let il =
@@ -1128,9 +1126,8 @@ where
                     if graph.region_row(then_rid) is trow? do {
                         if trow.results.len_usize() >= 1usize {
                             if
-                                graph
-                                    .extra_word(trow.results.start_usize())
-                                    .and_then(|w: u32| FlowValId.new(w)) is rv? do
+                                graph.extra_word(trow.results.start_usize()).and_then(|w: u32|
+                                    FlowValId.new(w)) is rv? do
                             {
                                 var pushed = false;
                                 if refine_opt is (is_then, var_v, cval, cty)? do {
@@ -1161,9 +1158,8 @@ where
                     if graph.region_row(else_rid) is erow? do {
                         if erow.results.len_usize() >= 1usize {
                             if
-                                graph
-                                    .extra_word(erow.results.start_usize())
-                                    .and_then(|w: u32| FlowValId.new(w)) is rv? do
+                                graph.extra_word(erow.results.start_usize()).and_then(|w: u32|
+                                    FlowValId.new(w)) is rv? do
                             {
                                 var pushed = false;
                                 if refine_opt is (is_then, var_v, cval, cty)? do {
@@ -1231,9 +1227,8 @@ where
                             let tag_i = graph.packet_aux(pkt, 2usize + 2usize * ci).unwrap_or(0u32);
                             if domain.case_word(tag_i).as(u64) == key {
                                 matched =
-                                    graph
-                                        .packet_aux(pkt, 3usize + 2usize * ci)
-                                        .and_then(|w: u32| FlowRegionId.new(w));
+                                    graph.packet_aux(pkt, 3usize + 2usize * ci).and_then(|w: u32|
+                                        FlowRegionId.new(w));
                                 break;
                             }
                         }
@@ -1248,9 +1243,8 @@ where
                     _ => {
                         for ci in 0usize..num_cases {
                             if
-                                graph
-                                    .packet_aux(pkt, 3usize + 2usize * ci)
-                                    .and_then(|w: u32| FlowRegionId.new(w)) is arid? do
+                                graph.packet_aux(pkt, 3usize + 2usize * ci).and_then(|w: u32|
+                                    FlowRegionId.new(w)) is arid? do
                             {
                                 exec_arms.try_push(arid)!;
                             }
@@ -1269,9 +1263,8 @@ where
                     if graph.region_row(arid) is arow? do {
                         for pi in 0usize..arow.args.len_usize() {
                             if
-                                graph
-                                    .extra_word(arow.args.start_usize() + pi)
-                                    .and_then(|w: u32| FlowValId.new(w)) is av? do
+                                graph.extra_word(arow.args.start_usize() + pi).and_then(|w: u32|
+                                    FlowValId.new(w)) is av? do
                             {
                                 if graph.packet_val_in(pkt, 1usize + pi) is iv? do {
                                     let il =
@@ -1306,9 +1299,8 @@ where
                         if graph.region_row(arid) is arow? do {
                             if arow.results.len_usize() >= 1usize {
                                 if
-                                    graph
-                                        .extra_word(arow.results.start_usize())
-                                        .and_then(|w: u32| FlowValId.new(w)) is rv? do
+                                    graph.extra_word(arow.results.start_usize()).and_then(|w: u32|
+                                        FlowValId.new(w)) is rv? do
                                 {
                                     let rl =
                                         phi_operand_lat(
@@ -1381,16 +1373,12 @@ where
                 -- 回边反馈汇入循环形参（若 next_v == arg_v 则视为自回边不破坏不变量！）
                 if brow.results.len_usize() >= 1usize + n_args {
                     for c in 0usize..n_args {
-                        let av? = graph
-                            .extra_word(brow.args.start_usize() + c)
-                            .and_then(|w: u32| FlowValId.new(w)) else {
-                            continue;
-                        }
+                        let av? = graph.extra_word(brow.args.start_usize() + c).and_then(|w: u32|
+                            FlowValId.new(w)) else { continue; }
                         let nv? = graph
                             .extra_word(brow.results.start_usize() + 1usize + c)
-                            .and_then(|w: u32| FlowValId.new(w)) else {
-                            continue;
-                        }
+                            .and_then(|w: u32|
+                            FlowValId.new(w)) else { continue; }
                         continue while nv.raw_u32() == av.raw_u32();
                         let nl =
                             phi_operand_lat(
@@ -1411,9 +1399,8 @@ where
                 -- 槽位 0 出口结果
                 if brow.results.len_usize() >= 2usize {
                     if
-                        graph
-                            .extra_word(brow.results.start_usize() + 1usize)
-                            .and_then(|w: u32| FlowValId.new(w)) is r0? do
+                        graph.extra_word(brow.results.start_usize() + 1usize).and_then(|w: u32|
+                            FlowValId.new(w)) is r0? do
                     {
                         let rl0 =
                             phi_operand_lat(
@@ -1495,9 +1482,8 @@ where
                                             var m = LatVal.unknown;
                                             for bi in 0usize..2usize {
                                                 if
-                                                    graph
-                                                        .packet_aux(own_pkt, bi)
-                                                        .and_then(|w: u32| FlowRegionId.new(w)) is arid? do
+                                                    graph.packet_aux(own_pkt, bi).and_then(|w: u32|
+                                                        FlowRegionId.new(w)) is arid? do
                                                 {
                                                     let is_exec =
                                                         arid.index() < region_exec.len()
@@ -1634,9 +1620,8 @@ where
                                             }
                                         } else if own_hot.op.code() == FlowOpKind.theta_loop.code() {
                                             if
-                                                graph
-                                                    .packet_aux(own_pkt, 0usize)
-                                                    .and_then(|w: u32| FlowRegionId.new(w)) is brid? do
+                                                graph.packet_aux(own_pkt, 0usize).and_then(|w: u32|
+                                                    FlowRegionId.new(w)) is brid? do
                                             {
                                                 if graph.region_row(brid) is brow? do {
                                                     if 1usize + out_idx < brow.results.len_usize() {
@@ -3292,16 +3277,10 @@ where
             let theta_out = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
             for c in 0usize..k {
                 let init_v? = graph.packet_val_in(pkt, c) else { continue; }
-                let arg_v? = graph
-                    .extra_word(brow.args.start_usize() + c)
-                    .and_then(|w: u32| FlowValId.new(w)) else {
-                    continue;
-                }
-                let next_v? = graph
-                    .extra_word(brow.results.start_usize() + 1usize + c)
-                    .and_then(|w: u32| FlowValId.new(w)) else {
-                    continue;
-                }
+                let arg_v? = graph.extra_word(brow.args.start_usize() + c).and_then(|w: u32|
+                    FlowValId.new(w)) else { continue; }
+                let next_v? = graph.extra_word(brow.results.start_usize() + 1usize + c).and_then(|w: u32|
+                    FlowValId.new(w)) else { continue; }
                 let init_l =
                     phi_operand_lat(
                         node_lat.as_slice(),
@@ -3518,7 +3497,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes graph.mutate_outcomes(alloc),
+    outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
     let tx = graph.begin_tx();
     let res = try_sccp_body(graph, cfg);
@@ -3551,7 +3530,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes graph.mutate_outcomes(alloc),
+    outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_run_flow_sccp_and_copy_prop(graph, cfg))
 }

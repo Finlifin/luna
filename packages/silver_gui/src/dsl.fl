@@ -420,13 +420,15 @@ impl UiNode {
         }
     }
 
-    -- Mutate the owned box without retaining a view into the optional
-    -- while its payload or the buffers it owns are being replaced.
-    fn take_decoration(*self) -> Box<Decoration> {
-        let item? = self.decoration.take() else {
-            return Box<Decoration>.new(Decoration { identity: Identity.position, animation: null, inks: InkSpans.new() });
-        }
-        item
+    -- Keep the box in its owning node when replacing an individual field.
+    fn ensure_decoration(*self) {
+        return while self.decoration matches _?;
+
+        self.decoration.* = Box<Decoration>.new(Decoration {
+            identity: Identity.position,
+            animation: null,
+            inks: InkSpans.new(),
+        });
     }
 
     fn identify(*self, id: Identity) {
@@ -446,9 +448,12 @@ impl UiNode {
     pub fn named(self, title: str) -> &self Self {
         var node = self;
         let name = Box<String>.new(String.from_str(title));
-        let decoration = node.take_decoration();
-        decoration.as_ptr().accessible_name.* = name;
-        node.decoration = decoration;
+        node.ensure_decoration();
+        if node.decoration.ref is decoration? do {
+            decoration.as_ptr().accessible_name.* = name;
+        } else {
+            builtin.control.runtime_abort();
+        }
         node
     }
 
@@ -466,9 +471,12 @@ impl UiNode {
     pub fn strokes(self, paths: Vec<silver_draw.BezierPrimitive>) -> &self &paths Self {
         var node = self;
         let strokes = Box<Vec<silver_draw.BezierPrimitive>>.new(paths);
-        let decoration = node.take_decoration();
-        decoration.as_ptr().strokes.* = strokes;
-        node.decoration = decoration;
+        node.ensure_decoration();
+        if node.decoration.ref is decoration? do {
+            decoration.as_ptr().strokes.* = strokes;
+        } else {
+            builtin.control.runtime_abort();
+        }
         node
     }
 
@@ -500,9 +508,12 @@ impl UiNode {
 
     pub fn motion(self, config: Motion) -> &self Self {
         var node = self;
-        let decoration = node.take_decoration();
-        decoration.as_ptr().animation.* = config;
-        node.decoration = decoration;
+        node.ensure_decoration();
+        if node.decoration.ref is decoration? do {
+            decoration.as_ptr().animation.* = config;
+        } else {
+            builtin.control.runtime_abort();
+        }
         node
     }
 
@@ -512,10 +523,9 @@ impl UiNode {
         outcomes modify(self) and kill(self.decoration) and heap_effect(),
     {
         return false while start >= end or end > self.text.len() or not self.text.is_char_boundary(start) or not self.text.is_char_boundary(end);
-        let decoration = self.take_decoration();
-        let added = decoration.as_ptr().inks.push(start, end, rgb);
-        self.decoration.* = decoration;
-        added
+        self.ensure_decoration();
+        let decoration? = self.decoration else { builtin.control.runtime_abort(); }
+        decoration.as_ptr().inks.push(start, end, rgb)
     }
 
     pub fn editable(
@@ -607,7 +617,7 @@ impl UiChildren {
 
     pub fn push(*self, node: UiNode)
     where
-        outcomes modify(self) and kill(self.items.buffer()) and heap_effect(),
+        outcomes modify(self) and kill(self.items.buffer()) and connect(node'reach, self.items) and heap_effect(),
     {
         self.items.push(node);
     }

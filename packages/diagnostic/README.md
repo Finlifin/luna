@@ -87,6 +87,11 @@ continuation lines.
 | `report.write(map.ref, sink.ref)` | Stream to any `ByteWriter`, propagating its first error |
 | `report.print(map.ref)`, `report.eprint(map.ref)` | Standard output and standard error with `IoErr` |
 
+`Report` is a copyable descriptor. Its text, labels and annotations stay
+borrowed through each call. `Report.write` requires the borrowed data to be
+separate from the output writer. For example, a label cannot borrow the
+same string that receives the rendered report.
+
 Two scratch vectors scale with the number of labels and are reused for every
 line. The map's allocator supplies scratch storage. Its default policy aborts
 on allocation failure. Custom allocators propagate `AllocErr`. The caller's

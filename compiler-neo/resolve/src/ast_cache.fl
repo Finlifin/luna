@@ -4,9 +4,9 @@
 -}
 use luna_base.{ModuleId, StringPool}
 use luna_syntax.{AstSnapshot, AstTree, RetainedTokens, RetainedTree}
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use source_map.{FileId, SourceMap}
 use std.mem.Box;
-use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use std.prelude.*;
 
 struct ParsedAst {
@@ -144,13 +144,20 @@ impl SyntaxCache {
     -- Only the incoming cache is consumed. The transient columns replace
     -- the same trees that serial resolution would build in ParsedAstCache.
     -- The outgoing cache must compact and charge them under its own limit.
-    fn prepare(*self, sources: *SourceMap, strings: *StringPool, jobs: u16) -> #assemble.stop_resolution void {
+    fn prepare(
+        *self,
+        sources: *SourceMap,
+        strings: *StringPool,
+        jobs: u16,
+    ) -> #assemble.stop_resolution void {
         return while jobs < 2u16 or not self.replay_tail.*;
         let workers = jobs.as(usize).min(8usize);
         let end = self.trees.len().min(sources.len());
         var at = self.full_end.*;
         return while at >= end or end - at < 16usize;
-        var pool = ThreadPool<Replay>.new(workers)! { _ => return, }
+        var pool = ThreadPool<Replay>.new(workers)! {
+            _ => return,
+        }
         while at < end {
             return while assemble.stop_resolution()#;
             let out = Arc<Mutex<Vec<Restored>>>.new(Mutex<Vec<Restored>>.new(Vec<Restored>.new()));
@@ -163,15 +170,23 @@ impl SyntaxCache {
                     .columns(tree) => self.trees[i].* = Snapshot.columns(tree),
                     .tokens(tokens) => {
                         self.bytes.* -= tokens.ref.storage_bytes();
-                        tasks.push(Replay {
-                            tokens: tokens, sources: sources, strings: strings,
-                            file: FileId.from_raw(i.as(u32)).unwrap(), done: out.clone(),
-                        });
+                        tasks
+                            .push(
+                                Replay {
+                                    tokens: tokens,
+                                    sources: sources,
+                                    strings: strings,
+                                    file: FileId.from_raw(i.as(u32)).unwrap(),
+                                    done: out.clone(),
+                                }
+                            );
                     },
                 }
             }
             continue while tasks.len() == 0usize;
-            pool.run(tasks)! { _ => return, }
+            pool.run(tasks)! {
+                _ => return,
+            }
             -- Any slot that failed to replay will be parsed normally.
             let finished? = out.into_inner() else { return; }
             var ready = finished.into_inner();
@@ -203,8 +218,12 @@ impl SyntaxCache {
 
     pub fn remember(*self, file: FileId, tree: RetainedTree, budget: usize)
     where
-        outcomes modify(self) and read(tree'cell) and kill(self.trees.buffer())
-            and connect(tree'cell, self) and io_effect(),
+        outcomes
+            modify(self)
+                and read(tree'cell)
+                and kill(self.trees.buffer())
+                and connect(tree'cell, self)
+                and io_effect(),
     {
         return while budget == 0usize or self.bytes.* > budget;
         let index = file.index();
@@ -212,7 +231,9 @@ impl SyntaxCache {
         let bytes = tree.ref.storage_bytes();
         let slot = if not self.replay_tail.* and bytes <= budget - self.bytes.* {
             self.bytes.* += bytes;
-            if self.full_end.* <= index { self.full_end.* = index + 1usize; }
+            if self.full_end.* <= index {
+                self.full_end.* = index + 1usize;
+            }
             Snapshot.columns(tree)
         } else {
             let replay = RetainedTokens.take(tree);
@@ -224,10 +245,21 @@ impl SyntaxCache {
             self.bytes.* += small;
             Snapshot.tokens(replay)
         }
-        while self.trees.len() <= index {
-            self.trees.push(null);
+        let next = self.trees.len();
+        if index < next {
+            self.trees[index].* = slot;
+            return;
         }
-        self.trees[index].* = slot;
+
+        -- Move the snapshot into the cache before growing through any
+        -- missing file IDs. Sequential files require a single append.
+        self.trees.push(slot);
+        if index != next {
+            while self.trees.len() <= index {
+                self.trees.push(null);
+            }
+            let _ = self.trees.swap(next, index);
+        }
     }
 
     fn restore(*self, strings: *StringPool) -> ?AstTree<map, file>

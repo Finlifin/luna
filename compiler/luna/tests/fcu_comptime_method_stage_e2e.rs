@@ -172,3 +172,132 @@ pub fn main() -> i32 {
     )
     .run();
 }
+
+#[test]
+fn inline_comparisons_preserve_computed_types_and_variadic_inputs() {
+    let program = Program::new(
+        r#"
+const TYPES: meta.List<Type> = [i32, ?i32];
+
+pure comptime fn total(...items: meta.List<i32>) -> i32 {
+    var sum = 0i32;
+    for item in items {
+        sum += item;
+    }
+    sum
+}
+
+pub fn main() -> i32 {
+    inline if TYPES[1] != ?TYPES[0] { return 1i32; }
+    inline if total(1i32, 2i32) == 3i32 and TYPES[0] != TYPES[1] {
+        0i32
+    } else {
+        2i32
+    }
+}
+"#,
+    );
+    program.run();
+}
+
+#[test]
+fn positional_variadics_infer_the_complete_product() {
+    let program = Program::new(
+        r#"
+fn keep_inputs(...items: T) -> T where T { items }
+struct Receiver {}
+impl Receiver {
+    fn keep(*self, comptime name: str, ...args: T) -> T where T { args }
+}
+
+pub fn main() -> i32 {
+    let (number, enabled, label) = keep_inputs(35i32, true, "ready");
+    let empty = keep_inputs();
+    var receiver = Receiver {}
+    let (a, b) = receiver.keep("row", 3i32, 4i32);
+    if enabled and number + a + b == 42i32 { 0i32 } else { 1i32 }
+}
+"#,
+    );
+    program.run();
+}
+
+#[test]
+fn positional_variadics_check_refinements_on_each_field() {
+    let program = Program::new(
+        r#"
+pub fn main() -> i32 {
+    let label: str = "ok";
+    let answer = std.fmt.format("{}{}", label, 42i32);
+    if answer.as_str() == "ok42" { 0i32 } else { 1i32 }
+}
+"#,
+    );
+    program.run();
+}
+
+#[test]
+fn positional_variadics_reject_unsatisfied_field_refinements() {
+    let p = Program::new(
+        r#"
+struct NoFormat {}
+pub fn main() -> i32 {
+    let answer = std.fmt.format("{}{}", "ok", NoFormat {});
+    0i32
+}
+"#,
+    );
+    let report = check_path_fcu(&p.0.join("main.fl"), &sysroot(), &p.0.join("cache"), 2).unwrap();
+    let errors = report.diagnostics.join("\n");
+    assert!(
+        errors.contains("E2237") && errors.contains("NoFormat"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn quoted_carrier_retains_its_runtime_dependency() {
+    let p = Program::new(
+        r#"
+struct Context { n: i32, }
+struct Worker where quote c: *Context { a: u32, }
+struct Query where quote c: *Context { w: *Worker<c>, }
+
+fn run() -> i32
+where quote c: *Context, quote w: *Worker<c>
+{
+    let q = Query<c> { w: w }
+    q.ref.w.*.a.*.as(i32)
+}
+
+pub fn main() -> i32 {
+    var c = Context { n: 0i32 }
+    var w = Worker<c.ref> { a: 42u32 }
+    run<c.ref, w.ref>() - 42i32
+}
+"#,
+    );
+    p.run();
+}
+
+#[test]
+fn quoted_carrier_rejects_another_runtime_dependency() {
+    let p = Program::new(
+        r#"
+struct Context { n: i32, }
+struct Worker where quote c: *Context { a: u32, }
+struct Query where quote c: *Context { w: *Worker<c>, }
+
+fn wrong() -> i32
+where quote c: *Context, quote d: *Context, quote w: *Worker<c>
+{
+    let q = Query<d> { w: w }
+    0i32
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+    );
+    let report = check_path_fcu(&p.0.join("main.fl"), &sysroot(), &p.0.join("cache"), 2).unwrap();
+    let errors = report.diagnostics.join("\n");
+    assert!(errors.contains("E2202"), "{errors}");
+}

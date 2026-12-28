@@ -178,7 +178,9 @@ impl Expansion {
         let split = self.pending.len();
         if owner is original? do {
             var copied = original;
-            if remap_params { copied.template_module = original.module; }
+            if remap_params {
+                copied.template_module = original.module;
+            }
             let children = self.pending.as_slice().slice(start, split).unwrap();
             let member = self.member(copied, key, parent, body, children)!;
             self.pending.truncate(start);
@@ -385,6 +387,45 @@ pub struct Derivation {
 derive Clone, Copy for Derivation;
 
 impl Derivation {
+    -- Restore a generated file into a fresh interval in the current
+    -- resolver. Owners are stored in postorder, so the enclosing impl
+    -- can follow the method whose lexical parent points to it.
+    pub fn rebase_generated(file: *FileHir, start: u32) -> !DeriveErr void {
+        let count = file.owner_count();
+        return error DeriveErr.LimitExceeded while count > (u32.MAX - start).as(usize);
+        var ids = std.collections.HashMap<DeclId, DeclId>.with_capacity(count);
+        for i in 0usize..count {
+            let id = DeclId.new(start + i.as(u32)).ok_or(DeriveErr.LimitExceeded)!;
+            let old = file.owners.get(i).unwrap().decl_id;
+            return error DeriveErr.InvalidTemplate while ids.insert(old, id).is_some();
+        }
+        -- Substitution only applies to definitions local to this file.
+        -- Strategy, application and other external references stay put.
+        for i in 0usize..count {
+            var owner = file.owners.get(i).unwrap();
+            owner.decl_id = ids.get(owner.decl_id).unwrap();
+            if owner.lexical_parent is parent? do {
+                owner.lexical_parent = ids.get(parent).unwrap_or(parent);
+            }
+            if owner.mount_parent is parent? do {
+                owner.mount_parent = ids.get(parent).unwrap_or(parent);
+            }
+            file.owners[i].decl_id.* = owner.decl_id;
+            file.owners[i].lexical_parent.* = owner.lexical_parent;
+            file.owners[i].mount_parent.* = owner.mount_parent;
+        }
+        for i in 0usize..file.exprs.len() {
+            let row = file.exprs.get(i).unwrap();
+            continue while row.tag != .resolved_def;
+            let old = DeclId.new(row.data.as(u32)).ok_or(DeriveErr.InvalidTemplate)!;
+            if ids.get(old) is id? do {
+                return error DeriveErr.InvalidTemplate while not file
+                    .exprs
+                    .col_set(.data, i, id.raw_u32().as(u64));
+            }
+        }
+    }
+
     pub fn instantiate(self, site: *FileHir, strategy_source: *FileHir, start: u32) -> !DeriveErr FileHir {
         let origin = site.diag_span(self.trait_head).ok_or(DeriveErr.InvalidTemplate)!;
         let span = ItemRelSpan.direct(origin.start, origin.len).ok_or(DeriveErr.InvalidTemplate)!;
@@ -836,6 +877,31 @@ test parameterized_derive_instantiation_binds_args_defaults_and_rejects_bad_call
     std.panic.assert_eq(wrap_def_refs, 1usize);
     std.panic.assert_eq(bonus_def_refs, 2usize);
     std.panic.assert_eq(shadowed_scale_params, 1usize);
+
+    -- Simulate the producer's temporary IDs already belonging to
+    -- another package at the time this template is mounted.
+    var mounted = sel0.instantiate(file.ref, file.ref, 200u32).unwrap();
+    Derivation.rebase_generated(mounted.ref, 900u32).unwrap();
+    for i in 0usize..mounted.owner_count() {
+        let prev = out0.ref.owners_slice()[i].*;
+        let next = mounted.ref.owners_slice()[i].*;
+        std.panic.assert_eq(next.decl_id.raw_u32(), 900u32 + i.as(u32));
+        if prev.lexical_parent == impl0.decl_id {
+            std.panic.assert_eq(next.lexical_parent, DeclId.new(906u32));
+        } else {
+            std.panic.assert_eq(next.lexical_parent, prev.lexical_parent);
+        }
+    }
+    for i in 0usize..mounted.expr_count() {
+        let expr = HirExprId.new(i.as(u32)).unwrap();
+        let raw = out0.ref.expr_raw_data(expr).unwrap();
+        let local = out0.ref.expr_tag(expr) == .resolved_def and raw >= 200u64 and raw <= 202u64;
+        let expected = if local { raw + 700u64 } else { raw }
+        std.panic.assert_eq(mounted.ref.expr_raw_data(expr).unwrap(), expected);
+    }
+    std
+        .panic
+        .assert(Derivation.rebase_generated(mounted.ref, u32.MAX) matches error DeriveErr.LimitExceeded);
 
     -- 2. Named binding of non-optional param with omitted optional defaults (`wrap = null`).
     let app1 = derives.get(1usize).unwrap();

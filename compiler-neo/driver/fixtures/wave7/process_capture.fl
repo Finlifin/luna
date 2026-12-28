@@ -1,0 +1,61 @@
+use std.prelude.*;
+use std.process.{Child, Command, Stdio}
+
+fn script(source: str) -> Child {
+    var cmd = Command.new("/bin/sh");
+    let _ = cmd.arg("-c").arg(source);
+    let _ = cmd.stdin(Stdio.null_stream()).stdout(Stdio.make_pipe()).stderr(Stdio.make_pipe());
+    cmd.spawn()! {
+        _ => std.panic.panic("spawn failed"),
+    }
+}
+
+test both_pipes_over_capacity {
+    let child = script("head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2");
+    let result = child.wait_with_output(.timeout_ms = 8000u64)! {
+        _ => std.panic.panic("capture failed"),
+    }
+    std.panic.assert(result.status.success() and not result.timed_out);
+    std.panic.assert_eq(result.stdout_bytes().len(), 131072usize);
+    std.panic.assert_eq(result.stderr_bytes().len(), 131072usize);
+}
+
+test one_stream_and_partial_timeout {
+    let child = script("exec 1>&-; printf partial >&2; exec sleep 5");
+    let result = child.wait_with_output(.timeout_ms = 300u64)! {
+        _ => std.panic.panic("timeout failed"),
+    }
+    std.panic.assert(result.timed_out and not result.status.success());
+    std
+        .panic
+        .assert_eq(
+            result.stderr_str()! {
+                _ => std.panic.panic("bad stderr"),
+            },
+            "partial"
+        );
+}
+
+test after_eof_timeout {
+    let child = script("exec 1>&- 2>&-; exec sleep 5");
+    let result = child.wait_with_output(.timeout_ms = 300u64)! {
+        _ => std.panic.panic("closed streams failed"),
+    }
+    std.panic.assert(result.timed_out and not result.status.success());
+}
+
+test unlimited_capture_preserves_voluntary_exit {
+    let child = script("printf ready; exit 124");
+    let result = child.wait_with_output()! {
+        _ => std.panic.panic("unlimited capture failed"),
+    }
+    std.panic.assert(not result.timed_out and result.status.code() == 124i32);
+    std
+        .panic
+        .assert_eq(
+            result.stdout_str()! {
+                _ => std.panic.panic("bad stdout"),
+            },
+            "ready"
+        );
+}

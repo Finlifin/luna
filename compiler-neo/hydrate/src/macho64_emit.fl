@@ -273,7 +273,7 @@ pub const CS_SHA256_LEN: u8 = 32u8;
 pub const CS_PAGE_SHIFT: u8 = 12u8; -- 4 KiB hash pages (standard for macOS arm64 & x86_64)
 pub const CS_PAGE_SIZE: u64 = 4096u64;
 pub const CS_EXECSEG_MAIN_BINARY: u64 = 1u64;
-pub const CS_SUPERBLOB_HEADER_BYTES: u64 = 20u64; -- 12B SuperBlob + 1 * 8B BlobIndex
+pub const CS_SUPERBLOB_HEADER_BYTES: u64 = 20u64;     -- 12B SuperBlob + 1 * 8B BlobIndex
 pub const CS_CODEDIRECTORY_HEADER_BYTES: u64 = 88u64; -- v0x20400 header through execSegFlags
 
 -- ARM64 Mach-O Relocation Types (`<mach-o/arm64/reloc.h>`)
@@ -1534,7 +1534,7 @@ pub fn compute_macho64_layout(
     -- Segments: __PAGEZERO (0), __TEXT (1), [__DATA_CONST], [__DATA], __LINKEDIT
     var total_seg_count: usize = 3usize;
     var data_const_seg_idx: usize = 0usize;
-    var cmds_bytes: u64 = SEGMENT_COMMAND_64_SIZE; -- __PAGEZERO
+    var cmds_bytes: u64 = SEGMENT_COMMAND_64_SIZE;                         -- __PAGEZERO
     cmds_bytes += SEGMENT_COMMAND_64_SIZE + text_nsects * SECTION_64_SIZE; -- __TEXT
     if has_data_const {
         data_const_seg_idx = 2usize;
@@ -1565,7 +1565,7 @@ pub fn compute_macho64_layout(
     }
     cmds_bytes += 24u64; -- LC_SYMTAB
     cmds_bytes += 80u64; -- LC_DYSYMTAB
-    cmds_bytes += dylinker_cmd_sz; -- LC_LOAD_DYLINKER
+    cmds_bytes += dylinker_cmd_sz;                               -- LC_LOAD_DYLINKER
     let uuid_file_off = MACH_HEADER_64_SIZE + cmds_bytes + 8u64; -- 16B UUID payload inside LC_UUID
     cmds_bytes += 24u64; -- LC_UUID
     cmds_bytes += 24u64; -- LC_BUILD_VERSION

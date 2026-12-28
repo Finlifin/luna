@@ -1,0 +1,23 @@
+use std.prelude.*;
+use builtin.mem.VariadicArrayBuffer;
+
+pure comptime fn count(A: Type) -> usize { 2usize }
+
+trait Family {
+    assoc Storage: pure comptime fn(Type) -> Type;
+    fn set(slot: *Storage(S)) where S;
+}
+
+struct Owner {}
+impl Family for Owner {
+    assoc Storage: pure comptime fn(Type) -> Type = |A: Type| -> Type { VariadicArrayBuffer<u32, count(A)> }
+    fn set(slot: *Storage(S)) where S {
+        inline if S == u32 { slot.push(42u32); }
+    }
+}
+
+test associated_length_receiver {
+    var slot = VariadicArrayBuffer<u32, 2usize>.uninit();
+    Owner.as(Family).set<u32>(slot.ref);
+    std.panic.assert_eq(slot.as_slice()[0usize].*, 42u32);
+}

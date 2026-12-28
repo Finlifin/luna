@@ -1,11 +1,22 @@
 use relay.read_number;
 use std.prelude.*;
-pub struct Secret { value: i32, }
-derive Clone, Copy for Secret;
-impl Secret {
-    pub fn make() -> Self { Self { value: 42i32 } }
-    pub fn read(*self) -> i32 { self.value.* }
+
+pub struct Secret {
+    value: i32,
 }
+
+derive Clone, Copy for Secret;
+
+impl Secret {
+    pub fn make() -> Self {
+        Self { value: 42i32 }
+    }
+
+    pub fn read(*self) -> i32 {
+        self.value.*
+    }
+}
+
 pub fn duplicate() -> Secret {
     let data = Secret.make();
     data.clone()

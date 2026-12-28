@@ -8,7 +8,6 @@
     them directly through the active target backend (`target_aarch64` Track-1 TPDE or
     Track-2 `max-opt`) with zero `std`, zero `libm`, zero `libcompiler_rt`, and zero recursion.
 -}
-
 pub const FLURRY_RT_SOFT_ARITH_SRC: str =
     "pub struct U128Parts { pub lo: u64, pub hi: u64 }\n"
     "struct __FlurryRtU128Pair { q_lo: u64, q_hi: u64, r_lo: u64, r_hi: u64 }\n"

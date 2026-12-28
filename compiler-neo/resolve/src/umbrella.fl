@@ -11,11 +11,11 @@ use graph.Graph;
 use luna_base.{SymId, deliver_domain_alloc}
 use manifest.{ManifestErr, UmbrellaManifest}
 use ordered_map.OrderedSet;
-use paths.{canonical, check_relative, contained, path_present, parent, virtual_directory}
-use vfs_kit.Vfs;
+use paths.{canonical, check_relative, contained, parent, path_present, virtual_directory}
 use std.mem.DefaultAllocator;
 use std.path.{Path, join_paths}
 use std.prelude.*;
+use vfs_kit.Vfs;
 
 -- Check each resolved segment before inspecting its descendants.
 fn member_dir(root: str, path: str, vfs: ?*Vfs, inputs: ?*GraphInputs) -> !ManifestErr String {
@@ -24,7 +24,14 @@ fn member_dir(root: str, path: str, vfs: ?*Vfs, inputs: ?*GraphInputs) -> !Manif
     actual
 }
 
-fn expand_glob(root: str, dir: str, pattern: str, dest: *Vec<String>, vfs: ?*Vfs, inputs: ?*GraphInputs) -> !ManifestErr void {
+fn expand_glob(
+    root: str,
+    dir: str,
+    pattern: str,
+    dest: *Vec<String>,
+    vfs: ?*Vfs,
+    inputs: ?*GraphInputs,
+) -> !ManifestErr void {
     let glob = Glob.compile(pattern)! {
         _ => return error ManifestErr.ParseFailed,
     }
@@ -44,7 +51,9 @@ fn expand_glob(root: str, dir: str, pattern: str, dest: *Vec<String>, vfs: ?*Vfs
             continue while not seen.insert(String.from_str(name));
             let child = join_paths(dir, name);
             if std.fs.symlink_metadata(child.as_str()) is meta! do {
-                if inputs is track? do { track.metadata(child.as_str(), meta); }
+                if inputs is track? do {
+                    track.metadata(child.as_str(), meta);
+                }
                 continue;
             }
             dest.push(member_dir(root, child.as_str(), vfs, inputs)!);
@@ -52,7 +61,9 @@ fn expand_glob(root: str, dir: str, pattern: str, dest: *Vec<String>, vfs: ?*Vfs
     }
     let entries = std.fs.read_dir(dir)! {
         err if err.kind() == std.io.IoErrKind.not_found and virtual_directory(vfs, dir) => {
-            if inputs is track? do { track.entry(dir, .absent); }
+            if inputs is track? do {
+                track.entry(dir, .absent);
+            }
             return;
         },
         _ => return error ManifestErr.IoFailed,
@@ -78,7 +89,13 @@ fn expand_glob(root: str, dir: str, pattern: str, dest: *Vec<String>, vfs: ?*Vfs
     }
 }
 
-fn expand(root: str, pattern: str, required: bool, .vfs: ?*Vfs = null, .inputs: ?*GraphInputs = null) -> !ManifestErr Vec<String> {
+fn expand(
+    root: str,
+    pattern: str,
+    required: bool,
+    .vfs: ?*Vfs = null,
+    .inputs: ?*GraphInputs = null,
+) -> !ManifestErr Vec<String> {
     check_relative(root, pattern, .inputs = inputs)!;
     var dirs = Vec<String>.new();
     dirs.push(String.from_str(root));
@@ -111,7 +128,14 @@ impl:workspace_graph Graph {
     ) -> !ManifestErr OrderedSet<SymId> {
         var result = OrderedSet<SymId>.new();
         for pattern in patterns {
-            let dirs = expand(self.text(root), pattern.as_str(), required, .vfs = self.vfs.*, .inputs = self.inputs.*)!;
+            let dirs =
+                expand(
+                    self.text(root),
+                    pattern.as_str(),
+                    required,
+                    .vfs = self.vfs.*,
+                    .inputs = self.inputs.*,
+                )!;
             for dir in dirs {
                 if pattern.as_str().contains("*") {
                     let manifest = join_paths(dir.as_str(), "package.fl");
@@ -226,7 +250,12 @@ impl:workspace_graph Graph {
                 if not doc.is_package or doc.field(doc.root, "members").is_some() {
                     let decoder = Decoder<
                         DefaultAllocator,
-                        DefaultAllocator.default> { doc: doc.ref, root: dir.as_str(), inputs: self.inputs.*, vfs: self.vfs.* }
+                        DefaultAllocator.default> {
+                        doc: doc.ref,
+                        root: dir.as_str(),
+                        inputs: self.inputs.*,
+                        vfs: self.vfs.*,
+                    }
                     let ws =
                         deliver_domain_alloc<DefaultAllocator.default>(ManifestErr, decoder.umbrella())!;
                     self.umbrella_file.* = self.intern(path.as_str())!;

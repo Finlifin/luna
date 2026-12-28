@@ -33,7 +33,12 @@ fn capture(diagnostics: *Vec<luna_base.CompilerDiag>, d: luna_base.CompilerDiag)
     diagnostics.push(d);
 }
 
-fn load_published_bc(fc: *Fcu, id: DeclId, has_instance: bool, .allow_inline: bool = false) -> ?HostObserveReply {
+fn load_published_bc(
+    fc: *Fcu,
+    id: DeclId,
+    has_instance: bool,
+    .allow_inline: bool = false,
+) -> ?HostObserveReply {
     let source_meta = fc.decls.source(id);
     let loaded = fc.body_or_load(id)! {
         _ => return null,
@@ -59,11 +64,15 @@ fn load_published_bc(fc: *Fcu, id: DeclId, has_instance: bool, .allow_inline: bo
 fn load_body(
     pt: *PerThread<fc>,
     id: DeclId,
-    input: ?UnitInput,
+    input: *?UnitInput,
     unit: *UnitElab,
     .instance: ?TermId = null,
     .sources: ?*Vec<BodyIr> = null,
-) -> HostObserveReply where quote fc: *Fcu {
+) -> HostObserveReply
+where
+    quote fc: *Fcu,
+    requires separated(input, fc.body_cache_view()),
+{
     if load_published_bc(fc, id, instance.is_some()) is reply? do {
         return reply;
     }
@@ -74,7 +83,7 @@ fn load_body(
     -- When source HIR is absent (e.g. a mounted upstream `.flimg` whose
     -- comptime body uses executable open tuple iteration), fall back to
     -- compiling the published `BodyIr` directly.
-    let file_opt: ?UnitInput = if input is source? do { source.for_decl(id) } else { null }
+    let file_opt: ?UnitInput = if input.* is source? do { source.for_decl(id) } else { null }
     let file? = file_opt else {
         if instance.is_some() {
             if load_published_bc(fc, id, true, .allow_inline = true) is reply? do {
@@ -92,13 +101,12 @@ fn load_body(
 
     if instance is term? do {
         let pool = fc.pool;
-        return failed() while not pool.contains(term)
-            or pool.tag_of(term) != luna_pool.RawTermTag.val_fn
-            or pool.extra_word(term, 0usize) != id.raw_u32();
-        let n = pool.extra_word(term, 1usize).unwrap().as(usize);
-
-        for i in 0usize..n {
-            let arg? = TermId.from_raw(pool.extra_word(term, 2usize + i).unwrap()) else { return failed(); }
+        let info? = luna_comptime.InstanceLayout.read(pool, term) else { return failed(); }
+        return failed() while info.owner != id;
+        for i in 0usize..info.count {
+            let arg? = TermId.from_raw(pool.extra_word(term, info.start + i).unwrap()) else {
+                return failed();
+            }
             substitutions.push(TypeRef.pure_core(arg));
         }
     }
@@ -242,6 +250,23 @@ fn project_method(
 
     let inputs = if target == member { arguments } else { actuals.as_slice() }
     let pool = fc.pool;
+    if target == member {
+        var inherited = Vec<u32>.new();
+        inherited.push(iface.raw_u32());
+        inherited.push(member.raw_u32());
+        inherited.push(subject.core.raw_u32());
+        inherited.push(arguments.len().as(u32));
+        inherited.push(0u32);
+        return failed() while subject.has_runtime_env();
+        for i in 0usize..arguments.len() {
+            return failed() while arguments[i].*.has_runtime_env();
+            inherited.push(arguments[i].*.core.raw_u32());
+        }
+        return .ready(
+            ComptimeVal
+                .from_term_id(pool.intern(luna_pool.RawTermTag.val_method, 0u32, inherited.as_slice())),
+        );
+    }
     if inputs.is_empty() {
         return .ready(
             ComptimeVal
@@ -411,7 +436,7 @@ where
             } else {
                 return failed() while not sigs.is_comptime_decl(fc, declaration);
             }
-            load_body(pt, declaration, input, unit, .instance = instance, .sources = sources)
+            load_body(pt, declaration, input.ref, unit, .instance = instance, .sources = sources)
         },
 
         .ensure_body(id) => {
@@ -430,7 +455,7 @@ where
             } else {
                 return failed() while not sigs.is_comptime_decl(fc, id);
             }
-            load_body(pt, id, input, unit, .sources = sources)
+            load_body(pt, id, input.ref, unit, .sources = sources)
         },
 
         .decl_attributes(id) => infra_attrs.observe(pt, input, .declaration(id)),
@@ -446,6 +471,32 @@ where
             key,
             variant,
         } => infra_reflect.query(pt, op, selector, subject, key, variant, input),
+        .member_schema(t) => {
+            return failed() while not fc.pool.contains(t);
+            let id? = infra_reflect.head(fc, t) else { return failed(); }
+            let _? = pt.ensure_decl_sig(id) else { return failed(); }
+            let count = fc.field_count(id);
+            var names = Vec<String>.with_capacity(count);
+            for i in 0usize..count {
+                let symbol? = fc.field_name(id, i) else { return failed(); }
+                let text? = fc.strings.get(symbol) else { return failed(); }
+                return failed() while text.is_empty();
+                names.push(String.from_str(text));
+            }
+            .member_names(names)
+        },
+        .staged_structure { key, selector } => {
+            return failed() while key.owner_unit_id != unit.owner.*.raw_u32();
+            let def? = unit.staged.definition(key.site_seq.as(usize)) else { return failed(); }
+            return failed() while def.key != key;
+            if selector == luna_body_ir.RawOp.STRUCT_FIELD_ATTRIBUTES.as(u32) {
+                let descriptor? = def.structure(fc.pool) else { return failed(); }
+                return infra_reflect.generated_attributes(fc, descriptor.fields.len());
+            }
+            return failed() while selector != 11u32;
+            let value? = infra_reflect.staged_type_id(fc, def) else { return failed(); }
+            .ready(ComptimeVal.from_term_id(value))
+        },
         .reflect_type(t) => {
             return failed() while not fc.pool.contains(t);
             .ready(ComptimeVal.from_term_id(t))
@@ -592,12 +643,12 @@ fn execute(
     if fc.decls.source(id) is src? do {
         let flags = src.owner.modifiers;
         return error ComptimeErr.PhaseMismatch while root == .declaration
-            and src.owner.item_tag == .fn_def and not flags.is_comptime;
-        let deps =
-            [
-                Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash),
-                Observation.new(.src_header_hash, id.raw_u32().as(u64), src.owner.header_hash),
-            ];
+            and src.owner.item_tag == .fn_def
+            and not flags.is_comptime;
+        let deps = [
+            Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash),
+            Observation.new(.src_header_hash, id.raw_u32().as(u64), src.owner.header_hash),
+        ];
         if root == .declaration and flags.is_pure and flags.is_comptime and session.is_none() {
             if memo is cache? do {
                 return eval_memoized(cache, pt, body, args, cap, src.owner.body_hash, deps.as_slice())#;
@@ -660,10 +711,56 @@ fn initial_span(fc: *Fcu, id: DeclId) -> DiagSpan {
 
 -- A candidate can inspect a frozen function. Artifact emission is still
 -- intercepted by side_effect. Pattern journals belong to committed calls.
-fn active_session(input: UnitInput, trial: bool) -> &input ?*luna_comptime.MetaSession {
-    let session = input.meta_session?;
+fn active_session(
+    source: ?*luna_comptime.MetaSession,
+    trial: bool,
+) -> &source ?*luna_comptime.MetaSession {
+    let session = source?;
     return null while trial and not session.is_pipeline();
     session
+}
+
+-- The session can grow or replace its journals on any VM step. Keep the
+-- worker and its source snapshot in the enclosing frame for every resume.
+struct FoldContext where quote fc: *Fcu {
+    pt: *PerThread<fc>,
+    unit: *UnitElab,
+    body: *BodyIr,
+    input: ?UnitInput,
+}
+
+-- Keep ownership of the complete substitution across effect resumptions.
+-- Only positional arguments enter the VM frame, after the where prefix.
+fn evaluate_instance(
+    context: *FoldContext<fc>,
+    owned_args: Vec<TermId>,
+    where_count: usize,
+    budget: *VmBudget,
+    cache: ?*ComptimeMemo,
+    generated: *?luna_fcu.SynthDefinition,
+    instance: ?TermId,
+) -> !ComptimeErr TermId
+where
+    quote fc: *Fcu,
+    quote pt: *PerThread<fc>,
+    quote body: *BodyIr,
+    requires separated(context, cache'reach),
+{
+    let values = owned_args;
+    let args = values.as_slice().slice(where_count, values.len()).ok_or(ComptimeErr.InvalidBody)!;
+    execute(pt, body, args, budget, cache, null, generated, .instance = instance)# {
+        comptime_host_observe(req, _k) => resume context.query(req, null),
+        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+}
+
+impl FoldContext<fc> where quote fc: *Fcu {
+    fn query(*self, req: HostObserveReq, expression: ?luna_body_ir.ExprId) -> HostObserveReply {
+        let worker = self.pt.*;
+        let region = self.unit.*;
+        let source = self.body.*;
+        observe<fc, worker, region, source>(req, self.input.*, .expression = expression)
+    }
 }
 
 fn fold(
@@ -671,8 +768,8 @@ fn fold(
     expression: luna_body_ir.ExprId,
     events: *Vec<Event>,
     budget: *VmBudget,
-    .args: Slice<TermId> = Slice<TermId>.empty(),
-    .scoped_types: Slice<luna_body_ir.ExprId> = Slice<luna_body_ir.ExprId>.empty(),
+    .args: Vec<TermId> = Vec<TermId>.new(),
+    .scoped_types: Vec<luna_body_ir.ExprId> = Vec<luna_body_ir.ExprId>.new(),
 ) -> !ComptimeErr TermId
 where
     quote fc: *Fcu,
@@ -680,22 +777,62 @@ where
     quote unit: *UnitElab,
     quote body: *BodyIr,
 {
+    let context = FoldContext<fc> {
+        pt: pt,
+        unit: unit,
+        body: body,
+        input: input,
+    }
+    let scope = active_session(input.meta_session, unit.trial_depth.* != 0u32);
+    evaluate<fc, pt, unit, body>(
+        context.ref,
+        expression,
+        args,
+        scoped_types,
+        budget,
+        events,
+        scope,
+        input.memo,
+    )
+}
+
+fn evaluate(
+    context: *FoldContext<fc>,
+    expression: luna_body_ir.ExprId,
+    args: Vec<TermId>,
+    scoped_types: Vec<luna_body_ir.ExprId>,
+    budget: *VmBudget,
+    events: *Vec<Event>,
+    session: ?*luna_comptime.MetaSession,
+    memo: ?*ComptimeMemo,
+) -> !ComptimeErr TermId
+where
+    quote fc: *Fcu,
+    quote pt: *PerThread<fc>,
+    quote unit: *UnitElab,
+    quote body: *BodyIr,
+    requires separated(context, session'reach),
+{
+    -- The VM borrows the argument vectors for the full operation. Keep
+    -- their storage in this frame so observation and session callbacks
+    -- cannot invalidate an input slice from another computation.
+    let terms = args;
+    let types = scoped_types;
     let limit = budget.max_synth_defs.*;
-    let scope = active_session(input, unit.trial_depth.* != 0u32);
     luna_comptime
         .eval_tier0(
             fc.pool,
             body,
-            args,
+            terms.as_slice(),
             budget,
             .expression = expression,
-            .scoped_types = scoped_types,
-            .workspace = input.memo,
-            .session = scope,
+            .scoped_types = types.as_slice(),
+            .workspace = memo,
+            .session = session,
             .local = pt.pool_local,
         )# {
         comptime_host_observe(req, k) => {
-            let response = observe<fc, pt, unit, body>(req, input, .expression = expression);
+            let response = context.query(req, expression);
             resume response;
         },
         comptime_side_effect(op) => side_effect(unit, events, limit, op),
@@ -706,7 +843,7 @@ fn run(
     args: Slice<TermId>,
     memo: ?*ComptimeMemo,
     events: *Vec<Event>,
-    input: ?UnitInput,
+    source: *?UnitInput,
     generated: *?luna_fcu.SynthDefinition,
     .root: EvalRoot = .declaration,
     .instance: ?TermId = null,
@@ -717,26 +854,81 @@ where
     quote unit: *UnitElab,
     quote body: *BodyIr,
     quote budget: *VmBudget,
+    outcomes
+        unit_elab.pt_elab_outcomes(pt, fc)
+            and modify(unit, body, budget, generated, source)
+            and external_io_effect(events)
+            and external_io_effect(memo'cell)
+            and connect(memo'cell, source)
+            and read(args),
 {
-    var cap = budget.*;
-    let limit = cap.max_synth_defs;
+    let input = source.*;
     var active = memo;
     if active.is_none() {
         if input is src? do {
             active = src.memo;
         }
     }
-    let session = if input is file? do { active_session(file, unit.trial_depth.* != 0u32) } else { null }
-    if instance.is_some() { active = null; }
-    let outcome = execute(pt, body, args, cap.ref, active, session, generated, .root = root, .instance = instance)# {
-        comptime_host_observe(req, k) => {
-            let response = observe<fc, pt, unit, body>(req, input);
-            resume response;
-        },
-        comptime_side_effect(op) => side_effect(unit, events, limit, op),
+    let session = if input is file? do {
+        active_session(file.meta_session, unit.trial_depth.* != 0u32)
+    } else {
+        null
     }
-    budget.max_steps.* = cap.max_steps;
-    outcome
+    if instance.is_some() {
+        active = null;
+    }
+    -- Keep callbacks in a stable frame outside the VM. The VM uses
+    -- its own arguments, never a borrow of the observation frame.
+    var observation = RunObservation<fc> {
+        context: FoldContext<fc> { pt: pt, unit: unit, body: body, input: input },
+        events: events,
+        limit: budget.max_synth_defs.*,
+    }
+    -- Host requests can recursively evaluate declarations and grow a
+    -- caller's scratch tables. Keep only immutable TermIds across resume.
+    var terms = Vec<TermId>.with_capacity(args.len());
+    terms.extend_from_slice(args);
+    observation.ref.invoke<pt, body, budget>(terms, active, session, generated, root, instance)
+}
+
+struct RunObservation where quote fc: *Fcu {
+    context: FoldContext<fc>,
+    events: *Vec<Event>,
+    limit: u32,
+}
+
+impl RunObservation<fc> where quote fc: *Fcu {
+    fn invoke(
+        *self,
+        args: Vec<TermId>,
+        active: ?*ComptimeMemo,
+        session: ?*luna_comptime.MetaSession,
+        generated: *?luna_fcu.SynthDefinition,
+        root: EvalRoot,
+        instance: ?TermId,
+    ) -> !ComptimeErr TermId
+    where
+        quote pt: *PerThread<fc>,
+        quote body: *BodyIr,
+        quote budget: *VmBudget,
+        requires separated(self, active'reach),
+    {
+        let terms = args;
+        execute(
+            pt,
+            body,
+            terms.as_slice(),
+            budget,
+            active,
+            session,
+            generated,
+            .root = root,
+            .instance = instance,
+        )# {
+            comptime_host_observe(req, _k) => resume self.context.query(req, null),
+            comptime_side_effect(op) => side_effect(self.context.unit.*, self.events.*, self.limit.*, op),
+        }
+    }
 }
 
 test dependent_methods_require_real_evidence_for_the_current_field {

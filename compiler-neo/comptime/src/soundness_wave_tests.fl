@@ -231,17 +231,16 @@ fn build_int_takebits_and_convert(
 
 test wave18_issue_0183_negative_signed_ints_to_bitvec_and_back_in_both_tiers {
     var pool = SemanticPool.new();
-    let cases =
-        [
-            ((-1i64), 8u32, TermId.ty_i8, TermId.ty_u8, 0xFFu64),
-            ((-128i64), 8u32, TermId.ty_i8, TermId.ty_u8, 0x80u64),
-            ((-1i64), 16u32, TermId.ty_i16, TermId.ty_u16, 0xFFFFu64),
-            ((-32768i64), 16u32, TermId.ty_i16, TermId.ty_u16, 0x8000u64),
-            ((-1i64), 32u32, TermId.ty_i32, TermId.ty_u32, 0xFFFF_FFFFu64),
-            ((i32.MIN.as(i64)), 32u32, TermId.ty_i32, TermId.ty_u32, 0x8000_0000u64),
-            ((-1i64), 64u32, TermId.ty_i64, TermId.ty_u64, u64.MAX),
-            (i64.MIN, 64u32, TermId.ty_i64, TermId.ty_u64, 0x8000_0000_0000_0000u64),
-        ];
+    let cases = [
+        ((-1i64), 8u32, TermId.ty_i8, TermId.ty_u8, 0xFFu64),
+        ((-128i64), 8u32, TermId.ty_i8, TermId.ty_u8, 0x80u64),
+        ((-1i64), 16u32, TermId.ty_i16, TermId.ty_u16, 0xFFFFu64),
+        ((-32768i64), 16u32, TermId.ty_i16, TermId.ty_u16, 0x8000u64),
+        ((-1i64), 32u32, TermId.ty_i32, TermId.ty_u32, 0xFFFF_FFFFu64),
+        ((i32.MIN.as(i64)), 32u32, TermId.ty_i32, TermId.ty_u32, 0x8000_0000u64),
+        ((-1i64), 64u32, TermId.ty_i64, TermId.ty_u64, u64.MAX),
+        (i64.MIN, 64u32, TermId.ty_i64, TermId.ty_u64, 0x8000_0000_0000_0000u64),
+    ];
 
     for idx in 0usize..cases.len() {
         let (val, width, s_ty, u_ty, expected_u) = cases[idx].*;
@@ -316,13 +315,12 @@ test wave18_issue_0183_negative_signed_ints_to_bitvec_and_back_in_both_tiers {
 
 test wave18_issue_0183_ieee_floats_to_bitvec_and_back_in_both_tiers {
     var pool = SemanticPool.new();
-    let cases =
-        [
-            (RawOp.lit_f16, 0x3E00u64, 16u32, TermId.ty_f16, TermId.ty_u16),
-            (RawOp.lit_bf16, 0xBFC0u64, 16u32, TermId.ty_bf16, TermId.ty_u16),
-            (RawOp.lit_f32, 0x3FC0_0000u64, 32u32, TermId.ty_f32, TermId.ty_u32),
-            (RawOp.lit_f64, 0x3FF8_0000_0000_0000u64, 64u32, TermId.ty_f64, TermId.ty_u64),
-        ];
+    let cases = [
+        (RawOp.lit_f16, 0x3E00u64, 16u32, TermId.ty_f16, TermId.ty_u16),
+        (RawOp.lit_bf16, 0xBFC0u64, 16u32, TermId.ty_bf16, TermId.ty_u16),
+        (RawOp.lit_f32, 0x3FC0_0000u64, 32u32, TermId.ty_f32, TermId.ty_u32),
+        (RawOp.lit_f64, 0x3FF8_0000_0000_0000u64, 64u32, TermId.ty_f64, TermId.ty_u64),
+    ];
 
     for idx in 0usize..cases.len() {
         let (lit_op, raw_bits, width, f_ty, u_ty) = cases[idx].*;
@@ -430,8 +428,10 @@ test issue_0206_invoke_fn_and_pipeline_reject_unsafe_fn_in_both_tiers {
                 eval_bytecode(pool.ref, code.ref, Slice<TermId>.empty(), budget.ref)# {
                     comptime_host_observe(req, k) => {
                         let rep: engine.HostObserveReply = req match {
-                            .decl_sig(d) if d == unsafe_decl => .ready(val.ComptimeVal.from_term_id(unsafe_fn_ty)),
-                            .decl_sig(d) if d == safe_decl => .ready(val.ComptimeVal.from_term_id(safe_fn_ty)),
+                            .decl_sig(d)
+                                if d == unsafe_decl => .ready(val.ComptimeVal.from_term_id(unsafe_fn_ty)),
+                            .decl_sig(d)
+                                if d == safe_decl => .ready(val.ComptimeVal.from_term_id(safe_fn_ty)),
                             _ => .failed(luna_base.diag_codes.E2502),
                         }
                         resume rep;
@@ -442,8 +442,10 @@ test issue_0206_invoke_fn_and_pipeline_reject_unsafe_fn_in_both_tiers {
                 eval_tier0(pool.ref, body.ref, Slice<TermId>.empty(), budget.ref)# {
                     comptime_host_observe(req, k) => {
                         let rep: engine.HostObserveReply = req match {
-                            .decl_sig(d) if d == unsafe_decl => .ready(val.ComptimeVal.from_term_id(unsafe_fn_ty)),
-                            .decl_sig(d) if d == safe_decl => .ready(val.ComptimeVal.from_term_id(safe_fn_ty)),
+                            .decl_sig(d)
+                                if d == unsafe_decl => .ready(val.ComptimeVal.from_term_id(unsafe_fn_ty)),
+                            .decl_sig(d)
+                                if d == safe_decl => .ready(val.ComptimeVal.from_term_id(safe_fn_ty)),
                             _ => .failed(luna_base.diag_codes.E2502),
                         }
                         resume rep;
@@ -464,7 +466,8 @@ test m2_open_tuple_iteration_inline_control_executes_in_both_tiers {
     var pool = SemanticPool.new();
     let list_head = DeclId.new(41u32).unwrap();
     let tuple_head = DeclId.new(42u32).unwrap();
-    let list_of_type = pool.application(RawTermTag.normal_form_type, list_head, [TermId.ty_type].as_slice());
+    let list_of_type =
+        pool.application(RawTermTag.normal_form_type, list_head, [TermId.ty_type].as_slice());
 
     -- Build a generic comptime body:
     --   comptime fn count_u32(args: S) -> i64 where S {
@@ -493,23 +496,45 @@ test m2_open_tuple_iteration_inline_control_executes_in_both_tiers {
     let once_loc = b.push_local(param_meta(bound_s, false)).unwrap();
     let slot_loc = b.push_local(param_meta(TermId.ty_integer, false)).unwrap();
     let ordinal = pool.alloc_term(RawTermTag.rigid_value, slot_loc.raw_u32());
-    let field_ty = pool.intern(RawTermTag.field_type, 0u32, [bound_s.raw_u32(), ordinal.raw_u32()].as_slice());
+    let field_ty =
+        pool.intern(RawTermTag.field_type, 0u32, [bound_s.raw_u32(), ordinal.raw_u32()].as_slice());
     let elem_loc = b.push_local(param_meta(field_ty, false)).unwrap();
 
     let zero = b.push_expr(RawOp.lit_i64, 0u64, ty(TermId.ty_i64));
-    let init_acc = b.push_expr(RawOp.let_op, luna_body_ir.pack2(acc_loc.raw_u32(), zero.raw_u32()), ty(TermId.ty_void));
+    let init_acc =
+        b
+            .push_expr(
+                RawOp.let_op,
+                luna_body_ir.pack2(acc_loc.raw_u32(), zero.raw_u32()),
+                ty(TermId.ty_void),
+            );
 
     let read_args = b.local_read(args_loc).unwrap();
     let once_bind =
-        b.push_expr(RawOp.let_op, luna_body_ir.pack2(once_loc.raw_u32(), read_args.raw_u32()), ty(TermId.ty_void));
+        b
+            .push_expr(
+                RawOp.let_op,
+                luna_body_ir.pack2(once_loc.raw_u32(), read_args.raw_u32()),
+                ty(TermId.ty_void),
+            );
     let at_expr = b.push_expr(RawOp.comptime_value, ordinal.raw_u32().as(u64), ty(TermId.ty_integer));
     let slot_bind =
-        b.push_expr(RawOp.let_op, luna_body_ir.pack2(slot_loc.raw_u32(), at_expr.raw_u32()), ty(TermId.ty_void));
+        b
+            .push_expr(
+                RawOp.let_op,
+                luna_body_ir.pack2(slot_loc.raw_u32(), at_expr.raw_u32()),
+                ty(TermId.ty_void),
+            );
     let read_once = b.local_read(once_loc).unwrap();
     let indexed =
         b.push_expr(RawOp.index, luna_body_ir.pack2(read_once.raw_u32(), at_expr.raw_u32()), ty(field_ty));
     let elem_bind =
-        b.push_expr(RawOp.let_op, luna_body_ir.pack2(elem_loc.raw_u32(), indexed.raw_u32()), ty(TermId.ty_void));
+        b
+            .push_expr(
+                RawOp.let_op,
+                luna_body_ir.pack2(elem_loc.raw_u32(), indexed.raw_u32()),
+                ty(TermId.ty_void),
+            );
 
     let elem_ty_expr = b.push_expr(RawOp.type_value, field_ty.raw_u32().as(u64), ty(TermId.ty_type));
     let u32_ty_expr = b.push_expr(RawOp.type_value, TermId.ty_u32.raw_u32().as(u64), ty(TermId.ty_type));
@@ -518,7 +543,12 @@ test m2_open_tuple_iteration_inline_control_executes_in_both_tiers {
     let one = b.push_expr(RawOp.lit_i64, 1u64, ty(TermId.ty_i64));
     let next_acc = b.binary(RawOp.int_add, cur_acc, one, ty(TermId.ty_i64)).unwrap();
     let set_acc =
-        b.push_expr(RawOp.assign_local, luna_body_ir.pack2(acc_loc.raw_u32(), next_acc.raw_u32()), ty(TermId.ty_void));
+        b
+            .push_expr(
+                RawOp.assign_local,
+                luna_body_ir.pack2(acc_loc.raw_u32(), next_acc.raw_u32()),
+                ty(TermId.ty_void),
+            );
     let noop = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
     let branch =
         b
@@ -539,9 +569,11 @@ test m2_open_tuple_iteration_inline_control_executes_in_both_tiers {
     std.panic.assert(body.flags.has_inline_control);
 
     -- Case 1: empty Tuple<> -> 0
-    let empty_list = pool.intern(RawTermTag.val_nominal, 0u32, [list_of_type.raw_u32(), u32.MAX, 0u32].as_slice());
+    let empty_list =
+        pool.intern(RawTermTag.val_nominal, 0u32, [list_of_type.raw_u32(), u32.MAX, 0u32].as_slice());
     let empty_tuple_ty = pool.application(RawTermTag.normal_form_type, tuple_head, [empty_list].as_slice());
-    let inst_empty = pool.intern(RawTermTag.val_fn, 0u32, [220u32, 1u32, empty_tuple_ty.raw_u32()].as_slice());
+    let inst_empty =
+        pool.intern(RawTermTag.val_fn, 0u32, [220u32, 1u32, empty_tuple_ty.raw_u32()].as_slice());
 
     -- Case 2: Tuple<u32, bool, u32> -> 2
     let three_list =
@@ -559,7 +591,8 @@ test m2_open_tuple_iteration_inline_control_executes_in_both_tiers {
                 ].as_slice(),
             );
     let three_tuple_ty = pool.application(RawTermTag.normal_form_type, tuple_head, [three_list].as_slice());
-    let inst_three = pool.intern(RawTermTag.val_fn, 0u32, [220u32, 1u32, three_tuple_ty.raw_u32()].as_slice());
+    let inst_three =
+        pool.intern(RawTermTag.val_fn, 0u32, [220u32, 1u32, three_tuple_ty.raw_u32()].as_slice());
     let v10 = pool.alloc_term(RawTermTag.val_int, 10u32);
     let v20 = pool.alloc_term(RawTermTag.val_int, 20u32);
     let three_val =
@@ -588,7 +621,7 @@ test m2_open_tuple_iteration_inline_control_executes_in_both_tiers {
             }
         } else {
             var scratch = bytecode.create(body.owner);
-            tier0.run(m0.ref, body.ref, scratch.ref, a0.as_slice(), .instance = inst_empty)# {
+            tier0.run(m0.ref, body.ref, scratch.ref, a0, .instance = inst_empty)# {
                 comptime_host_observe(_, _) => error ComptimeErr.HostFailed,
                 comptime_side_effect(_) => error ComptimeErr.HostFailed,
             }
@@ -606,7 +639,7 @@ test m2_open_tuple_iteration_inline_control_executes_in_both_tiers {
             }
         } else {
             var scratch = bytecode.create(body.owner);
-            tier0.run(m1.ref, body.ref, scratch.ref, a1.as_slice(), .instance = inst_three)# {
+            tier0.run(m1.ref, body.ref, scratch.ref, a1, .instance = inst_three)# {
                 comptime_host_observe(_, _) => error ComptimeErr.HostFailed,
                 comptime_side_effect(_) => error ComptimeErr.HostFailed,
             }
@@ -662,14 +695,13 @@ test m2_witness_call_forwards_both_impl_subst_and_method_arguments {
             )
             .unwrap();
     let fn_ty = pool.intern(RawTermTag.function, 0u32, [TermId.ty_bool.raw_u32(), 0u32].as_slice());
-    let m_words =
-        [
-            luna_body_ir.BodyOperand.decl(iface_id),
-            .word(0u32),
-            .word(1u32),
-            .ty(ty(TermId.ty_type)),
-            .ty(ty(TermId.ty_u32)),
-        ];
+    let m_words = [
+        luna_body_ir.BodyOperand.decl(iface_id),
+        .word(0u32),
+        .word(1u32),
+        .ty(ty(TermId.ty_type)),
+        .ty(ty(TermId.ty_u32)),
+    ];
     let method_expr =
         b.packet_expr(RawOp.trait_method, .decl(callee_id), m_words.as_slice(), ty(fn_ty)).unwrap();
     let call_expr = b.call_witness(slot, [method_expr].as_slice(), ty(TermId.ty_bool)).unwrap();
@@ -682,28 +714,30 @@ test m2_witness_call_forwards_both_impl_subst_and_method_arguments {
             eval_bytecode(pool.ref, code.ref, Slice<TermId>.empty(), budget.ref)# {
                 comptime_host_observe(req, k) => {
                     let rep: engine.HostObserveReply = req match {
-                        .ensure_instance { declaration, instance: _ } if declaration == callee_id =>
-                            .bytecode(compile_body_to_bc(callee_body.ref).unwrap()),
+                        .ensure_instance { declaration, instance: _ }
+                            if declaration
+                                == callee_id => .bytecode(compile_body_to_bc(callee_body.ref).unwrap()),
                         _ => .failed(luna_base.diag_codes.E2502),
                     }
                     resume rep;
                 },
                 comptime_side_effect(_) => error ComptimeErr.HostFailed,
             }
-                .unwrap()
+            .unwrap()
         } else {
             eval_tier0(pool.ref, caller_body.ref, Slice<TermId>.empty(), budget.ref)# {
                 comptime_host_observe(req, k) => {
                     let rep: engine.HostObserveReply = req match {
-                        .ensure_instance { declaration, instance: _ } if declaration == callee_id =>
-                            .bytecode(compile_body_to_bc(callee_body.ref).unwrap()),
+                        .ensure_instance { declaration, instance: _ }
+                            if declaration
+                                == callee_id => .bytecode(compile_body_to_bc(callee_body.ref).unwrap()),
                         _ => .failed(luna_base.diag_codes.E2502),
                     }
                     resume rep;
                 },
                 comptime_side_effect(_) => error ComptimeErr.HostFailed,
             }
-                .unwrap()
+            .unwrap()
         }
         std.panic.assert_eq(res, TermId.val_true);
     }

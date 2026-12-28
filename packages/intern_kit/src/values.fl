@@ -31,6 +31,9 @@ where
 {
     pub spec fn buffer(*self) -> MemoryView = self.table.storage.buffer();
 
+    -- Interning can also reallocate the lookup table without moving a value.
+    pub spec fn insertion_view(*self) -> MemoryView = self.table.storage.insertion_view();
+
     pub fn new() -> Self {
         Self { table: FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc> { storage: Storage<Tag, T, A, alloc>.new() } }
     }

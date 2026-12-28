@@ -133,7 +133,7 @@ fn tuple_scatter_row(base: ?*u8, cap: usize, row: usize, value: Tup)
 where
     Tup: Type,
     requires Type.predicates.is_tuple(Tup),
-    outcomes modify(base'reach) and connect(value'reach, base'reach) and system(),
+    outcomes read(value'cell) and modify(base'reach) and connect(value'reach, base'reach) and system(),
 {
     var wrapped = MaybeUninit<Tup>.new(value);
 
@@ -399,7 +399,7 @@ where
 
     pub fn push_raw(*self, value: Tup) -> !AllocErr void
     where
-        outcomes realloc_effect(self, self.buffer(), alloc) and connect(value'reach, self.buffer()),
+        outcomes realloc_effect(self, self.buffer(), alloc) and read(value'cell) and connect(value'reach, self.buffer()),
     {
         let len = self.raw_len.*;
         if tuple_is_all_zst<Tup>() {
@@ -413,14 +413,14 @@ where
 
     pub fn try_push(*self, value: Tup) -> !AllocErr void
     where
-        outcomes realloc_effect(self, self.buffer(), alloc) and connect(value'reach, self.buffer()),
+        outcomes realloc_effect(self, self.buffer(), alloc) and read(value'cell) and connect(value'reach, self.buffer()),
     {
         self.push_raw(value)
     }
 
     pub fn push(*self, value: Tup) -> !DecideAllocErr(alloc) void
     where
-        outcomes realloc_effect(self, self.buffer(), alloc) and connect(value'reach, self.buffer()),
+        outcomes realloc_effect(self, self.buffer(), alloc) and read(value'cell) and connect(value'reach, self.buffer()),
     {
         deliver_alloc<alloc>(self.push_raw(value))
     }
@@ -435,7 +435,7 @@ where
 
     pub fn set(*self, index: usize, value: Tup) -> bool
     where
-        outcomes modify(self, self.buffer()) and connect(value'reach, self.buffer())
+        outcomes modify(self, self.buffer()) and read(value'cell) and connect(value'reach, self.buffer())
             and heap_effect(),
     {
         if index >= self.raw_len.* {

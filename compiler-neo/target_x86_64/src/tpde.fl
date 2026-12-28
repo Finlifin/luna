@@ -295,8 +295,7 @@ where
     let code_bytes = emitted.len();
     let product = CguProduct<.A = A, .allocator = alloc> {
         header: header,
-        payload: ProductPayload<.A = A, .allocator = alloc>
-            .native_sections {
+        payload: ProductPayload<.A = A, .allocator = alloc>.native_sections {
             sections: sections,
             relocs: prod_relocs,
             debug_bytes: Vec<u8, .A = A, .allocator = alloc>.new(),
@@ -402,7 +401,9 @@ where
         ctx.code.try_lea(Gpr64.rsp, MemAddr.disp(Gpr64.rbp, 0i32 - frame.as(i32)))!;
         for rev in 0u8..16u8 {
             let reg = Gpr64.from_u8(15u8 - rev).unwrap();
-            if (saved and reg.bit_mask()) != 0 { ctx.code.try_pop_r(reg)!; }
+            if (saved and reg.bit_mask()) != 0 {
+                ctx.code.try_pop_r(reg)!;
+            }
         }
     }
     ctx.code.try_mov_rr64(Gpr64.rsp, Gpr64.rbp)!;
@@ -414,14 +415,22 @@ where
     let probe_start = ctx.code.len();
     if sub_imm >= 4096u32 {
         map_tpde_enc(ctx.code.try_emit_inline_stack_probe_r11(sub_imm))!;
-        ctx.code.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0xE9u8), .imm = InstImm.imm32(0u32)))!;
+        ctx
+            .code
+            .try_emit_legacy_unchecked(
+                LegacyInst.bare(OpcodeBytes.op1(0xE9u8), .imm = InstImm.imm32(0u32)),
+            )!;
         ctx.regs.mark_used(Gpr64.r11);
     }
     let body_end = ctx.code.len();
     ctx.code.try_push_r(Gpr64.rbp)!;
     ctx.code.try_mov_rr64(Gpr64.rbp, Gpr64.rsp)!;
     if sub_imm >= 4096u32 {
-        ctx.code.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0xE9u8), .imm = InstImm.imm32(0u32)))!;
+        ctx
+            .code
+            .try_emit_legacy_unchecked(
+                LegacyInst.bare(OpcodeBytes.op1(0xE9u8), .imm = InstImm.imm32(0u32)),
+            )!;
         ctx.code.try_emit_nop_pad(2usize)!;
     } else if sub_imm > 0u32 {
         ctx.code.try_sub_ri32(Gpr64.rsp, sub_imm.as(i32))!;
@@ -429,7 +438,9 @@ where
     let pushes = ctx.code.len();
     for i in 0u8..16u8 {
         let reg = Gpr64.from_u8(i).unwrap();
-        if (saved and reg.bit_mask()) != 0 { ctx.code.try_push_r(reg)!; }
+        if (saved and reg.bit_mask()) != 0 {
+            ctx.code.try_push_r(reg)!;
+        }
     }
     if sub_imm >= 4096u32 {
         let pushes_len = ctx.code.len() - pushes;
@@ -475,8 +486,7 @@ where
     requires A :- Allocator,
     quote .alloc: lift *A = DefaultAllocator.default,
 {
-    deliver_domain_alloc<
-        alloc>(
+    deliver_domain_alloc<alloc>(
         X86CodegenErr,
         try_compile_flow_tpde<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(graph, config),
     )
@@ -502,33 +512,32 @@ test tpde_canonical_section_digest_masks_monotonic_and_adjacent_reloc_holes {
     code_b[31usize].* = 0xFFu8;
 
     let tgt = DiskHandle.imported_at(0u32).unwrap();
-    let relocs =
-        [
-            CompactReloc {
-                section_idx: 0u32,
-                kind: 4u8,
-                _pad0: 0u8,
-                offset: 4u32,
-                target: tgt,
-                addend: -4i32,
-            },
-            CompactReloc {
-                section_idx: 0u32,
-                kind: 1u8,
-                _pad0: 0u8,
-                offset: 8u32,
-                target: tgt,
-                addend: 0i32,
-            },
-            CompactReloc {
-                section_idx: 0u32,
-                kind: 4u8,
-                _pad0: 0u8,
-                offset: 30u32,
-                target: tgt,
-                addend: -4i32,
-            },
-        ];
+    let relocs = [
+        CompactReloc {
+            section_idx: 0u32,
+            kind: 4u8,
+            _pad0: 0u8,
+            offset: 4u32,
+            target: tgt,
+            addend: -4i32,
+        },
+        CompactReloc {
+            section_idx: 0u32,
+            kind: 1u8,
+            _pad0: 0u8,
+            offset: 8u32,
+            target: tgt,
+            addend: 0i32,
+        },
+        CompactReloc {
+            section_idx: 0u32,
+            kind: 4u8,
+            _pad0: 0u8,
+            offset: 30u32,
+            target: tgt,
+            addend: -4i32,
+        },
+    ];
     let da = compute_canonical_section_digest(code_a.as_slice(), relocs.as_slice());
     let db = compute_canonical_section_digest(code_b.as_slice(), relocs.as_slice());
     std.panic.assert_eq(da, db);

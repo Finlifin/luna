@@ -299,11 +299,12 @@ pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
             path = package / "umbrella.fl"
         path.write_text(source)
         args = ["check", path]
-        if code == "E2510":
+        needs_library = code in {"E2510", "E7405"}
+        if needs_library:
             args += ["--sysroot", "library", "--cache-dir", directory / "stage1-cache"]
         if code == "E8102":
             args = ["dump", "iir", path, "--entry", "main"]
-        if code in {"E2101", "E2211", "E2236", "E2501", "E2505", "E2511", "E7405", "E7409"}:
+        if code in {"E2101", "E2211", "E2236", "E2501", "E2505", "E2511", "E7409"}:
             args += ["--sysroot", sysroot]
         if code == "E2290":
             serial = execute(binary, *args, "--format", "json", "--no-ansi", "-j", "1")
@@ -311,7 +312,9 @@ pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
             schema(serial_report, source, args[0])
             assert serial.returncode == 1
             args += ["-j", "4"]
-        response = execute(binary, *args, "--format", "json", "--no-ansi")
+        # A fresh cache checks the full sysroot before the first user file.
+        response = execute(binary, *args, "--format", "json", "--no-ansi",
+                           timeout=240 if needs_library else 90)
         report = json.loads(response.stdout)
         schema(report, source, args[0])
         if code == "E2290":

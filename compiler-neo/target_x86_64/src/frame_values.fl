@@ -278,27 +278,12 @@ fn fold_redundant_extensions(
         if width == 0u32 {
             let base = row.operands.start_usize();
             let count = row.operands.len_usize();
-            if
-                op
-                    matches .add_rr32
-                    or .sub_rr32
-                    or .imul_rr32
-                    or .and_rr32
-                    or .or_rr32
-                    or .xor_rr32
-            {
+            if op matches .add_rr32 or .sub_rr32 or .imul_rr32 or .and_rr32 or .or_rr32 or .xor_rr32 {
                 continue while count != 3usize;
                 bypass_low_use(func, i, base + 2usize, 4u32);
                 continue;
             }
-            if
-                op
-                    matches .imul_rri32_w32
-                    or .lea_disp32
-                    or .popcnt_rr32
-                    or .lzcnt_rr32
-                    or .tzcnt_rr32
-            {
+            if op matches .imul_rri32_w32 or .lea_disp32 or .popcnt_rr32 or .lzcnt_rr32 or .tzcnt_rr32 {
                 continue while count < 2usize;
                 bypass_low_use(func, i, base + 1usize, 4u32);
                 continue;
@@ -364,7 +349,9 @@ fn replacement(
             return null while src.payload != 0u32 or store_width < load_width;
             return (X86MachOp.vpxor_zero_x, src);
         }
-        return null while src.role != .use_vreg or src.reg_class != .vec128 or src.is_kill()
+        return null while src.role != .use_vreg
+            or src.reg_class != .vec128
+            or src.is_kill()
             or store_width != load_width;
         return (X86MachOp.mov_rr64, src);
     }
@@ -547,7 +534,10 @@ fn try_forward_frame_values(
                 if rel_lo >= 4u32 {
                     words[hi_idx].* = entry;
                     if words[lo_idx].* is prev? do {
-                        if prev.slot == base.payload and range_overlaps(prev.offset, prev.width, off, width) {
+                        if
+                            prev.slot == base.payload
+                                and range_overlaps(prev.offset, prev.width, off, width)
+                        {
                             words[lo_idx].* = null;
                         }
                     }
@@ -556,7 +546,10 @@ fn try_forward_frame_values(
                     if rel_hi > 4u32 {
                         words[hi_idx].* = null;
                     } else if words[hi_idx].* is prev? do {
-                        if prev.slot == base.payload and range_overlaps(prev.offset, prev.width, off, width) {
+                        if
+                            prev.slot == base.payload
+                                and range_overlaps(prev.offset, prev.width, off, width)
+                        {
                             words[hi_idx].* = null;
                         }
                     }
@@ -573,11 +566,7 @@ fn try_forward_frame_values(
                         and prior.slot == base.payload
                         and prior.offset == off
                         and prior.width >= width
-                {
-                    replacement(func, prior.src, dst.reg_class, prior.width, width)
-                } else {
-                    null
-                }
+                { replacement(func, prior.src, dst.reg_class, prior.width, width) } else { null }
             } else {
                 null
             }

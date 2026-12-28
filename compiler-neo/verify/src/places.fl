@@ -53,6 +53,11 @@ struct Place {
     -- A formal carried view may be empty after specialization.
     -- This bit describes the substitution, not a new alias class.
     carried: bool = false,
+
+    -- The returned pointer targets a type distinct from any empty
+    -- singleton. This only distinguishes the physical bytes once a
+    -- quote actually resolves to such a singleton, never the lifetime.
+    distinct_payload: bool = false,
 }
 
 derive Clone, Copy, Eq, Debug for Place;
@@ -100,6 +105,7 @@ impl Place {
         Self {
             root: self.root,
             ordinal: self.ordinal,
+            distinct_payload: self.distinct_payload,
             depth: count,
             path: self.segment(skip, count, Self.stride(count), id)!,
             indirect: self.indirect.wrapping_shr(skip),
@@ -113,6 +119,10 @@ impl Place {
     -- A default by-value write is an upper bound on mutable origins.
     -- Unlike a declared or observed write, it excludes direct constants.
     const DEFAULT_VALUE_WRITE: Self = Self { root: .external, ordinal: 3u32 }
+
+    -- A default bound on a hidden environment can only write state
+    -- present in that environment. A real write never uses this marker.
+    const DEFAULT_ENV_WRITE: Self = Self { root: .external, ordinal: 4u32 }
 
     fn local(body: *BodyIr, idx: LocalIdx) -> !VerifyErr Self {
         let locals = body.locals_slice();
@@ -150,6 +160,7 @@ impl Place {
         Self {
             root: self.root,
             ordinal: self.ordinal,
+            distinct_payload: self.distinct_payload,
             depth: self.depth + 1u32,
             path: previous.wrapping_shl(width) + field.as(u64),
             indirect: self.indirect.wrapping_shl(1u32),
@@ -197,6 +208,11 @@ impl Place {
         Self {
             root: base.root,
             ordinal: base.ordinal,
+            distinct_payload: base.distinct_payload
+                or (self.distinct_payload
+                    and base.depth == 0u32
+                    and base.projection.is_none()
+                    and (base.root matches .env_param or .impl_quote or .global)),
             depth: depth,
             path: start.wrapping_shl(width * self.depth) + end,
             indirect: base.indirect.wrapping_shl(self.depth) + self.indirect,
@@ -293,6 +309,7 @@ impl Place {
         out
             .push(
                 self.depth
+                    + self.distinct_payload.select(128u32, 0u32)
                     + self.indirect'bitvec[0..8].as(u32).wrapping_shl(8u32)
                     + self.path'bitvec[32..48].as(u32).wrapping_shl(16u32),
             );
@@ -306,7 +323,9 @@ impl Place {
         let carried = first'bitvec[8..9].as(u32) != 0u32;
         return null while carried and root != .param;
         let packed = words[at + 2usize].*;
-        let depth = packed'bitvec[0..8].as(u32);
+        let depth = packed'bitvec[0..7].as(u32);
+        let distinct = packed'bitvec[7..8].as(u32) != 0u32;
+        return null while distinct and not (root matches .env_param or .impl_quote or .global);
         let indirect = packed'bitvec[8..16].as(u32) + first'bitvec[9..16].as(u32).wrapping_shl(8u32);
         let path =
             words[at + 3usize].*.as(u64)
@@ -327,6 +346,7 @@ impl Place {
             path: path,
             indirect: indirect,
             carried: carried,
+            distinct_payload: distinct,
         }
     }
 }
@@ -459,6 +479,10 @@ impl Fact {
         if self.place.projection.is_some() or self.target.projection.is_some() {
             return self == other;
         }
+        -- A conditional payload access must never subsume a direct
+        -- access to the quote itself in an inferred summary.
+        return false while (self.place.distinct_payload and not other.place.distinct_payload)
+            or (self.target.distinct_payload and not other.target.distinct_payload);
         return false while self.action != other.action or not self.place.covers(other.place);
         if self.action == .returned {
             return true;
@@ -466,7 +490,7 @@ impl Fact {
         if
             self.action == .write
                 and self.target == Place.EXTERNAL
-                and other.target == Place.DEFAULT_VALUE_WRITE
+                and (other.target == Place.DEFAULT_VALUE_WRITE or other.target == Place.DEFAULT_ENV_WRITE)
         {
             return true;
         }
@@ -670,4 +694,24 @@ test root_discrete_tag_gives_place_zero_cost_optional_niche {
     let some_place: ?Place = Place { root: .param, ordinal: 3u32 }
     std.panic.assert_eq(some_place.unwrap().root, Root.param);
     std.panic.assert_eq(some_place.unwrap().ordinal, 3u32);
+}
+
+test distinct_payload_keeps_quote_identity_and_direct_effects {
+    let id = ExprId.new(0u32).unwrap();
+    let quote_root = Place { root: .impl_quote, ordinal: 2u32, distinct_payload: true }
+    let deferred = quote_root.rebase(Place { root: .env_param, ordinal: 1u32 }, id).unwrap();
+    let global = Place { root: .global, ordinal: 7u32 }
+    let payload = deferred.rebase(global, id).unwrap();
+    std.panic.assert(payload.distinct_payload);
+    std.panic.assert(global.covers(payload));
+    let local = Place { root: .stack, ordinal: 3u32 }
+    std.panic.assert_eq(deferred.rebase(local, id).unwrap(), local);
+    let access = Fact { action: .write, place: payload }
+    let direct = Fact { action: .write, place: global }
+    std.panic.assert(not access.covers(direct));
+    var words = Vec<u32>.new();
+    access.encode(words.ref);
+    std.panic.assert_eq(Fact.decode(words.as_slice(), 0usize).unwrap(), access);
+    words.set(1usize, Root.param.tag());
+    std.panic.assert(Fact.decode(words.as_slice(), 0usize).is_none());
 }

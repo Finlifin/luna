@@ -8,10 +8,10 @@ pub use assemble.{
     build_package_set_base_with_asts,
     build_package_set_observed,
     extend_package_set,
-    extend_package_set_owned,
     extend_package_set_observed,
-    stop_resolution,
+    extend_package_set_owned,
     resolve_file,
+    stop_resolution,
 }
 pub use ast_cache.{ParsedAstCache, SyntaxCache}
 pub use binding_names.BindingIndex;

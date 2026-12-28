@@ -443,9 +443,7 @@ test remap_type_ref_env_remaps_local_field_rigid_bound_and_keeps_globals {
     src
         .deliveries
         .push(luna_body_ir.RuntimeDelivery { target_hole: 1u16, source: .from_global_static(g99) });
-    src
-        .deliveries
-        .push(luna_body_ir.RuntimeDelivery { target_hole: 2u16, source: .from_local_addr(1u32) });
+    src.deliveries.push(luna_body_ir.RuntimeDelivery { target_hole: 2u16, source: .from_local_addr(1u32) });
 
     var local_remap = std.collections.HashMap<luna_body_ir.LocalIdx, luna_body_ir.LocalIdx>.new();
     let _ = local_remap.insert(loc0, dst7);
@@ -458,12 +456,13 @@ test remap_type_ref_env_remaps_local_field_rigid_bound_and_keeps_globals {
                 [
                     luna_pool.RuntimeAtom.local_slot(0u32),
                     luna_pool.RuntimeAtom { kind: .local_slot, payload_a: 1u32, payload_b: 1u32 },
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let mapped_loc =
         remap_type_ref_env(pool.ref, src.ref, local_remap.ref, TypeRef.with_env(TermId.ty_u64, env_loc));
-    std.panic.assert_eq(pool.env_atom(mapped_loc.env, 0usize).unwrap(), luna_pool.RuntimeAtom.local_slot(7u32));
+    std
+        .panic
+        .assert_eq(pool.env_atom(mapped_loc.env, 0usize).unwrap(), luna_pool.RuntimeAtom.local_slot(7u32));
     std
         .panic
         .assert_eq(
@@ -474,7 +473,9 @@ test remap_type_ref_env_remaps_local_field_rigid_bound_and_keeps_globals {
     -- 2. field_proj
     let env_fp =
         pool
-            .intern_env([luna_pool.RuntimeAtom { kind: .field_proj, payload_a: 1u32, payload_b: 3u32 }].as_slice());
+            .intern_env(
+                [luna_pool.RuntimeAtom { kind: .field_proj, payload_a: 1u32, payload_b: 3u32 }].as_slice(),
+            );
     let mapped_fp =
         remap_type_ref_env(pool.ref, src.ref, local_remap.ref, TypeRef.with_env(TermId.ty_u64, env_fp));
     std
@@ -488,14 +489,19 @@ test remap_type_ref_env_remaps_local_field_rigid_bound_and_keeps_globals {
     let env_rigid =
         pool
             .intern_env(
-                [luna_pool.RuntimeAtom { kind: .rigid_param, payload_a: src_decl.raw_u32(), payload_b: 0u32 }]
-                    .as_slice(),
+                [
+                    luna_pool
+                        .RuntimeAtom { kind: .rigid_param, payload_a: src_decl.raw_u32(), payload_b: 0u32 },
+                ].as_slice(),
             );
     let mapped_rigid =
         remap_type_ref_env(pool.ref, src.ref, local_remap.ref, TypeRef.with_env(TermId.ty_u64, env_rigid));
     std
         .panic
-        .assert_eq(pool.env_atom(mapped_rigid.env, 0usize).unwrap(), luna_pool.RuntimeAtom.local_slot(7u32));
+        .assert_eq(
+            pool.env_atom(mapped_rigid.env, 0usize).unwrap(),
+            luna_pool.RuntimeAtom.local_slot(7u32),
+        );
 
     -- 4. depth-0 bound_var resolved via env_params and deliveries
     let env_bound =
@@ -505,15 +511,22 @@ test remap_type_ref_env_remaps_local_field_rigid_bound_and_keeps_globals {
                     luna_pool.RuntimeAtom { kind: .bound_var, payload_a: 0u32, payload_b: 0u32 },
                     luna_pool.RuntimeAtom { kind: .bound_var, payload_a: 1u32, payload_b: 0u32 },
                     luna_pool.RuntimeAtom { kind: .bound_var, payload_a: 2u32, payload_b: 0u32 },
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let mapped_bound =
         remap_type_ref_env(pool.ref, src.ref, local_remap.ref, TypeRef.with_env(TermId.ty_u64, env_bound));
     std
         .panic
-        .assert_eq(pool.env_atom(mapped_bound.env, 0usize).unwrap(), luna_pool.RuntimeAtom.local_slot(7u32));
-    std.panic.assert_eq(pool.env_atom(mapped_bound.env, 1usize).unwrap(), luna_pool.RuntimeAtom.global_addr(g99));
+        .assert_eq(
+            pool.env_atom(mapped_bound.env, 0usize).unwrap(),
+            luna_pool.RuntimeAtom.local_slot(7u32),
+        );
+    std
+        .panic
+        .assert_eq(
+            pool.env_atom(mapped_bound.env, 1usize).unwrap(),
+            luna_pool.RuntimeAtom.global_addr(g99),
+        );
     std
         .panic
         .assert_eq(

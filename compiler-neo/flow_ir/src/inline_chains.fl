@@ -16,7 +16,10 @@ struct Origin {
 derive Clone, Copy for Origin;
 
 fn formal_index(g: *FlowGraph<.A = A, .allocator = alloc>, v: FlowValId) -> ?usize
-where A: Type, requires A :- Allocator, quote alloc: lift *A
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     return null while not v.is_region_arg();
     let args = g.region_row(g.root_region.*?)?.args;
@@ -27,14 +30,19 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
 }
 
 fn origins(g: *FlowGraph<.A = A, .allocator = alloc>) -> !AllocErr Vec<Origin, .A = A, .allocator = alloc>
-where A: Type, requires A :- Allocator, quote alloc: lift *A
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     var table = Vec<Origin, .A = A, .allocator = alloc>.try_with_capacity(g.state_chain_count())!;
     var has_private = false;
     for i in 0usize..g.state_chain_count() {
         let kind = g.state_chain_kind(StateChainId.from_index(i).unwrap()).unwrap();
         if kind is .mem_disjoint(k) do {
-            if k != 0u32 { has_private = true; }
+            if k != 0u32 {
+                has_private = true;
+            }
         }
         table.try_push(Origin { kind: kind })!;
     }
@@ -69,9 +77,7 @@ fn find_unique(
     ports: Slice<Origin>,
     actuals: Slice<FlowValId>,
     source: Origin,
-) -> ?StateChainId
-where A: Type, requires A :- Allocator, quote alloc: lift *A
-{
+) -> ?StateChainId where A: Type, requires A :- Allocator, quote alloc: lift *A {
     return null while source.unknown;
     let actual = actuals.get(source.formal?)?;
     let index = formal_index(caller, actual)?;
@@ -94,9 +100,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
 fn ensure(
     caller: *FlowGraph<.A = A, .allocator = alloc>,
     kind: StateChainKind,
-) -> !AllocErr StateChainId
-where A: Type, requires A :- Allocator, quote alloc: lift *A
-{
+) -> !AllocErr StateChainId where A: Type, requires A :- Allocator, quote alloc: lift *A {
     for i in 0usize..caller.state_chain_count() {
         let id = StateChainId.from_index(i).unwrap();
         return id while caller.state_chain_kind(id) == kind;
@@ -123,7 +127,11 @@ where
         let id = source.kind match {
             .system_io => StateChainId.root_io,
             .mem_disjoint(k) => {
-                let bound = if k == 0u32 { null } else { find_unique(caller, ports.as_slice(), actuals, source) }
+                let bound = if k == 0u32 {
+                    null
+                } else {
+                    find_unique(caller, ports.as_slice(), actuals, source)
+                }
                 if bound is found? do { found } else { ensure(caller, shared)! }
             },
             _ => ensure(caller, source.kind)!,

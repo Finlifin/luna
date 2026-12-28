@@ -1173,6 +1173,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             subject: TermId,
             assoc_map: &'a HashMap<fcu::SymId, TermId>,
             recipes: &'a [DeclId],
+            methods: &'a [DeclId],
             args: &'a [TermId],
             impl_params: u32,
         }
@@ -1225,6 +1226,39 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                         ..
                     } if interface == self.trait_decl && base == lift(self.subject) => {
                         self.fcu.decls.meta(member).map(|m| m.name)
+                    }
+                    TermData::ComptimeCall {
+                        decl,
+                        ty,
+                        type_args,
+                        args,
+                    } => {
+                        // Only an unqualified call to this trait's own member
+                        // uses the current witness. A call with an explicit
+                        // receiver must dispatch against that receiver.
+                        if type_args.is_empty()
+                            && let Some(meta) = self.fcu.decls.meta(decl)
+                            && meta.parent.get() == Some(self.trait_decl)
+                            && meta.kind == DeclKind::Method
+                            && meta.flags.contains(fcu::DeclFlags::IS_COMPTIME)
+                            && let Some(&selected) = self.methods.iter().find(|id| {
+                                self.fcu.decls.meta(**id).is_some_and(|m| {
+                                    m.name == meta.name
+                                        && m.flags.contains(fcu::DeclFlags::IS_COMPTIME)
+                                })
+                            })
+                        {
+                            return pool.intern_term(
+                                self.tid,
+                                &TermKey::ComptimeCall {
+                                    decl: selected,
+                                    ty,
+                                    type_args: &type_args,
+                                    args: &args,
+                                },
+                            );
+                        }
+                        None
                     }
                     TermData::Nominal { decl, args } => {
                         if let Some(meta) = self.fcu.decls.meta(decl)
@@ -1372,6 +1406,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             subject,
             assoc_map: &assoc_map,
             recipes: &assoc_decls,
+            methods: &impl_methods,
             args: &[],
             impl_params: 0,
         };
@@ -2722,6 +2757,11 @@ enum CanonReq {
     Ident(String),
     Deref(Box<CanonReq>),
     Ref(Box<CanonReq>),
+    Cell(Box<CanonReq>),
+    Reach(Box<CanonReq>),
+    RefCell(Box<CanonReq>, Option<Box<CanonReq>>),
+    CallView(Box<CanonReq>),
+    Old(Box<CanonReq>),
     Proj(Box<CanonReq>, String),
     Index(Box<CanonReq>, Vec<CanonReq>),
     Not(Box<CanonReq>),
@@ -2731,7 +2771,8 @@ enum CanonReq {
     Or(Box<CanonReq>, Box<CanonReq>),
     Arith(u8, Box<CanonReq>, Box<CanonReq>),
     Call(Box<CanonReq>, Vec<CanonReq>),
-    Opaque(u32),
+    // An opaque expression ID is meaningful only within its source file.
+    Opaque(u16, u32, u32),
 }
 
 fn parse_req_int_lit(s: &str) -> Option<i128> {
@@ -2785,7 +2826,17 @@ fn req_expr_mentions_runtime_param_or_lit(
             req_expr_mentions_runtime_param_or_lit(file, *l, param_names, depth + 1)
                 || req_expr_mentions_runtime_param_or_lit(file, *r, param_names, depth + 1)
         }
-        OwnedExprKind::Unary(_, inner)
+        OwnedExprKind::TakeRefCell { target, range } => {
+            req_expr_mentions_runtime_param_or_lit(file, *target, param_names, depth + 1)
+                || range.is_some_and(|r| {
+                    req_expr_mentions_runtime_param_or_lit(file, r, param_names, depth + 1)
+                })
+        }
+        OwnedExprKind::TakeCell(inner)
+        | OwnedExprKind::TakeReach(inner)
+        | OwnedExprKind::TakeCallView(inner)
+        | OwnedExprKind::TakeOld(inner)
+        | OwnedExprKind::Unary(_, inner)
         | OwnedExprKind::Deref(inner)
         | OwnedExprKind::Ref(inner)
         | OwnedExprKind::Projection(inner, _)
@@ -2889,7 +2940,17 @@ fn req_expr_mentions_runtime_param_only(
             req_expr_mentions_runtime_param_only(file, *l, param_names, depth + 1)
                 || req_expr_mentions_runtime_param_only(file, *r, param_names, depth + 1)
         }
-        OwnedExprKind::Unary(_, inner)
+        OwnedExprKind::TakeRefCell { target, range } => {
+            req_expr_mentions_runtime_param_only(file, *target, param_names, depth + 1)
+                || range.is_some_and(|r| {
+                    req_expr_mentions_runtime_param_only(file, r, param_names, depth + 1)
+                })
+        }
+        OwnedExprKind::TakeCell(inner)
+        | OwnedExprKind::TakeReach(inner)
+        | OwnedExprKind::TakeCallView(inner)
+        | OwnedExprKind::TakeOld(inner)
+        | OwnedExprKind::Unary(_, inner)
         | OwnedExprKind::Deref(inner)
         | OwnedExprKind::Ref(inner)
         | OwnedExprKind::Projection(inner, _)
@@ -2924,7 +2985,7 @@ fn canonicalize_req_expr(
 ) -> CanonReq {
     use crate::hir_repr::{OwnedArg, OwnedBinOp, OwnedExprKind, OwnedLit, OwnedUnOp};
     if expr_id.is_none() || depth > 32 {
-        return CanonReq::Opaque(expr_id.0);
+        return CanonReq::Opaque(file.pkg.0, file.file_id.0, expr_id.0);
     }
     match &file.expr(expr_id).kind {
         OwnedExprKind::SelfValue => param_names
@@ -2956,9 +3017,40 @@ fn canonicalize_req_expr(
                     .position(|&p| p == n.as_str())
                     .map_or_else(|| CanonReq::Ident(n.clone()), CanonReq::Param)
             } else {
-                CanonReq::Opaque(expr_id.0)
+                CanonReq::Opaque(file.pkg.0, file.file_id.0, expr_id.0)
             }
         }
+        // A projected view belongs to its formal receiver, even when the
+        // implementation renames the argument or comes from another file.
+        // Keep the projection kind and any explicit range in its identity.
+        OwnedExprKind::TakeCell(inner) => CanonReq::Cell(Box::new(canonicalize_req_expr(
+            file,
+            *inner,
+            param_names,
+            depth + 1,
+        ))),
+        OwnedExprKind::TakeReach(inner) => CanonReq::Reach(Box::new(canonicalize_req_expr(
+            file,
+            *inner,
+            param_names,
+            depth + 1,
+        ))),
+        OwnedExprKind::TakeRefCell { target, range } => CanonReq::RefCell(
+            Box::new(canonicalize_req_expr(file, *target, param_names, depth + 1)),
+            range.map(|e| Box::new(canonicalize_req_expr(file, e, param_names, depth + 1))),
+        ),
+        OwnedExprKind::TakeCallView(inner) => CanonReq::CallView(Box::new(canonicalize_req_expr(
+            file,
+            *inner,
+            param_names,
+            depth + 1,
+        ))),
+        OwnedExprKind::TakeOld(inner) => CanonReq::Old(Box::new(canonicalize_req_expr(
+            file,
+            *inner,
+            param_names,
+            depth + 1,
+        ))),
         OwnedExprKind::Ref(inner) => CanonReq::Ref(Box::new(canonicalize_req_expr(
             file,
             *inner,
@@ -2985,9 +3077,10 @@ fn canonicalize_req_expr(
                 cargs,
             )
         }
-        OwnedExprKind::Lit(OwnedLit::Integer(s)) => {
-            parse_req_int_lit(s).map_or_else(|| CanonReq::Opaque(expr_id.0), CanonReq::Int)
-        }
+        OwnedExprKind::Lit(OwnedLit::Integer(s)) => parse_req_int_lit(s).map_or_else(
+            || CanonReq::Opaque(file.pkg.0, file.file_id.0, expr_id.0),
+            CanonReq::Int,
+        ),
         OwnedExprKind::Lit(OwnedLit::Bool(b)) => CanonReq::Bool(*b),
         OwnedExprKind::LiteralConversion { literal, .. } => {
             canonicalize_req_expr(file, *literal, param_names, depth + 1)
@@ -3091,7 +3184,7 @@ fn canonicalize_req_expr(
                 .collect();
             CanonReq::Call(Box::new(ch), cargs)
         }
-        _ => CanonReq::Opaque(expr_id.0),
+        _ => CanonReq::Opaque(file.pkg.0, file.file_id.0, expr_id.0),
     }
 }
 

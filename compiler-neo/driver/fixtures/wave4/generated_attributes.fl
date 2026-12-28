@@ -1,0 +1,22 @@
+use std.prelude.*;
+
+pure comptime fn has_empty_attributes(T: Type) -> bool {
+    let attrs = meta.reflection.struct_field_attributes(T);
+    attrs.len() == 2 and attrs[0].len() == 0 and attrs[1].len() == 0
+}
+
+pure comptime fn Row() -> Type {
+    var row = meta.StructBuilder.new(.name = .Generated);
+    row.add_field(.id, u32);
+    row.add_field(.enabled, bool);
+    let built = row.Build();
+    if not has_empty_attributes(built) {
+        meta.compilation.err("missing field attributes before publication")
+    }
+    built
+}
+
+const ResultRow = Row();
+pub fn main() -> i32 {
+    inline if has_empty_attributes(ResultRow) { 42i32 } else { 0i32 }
+}

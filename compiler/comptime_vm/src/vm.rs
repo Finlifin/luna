@@ -6226,6 +6226,26 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         }
     }
 
+    /// The shape of an argument list does not authorize reflection into
+    /// an opaque normal form. Consult the same binding as is_tuple before
+    /// decoding the constructor's ordinary collected argument.
+    fn reflected_tuple_fields(&mut self, subject: TermId) -> Option<Vec<TermId>> {
+        match self.pool().view(subject) {
+            TermData::Tuple(fields) => Some(fields.into_iter().collect()),
+            TermData::NormalForm { head, args, .. }
+                if self.effective_nf_role(head) == Some(semantic_pool::NormalFormRole::Tuple) =>
+            {
+                let &[items] = args.as_slice() else {
+                    return None;
+                };
+                let mut fields = Vec::new();
+                crate::reflection::flatten_list_term(self.pool(), items, &mut fields).ok()?;
+                Some(fields)
+            }
+            _ => None,
+        }
+    }
+
     fn eval_named_builtin_intrinsic(
         &mut self,
         bname: &str,
@@ -6612,29 +6632,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 Ok(self.pool().intern_term(tid, &TermKey::ValString(empty_sym)))
             }
             "tuple_len" => {
-                let len = args.first().and_then(|&t| match self.pool().view(t) {
-                    TermData::Tuple(elems) => Some(elems.len() as u64),
-                    TermData::NormalForm { args: targs, .. } => {
-                        let targs_vec: SmallVec<[TermId; 4]> = targs.into_iter().collect();
-                        if targs_vec.len() == 1 {
-                            let mut elems = Vec::new();
-                            if crate::reflection::flatten_list_term(
-                                self.pool(),
-                                targs_vec[0],
-                                &mut elems,
-                            )
-                            .is_ok()
-                            {
-                                Some(elems.len() as u64)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                });
+                let len = args
+                    .first()
+                    .and_then(|&subject| self.reflected_tuple_fields(subject))
+                    .map(|fields| fields.len() as u64);
                 let val = len.map(|n| crate::ops_kernel::intern_u64_term(self.pool(), tid, n));
                 Ok(self.pool().intern_term(
                     tid,
@@ -6674,32 +6675,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 )
             }
             "tuple_elem" => {
-                let elem = if args.len() >= 2 {
-                    term_to_usize(self.pool(), args[1]).ok().and_then(|idx| {
-                        match self.pool().view(args[0]) {
-                            TermData::Tuple(elems) => elems.into_iter().nth(idx),
-                            TermData::NormalForm { args: targs, .. } => {
-                                let targs_vec: SmallVec<[TermId; 4]> = targs.into_iter().collect();
-                                if targs_vec.len() == 1 {
-                                    let mut elems = Vec::new();
-                                    if crate::reflection::flatten_list_term(
-                                        self.pool(),
-                                        targs_vec[0],
-                                        &mut elems,
-                                    )
-                                    .is_ok()
-                                    {
-                                        elems.get(idx).copied()
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => None,
-                        }
-                    })
+                let elem = if let &[subject, index] = args {
+                    term_to_usize(self.pool(), index)
+                        .ok()
+                        .and_then(|idx| self.reflected_tuple_fields(subject)?.get(idx).copied())
                 } else {
                     None
                 };

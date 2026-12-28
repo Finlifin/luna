@@ -40,8 +40,7 @@ fn help(d: *CompilerDiag, text: str) {
 
 fn suggest(d: *CompilerDiag, span: DiagSpan, replacement: str, message: str) {
     help(d, message);
-    deliver_alloc<
-        DefaultAllocator.default>(
+    deliver_alloc<DefaultAllocator.default>(
         d.try_add_suggestion(span, replacement, message, .applicability = "maybe-incorrect"),
     );
 }
@@ -115,17 +114,31 @@ fn value_candidate(fc: *Fcu, file: UnitInput, name: SymId, type_context: bool) -
 fn unknown(
     fc: *Fcu, file: UnitInput, id: HirNodeId, locals: Slice<SymId>, type_context: bool,
 ) -> CompilerDiag {
-    let node = file.hir.node(id).unwrap();
+    -- Failed type applications point to the enclosing expression.
+    -- A call stores the spelling and its source span on its callee.
+    var head = id;
+    while true {
+        let .expr(e)? = file.hir.element(head) else { break; }
+        let tag? = file.hir.expr_tag(e) else { break; }
+        break while not (tag matches .call or .nf_call);
+        let next? = file.hir.child(head, 0usize) else { break; }
+        head = next;
+    }
+    let node = file.hir.node(head).unwrap();
     let name = fc.strings.get(node.name.unwrap_or(SymId.empty)).unwrap_or("");
-    let msg = std.fmt.format("cannot find `{}` in this scope", name);
-    var d = CompilerDiag.new(diag_codes.E4005, .error_sev, file.span(id), msg.as_str());
+    let msg = if name.is_empty() {
+        String.from_str("unresolved name in this scope")
+    } else {
+        std.fmt.format("cannot find `{}` in this scope", name)
+    }
+    var d = CompilerDiag.new(diag_codes.E4005, .error_sev, file.span(head), msg.as_str());
     var names = Vec<str>.new();
     for i in 0usize..locals.len() {
         if fc.strings.get(locals[i].*) is key? do {
             names.push(key);
         }
     }
-    if file.hir.closest_name(id, fc.strings) is candidate? do {
+    if file.hir.closest_name(head, fc.strings) is candidate? do {
         if value_candidate(fc, file, candidate, type_context) {
             if fc.strings.get(candidate) is key? do {
                 names.push(key);

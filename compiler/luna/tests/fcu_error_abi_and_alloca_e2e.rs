@@ -615,13 +615,17 @@ pub fn main() -> i32 {
 
     // FCU_FLJ8 predates elaboration of erased preconditions. FCU_FLK3
     // lacks typed requirement nodes. FCU_FLK4 predates path-specific
-    // allocation depth. FCU_FLK5 lacks explicit empty reachability. Replace
+    // allocation depth. FCU_FLK5 lacks explicit empty reachability.
+    // FCU_FLK6 omitted same-formal separation requirements. FCU_FLK7
+    // did not record trait effect argument slots. Replace
     // only the lookup path, preserving the original content-addressed hard link.
     for (label, legacy_abi) in [
         ("recovered_flj8", 0x4643_555F_464C_4A38),
         ("recovered_flk3", 0x4643_555F_464C_4B33),
         ("recovered_flk4", 0x4643_555F_464C_4B34),
         ("recovered_flk5", 0x4643_555F_464C_4B35),
+        ("recovered_flk6", 0x4643_555F_464C_4B36),
+        ("recovered_flk7", 0x4643_555F_464C_4B37),
     ] {
         let mut header = *MappedFlimg::open_standalone(path).unwrap().header();
         header.compiler_abi_hash = legacy_abi;
@@ -689,6 +693,10 @@ fn projected_spec_requirements_survive_cached_upstream_replay() {
         upstream.join("main.fl"),
         r#"use std.prelude.*;
 pub struct Pair { pub left: Vec<u32>, pub right: Vec<u32> }
+pub struct Slots { pub first: *u32, pub second: *u32 }
+pub fn distinct(slots: *Slots)
+where requires separated(slots.first.*'reach, slots.second.*'reach)
+{}
 pub fn consume(dst: *Pair, src: Slice<u32>) -> u32
 where
     requires separated(src, dst.left.buffer()),
@@ -721,6 +729,38 @@ where
     };
     let cold = check("left");
     assert_eq!(cold.error_count, 0, "{:?}", cold.diagnostics);
+    for second in ["b", "a"] {
+        fs::write(
+            app.join("main.fl"),
+            format!(
+                r#"use upstream.{{Slots, distinct}}
+fn inspect() {{
+    var a = 0u32;
+    var b = 1u32;
+    var slots = Slots {{ first: a.ref, second: {second}.ref }}
+    distinct(slots.ref);
+}}
+"#
+            ),
+        )
+        .unwrap();
+        let report = check_path_fcu(&app, &sysroot_dir(), &cache, 2).unwrap();
+        assert!(
+            report
+                .mounted_flimg_packages
+                .iter()
+                .any(|name| name == "upstream")
+        );
+        if second == "a" {
+            assert!(
+                report.diagnostics.join("\n").contains("E7307"),
+                "{:?}",
+                report.diagnostics
+            );
+        } else {
+            assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+        }
+    }
     for field in ["right", "left"] {
         let report = check(field);
         assert!(

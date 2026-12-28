@@ -421,8 +421,7 @@ pub enum PipelineRule {
 }
 
 impl PipelineRule {
-    pub pure fn diagnostic(self) -> DiagCode =
-        DiagCode { prefix: .error_code, number: self'bitvec.as(u16) }
+    pub pure fn diagnostic(self) -> DiagCode = DiagCode { prefix: .error_code, number: self'bitvec.as(u16) }
 }
 
 -- The cache stores the warning number separately from severity. Keep

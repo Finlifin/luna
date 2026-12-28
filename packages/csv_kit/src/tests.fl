@@ -8,7 +8,7 @@ use serialization.{Deserialize, DeserializeErr, Serialize}
 use std.mem.{AllocErr, ArenaAllocator, FixedBufferAllocator, Layout, RawBlock}
 use std.prelude.*;
 use table.{CsvTable, parse_csv}
-use writer.field_needs_quoting;
+use writer.{CsvWriter, field_needs_quoting}
 
 fn expect(cond: bool) {
     assumes cond;
@@ -377,4 +377,19 @@ test csv_reuses_only_exact_separators_after_quoted_fields_and_crlf {
     let tail = parse_csv("a,-,z\n123", .has_header = false).unwrap();
     std.panic.assert(tail.ref.get(0usize, 1usize).unwrap() == "-");
     std.panic.assert(tail.ref.get(1usize, 0usize).unwrap() == "123");
+}
+
+test writer_preserves_the_concrete_string_allocator {
+    let layout = Layout.new(256u64, 8u64).unwrap();
+    var backing = Array<u64, 32>.from_repeat(0u64);
+    var fixed = (unsafe {
+        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
+    var out = String<.A = FixedBufferAllocator, .allocator = fixed.ref>.new();
+    var csv = CsvWriter.new();
+    csv.write_field("a,\"b", out.ref).unwrap();
+    csv.write_field("c", out.ref).unwrap();
+    csv.end_record(out.ref).unwrap();
+    assert(out.as_str() == "\"a,\"\"b\",c\n");
 }

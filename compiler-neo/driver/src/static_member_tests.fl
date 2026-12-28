@@ -4,7 +4,8 @@ use std.prelude.*;
 
 test native_cross_file_trait_methods_keep_positional_comptime_arguments {
     let request = SemanticRequest {
-        path: "compiler-neo/driver/fixtures/wave7/static_member", sysroot: "library",
+        path: "compiler-neo/driver/fixtures/wave7/static_member",
+        sysroot: "library",
     }
     for mode in 0usize..2usize {
         var opts = SessionOptions.default_options();

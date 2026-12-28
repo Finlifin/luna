@@ -347,7 +347,7 @@ pub fn elaborate_code_quote(
             slot.write_version != 0,
         );
     }
-    let referenced_locals = collect_fragment_referenced_locals(&frag_ir);
+    let referenced_locals = collect_fragment_referenced_locals(&frag_ir, &frag_expr_handles);
     port_entries.retain(|entry| {
         entry.default_caller_local.is_none() || referenced_locals.contains(&entry.fragment_local)
     });
@@ -639,19 +639,28 @@ pub fn elaborate_code_splice(
     // `inline if`/`inline for` template fallback, splice its `BodyFragment` hygienically right now!
     if !elab.in_symbolic_inline_fallback {
         if let Some(handle) = resolve_expr_code_handle(elab, code_ir) {
-            if let Ok(frag) = elab.code_store.get_expr(handle).cloned() {
-                if !code_ty_is_unsafe
-                    && fragment_contains_unsafe(elab.pool(), &frag.ir)
-                    && !crate::exprs::is_in_unsafe_or_exempt(elab)
-                    && !elab.undo.in_speculative_probe()
-                {
-                    let diag = elab.emit_error(
-                        span,
-                        Some(2262),
-                        "splicing `unsafe` code fragment requires an `unsafe` block or function",
-                    );
-                    return Err(ElabError::Failed(diag));
-                }
+            let fragment = elab.code_store.get_expr(handle).ok().cloned();
+            if !code_ty_is_unsafe
+                && fragment
+                    .as_ref()
+                    .is_some_and(|frag| fragment_contains_unsafe(elab.pool(), &frag.ir))
+                && !crate::exprs::is_in_unsafe_or_exempt(elab)
+                && !elab.undo.in_speculative_probe()
+            {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2262),
+                    "splicing `unsafe` code fragment requires an `unsafe` block or function",
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            // An inner quote with free comptime locals is still a template.
+            // The generator VM must bind those captures in the original
+            // lexical frame before composing it into the surrounding quote.
+            if let Some(frag) = fragment
+                && (frag.capture_outer_locals.is_empty()
+                    || !elab.modal.contains(crate::undo::UnitModalFlags::IN_QUOTE))
+            {
                 let mut effective_bindings: SmallVec<[PortBinding; 8]> =
                     port_bindings.iter().copied().collect();
                 let mut writes = SmallVec::<[(LocalIdx, body_ir::LocalFlags); 4]>::new();
@@ -701,6 +710,12 @@ pub fn elaborate_code_splice(
                 }
                 match splice_body_fragment(&mut elab.body, &frag, &effective_bindings, range) {
                     Ok(spliced_root) => {
+                        // The generator has consumed this exact local read.
+                        // It remains in the append-only builder but is no
+                        // longer a runtime dependency of the enclosing quote.
+                        if matches!(elab.body.expr_view(code_ir), body_ir::ExprView::Local(_)) {
+                            elab.expr_code_handles.insert(code_ir, handle);
+                        }
                         // All inputs see the pre-splice state, including aliases.
                         if !elab.undo.in_speculative_probe() {
                             for (local, flags) in writes {
@@ -1275,12 +1290,16 @@ pub fn bind_local_code_handle(
     elab.locals.extra_mut(local).code_handle = Some(handle);
 }
 
-fn collect_fragment_referenced_locals(ir: &body_ir::BodyIr) -> rustc_hash::FxHashSet<LocalIdx> {
+fn collect_fragment_referenced_locals(
+    ir: &body_ir::BodyIr,
+    handles: &rustc_hash::FxHashMap<ExprId, comptime_vm::CodeHandleId>,
+) -> rustc_hash::FxHashSet<LocalIdx> {
     let mut used = rustc_hash::FxHashSet::default();
     let r = ir.as_ref();
     for idx in 0..r.node_count() {
-        match r.expr_view(ExprId(idx as u32)) {
-            body_ir::ExprView::Local(l) => {
+        let expr = ExprId(idx as u32);
+        match r.expr_view(expr) {
+            body_ir::ExprView::Local(l) if !handles.contains_key(&expr) => {
                 used.insert(l);
             }
             body_ir::ExprView::AssignLocal { root, .. } => {

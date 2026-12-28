@@ -199,12 +199,11 @@ test nested_success_and_presence_preserve_sequence_element_hints {
         "struct List where T {} pub const Array: pure comptime fn<T: Type, N: usize> -> Type = "
         ".Array'builtin; pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = "
         ".Tuple'builtin; enum FetchErr { Missing, } ";
-    let cases =
-        [
-            "fn pair(x:u8) -> !FetchErr ?Tuple<u8,u8> { (x,40) }",
-            "fn array() -> !FetchErr ?Array<u16,2> { [1,2] }",
-            "fn empty() -> !FetchErr ?Tuple<> { () }",
-        ];
+    let cases = [
+        "fn pair(x:u8) -> !FetchErr ?Tuple<u8,u8> { (x,40) }",
+        "fn array() -> !FetchErr ?Array<u16,2> { [1,2] }",
+        "fn empty() -> !FetchErr ?Tuple<> { () }",
+    ];
     for i in 0usize..cases.as_slice().len() {
         let source = std.fmt.format("{}{}", defs, cases[i].*);
         let body = program(source.as_str(), code.ref, .builtin_protocols = true).unwrap();
@@ -264,4 +263,18 @@ test indexing_retains_the_selected_element_owner {
         .assert(
             program(bad.as_str(), code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch,
         );
+}
+
+test known_sequence_index_uses_the_value_type_of_an_annotated_result {
+    var code = 0u16;
+    let source =
+        "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; "
+        "trait Index where Idx { assoc Output: Type; fn index(*self,i:Idx) -> *Output; } "
+        "impl Index<usize> for Array<T,N> where T, N:usize { assoc Output:Type=T; "
+        "fn index(*self,i:usize) -> *T; } "
+        "fn get(i:usize) -> &i usize { i } "
+        "fn run(a:Array<u32,2>, i:usize) -> u32 { a[get(i)].* }";
+    let b = program(source, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(contains(b.ref, RawOp.call_trait_witness));
+    std.panic.assert(contains(b.ref, RawOp.read_ptr));
 }

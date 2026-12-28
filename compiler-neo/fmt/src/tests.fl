@@ -174,27 +174,26 @@ fn stage_zero(path: str) {
 }
 
 test stage_zero_repository_formatting {
-    let paths =
-        [
-            "compiler-neo/base/src/errors.fl",
-            "compiler-neo/base/src/effects.fl",
-            "compiler-neo/base/src/lib.fl",
-            "compiler-neo/base/src/modifiers.fl",
-            "compiler-neo/base/src/span.fl",
-            "compiler-neo/base/src/ids.fl",
-            "compiler-neo/base/src/hash.fl",
-            "compiler-neo/base/src/strings.fl",
-            "compiler-neo/lex/src/bytes.fl",
-            "compiler-neo/lex/src/errors.fl",
-            "library/std/text/utf8.fl",
-            "compiler-neo/fmt/src/config.fl",
-            "library/attrs/staging/phase.fl",
-            "library/attrs/derivation/mod.fl",
-            "library/attrs/mem/mod.fl",
-            "library/attrs/purity/mod.fl",
-            "library/attrs/quote_fn_template/mod.fl",
-            "library/builtin/protocols/capabilities/errors.fl",
-        ];
+    let paths = [
+        "compiler-neo/base/src/errors.fl",
+        "compiler-neo/base/src/effects.fl",
+        "compiler-neo/base/src/lib.fl",
+        "compiler-neo/base/src/modifiers.fl",
+        "compiler-neo/base/src/span.fl",
+        "compiler-neo/base/src/ids.fl",
+        "compiler-neo/base/src/hash.fl",
+        "compiler-neo/base/src/strings.fl",
+        "compiler-neo/lex/src/bytes.fl",
+        "compiler-neo/lex/src/errors.fl",
+        "library/std/text/utf8.fl",
+        "compiler-neo/fmt/src/config.fl",
+        "library/attrs/staging/phase.fl",
+        "library/attrs/derivation/mod.fl",
+        "library/attrs/mem/mod.fl",
+        "library/attrs/purity/mod.fl",
+        "library/attrs/quote_fn_template/mod.fl",
+        "library/builtin/protocols/capabilities/errors.fl",
+    ];
     for i in 0usize..paths.as_slice().len() {
         stage_zero(paths[i].*);
     }

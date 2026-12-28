@@ -1,7 +1,7 @@
 use builtin.{AsyncRuntimeOps, Slice, u8, usize, void}
 use errors.AsyncRuntimeErr;
 use std.time.Duration;
-use traits.{AsyncReader, AsyncWriter, WakerHandle}
+use traits.{AsyncReader, AsyncWriter, WakerHandle, poll_effect}
 use types.{Interest, PollState, RawIoHandle}
 
 {-
@@ -18,10 +18,6 @@ pub effect enum AsyncSchedulerOps {
     async io_wait(handle: RawIoHandle, interest: Interest) -> !AsyncRuntimeErr void,
 }
 
-spec fn poll_effect(io: MemoryView, waker: MemoryView) -> MemoryEffect {
-    modify(io, waker, .heap) and connect(io, waker) and system()
-}
-
 pub fn read_async(
     reader: *R,
     buf: Slice<u8>,
@@ -30,7 +26,7 @@ pub fn read_async(
 ) -> #[AsyncSchedulerOps.io_wait, AsyncRuntimeOps] !AsyncRuntimeErr usize
 where
     R :- AsyncReader,
-    outcomes poll_effect(reader, waker) and connect(buf'cell, waker) and modify(buf'cell),
+    outcomes poll_effect(reader, waker) and modify(buf),
 {
     while true {
         let state = reader.poll_read(buf, waker)!;
@@ -53,7 +49,7 @@ pub fn write_async(
 ) -> #[AsyncSchedulerOps.io_wait, AsyncRuntimeOps] !AsyncRuntimeErr usize
 where
     W :- AsyncWriter,
-    outcomes poll_effect(writer, waker) and connect(buf'cell, waker) and read(buf'cell),
+    outcomes poll_effect(writer, waker) and read(buf),
 {
     while true {
         let state = writer.poll_write(buf, waker)!;

@@ -85,7 +85,11 @@ derive Clone, Copy, Eq for TracePath;
 
 impl TracePath {
     pure fn index(self) -> usize {
-        self match { .value => 0usize, .contents => 1usize, .storage => 2usize }
+        self match {
+            .value => 0usize,
+            .contents => 1usize,
+            .storage => 2usize
+        }
     }
 
     pure fn project(self) -> Self {
@@ -249,8 +253,8 @@ impl Trace {
 
             if v is .local_write(write) do {
                 write match {
-                    .bind { local: target, value } or .assign { local: target, value }
-                        if target == local => {
+                    .bind { local: target, value } or .assign { local: target, value } if target
+                        == local => {
                         self.schedule(value, path);
                         continue;
                     },
@@ -374,10 +378,8 @@ impl Trace {
             .aggregate(.field { value: x, ... })
             or .aggregate(.named { value: x, ... })
             or .memory(.index { value: x, ... })
-            or .memory(.field { pointer: x, ... })
-            => self.schedule(x, path.project()),
-            .take_view(x)
-            or .arithmetic(.convert { value: x, ... }) => self.schedule(x, .storage),
+            or .memory(.field { pointer: x, ... }) => self.schedule(x, path.project()),
+            .take_view(x) or .arithmetic(.convert { value: x, ... }) => self.schedule(x, .storage),
             .memory(.unary { op, value }) => {
                 let inner = BodyExprView<.body = body> { id: value }
 
@@ -757,10 +759,19 @@ test product_projection_forwards_text_without_lending_the_temporary {
     let product = TypeRef.pure_core(pool.ref.intern(RawTermTag.record, 0u32, row.as_slice()));
     for borrow in [false, true] {
         var b = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
-        let slot = b.push_local(LocalMeta {
-            name: SymId.empty, ty: text, is_mutable: false, is_comptime: false,
-            is_param: true, is_env_param: false,
-        }).unwrap();
+        let slot =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: text,
+                        is_mutable: false,
+                        is_comptime: false,
+                        is_param: true,
+                        is_env_param: false,
+                    }
+                )
+                .unwrap();
         let part = b.push_expr(RawOp.local, slot.raw_u32().as(u64), text);
         let parts = [BodyOperand.expr(part)];
         let tmp = b.packet_expr(RawOp.tuple, .word(1u32), parts.as_slice(), product).unwrap();

@@ -1,3 +1,4 @@
+use input.NameColumn;
 {-
     Compiler attributes come from the registered attrs package. Inspect
     the returned Object key, including the simple pure symbol constructor,
@@ -82,12 +83,50 @@ impl MergedObject {
     }
 }
 
+fn check_attribute_stack(
+    frame: *AttributeFrame,
+    previous: ?*AttributeFrame,
+    depth: u32,
+) -> !ElabErr u32 {
+    let node? = previous else { return depth; }
+    return error ElabErr.ComptimeFailed while node.declaration.* == frame.declaration.*
+        and node.instance.* == frame.instance.*
+        and node.member.* == frame.member.*;
+    return error ElabErr.BudgetExhausted while depth == 0u32;
+    check_attribute_stack(frame, node.parent.*, depth - 1u32)
+}
+
 fn merged(
     pt: *PerThread<fc>,
     input: UnitInput,
     target: Target,
     .member: ?HirNodeId = null,
 ) -> !ElabErr TermId where quote fc: *Fcu {
+    merge_attributes(pt, input.ref, target, member)
+}
+
+impl:attribute_folding exprs.Expressions<fc, exprs.ComptimeOwner> where quote fc: *Fcu {
+    fn fold_attr_value(
+        *self,
+        id: HirNodeId,
+        expected: ?TypeRef,
+    ) -> !ElabErr Tuple<TermId, TypeRef> {
+        let checked = self.check(id, expected)!;
+        let value = self.fold_term(checked)!;
+        (value, self.value_type(checked))
+    }
+}
+
+fn merge_attributes(
+    pt: *PerThread<fc>,
+    source: *UnitInput,
+    target: Target,
+    member: ?HirNodeId,
+) -> !ElabErr TermId
+where
+    quote fc: *Fcu,
+    requires separated(source, pt.scratch()),
+{
     let pool = fc.pool;
     var result = MergedObject {}
     result.words.push(0u32);
@@ -112,30 +151,33 @@ fn merged(
         },
     }
 
-    var file = input.for_decl(decl).ok_or(ElabErr.UnknownName)!;
-    let owner = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+    -- Builder products publish their layout in the declaration table.
+    -- They have neither a source header nor attribute prefixes to merge.
+    -- A missing source for an ordinary declaration is still an error.
+    if member.is_none() {
+        if fc.decls.generated_names(decl) is names? do {
+            return error ElabErr.InvalidDeclaration while pool.extra_word(names, 2usize)
+                != fc.field_count(decl).as(u32);
+            return result.ref.freeze(fc);
+        }
+    }
+
+    let candidate = source.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
+    let owner = candidate.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
     pt.observe(Observation.new(.src_header_hash, decl.raw_u32().as(u64), owner.header_hash));
+    var file = source.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
     let attrs = if member is node? do { file.hir.member_attrs_of(node) } else { owner.attrs }
     let configs = if member.is_some() { luna_base.ExtraSlice.EMPTY } else { owner.configs }
     return result.ref.freeze(fc) while attrs.is_empty() and configs.is_empty();
 
     var unit = UnitElab.new(decl);
-    var previous = input.attribute_stack;
-    while previous is node? do {
-        return error ElabErr.ComptimeFailed while node.declaration.* == decl
-            and node.instance.* == instance
-            and node.member.* == member;
-        return error ElabErr.BudgetExhausted while unit.budgets.depth == 0u32;
-        unit.budgets.depth -= 1u32;
-        previous = node.parent.*;
-    }
-
     let frame = AttributeFrame {
-        parent: input.attribute_stack,
+        parent: source.attribute_stack.*,
         declaration: decl,
         instance: instance,
         member: member,
     }
+    unit.budgets.depth = check_attribute_stack(frame.ref, frame.parent, unit.budgets.depth)!;
     file.attribute_stack = frame.ref;
     if instance is t? do {
         for i in 2usize..pool.extra_slice(t).len_usize() {
@@ -147,8 +189,8 @@ fn merged(
     ingest.register_protocols<fc>(file, unit.ref);
     var state = exprs
         .Expressions<
-            fc,
-            exprs.ComptimeOwner> {
+        fc,
+        exprs.ComptimeOwner> {
         pt: pt,
         input: file,
         unit: unit.ref,
@@ -157,24 +199,41 @@ fn merged(
         frames: Vec<closures.Frame>.new(),
     }
 
+    fold_attributes(state.ref, configs, attrs, result)
+}
+
+fn fold_attributes(
+    state: *exprs.Expressions<fc, exprs.ComptimeOwner>,
+    configs: luna_base.ExtraSlice,
+    attrs: luna_base.ExtraSlice,
+    initial: MergedObject,
+) -> !ElabErr TermId
+where
+    quote fc: *Fcu,
+    requires separated(
+        state,
+        union_view(fc.decls, fc.pool.bindings_view(), fc.pool.intern_view(), fc.strings.intern_view()),
+    ),
+{
+    var result = initial;
     for i in 0usize..configs.len_usize() {
-        let row = file.hir.edge(configs, i).ok_or(ElabErr.InvalidDeclaration)!;
-        let key = file.hir.node(row).unwrap().name.ok_or(ElabErr.InvalidDeclaration)!;
-        let expr = file.hir.child(row, 0usize).ok_or(ElabErr.InvalidExpression)!;
-        let checked = state.ref.check(expr, null)!;
-        let value = state.ref.fold_term(checked)!;
-        let t = state.ref.value_type(checked);
+        let active = state.input;
+        let row = active.hir.edge(configs, i).ok_or(ElabErr.InvalidDeclaration)!;
+        let key = active.hir.node(row).unwrap().name.ok_or(ElabErr.InvalidDeclaration)!;
+        let expr = active.hir.child(row, 0usize).ok_or(ElabErr.InvalidExpression)!;
+        let (value, t) = state.fold_attr_value(expr, null)!;
         return error ElabErr.InvalidType while t.has_runtime_env();
-        result.ref.insert(key, value.raw_u32(), t.core.raw_u32());
+        result.insert(key, value.raw_u32(), t.core.raw_u32());
     }
 
     -- Prefixes are stored outermost first. Inner defaults are applied
     -- before outer overrides without changing the position of a key.
     for i in 0usize..attrs.len_usize() {
-        let row = file.hir.edge(attrs, attrs.len_usize() - i - 1usize).ok_or(ElabErr.InvalidDeclaration)!;
-        let expr = file.hir.child(row, 0usize).ok_or(ElabErr.InvalidExpression)!;
-        let checked = state.ref.check(expr, exprs.ty(TermId.ty_object))!;
-        result.ref.apply(fc, state.ref.fold_term(checked)!)!;
+        let active = state.input;
+        let row = active.hir.edge(attrs, attrs.len_usize() - i - 1usize).ok_or(ElabErr.InvalidDeclaration)!;
+        let expr = active.hir.child(row, 0usize).ok_or(ElabErr.InvalidExpression)!;
+        let (value, _) = state.fold_attr_value(expr, exprs.ty(TermId.ty_object))!;
+        result.apply(fc, value)!;
     }
     result.ref.freeze(fc)
 }
@@ -327,11 +386,12 @@ where
                 return error ElabErr.InvalidType while pool.tag_of(item) != RawTermTag.val_symbol;
                 let prof = SymId.new(pool.data_of(item)).ok_or(ElabErr.InvalidType)!;
                 let prof_name = fc.strings.get(prof).unwrap_or("");
-                let valid = prof_name == "debug"
-                    or prof_name == "o1"
-                    or prof_name == "release_safe"
-                    or prof_name == "max_opt"
-                    or prof_name == "release_small";
+                let valid =
+                    prof_name == "debug"
+                        or prof_name == "o1"
+                        or prof_name == "release_safe"
+                        or prof_name == "max_opt"
+                        or prof_name == "release_small";
                 return error ElabErr.InvalidType while not valid;
                 attrs.profile = prof;
             },
@@ -344,6 +404,7 @@ where
 
 struct Attributes {
     layout: ?NominalKind = null,
+    alignment: ?u32 = null,
     abi: ?SymId = null,
     value_receiver: bool = false,
     intrinsic_enum: bool = false,
@@ -373,10 +434,18 @@ fn trim_ascii(s: str) -> str {
     let bytes = luna_base.str_as_bytes(s);
     var start = 0usize;
     var end = bytes.len();
-    while start < end and (bytes[start].* == 32u8 or bytes[start].* == 9u8 or bytes[start].* == 10u8 or bytes[start].* == 13u8) {
+    while start < end
+        and (bytes[start].* == 32u8
+            or bytes[start].* == 9u8
+            or bytes[start].* == 10u8
+            or bytes[start].* == 13u8) {
         start += 1usize;
     }
-    while end > start and (bytes[end - 1usize].* == 32u8 or bytes[end - 1usize].* == 9u8 or bytes[end - 1usize].* == 10u8 or bytes[end - 1usize].* == 13u8) {
+    while end > start
+        and (bytes[end - 1usize].* == 32u8
+            or bytes[end - 1usize].* == 9u8
+            or bytes[end - 1usize].* == 10u8
+            or bytes[end - 1usize].* == 13u8) {
         end -= 1usize;
     }
     s.slice(start.as(u64), end.as(u64)).unwrap_or("")
@@ -398,204 +467,210 @@ fn normalize_target_feature_name(raw: str) -> ?Tuple<str, bool> {
 
 fn is_known_target_feature_for_arch(arch: str, feat: str) -> bool {
     arch match {
-        "x86_64" or "x86" => feat
-            matches "sse"
-            or "sse2"
-            or "sse3"
-            or "ssse3"
-            or "sse4.1"
-            or "sse4.2"
-            or "sse4a"
-            or "avx"
-            or "avx2"
-            or "avx512f"
-            or "avx512dq"
-            or "avx512ifma"
-            or "avx512pf"
-            or "avx512er"
-            or "avx512cd"
-            or "avx512bw"
-            or "avx512vl"
-            or "avx512vbmi"
-            or "avx512vbmi2"
-            or "avx512vnni"
-            or "avx512bitalg"
-            or "avx512vpopcntdq"
-            or "avx512bf16"
-            or "avx512fp16"
-            or "avx512vp2intersect"
-            or "avxvnni"
-            or "avxifma"
-            or "avxneconvert"
-            or "avxvnniint8"
-            or "avxvnniint16"
-            or "fma"
-            or "f16c"
-            or "bmi1"
-            or "bmi2"
-            or "lzcnt"
-            or "popcnt"
-            or "tbm"
-            or "adx"
-            or "aes"
-            or "pclmulqdq"
-            or "sha"
-            or "sha512"
-            or "sm3"
-            or "sm4"
-            or "vaes"
-            or "vpclmulqdq"
-            or "gfni"
-            or "rdrnd"
-            or "rdseed"
-            or "rtm"
-            or "xsave"
-            or "xsaveopt"
-            or "xsavec"
-            or "xsaves"
-            or "movbe"
-            or "fxsr"
-            or "cmpxchg16b"
-            or "lahfsahf"
-            or "ermsb"
-            or "fsgsbase"
-            or "prfchw"
-            or "clflushopt"
-            or "clwb"
-            or "clzero"
-            or "mwaitx"
-            or "waitpkg"
-            or "serialize"
-            or "tsxldtrk"
-            or "amx-tile"
-            or "amx-int8"
-            or "amx-bf16"
-            or "amx-fp16"
-            or "amx-complex"
-            or "kl"
-            or "widekl"
-            or "cmpccxadd"
-            or "raoint"
-            or "x87"
-            or "mmx"
-            or "cx8",
-        "aarch64" => feat
-            matches "neon"
-            or "fp"
-            or "fp16"
-            or "fp16fml"
-            or "dotprod"
-            or "i8mm"
-            or "bf16"
-            or "f32mm"
-            or "f64mm"
-            or "sve"
-            or "sve2"
-            or "sve2-aes"
-            or "sve2-bitperm"
-            or "sve2-sha3"
-            or "sve2-sm4"
-            or "sme"
-            or "sme-i16i64"
-            or "sme-f64f64"
-            or "sme2"
-            or "aes"
-            or "sha2"
-            or "sha3"
-            or "sm4"
-            or "pmull"
-            or "crc"
-            or "lse"
-            or "lse2"
-            or "lse128"
-            or "rcpc"
-            or "rcpc2"
-            or "rcpc3"
-            or "rdm"
-            or "fcma"
-            or "jsconv"
-            or "frintts"
-            or "fhm"
-            or "dit"
-            or "dpb"
-            or "dpb2"
-            or "flagm"
-            or "flagm2"
-            or "paca"
-            or "pacg"
-            or "bti"
-            or "mte"
-            or "rand"
-            or "sb"
-            or "ssbs"
-            or "tme"
-            or "wfxt"
-            or "cssc"
-            or "hbc"
-            or "mops"
-            or "pan"
-            or "vh"
-            or "lor",
-        "riscv64" => feat
-            matches "m"
-            or "a"
-            or "f"
-            or "d"
-            or "c"
-            or "v"
-            or "zba"
-            or "zbb"
-            or "zbc"
-            or "zbs"
-            or "zbkb"
-            or "zbkc"
-            or "zbkx"
-            or "zk"
-            or "zkn"
-            or "zknd"
-            or "zkne"
-            or "zknh"
-            or "zkr"
-            or "zks"
-            or "zksed"
-            or "zksh"
-            or "zkt"
-            or "zfh"
-            or "zfhmin"
-            or "zfinx"
-            or "zdinx"
-            or "zhinx"
-            or "zhinxmin"
-            or "zfa"
-            or "zvfh"
-            or "zvfhmin"
-            or "zve32x"
-            or "zve32f"
-            or "zve64x"
-            or "zve64f"
-            or "zve64d"
-            or "zicond"
-            or "zicbom"
-            or "zicboz"
-            or "zicbop"
-            or "zihintpause"
-            or "zihintntl"
-            or "zawrs"
-            or "ztso",
-        "wasm32" or "wasm64" => feat
-            matches "simd128"
-            or "relaxed-simd"
-            or "bulk-memory"
-            or "mutable-globals"
-            or "nontrapping-fptoint"
-            or "sign-ext"
-            or "atomics"
-            or "tail-call"
-            or "multivalue"
-            or "reference-types"
-            or "exception-handling"
-            or "extended-const"
-            or "memory64",
+        "x86_64"
+        or "x86" =>
+            feat
+                matches "sse"
+                or "sse2"
+                or "sse3"
+                or "ssse3"
+                or "sse4.1"
+                or "sse4.2"
+                or "sse4a"
+                or "avx"
+                or "avx2"
+                or "avx512f"
+                or "avx512dq"
+                or "avx512ifma"
+                or "avx512pf"
+                or "avx512er"
+                or "avx512cd"
+                or "avx512bw"
+                or "avx512vl"
+                or "avx512vbmi"
+                or "avx512vbmi2"
+                or "avx512vnni"
+                or "avx512bitalg"
+                or "avx512vpopcntdq"
+                or "avx512bf16"
+                or "avx512fp16"
+                or "avx512vp2intersect"
+                or "avxvnni"
+                or "avxifma"
+                or "avxneconvert"
+                or "avxvnniint8"
+                or "avxvnniint16"
+                or "fma"
+                or "f16c"
+                or "bmi1"
+                or "bmi2"
+                or "lzcnt"
+                or "popcnt"
+                or "tbm"
+                or "adx"
+                or "aes"
+                or "pclmulqdq"
+                or "sha"
+                or "sha512"
+                or "sm3"
+                or "sm4"
+                or "vaes"
+                or "vpclmulqdq"
+                or "gfni"
+                or "rdrnd"
+                or "rdseed"
+                or "rtm"
+                or "xsave"
+                or "xsaveopt"
+                or "xsavec"
+                or "xsaves"
+                or "movbe"
+                or "fxsr"
+                or "cmpxchg16b"
+                or "lahfsahf"
+                or "ermsb"
+                or "fsgsbase"
+                or "prfchw"
+                or "clflushopt"
+                or "clwb"
+                or "clzero"
+                or "mwaitx"
+                or "waitpkg"
+                or "serialize"
+                or "tsxldtrk"
+                or "amx-tile"
+                or "amx-int8"
+                or "amx-bf16"
+                or "amx-fp16"
+                or "amx-complex"
+                or "kl"
+                or "widekl"
+                or "cmpccxadd"
+                or "raoint"
+                or "x87"
+                or "mmx"
+                or "cx8",
+        "aarch64" =>
+            feat
+                matches "neon"
+                or "fp"
+                or "fp16"
+                or "fp16fml"
+                or "dotprod"
+                or "i8mm"
+                or "bf16"
+                or "f32mm"
+                or "f64mm"
+                or "sve"
+                or "sve2"
+                or "sve2-aes"
+                or "sve2-bitperm"
+                or "sve2-sha3"
+                or "sve2-sm4"
+                or "sme"
+                or "sme-i16i64"
+                or "sme-f64f64"
+                or "sme2"
+                or "aes"
+                or "sha2"
+                or "sha3"
+                or "sm4"
+                or "pmull"
+                or "crc"
+                or "lse"
+                or "lse2"
+                or "lse128"
+                or "rcpc"
+                or "rcpc2"
+                or "rcpc3"
+                or "rdm"
+                or "fcma"
+                or "jsconv"
+                or "frintts"
+                or "fhm"
+                or "dit"
+                or "dpb"
+                or "dpb2"
+                or "flagm"
+                or "flagm2"
+                or "paca"
+                or "pacg"
+                or "bti"
+                or "mte"
+                or "rand"
+                or "sb"
+                or "ssbs"
+                or "tme"
+                or "wfxt"
+                or "cssc"
+                or "hbc"
+                or "mops"
+                or "pan"
+                or "vh"
+                or "lor",
+        "riscv64" =>
+            feat
+                matches "m"
+                or "a"
+                or "f"
+                or "d"
+                or "c"
+                or "v"
+                or "zba"
+                or "zbb"
+                or "zbc"
+                or "zbs"
+                or "zbkb"
+                or "zbkc"
+                or "zbkx"
+                or "zk"
+                or "zkn"
+                or "zknd"
+                or "zkne"
+                or "zknh"
+                or "zkr"
+                or "zks"
+                or "zksed"
+                or "zksh"
+                or "zkt"
+                or "zfh"
+                or "zfhmin"
+                or "zfinx"
+                or "zdinx"
+                or "zhinx"
+                or "zhinxmin"
+                or "zfa"
+                or "zvfh"
+                or "zvfhmin"
+                or "zve32x"
+                or "zve32f"
+                or "zve64x"
+                or "zve64f"
+                or "zve64d"
+                or "zicond"
+                or "zicbom"
+                or "zicboz"
+                or "zicbop"
+                or "zihintpause"
+                or "zihintntl"
+                or "zawrs"
+                or "ztso",
+        "wasm32"
+        or "wasm64" =>
+            feat
+                matches "simd128"
+                or "relaxed-simd"
+                or "bulk-memory"
+                or "mutable-globals"
+                or "nontrapping-fptoint"
+                or "sign-ext"
+                or "atomics"
+                or "tail-call"
+                or "multivalue"
+                or "reference-types"
+                or "exception-handling"
+                or "extended-const"
+                or "memory64",
         _ => false,
     }
 }
@@ -634,8 +709,10 @@ fn expand_target_feature_implications(arch: str, feat: str, out: *Vec<String>, d
                 expand_target_feature_implications(arch, "fma", out, depth + 1u32);
                 expand_target_feature_implications(arch, "f16c", out, depth + 1u32);
             },
-            "avx2" or "fma" or "f16c" or "avxvnni" =>
-                expand_target_feature_implications(arch, "avx", out, depth + 1u32),
+            "avx2"
+            or "fma"
+            or "f16c"
+            or "avxvnni" => expand_target_feature_implications(arch, "avx", out, depth + 1u32),
             "avx" => expand_target_feature_implications(arch, "sse4.2", out, depth + 1u32),
             "sse4.2" => expand_target_feature_implications(arch, "sse4.1", out, depth + 1u32),
             "sse4.1" => expand_target_feature_implications(arch, "ssse3", out, depth + 1u32),
@@ -651,8 +728,15 @@ fn expand_target_feature_implications(arch: str, feat: str, out: *Vec<String>, d
                 expand_target_feature_implications(arch, "fp16", out, depth + 1u32);
                 expand_target_feature_implications(arch, "neon", out, depth + 1u32);
             },
-            "fp16" or "fp16fml" or "dotprod" or "i8mm" or "bf16" or "aes" or "sha2" or "sha3" or "sm4" =>
-                expand_target_feature_implications(arch, "neon", out, depth + 1u32),
+            "fp16"
+            or "fp16fml"
+            or "dotprod"
+            or "i8mm"
+            or "bf16"
+            or "aes"
+            or "sha2"
+            or "sha3"
+            or "sm4" => expand_target_feature_implications(arch, "neon", out, depth + 1u32),
             "neon" => expand_target_feature_implications(arch, "fp", out, depth + 1u32),
             _ => {},
         }
@@ -750,11 +834,7 @@ fn missing_target_features_for_callee(
     let callee_sym? = decl_target_features(fc, input, callee) else { return Vec<String>.new(); }
     let callee_str? = fc.strings.get(callee_sym) else { return Vec<String>.new(); }
     let caller_str: ?str = if caller is c? do {
-        if decl_target_features(fc, input, c) is csym? do {
-            fc.strings.get(csym)
-        } else {
-            null
-        }
+        if decl_target_features(fc, input, c) is csym? do { fc.strings.get(csym) } else { null }
     } else {
         null
     }
@@ -779,9 +859,9 @@ fn package_for(input: UnitInput) -> ?PackageId {
     -- `attrs` package root itself may have no hydrated file in `input.files`.
     if input.module_names is modules? do {
         if input.package_names is packages? do {
-            if modules.get(root.index()) is canonical? do {
-                for i in 0usize..input.sysroot_count.min(packages.len()) {
-                    return PackageId.new(i.as(u16)) while packages.get(i) == canonical;
+            if modules.values.get(root.index()) is canonical? do {
+                for i in 0usize..input.sysroot_count.min(packages.values.len()) {
+                    return PackageId.new(i.as(u16)) while packages.values.get(i) == canonical;
                 }
             }
         }
@@ -831,6 +911,7 @@ fn apply(
     pkg: PackageId,
     attr: HirNodeId,
     .fn_type: bool = false,
+    .member: bool = false,
 ) -> !ElabErr void {
     let input = b.input.*;
     let fc = b.fc.*;
@@ -861,13 +942,34 @@ fn apply(
     }
 
     return while tag(source, value) != .object_expr;
+    var features = String.new();
     let owner = b.owner.*;
     for i in 0usize..h.node(value).unwrap().children.len_usize() {
+        let input = b.input.*;
+        let source = input.for_decl(d).unwrap();
+        let h = source.hir;
         let field = h.child(value, i).unwrap();
         let key? = h.node(field).unwrap().name else { continue; }
         let rhs? = h.child(field, 0usize) else { continue; }
         let raw = h.node(rhs).unwrap();
-        fc.strings.get(key).unwrap_or("") match {
+        let attribute = fc.strings.get(key).unwrap_or("");
+        continue while member and attribute != "__flurry_align";
+        attribute match {
+            "__flurry_align" => {
+                return error ElabErr.InvalidDeclaration while not called
+                    or fn_type
+                    or attributes.alignment.*.is_some()
+                    or attributes.layout.*.is_some()
+                    or not (owner.item_tag matches .struct_def or .enum_def or .newtype_def);
+                return error ElabErr.InvalidCall while input.hir.node(node).unwrap().children.len() != 2u32
+                    or tag(source, rhs) != .resolved_param;
+                let actual = b.child(node, 1usize)!;
+                let value = discrete.unsigned(b, actual)!;
+                return error ElabErr.InvalidType while value > u32.MAX.as(u128)
+                    or not luna_pool.valid_minimum_alignment(value.as(u32));
+                attributes.alignment.* = value.as(u32);
+            },
+
             "__flurry_enum_discrete_tag" => {
                 return error ElabErr.InvalidDeclaration while called
                     or fn_type
@@ -918,6 +1020,7 @@ fn apply(
             "__flurry_packed_mode" => {
                 return error ElabErr.InvalidDeclaration while called
                     or attributes.layout.*.is_some()
+                    or attributes.alignment.*.is_some()
                     or owner.item_tag != .struct_def;
                 return error ElabErr.InvalidType while tag(source, rhs) != .symbol;
 
@@ -950,7 +1053,11 @@ fn apply(
                     return error ElabErr.InvalidType;
                 }
                 return error ElabErr.InvalidType while not (spelling
-                    matches "c" or "system" or "stdcall" or "win64" or "sysv64");
+                    matches "c"
+                    or "system"
+                    or "stdcall"
+                    or "win64"
+                    or "sysv64");
                 attributes.abi.* = symbol;
             },
 
@@ -1011,20 +1118,46 @@ fn apply(
                 let decoded = luna_lex.decode_string_literal(raw_lit)! {
                     _ => return error ElabErr.InvalidType,
                 }
-                return error ElabErr.InvalidType while not validate_target_features_str(fc, decoded.as_str());
-                let merged_str = if attributes.target_features.* is prev? do {
-                    std.fmt.format("{},{}", fc.strings.get(prev).unwrap_or(""), decoded.as_str())
+                return error ElabErr.InvalidType while not validate_target_features_str(
+                    fc,
+                    decoded.as_str(),
+                );
+                if features.is_empty() {
+                    if attributes.target_features.* is prev? do {
+                        features.push_str(fc.strings.get(prev).unwrap_or(""));
+                        features.push_str(",");
+                    }
                 } else {
-                    decoded
+                    features.push_str(",");
                 }
-                attributes.target_features.* = fc.strings.intern(merged_str.as_str())! {
-                    _ => return error ElabErr.InvalidType,
-                }
+                features.push_str(decoded.as_str());
             },
 
             _ => {},
         }
     }
+
+    -- Intern after reading the constructor so resizing the string pool
+    -- cannot invalidate a view still in use by another field.
+    if not features.is_empty() {
+        let symbol = fc.strings.intern(features.as_str())! {
+            _ => return error ElabErr.InvalidType,
+        }
+        attributes.target_features.* = symbol;
+    }
+}
+
+fn field_alignment(b: *Binder, id: HirNodeId, kind: NominalKind) -> !ElabErr ?u32 {
+    let attrs = b.input.hir.*.member_attrs_of(id);
+    return null while attrs.is_empty();
+    let pkg? = package_for(b.input.*) else { return null; }
+    var found = Attributes {}
+    for i in 0usize..attrs.len_usize() {
+        let node = b.input.hir.*.edge(attrs, i).unwrap();
+        apply(b, found.ref, pkg, node, .member = true)!;
+    }
+    return error ElabErr.InvalidDeclaration while found.alignment.is_some() and kind != .structure;
+    found.alignment
 }
 
 fn read(b: *Binder) -> !ElabErr Attributes {
@@ -1075,6 +1208,37 @@ test rooted_attribute_data_selects_packing_and_call_mode {
     std.panic.assert_eq(infra_reflect.layout(fc.ref, core, 3u32, u32.MAX), 2u64);
     std.panic.assert_eq(infra_reflect.layout(fc.ref, core, 0u32, u32.MAX), 1u64);
     std.panic.assert_eq(fc.metadata(invoke).unwrap().abi, fc.ref.strings.lookup("c"));
+}
+
+test rooted_alignment_affects_decl_and_member_layout {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "pub pure comptime fn align(bytes: usize) -> Object { { __flurry_align: bytes } } "
+                "pub const packed_mode = { __flurry_packed_mode: .byte } "
+                "^attrs.align(32usize) pub struct Slot { tag:u8, ^attrs.align(16usize) next:u16, } "
+                "^attrs.align(3usize) struct Bad {} ^attrs.align(1usize) ^attrs.packed_mode struct Packed {} "
+                "^attrs.align(32usize) ^attrs.align(64usize) struct Conflict {}",
+                fc.ref.strings,
+            );
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.attrs_root = file.module;
+    let item = infra_tests.find(fc.ref, input, "Slot");
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
+    let sig = infra_headers.elaborate_decl_sig(pt.ref, input, item)# {
+        luna_base.emit_diag(_) => std.panic.panic("alignment rejected"),
+    }
+    let core = sig.unwrap();
+    std.panic.assert_eq(infra_reflect.layout(fc.ref, core, 0u32, u32.MAX), 32u64);
+    std.panic.assert_eq(infra_reflect.layout(fc.ref, core, 1u32, u32.MAX), 32u64);
+    std.panic.assert_eq(infra_reflect.layout(fc.ref, core, 4u32, 1u32), 16u64);
+    var bad = Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "Bad")).unwrap();
+    std.panic.assert(read(bad.ref) matches error ElabErr.InvalidType);
+    var packed = Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "Packed")).unwrap();
+    std.panic.assert(read(packed.ref) matches error ElabErr.InvalidDeclaration);
+    var conflict = Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "Conflict")).unwrap();
+    std.panic.assert(read(conflict.ref) matches error ElabErr.InvalidDeclaration);
 }
 
 test attribute_conflicts_and_foreign_bindings_are_distinct {
@@ -1296,12 +1460,12 @@ test attribute_instances_use_the_original_normal_form_head {
     let head = infra_tests.find(fc.ref, input, "Identity");
     let nominal_marker = pool.application(RawTermTag.normal_form_type, head, args.as_slice());
     let identity = merged(pt.ref, input, .type_term(nominal_marker)).unwrap();
-    std.panic.assert_eq(pool.extra_word(identity, 2usize), TermId.val_true.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.extra_word(identity, 2usize), TermId.val_true.raw_u32());
     let wrapper = infra_tests.find(fc.ref, input, "Wrapped");
-    let ty = pool.application(RawTermTag.nominal, wrapper, args.as_slice());
+    let ty = fc.ref.pool.application(RawTermTag.nominal, wrapper, args.as_slice());
     let metadata = merged(pt.ref, input, .type_term(ty)).unwrap();
-    std.panic.assert_eq(pool.extra_word(metadata, 2usize), TermId.ty_u32.raw_u32());
-    std.panic.assert_eq(pool.extra_word(metadata, 3usize), TermId.ty_type.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.extra_word(metadata, 2usize), TermId.ty_u32.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.extra_word(metadata, 3usize), TermId.ty_type.raw_u32());
 }
 
 test pipeline_callbacks_are_values_in_the_merged_attribute_object {
@@ -1352,9 +1516,11 @@ test pipeline_profile_attribute_validates_known_profiles {
     let bad_prof = infra_tests.find(fc.ref, input, "bad_prof");
     std.panic.assert(pipeline_attributes(pt.ref, input, bad_prof) matches error ElabErr.InvalidType);
     let bad_target = infra_tests.find(fc.ref, input, "BadTarget");
-    std.panic.assert(
-        pipeline_attributes(pt.ref, input, bad_target) matches error ElabErr.InvalidDeclaration,
-    );
+    std
+        .panic
+        .assert(
+            pipeline_attributes(pt.ref, input, bad_target) matches error ElabErr.InvalidDeclaration,
+        );
 }
 
 test attrs_package_resolves_from_sysroot_metadata_without_hydrated_root_file {
@@ -1364,10 +1530,14 @@ test attrs_package_resolves_from_sysroot_metadata_without_hydrated_root_file {
     let s_builtin = fc.ref.strings.intern("builtin").unwrap();
     let s_attrs = fc.ref.strings.intern("attrs").unwrap();
     let s_app = fc.ref.strings.intern("app").unwrap();
-    let pkg_names = [s_builtin, s_attrs, s_app];
-    let mod_names = [s_builtin, s_attrs, s_app];
-    input.package_names = pkg_names.as_slice();
-    input.module_names = mod_names.as_slice();
+    var pkg_names = Vec<luna_base.SymId>.new();
+    pkg_names.extend_from_slice([s_builtin, s_attrs, s_app].as_slice());
+    let pkg_names_column = NameColumn { values: pkg_names }
+    var mod_names = Vec<luna_base.SymId>.new();
+    mod_names.extend_from_slice([s_builtin, s_attrs, s_app].as_slice());
+    let mod_names_column = NameColumn { values: mod_names }
+    input.package_names = pkg_names_column.ref;
+    input.module_names = mod_names_column.ref;
     input.sysroot_count = 2usize;
     input.attrs_root = luna_base.ModuleId.new(1u32).unwrap();
     input.builtin_root = luna_base.ModuleId.new(0u32).unwrap();
@@ -1392,16 +1562,19 @@ test target_feature_validation_inline_always_conflict_and_call_coercion_safety {
 
     -- 1. Reject unknown feature, wrong-architecture feature, empty string, and inline_always + extra feature.
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
-    let decls_src = std.fmt.format(
-        "{}"
-        "^attrs.target_feature(\"+avx2\") fn good_avx2() -> u32 = 1u32; "
-        "^attrs.target_feature(\"+sse2\") ^attrs.inline_always fn good_baseline_inline() -> u32 = 2u32; "
-        "^attrs.target_feature(\"+avx2\") ^attrs.inline_always fn bad_inline_conflict() -> u32 = 3u32; "
-        "^attrs.target_feature(\"bogus_feat\") fn bad_unknown() -> u32 = 4u32; "
-        "^attrs.target_feature(\"neon\") fn bad_wrong_arch() -> u32 = 5u32; "
-        "^attrs.target_feature(\"\") fn bad_empty() -> u32 = 6u32;",
-        defs,
-    );
+    let decls_src =
+        std
+            .fmt
+            .format(
+                "{}"
+                "^attrs.target_feature(\"+avx2\") fn good_avx2() -> u32 = 1u32; "
+                "^attrs.target_feature(\"+sse2\") ^attrs.inline_always fn good_baseline_inline() -> u32 = 2u32; "
+                "^attrs.target_feature(\"+avx2\") ^attrs.inline_always fn bad_inline_conflict() -> u32 = 3u32; "
+                "^attrs.target_feature(\"bogus_feat\") fn bad_unknown() -> u32 = 4u32; "
+                "^attrs.target_feature(\"neon\") fn bad_wrong_arch() -> u32 = 5u32; "
+                "^attrs.target_feature(\"\") fn bad_empty() -> u32 = 6u32;",
+                defs,
+            );
     let file = expr_tests.frontend(decls_src.as_str(), fc.ref.strings);
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.attrs_root = file.module;
@@ -1414,7 +1587,8 @@ test target_feature_validation_inline_always_conflict_and_call_coercion_safety {
         std.panic.panic("step1 good_avx2 target_features is none");
     }
 
-    var b_base = Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "good_baseline_inline")).unwrap();
+    var b_base =
+        Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "good_baseline_inline")).unwrap();
     let r_base = read(b_base.ref)! {
         err => std.panic.panic("step2 good_baseline_inline read err {}", err'tag_name),
     }
@@ -1422,7 +1596,8 @@ test target_feature_validation_inline_always_conflict_and_call_coercion_safety {
         std.panic.panic("step2 good_baseline_inline inline_always false");
     }
 
-    var b_conflict = Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "bad_inline_conflict")).unwrap();
+    var b_conflict =
+        Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "bad_inline_conflict")).unwrap();
     if not (read(b_conflict.ref) matches error ElabErr.InvalidDeclaration) {
         std.panic.panic("step3 bad_inline_conflict did not fail with InvalidDeclaration");
     }
@@ -1464,46 +1639,51 @@ test target_feature_validation_inline_always_conflict_and_call_coercion_safety {
         (res.is_ok(), diag_code)
     }
 
-    let (ok_unsafe, unsafe_code) = run_case(
-        "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
-        "fn run() -> u32 { unsafe { avx_fn() } }",
-    );
+    let (ok_unsafe, unsafe_code) =
+        run_case(
+            "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
+            "fn run() -> u32 { unsafe { avx_fn() } }",
+        );
     if not ok_unsafe {
         std.panic.panic("step7 ok_unsafe failed code={}", unsafe_code);
     }
 
     -- Implied feature: caller with `+avx2` satisfies callee requiring `+avx`.
-    let (ok_implied, implied_code) = run_case(
-        "^attrs.target_feature(\"+avx\") fn avx_fn() -> u32 = 1u32; "
-        "^attrs.target_feature(\"+avx2\") fn run() -> u32 { avx_fn() }",
-    );
+    let (ok_implied, implied_code) =
+        run_case(
+            "^attrs.target_feature(\"+avx\") fn avx_fn() -> u32 = 1u32; "
+            "^attrs.target_feature(\"+avx2\") fn run() -> u32 { avx_fn() }",
+        );
     if not ok_implied {
         std.panic.panic("step8 ok_implied failed code={}", implied_code);
     }
 
     -- Safe call without matching target_feature or unsafe -> E2262.
-    let (ok_safe_call, safe_code) = run_case(
-        "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
-        "fn run() -> u32 { avx_fn() }",
-    );
+    let (ok_safe_call, safe_code) =
+        run_case(
+            "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
+            "fn run() -> u32 { avx_fn() }",
+        );
     if ok_safe_call or safe_code != luna_base.diag_codes.E2262.number {
         std.panic.panic("step9 ok_safe_call={} code={}", ok_safe_call, safe_code);
     }
 
     -- Safe fn-pointer coercion of extra-feature safe fn -> E2268.
-    let (ok_safe_ptr, ptr_code) = run_case(
-        "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
-        "fn run() -> fn() -> u32 { avx_fn }",
-    );
+    let (ok_safe_ptr, ptr_code) =
+        run_case(
+            "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
+            "fn run() -> fn() -> u32 { avx_fn }",
+        );
     if ok_safe_ptr or ptr_code != luna_base.diag_codes.E2268.number {
         std.panic.panic("step10 ok_safe_ptr={} code={}", ok_safe_ptr, ptr_code);
     }
 
     -- Unsafe fn with extra target_feature CAN coerce to `unsafe fn() -> u32`.
-    let (ok_unsafe_ptr, uptr_code) = run_case(
-        "^attrs.target_feature(\"+avx2\") unsafe fn avx_fn() -> u32 = 1u32; "
-        "fn run() -> unsafe fn() -> u32 { avx_fn }",
-    );
+    let (ok_unsafe_ptr, uptr_code) =
+        run_case(
+            "^attrs.target_feature(\"+avx2\") unsafe fn avx_fn() -> u32 = 1u32; "
+            "fn run() -> unsafe fn() -> u32 { avx_fn }",
+        );
     if not ok_unsafe_ptr {
         std.panic.panic("step11 ok_unsafe_ptr failed code={}", uptr_code);
     }

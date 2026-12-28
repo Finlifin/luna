@@ -32,18 +32,42 @@ struct Propagation {
     row: TypeRef,
 }
 
+struct QuoteCapture {
+    atom: luna_pool.RuntimeAtom,
+    index: usize,
+    initial: ExprId,
+}
+
 struct FrameMark {
+    quotes: usize,
     captures: usize,
     pending: usize,
 }
 
 struct Frame {
+    quotes: Vec<QuoteCapture> = Vec<QuoteCapture>.new(),
     pending: Vec<Propagation> = Vec<Propagation>.new(),
     base: usize,
     captures: Vec<LocalIdx>,
 }
 
 impl Frame {
+    fn initial(*self, index: usize) -> BodyOperand {
+        for i in 0usize..self.quotes.len() {
+            let entry = self.quotes.get_ref(i).unwrap();
+            return .expr(entry.initial.*) while entry.index.* == index;
+        }
+        .absent
+    }
+
+    fn quote_slot(*self, atom: luna_pool.RuntimeAtom) -> ?usize {
+        for i in 0usize..self.quotes.len() {
+            let entry = self.quotes.get_ref(i).unwrap();
+            return entry.index.* while entry.atom.* == atom;
+        }
+        null
+    }
+
     fn intern(*self, local: LocalIdx) -> u32 {
         for i in 0usize..self.captures.len() {
             return i.as(u32) while self.captures.get(i) == local;
@@ -59,7 +83,14 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var marks = Vec<FrameMark>.new();
         for i in 0usize..self.frames.len() {
             let f = self.frames.get_ref(i).unwrap();
-            marks.push(FrameMark { captures: f.captures.len(), pending: f.pending.len() });
+            marks
+                .push(
+                    FrameMark {
+                        quotes: f.quotes.len(),
+                        captures: f.captures.len(),
+                        pending: f.pending.len(),
+                    },
+                );
         }
         marks
     }
@@ -68,12 +99,54 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         self.frames.truncate(marks.len());
         for i in 0usize..marks.len() {
             let f = self.frames.get_ref(i).unwrap();
+            f.quotes.truncate(marks[i].quotes.*);
             f.captures.truncate(marks[i].captures.*);
             f.pending.truncate(marks[i].pending.*);
         }
     }
 
+    -- An inferred quote is a use of its carrier even when no identifier
+    -- occurs in the lambda. Capture the delivery, not its owning object:
+    -- a field selection and the address of a local preserve their identity.
+    -- Forward each image slot through every intervening closure.
+    fn capture_delivery(
+        *self,
+        n: HirNode,
+        source: ?LocalIdx,
+        atom: luna_pool.RuntimeAtom,
+        value: ExprId,
+    ) -> !ElabErr ExprId {
+        return value while self.frames.is_empty() or self.phase() != .runtime_phase or atom.is_global();
+        let t = self.value_type(value);
+        var current = value;
+        for i in 0usize..self.frames.len() {
+            let frame = self.frames.get_ref(i).unwrap();
+            if source is local? do {
+                continue while local.index() >= frame.base.*;
+            }
+            let slot = if frame.quote_slot(atom) is existing? do {
+                existing
+            } else {
+                let local = self.declare(SymId.empty, t, false, false)!;
+                let active = self.frames.get_ref(i).unwrap();
+                let index = active.intern(local).as(usize);
+                active.quotes.push(QuoteCapture { atom: atom, index: index, initial: current });
+                index
+            }
+            current = self.emit(n, RawOp.capture_read, slot.as(u64), t);
+        }
+        current
+    }
+
     fn capture(*self, slot: LocalIdx) -> ?u32 {
+        return null while self.frames.is_empty();
+        -- An immutable compile-time binding has no stack storage. Keep its
+        -- local read for specialization, even through nested lambdas. The
+        -- runtime closure image must contain only actual runtime captures.
+        if self.phase() == .runtime_phase {
+            let local = self.unit.*.body.body.locals_slice()[slot.index()].*;
+            return null while local.is_comptime and not local.is_mutable;
+        }
         var captured: ?u32 = null;
         for i in 0usize..self.frames.len() {
             let frame = self.frames.get_ref(i).unwrap();
@@ -126,6 +199,12 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         .plain: bool = false,
         .inputs: ?Slice<TypeRef> = null,
     ) -> !ElabErr ExprId {
+        -- Declaring the parameters can grow the caller's local table.
+        let has_context = inputs.is_some();
+        var domains = Vec<TypeRef>.new();
+        if inputs is given? do {
+            domains.extend_from_slice(given);
+        }
         let mark = self.unit.*.slots.len();
         let outer_result = self.returns.*;
         let outer_loop = self.loop_floor.*;
@@ -185,9 +264,9 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             if signature is sig? do {
                 return error ElabErr.InvalidCall while i >= count;
                 kind = self.component(required_sig.unwrap(), self.signature_term(sig, i + 2usize)!);
-            } else if inputs is domains? do {
+            } else if has_context {
                 return error ElabErr.InvalidCall while i >= domains.len();
-                kind = domains[i].*;
+                kind = domains.get(i);
             }
 
             if param.children.len() != 0u32 {
@@ -204,7 +283,7 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
 
         return error ElabErr.InvalidCall while signature.is_some() and count != locals.len();
-        if inputs is domains? do {
+        if has_context {
             return error ElabErr.InvalidCall while domains.len() != locals.len();
         }
         let outer_staging = self.staging.*;
@@ -232,15 +311,10 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         } else {
             self.value_operand(self.value_type(body)).ok_or(ElabErr.InvalidType)!
         }
+        var pending = Vec<Tuple<HirNodeId, TypeRef>>.new();
         for i in 0usize..frame.pending.len() {
-            let obligation = frame.pending.get_ref(i).unwrap();
-            self.accepts_row(output, obligation.row.*)! {
-                err => {
-                    self.site.* = obligation.site.*;
-                    return error self
-                        .propagate_failure(err, "inferred closure result does not cover this error");
-                },
-            }
+            let entry = frame.pending.get_ref(i).unwrap();
+            pending.push((entry.site.*, entry.row.*));
         }
 
         var packet = Vec<BodyOperand>.new();
@@ -257,8 +331,19 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let t = self.unit.*.body.body.locals_slice()[local.index()].ty.*;
             packet.push(.local(local));
             packet.push(.ty(t));
-            packet.push(.absent);
+            packet.push(frame.initial(j));
             context.push(t);
+        }
+
+        for i in 0usize..pending.len() {
+            let (site, row) = pending.get(i).unwrap();
+            self.accepts_row(output, row)! {
+                err => {
+                    self.site.* = site;
+                    return error self
+                        .propagate_failure(err, "inferred closure result does not cover this error");
+                },
+            }
         }
 
         components.set(0usize, output);

@@ -188,25 +188,24 @@ test split_text_cold_section_links_with_pc32_relocs_and_path2_equals_path3 {
 
     -- Section 1 (`.text_cold`): `90 90 90 90 E9 00 00 00 00` (nop*4 + jmp rel32 -> hot+6)
     let cold_bytes = [0x90u8, 0x90u8, 0x90u8, 0x90u8, 0xE9u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
-    let relocs =
-        [
-            CompactReloc {
-                section_idx: 0u32,
-                kind: R_X86_64_PC32,
-                _pad0: 0u8,
-                offset: 2u32,
-                target: DiskHandle.local_at(1u32).unwrap(),
-                addend: -4i32,
-            },
-            CompactReloc {
-                section_idx: 1u32,
-                kind: R_X86_64_PC32,
-                _pad0: 0u8,
-                offset: 5u32,
-                target: DiskHandle.local_at(0u32).unwrap(),
-                addend: 6i32 - 4i32,
-            },
-        ];
+    let relocs = [
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PC32,
+            _pad0: 0u8,
+            offset: 2u32,
+            target: DiskHandle.local_at(1u32).unwrap(),
+            addend: -4i32,
+        },
+        CompactReloc {
+            section_idx: 1u32,
+            kind: R_X86_64_PC32,
+            _pad0: 0u8,
+            offset: 5u32,
+            target: DiskHandle.local_at(0u32).unwrap(),
+            addend: 6i32 - 4i32,
+        },
+    ];
     let d0 =
         compute_canonical_section_hash(
             .text_hot,
@@ -340,21 +339,19 @@ test split_text_cold_section_links_with_pc32_relocs_and_path2_equals_path3 {
 test ext_tsp_loop_weighted_clustering_groups_hot_call_chain_before_cold_setup {
     -- Unit check on `compute_function_ext_tsp_order`: hot loop cluster (2 -> 3) must stay adjacent
     -- and precede cold setup cluster (1 -> 4) right after entry (0).
-    let blocks =
-        [
-            LayoutBlock { id: 0u32, byte_len: 32u32, exec_weight: 4u32, is_cold: false, is_entry: true },
-            LayoutBlock { id: 1u32, byte_len: 128u32, exec_weight: 4u32, is_cold: false, is_entry: false },
-            LayoutBlock { id: 2u32, byte_len: 64u32, exec_weight: 64u32, is_cold: false, is_entry: false },
-            LayoutBlock { id: 3u32, byte_len: 64u32, exec_weight: 64u32, is_cold: false, is_entry: false },
-            LayoutBlock { id: 4u32, byte_len: 128u32, exec_weight: 4u32, is_cold: false, is_entry: false },
-        ];
-    let edges =
-        [
-            LayoutEdge { from: 0u32, to: 1u32, weight: 4u32 },
-            LayoutEdge { from: 0u32, to: 2u32, weight: 4096u32 },
-            LayoutEdge { from: 2u32, to: 3u32, weight: 4096u32 },
-            LayoutEdge { from: 1u32, to: 4u32, weight: 4u32 },
-        ];
+    let blocks = [
+        LayoutBlock { id: 0u32, byte_len: 32u32, exec_weight: 4u32, is_cold: false, is_entry: true },
+        LayoutBlock { id: 1u32, byte_len: 128u32, exec_weight: 4u32, is_cold: false, is_entry: false },
+        LayoutBlock { id: 2u32, byte_len: 64u32, exec_weight: 64u32, is_cold: false, is_entry: false },
+        LayoutBlock { id: 3u32, byte_len: 64u32, exec_weight: 64u32, is_cold: false, is_entry: false },
+        LayoutBlock { id: 4u32, byte_len: 128u32, exec_weight: 4u32, is_cold: false, is_entry: false },
+    ];
+    let edges = [
+        LayoutEdge { from: 0u32, to: 1u32, weight: 4u32 },
+        LayoutEdge { from: 0u32, to: 2u32, weight: 4096u32 },
+        LayoutEdge { from: 2u32, to: 3u32, weight: 4096u32 },
+        LayoutEdge { from: 1u32, to: 4u32, weight: 4u32 },
+    ];
     let order = compute_function_ext_tsp_order(blocks.as_slice(), edges.as_slice()).unwrap();
     std.panic.assert_eq(order.len(), 5usize);
     std.panic.assert_eq(order.get(0usize).unwrap(), 0u32);
@@ -365,95 +362,90 @@ test ext_tsp_loop_weighted_clustering_groups_hot_call_chain_before_cold_setup {
     -- `hot_loop` (weight 4096); `hot_loop` calls `hot_leaf` (weight 4096) and `panic_cold` (`.text.cold`).
     var strings = StringPool.new();
     let stub = [0x90u8, 0xC3u8];
-    let big_setup =
-        [
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0xC3u8,
-        ];
-    let bb_hot =
-        [
-            BbLayoutEntry {
-                section_idx: 0u32,
-                flags: 0u16,
-                rel_offset: 0u32,
-                byte_len: 2u32,
-                exec_weight: 64u32,
-            },
-        ];
-    let bb_setup =
-        [
-            BbLayoutEntry {
-                section_idx: 0u32,
-                flags: 0u16,
-                rel_offset: 0u32,
-                byte_len: 32u32,
-                exec_weight: 4u32,
-            },
-        ];
-    let start_edges =
-        [
-            BbEdgeSummary {
-                from_bb: 0u32,
-                to_target: DiskHandle.imported_at(0u32).unwrap(),
-                weight: 4u32,
-                kind: 1u8,
-                _pad: [0u8, 0u8, 0u8],
-            },
-            BbEdgeSummary {
-                from_bb: 0u32,
-                to_target: DiskHandle.imported_at(1u32).unwrap(),
-                weight: 4096u32,
-                kind: 1u8,
-                _pad: [0u8, 0u8, 0u8],
-            },
-        ];
-    let loop_edges =
-        [
-            BbEdgeSummary {
-                from_bb: 0u32,
-                to_target: DiskHandle.imported_at(0u32).unwrap(),
-                weight: 4096u32,
-                kind: 1u8,
-                _pad: [0u8, 0u8, 0u8],
-            },
-            BbEdgeSummary {
-                from_bb: 0u32,
-                to_target: DiskHandle.imported_at(1u32).unwrap(),
-                weight: 0u32,
-                kind: 1u8,
-                _pad: [0u8, 0u8, 0u8],
-            },
-        ];
+    let big_setup = [
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0xC3u8,
+    ];
+    let bb_hot = [
+        BbLayoutEntry {
+            section_idx: 0u32,
+            flags: 0u16,
+            rel_offset: 0u32,
+            byte_len: 2u32,
+            exec_weight: 64u32,
+        },
+    ];
+    let bb_setup = [
+        BbLayoutEntry {
+            section_idx: 0u32,
+            flags: 0u16,
+            rel_offset: 0u32,
+            byte_len: 32u32,
+            exec_weight: 4u32,
+        },
+    ];
+    let start_edges = [
+        BbEdgeSummary {
+            from_bb: 0u32,
+            to_target: DiskHandle.imported_at(0u32).unwrap(),
+            weight: 4u32,
+            kind: 1u8,
+            _pad: [0u8, 0u8, 0u8],
+        },
+        BbEdgeSummary {
+            from_bb: 0u32,
+            to_target: DiskHandle.imported_at(1u32).unwrap(),
+            weight: 4096u32,
+            kind: 1u8,
+            _pad: [0u8, 0u8, 0u8],
+        },
+    ];
+    let loop_edges = [
+        BbEdgeSummary {
+            from_bb: 0u32,
+            to_target: DiskHandle.imported_at(0u32).unwrap(),
+            weight: 4096u32,
+            kind: 1u8,
+            _pad: [0u8, 0u8, 0u8],
+        },
+        BbEdgeSummary {
+            from_bb: 0u32,
+            to_target: DiskHandle.imported_at(1u32).unwrap(),
+            weight: 0u32,
+            kind: 1u8,
+            _pad: [0u8, 0u8, 0u8],
+        },
+    ];
     let empty_rel = Slice<CompactReloc>.empty();
     let empty_imp = Slice<str>.empty();
     let empty_bb = Slice<BbLayoutEntry>.empty();
@@ -561,83 +553,80 @@ test ipra_end_to_end_elides_caller_save_restore_pair_and_guards_rt_primitives {
     --   [14..18): 4B fake GPR r8 restore (`4C 8B 45 F8`)
     --   [18..23): 5B fake VEC xmm2 restore (`C5 FA 6F 55 E0`)
     --   [23]:    `ret` (`C3`)
-    let caller_code =
-        [
-            0x4Cu8,
-            0x89u8,
-            0x45u8,
-            0xF8u8,
-            0xC5u8,
-            0xFAu8,
-            0x7Fu8,
-            0x55u8,
-            0xE0u8,
-            0xE8u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x4Cu8,
-            0x8Bu8,
-            0x45u8,
-            0xF8u8,
-            0xC5u8,
-            0xFAu8,
-            0x6Fu8,
-            0x55u8,
-            0xE0u8,
-            0xC3u8,
-        ];
-    let caller_relocs =
-        [
-            CompactReloc {
-                section_idx: 0u32,
-                kind: R_X86_64_PLT32,
-                _pad0: 0u8,
-                offset: 10u32,
-                target: DiskHandle.imported_at(0u32).unwrap(),
-                addend: -4i32,
-            },
-        ];
-    let caller_patches =
-        [
-            PatchPointEntry {
-                section_idx: 0u32,
-                reg_id: 8u8,
-                patch_kind: 0u8,
-                offset: 0u32,
-                byte_len: 4u16,
-                frame_delta_bytes: 8u16,
-                _pad0: 0u16,
-            },
-            PatchPointEntry {
-                section_idx: 0u32,
-                reg_id: 2u8,
-                patch_kind: 2u8,
-                offset: 4u32,
-                byte_len: 5u16,
-                frame_delta_bytes: 16u16,
-                _pad0: 0u16,
-            },
-            PatchPointEntry {
-                section_idx: 0u32,
-                reg_id: 8u8,
-                patch_kind: 0u8,
-                offset: 14u32,
-                byte_len: 4u16,
-                frame_delta_bytes: 0u16,
-                _pad0: 0u16,
-            },
-            PatchPointEntry {
-                section_idx: 0u32,
-                reg_id: 2u8,
-                patch_kind: 2u8,
-                offset: 18u32,
-                byte_len: 5u16,
-                frame_delta_bytes: 0u16,
-                _pad0: 0u16,
-            },
-        ];
+    let caller_code = [
+        0x4Cu8,
+        0x89u8,
+        0x45u8,
+        0xF8u8,
+        0xC5u8,
+        0xFAu8,
+        0x7Fu8,
+        0x55u8,
+        0xE0u8,
+        0xE8u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x4Cu8,
+        0x8Bu8,
+        0x45u8,
+        0xF8u8,
+        0xC5u8,
+        0xFAu8,
+        0x6Fu8,
+        0x55u8,
+        0xE0u8,
+        0xC3u8,
+    ];
+    let caller_relocs = [
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PLT32,
+            _pad0: 0u8,
+            offset: 10u32,
+            target: DiskHandle.imported_at(0u32).unwrap(),
+            addend: -4i32,
+        },
+    ];
+    let caller_patches = [
+        PatchPointEntry {
+            section_idx: 0u32,
+            reg_id: 8u8,
+            patch_kind: 0u8,
+            offset: 0u32,
+            byte_len: 4u16,
+            frame_delta_bytes: 8u16,
+            _pad0: 0u16,
+        },
+        PatchPointEntry {
+            section_idx: 0u32,
+            reg_id: 2u8,
+            patch_kind: 2u8,
+            offset: 4u32,
+            byte_len: 5u16,
+            frame_delta_bytes: 16u16,
+            _pad0: 0u16,
+        },
+        PatchPointEntry {
+            section_idx: 0u32,
+            reg_id: 8u8,
+            patch_kind: 0u8,
+            offset: 14u32,
+            byte_len: 4u16,
+            frame_delta_bytes: 0u16,
+            _pad0: 0u16,
+        },
+        PatchPointEntry {
+            section_idx: 0u32,
+            reg_id: 2u8,
+            patch_kind: 2u8,
+            offset: 18u32,
+            byte_len: 5u16,
+            frame_delta_bytes: 0u16,
+            _pad0: 0u16,
+        },
+    ];
     var caller_ipra = IpraFnSummary.empty();
     caller_ipra.gpr_clobber_mask = 0x0101u32; -- rax, r8
     caller_ipra.vec_clobber_mask = 0x0004u32; -- xmm2
@@ -647,17 +636,16 @@ test ipra_end_to_end_elides_caller_save_restore_pair_and_guards_rt_primitives {
 
     -- `mid`: calls `leaf`, own clobber = `rax | rdi` (0x0081), zero vec clobbers
     let mid_code = [0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
-    let mid_relocs =
-        [
-            CompactReloc {
-                section_idx: 0u32,
-                kind: R_X86_64_PLT32,
-                _pad0: 0u8,
-                offset: 1u32,
-                target: DiskHandle.imported_at(0u32).unwrap(),
-                addend: -4i32,
-            },
-        ];
+    let mid_relocs = [
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PLT32,
+            _pad0: 0u8,
+            offset: 1u32,
+            target: DiskHandle.imported_at(0u32).unwrap(),
+            addend: -4i32,
+        },
+    ];
     var mid_ipra = IpraFnSummary.empty();
     mid_ipra.gpr_clobber_mask = 0x0081u32;
     mid_ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
@@ -805,7 +793,8 @@ where
     let sec_cold = sym;
     let flags = (SECTION_FLAG_EXECUTABLE'bitvec or SECTION_FLAG_ICF_ELIGIBLE'bitvec).as(u8);
     let r0 = relocs.slice(0usize, sec0_reloc_count.as(usize)).unwrap();
-    let r1 = relocs.slice(sec0_reloc_count.as(usize), (sec0_reloc_count + sec1_reloc_count).as(usize)).unwrap();
+    let r1 =
+        relocs.slice(sec0_reloc_count.as(usize), (sec0_reloc_count + sec1_reloc_count).as(usize)).unwrap();
     let d0 = compute_canonical_section_hash(.text_hot, 4u8, flags, hot_code, r0);
     let d1 = compute_canonical_section_hash(.text_cold, 0u8, flags, cold_code, r1);
     let toc0 = SectionToc {
@@ -896,64 +885,166 @@ test native_icf_folds_multi_section_hot_cold_pairs_and_shared_cold_stubs_with_ip
     var strings = StringPool.new();
 
     -- `_start` directly calls `f`, `g`, `h`, and `k` (all 2-section hot+cold functions).
-    let start_code =
-        [
-            0xE8u8, 0u8, 0u8, 0u8, 0u8,
-            0xE8u8, 0u8, 0u8, 0u8, 0u8,
-            0xE8u8, 0u8, 0u8, 0u8, 0u8,
-            0xE8u8, 0u8, 0u8, 0u8, 0u8,
-            0xC3u8,
-        ];
-    let start_relocs =
-        [
-            CompactReloc { section_idx: 0u32, kind: R_X86_64_PLT32, _pad0: 0u8, offset: 1u32, target: DiskHandle.imported_at(0u32).unwrap(), addend: -4i32 },
-            CompactReloc { section_idx: 0u32, kind: R_X86_64_PLT32, _pad0: 0u8, offset: 6u32, target: DiskHandle.imported_at(1u32).unwrap(), addend: -4i32 },
-            CompactReloc { section_idx: 0u32, kind: R_X86_64_PLT32, _pad0: 0u8, offset: 11u32, target: DiskHandle.imported_at(2u32).unwrap(), addend: -4i32 },
-            CompactReloc { section_idx: 0u32, kind: R_X86_64_PLT32, _pad0: 0u8, offset: 16u32, target: DiskHandle.imported_at(3u32).unwrap(), addend: -4i32 },
-        ];
+    let start_code = [
+        0xE8u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0xE8u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0xE8u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0xE8u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0xC3u8,
+    ];
+    let start_relocs = [
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PLT32,
+            _pad0: 0u8,
+            offset: 1u32,
+            target: DiskHandle.imported_at(0u32).unwrap(),
+            addend: -4i32,
+        },
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PLT32,
+            _pad0: 0u8,
+            offset: 6u32,
+            target: DiskHandle.imported_at(1u32).unwrap(),
+            addend: -4i32,
+        },
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PLT32,
+            _pad0: 0u8,
+            offset: 11u32,
+            target: DiskHandle.imported_at(2u32).unwrap(),
+            addend: -4i32,
+        },
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PLT32,
+            _pad0: 0u8,
+            offset: 16u32,
+            target: DiskHandle.imported_at(3u32).unwrap(),
+            addend: -4i32,
+        },
+    ];
     var start_ipra = IpraFnSummary.empty();
     start_ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
-    let p_start = build_single_sec_cgu(
-        strings.ref, 400u32, "_start", .text_hot, start_code.as_slice(),
-        ["fn_f", "fn_g", "fn_h", "fn_k"].as_slice(), start_relocs.as_slice(),
-        start_ipra, Slice<BbLayoutEntry>.empty(), Slice<BbEdgeSummary>.empty(), Slice<PatchPointEntry>.empty(),
-    );
+    let p_start =
+        build_single_sec_cgu(
+            strings.ref,
+            400u32,
+            "_start",
+            .text_hot,
+            start_code.as_slice(),
+            ["fn_f", "fn_g", "fn_h", "fn_k"].as_slice(),
+            start_relocs.as_slice(),
+            start_ipra,
+            Slice<BbLayoutEntry>.empty(),
+            Slice<BbEdgeSummary>.empty(),
+            Slice<PatchPointEntry>.empty(),
+        );
 
     -- `fn_f` and `fn_g`: identical 2-section `(hot, cold)` pairs with bidirectional
     -- local PC32 branches (hot `jz -> cold`, cold `jmp -> hot+6`). Both hot AND cold must fold!
     let hot_rejoin = [0x0Fu8, 0x84u8, 0u8, 0u8, 0u8, 0u8, 0xC3u8];
     let cold_rejoin = [0x90u8, 0x90u8, 0xE9u8, 0u8, 0u8, 0u8, 0u8];
-    let rejoin_relocs =
-        [
-            CompactReloc { section_idx: 0u32, kind: R_X86_64_PC32, _pad0: 0u8, offset: 2u32, target: DiskHandle.local_at(1u32).unwrap(), addend: -4i32 },
-            CompactReloc { section_idx: 1u32, kind: R_X86_64_PC32, _pad0: 0u8, offset: 3u32, target: DiskHandle.local_at(0u32).unwrap(), addend: 2i32 },
-        ];
-    let p_f = build_two_sec_cgu(
-        strings.ref, 401u32, "fn_f", hot_rejoin.as_slice(), cold_rejoin.as_slice(),
-        Slice<str>.empty(), rejoin_relocs.as_slice(), 1u32, 1u32,
-    );
-    let p_g = build_two_sec_cgu(
-        strings.ref, 402u32, "fn_g", hot_rejoin.as_slice(), cold_rejoin.as_slice(),
-        Slice<str>.empty(), rejoin_relocs.as_slice(), 1u32, 1u32,
-    );
+    let rejoin_relocs = [
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PC32,
+            _pad0: 0u8,
+            offset: 2u32,
+            target: DiskHandle.local_at(1u32).unwrap(),
+            addend: -4i32,
+        },
+        CompactReloc {
+            section_idx: 1u32,
+            kind: R_X86_64_PC32,
+            _pad0: 0u8,
+            offset: 3u32,
+            target: DiskHandle.local_at(0u32).unwrap(),
+            addend: 2i32,
+        },
+    ];
+    let p_f =
+        build_two_sec_cgu(
+            strings.ref,
+            401u32,
+            "fn_f",
+            hot_rejoin.as_slice(),
+            cold_rejoin.as_slice(),
+            Slice<str>.empty(),
+            rejoin_relocs.as_slice(),
+            1u32,
+            1u32,
+        );
+    let p_g =
+        build_two_sec_cgu(
+            strings.ref,
+            402u32,
+            "fn_g",
+            hot_rejoin.as_slice(),
+            cold_rejoin.as_slice(),
+            Slice<str>.empty(),
+            rejoin_relocs.as_slice(),
+            1u32,
+            1u32,
+        );
 
     -- `fn_h` and `fn_k`: DIFFERENT hot bodies, IDENTICAL self-contained cold trap stubs (`ud2`).
     -- Their hot sections MUST stay distinct, while their `.text.cold` stubs MUST fold together!
     let hot_h = [0xB8u8, 0x01u8, 0u8, 0u8, 0u8, 0x0Fu8, 0x84u8, 0u8, 0u8, 0u8, 0u8, 0xC3u8];
     let hot_k = [0xB8u8, 0x02u8, 0u8, 0u8, 0u8, 0x0Fu8, 0x84u8, 0u8, 0u8, 0u8, 0u8, 0xC3u8];
     let cold_trap = [0x90u8, 0x90u8, 0x0Fu8, 0x0Bu8];
-    let trap_relocs =
-        [
-            CompactReloc { section_idx: 0u32, kind: R_X86_64_PC32, _pad0: 0u8, offset: 7u32, target: DiskHandle.local_at(1u32).unwrap(), addend: -4i32 },
-        ];
-    let p_h = build_two_sec_cgu(
-        strings.ref, 403u32, "fn_h", hot_h.as_slice(), cold_trap.as_slice(),
-        Slice<str>.empty(), trap_relocs.as_slice(), 1u32, 0u32,
-    );
-    let p_k = build_two_sec_cgu(
-        strings.ref, 404u32, "fn_k", hot_k.as_slice(), cold_trap.as_slice(),
-        Slice<str>.empty(), trap_relocs.as_slice(), 1u32, 0u32,
-    );
+    let trap_relocs = [
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PC32,
+            _pad0: 0u8,
+            offset: 7u32,
+            target: DiskHandle.local_at(1u32).unwrap(),
+            addend: -4i32,
+        },
+    ];
+    let p_h =
+        build_two_sec_cgu(
+            strings.ref,
+            403u32,
+            "fn_h",
+            hot_h.as_slice(),
+            cold_trap.as_slice(),
+            Slice<str>.empty(),
+            trap_relocs.as_slice(),
+            1u32,
+            0u32,
+        );
+    let p_k =
+        build_two_sec_cgu(
+            strings.ref,
+            404u32,
+            "fn_k",
+            hot_k.as_slice(),
+            cold_trap.as_slice(),
+            Slice<str>.empty(),
+            trap_relocs.as_slice(),
+            1u32,
+            0u32,
+        );
 
     let cfg = LinkConfig.default_exec();
     let out = link_path_parallel_products(
@@ -982,19 +1073,48 @@ test native_icf_folds_multi_section_hot_cold_pairs_and_shared_cold_stubs_with_ip
     -- that jump BACK to their own hot section -> their cold sections MUST NOT fold!
     let hot_h2 = [0xB8u8, 0x03u8, 0u8, 0u8, 0u8, 0x0Fu8, 0x84u8, 0u8, 0u8, 0u8, 0u8, 0xC3u8];
     let hot_k2 = [0xB8u8, 0x04u8, 0u8, 0u8, 0u8, 0x0Fu8, 0x84u8, 0u8, 0u8, 0u8, 0u8, 0xC3u8];
-    let back_relocs =
-        [
-            CompactReloc { section_idx: 0u32, kind: R_X86_64_PC32, _pad0: 0u8, offset: 7u32, target: DiskHandle.local_at(1u32).unwrap(), addend: -4i32 },
-            CompactReloc { section_idx: 1u32, kind: R_X86_64_PC32, _pad0: 0u8, offset: 3u32, target: DiskHandle.local_at(0u32).unwrap(), addend: 7i32 },
-        ];
-    let p_h2 = build_two_sec_cgu(
-        strings.ref, 405u32, "fn_h", hot_h2.as_slice(), cold_rejoin.as_slice(),
-        Slice<str>.empty(), back_relocs.as_slice(), 1u32, 1u32,
-    );
-    let p_k2 = build_two_sec_cgu(
-        strings.ref, 406u32, "fn_k", hot_k2.as_slice(), cold_rejoin.as_slice(),
-        Slice<str>.empty(), back_relocs.as_slice(), 1u32, 1u32,
-    );
+    let back_relocs = [
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PC32,
+            _pad0: 0u8,
+            offset: 7u32,
+            target: DiskHandle.local_at(1u32).unwrap(),
+            addend: -4i32,
+        },
+        CompactReloc {
+            section_idx: 1u32,
+            kind: R_X86_64_PC32,
+            _pad0: 0u8,
+            offset: 3u32,
+            target: DiskHandle.local_at(0u32).unwrap(),
+            addend: 7i32,
+        },
+    ];
+    let p_h2 =
+        build_two_sec_cgu(
+            strings.ref,
+            405u32,
+            "fn_h",
+            hot_h2.as_slice(),
+            cold_rejoin.as_slice(),
+            Slice<str>.empty(),
+            back_relocs.as_slice(),
+            1u32,
+            1u32,
+        );
+    let p_k2 =
+        build_two_sec_cgu(
+            strings.ref,
+            406u32,
+            "fn_k",
+            hot_k2.as_slice(),
+            cold_rejoin.as_slice(),
+            Slice<str>.empty(),
+            back_relocs.as_slice(),
+            1u32,
+            1u32,
+        );
     let out_neg = link_path_parallel_products(
         [p_start.ref, p_f.ref, p_g.ref, p_h2.ref, p_k2.ref].as_slice(),
         strings.ref,
@@ -1012,35 +1132,98 @@ test native_icf_folds_multi_section_hot_cold_pairs_and_shared_cold_stubs_with_ip
     var leaf_ipra = IpraFnSummary.empty();
     leaf_ipra.gpr_clobber_mask = 0x0001u32;
     leaf_ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
-    let p_leaf = build_single_sec_cgu(
-        strings.ref, 407u32, "tiny_leaf", .text_hot, leaf_code.as_slice(),
-        Slice<str>.empty(), Slice<CompactReloc>.empty(), leaf_ipra,
-        Slice<BbLayoutEntry>.empty(), Slice<BbEdgeSummary>.empty(), Slice<PatchPointEntry>.empty(),
-    );
+    let p_leaf =
+        build_single_sec_cgu(
+            strings.ref,
+            407u32,
+            "tiny_leaf",
+            .text_hot,
+            leaf_code.as_slice(),
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            leaf_ipra,
+            Slice<BbLayoutEntry>.empty(),
+            Slice<BbEdgeSummary>.empty(),
+            Slice<PatchPointEntry>.empty(),
+        );
     -- `fn_h_ipra`: 4B r8 save + call tiny_leaf + 4B r8 restore + jz cold + ret
     let hot_h_ipra = [
-        0x4Cu8, 0x89u8, 0x45u8, 0xF8u8,
-        0xE8u8, 0u8, 0u8, 0u8, 0u8,
-        0x4Cu8, 0x8Bu8, 0x45u8, 0xF8u8,
-        0x0Fu8, 0x84u8, 0u8, 0u8, 0u8, 0u8,
+        0x4Cu8,
+        0x89u8,
+        0x45u8,
+        0xF8u8,
+        0xE8u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0x4Cu8,
+        0x8Bu8,
+        0x45u8,
+        0xF8u8,
+        0x0Fu8,
+        0x84u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
         0xC3u8,
     ];
     let h_ipra_relocs = [
-        CompactReloc { section_idx: 0u32, kind: R_X86_64_PLT32, _pad0: 0u8, offset: 5u32, target: DiskHandle.imported_at(0u32).unwrap(), addend: -4i32 },
-        CompactReloc { section_idx: 0u32, kind: R_X86_64_PC32, _pad0: 0u8, offset: 15u32, target: DiskHandle.local_at(1u32).unwrap(), addend: -4i32 },
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PLT32,
+            _pad0: 0u8,
+            offset: 5u32,
+            target: DiskHandle.imported_at(0u32).unwrap(),
+            addend: -4i32,
+        },
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PC32,
+            _pad0: 0u8,
+            offset: 15u32,
+            target: DiskHandle.local_at(1u32).unwrap(),
+            addend: -4i32,
+        },
     ];
     let h_patches = [
-        PatchPointEntry { section_idx: 0u32, reg_id: 8u8, patch_kind: 0u8, offset: 0u32, byte_len: 4u16, frame_delta_bytes: 8u16, _pad0: 0u16 },
-        PatchPointEntry { section_idx: 0u32, reg_id: 8u8, patch_kind: 0u8, offset: 9u32, byte_len: 4u16, frame_delta_bytes: 0u16, _pad0: 0u16 },
+        PatchPointEntry {
+            section_idx: 0u32,
+            reg_id: 8u8,
+            patch_kind: 0u8,
+            offset: 0u32,
+            byte_len: 4u16,
+            frame_delta_bytes: 8u16,
+            _pad0: 0u16,
+        },
+        PatchPointEntry {
+            section_idx: 0u32,
+            reg_id: 8u8,
+            patch_kind: 0u8,
+            offset: 9u32,
+            byte_len: 4u16,
+            frame_delta_bytes: 0u16,
+            _pad0: 0u16,
+        },
     ];
     var h_ipra = IpraFnSummary.empty();
     h_ipra.gpr_clobber_mask = 0x0101u32;
     h_ipra.actual_frame_bytes = 32u32;
-    let p_h_ipra = build_two_sec_cgu(
-        strings.ref, 408u32, "fn_h", hot_h_ipra.as_slice(), cold_trap.as_slice(),
-        ["tiny_leaf"].as_slice(), h_ipra_relocs.as_slice(), 2u32, 0u32,
-        .ipra = h_ipra, .patches = h_patches.as_slice(),
-    );
+    let p_h_ipra =
+        build_two_sec_cgu(
+            strings.ref,
+            408u32,
+            "fn_h",
+            hot_h_ipra.as_slice(),
+            cold_trap.as_slice(),
+            ["tiny_leaf"].as_slice(),
+            h_ipra_relocs.as_slice(),
+            2u32,
+            0u32,
+            .ipra = h_ipra,
+            .patches = h_patches.as_slice(),
+        );
     let out_ipra = link_path_parallel_products(
         [p_start.ref, p_f.ref, p_g.ref, p_h_ipra.ref, p_k.ref, p_leaf.ref].as_slice(),
         strings.ref,

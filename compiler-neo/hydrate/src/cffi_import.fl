@@ -170,7 +170,11 @@ pub fn import_static_archive(
 where
     requires separated(strings.meta_view(), archive_bytes),
     requires separated(strings.meta_view(), archive_bytes'reach),
-    outcomes modify(strings) and kill(strings.meta_view()) and heap_effect() and read(archive_bytes, needed_symbols),
+    outcomes
+        modify(strings)
+            and kill(strings.meta_view())
+            and heap_effect()
+            and read(archive_bytes, needed_symbols),
 {
     let ar = Archive.parse(archive_bytes)! {
         _ => return error CffiImportErr.InvalidArchive,
@@ -524,7 +528,8 @@ pub fn parse_gnu_ld_script_paths(bytes: Slice<u8>) -> !AllocErr Vec<String> {
     while i < bytes.len() {
         if i + 1usize < bytes.len() and bytes[i].* == 0x2Fu8 and bytes[i + 1usize].* == 0x2Au8 {
             i += 2usize;
-            while i + 1usize < bytes.len() and not (bytes[i].* == 0x2Au8 and bytes[i + 1usize].* == 0x2Fu8) {
+            while i + 1usize < bytes.len()
+                and not (bytes[i].* == 0x2Au8 and bytes[i + 1usize].* == 0x2Fu8) {
                 i += 1usize;
             }
             if i + 1usize < bytes.len() {
@@ -560,8 +565,14 @@ pub fn parse_gnu_ld_script_paths(bytes: Slice<u8>) -> !AllocErr Vec<String> {
         let start = pos;
         while pos < cl.len() {
             let c = cl[pos].*;
-            break while c == 0x20u8 or c == 0x09u8 or c == 0x0Au8 or c == 0x0Du8 or c == 0x2Cu8 or c == 0x3Bu8
-                or c == 0x28u8 or c == 0x29u8;
+            break while c == 0x20u8
+                or c == 0x09u8
+                or c == 0x0Au8
+                or c == 0x0Du8
+                or c == 0x2Cu8
+                or c == 0x3Bu8
+                or c == 0x28u8
+                or c == 0x29u8;
             pos += 1usize;
         }
         if std.text.from_utf8(cl.slice(start, pos).unwrap().ref) is tok! do {
@@ -604,7 +615,10 @@ pub fn resolve_shared_library_path(
     lib_spec: str,
     extra_search_dirs: Slice<str>,
     arch: ElfArch,
-) -> !AllocErr ?String {
+) -> !AllocErr ?String
+where
+    outcomes read(lib_spec, extra_search_dirs) and io_effect(),
+{
     return null while lib_spec.is_empty();
     let lib_name = if str_starts_with_bytes(lib_spec, "-l") {
         let sb = str_as_bytes(lib_spec);
@@ -682,22 +696,24 @@ pub fn resolve_shared_library_path(
     }
 
     let sys_dirs = arch match {
-        .x86_64 => [
-            "/lib/x86_64-linux-gnu",
-            "/usr/lib/x86_64-linux-gnu",
-            "/lib64",
-            "/usr/lib64",
-            "/lib",
-            "/usr/lib",
-        ],
-        .aarch64 => [
-            "/lib/aarch64-linux-gnu",
-            "/usr/lib/aarch64-linux-gnu",
-            "/lib64",
-            "/usr/lib64",
-            "/lib",
-            "/usr/lib",
-        ],
+        .x86_64 =>
+            [
+                "/lib/x86_64-linux-gnu",
+                "/usr/lib/x86_64-linux-gnu",
+                "/lib64",
+                "/usr/lib64",
+                "/lib",
+                "/usr/lib",
+            ],
+        .aarch64 =>
+            [
+                "/lib/aarch64-linux-gnu",
+                "/usr/lib/aarch64-linux-gnu",
+                "/lib64",
+                "/usr/lib64",
+                "/lib",
+                "/usr/lib",
+            ],
     }
     for i in 0usize..sys_dirs.len() {
         let dir = sys_dirs[i].*;
@@ -727,7 +743,11 @@ pub fn resolve_external_shared_libs(
     strings: *StringPool,
 ) -> ![AllocErr, CffiImportErr] Vec<SharedLibraryImport>
 where
-    outcomes modify(strings) and kill(strings.meta_view()) and heap_effect() and read(extra_libs, extra_search_dirs),
+    outcomes
+        modify(strings)
+            and kill(strings.meta_view())
+            and io_effect()
+            and read(extra_libs, extra_search_dirs),
 {
     var libs = Vec<SharedLibraryImport>.new();
     for i in 0usize..extra_libs.len() {

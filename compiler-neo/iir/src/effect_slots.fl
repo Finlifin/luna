@@ -31,6 +31,22 @@ pub struct EffectArm {
 derive Clone, Copy, Eq, Debug for EffectArm;
 
 impl:slots IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- A wildcard retains the dispatcher's obligation. An observation can
+    -- test the continuation without taking ownership of its binding.
+    pub fn continuation_local(*self, pattern: PatId) -> ?u32 {
+        var current = pattern;
+        while true {
+            let raw = self.pattern_data(current)?;
+            let op = self.pattern_op(current)?;
+            return raw'bitvec[0..32].as(u32) while op == RawPatOp.binding;
+            return null while op != RawPatOp.observe;
+            let child = PatId.new(raw'bitvec[32..64].as(u32))?;
+            return null while child.raw_u32() >= current.raw_u32();
+            current = child;
+        }
+        null
+    }
+
     pub fn handler_slot(*self, handler: Handler, index: usize) -> ?EffectSlot {
         let words = handler.slots;
         return null while words.len() < 2u32 or words.end_usize() > self.extra.len();

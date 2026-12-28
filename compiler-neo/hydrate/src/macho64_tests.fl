@@ -409,23 +409,22 @@ test macho64_arm64_and_x86_64_header_segments_page_alignment_and_load_commands {
     push_u32_insn(arm_main.ref, 0x9100_0021u32); -- add  x1, x1, msg@PAGEOFF
     push_u32_insn(arm_main.ref, 0xD280_0540u32); -- mov  x0, #42
     push_u32_insn(arm_main.ref, 0xD65F_03C0u32); -- ret
-    let arm_rels =
-        [
-            make_macho_compact_reloc(
-                0u32,
-                ARM64_RELOC_PAGE21,
-                0u32,
-                DiskHandle.imported_at(0u32).unwrap(),
-                0i32,
-            ),
-            make_macho_compact_reloc(
-                0u32,
-                ARM64_RELOC_PAGEOFF12,
-                4u32,
-                DiskHandle.imported_at(0u32).unwrap(),
-                0i32,
-            ),
-        ];
+    let arm_rels = [
+        make_macho_compact_reloc(
+            0u32,
+            ARM64_RELOC_PAGE21,
+            0u32,
+            DiskHandle.imported_at(0u32).unwrap(),
+            0i32,
+        ),
+        make_macho_compact_reloc(
+            0u32,
+            ARM64_RELOC_PAGEOFF12,
+            4u32,
+            DiskHandle.imported_at(0u32).unwrap(),
+            0i32,
+        ),
+    ];
     let p_arm_main =
         make_macho_cgu_product(
             strings.ref,
@@ -491,22 +490,20 @@ test macho64_arm64_and_x86_64_header_segments_page_alignment_and_load_commands {
             Slice<CompactReloc>.empty(),
         );
 
-    let arm_bufs =
-        [
-            encode_cgu(p_arm_main.ref, strings.ref),
-            encode_cgu(p_cstr.ref, strings.ref),
-            encode_cgu(p_const.ref, strings.ref),
-            encode_cgu(p_data.ref, strings.ref),
-            encode_cgu(p_bss.ref, strings.ref),
-        ];
-    let arm_slices =
-        [
-            arm_bufs[0usize].as_slice(),
-            arm_bufs[1usize].as_slice(),
-            arm_bufs[2usize].as_slice(),
-            arm_bufs[3usize].as_slice(),
-            arm_bufs[4usize].as_slice(),
-        ];
+    let arm_bufs = [
+        encode_cgu(p_arm_main.ref, strings.ref),
+        encode_cgu(p_cstr.ref, strings.ref),
+        encode_cgu(p_const.ref, strings.ref),
+        encode_cgu(p_data.ref, strings.ref),
+        encode_cgu(p_bss.ref, strings.ref),
+    ];
+    let arm_slices = [
+        arm_bufs[0usize].as_slice(),
+        arm_bufs[1usize].as_slice(),
+        arm_bufs[2usize].as_slice(),
+        arm_bufs[3usize].as_slice(),
+        arm_bufs[4usize].as_slice(),
+    ];
     var arm_cfg = LinkConfig.default_macos_arm64();
     arm_cfg.enable_gc = false; -- keep all sections (__cstring, __const, __data, __bss) live for inspection
     let arm_out = link_macho64_parallel(arm_slices.as_slice(), strings.ref, arm_cfg)! {
@@ -544,16 +541,15 @@ test macho64_arm64_and_x86_64_header_segments_page_alignment_and_load_commands {
 
     -- 2. `x86_64-apple-darwin` (4 KiB page alignment): `_main` calling `_helper` via `X86_64_RELOC_BRANCH`
     let x64_main_code = [0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]; -- call rel32; ret
-    let x64_rels =
-        [
-            make_macho_compact_reloc(
-                0u32,
-                X86_64_RELOC_BRANCH,
-                1u32,
-                DiskHandle.imported_at(0u32).unwrap(),
-                0i32,
-            ),
-        ];
+    let x64_rels = [
+        make_macho_compact_reloc(
+            0u32,
+            X86_64_RELOC_BRANCH,
+            1u32,
+            DiskHandle.imported_at(0u32).unwrap(),
+            0i32,
+        ),
+    ];
     let p_x64_main =
         make_macho_cgu_product(
             strings.ref,
@@ -674,15 +670,14 @@ test macho64_arm64_and_x86_64_relocations_range_checks_and_tls_gate {
     std.panic.assert_eq(macho_read_u32_le(b4.as_slice(), 0usize).unwrap(), 0x9000_0081u32);
 
     -- PAGEOFF12 auto-scaling across ADD (shift 0), LDRB (0), LDRH (1), LDR W (2), LDR X (3), LDR Q (4)
-    let pageoff_cases =
-        [
-            (0x9100_0021u32, 0u32), -- add x1, x1, #0
-            (0x3940_0020u32, 0u32), -- ldrb w0, [x1, #0]
-            (0x7940_0020u32, 1u32), -- ldrh w0, [x1, #0]
-            (0xB940_0020u32, 2u32), -- ldr  w0, [x1, #0]
-            (0xF940_0020u32, 3u32), -- ldr  x0, [x1, #0]
-            (0x3DC0_0020u32, 4u32), -- ldr  q0, [x1, #0]
-        ];
+    let pageoff_cases = [
+        (0x9100_0021u32, 0u32), -- add x1, x1, #0
+        (0x3940_0020u32, 0u32), -- ldrb w0, [x1, #0]
+        (0x7940_0020u32, 1u32), -- ldrh w0, [x1, #0]
+        (0xB940_0020u32, 2u32), -- ldr  w0, [x1, #0]
+        (0xF940_0020u32, 3u32), -- ldr  x0, [x1, #0]
+        (0x3DC0_0020u32, 4u32), -- ldr  q0, [x1, #0]
+    ];
     for i in 0usize..pageoff_cases.len() {
         let (base_insn, shift) = pageoff_cases[i].*;
         write_u32_le_at(b4.as_slice(), 0usize, base_insn).unwrap();
@@ -1016,16 +1011,15 @@ test macho64_darwin_symbol_underscore_and_dynamic_chained_fixups_arm64_and_x86_6
     var arm_code = Vec<u8>.new();
     push_u32_insn(arm_code.ref, 0x9400_0000u32); -- bl _puts@stub
     push_u32_insn(arm_code.ref, 0xD65F_03C0u32); -- ret
-    let arm_rels =
-        [
-            make_macho_compact_reloc(
-                0u32,
-                ARM64_RELOC_BRANCH26,
-                0u32,
-                DiskHandle.imported_at(0u32).unwrap(),
-                0i32,
-            ),
-        ];
+    let arm_rels = [
+        make_macho_compact_reloc(
+            0u32,
+            ARM64_RELOC_BRANCH26,
+            0u32,
+            DiskHandle.imported_at(0u32).unwrap(),
+            0i32,
+        ),
+    ];
     let p_arm =
         make_macho_cgu_product(
             strings.ref,
@@ -1086,16 +1080,15 @@ test macho64_darwin_symbol_underscore_and_dynamic_chained_fixups_arm64_and_x86_6
 
     -- 2. x86-64 Darwin binary calling external `puts` from libSystem (6B `jmp [rip + disp32]` stub)
     let x64_code = [0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
-    let x64_rels =
-        [
-            make_macho_compact_reloc(
-                0u32,
-                X86_64_RELOC_BRANCH,
-                1u32,
-                DiskHandle.imported_at(0u32).unwrap(),
-                0i32,
-            ),
-        ];
+    let x64_rels = [
+        make_macho_compact_reloc(
+            0u32,
+            X86_64_RELOC_BRANCH,
+            1u32,
+            DiskHandle.imported_at(0u32).unwrap(),
+            0i32,
+        ),
+    ];
     let p_x64 =
         make_macho_cgu_product(
             strings.ref,
@@ -1244,16 +1237,15 @@ test macho64_os_dispatch_linux_elf64_vs_darwin_macho64_and_path2_equals_path3 {
 
     -- Verify Path 2 == Path 3 on x86_64-apple-darwin as well
     let x64_entry = [0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
-    let x64_rels =
-        [
-            make_compact_reloc(
-                0u32,
-                R_X86_64_PLT32.as(u32),
-                1u32,
-                DiskHandle.imported_at(0u32).unwrap(),
-                -4i32,
-            ),
-        ];
+    let x64_rels = [
+        make_compact_reloc(
+            0u32,
+            R_X86_64_PLT32.as(u32),
+            1u32,
+            DiskHandle.imported_at(0u32).unwrap(),
+            -4i32,
+        ),
+    ];
     let x64_leaf = [0x31u8, 0xC0u8, 0xC3u8]; -- xor eax, eax; ret
     let p_xmain =
         make_macho_cgu_product(
@@ -1310,16 +1302,15 @@ test macho64_relocatable_mh_object_emission_and_object_kit_parse {
     var arm_code = Vec<u8>.new();
     push_u32_insn(arm_code.ref, 0x9400_0000u32); -- bl _callee
     push_u32_insn(arm_code.ref, 0xD65F_03C0u32); -- ret
-    let arm_rels =
-        [
-            make_macho_compact_reloc(
-                0u32,
-                ARM64_RELOC_BRANCH26,
-                0u32,
-                DiskHandle.imported_at(0u32).unwrap(),
-                0i32,
-            ),
-        ];
+    let arm_rels = [
+        make_macho_compact_reloc(
+            0u32,
+            ARM64_RELOC_BRANCH26,
+            0u32,
+            DiskHandle.imported_at(0u32).unwrap(),
+            0i32,
+        ),
+    ];
     let p_arm =
         make_macho_cgu_product(
             strings.ref,
@@ -1348,16 +1339,15 @@ test macho64_relocatable_mh_object_emission_and_object_kit_parse {
 
     -- 2. x86-64 Mach-O `MH_OBJECT` with `X86_64_RELOC_BRANCH` + `object_kit` parse
     let x64_code = [0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
-    let x64_rels =
-        [
-            make_macho_compact_reloc(
-                0u32,
-                X86_64_RELOC_BRANCH,
-                1u32,
-                DiskHandle.imported_at(0u32).unwrap(),
-                0i32,
-            ),
-        ];
+    let x64_rels = [
+        make_macho_compact_reloc(
+            0u32,
+            X86_64_RELOC_BRANCH,
+            1u32,
+            DiskHandle.imported_at(0u32).unwrap(),
+            0i32,
+        ),
+    ];
     let p_x64 =
         make_macho_cgu_product(
             strings.ref,
@@ -1388,40 +1378,38 @@ test macho64_text_cold_eh_frame_function_starts_and_data_in_code {
     push_u32_insn(hot_code.ref, 0x9400_0000u32); -- bl cold_trap
     push_u32_insn(hot_code.ref, 0xD280_0000u32); -- mov x0, #0
     push_u32_insn(hot_code.ref, 0xD65F_03C0u32); -- ret
-    let hot_rels =
-        [
-            make_macho_compact_reloc(
-                0u32,
-                ARM64_RELOC_BRANCH26,
-                0u32,
-                DiskHandle.imported_at(0u32).unwrap(),
-                0i32,
-            ),
-        ];
+    let hot_rels = [
+        make_macho_compact_reloc(
+            0u32,
+            ARM64_RELOC_BRANCH26,
+            0u32,
+            DiskHandle.imported_at(0u32).unwrap(),
+            0i32,
+        ),
+    ];
     var cold_code = Vec<u8>.new();
     push_u32_insn(cold_code.ref, 0xD420_0020u32); -- brk #1
     push_u32_insn(cold_code.ref, 0xD65F_03C0u32); -- ret
 
     -- Minimal 16-byte AArch64 `.eh_frame` CIE bytes
-    let eh_bytes =
-        [
-            0x0Cu8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x01u8,
-            0x7Au8,
-            0x52u8,
-            0x00u8,
-            0x04u8,
-            0x78u8,
-            0x1Eu8,
-            0x00u8,
-        ];
+    let eh_bytes = [
+        0x0Cu8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x01u8,
+        0x7Au8,
+        0x52u8,
+        0x00u8,
+        0x04u8,
+        0x78u8,
+        0x1Eu8,
+        0x00u8,
+    ];
 
     let p_hot =
         make_macho_cgu_product(
@@ -1638,23 +1626,22 @@ test macho64_arm64_branch_islands_and_multi_dylib_chained_fixups {
     push_u32_insn(caller_code.ref, 0x1400_0000u32); -- b  far_target (deduplicated to same island!)
     push_u32_insn(caller_code.ref, 0xD65F_03C0u32); -- ret
     let far_addend: i32 = 0x1000_0000i32; -- +256 MiB
-    let caller_rels =
-        [
-            make_macho_compact_reloc(
-                0u32,
-                ARM64_RELOC_BRANCH26,
-                0u32,
-                DiskHandle.local_at(0u32).unwrap(),
-                far_addend,
-            ),
-            make_macho_compact_reloc(
-                0u32,
-                ARM64_RELOC_BRANCH26,
-                4u32,
-                DiskHandle.local_at(0u32).unwrap(),
-                far_addend,
-            ),
-        ];
+    let caller_rels = [
+        make_macho_compact_reloc(
+            0u32,
+            ARM64_RELOC_BRANCH26,
+            0u32,
+            DiskHandle.local_at(0u32).unwrap(),
+            far_addend,
+        ),
+        make_macho_compact_reloc(
+            0u32,
+            ARM64_RELOC_BRANCH26,
+            4u32,
+            DiskHandle.local_at(0u32).unwrap(),
+            far_addend,
+        ),
+    ];
     let p_caller =
         make_macho_cgu_product(
             strings.ref,
@@ -1746,16 +1733,15 @@ test macho64_arm64_branch_islands_and_multi_dylib_chained_fixups {
     var mix_code = Vec<u8>.new();
     push_u32_insn(mix_code.ref, 0x9400_0000u32); -- bl _puts
     push_u32_insn(mix_code.ref, 0xD65F_03C0u32); -- ret
-    let mix_rels =
-        [
-            make_macho_compact_reloc(
-                0u32,
-                ARM64_RELOC_BRANCH26,
-                0u32,
-                DiskHandle.imported_at(0u32).unwrap(),
-                0i32,
-            ),
-        ];
+    let mix_rels = [
+        make_macho_compact_reloc(
+            0u32,
+            ARM64_RELOC_BRANCH26,
+            0u32,
+            DiskHandle.imported_at(0u32).unwrap(),
+            0i32,
+        ),
+    ];
     let p_mix =
         make_macho_cgu_product(
             strings.ref,
@@ -1807,16 +1793,15 @@ test macho64_x86_64_text_cold_split_matches_da11ab22_and_path2_eq_path3 {
     --   cold `cold_tr`: `0F 0B` (ud2)
     let hot_bytes = [0x0Fu8, 0x84u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
     let cold_bytes = [0x0Fu8, 0x0Bu8];
-    let hot_rels =
-        [
-            make_macho_compact_reloc(
-                0u32,
-                X86_64_RELOC_BRANCH,
-                2u32,
-                DiskHandle.imported_at(0u32).unwrap(),
-                0i32,
-            ),
-        ];
+    let hot_rels = [
+        make_macho_compact_reloc(
+            0u32,
+            X86_64_RELOC_BRANCH,
+            2u32,
+            DiskHandle.imported_at(0u32).unwrap(),
+            0i32,
+        ),
+    ];
     let p_hot =
         make_macho_cgu_product(
             strings.ref,

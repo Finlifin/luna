@@ -6,9 +6,9 @@ use assemble.{
     build_package_set_base,
     build_package_set_base_with_asts,
     build_package_set_observed,
-    stop_resolution,
     extend_package_set,
     extend_package_set_owned,
+    stop_resolution,
 }
 use binding_names.BindingIndex;
 use luna_base.{DeclId, ModuleId, PackageId, StringPool, SymId, emit_diag}
@@ -66,13 +66,12 @@ test modules_use_vfs_and_exact_negative_dependencies {
     var strings = StringPool.new();
     var fs = Vfs.new();
     let paths = ["src/api/user.fl", "src/lib.fl", "src/api/mod.fl", "src/api/provider.fl"];
-    let files =
-        [
-            "use .provider.*;",
-            "pub mod api; pub use api.{value as routed, other}",
-            "pub const value = 1; pub const other = 2;",
-            "pub const supplied = 3;",
-        ];
+    let files = [
+        "use .provider.*;",
+        "pub mod api; pub use api.{value as routed, other}",
+        "pub const value = 1; pub const other = 2;",
+        "pub const supplied = 3;",
+    ];
     for i in 0usize..paths.len() {
         fs.set_text(paths[i].*, files[i].*)! {
             _ => std.panic.panic("snapshot input"),
@@ -614,24 +613,23 @@ test nested_fixed_and_repeated_templates {
 }
 
 test real_attrs_package_links_across_files {
-    let paths =
-        [
-            "library/attrs/bindings.fl",
-            "library/attrs/calling_convention/constructors.fl",
-            "library/attrs/codegen/mod.fl",
-            "library/attrs/compilation/mod.fl",
-            "library/attrs/derivation/mod.fl",
-            "library/attrs/effects/mod.fl",
-            "library/attrs/layout/mod.fl",
-            "library/attrs/lib.fl",
-            "library/attrs/macros/mod.fl",
-            "library/attrs/mem/mod.fl",
-            "library/attrs/pipeline/mod.fl",
-            "library/attrs/purity/mod.fl",
-            "library/attrs/quote_fn_template/mod.fl",
-            "library/attrs/staging/phase.fl",
-            "library/attrs/version/mod.fl",
-        ];
+    let paths = [
+        "library/attrs/bindings.fl",
+        "library/attrs/calling_convention/constructors.fl",
+        "library/attrs/codegen/mod.fl",
+        "library/attrs/compilation/mod.fl",
+        "library/attrs/derivation/mod.fl",
+        "library/attrs/effects/mod.fl",
+        "library/attrs/layout/mod.fl",
+        "library/attrs/lib.fl",
+        "library/attrs/macros/mod.fl",
+        "library/attrs/mem/mod.fl",
+        "library/attrs/pipeline/mod.fl",
+        "library/attrs/purity/mod.fl",
+        "library/attrs/quote_fn_template/mod.fl",
+        "library/attrs/staging/phase.fl",
+        "library/attrs/version/mod.fl",
+    ];
     var map = SourceMap.new();
     var pool = StringPool.new();
     let fs = Vfs.new();
@@ -981,16 +979,15 @@ test macro_diagnostics_restore_spans_and_keep_only_source_edits {
 }
 
 test failing_expansions_keep_their_physical_callers {
-    let inputs =
-        [
-            ("define bad(x) { \$x + * } const value = \$bad(1);", diag_codes.E3016),
-            ("define dup(x) { const \$x = 1; } const value = 2; \$dup(value);", diag_codes.E4007),
-            ("define fetch(x) { use \$x.first; } \$fetch(missing);", diag_codes.E4008),
-            (
-                "define pair(x,y) { (\$x, \$y) } define wrap(x) { \$pair(\$x) } const v = \$wrap(1);",
-                diag_codes.E3003,
-            ),
-        ];
+    let inputs = [
+        ("define bad(x) { \$x + * } const value = \$bad(1);", diag_codes.E3016),
+        ("define dup(x) { const \$x = 1; } const value = 2; \$dup(value);", diag_codes.E4007),
+        ("define fetch(x) { use \$x.first; } \$fetch(missing);", diag_codes.E4008),
+        (
+            "define pair(x,y) { (\$x, \$y) } define wrap(x) { \$pair(\$x) } const v = \$wrap(1);",
+            diag_codes.E3003,
+        ),
+    ];
     for i in 0usize..inputs.len() {
         let (source, code) = inputs[i].*;
         let issues = diagnostics_for(source);
@@ -1104,14 +1101,12 @@ fn construct(
 
 test source_providers_receive_exact_bytes_before_flurry_lexing {
     let bytes = "{  SELECT 'unclosed { \" }  }";
-    for
-        path in [
-            "@tools.declare",
-            "@use tools.declare as make; @make",
-            "@use tools.{declare as make}; @make",
-            "@use tools.*; @declare",
-        ]
-    {
+    for path in [
+        "@tools.declare",
+        "@use tools.declare as make; @make",
+        "@use tools.{declare as make}; @make",
+        "@use tools.*; @declare",
+    ] {
         let text = std.fmt.format("{} {}", path, bytes);
         std.panic.assert(construct(text.as_str(), "", .raw = true).is_empty());
     }
@@ -1235,7 +1230,11 @@ test private_paths_cannot_install_named_or_glob_imports {
     let alias = sym(pool.ref, "upstream");
     let root = sym(pool.ref, "app");
     let entry = map.add("lib.fl", "private mod hidden { pub const value = 1; } pub use hidden.value;");
-    for text in ["use upstream.hidden.*;", "use upstream.hidden.value;", "use upstream.hidden as h; use h.*;"] {
+    for text in [
+        "use upstream.hidden.*;",
+        "use upstream.hidden.value;",
+        "use upstream.hidden as h; use h.*;",
+    ] {
         let file = map.add("app.fl", text);
         var user = PackageSources.new(app, root, file);
         user.add_dependency(alias, dep);
@@ -1334,17 +1333,23 @@ test includes_read_overlay_bytes_and_revalidate_the_same_view {
     let root = paths.canonical("compiler-neo/resolve").unwrap();
     let asset = std.path.join_paths(root.as_str(), "virtual/data.txt");
     let caller = std.path.join_paths(root.as_str(), "virtual.fl");
-    let code = "const text = @builtin.include_str(\"virtual/data.txt\"); "
+    let code =
+        "const text = @builtin.include_str(\"virtual/data.txt\"); "
         "const bytes = @builtin.include_bytes(\"virtual/data.txt\");";
     let file = sources.add(caller.as_str(), code);
     let inputs = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "virtual"), file)];
     fs.set_text(asset.as_str(), "ab").unwrap();
     let attempt = build_package_set_base_with_asts(
-        inputs.as_slice(), sources.ref, strings.ref, .vfs = fs.ref,
+        inputs.as_slice(),
+        sources.ref,
+        strings.ref,
+        .vfs = fs.ref,
     )# {
         emit_diag(_) => {},
     }
-    let resolved = attempt! { _ => std.panic.panic("virtual include"), }
+    let resolved = attempt! {
+        _ => std.panic.panic("virtual include"),
+    }
     let tree = resolved.ref.base.tree;
     let expanded = sources.text(tree.expanded_file(file)).unwrap();
     std.panic.assert(expanded.contains("\"ab\"") and expanded.contains("[97u8, 98u8]"));
@@ -1373,14 +1378,19 @@ test failed_expansion_keeps_include_dependencies_in_discovery_order {
     let missing = std.path.join_paths(root.as_str(), "virtual/missing.txt");
     fs.set_text(known.as_str(), "seen").unwrap();
     fs.hide(missing.as_str()).unwrap();
-    let code = "const a = @builtin.include_str(\"virtual/known.txt\"); "
+    let code =
+        "const a = @builtin.include_str(\"virtual/known.txt\"); "
         "const b = @builtin.include_bytes(\"virtual/missing.txt\");";
     let file = sources.add(caller.as_str(), code);
     let packages = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "tracked"), file)];
     var observed = Vec<String>.new();
     observed.push(String.from_str("previous"));
     let attempt = build_package_set_base_with_asts(
-        packages.as_slice(), sources.ref, strings.ref, .vfs = fs.ref, .inputs = observed.ref,
+        packages.as_slice(),
+        sources.ref,
+        strings.ref,
+        .vfs = fs.ref,
+        .inputs = observed.ref,
     )# {
         emit_diag(_) => {},
     }
@@ -1414,7 +1424,12 @@ test template_splices_preserve_prefix_operators_and_following_items {
     std.panic.assert(generated.slice(span.start.as(u64), span.end().as(u64)).unwrap().ends_with("-2"));
     let original = DiagSpan.new(file, (text.len() - "after = 9;".len()).as(u32), 5u32);
     let mapped = origins.expanded(original, base.tree.expansions.as_slice());
-    std.panic.assert_eq(map.slice_bytes(mapped.file, mapped.start.as(usize), mapped.end().as(usize)).unwrap(), "after");
+    std
+        .panic
+        .assert_eq(
+            map.slice_bytes(mapped.file, mapped.start.as(usize), mapped.end().as(usize)).unwrap(),
+            "after",
+        );
     std.panic.assert_eq(origins.original(mapped, base.tree.expansions.as_slice()), original);
 }
 
@@ -1466,15 +1481,19 @@ fn private_provider_issues(prefix: str, rest: str, .child_text: ?str = null) -> 
         input.add_file("child.fl", map.add("app/child.fl", child)).unwrap();
     }
     var registry = MacroRegistry.new();
-    let _ = registry.register(MacroProvider {
-        namespace: namespace,
-        name: sym(pool.ref, "declare"),
-        owner: pkg,
-        module_file: file,
-        definition: DiagSpan.new(file, prefix.len().as(u32), marker.len().as(u32)),
-        visibility: .private_vis,
-        handler: declare_constant,
-    });
+    let _ =
+        registry
+            .register(
+                MacroProvider {
+                    namespace: namespace,
+                    name: sym(pool.ref, "declare"),
+                    owner: pkg,
+                    module_file: file,
+                    definition: DiagSpan.new(file, prefix.len().as(u32), marker.len().as(u32)),
+                    visibility: .private_vis,
+                    handler: declare_constant,
+                }
+            );
     var diags = Vec<CompilerDiag>.new();
     let inputs = [input];
     let result = build_package_set_base(inputs.as_slice(), map.ref, pool.ref, .macro_registry = registry)# {
@@ -1562,13 +1581,11 @@ test nominal_imports_preserve_declaration_identity_and_parent_scopes {
 }
 
 test generic_containers_and_private_members_are_not_public_import_paths {
-    for
-        (source, expected) in [
-            ("struct Box where T { struct Item {} } use Box.Item;", ResolveErr.InvalidPath),
-            ("struct Box where requires true { struct Item {} } use Box.Item;", ResolveErr.InvalidPath),
-            ("struct Box { private struct Item {} } use Box.Item.*;", ResolveErr.PrivateImport),
-        ]
-    {
+    for (source, expected) in [
+        ("struct Box where T { struct Item {} } use Box.Item;", ResolveErr.InvalidPath),
+        ("struct Box where requires true { struct Item {} } use Box.Item;", ResolveErr.InvalidPath),
+        ("struct Box { private struct Item {} } use Box.Item.*;", ResolveErr.PrivateImport),
+    ] {
         var sources = SourceMap.new();
         var strings = StringPool.new();
         let file = sources.add("lib.fl", source);

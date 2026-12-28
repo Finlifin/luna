@@ -31,6 +31,7 @@ struct RuntimeTypes {
     ctx: Ty,
     node: Ty,
     binding: Ty,
+    ancestor_link: Ty,
     cont: Ty,
 }
 
@@ -43,7 +44,7 @@ impl RuntimeTypes {
         let wide = ctx.integer(64u32)!;
         let pool_ty = ctx.structure([ptr, ptr, ptr].as_slice())!;
         let receipt_ty = ctx.structure([wide, wide, wide].as_slice())!;
-        let ctx_ty = ctx.structure([ptr, ptr, ptr, word, word, ptr, wide, ptr, ptr, ptr].as_slice())!;
+        let ctx_ty = ctx.structure([ptr, ptr, ptr, word, word, ptr, wide, ptr, ptr, ptr, ptr].as_slice())!;
         let node_ty = ctx.structure([ptr, ptr, ptr, word, word].as_slice())!;
         let binding_ty = ctx.structure([ptr, wide, ptr, ptr, ptr, ptr].as_slice())!;
         let cont_ty =
@@ -68,8 +69,8 @@ impl RuntimeTypes {
                         ptr,
                         receipt_ty,
                         wide,
-                    ]
-                        .as_slice(),
+                        binding_ty,
+                    ].as_slice(),
                 )!;
         Self {
             i1: ctx.integer(1u32)!,
@@ -82,6 +83,7 @@ impl RuntimeTypes {
             ctx: ctx_ty,
             node: node_ty,
             binding: binding_ty,
+            ancestor_link: ctx.structure([ptr, ptr, ptr].as_slice())!,
             cont: cont_ty,
         }
     }
@@ -106,9 +108,27 @@ impl RuntimeTypes {
         EvidenceBinding { b: b, base: unsafe { b.indirect(p, self.binding) }! }
     }
 
+    fn ancestor(self, b: *Builder, p: Value) -> &(b, p) !LlvmErr AncestorEvLink {
+        AncestorEvLink { b: b, base: unsafe { b.indirect(p, self.ancestor_link) }! }
+    }
+
     fn cont_frame(self, b: *Builder, p: Value) -> &(b, p) !LlvmErr ContFrame {
         ContFrame { b: b, base: unsafe { b.indirect(p, self.cont) }! }
     }
+}
+
+-- Immutable three-word snapshot supplied by ev_swap_ancestor.
+struct AncestorEvLink {
+    b: *Builder,
+    base: StackSlot,
+}
+
+derive Clone, Copy for AncestorEvLink;
+
+impl AncestorEvLink {
+    fn continuation(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 0u32);
+    fn head(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 1u32);
+    fn parent(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 2u32);
 }
 
 struct StackPoolVtable {
@@ -157,6 +177,7 @@ impl ExecCtx {
     -- continuation aborts. Zeroed in a fresh root or suspended context.
     fn direct_exit(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 9u32);
     fn ancestor(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 8u32);
+    fn caller_head(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 10u32);
 }
 
 struct CleanupNode {
@@ -216,4 +237,5 @@ impl ContFrame {
     fn child(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 15u32);
     fn receipt(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 16u32);
     fn origin_thread(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 17u32);
+    fn inherited(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 18u32);
 }

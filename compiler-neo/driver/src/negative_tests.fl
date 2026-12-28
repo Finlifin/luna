@@ -38,6 +38,61 @@ test pointer_read_requires_a_declared_footprint {
     );
 }
 
+test static_operands_of_runtime_calls_use_their_declared_phase {
+    let prefix =
+        "fn use_symbols(comptime .reads:meta.List<Symbol> = []) -> usize { "
+        "const n=reads.len(); n.as(usize) } "
+        "pub unsafe fn restore(comptime A:Type, alloc:*A, erased:*u8) -> usize "
+        "where requires A :- std.mem.Allocator { "
+        "let vec=unsafe { erased.cast_ptr(std.collections.Vec<u8,.A=A,.allocator=alloc>) } "
+        "vec.len() } pub fn run() -> usize { use_symbols() + use_symbols(.reads=[";
+    let invalid = std.fmt.format("{}{}", prefix, "42u32]) }");
+    let valid = std.fmt.format("{}{}", prefix, ".velocity]) }");
+    repair(2202u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
+test selected_effect_member_uses_the_receivers_quote_slots {
+    let prefix =
+        "static count:u32=0u32; pub trait ReadCap { spec fn usage(*self)->MemoryEffect; } "
+        "pub struct Buffer where quote .counter:lift *u32=count.ref { position:usize } "
+        "impl ReadCap for Buffer<.counter=p> where quote p:lift *u32 { "
+        "spec fn usage(*self)->MemoryEffect=verification.read(p'refcell); } "
+        "pub fn consume(buf:*Buffer<.counter=ptr>)->u32 where quote other:lift *u32, quote "
+        "ptr:lift *u32, outcomes Buffer<.counter=ptr>.as(ReadCap).usage(buf), { ";
+    let invalid = std.fmt.format("{}{}", prefix, "other.* }");
+    let valid = std.fmt.format("{}{}", prefix, "ptr.* }");
+    repair(7301u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
+test spec_quote_follows_the_callers_exact_carrier {
+    let prefix =
+        "static count:u32=0u32; pub struct Buffer where quote .counter:lift "
+        "*u32=count.ref { position:usize } impl Buffer<.counter=p> where quote p:lift "
+        "*u32 { pub spec fn usage(*self)->MemoryEffect=verification.read(p'refcell); } "
+        "pub fn consume(buf:*Buffer<.counter=ptr>) where quote other:lift *u32, quote "
+        "ptr:lift *u32, outcomes buf.usage(), { let _ = ";
+    let invalid = std.fmt.format("{}{}", prefix, "other.*; }");
+    let valid = std.fmt.format("{}{}", prefix, "ptr.*; }");
+    repair(7301u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
+test open_code_checks_unselected_quotation_results {
+    let first =
+        "fn select(comptime flag: bool, n: u32) -> u32 { "
+        "const code: < x: u32 |- u32 > = do { if flag { '(x + 1u32) } else { '(";
+    let last = ") } }; ~[x = n]<code> } fn run() -> u32 { select(true, 1u32) }";
+    let invalid = std.fmt.format("{}false{}", first, last);
+    let valid = std.fmt.format("{}x + 2u32{}", first, last);
+    repair(2202u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
+test inferred_runtime_properties_reject_overflow_until_widened {
+    let head = "fn pack(...params: P) -> P where P { params } fn run() { let props = pack { count: ";
+    let invalid = std.fmt.format("{}{}", head, "2147483648 } }");
+    let valid = std.fmt.format("{}{}", head, "2147483648i64 } }");
+    repair(2238u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
 test immediate_handler_arm_requests_use_the_outer_row {
     repair(
         2243u16,
@@ -54,6 +109,18 @@ test possible_kill_across_a_join_invalidates_only_overlapping_views {
         "pub fn destroy(p:*u32) where outcomes kill(p) {} fn valid(n:u32,m:u32,t:bool) -> u32 { let p "
         "= n.ref; if t { destroy(m.ref); } p.* }",
     );
+}
+
+test transparent_address_getters_preserve_storage_kills {
+    let prefix =
+        "use std.mem.NonNull; pub struct Handle { address:NonNull<u8> } impl Handle { pub "
+        "spec fn "
+        "backing(*self)->MemoryView=ptr_from_addr<u8>(self.address.*.addr())'refcell; } "
+        "pub fn invalidate(p:*Handle) where outcomes kill(p.backing()) {} fn "
+        "probe(p:*Handle)->u8 { let old = unsafe { p.address.*.as_ptr() } ";
+    let invalid = std.fmt.format("{}{}", prefix, "invalidate(p); old.* }");
+    let valid = std.fmt.format("{}{}", prefix, "old.* }");
+    repair(7302u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
 }
 
 test stored_record_effects_select_the_original_operand_and_preserve_its_address {
@@ -75,6 +142,67 @@ test stored_record_effects_select_the_original_operand_and_preserve_its_address 
         "right.* + independent.* }",
         .sysroot = "library",
     );
+}
+
+test a_captured_descriptor_distinguishes_storage_from_its_generic_argument {
+    let prefix = "use std.prelude.*; struct Counter where T { address: usize, len: usize } ";
+    let body =
+        "struct Log { entries: Vec<Entry> } "
+        "fn snapshot(counter: *Counter<u64>, log: *Log) "
+        "where requires separated(counter, log.entries.buffer()) {} "
+        "fn apply(log: *Log, f: %c fn(*Log)) "
+        "where c: Type.vars.Closure, requires nonescaping_args(f) { f(log); } "
+        "fn run(log: *Log, counter: *Counter<u64>) { apply(log, |transaction: *Log| { "
+        "snapshot(counter, transaction); }); }";
+    let independent = "struct Entry { addr: usize, version: u64 } ";
+    let embedded = "struct Entry { value: Counter<u64>, version: u64 } ";
+    let invalid = std.fmt.format("{}{}{}", prefix, embedded, body);
+    let valid = std.fmt.format("{}{}{}", prefix, independent, body);
+    repair(7307u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
+test a_nested_closure_forwards_only_a_direct_captured_pointer {
+    let head = "use std.prelude.*; struct Counter where T { address: usize, len: usize } ";
+    let body =
+        "struct Log { entries: Vec<Entry> } "
+        "fn apply(log: *Log, f: %c fn(*Log)) "
+        "where c: Type.vars.Closure, requires nonescaping_args(f) { f(log); } "
+        "fn inner(log: *Log, f: %c fn(*Log)) "
+        "where c: Type.vars.Closure, requires nonescaping_args(f), "
+        "requires separated(f'reach, log.entries.buffer()) { f(log); } "
+        "fn run(log: *Log, counter: *Counter<u64>) { apply(log, |outer: *Log| { "
+        "inner(outer, |nested: *Log| { let _ = counter.len.*; }); }); }";
+    let independent = "struct Entry { address: usize, version: u64 } ";
+    let embedded = "struct Entry { counter: Counter<u64>, version: u64 } ";
+    let invalid = std.fmt.format("{}{}{}", head, embedded, body);
+    let valid = std.fmt.format("{}{}{}", head, independent, body);
+    repair(7307u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
+test a_closure_capture_cannot_overlap_an_element_or_its_field {
+    let valid =
+        "use std.prelude.*; struct Counter { value: u64 } struct Entry { addr: usize, "
+        "version: u64 } struct Log { entries: Vec<Entry> } fn snapshot(counter: *Counter, "
+        "log: *Log) where requires separated(counter, log.entries.buffer()) {} fn apply(log: "
+        "*Log, f: %c fn(*Log)) where c: Type.vars.Closure, requires nonescaping_args(f) { "
+        "f(log); } fn run(log: *Log, counter: *Counter) { apply(log, |transaction: *Log| { "
+        "snapshot(counter, transaction); }); }";
+    let bad0 =
+        "use std.prelude.*; struct Counter { value: u64 } struct Entry { addr: usize, "
+        "version: u64 } struct Log { entries: Vec<Counter> } fn snapshot(counter: *Counter, "
+        "log: *Log) where requires separated(counter, log.entries.buffer()) {} fn apply(log: "
+        "*Log, f: %c fn(*Log)) where c: Type.vars.Closure, requires nonescaping_args(f) { "
+        "f(log); } fn run(log: *Log, counter: *Counter) { apply(log, |transaction: *Log| { "
+        "snapshot(counter, transaction); }); }";
+    repair(7307u16, bad0, valid, .sysroot = "library");
+    let bad1 =
+        "use std.prelude.*; struct Counter { value: u64 } struct Entry { addr: usize, "
+        "counter: Counter } struct Log { entries: Vec<Entry> } fn snapshot(counter: "
+        "*Counter, log: *Log) where requires separated(counter, log.entries.buffer()) {} fn "
+        "apply(log: *Log, f: %c fn(*Log)) where c: Type.vars.Closure, requires "
+        "nonescaping_args(f) { f(log); } fn run(log: *Log, counter: *Counter) { apply(log, "
+        "|transaction: *Log| { snapshot(counter, transaction); }); }";
+    repair(7307u16, bad1, valid, .sysroot = "library");
 }
 
 test an_empty_element_is_disjoint_only_if_it_cannot_implement_the_bound {
@@ -185,6 +313,18 @@ test a_user_implemented_clone_view_must_be_proven_empty {
     );
 }
 
+test a_pointer_reach_is_distinct_from_the_value_it_addresses {
+    let prefix =
+        "use std.prelude.*; struct Descriptor { borrowed: *u32 } struct Context { target: "
+        "*Descriptor } fn render(ctx: *Context, source: ?*Descriptor) where requires "
+        "separated(source'reach, ctx.target.*'reach) {} fn run(input: *u32) { var dst = "
+        "Descriptor { borrowed: input } var ctx = Context { target: dst.ref } let src = "
+        "Descriptor { borrowed: input } ";
+    let invalid = std.fmt.format("{}{}", prefix, "ctx.target = src.ref; render(ctx.ref, src.ref); }");
+    let valid = std.fmt.format("{}{}", prefix, "render(ctx.ref, src.ref); }");
+    repair(7307u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
 test a_named_variant_connects_through_a_stored_pointer {
     repair(
         7301u16,
@@ -215,6 +355,30 @@ test an_inferred_field_retains_the_original_borrow {
         "if record.label == \"hi world\" { 42i32 } else { 1i32 } }",
         .sysroot = "library",
     );
+}
+
+test a_disjoint_writer_cannot_alias_a_direct_or_nested_buffer {
+    let valid =
+        "use std.prelude.*; struct Item { name: String } struct Batch { name: String, items: "
+        "Vec<Item> } pub fn render(batch: *Batch, out: *W) where W :- "
+        "builtin.fmt.ByteWriter, requires separated(batch, out), requires "
+        "separated(batch.items.buffer(), out), requires "
+        "separated(batch.items.elements().name.buffer(), out) { out.write_byte(1u8)! { _ => "
+        "{}, }; } fn run() { var items = Vec<Item>.new(); items.push(Item { name: "
+        "String.new() }); var data = Vec<Batch>.new(); data.push(Batch { name: String.new(), "
+        "items: items }); var out = String.new(); for i in 0usize..data.len() { "
+        "render(data[i], out.ref); } }";
+    let bad0 =
+        "use std.prelude.*; struct Item { name: String } struct Batch { name: String, items: "
+        "Vec<Item> } pub fn render(batch: *Batch, out: *W) where W :- "
+        "builtin.fmt.ByteWriter, requires separated(batch, out), requires "
+        "separated(batch.items.buffer(), out), requires "
+        "separated(batch.items.elements().name.buffer(), out) { out.write_byte(1u8)! { _ => "
+        "{}, }; } fn run() { var items = Vec<Item>.new(); items.push(Item { name: "
+        "String.new() }); var data = Vec<Batch>.new(); data.push(Batch { name: String.new(), "
+        "items: items }); var out = String.new(); for i in 0usize..data.len() { "
+        "render(data[i], data[i].items[0usize].name); } }";
+    repair(7307u16, bad0, valid, .sysroot = "library");
 }
 
 test a_single_footprint_resolves_overlapping_actuals_before_invalidation {
@@ -568,15 +732,14 @@ test only_direct_observation_inherits_a_value_receiver_contract {
         sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
     }
     let methods = "trait Inspect { ^attrs.purity.value_receiver pure fn tag(*self) -> u32; } ";
-    let cases =
-        [
-            "struct Header { kind: *u32 } impl Inspect for Header { pure fn tag(*self) -> u32 { "
-            "self.*.kind.* } }",
-            "struct Header { kind: u32 } impl Inspect for Header { fn tag(*self) -> u32 { self.*.kind } }",
-            "^attrs.purity.value_receiver pure fn invalid(p: *u32) -> u32 { p.* }",
-            "struct Header { kind: u32 } impl Inspect for Header { pure fn tag(*self) -> u32 { "
-            "self.*.kind } }",
-        ];
+    let cases = [
+        "struct Header { kind: *u32 } impl Inspect for Header { pure fn tag(*self) -> u32 { "
+        "self.*.kind.* } }",
+        "struct Header { kind: u32 } impl Inspect for Header { fn tag(*self) -> u32 { self.*.kind } }",
+        "^attrs.purity.value_receiver pure fn invalid(p: *u32) -> u32 { p.* }",
+        "struct Header { kind: u32 } impl Inspect for Header { pure fn tag(*self) -> u32 { "
+        "self.*.kind } }",
+    ];
     let errors = [7501u16, 7308u16, 2511u16, 0u16];
     for i in 0usize..cases.len() {
         let code = std.fmt.format("{}{}", methods, cases[i].*);
@@ -685,6 +848,29 @@ test variant_payload_addresses_require_the_enclosing_layout_to_survive {
         invalid,
         "enum Value { a(i32), b(bool) } fn read() -> i32 { var v = Value.a(2i32); let p = v match { "
         ".a(n) => n.ref, .b(_) => return 0i32, }; p.* = 4i32; p.* }",
+    );
+}
+
+test optional_aggregate_buffer_kills_follow_the_element_type {
+    repair(
+        luna_base.diag_codes.E7302.number,
+        "use std.prelude.*; struct Slot { tag: u32, } struct Captures { start: usize, locals: "
+        "*Vec<Slot>, } derive Clone, Copy for Captures; struct Binder { captures: ?Captures = "
+        "null, slot: *Slot, } impl Captures { fn include(self) { self.locals.push(Slot { tag: "
+        "1u32 }); } } fn include(b: *Binder) { if b.captures.* is c? do { c.include(); } } fn "
+        "read_slot(b: *Binder) -> u32 { let slot = b.slot.*; include(b); slot.tag.* } pub fn "
+        "main() -> i32 { var items = Vec<Slot>.new(); items.push(Slot { tag: 42u32 }); var b = "
+        "Binder { captures: Captures { start: 0usize, locals: items.ref }, slot: items[0usize] "
+        "} read_slot(b.ref).as(i32) }",
+        "use std.prelude.*; struct Slot { tag: u32, } struct Captures { start: usize, locals: "
+        "*Vec<u32>, } derive Clone, Copy for Captures; struct Binder { captures: ?Captures = "
+        "null, slot: *Slot, } impl Captures { fn include(self) { self.locals.push(42u32); } } "
+        "fn include(b: *Binder) { if b.captures.* is c? do { c.include(); } } fn read_slot(b: "
+        "*Binder) -> u32 { let slot = b.slot.*; include(b); slot.tag.* } pub fn main() -> i32 { "
+        "var slot = Slot { tag: 42u32 } var items = Vec<u32>.new(); var b = Binder { captures: "
+        "Captures { start: 0usize, locals: items.ref }, slot: slot.ref } "
+        "read_slot(b.ref).as(i32) }",
+        .sysroot = "library",
     );
 }
 
@@ -1443,14 +1629,13 @@ test effect_overrides_apply_only_to_the_trait_method_being_checked {
     let setter = "fn touch(*self) where outcomes write(self'refcell) { self.v.* = 4u32; } }";
     let sibling =
         "fn touch(*self) where outcomes Self.as(Sink<i32>).bound(self) { self.other.* = 1u32; } }";
-    let overrides =
-        [
-            "spec fn bound(*self) -> MemoryEffect { read(self'refcell) } ",
-            "",
-            "spec fn bound(*self) -> MemoryEffect { write(self'refcell) } ",
-            "spec fn bound(*self) -> MemoryEffect { write(self.v'refcell) } ",
-            "spec fn bound(*self) -> MemoryEffect { write(self.v'refcell) } ",
-        ];
+    let overrides = [
+        "spec fn bound(*self) -> MemoryEffect { read(self'refcell) } ",
+        "",
+        "spec fn bound(*self) -> MemoryEffect { write(self'refcell) } ",
+        "spec fn bound(*self) -> MemoryEffect { write(self.v'refcell) } ",
+        "spec fn bound(*self) -> MemoryEffect { write(self.v'refcell) } ",
+    ];
     for i in 0usize..overrides.len() {
         let text =
             std.fmt.format("{}{}{}", base, overrides[i].*, if i == 4usize { sibling } else { setter });
@@ -2932,6 +3117,22 @@ test prove_scalar_exit_before_forwarding_the_call {
     repair(7504u16, bad.as_str(), good.as_str());
 }
 
+test every_normal_exit_must_prove_every_postcondition {
+    let start =
+        "pub fn identity(n:u32, early:bool) -> r:u32 "
+        "where ensures r == n, ensures r == n'old, { let x = n; ";
+    let good = assemble(start, "if early { return x; }", " x }");
+    let bad_return = assemble(start, "if early { return 0u32; }", " x }");
+    let bad_tail = assemble(start, "if early { return x; }", " 0u32 }");
+    repair(7504u16, bad_return.as_str(), good.as_str());
+    repair(7504u16, bad_tail.as_str(), good.as_str());
+    repair(
+        7504u16,
+        "pub fn f() -> r:u32 where ensures r == 1u32, ensures false, { 1u32 }",
+        "pub fn f() -> r:u32 where ensures r == 1u32, ensures true, { 1u32 }",
+    );
+}
+
 test prove_optional_discriminants_before_excluding_cleanup {
     let start =
         "pub enum FullErr { Full, } pub struct Pair where T { used:usize, room:usize, } "
@@ -2946,7 +3147,9 @@ test prove_optional_discriminants_before_excluding_cleanup {
     let cycle = assemble(start, "self.next()", end);
     let good = assemble(start, "if self.used.* < self.room.* { self.used.* } else { null }", end);
     repair(7504u16, wrong.as_str(), good.as_str());
-    repair(7301u16, cycle.as_str(), good.as_str());
+    -- The cycle fails at the exit barrier, before the downstream
+    -- cleanup proof can attempt to consume its missing relation.
+    repair(7504u16, cycle.as_str(), good.as_str());
 }
 
 test checked_exit_uses_public_observations_and_a_strict_capacity_bound {
@@ -3041,8 +3244,7 @@ test vector_spare_views_expire_on_reservation {
         "let _ = bytes.ref.reserve_spare(2usize)! { _ => return 1, } ";
     let acquire = "let p? = bytes.ref.spare_ptr() else { return 2; } ";
     let grow = "let _ = bytes.ref.reserve_spare(65536usize)! { _ => return 3, } ";
-    let finish =
-        "p.* = 42u8; bytes.ref.advance_spare(1usize); } bytes[0usize].*.as(i32) }";
+    let finish = "p.* = 42u8; bytes.ref.advance_spare(1usize); } bytes[0usize].*.as(i32) }";
     let stale = std.fmt.format("{}{}{}{}", setup, acquire, grow, finish);
     let fresh = std.fmt.format("{}{}{}{}", setup, grow, acquire, finish);
     repair(7302u16, stale.as_str(), fresh.as_str(), .sysroot = "library");
@@ -3067,10 +3269,13 @@ test carried_array_elements_remain_visible_after_borrowing_the_descriptor_table 
         "where requires separated(dst.buffer(), inputs'reach) {} "
         "pub fn run() { var out = Vec<u32>.new(); out.push(1u32); "
         "var other = Vec<u32>.new(); other.push(2u32); ";
-    let named_bad = assemble(head, "let a = [other.as_slice(), out.as_slice()]; ", "check(out.ref, a.as_slice()); }");
-    let named_ok = assemble(head, "let a = [other.as_slice(), other.as_slice()]; ", "check(out.ref, a.as_slice()); }");
+    let named_bad =
+        assemble(head, "let a = [other.as_slice(), out.as_slice()]; ", "check(out.ref, a.as_slice()); }");
+    let named_ok =
+        assemble(head, "let a = [other.as_slice(), other.as_slice()]; ", "check(out.ref, a.as_slice()); }");
     let direct_bad = assemble(head, "check(out.ref, [other.as_slice(), out.as_slice()]", ".as_slice()); }");
-    let direct_ok = assemble(head, "check(out.ref, [other.as_slice(), other.as_slice()]", ".as_slice()); }");
+    let direct_ok =
+        assemble(head, "check(out.ref, [other.as_slice(), other.as_slice()]", ".as_slice()); }");
     repair(7307u16, named_bad.as_str(), named_ok.as_str(), .sysroot = "library");
     repair(7307u16, direct_bad.as_str(), direct_ok.as_str(), .sysroot = "library");
 }
@@ -3085,4 +3290,98 @@ test loop_forks_reset_arm_results_but_preserve_escaped_copies {
         "while i < n { var x=i; var y=2u32; let p=if i==0u32 { x.ref } else { y.ref } "
         "total+=p.*; let q=i match { 0u32 => y.ref, _ => x.ref, } total+=q.*; i+=1u32; } total }";
     repair(7302u16, bad, good);
+}
+
+test carried_separation_requires_a_proven_empty_result {
+    repair(
+        7307u16,
+        "use std.prelude.*; fn consume(items:Slice<Slice<u8>>, out:*Vec<u8>) "
+        "where requires separated(items'reach, out.buffer()) {} "
+        "fn caller(out:*Vec<u8>) { let items = [out.as_slice()]; consume(items.as_slice(),out); }",
+        "use std.prelude.*; fn consume(items:Slice<Slice<u8>>, out:*Vec<u8>) "
+        "where requires separated(items'reach, out.buffer()) {} "
+        "fn caller(out:*Vec<u8>) { consume(Slice<Slice<u8>>.empty(),out); }",
+        .sysroot = "library",
+    );
+}
+
+test absent_optional_payloads_are_empty_for_carried_separation {
+    repair(
+        7307u16,
+        "fn use_pair(.x: ?*u32 = null, .y: ?*u32 = null) "
+        "where requires separated(x'reach, y'reach) {} "
+        "fn consume(p: *u32) { use_pair(.x = p, .y = p); }",
+        "fn use_pair(.x: ?*u32 = null, .y: ?*u32 = null) "
+        "where requires separated(x'reach, y'reach) {} "
+        "fn consume(p: *u32) { use_pair(); use_pair(.x = p); use_pair(.y = p); }",
+    );
+}
+
+test replace_connects_the_new_pointer_and_returns_the_old_view {
+    repair(
+        7306u16,
+        "fn escape(slot:**u32) { var x = 2u32; let _ = unsafe { builtin.mem.replace(slot,x.ref) } }",
+        "fn change(slot:**u32,ptr:*u32) -> &slot.* *u32 "
+        "where outcomes modify(slot) and connect(ptr,slot) { unsafe { builtin.mem.replace(slot,ptr) } }",
+        .sysroot = "library",
+    );
+}
+
+test verification_reports_independent_failures_before_rechecking {
+    let req = requests.SemanticRequest { path: "/tmp/luna-verification-wave.fl", sysroot: "library" }
+    var engine = DriverEngine.new(SessionOptions.default_options());
+    let invalid =
+        "pub fn first(p:*u32,q:*u32) -> u32 where outcomes read(q) { p.* } "
+        "pub fn second(q:*u32,p:*u32) -> u32 where outcomes read(p) { q.* }";
+    let valid =
+        "pub fn first(p:*u32,q:*u32) -> u32 where outcomes read(p) { p.* } "
+        "pub fn second(q:*u32,p:*u32) -> u32 where outcomes read(q) { q.* }";
+    engine.set_overlay(req.path, invalid).unwrap();
+    let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(rejected.exit_code, 1i32);
+    std.panic.assert_eq(rejected.diagnostics.len(), 2usize);
+    std.panic.assert_eq(rejected.diagnostics[0usize].code.*.number, 7301u16);
+    std.panic.assert_eq(rejected.diagnostics[1usize].code.*.number, 7301u16);
+    std
+        .panic
+        .assert(
+            rejected.diagnostics[0usize].primary.*.start < rejected.diagnostics[1usize].primary.*.start,
+        );
+    engine.set_overlay(req.path, valid).unwrap();
+    let repaired = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(repaired.exit_code, 0i32);
+    std.panic.assert(repaired.diagnostics.is_empty());
+}
+
+test iterator_step_connects_only_carried_dependencies {
+    repair(
+        7306u16,
+        "use std.prelude.*; fn escaped() -> *u32 { var x = 1u32; var it = "
+        "builtin.once(x.ref).map(|p: *u32| -> *u32 { p }); it.next().unwrap() }",
+        "use std.prelude.*; fn value() -> u32 { var it = builtin.once(41u32).map(|n: u32| -> u32 { "
+        "n + 1u32 }); it.next().unwrap() }",
+        .sysroot = "library",
+    );
+}
+
+test copied_tuple_element_keeps_pointer_origin {
+    repair(
+        7306u16,
+        "use std.prelude.*; fn escaped() -> *u32 { var x = 1u32; let pair = (0u32, x.ref); "
+        "pair.get(1usize) }",
+        "use std.prelude.*; fn borrow(x: *u32) -> &x *u32 { let pair = (0u32, x); pair.get(1usize) "
+        "}",
+        .sysroot = "library",
+    );
+}
+
+test variadic_collection_borrows_temporary_slots {
+    repair(
+        7302u16,
+        "use std.prelude.*; fn first(...values: Slice<u32>) -> &values *u32 { values[0usize] } fn "
+        "escaped() -> *u32 { first(1u32, 2u32) }",
+        "use std.prelude.*; fn first(...values: Slice<u32>) -> u32 { values[0usize].* } fn value() "
+        "-> u32 { first(1u32, 2u32) }",
+        .sysroot = "library",
+    );
 }

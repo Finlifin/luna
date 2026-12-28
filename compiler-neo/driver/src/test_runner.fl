@@ -11,35 +11,58 @@ use std.prelude.*;
 use std.process.Command;
 use std.time.Instant;
 
-fn run(build: *Native, log: *String) -> !DriverErr i32 where quote fc: *Fcu {
+fn run(build: *Native, log: *String) -> !DriverErr i32
+where
+    quote fc: *Fcu,
+    requires separated(union_view(fc, build), log),
+{
     var passed = 0usize;
     var failed = 0usize;
     var filtered = 0usize;
     let start = Instant.now();
-    let request = build.req.*;
+    let list = build.req.list_tests.*;
     let base = std.env.temp_dir();
 
+    var selected = Vec<DeclId>.new();
     for i in 0usize..fc.decls.len() {
         let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
         let src? = fc.decls.source(id) else { continue; }
         continue while src.pkg != build.pkg.* or src.owner.item_tag != .test_def;
 
-        let name = fc.strings.get(src.owner.name).unwrap_or("");
-        if not request.filter.is_empty() and not name.contains(request.filter) {
+        let name = String.from_str(fc.strings.get(src.owner.name).unwrap_or(""));
+        if not build.req.filter.*.is_empty() and not name.as_str().contains(build.req.filter.*) {
             filtered += 1usize;
             continue;
         }
-        if request.list_tests {
-            std.fmt.format_into(log, "{}\n", name);
+        if list {
+            log.push_str(std.fmt.format("{}\n", name).as_str());
             continue;
         }
 
-        let objects = build.objects<fc>(id)!;
+        selected.push(id);
+    }
+    return 0i32 while list;
+
+    -- Bound the live codegen set while sharing a single reachability walk
+    -- and link for each group. Every test still runs in its own process.
+    var start_index = 0usize;
+    while start_index < selected.len() {
+        let end = (start_index + 64usize).min(selected.len());
+        let batch = selected.as_slice().slice(start_index, end).unwrap();
+        let objects =
+            build
+                .products<fc>(
+                    null,
+                    null,
+                    if build.options.thin_lto.* { .thinlto_bitcode } else { .native_object },
+                    false,
+                    .tests = batch,
+                )!;
         let work = Scratch.create(base.as_str())!;
         let path =
             linker
                 .link(
-                    request,
+                    build.req.*,
                     objects.ref,
                     build.options.target.*,
                     build.options.thin_lto.*,
@@ -47,43 +70,55 @@ fn run(build: *Native, log: *String) -> !DriverErr i32 where quote fc: *Fcu {
                     log,
                     .jobs = build.options.jobs.*,
                     .cache_dir = build.cache.*,
+                    .tests = batch,
                 )!;
-        let then = Instant.now();
-        let report = linker.run_test_binary(path.as_str(), request.timeout_ms)!;
-        let micros = then.elapsed().as_micros().as(u64);
-        let ok = report.ok;
-        std
-            .fmt
-            .format_into(log, "test {} ... {} ({} us)\n", name, if ok { "ok" } else { "FAILED" }, micros);
-        if ok {
-            passed += 1usize;
-        } else {
-            failed += 1usize;
-
-            if report.timed_out {
-                std.fmt.format_into(log, "  timed out after {} ms\n", request.timeout_ms);
-            } else if report.signal is signal? do {
-                std.fmt.format_into(log, "  terminated by signal {}\n", signal);
+        for index in 0usize..batch.len() {
+            let src = fc.decls.source(batch.get(index).unwrap()).unwrap();
+            let name = fc.strings.get(src.owner.name).unwrap_or("");
+            let then = Instant.now();
+            let report = linker.run_test_binary(path.as_str(), build.req.timeout_ms.*, .ordinal = index)!;
+            let micros = then.elapsed().as_micros().as(u64);
+            let ok = report.ok;
+            log
+                .push_str(
+                    std
+                        .fmt
+                        .format("test {} ... {} ({} us)\n", name, if ok { "ok" } else { "FAILED" }, micros)
+                        .as_str(),
+                );
+            if ok {
+                passed += 1usize;
             } else {
-                std.fmt.format_into(log, "  exit code {}\n", report.code);
+                failed += 1usize;
+
+                if report.timed_out {
+                    std.fmt.format_into(log, "  timed out after {} ms\n", build.req.timeout_ms.*);
+                } else if report.signal is signal? do {
+                    std.fmt.format_into(log, "  terminated by signal {}\n", signal);
+                } else {
+                    std.fmt.format_into(log, "  exit code {}\n", report.code);
+                }
+
+                log.push_str(report.stdout.as_str());
+                log.push_str(report.stderr.as_str());
             }
-
-            log.push_str(report.stdout.as_str());
-            log.push_str(report.stderr.as_str());
         }
+        start_index = end;
     }
-    return 0i32 while request.list_tests;
 
-    std
-        .fmt
-        .format_into(
-            log,
-            "test result: {}. {} passed; {} failed; {} filtered out ({} ms)\n",
-            if failed == 0usize { "ok" } else { "FAILED" },
-            passed,
-            failed,
-            filtered,
-            start.elapsed().as_millis().as(u64),
+    log
+        .push_str(
+            std
+                .fmt
+                .format(
+                    "test result: {}. {} passed; {} failed; {} filtered out ({} ms)\n",
+                    if failed == 0usize { "ok" } else { "FAILED" },
+                    passed,
+                    failed,
+                    filtered,
+                    start.elapsed().as_millis().as(u64),
+                )
+                .as_str()
         );
     (failed == 0usize).select(0i32, 1i32)
 }

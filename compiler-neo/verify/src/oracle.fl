@@ -13,6 +13,20 @@ use signatures.Signature;
 use std.collections.HashMap;
 use std.prelude.*;
 
+-- A symbolic projection stores its actual receiver in caller coordinates.
+-- For a unary spec this path is the entire argument map. Never inherit a
+-- partial map for a member with more inputs or an unresolved signature.
+fn complete_projection(fc: *Fcu, fact: Fact) -> bool {
+    return false while fact.place.root != .param or fact.target.root != .global;
+    let member? = DeclId.new(fact.target.ordinal) else { return false; }
+    let declared = fc.signature(member)! {
+        _ => return false,
+    }
+    let signature? = declared else { return false; }
+    let core? = fc.pool.function_core(signature.term()) else { return false; }
+    fc.pool.extra_word(core, 1usize) == 1u32
+}
+
 struct Behavior {
     purity: u8 = 5u8,
     flags: VerifyFlags = VerifyFlags.EMPTY,
@@ -194,7 +208,10 @@ impl Draft {
     fn has_outcomes(*self) -> bool {
         for i in 0usize..self.facts.len() {
             return true while not (self.facts.get(i).unwrap().action
-                matches .sub_view or .separated or .capability or .returned);
+                matches .sub_view
+                or .separated
+                or .capability
+                or .returned);
         }
         false
     }
@@ -240,8 +257,8 @@ impl Draft {
                     }
                 }
             }
-            d.callback_result_only = sig.declares_reach and sig.returns.is_empty()
-                and d.callback_views.len() == sig.views.len();
+            d.callback_result_only =
+                sig.declares_reach and sig.returns.is_empty() and d.callback_views.len() == sig.views.len();
             let inputs = sig.opaque_view_inputs(fc.pool, .defer_callbacks = declaration.is_some())!;
             d.facts.extend_from_slice(inputs.as_slice());
         }
@@ -319,7 +336,9 @@ impl Draft {
         -- to the trait requirement's own concrete outcomes). Keep its own
         -- result and preconditions. An absent or unexpanded `trait_effect`
         -- contract keeps the signature default.
-        if not method_bound and not sig.pure_call and not d.behavior.flags.is_spec and not d.has_outcomes() {
+        if
+            not method_bound and not sig.pure_call and not d.behavior.flags.is_spec and not d.has_outcomes()
+        {
             let inherited = fc.contract_words(id, .trait_bound = true)! {
                 _ => return error VerifyErr.CfgMalformed,
             }
@@ -352,14 +371,15 @@ impl Draft {
                     } else {
                         applied.decode(bound.as_slice(), .spec_projection = true)!;
                     }
-                    var has_trait_effect = false;
+                    var complete = true;
                     for i in 0usize..applied.facts.len() {
-                        if applied.facts.get(i).unwrap().action == .trait_effect {
-                            has_trait_effect = true;
+                        let fact = applied.facts.get(i).unwrap();
+                        if fact.action == .trait_effect and not complete_projection(fc, fact) {
+                            complete = false;
                             break;
                         }
                     }
-                    if not has_trait_effect {
+                    if complete {
                         for i in 0usize..applied.facts.len() {
                             let fact = applied.facts.get(i).unwrap();
                             continue while fact.action matches .separated or .sub_view or .capability;
@@ -370,8 +390,9 @@ impl Draft {
             }
         }
         let explicit = d.has_outcomes();
-        let implicit_p4 = (sig.pure_call and not (method_bound and sig.comptime_phase))
-            or (d.behavior.flags.is_spec and not method_bound);
+        let implicit_p4 =
+            (sig.pure_call and not (method_bound and sig.comptime_phase))
+                or (d.behavior.flags.is_spec and not method_bound);
         d.default_bound = not explicit and not implicit_p4;
         if
             (implicit_p4 or d.behavior.flags.is_spec or (explicit and d.read_only_outcomes()))
@@ -502,27 +523,13 @@ impl Draft {
         write_owner and kill_target
     }
 
-    -- A view may select disjoint subobjects of a single formal, for
-    -- example the backing store of either variant. Require the complete
-    -- set of alternatives to have an explicit replacement contract.
-    -- A mutating container operation returning a transported element
-    -- (e.g. `insert` returning `?V`) renews only its replaced indirect
-    -- receiver paths while keeping non-replaced inputs subject to kills.
+    -- A returned aggregate can carry both a freshly replaced view and
+    -- ordinary borrowed inputs. Only the replacement is attached after
+    -- invalidation. Ordinary inputs remain subject to every kill, even
+    -- when an actual argument aliases the replaced storage.
     fn collect_renewals(*self, sig: *Signature) {
         return while not self.declared_bound.* or self.default_bound.* or not sig.views.is_empty();
-        if sig.declares_reach.* {
-            let first? = sig.returns.get(0usize) else { return; }
-            for i in 0usize..sig.returns.len() {
-                let path = sig.returns.get(i).unwrap();
-                return while path.ordinal != first.ordinal or not self.replaces(path);
-                for j in 0usize..i {
-                    return while path.overlaps(sig.returns.get(j).unwrap());
-                }
-            }
-            self.renewed_results.extend_from_slice(sig.returns.as_slice());
-            return;
-        }
-        return while not sig.transports_elements.*;
+        return while not sig.declares_reach.* and not sig.transports_elements.*;
 
         var owner: ?u32 = null;
         var replaced = Vec<Place>.new();
@@ -538,6 +545,17 @@ impl Draft {
                 return while path.overlaps(replaced.get(j).unwrap());
             }
             replaced.push(path);
+        }
+        if sig.declares_reach.* {
+            let slot? = owner else { return; }
+            -- Disjoint alternatives of one formal must all be refreshed.
+            -- A partial replacement cannot stand for the whole owner.
+            for i in 0usize..sig.returns.len() {
+                let path = sig.returns.get(i).unwrap();
+                return while path.root == .param
+                    and path.ordinal == slot
+                    and not replaced.as_slice().contains(path.ref);
+            }
         }
         self.renewed_results.extend_from_slice(replaced.as_slice());
     }
@@ -644,7 +662,9 @@ fn is_spec_decl(fc: *Fcu, id: DeclId) -> bool {
 
 impl Oracle {
     fn source(*self) -> &self *Oracle {
-        if self.parent.* is shared? do { return shared; }
+        if self.parent.* is shared? do {
+            return shared;
+        }
         self
     }
 
@@ -791,11 +811,46 @@ test malformed_projection_does_not_publish_callback_requirements {
     var draft = Draft.seed();
     var views = Vec<u32>.new();
     views.push(2u32);
-    std.panic.assert(
-        draft.decode(words.as_slice(), .spec_projection = true, .views = views.ref)
-            matches error VerifyErr.CfgMalformed,
-    );
+    std
+        .panic
+        .assert(
+            draft.decode(words.as_slice(), .spec_projection = true, .views = views.ref)
+                matches error VerifyErr.CfgMalformed,
+        );
     std.panic.assert(draft.required_callbacks.is_empty());
     draft.decode(words.as_slice(), .spec_projection = true).unwrap();
     std.panic.assert_eq(draft.required_callbacks.len(), 1usize);
+}
+
+test explicit_return_renews_only_one_owner_and_preserves_foreign_borrows {
+    let site = luna_body_ir.ExprId.new(1u32).unwrap();
+    let destination = Place { root: .param, ordinal: 1u32 }
+    let input = Place { root: .param, ordinal: 0u32 }
+    let storage = destination.project(0u32, site).unwrap().pointee(site).unwrap();
+    for mode in 0usize..4usize {
+        var d = Draft.seed();
+        d.declared_bound = true;
+        d.default_bound = false;
+        if mode != 1usize {
+            d.facts.push(Fact { action: .write, place: destination });
+        }
+        d.facts.push(Fact { action: .kill, place: storage });
+        var sig = Signature { declares_reach: true, returns: Vec<Place>.new() }
+        sig.returns.push(input.pointee(site).unwrap());
+        sig.returns.push(storage);
+        if mode == 2usize {
+            d.facts.push(Fact { action: .write, place: input });
+            d.facts.push(Fact { action: .kill, place: input.pointee(site).unwrap() });
+        }
+        if mode == 3usize {
+            sig.returns.push(destination.project(1u32, site).unwrap());
+        }
+        d.add_returns(sig.ref);
+        if mode == 0usize {
+            std.panic.assert_eq(d.renewed_results.len(), 1usize);
+            std.panic.assert_eq(d.renewed_results.get(0usize).unwrap(), storage);
+        } else {
+            std.panic.assert(d.renewed_results.is_empty());
+        }
+    }
 }

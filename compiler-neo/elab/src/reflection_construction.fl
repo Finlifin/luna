@@ -16,23 +16,25 @@ use reflection_projections.{argument, ordinal}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
-fn definition(
-    state: *Expressions<fc, Phase>,
-    n: HirNode,
-    tagged: bool,
-    out: TypeRef,
-) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
-    let count = tagged.select(3usize, 2usize);
-    return error ElabErr.InvalidCall while n.children.len_usize() != count + 1usize;
-    let target = state.type_at(state.child(n, 1usize)!)!;
-    return error ElabErr.TypeMismatch while target != out.core;
-    if tagged {
-        let tag = state.check(state.child(n, 2usize)!, ty(TermId.ty_usize))!;
-        let fields = state.check(state.child(n, 3usize)!, null)!;
-        return state.emit(n, RawOp.construct_enum, pack2(tag.raw_u32(), fields.raw_u32()), out);
+impl:construct_definition_ops Expressions<fc, Phase> where quote fc: *Fcu, Phase: Type {
+    fn construct_definition(
+        *self,
+        n: HirNode,
+        tagged: bool,
+        out: TypeRef,
+    ) -> !ElabErr ExprId {
+        let count = tagged.select(3usize, 2usize);
+        return error ElabErr.InvalidCall while n.children.len_usize() != count + 1usize;
+        let target = self.type_at(self.child(n, 1usize)!)!;
+        return error ElabErr.TypeMismatch while target != out.core;
+        if tagged {
+            let tag = self.check(self.child(n, 2usize)!, ty(TermId.ty_usize))!;
+            let fields = self.check(self.child(n, 3usize)!, null)!;
+            return self.emit(n, RawOp.construct_enum, pack2(tag.raw_u32(), fields.raw_u32()), out);
+        }
+        let fields = self.check(self.child(n, 2usize)!, null)!;
+        self.emit(n, RawOp.construct_struct, fields.raw_u32().as(u64), out)
     }
-    let fields = state.check(state.child(n, 2usize)!, null)!;
-    state.emit(n, RawOp.construct_struct, fields.raw_u32().as(u64), out)
 }
 
 fn schema(
@@ -157,8 +159,12 @@ fn construct(
     if variant is tag? do {
         words.push(.word(tag.as(u32)));
     }
-    let types = schema(state, out, variant)!;
-    let decl = state.nominal(out.core);
+    -- The payload schema belongs to the value type, while the enclosing
+    -- block must preserve every declared reachability path of a replayed
+    -- constructor. The captured witness checks that full type on insertion.
+    let target = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
+    let types = schema(state, target, variant)!;
+    let decl = state.nominal(target.core);
     if decl.is_some() {
         words.push(.word(types.len().as(u32)));
     }
@@ -169,7 +175,7 @@ fn construct(
         else => RawOp.anon_record,
     }
     let head = if decl is d? do { BodyOperand.decl(d) } else { BodyOperand.word(types.len().as(u32)) }
-    let value = dest.packet_expr(op, head, words.as_slice(), out, .span = span)! {
+    let value = dest.packet_expr(op, head, words.as_slice(), target, .span = span)! {
         _ => return error ElabErr.InvalidExpression,
     }
     dest.block([step].as_slice(), value, out, .span = span)! {

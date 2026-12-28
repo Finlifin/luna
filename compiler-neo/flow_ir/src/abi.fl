@@ -298,12 +298,7 @@ impl AbiScalarKind {
 
     pub pure fn reg_class(self) -> AbiRegClass {
         self match {
-            .float_f16
-            or .float_bf16
-            or .float_f32
-            or .float_f64
-            or .vec_64
-            or .vec_128 => .fpr_simd,
+            .float_f16 or .float_bf16 or .float_f32 or .float_f64 or .vec_64 or .vec_128 => .fpr_simd,
             _ => .gpr,
         }
     }
@@ -584,13 +579,15 @@ impl CallAbiClassifier {
         let hi_fp = need_hi and bit_and(eff_fp, 2u8) != 0u8;
         let _ = int_mask;
         when {
-            lo_fp and (not need_hi or hi_fp) =>
+            lo_fp
+                and (not need_hi or hi_fp) =>
                 .direct_fpr {
                     elem: if ty.size == 4u32 { .f32 } else { .f64 },
                     first_reg: 0u8,
                     reg_count: if need_hi { 2u8 } else { 1u8 },
                 },
-            not lo_fp and (not need_hi or not hi_fp) =>
+            not lo_fp
+                and (not need_hi or not hi_fp) =>
                 .direct_gpr { first_reg: 0u8, reg_count: if need_hi { 2u8 } else { 1u8 } },
             else => .direct_mixed_sysv { lo_is_fp: lo_fp, hi_is_fp: hi_fp, gp_reg: 0u8, fp_reg: 0u8 },
         }
@@ -706,7 +703,8 @@ impl CallAbiClassifier {
         let need_hi = ty.size > 8u32;
         let lo_fp = bit_and(eff_fp, 1u8) != 0u8;
         let hi_fp = need_hi and bit_and(eff_fp, 2u8) != 0u8;
-        let need_gp: u8 = (if not lo_fp { 1u8 } else { 0u8 }) + (if need_hi and not hi_fp { 1u8 } else { 0u8 });
+        let need_gp: u8 =
+            (if not lo_fp { 1u8 } else { 0u8 }) + (if need_hi and not hi_fp { 1u8 } else { 0u8 });
         let need_fp: u8 = (if lo_fp { 1u8 } else { 0u8 }) + (if hi_fp { 1u8 } else { 0u8 });
 
         -- SysV64 atomic register reservation: if either class overflows, spill whole struct to stack.
@@ -720,7 +718,8 @@ impl CallAbiClassifier {
         self.next_gp.* = gp_r + need_gp;
         self.next_fp.* = fp_r + need_fp;
         when {
-            need_gp == 0u8 =>
+            need_gp
+                == 0u8 =>
                 .direct_fpr {
                     elem: if ty.size == 4u32 { .f32 } else { .f64 },
                     first_reg: fp_r,
@@ -735,12 +734,11 @@ impl CallAbiClassifier {
 -- ── Unit Tests ────────────────────────────────────────────────────────────────
 test c_abi_sret_decoupling_sysv64_vs_aapcs64 {
     let big_struct = AbiTypeDesc.aggregate(24u32, 8u32);
-    let big_leaves =
-        [
-            AbiFieldLeaf { offset: 0u32, scalar: .int_u64 },
-            AbiFieldLeaf { offset: 8u32, scalar: .int_u64 },
-            AbiFieldLeaf { offset: 16u32, scalar: .int_u64 },
-        ];
+    let big_leaves = [
+        AbiFieldLeaf { offset: 0u32, scalar: .int_u64 },
+        AbiFieldLeaf { offset: 8u32, scalar: .int_u64 },
+        AbiFieldLeaf { offset: 16u32, scalar: .int_u64 },
+    ];
     let i64_ty = AbiTypeDesc.scalar_of(.int_i64);
     let f64_ty = AbiTypeDesc.scalar_of(.float_f64);
     let empty_leaves = Slice<AbiFieldLeaf>.empty();
@@ -807,13 +805,12 @@ test c_abi_sret_decoupling_sysv64_vs_aapcs64 {
 test aapcs64_hfa_and_hva_passed_and_returned_in_v0_to_v3 {
     -- HFA: 4 x f64 = 32B -> returned in v0..v3 on AAPCS64, but sret on SysV64!
     let mat2x2 = AbiTypeDesc.aggregate(32u32, 8u32);
-    let mat_leaves =
-        [
-            AbiFieldLeaf { offset: 0u32, scalar: .float_f64 },
-            AbiFieldLeaf { offset: 8u32, scalar: .float_f64 },
-            AbiFieldLeaf { offset: 16u32, scalar: .float_f64 },
-            AbiFieldLeaf { offset: 24u32, scalar: .float_f64 },
-        ];
+    let mat_leaves = [
+        AbiFieldLeaf { offset: 0u32, scalar: .float_f64 },
+        AbiFieldLeaf { offset: 8u32, scalar: .float_f64 },
+        AbiFieldLeaf { offset: 16u32, scalar: .float_f64 },
+        AbiFieldLeaf { offset: 24u32, scalar: .float_f64 },
+    ];
 
     var arm = CallAbiClassifier.new(.aapcs64);
     std
@@ -846,13 +843,12 @@ test aapcs64_hfa_and_hva_passed_and_returned_in_v0_to_v3 {
 
     -- HVA: 4 x vec128 = 64B -> returned directly in v0..v3 on AAPCS64!
     let hva64 = AbiTypeDesc.aggregate(64u32, 16u32);
-    let hva_leaves =
-        [
-            AbiFieldLeaf { offset: 0u32, scalar: .vec_128 },
-            AbiFieldLeaf { offset: 16u32, scalar: .vec_128 },
-            AbiFieldLeaf { offset: 32u32, scalar: .vec_128 },
-            AbiFieldLeaf { offset: 48u32, scalar: .vec_128 },
-        ];
+    let hva_leaves = [
+        AbiFieldLeaf { offset: 0u32, scalar: .vec_128 },
+        AbiFieldLeaf { offset: 16u32, scalar: .vec_128 },
+        AbiFieldLeaf { offset: 32u32, scalar: .vec_128 },
+        AbiFieldLeaf { offset: 48u32, scalar: .vec_128 },
+    ];
     var arm_hva = CallAbiClassifier.new(.aapcs64);
     std
         .panic
@@ -863,12 +859,11 @@ test aapcs64_hfa_and_hva_passed_and_returned_in_v0_to_v3 {
 
     -- Non-homogeneous 24B struct (f64 + f64 + u64) is NOT an HFA: caller-copy on param, x8 sret on return.
     let mixed24 = AbiTypeDesc.aggregate(24u32, 8u32);
-    let mixed_leaves =
-        [
-            AbiFieldLeaf { offset: 0u32, scalar: .float_f64 },
-            AbiFieldLeaf { offset: 8u32, scalar: .float_f64 },
-            AbiFieldLeaf { offset: 16u32, scalar: .int_u64 },
-        ];
+    let mixed_leaves = [
+        AbiFieldLeaf { offset: 0u32, scalar: .float_f64 },
+        AbiFieldLeaf { offset: 8u32, scalar: .float_f64 },
+        AbiFieldLeaf { offset: 16u32, scalar: .int_u64 },
+    ];
     std.panic.assert(classify_aapcs64_hfa(24u32, mixed_leaves.as_slice()).is_none());
     var arm_mix = CallAbiClassifier.new(.aapcs64);
     std
@@ -1041,14 +1036,18 @@ test flow_graph_explicit_sret_port_and_lospre_vec_target_configs {
     std.panic.assert_eq(cost_arm, lospre.Q8_EPS_BASE);
 
     -- Target-parameterized VectorizeConfig: AVX2->32B, SSE2->16B, ARM64 NEON->16B (4x unroll, 32 V regs).
-    let vec_avx2 = vectorize.VectorizeConfig.for_target(x86_target, inline_summary.IsaFeatureMask.X86_64_AVX2);
-    let vec_sse2 = vectorize.VectorizeConfig.for_target(x86_target, inline_summary.IsaFeatureMask.X86_64_BASELINE);
-    let vec_neon = vectorize.VectorizeConfig.for_target(arm_target, inline_summary.IsaFeatureMask.AARCH64_BASELINE);
+    let vec_avx2 =
+        vectorize.VectorizeConfig.for_target(x86_target, inline_summary.IsaFeatureMask.X86_64_AVX2);
+    let vec_sse2 =
+        vectorize.VectorizeConfig.for_target(x86_target, inline_summary.IsaFeatureMask.X86_64_BASELINE);
+    let vec_neon =
+        vectorize.VectorizeConfig.for_target(arm_target, inline_summary.IsaFeatureMask.AARCH64_BASELINE);
     std.panic.assert_eq(vec_avx2.width_bytes, 32u32);
     std.panic.assert_eq(vec_sse2.width_bytes, 16u32);
     std.panic.assert_eq(vec_neon.width_bytes, 16u32);
     std.panic.assert_eq(vec_neon.preferred_unroll_factor, 4u8);
-    let neon_pol = vectorize.TargetVecPolicy.for_target(arm_target, inline_summary.IsaFeatureMask.AARCH64_BASELINE);
+    let neon_pol =
+        vectorize.TargetVecPolicy.for_target(arm_target, inline_summary.IsaFeatureMask.AARCH64_BASELINE);
     std.panic.assert_eq(neon_pol.vec_reg_count, 32u8);
     std.panic.assert(neon_pol.has_native_byte_lut);
 }

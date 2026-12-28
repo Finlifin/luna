@@ -149,7 +149,9 @@ fn pattern_consumption(
         var stride = 1usize;
         var field = true;
         op match {
-            .code_evidence => { moves = moves or source; },
+            .code_evidence => {
+                moves = moves or source;
+            },
             .binding or .observe => {
                 if op == .binding {
                     let copy = copy_locals.get(lo.as(usize)).unwrap_or(false);
@@ -166,7 +168,8 @@ fn pattern_consumption(
             },
             .optional_present or .error_result or .guard or .remap or .then_op => {
                 if op == .then_op and bound.is_some() {
-                    let raw = body.pat_extra_slice().get(start + 1usize).ok_or(IirVerifyErr.InvalidTableIndex)!;
+                    let raw =
+                        body.pat_extra_slice().get(start + 1usize).ok_or(IirVerifyErr.InvalidTableIndex)!;
                     let next = iir_pat_child(body, pat, raw).ok_or(IirVerifyErr.InvalidTableIndex)!;
                     work.push((next, false, false));
                 }
@@ -178,7 +181,9 @@ fn pattern_consumption(
                 field = part or op != .or_op;
             },
             .variant_op or .record or .nominal_type or .normal_form => {
-                if op == .variant_op { start += 1usize; }
+                if op == .variant_op {
+                    start += 1usize;
+                }
                 count = body.pat_extra_slice().get(start).ok_or(IirVerifyErr.InvalidTableIndex)!.as(usize);
                 start += 1usize;
             },
@@ -193,7 +198,8 @@ fn pattern_consumption(
         -- Reverse pushes preserve the original left-to-right binding order.
         while count != 0usize {
             count -= 1usize;
-            let raw = body.pat_extra_slice().get(start + count * stride).ok_or(IirVerifyErr.InvalidTableIndex)!;
+            let raw =
+                body.pat_extra_slice().get(start + count * stride).ok_or(IirVerifyErr.InvalidTableIndex)!;
             let child = iir_pat_child(body, pat, raw).ok_or(IirVerifyErr.InvalidTableIndex)!;
             work.push((child, field, source));
         }
@@ -237,7 +243,8 @@ impl:control Lower {
                     if result is value? do {
                         small[stmt_n].* = self.visit(value)!;
                     }
-                    let data = self.out.*.encode(small.as_slice().slice(0usize, total).unwrap(), aux.as_slice());
+                    let data =
+                        self.out.*.encode(small.as_slice().slice(0usize, total).unwrap(), aux.as_slice());
                     return self.push(f, RawIirOp.block, data);
                 }
                 var p = Packet.new();
@@ -263,6 +270,10 @@ impl:control Lower {
                 self.emit_2_0(f, RawIirOp.if_op, c, y)
             },
             .select_arm { scrutinee, plan, arms: _ } => {
+                if self.frozen_arm(scrutinee, plan)! is selected? do {
+                    let value = self.visit(selected)!;
+                    return self.emit_1_1(f, RawIirOp.block, value, 1u32);
+                }
                 var p = Packet.new();
                 let scrut_inst = self.visit(scrutinee)!;
                 p.push(scrut_inst);
@@ -312,6 +323,86 @@ impl:control Lower {
                 self.unary(f, kind, child)
             },
         }
+    }
+
+    -- Selecting an already frozen discriminant need not materialize
+    -- its payload. Preserve the normal decision DAG whenever evaluation
+    -- may observe a projection, bind a value, run a view or test a guard.
+    fn frozen_arm(*self, scrutinee: ExprId, id: MatchPlanIdx) -> !IirVerifyErr ?ExprId {
+        -- A local read can denote the same frozen discriminant. Only
+        -- immutable comptime bindings enter frozen at their definition.
+        let source = self.body.*;
+        let use_site = luna_body_ir.BodyExprView<.body = source> { id: scrutinee }
+        let defining = if use_site is .local_read(slot) do {
+            let init? = self.frozen.get(slot.index()).unwrap_or(null) else { return null; }
+            init
+        } else {
+            scrutinee
+        }
+        let view = luna_body_ir.BodyExprView<.body = source> { id: defining }
+        let .constant(value) = view else { return null; }
+        let term = value match {
+            .term(t) => t,
+            .comptime_value(t) or .staged_value(t) => {
+                let ready = self.specialize(t)!;
+                return null while ready.has_runtime_env();
+                ready.core
+            },
+            _ => return null,
+        }
+        let pool = self.fc.*.pool;
+        return error IirVerifyErr.MalformedTypeRef while not pool.contains(term);
+        let tag = pool.tag_of(term);
+        let key = tag match {
+            .val_err_success => u32.MAX,
+            .val_err_label
+            or .val_nominal => pool.extra_word(term, 1usize).ok_or(IirVerifyErr.MalformedTypeRef)!,
+            .val_opt_some => 1u32,
+            .val_opt_none => 0u32,
+            _ => return null,
+        }
+        for i in 0usize..self.cleanup_sites.len() {
+            if self.cleanup_sites.get(i).unwrap().kind is .drop_temporary(expr) do {
+                return null while expr == scrutinee;
+            }
+        }
+        let body = self.body.*;
+        let plan = body.plan_of(id).ok_or(IirVerifyErr.InvalidControlTarget)!;
+        return error IirVerifyErr.InvalidControlTarget while not body.validate_plan(plan);
+        var current = plan.root_decision.as(usize);
+        while current >= plan.nodes.start_usize() {
+            let node = self.body.*.decisions_slice()[current].*;
+            return null while not node.path.is_empty() or node.witness.is_some();
+            if node.kind == .leaf_arm {
+                return self.body.*.arms_slice()[node.value.as(usize)].body.*;
+            }
+            return null while node.kind != .switch_tag;
+            let pat = node.pattern.ok_or(IirVerifyErr.InvalidControlTarget)!;
+            let op = self.body.*.pat_op(pat).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            let compatible = tag match {
+                .val_err_success or .val_err_label => op == RawPatOp.error_result,
+                .val_opt_none or .val_opt_some => op matches .optional_present or .optional_absent,
+                .val_nominal => op matches .variant_op or .variant_unit,
+                _ => false,
+            }
+            return null while not compatible;
+            let start = node.value'bitvec[0..32].as(usize);
+            let count = node.value'bitvec[32..64].as(usize) / 2usize;
+            var next = node.no;
+            for i in 0usize..count {
+                let raw = self.read(start + i * 2usize)!;
+                let label = if op == RawPatOp.error_result { self.error_label(raw)! } else { raw }
+                if label == key {
+                    let edge = self.read(start + i * 2usize + 1usize)!;
+                    next = DecisionIdx.new(edge.as(usize));
+                    break;
+                }
+            }
+            let target? = next else { return null; }
+            return error IirVerifyErr.InvalidControlTarget while target.index() >= current;
+            current = target.index();
+        }
+        error IirVerifyErr.InvalidControlTarget
     }
 
     fn error_label(*self, raw: u32) -> !IirVerifyErr u32 {
@@ -638,7 +729,7 @@ impl:control Lower {
                                 for ti in 0usize..inst_args.len() {
                                     let raw_t =
                                         inst_args
-                                            .get(body.extra_slice(), ti)
+                                            .get(self.body.*.extra_slice(), ti)
                                             .ok_or(IirVerifyErr.MalformedTypeRef)!;
                                     type_args_vec.push(self.specialize(raw_t)!);
                                 }
@@ -655,7 +746,7 @@ impl:control Lower {
                                     for ti in 0usize..inst_args.len() {
                                         let raw_t =
                                             inst_args
-                                                .get(body.extra_slice(), ti)
+                                                .get(self.body.*.extra_slice(), ti)
                                                 .ok_or(IirVerifyErr.MalformedTypeRef)!;
                                         type_args_vec.push(self.specialize(raw_t)!);
                                     }
@@ -744,7 +835,7 @@ impl:control Lower {
                                         method,
                                         type_args_vec.as_slice(),
                                         pattern_op,
-                                        body.pat_data(pat).unwrap_or(0u64),
+                                        self.body.*.pat_data(pat).unwrap_or(0u64),
                                     )!;
                                 self
                                     .out
@@ -802,11 +893,13 @@ impl:control Lower {
             let link = next.unwrap().as(usize);
             next = self.cleanup_next.get(link).unwrap();
 
-            let site = self.cleanup_sites.get(link).unwrap();
-            let batch = self.concrete_drop(site)!;
+            let original = self.cleanup_sites.get(link).unwrap();
+            let ty = self.cleanup_source(original)!;
+            let site = lower_drop.runtime_site(fc.pool, ty.core, original, self.words.*)!;
+            let batch = self.concrete_drop(original, site, ty)!;
             for i in 0usize..batch.steps.len() {
                 let plan = batch.steps.get(i).unwrap();
-                self.drop_step(frame, raw, link, plan, batch.paths.as_slice(), mut_ty, scope.ref)!;
+                self.drop_step(frame, raw, link, site, plan, batch.paths.as_slice(), mut_ty, scope.ref)!;
             }
         }
 
@@ -819,12 +912,12 @@ impl:control Lower {
         frame: Frame,
         raw: IirInstId,
         link: usize,
+        site: luna_verify.CleanupSite,
         plan: lower_drop.Evidence,
         paths: Slice<u32>,
         mut_ty: TypeId,
         scope: *Packet,
     ) -> !IirVerifyErr void {
-        let site = self.cleanup_sites.get(link).unwrap();
         let (op, local, field) = site.kind match {
             .drop_local(
                 slot,
@@ -904,7 +997,17 @@ test borrowed_nested_error_switch_uses_the_projected_row {
     check_result_switch(true);
 }
 
-fn check_result_switch(nested: bool) {
+test frozen_error_switch_skips_unobserved_payloads {
+    check_result_switch(false, .frozen = true);
+    check_result_switch(false, .frozen = false);
+}
+
+test frozen_local_switch_skips_unobserved_payloads {
+    check_result_switch(false, .frozen = true, .via_local = true);
+    check_result_switch(false, .frozen = false, .via_local = true);
+}
+
+fn check_result_switch(nested: bool, .frozen: ?bool = null, .via_local: bool = false) {
     var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let labels = [TermId.ty_u32];
@@ -927,12 +1030,25 @@ fn check_result_switch(nested: bool) {
                     ty: input,
                     is_mutable: false,
                     is_env_param: false,
-                    is_comptime: false,
-                    is_param: true,
+                    is_comptime: via_local,
+                    is_param: not via_local,
                 },
             )
             .unwrap();
-    let read = b.local_read(local).unwrap();
+    let literal = if frozen is ok? do {
+        let term = if ok {
+            let words = [row.raw_u32(), TermId.val_int_0.raw_u32()];
+            fc.pool.intern(RawTermTag.val_err_success, 0u32, words.as_slice())
+        } else {
+            let words = [row.raw_u32(), labels[0usize].*.raw_u32(), TermId.val_int_0.raw_u32()];
+            fc.pool.intern(RawTermTag.val_err_label, 0u32, words.as_slice())
+        }
+        let op = if via_local { RawOp.comptime_value } else { RawOp.lit_term }
+        b.push_expr(op, term.raw_u32().as(u64), input)
+    } else {
+        b.local_read(local).unwrap()
+    }
+    let read = if via_local { b.local_read(local).unwrap() } else { literal }
     let wild = b.push_pattern(RawPatOp.wild, 0u64);
     let failed =
         b
@@ -962,13 +1078,12 @@ fn check_result_switch(nested: bool) {
                     RawPatOp.error_result,
                     luna_body_ir.pack2(wild.raw_u32(), outer_labels[0usize].*.raw_u32()),
                 );
-        let arms =
-            [
-                luna_body_ir.MatchArm { pattern: err, body: x },
-                luna_body_ir.MatchArm { pattern: ok, body: y },
-                luna_body_ir.MatchArm { pattern: empty, body: x },
-                luna_body_ir.MatchArm { pattern: outside, body: y },
-            ];
+        let arms = [
+            luna_body_ir.MatchArm { pattern: err, body: x },
+            luna_body_ir.MatchArm { pattern: ok, body: y },
+            luna_body_ir.MatchArm { pattern: empty, body: x },
+            luna_body_ir.MatchArm { pattern: outside, body: y },
+        ];
         b
             .compile_match(
                 input,
@@ -978,15 +1093,27 @@ fn check_result_switch(nested: bool) {
             )
             .unwrap()
     } else {
-        let arms =
-            [
-                luna_body_ir.MatchArm { pattern: failed, body: x },
-                luna_body_ir.MatchArm { pattern: success, body: y },
-            ];
+        let arms = [
+            luna_body_ir.MatchArm { pattern: failed, body: x },
+            luna_body_ir.MatchArm { pattern: success, body: y },
+        ];
         b.compile_match(input, arms.as_slice(), .errors = labels.as_slice()).unwrap()
     }
     let value = b.match_expr(read, plan, t).unwrap();
-    let body = b.finish(value).unwrap();
+    let result = if via_local {
+        let bind =
+            b
+                .push_expr(
+                    RawOp.let_op,
+                    luna_body_ir.pack2(local.raw_u32(), literal.raw_u32()),
+                    TypeRef.pure_core(TermId.ty_void),
+                );
+        let steps = [bind];
+        b.block(steps.as_slice(), value, t).unwrap()
+    } else {
+        value
+    }
+    let body = b.finish(result).unwrap();
     let certificate = lower_tests.certificate();
     let ir =
         lower
@@ -1001,6 +1128,25 @@ fn check_result_switch(nested: bool) {
             )
             .unwrap();
     let root = views.IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
+    if frozen is ok? do {
+        let selected_id = if via_local {
+            let .block(scope) = root else { std.panic.panic("missing scope"); }
+            ir.input(scope.statements, 1usize).unwrap()
+        } else {
+            ir.root.unwrap()
+        }
+        let selected_view = views.IirInstView<.unit = ir.ref> { id: selected_id }
+        let .block(selected) = selected_view else { std.panic.panic("missing selected arm"); }
+        std.panic.assert(selected.has_result);
+        std.panic.assert_eq(selected.statements.len(), 1usize);
+        let chosen = views
+            .IirInstView<
+            .unit = ir.ref> { id: ir.input(selected.statements, 0usize).unwrap() }
+        let .lit_i64(n) = chosen else { std.panic.panic("expected selected arm constant"); }
+        std.panic.assert_eq(n, if ok { 5i64 } else { 3i64 });
+        std.panic.assert_eq(ir.inst_count(), if via_local { 4usize } else { 2usize });
+        return;
+    }
     let .match_op(dispatch) = root else { std.panic.panic("missing match"); }
     var node = ir.decision(dispatch, DecisionIdx.new(dispatch.root.as(usize)).unwrap()).unwrap();
     if nested {
@@ -1014,9 +1160,9 @@ fn check_result_switch(nested: bool) {
             node = ir.decision(dispatch, head.target).unwrap();
         }
     }
-    let .switch_tag { domain, targets, fallback, ... } = node.action else {
-        std.panic.panic("missing switch");
-    }
+    let .switch_tag { domain, targets, fallback, ... } = node.action else { std
+        .panic
+        .panic("missing switch"); }
     std.panic.assert_eq(domain, 2u32);
     std.panic.assert(fallback.is_none());
     std.panic.assert_eq(ir.tag_target(targets, 0usize).unwrap().tag, 1u32);
@@ -1071,12 +1217,11 @@ test borrowed_enum_variant_switch_projects_pointer_payload_error_row {
         patterns: error_pats.as_slice(),
         tag_counts: error_counts.as_slice(),
     }
-    let arms =
-        [
-            luna_body_ir.MatchArm { pattern: unit_pat, body: z },
-            luna_body_ir.MatchArm { pattern: var_fail, body: x },
-            luna_body_ir.MatchArm { pattern: var_ok, body: y },
-        ];
+    let arms = [
+        luna_body_ir.MatchArm { pattern: unit_pat, body: z },
+        luna_body_ir.MatchArm { pattern: var_fail, body: x },
+        luna_body_ir.MatchArm { pattern: var_ok, body: y },
+    ];
     let plan =
         b
             .compile_match(input, arms.as_slice(), .domains = domains.as_slice(), .error_domains = cases)

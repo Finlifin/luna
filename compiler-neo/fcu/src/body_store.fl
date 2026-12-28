@@ -2,7 +2,7 @@
     A declaration can be needed after verification for another specialization,
     incremental queries or image export. Keep its session handles unchanged in
     a private, unlinked file when the shared resident budget is full. The file
-    mapping lives only as long as the slot. A reader owns an independent Arc.
+    mapping lives only as long as the slot. A reader owns an independent FrozenArc.
 -}
 use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyIr, BodyIrBudget, BodyWordSink, BodyWordSource}
@@ -10,7 +10,7 @@ use luna_pool.{RuntimeEnvId, TermId}
 use mmap_kit.{Mapping, ReadView}
 use std.fs.{File, OpenOptions}
 use std.prelude.*;
-use std.sync.Arc;
+use std.sync.FrozenArc;
 
 fn configured_limit() -> usize {
     if std.env.env_var("LUNA_BODY_IR_BUDGET_MB") is text! do {
@@ -35,48 +35,56 @@ fn parse_limit(text: str) -> ?usize {
 fn footprint(body: *BodyIr) -> usize = Type.size_of(BodyIr) + body.heap_bytes();
 
 enum StoredBody {
-    resident(Arc<BodyIr>),
-    archived { owner: DeclId, count: usize, image: Arc<Mapping> },
+    resident(FrozenArc<BodyIr>),
+    archived { owner: DeclId, count: usize, image: FrozenArc<Mapping> },
 }
 
 impl StoredBody {
-    fn snapshot(*self) -> Self {
+    -- Stored handles are immutable for their entire lifetime. Readers
+    -- retain a strong reference without invalidating another reader.
+    spec fn retain_outcomes(*self) -> MemoryEffect = read(self) and modify(.external) and heap_effect();
+
+    fn snapshot(*self) -> Self
+    where
+        outcomes read(self, .heap) and write(.heap) and system(),
+    {
         self match {
-            .resident(body) => StoredBody.resident(Arc<BodyIr>.as(Clone).clone(body)),
-            .archived { owner, count, image } => StoredBody.archived {
-                owner: owner.*,
-                count: count.*,
-                image: Arc<Mapping>.as(Clone).clone(image),
-            },
+            .resident(body) => StoredBody.resident(FrozenArc<BodyIr>.as(Clone).clone(body)),
+            .archived { owner, count, image } =>
+                StoredBody.archived {
+                    owner: owner.*,
+                    count: count.*,
+                    image: FrozenArc<Mapping>.as(Clone).clone(image),
+                },
         }
     }
 
     fn expr_count(*self) -> usize {
         self match {
-            .resident(body) => unsafe { body.as_ptr() }.expr_count(),
+            .resident(body) => unsafe { body.as_ref().as_ptr() }.expr_count(),
             .archived { count, ... } => count.*,
         }
     }
 
     fn owner(*self) -> DeclId {
         self match {
-            .resident(body) => unsafe { body.as_ptr() }.owner.*,
+            .resident(body) => unsafe { body.as_ref().as_ptr() }.owner.*,
             .archived { owner, ... } => owner.*,
         }
     }
 
     fn charge(*self) -> usize {
         self match {
-            .resident(body) => footprint(unsafe { body.as_ptr() }),
+            .resident(body) => footprint(unsafe { body.as_ref().as_ptr() }),
             .archived { ... } => 0usize,
         }
     }
 
-    fn decode_archive(owner: DeclId, handle: *Arc<Mapping>) -> BodyIr
+    fn decode_archive(owner: DeclId, handle: *FrozenArc<Mapping>) -> BodyIr
     where
-        outcomes read(handle) and io_effect(),
+        outcomes read(handle) and modify(.external) and heap_effect(),
     {
-        let image = unsafe { handle.as_ptr() }
+        let image = unsafe { handle.as_ref().as_ptr() }
         var mut_reader = Reader { view: image.view() }
         let decoded = BodyIr.read_words(mut_reader.ref)! {
             _ => std.panic.panic("invalid private body image"),
@@ -85,14 +93,14 @@ impl StoredBody {
         decoded
     }
 
-    fn acquire_reader(*self) -> Arc<BodyIr>
+    fn acquire_reader(*self) -> FrozenArc<BodyIr>
     where
-        outcomes read(self) and io_effect(),
+        outcomes self.retain_outcomes(),
     {
         self match {
-            .resident(body) => Arc<BodyIr>.as(Clone).clone(body),
+            .resident(body) => FrozenArc<BodyIr>.as(Clone).clone(body),
             .archived { owner, image: handle, ... } => {
-                Arc<BodyIr>.new(Self.decode_archive(owner.*, handle))
+                FrozenArc<BodyIr>.new(Self.decode_archive(owner.*, handle))
             },
         }
     }
@@ -113,7 +121,11 @@ impl StoredBody {
         let image = unsafe { Mapping.file(sink.ref.file, 0u64, sink.size) }! {
             _ => return null,
         }
-        StoredBody.archived { owner: body.owner.*, count: body.expr_count(), image: Arc<Mapping>.new(image) }
+        StoredBody.archived {
+            owner: body.owner.*,
+            count: body.expr_count(),
+            image: FrozenArc<Mapping>.new(image),
+        }
     }
 }
 
@@ -148,6 +160,9 @@ struct Writer {
 }
 
 impl Writer {
+    spec fn write_outcomes(*self) -> MemoryEffect =
+        modify(self) and kill(self.buffer.buffer()) and io_effect();
+
     fn flush(*self) -> !StoreErr void {
         self.file.write_bytes(self.buffer)! {
             _ => return error StoreErr.Io,
@@ -160,7 +175,10 @@ impl Writer {
 impl BodyWordSink for Writer {
     assoc Err: Type = StoreErr;
 
-    fn put(*self, word: u32) -> !StoreErr void {
+    fn put(*self, word: u32) -> !StoreErr void
+    where
+        outcomes self.write_outcomes(),
+    {
         self.buffer.push(word'bitvec[0..8].as(u8));
         self.buffer.push(word'bitvec[8..16].as(u8));
         self.buffer.push(word'bitvec[16..24].as(u8));
@@ -170,11 +188,26 @@ impl BodyWordSink for Writer {
         }
     }
 
-    fn put_term(*self, term: TermId) -> !StoreErr void = self.put(term.raw_u32());
+    fn put_term(*self, term: TermId) -> !StoreErr void
+    where
+        outcomes self.write_outcomes(),
+    {
+        self.put(term.raw_u32())
+    }
 
-    fn put_env(*self, env: RuntimeEnvId) -> !StoreErr void = self.put(env.raw_u32());
+    fn put_env(*self, env: RuntimeEnvId) -> !StoreErr void
+    where
+        outcomes self.write_outcomes(),
+    {
+        self.put(env.raw_u32())
+    }
 
-    fn put_decl(*self, decl: DeclId) -> !StoreErr void = self.put(decl.raw_u32());
+    fn put_decl(*self, decl: DeclId) -> !StoreErr void
+    where
+        outcomes self.write_outcomes(),
+    {
+        self.put(decl.raw_u32())
+    }
 }
 
 struct Reader {
@@ -232,4 +265,19 @@ test archived_body_reopens_across_buffer_boundaries {
         std.panic.assert_eq(reader.expr_count(), 1235usize);
         std.panic.assert_eq(reader.raw_data_of(root), 0x87654321fedcba98u64);
     }
+}
+
+test immutable_body_handles_keep_shared_views_alive_across_retain_and_release {
+    let owner = DeclId.new(7u32).unwrap();
+    let first = FrozenArc<BodyIr>.new(BodyIr.new(owner));
+    let view = first.as_ref();
+    do {
+        let second = first.clone();
+        std.panic.assert_eq(first.strong_count(), 2usize);
+        let third = second.clone();
+        std.panic.assert_eq(third.strong_count(), 3usize);
+        std.panic.assert_eq(unsafe { view.as_ptr() }.owner.*, owner);
+    }
+    std.panic.assert_eq(first.strong_count(), 1usize);
+    std.panic.assert_eq(unsafe { view.as_ptr() }.owner.*, owner);
 }

@@ -1,3 +1,4 @@
+use requirements.prove_case;
 {-
     Only the resolution package selects a trait implementation. A method
     probe records no durable state until the unique trait wins. The first
@@ -164,13 +165,44 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn delivery(*self, t: TypeRef) -> !ElabErr Vec<RuntimeDelivery> {
+        self.env_delivery(t.env)
+    }
+
+    fn env_delivery(*self, env: RuntimeEnvId) -> !ElabErr Vec<RuntimeDelivery> {
         var plans = Vec<RuntimeDelivery>.new();
-        for i in 0usize..fc.pool.env_len(t.env) {
-            let a = fc.pool.env_atom(t.env, i).unwrap();
+        for i in 0usize..fc.pool.env_len(env) {
+            let a = fc.pool.env_atom(env, i).unwrap();
             let source = a.delivery_source().ok_or(ElabErr.InvalidType)!;
             plans.push(RuntimeDelivery { target_hole: i.as(u16), source: source });
         }
         plans
+    }
+
+    -- Mirror resolution's witness order. A dependent trait argument can
+    -- supply a carrier even when the receiver is closed, and repeated
+    -- origins in the arguments and receiver occupy a single slot.
+    fn witness_delivery(
+        *self,
+        t: TypeRef,
+        iface: DeclId,
+        args: Slice<TypeRef>,
+    ) -> !ElabErr Vec<RuntimeDelivery> {
+        for i in 0usize..args.len() {
+            continue while not args[i].*.has_runtime_env();
+            let (_, env) =
+                fc
+                    .pool
+                    .canonicalize_open_key(
+                        iface,
+                        args,
+                        Slice<?TypeRef>.empty(),
+                        t,
+                        Slice<TypeRef>.empty(),
+                        .local = self.pt.*.pool_local,
+                    );
+            return self.env_delivery(env);
+        }
+        self.delivery(t)
     }
 
     fn trial_method(
@@ -184,11 +216,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let stage = requested.unwrap_or(self.phase());
         let pt = self.pt.*;
         let u = self.unit.*;
-        let plans = self.delivery(t)!;
+        let plans = self.witness_delivery(t, iface, arguments)!;
         let items = plans.as_slice();
-        var norm = requirements
-            .ElabNormalizer<
-                fc> {
+        var norm = requirements.ElabNormalizer<fc> {
             pt: pt,
             input: self.input.*,
             steps: u.budgets.steps.*,
@@ -196,7 +226,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             site: self.site.*,
             unit: u,
         }
-        let trial = u.probe(commit) do || -> #[emit_diag, comptime_side_effect] ?SelectOutcome {
+        let trial = u
+            .probe(commit) do || -> #[emit_diag, comptime_side_effect] &empty_view() ?SelectOutcome {
             select_trait_impl_with_normalizer(
                 pt,
                 t,
@@ -515,9 +546,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         t: TypeRef,
         name: SymId,
         staged: bool,
-        chosen: *Vec<TypeRef>,
         .skip_blanket: bool = false,
-    ) -> !ElabErr ?DeclId {
+    ) -> !ElabErr ?Tuple<DeclId, Vec<TypeRef>> {
+        var chosen = Vec<TypeRef>.new();
         var selected: ?DeclId = null;
         var concrete: ?DeclId = null;
         let candidates = self.trait_candidates(name);
@@ -533,7 +564,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let instances = self.method_instances(iface, t)!;
             for j in 0usize..instances.len() {
                 let args = instances.get_ref(j).unwrap().as_slice();
-                let record? = self.trial_method(t, iface, args, false, .requested = phase)! else { continue; }
+                let record? = self
+                    .trial_method(t, iface, args, false, .requested = phase)! else { continue; }
                 continue while skip_blanket and self.is_blanket_impl(record);
 
                 -- Two heads can produce one interface instance. Different
@@ -578,22 +610,22 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 concrete = record.trait_decl;
             }
         }
-        selected
+        let found? = selected else { return null; }
+        (found, chosen)
     }
 
     fn trait_member(
         *self,
         t: TypeRef,
         name: SymId,
-        chosen: *Vec<TypeRef>,
         .skip_blanket: bool = false,
-    ) -> !ElabErr ?DeclId {
+    ) -> !ElabErr ?Tuple<DeclId, Vec<TypeRef>> {
         if self.phase() == .comptime_phase {
-            if self.trait_layer(t, name, true, chosen, .skip_blanket = skip_blanket)! is iface? do {
+            if self.trait_layer(t, name, true, .skip_blanket = skip_blanket)! is iface? do {
                 return iface;
             }
         }
-        self.trait_layer(t, name, false, chosen, .skip_blanket = skip_blanket)
+        self.trait_layer(t, name, false, .skip_blanket = skip_blanket)
     }
 
     fn unique_dependent_trait(*self, t: TypeRef, name: SymId, chosen: *Vec<TypeRef>) -> !ElabErr ?DeclId {
@@ -629,7 +661,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let pool = fc.pool;
         var wrappers = Vec<RawTermTag>.new();
         var cur = sig.core;
-        while cur != TermId.ty_void and (pool.tag_of(cur) matches .pure_function or .comptime_function or .unsafe_function) {
+        while cur != TermId.ty_void
+            and (pool.tag_of(cur) matches .pure_function or .comptime_function or .unsafe_function) {
             wrappers.push(pool.tag_of(cur));
             cur = TermId.from_raw(pool.data_of(cur)).ok_or(ElabErr.InvalidCall)!;
         }
@@ -639,7 +672,13 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var idx = wrappers.len();
         while idx > 0usize {
             idx -= 1usize;
-            rewritten = pool.alloc_term(wrappers.get(idx).unwrap(), rewritten.raw_u32(), .local = self.pt.*.pool_local);
+            rewritten =
+                pool
+                    .alloc_term(
+                        wrappers.get(idx).unwrap(),
+                        rewritten.raw_u32(),
+                        .local = self.pt.*.pool_local,
+                    );
         }
         TypeRef.with_env(rewritten, sig.env)
     }
@@ -664,7 +703,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
         return error ElabErr.InvalidCall while member_comptime != (self.phase() == .comptime_phase);
 
-        var sig = self.instance_signature(self.signature(member)!, iface, t, owned_arguments.as_slice(), member)!;
+        var sig =
+            self.instance_signature(self.signature(member)!, iface, t, owned_arguments.as_slice(), member)!;
         if consume_positional {
             sig = self.lower_operator_signature(sig, member)!;
         }
@@ -726,9 +766,13 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         name: SymId,
         receiver: ?ExprId,
         iface: DeclId,
-        arguments: Slice<TypeRef>,
+        supplied: Slice<TypeRef>,
         .consume_positional: bool = false,
     ) -> !ElabErr Invocation {
+        -- A probe may grow the inference tables backing the supplied slice.
+        var saved = Vec<TypeRef>.with_capacity(supplied.len());
+        saved.extend_from_slice(supplied);
+        let arguments = saved.as_slice();
         let index = self.unit.*.body.body.witnesses_slice().len().as(u32);
         let slot = WitnessIdx.new(index).unwrap();
         let member = self.method_id(iface, name).ok_or(ElabErr.UnknownName)!;
@@ -753,15 +797,16 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if pending {
             let checked = self.trial_method(t, iface, arguments, false, .requested = phase)!;
             return error ElabErr.InvalidCall while checked.is_none();
-            return self.dependent_trait_invocation(
-                n,
-                iface,
-                t,
-                name,
-                receiver,
-                arguments,
-                .consume_positional = consume_positional,
-            );
+            return self
+                .dependent_trait_invocation(
+                    n,
+                    iface,
+                    t,
+                    name,
+                    receiver,
+                    arguments,
+                    .consume_positional = consume_positional,
+                );
         }
         let record? = self.trial_method(t, iface, arguments, true, .requested = phase)! else {
             return error ElabErr.InvalidCall;
@@ -790,6 +835,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         let original = self.signature(d)!;
         let inputs = self.witness_inputs(record)!;
+        if contract == d and owner != interface {
+            self.unit.*.body.body.witnesses_slice()[slot.index()].inherited.* = true;
+        }
         let subst = if contract == d { arguments } else { inputs.as_slice() }
         var sig = self.instance_signature(original, interface, t, subst, d)!;
         if consume_positional {
@@ -879,9 +927,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let unit = self.unit.*;
         let worker = self.pt.*;
         let phase = self.phase();
-        var norm = requirements
-            .ElabNormalizer<
-                fc> {
+        var norm = requirements.ElabNormalizer<fc> {
             pt: self.pt.*,
             input: self.input.*,
             steps: unit.budgets.steps.*,
@@ -891,8 +937,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
         let result =
             luna_resolution
-                .match_inherent_with_normalizer<
-                    .N = requirements.ElabNormalizer<fc>>(
+                .match_inherent_with_normalizer<.N = requirements.ElabNormalizer<fc>>(
                     worker,
                     t,
                     entry,
@@ -925,12 +970,16 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         t: TypeRef,
         entry: luna_fcu.ImplEntry,
         inputs: *Vec<TypeRef>,
-    ) -> !ElabErr void {
+    ) -> !ElabErr void where requires separated(inputs, self.unit.*.trial_state_view()) {
         return while self.frame_cases(t, entry, inputs)!;
         inputs.clear();
         let unit = self.unit.*;
-        let universal = requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
-            self.inherent_trial(t, entry, inputs)
+        let cases = requirements.by_cases<fc>(self.input.*, unit, 0u32)!;
+        let universal = cases.ref.prove_all()# {
+            prove_case(fact) =>
+                fact.begin<fc>(unit, self.input.*).check(unit) do || -> !ElabErr bool {
+                    self.inherent_trial(t, entry, inputs)
+                },
         }
         return error ElabErr.UnresolvedMandatoryObligation while not universal!;
     }
@@ -1006,16 +1055,6 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         let unit = self.unit.*;
-        var norm = requirements
-            .ElabNormalizer<
-                fc> {
-            pt: self.pt.*,
-            input: self.input.*,
-            steps: unit.budgets.steps.*,
-            caller: self.source_owner(),
-            site: self.site.*,
-            unit: unit,
-        }
         for k in 0usize..fc.mounted_image_count() + 1usize {
             let lane = luna_fcu.impl_source_lane(k);
             let group = fc.inherent_bucket_for(lane, t.core)! {
@@ -1035,10 +1074,17 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
                     continue while not self.mounted_member_visible(id, row);
                 }
+                var norm = requirements.ElabNormalizer<fc> {
+                    pt: self.pt.*,
+                    input: self.input.*,
+                    steps: unit.budgets.steps.*,
+                    caller: self.source_owner(),
+                    site: self.site.*,
+                    unit: unit,
+                }
                 let result =
                     luna_resolution
-                        .match_inherent_with_normalizer<
-                            .N = requirements.ElabNormalizer<fc>>(
+                        .match_inherent_with_normalizer<.N = requirements.ElabNormalizer<fc>>(
                             self.pt.*,
                             t,
                             entry,
@@ -1155,37 +1201,35 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         }
                         continue while not parametric or bound.len() != entry.params.as(usize);
 
+                        -- The impl binder order can differ from the order
+                        -- of arguments in its subject. Retain both identities
+                        -- until substitution supplies the receiver.
                         var inputs = Vec<TypeRef>.new();
                         for p in 0usize..entry.params.as(usize) {
-                            var sort = luna_pool.Sort.comptime_val;
-                            for b_idx in 0usize..bound.len() {
-                                let b = bound.get(b_idx).unwrap();
-                                let btag = fc.pool.tag_of(b);
-                                if btag == RawTermTag.bound or btag == RawTermTag.bound_large {
-                                    let (_, slot, _) = fc.pool.bound_parts(b);
-                                    if slot == p.as(u32) {
-                                        sort = fc.pool.sort(b);
-                                        break;
-                                    }
+                            for j in 0usize..bound.len() {
+                                let b = bound.get(j).unwrap();
+                                let (level, slot, code) = if fc.pool.tag_of(b) == RawTermTag.hole {
+                                    let packed = fc.pool.data_of(b);
+                                    (0u32, packed % 65_536u32, packed / 65_536u32)
+                                } else {
+                                    fc.pool.bound_parts(b)
                                 }
+                                continue while level != 0u32 or slot != p.as(u32) or code > 2u32;
+                                let projection = [tuple_decl.raw_u32(), t.core.raw_u32(), j.as(u32), code];
+                                let part =
+                                    fc
+                                        .pool
+                                        .intern(
+                                            RawTermTag.normal_argument,
+                                            0u32,
+                                            projection.as_slice(),
+                                            .local = self.pt.*.pool_local,
+                                        );
+                                inputs.push(self.component(t, part));
+                                break;
                             }
-                            let arg_term = sort match {
-                                .ty => TermId.ty_any,
-                                .comptime_val =>
-                                    fc.pool.alloc_term(
-                                        RawTermTag.rigid_value,
-                                        t.core.raw_u32(),
-                                        .local = self.pt.*.pool_local,
-                                    ),
-                                .runtime_val =>
-                                    fc.pool.alloc_term(
-                                        RawTermTag.rigid_runtime,
-                                        t.core.raw_u32(),
-                                        .local = self.pt.*.pool_local,
-                                    ),
-                            }
-                            inputs.push(ty(arg_term));
                         }
+                        continue while inputs.len() != entry.params.as(usize);
 
                         let precision = entry.precision;
                         continue while precision < depth.unwrap_or(0u32);
@@ -1275,7 +1319,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let replacement: ?TermId = if fc.pool.tag_of(first) == RawTermTag.pointer {
             let pointee = TermId.from_raw(fc.pool.data_of(first)).ok_or(ElabErr.InvalidType)!;
             if fc.pool.tag_of(pointee) == RawTermTag.normal_form_type {
-                fc.pool.alloc_term(RawTermTag.pointer, expected_self.raw_u32(), .local = self.pt.*.pool_local)
+                fc
+                    .pool
+                    .alloc_term(RawTermTag.pointer, expected_self.raw_u32(), .local = self.pt.*.pool_local)
             } else {
                 null
             }
@@ -1290,7 +1336,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             words.push(fc.pool.extra_word(fn_core, i).unwrap());
         }
         words.set(2usize, next_first.raw_u32());
-        let rebuilt = fc.pool.intern(RawTermTag.function, 0u32, words.as_slice(), .local = self.pt.*.pool_local);
+        let rebuilt =
+            fc.pool.intern(RawTermTag.function, 0u32, words.as_slice(), .local = self.pt.*.pool_local);
         TypeRef.with_env(infra_methods.wrap_signature(fc, specialized.core, rebuilt)!, specialized.env)
     }
 
@@ -1355,11 +1402,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     and not self.allow_open_defer.*
                     and self.quote_scope.*.is_none()
                     and (self.type_calls(receiver.core, 0u32, true)!).is_some()
-            {
-                self.reduce_type_call(receiver)!
-            } else {
-                receiver
-            }
+            { self.reduce_type_call(receiver)! } else { receiver }
             if fc.pool.sort(local.core) == .ty {
                 let key = n.name.ok_or(ElabErr.InvalidCall)!;
                 let issues_mark = self.issues.len();
@@ -1426,6 +1469,17 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 .constant(.type_value(value)) => value,
                 _ => ty(self.type_at(origin)!),
             }
+        } else if
+            self.unit.*.normalized_instance.*
+                and not self.checking_inline.*
+                and not self.allow_open_defer.*
+                and self.quote_scope.*.is_none()
+                and (self.type_calls(carrier.core, 0u32, true)!).is_some()
+        {
+            -- A selected family can produce a nominal whose arguments
+            -- include a closed call. Resolve it before recording the
+            -- concrete method receiver and its implementation inputs.
+            self.reduce_type_call(carrier)!
         } else {
             carrier
         }
@@ -1477,7 +1531,15 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let skip_blanket = qualified.is_none() and not static_call and self.pointee(t).is_some();
             if
                 self
-                    .method_at(n, t, name, receiver, qualified, arguments.as_slice(), .skip_blanket = skip_blanket)! is invocation? do
+                    .method_at(
+                        n,
+                        t,
+                        name,
+                        receiver,
+                        qualified,
+                        arguments.as_slice(),
+                        .skip_blanket = skip_blanket,
+                    )! is invocation? do
             {
                 return self.adapt_receiver(n, invocation, t);
             }
@@ -1530,7 +1592,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     and not t.has_runtime_env()
                     and (self.frame_dependent(t.core, 0u32)!)
             {
-                return self.dependent_trait_invocation(n, iface, t, name, receiver, owned_arguments.as_slice())!;
+                return self
+                    .dependent_trait_invocation(n, iface, t, name, receiver, owned_arguments.as_slice())!;
             }
             return error self
                 .missing_member(
@@ -1541,12 +1604,27 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     .iface = iface,
                 ) while self.method_id(iface, name).is_none();
             let phase = self.method_phase(iface, self.method_id(iface, name).unwrap())!;
-            if self.trial_method(t, iface, owned_arguments.as_slice(), false, .requested = phase)!.is_some() {
+            if
+                self
+                    .trial_method(t, iface, owned_arguments.as_slice(), false, .requested = phase)!
+                    .is_some()
+            {
                 return self.commit_method(n, t, name, receiver, iface, owned_arguments.as_slice())!;
             }
             if self.proven_concrete_type(t) is concrete? do {
-                if self.trial_method(concrete, iface, owned_arguments.as_slice(), false, .requested = phase)!.is_some() {
-                    var inv = self.commit_method(n, concrete, name, receiver, iface, owned_arguments.as_slice())!;
+                if
+                    self
+                        .trial_method(
+                            concrete,
+                            iface,
+                            owned_arguments.as_slice(),
+                            false,
+                            .requested = phase,
+                        )!
+                        .is_some()
+                {
+                    var inv =
+                        self.commit_method(n, concrete, name, receiver, iface, owned_arguments.as_slice())!;
                     inv.narrowed_receiver = concrete;
                     return inv;
                 }
@@ -1630,13 +1708,13 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
         }
 
-        var inferred = Vec<TypeRef>.new();
-        if self.trait_member(t, name, inferred.ref, .skip_blanket = skip_blanket)! is iface? do {
+        if self.trait_member(t, name, .skip_blanket = skip_blanket)! is found? do {
+            let (iface, inferred) = found;
             return self.commit_method(n, t, name, receiver, iface, inferred.as_slice())!;
         }
         if self.proven_concrete_type(t) is concrete? do {
-            inferred.clear();
-            if self.trait_member(concrete, name, inferred.ref, .skip_blanket = skip_blanket)! is iface? do {
+            if self.trait_member(concrete, name, .skip_blanket = skip_blanket)! is found? do {
+                let (iface, inferred) = found;
                 var inv = self.commit_method(n, concrete, name, receiver, iface, inferred.as_slice())!;
                 inv.narrowed_receiver = concrete;
                 return inv;
@@ -1644,7 +1722,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
         let probing = self.checking_inline.* and (receiver.is_none() or self.pointee(t).is_none());
         if probing and not t.has_runtime_env() and (self.frame_dependent(t.core, 0u32)!) {
-            inferred.clear();
+            var inferred = Vec<TypeRef>.new();
             if self.unique_dependent_trait(t, name, inferred.ref)! is iface? do {
                 return self.dependent_trait_invocation(n, iface, t, name, receiver, inferred.as_slice())!;
             }
@@ -1705,9 +1783,10 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
         }
         let narrowed = resolved != subject;
-        if fc.pool.tag_of(first.core) == RawTermTag.pointer
-            and fc.pool.data_of(first.core) == expected.raw_u32()
-            and first.env == resolved.env
+        if
+            fc.pool.tag_of(first.core) == RawTermTag.pointer
+                and fc.pool.data_of(first.core) == expected.raw_u32()
+                and first.env == resolved.env
         {
             let target = self.pointer_to(subject);
             let adapted = if actual == subject {
@@ -1855,10 +1934,12 @@ test ordinary_trait_exposes_its_comptime_function_without_a_second_impl {
         "impl Describe for Val { pure comptime fn code() -> u8 { 42u8 } } ";
     var code = 0u16;
     let source =
-        std.fmt.format(
-            "{}fn run() -> u8 {{ const answer = comptime {{ Val.as(Describe).code() }} answer }}",
-            defs,
-        );
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u8 {{ const answer = comptime {{ Val.as(Describe).code() }} answer }}",
+                defs,
+            );
     let _ = expr_tests.program(source.as_str(), code.ref).unwrap();
     let invalid =
         "trait Describe { fn code() -> u8; } struct Val {} "
@@ -1877,11 +1958,13 @@ test inherent_constraints_normalize_nested_closed_arguments {
     let valid = std.fmt.format("{}fn run() -> usize {{ Packet<width()>.size() }}", defs);
     let _ = expr_tests.program(valid.as_str(), code.ref).unwrap();
     let invalid =
-        std.fmt.format(
-            "{}pure comptime fn other() -> usize {{ 8usize }} "
-            "fn run() -> usize {{ Packet<other()>.size() }}",
-            defs,
-        );
+        std
+            .fmt
+            .format(
+                "{}pure comptime fn other() -> usize {{ 8usize }} "
+                "fn run() -> usize {{ Packet<other()>.size() }}",
+                defs,
+            );
     std.panic.assert(expr_tests.program(invalid.as_str(), code.ref).is_err());
 }
 
@@ -2217,6 +2300,44 @@ test inline_type_equality_narrows_inherent_methods_fields_and_optional_patterns 
         "fn bad(value: *F) -> u32 where F :- Copy { value.*.to_linear() }";
     std.panic.assert(expr_tests.program(unguarded, code.ref, .builtin_protocols = true).is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
+}
+
+test direct_type_applications_refine_only_matching_inline_branches {
+    let head =
+        "struct Delta { amount: i32, } "
+        "pure comptime fn Project(T: Type) -> Type { T } "
+        "fn read(p: *Project(T)) -> i32 where T { ";
+    let direct =
+        std
+            .fmt
+            .format(
+                "{}inline if Project(T) == Delta {{ p.amount.* }} else {{ 0i32 }} }}",
+                head,
+            );
+    let reverse =
+        std
+            .fmt
+            .format(
+                "{}inline if Delta != Project(T) {{ 0i32 }} else {{ p.amount.* }} }}",
+                head,
+            );
+    var code = 0u16;
+    let _ = expr_tests.program(direct.as_str(), code.ref)! {
+        err => std.panic.panic("direct type application failed {} {}", code, err'tag_name),
+    }
+    let _ = expr_tests.program(reverse.as_str(), code.ref)! {
+        err => std.panic.panic("reverse type application failed {} {}", code, err'tag_name),
+    }
+    let leak =
+        std
+            .fmt
+            .format(
+                "{}inline if Project(T) == Delta {{ let _ = p.amount.*; }} p.amount.* }}",
+                head,
+            );
+    code = 0u16;
+    std.panic.assert(expr_tests.program(leak.as_str(), code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
 }
 
 test inline_type_equality_narrows_trait_methods_and_open_trait_test_defers {
@@ -2621,25 +2742,38 @@ test frame_projection_inherent_constraints_check_all_immutable_alternatives {
         "    pub fn get() -> usize { N } "
         "} ";
     var code = 0u16;
-    let ok = std.fmt.format(
-        "{}fn run(comptime x: bool) -> usize {{ const k = if x {{ 3usize }} else {{ 7usize }} Width<k>.get() }}",
-        defs,
-    );
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn run(comptime x: bool) -> usize {{ const k = if x {{ 3usize }} else {{ 7usize }} Width<k>.get() }}",
+                defs,
+            );
     let _ = expr_tests.program(ok.as_str(), code.ref)! {
         e => std.panic.panic("frame-dependent constraint failed {} {}", code, e'tag_name),
     }
     std.panic.assert_eq(code, 0u16);
-    let branch = std.fmt.format(
-        "{}fn run(comptime x: bool) -> usize {{ inline if x {{ 0usize }} else {{ const k = 7usize; Width<k>.get() }} }}",
-        defs,
-    );
+    let branch =
+        std
+            .fmt
+            .format(
+                "{}fn run(comptime x: bool) -> usize {{ inline if x {{ 0usize }} else {{ const k = 7usize; Width<k>.get() }} }}",
+                defs,
+            );
     let _ = expr_tests.program(branch.as_str(), code.ref)! {
         e => std.panic.panic("inline frame constraint failed {} {}", code, e'tag_name),
     }
     std.panic.assert_eq(code, 0u16);
-    let bad = std.fmt.format(
-        "{}fn run(comptime x: bool) -> usize {{ const k = if x {{ 3usize }} else {{ 6usize }} Width<k>.get() }}",
-        defs,
-    );
-    std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.UnresolvedMandatoryObligation);
+    let bad =
+        std
+            .fmt
+            .format(
+                "{}fn run(comptime x: bool) -> usize {{ const k = if x {{ 3usize }} else {{ 6usize }} Width<k>.get() }}",
+                defs,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.UnresolvedMandatoryObligation,
+        );
 }

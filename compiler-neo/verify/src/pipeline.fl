@@ -167,7 +167,7 @@ fn encoded_facts(
         if item.action == .returned == reach {
             if members is projections? do {
                 if item.place.projection is member? do {
-                    if item.action matches .read or .write or .kill or .separated {
+                    if item.action matches .read or .write or .kill or .separated or .connect {
                         let index = ((out.len() - start) / Fact.WIDTH).as(u32);
                         projections.push(index);
                         projections.push(member.raw_u32());
@@ -217,7 +217,12 @@ fn body_has_effect_or_ptr_capture(body: *BodyIr) -> Tuple<bool, bool> {
     (has_effect_request, has_ptr_addr)
 }
 
-fn callee_captures_params(fc: *Fcu, body: *BodyIr, words: *Vec<u32>, .oracle: ?*Oracle = null) {
+fn callee_captures_params(
+    fc: *Fcu,
+    body: *BodyIr,
+    words: *Vec<u32>,
+    .oracle: ?*Oracle = null,
+) -> !VerifyErr void {
     let locals = body.locals_slice();
     var param_ordinals = Vec<?usize>.with_capacity(locals.len());
     var next_ord = 0usize;
@@ -234,9 +239,7 @@ fn callee_captures_params(fc: *Fcu, body: *BodyIr, words: *Vec<u32>, .oracle: ?*
         let op = body.ops_slice()[i].*;
         continue while not (op matches .call or .call_simple or .call_trait_witness);
         let id = ExprId.new(i.as(u32)).unwrap();
-        let site_opt = calls.Call.read(body, id)! {
-            _ => continue,
-        }
+        let site_opt = calls.Call.read(body, id)!;
         let site? = site_opt else { continue; }
         let callee_opt: ?DeclId = if site.callee is d? do {
             d
@@ -253,19 +256,19 @@ fn callee_captures_params(fc: *Fcu, body: *BodyIr, words: *Vec<u32>, .oracle: ?*
             let saved = oracle.unwrap().source().table.get_ref(idx).unwrap().captured_params.as_slice();
             cert_words.extend_from_slice(saved);
         } else {
+            -- Unpublished callees have no certificate. A failed read of
+            -- published evidence must invalidate the entire caller draft.
             let cert = fc.certificate(callee)! {
-                _ => continue,
+                _ => return error VerifyErr.CfgMalformed,
             }
             let value? = cert else { continue; }
-            let cw? = value.summary.words(value.words.as_slice(), 2usize) else { continue; }
+            let cw = value.summary.words(value.words.as_slice(), 2usize).ok_or(VerifyErr.CfgMalformed)!;
             cert_words.extend_from_slice(cw);
         }
         for a in 0usize..site.count() {
             continue while a >= cert_words.len();
             continue while builtin.math.bit_and(cert_words.get(a).unwrap(), 12u32) == 0u32;
-            let arg_id = site.argument(body, a)! {
-                _ => continue,
-            }
+            let arg_id = site.argument(body, a)!;
             let av = luna_body_ir.BodyExprView<.body = body> { id: arg_id }
             var target_ord: ?usize = null;
             if av is .local_read(local) do {
@@ -294,7 +297,7 @@ fn params(
     unknown_escape: bool,
     .fc: ?*Fcu = null,
     .oracle: ?*Oracle = null,
-) -> Vec<u32> {
+) -> !VerifyErr Vec<u32> {
     var words = Vec<u32>.new();
     let locals = body.locals_slice();
     for i in 0usize..locals.len() {
@@ -327,7 +330,7 @@ fn params(
     }
     if not unknown_escape {
         if fc is unit? do {
-            callee_captures_params(unit, body, words.ref, .oracle = oracle);
+            callee_captures_params(unit, body, words.ref, .oracle = oracle)!;
         }
     }
     words
@@ -376,7 +379,7 @@ fn publish(
     header.reachability = encoded_facts(words.ref, facts, true)!;
 
     let unknown_escape = f.has_dynamic_call or f.conservative_fallback or effectful or has_ptr_addr;
-    var parameters = params(body, facts, unknown_escape, .fc = fc, .oracle = oracle);
+    var parameters = params(body, facts, unknown_escape, .fc = fc, .oracle = oracle)!;
     for i in 0usize..result.required_callbacks.len() {
         let required = result.required_callbacks.get(i).unwrap();
         let ordinal = required.ordinal.as(usize);
@@ -452,20 +455,19 @@ where
     }
     var oracle = Oracle {}
     let ptc: ?*luna_resolution.PtcSolver = if assumptions is scope? do { scope.ptc } else { null }
-    let solved =
-        solve(
-            fc,
-            body,
-            proof.ref,
-            oracle.ref,
-            false,
-            .ptc = ptc,
-            .runtime = runtime,
-            .actuals = actuals,
-            .hir = volatile_attrs.HirLookup.single(hir),
-        )! {
-            e => return error diagnostic(fc, body, e, hir, .owner = owner, .sig = proof.ref.sig)#,
-        }
+    let solved = solve(
+        fc,
+        body,
+        proof.ref,
+        oracle.ref,
+        false,
+        .ptc = ptc,
+        .runtime = runtime,
+        .actuals = actuals,
+        .hir = volatile_attrs.HirLookup.single(hir),
+    )! {
+        e => return error diagnostic(fc, body, e, hir, .owner = owner, .sig = proof.ref.sig)#,
+    }
     publish(fc, body, proof.ref, solved.ref)! {
         e => return error diagnostic(fc, body, e, hir, .owner = owner)#,
     }
@@ -492,7 +494,14 @@ struct DropEmptyView {
 
 derive Clone, Copy, Eq for DropEmptyView;
 
+struct SelectedEffect {
+    site: ExprId,
+    projection: Fact,
+    effects: Vec<Fact>,
+}
+
 struct EmptyViews {
+    selected: Vec<SelectedEffect> = Vec<SelectedEffect>.new(),
     sites: Vec<ExprId> = Vec<ExprId>.new(),
     receivers: Vec<places.Place> = Vec<places.Place>.new(),
     members: Vec<DeclId> = Vec<DeclId>.new(),
@@ -501,6 +510,28 @@ struct EmptyViews {
 }
 
 impl EmptyViews {
+    -- A selection belongs to one call, member and formal path. Replacing a
+    -- projection leaves every unrelated fact in the callee contract intact.
+    fn apply_selected(*self, site: ExprId, draft: *oracle.Draft) -> !VerifyErr void {
+        return while self.selected.is_empty();
+        let count = draft.facts.len();
+        for i in 0usize..count {
+            let fact = draft.facts.get(i).unwrap();
+            continue while fact.action != .trait_effect;
+            for j in 0usize..self.selected.len() {
+                let item = self.selected.get_ref(j).unwrap();
+                continue while item.site.* != site or item.projection.* != fact;
+                return error VerifyErr
+                    .MemoryBudgetExceeded(site) while draft.facts.len() + item.effects.len() > 65536usize;
+                draft.facts.set(i, item.effects.get(0usize).unwrap());
+                for k in 1usize..item.effects.len() {
+                    draft.facts.push(item.effects.get(k).unwrap());
+                }
+                break;
+            }
+        }
+    }
+
     fn add(*self, site: ExprId, place: places.Place, member: DeclId) {
         return while self.includes(site, place, member);
         self.receivers.push(place);
@@ -509,7 +540,6 @@ impl EmptyViews {
     }
 
     fn includes(*self, site: ExprId, place: places.Place, member: DeclId) -> bool {
-        return false while place.depth != 0u32;
         for i in 0usize..self.sites.len() {
             return true while self.sites.get(i) == site
                 and self.receivers.get(i) == place
@@ -820,7 +850,12 @@ fn trait_method_is_read_only(
     for i in 0usize..draft.facts.len() {
         let f = draft.facts.get(i).unwrap();
         continue while f.action
-            matches .sub_view or .separated or .capability or .returned or .read or .empty;
+            matches .sub_view
+            or .separated
+            or .capability
+            or .returned
+            or .read
+            or .empty;
         if f.action == .trait_effect {
             let te_member? = DeclId.new(f.target.ordinal) else { return false; }
             return false while not trait_owns_member(fc, trait_decl, te_member);
@@ -894,9 +929,33 @@ fn empty_override(
     let paths_opt = fc.forwarded_views(candidate)! {
         _ => return error VerifyErr.CfgMalformed,
     }
-    let paths? = paths_opt else { return false; }
-    let selected? = signatures.selected_projections(fc, paths.as_slice())! else { return false; }
-    selected.is_empty()
+    if paths_opt is paths? do {
+        let selected? = signatures.selected_projections(fc, paths.as_slice())! else { return false; }
+        return selected.is_empty();
+    }
+
+    -- A carried view can denote no storage once its receiver is closed.
+    -- Only the loaded value qualifies. An address into the same field
+    -- still carries the receiver even if the field contains a scalar.
+    return false while not signatures.types_closed_for_view(fc.pool, subject);
+    let words_opt = fc.contract_words(candidate)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    let words? = words_opt else { return false; }
+    return error VerifyErr.CfgMalformed while words.len() % Fact.WIDTH != 0usize;
+    let pointer = fc.pool.alloc_term(luna_pool.RawTermTag.pointer, subject.core.raw_u32());
+    let receiver = luna_pool.TypeRef.with_env(pointer, subject.env);
+    var found = false;
+    for j in 0usize..words.len() / Fact.WIDTH {
+        let f = Fact.decode(words.as_slice(), j * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
+        continue while f.action != .returned;
+        let p = f.place;
+        return false while p.root != .param or p.ordinal != 0u32 or not p.carried;
+        let value? = signatures.project_place_type(fc, receiver, p) else { return false; }
+        return false while not element_origins.dependency_free(fc, value);
+        found = true;
+    }
+    found
 }
 
 -- A generic return qualifier names a particular trait view. After re-elaboration
@@ -993,7 +1052,12 @@ fn draft_trait_effect_members(fc: *Fcu, trait_decl: DeclId, draft: *oracle.Draft
     for k in 0usize..draft.facts.len() {
         let f = draft.facts.get(k).unwrap();
         continue while f.action
-            matches .sub_view or .separated or .capability or .returned or .read or .empty;
+            matches .sub_view
+            or .separated
+            or .capability
+            or .returned
+            or .read
+            or .empty;
         if f.action == .trait_effect {
             let te_member? = DeclId.new(f.target.ordinal) else { return null; }
             return null while not trait_owns_member(fc, trait_decl, te_member);
@@ -1054,7 +1118,11 @@ fn default_trait_site_is_read_only(
     let default_callee? = site.callee else { return false; }
     return false while not trait_owns_member(fc, record.trait_decl, default_callee);
     let default_draft = oracle.Draft.from_declaration(fc, default_callee)!;
-    let needed? = draft_trait_effect_members(fc, record.trait_decl, default_draft.ref) else {
+    let needed? = draft_trait_effect_members(
+        fc,
+        record.trait_decl,
+        default_draft.ref,
+    ) else {
         return false;
     }
     let impl_meta = fc.metadata(impl_decl)! {
@@ -1071,7 +1139,11 @@ fn default_trait_site_is_read_only(
         }
         let req? = conformance.member_for(fc, impl_decl, record.trait_decl, sibling)! else { continue; }
         let req_draft = oracle.Draft.from_declaration(fc, req)!;
-        let req_members? = draft_trait_effect_members(fc, record.trait_decl, req_draft.ref) else {
+        let req_members? = draft_trait_effect_members(
+            fc,
+            record.trait_decl,
+            req_draft.ref,
+        ) else {
             continue;
         }
         var overlaps = false;
@@ -1284,7 +1356,9 @@ fn atom_subject(fc: *Fcu, body: *BodyIr, atom: luna_pool.RuntimeAtom) -> !Verify
         .global_addr or .global_val => global_subject(fc, atom.payload_a, atom.kind == .global_addr),
         .field_proj => {
             let meta? = body.locals_slice().get(atom.payload_a.as(usize)) else { return null; }
-            let field? = luna_resolution.projected_field_type(fc, meta.ty, atom.payload_b) else { return null; }
+            let field? = luna_resolution.projected_field_type(fc, meta.ty, atom.payload_b) else {
+                return null;
+            }
             pointer_subject(fc, field.core)
         },
         .local_slot => {
@@ -1331,9 +1405,12 @@ fn delivery_subject(
             let meta? = body.locals_slice().get(i.as(usize)) else { return null; }
             luna_pool.TypeRef.pure_core(meta.ty.core)
         },
-        .from_local_field { local, field } => atom_subject(
-            fc, body, luna_pool.RuntimeAtom { kind: .field_proj, payload_a: local, payload_b: field },
-        ),
+        .from_local_field { local, field } =>
+            atom_subject(
+                fc,
+                body,
+                luna_pool.RuntimeAtom { kind: .field_proj, payload_a: local, payload_b: field },
+            ),
         .from_local_value(i) => {
             let meta? = body.locals_slice().get(i.as(usize)) else { return null; }
             pointer_subject(fc, meta.ty.core)
@@ -1414,7 +1491,11 @@ fn site_receiver_subject(
             return null while slot >= site.count();
             let actual = site.argument(body, slot)!;
             let ty? = body.ty_of(actual) else { return null; }
-            pointer_subject(fc, ty.core)
+            if place.depth == 0u32 {
+                return pointer_subject(fc, ty.core);
+            }
+            let receiver? = signatures.project_place_type(fc, ty, place) else { return null; }
+            signatures.pointer_subject_ref(fc, receiver)
         },
         _ => null,
     }
@@ -1431,7 +1512,8 @@ fn check_empty_view_fact(
     iface: DeclId,
     out: *EmptyViews,
 ) -> !VerifyErr void where quote fc: *Fcu {
-    return while not (fact.action matches .read or .write or .kill) or fact.place.depth != 0u32;
+    return while not (fact.action matches .read or .write or .kill or .connect);
+    return while fact.place.depth != 0u32 and fact.place.root != .param;
     var receiver = fact.place;
     receiver.projection = member;
     return while out.includes(id, receiver, member);
@@ -1502,6 +1584,57 @@ fn select_private_empty_views(
     true
 }
 
+-- A concrete argument can close another trait's delegated effect even
+-- when the call itself uses a different witness. Select the implementation
+-- for that exact argument. Opaque and multi-input effects stay symbolic.
+fn select_effect(
+    pt: *PerThread<fc>,
+    body: *BodyIr,
+    overlay: *ImplOverlay,
+    id: ExprId,
+    site: calls.Call,
+    fact: Fact,
+    out: *EmptyViews,
+) -> !VerifyErr void where quote fc: *Fcu {
+    return while not oracle.complete_projection(fc, fact)
+        or fact.place.carried
+        or fact.place.projection.is_some();
+    let member? = DeclId.new(fact.target.ordinal) else { return; }
+    let iface? = owning_trait(fc, member) else { return; }
+    let subject? = site_receiver_subject(fc, body, site, fact.place)! else { return; }
+    return while not signatures.types_closed_for_view(fc.pool, subject);
+    let concrete? = view_override(pt, overlay, subject, iface, member)! else { return; }
+    return while not oracle.is_spec_decl(fc, concrete);
+    let contract = fc.contract_words(concrete)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    let words? = contract else { return; }
+    let projections = fc.effect_views(concrete)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    var draft = oracle.Draft.seed();
+    if projections is list? do {
+        draft.decode(words.as_slice(), .spec_projection = true, .views = list.ref)!;
+    } else {
+        draft.decode(words.as_slice(), .spec_projection = true)!;
+    }
+    return while draft.facts.is_empty();
+    var ready = Vec<Fact>.new();
+    for i in 0usize..draft.facts.len() {
+        let item = draft.facts.get(i).unwrap();
+        return while not (item.action matches .read or .write or .kill or .move or .system_event or .empty);
+        var p = item.place;
+        if p.root == .param {
+            return while p.ordinal != 0u32 or p.carried;
+            p = p.rebase(fact.place, id)!;
+        } else {
+            return while p.private_storage() or (p.root matches .env_param or .impl_quote);
+        }
+        ready.push(Fact { action: item.action, place: p, target: item.target });
+    }
+    out.selected.push(SelectedEffect { site: id, projection: fact, effects: ready });
+}
+
 fn select_empty_views(
     pt: *PerThread<fc>,
     body: *BodyIr,
@@ -1547,6 +1680,10 @@ fn select_empty_views(
             let draft = oracle.Draft.from_declaration(fc, callee)!;
             for j in 0usize..draft.facts.len() {
                 let fact = draft.facts.get(j).unwrap();
+                if fact.action == .trait_effect {
+                    select_effect(pt, body, overlay, id, site, fact, result.ref)!;
+                    continue;
+                }
                 let member? = fact.place.projection else { continue; }
                 let iface? = owning_trait(fc, member) else { continue; }
                 check_empty_view_fact(pt, body, overlay, id, site, fact, member, iface, result.ref)!;
@@ -1643,4 +1780,20 @@ fn select_drop_empty_views(
             }
         }
     }
+}
+
+test empty_effect_view_keeps_the_projected_receiver {
+    let parent = Place { root: .param, ordinal: 0u32 }
+    let member = DeclId.new(13u32).unwrap();
+    let call = ExprId.new(0u32).unwrap();
+    var left = parent.project(1u32, call).unwrap();
+    left.projection = member;
+    var right = parent.project(2u32, call).unwrap();
+    right.projection = member;
+    var views = EmptyViews {}
+    views.add(call, left, member);
+    std.panic.assert(views.includes(call, left, member));
+    std.panic.assert(not views.includes(call, right, member));
+    std.panic.assert(not views.includes(call, parent, member));
+    std.panic.assert(not views.includes(ExprId.new(1u32).unwrap(), left, member));
 }

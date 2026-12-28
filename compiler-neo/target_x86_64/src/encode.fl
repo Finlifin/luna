@@ -61,6 +61,8 @@ where
 {
     bytes: Vec<u8, .A = A, .allocator = allocator>,
     fixups: FixupTable<.A = A, .allocator = allocator>,
+    -- A dynamic frame stores its incoming stack reference at FP + 16.
+    realigned_frame: bool = false,
 
     -- Keep the tuning choice unchanged when branch relaxation rebuilds
     -- the byte stream and recomputes each alignment gap.
@@ -141,15 +143,16 @@ where
     where
         outcomes
             self
-                .emit_view_outcomes(
-                    alloc,
-                    union_view(
-                        self.bytes.sub_view(0usize, self.bytes.length()),
-                        self.fixups.entries_view(),
-                    ),
+            .emit_view_outcomes(
+                alloc,
+                union_view(
+                    self.bytes.sub_view(0usize, self.bytes.length()),
+                    self.fixups.entries_view(),
                 ),
+            ),
     {
         self.fixed_frame_depth.* = 0i32;
+        self.realigned_frame.* = false;
         self.bytes.clear();
         self.fixups.clear();
     }

@@ -157,7 +157,14 @@ where
     }
 
     -- ARMv8.0 Exclusive Store (`STXR` / `STLXR`): status written into `rs` (0=success, 1=retry)
-    pub fn try_stxr(*self, sz: AtomicSize, release: bool, rs: Gpr64, rt: GprOrZr, rn: GprOrSp) -> !AllocErr void
+    pub fn try_stxr(
+        *self,
+        sz: AtomicSize,
+        release: bool,
+        rs: Gpr64,
+        rt: GprOrZr,
+        rn: GprOrSp,
+    ) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -289,7 +296,10 @@ where
     }
 
     -- High-level weak-memory-ordering compliant atomic sequences (ARMv8.0 LL/SC & ARMv8.1 LSE).
-    pub fn try_atomic_load(*self, sz: AtomicSize, order: AtomicOrder, rt: Gpr64, rn: GprOrSp) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_atomic_load(*self, sz: AtomicSize, order: AtomicOrder, rt: Gpr64, rn: GprOrSp) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -305,7 +315,10 @@ where
         }
     }
 
-    pub fn try_atomic_store(*self, sz: AtomicSize, order: AtomicOrder, rt: GprOrZr, rn: GprOrSp) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_atomic_store(*self, sz: AtomicSize, order: AtomicOrder, rt: GprOrZr, rn: GprOrSp) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {

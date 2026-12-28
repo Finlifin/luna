@@ -78,16 +78,15 @@ impl BuildInputs {
 
         let names = [features.raw_u32(), u32.MAX, 1u32, self.feature_record.raw_u32()];
         let flags = pool.intern(RawTermTag.val_nominal, 0u32, names.as_slice());
-        let data =
-            [
-                signature.raw_u32(),
-                u32.MAX,
-                4u32,
-                arch.raw_u32(),
-                os.raw_u32(),
-                width.raw_u32(),
-                flags.raw_u32(),
-            ];
+        let data = [
+            signature.raw_u32(),
+            u32.MAX,
+            4u32,
+            arch.raw_u32(),
+            os.raw_u32(),
+            width.raw_u32(),
+            flags.raw_u32(),
+        ];
         pool.intern(RawTermTag.val_nominal, 0u32, data.as_slice())
     }
 }

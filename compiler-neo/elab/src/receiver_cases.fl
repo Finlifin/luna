@@ -93,33 +93,43 @@ fn alternatives(
     true
 }
 
-fn table(b: *Binder, args: Slice<TypeRef>) -> ?Vec<Entry> {
-    let body = infra_impls.pure_expression(b, args, 0usize).ok()?;
+fn table(b: *Binder, receiver: TermId) -> ?Vec<Entry> {
+    let args = [TypeRef.pure_core(receiver)];
+    let body =
+        infra_impls
+            .pure_expression(b, infra_impls.argument_sorts(b.fc.*.pool, args.as_slice()), 0usize)
+            .ok()?;
     return null while kind(b, body) != .when_expr;
-    let h = b.input.hir.*;
     let owner = b.owner.node.*;
     var formal: ?SymId = null;
-    for i in 0usize..h.node(owner)?.children.len_usize() {
-        let key = h.child(owner, i)?;
-        let p = h.node(key)?;
+    for i in 0usize..b.input.hir.*.node(owner)?.children.len_usize() {
+        let key = b.input.hir.*.child(owner, i)?;
+        let p = b.input.hir.*.node(key)?;
         continue while not (p.element matches .clause(.parameter));
         return null while b.parameter(key).ok() != TermId.ty_type;
         formal = p.name;
     }
 
     let name = formal?;
-    let count = h.node(body)?.children.len_usize();
+    let count = b.input.hir.*.node(body)?.children.len_usize();
     var entries = Vec<Entry>.new();
     for i in 0usize..count {
-        let arm = h.child(body, i)?;
-        let arity = h.node(arm)?.children.len_usize();
+        let arm = b.input.hir.*.child(body, i)?;
+        let arity = b.input.hir.*.node(arm)?.children.len_usize();
         if arity == 1usize {
             return null while i + 1usize != count;
             return entries;
         }
         return null while arity != 2usize;
-        let value = literal(b, h.child(arm, 1usize)?)?;
-        return null while not alternatives(b, h.child(arm, 0usize)?, name, value, entries.ref, 0u32);
+        let value = literal(b, b.input.hir.*.child(arm, 1usize)?)?;
+        return null while not alternatives(
+            b,
+            b.input.hir.*.child(arm, 0usize)?,
+            name,
+            value,
+            entries.ref,
+            0u32,
+        );
     }
     null
 }
@@ -186,8 +196,7 @@ fn routes(
     }
 
     var def = b.ref.nested(callee?).ok()?;
-    let args = [TypeRef.pure_core(receiver)];
-    let inputs = table(def.ref, args.as_slice())?;
+    let inputs = table(def.ref, receiver)?;
 
     var covered = excluded.contains(receiver);
     var routes = Vec<Route>.new();
@@ -219,27 +228,29 @@ fn routes(
     routes
 }
 
-fn probe(
-    state: *Expressions<fc, OwnerPhase>,
-    routes: *Vec<Route>,
-    arm: usize,
-    item: HirNodeId,
-    want: ?TypeRef,
-) -> !ElabErr ?ExprId where quote fc: *Fcu, OwnerPhase: Type {
-    return null while want.is_none();
-    var result: ?ExprId = null;
-    state.unit.*.budgets.spend(routes.len().as(u64))!;
-    for i in 0usize..routes.len() {
-        let route = routes.get(i).unwrap();
-        continue while route.arm != arm;
-        state.unit.*.budgets.spend(1u64)!;
-        let observed = infra_contracts.check_receiver_branch(state, route.subject, item, want)!;
-        if result is prior? do {
-            return error ElabErr.TypeMismatch while state.value_type(observed) != state.value_type(prior);
+impl:probe_receiver_cases_ops Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn probe_receiver_cases(
+        *self,
+        routes: *Vec<Route>,
+        arm: usize,
+        item: HirNodeId,
+        want: ?TypeRef,
+    ) -> !ElabErr ?ExprId {
+        return null while want.is_none();
+        var result: ?ExprId = null;
+        self.unit.*.budgets.spend(routes.len().as(u64))!;
+        for i in 0usize..routes.len() {
+            let route = routes.get(i).unwrap();
+            continue while route.arm != arm;
+            self.unit.*.budgets.spend(1u64)!;
+            let observed = infra_contracts.check_receiver_branch(self, route.subject, item, want)!;
+            if result is prior? do {
+                return error ElabErr.TypeMismatch while self.value_type(observed) != self.value_type(prior);
+            }
+            result = observed;
         }
-        result = observed;
+        result
     }
-    result
 }
 
 test receiver_classifier_checks_every_explicit_case_and_the_last_arm {

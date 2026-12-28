@@ -15,8 +15,12 @@ enum Outcome {
 fn parse(tree: *Tree, args: *Vec<String>) -> !AllocErr Outcome {
     return .help(0usize) while args.len() <= 1usize;
     var argv = ArgvList.new();
-    for i in 1usize..args.len() { argv.ref.push(args[i].as_str())!; }
-    let result = tree.parse(argv.ref)! { _ => return .invalid, }
+    for i in 1usize..args.len() {
+        argv.ref.push(args[i].as_str())!;
+    }
+    let result = tree.parse(argv.ref)! {
+        _ => return .invalid,
+    }
     result match {
         .help(id) => .help(id),
         .version => .version,

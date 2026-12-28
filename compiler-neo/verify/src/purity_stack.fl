@@ -122,6 +122,9 @@ fn non_sync_memory_intrinsic(code: ?u32, count: usize) -> bool {
         or .mem_borrow_str
         or .mem_raw_read
         or .mem_ptr_read
+        or .simd_load_aligned
+        or .simd_load_unaligned
+        or .simd_masked_load
         or .mem_read_unaligned
         or .mem_compare_bytes
         or .mem_zeroed
@@ -252,7 +255,8 @@ fn controls(body: *BodyIr, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior
                     -- Memory analysis has recorded the read and checked its shape.
                     -- The unsafe context obligation is independent of purity.
                     .call(.intrinsic { checked_op, ... })
-                        if checked_op == luna_body_ir.IntrinsicOperation.mem_representation_byte.code() => {
+                        if checked_op
+                            == luna_body_ir.IntrinsicOperation.mem_representation_byte.code() => {
                         flags.no_trap_or_unwind = false;
                     },
 
@@ -505,11 +509,39 @@ pub fn safe_intrinsic_binding(code: ?u32, variant: u32, inputs: usize) -> bool {
 
 -- A compiler-supplied meta operation has no runtime ABI. Never authorize
 -- it via safe_intrinsic_binding, which is also used by the IIR verifier.
-fn staged_binding(sig: *Signature, code: ?u32, variant: u32, inputs: usize) -> bool {
-    return false while not sig.comptime_phase.* or variant != 0u32;
+fn staged_binding(
+    sig: *Signature,
+    body: *BodyIr,
+    graph: *Cfg,
+    site: ExprId,
+    code: ?u32,
+    variant: u32,
+    inputs: usize,
+) -> bool {
+    return false while variant != 0u32;
     let raw? = code else { return false; }
     let op? = luna_body_ir.IntrinsicOperation.from_code(raw) else { return false; }
-    op.permits_meta_call(inputs, sig.pure_call.*)
+    return false while not op.permits_meta_call(inputs, sig.pure_call.*);
+    return true while sig.comptime_phase.*;
+
+    -- A runtime declaration can carry a checked, open comptime
+    -- initializer. Its meta operations run during specialization.
+    -- A closure inside the initializer has its own lexical phase.
+    var child = site;
+    for _ in 0usize..body.expr_count() {
+        let parent? = graph.parent(child) else { return false; }
+        let view = BodyExprView<.body = body> { id: parent }
+        return false while body.op_of(parent) == RawOp.closure;
+        if view is .residual(value) do {
+            return value == child;
+        }
+        if view is .local_write(.bind { local, value }) do {
+            let slot? = body.locals_slice().get(local.index()) else { return false; }
+            return true while value == child and slot.is_comptime and not slot.is_mutable;
+        }
+        child = parent;
+    }
+    false
 }
 
 -- Raw intrinsic calls and unsafe callees require lexical authorization.
@@ -517,7 +549,12 @@ fn staged_binding(sig: *Signature, code: ?u32, variant: u32, inputs: usize) -> b
 fn safety(fc: *Fcu, body: *BodyIr, graph: *Cfg, sig: *Signature) -> !VerifyErr void {
     let ops = body.ops_slice();
     for i in 0usize..ops.len() {
-        continue while not (ops[i].* matches .intrinsic_op or .call_simple or .call or .dyn_call);
+        continue while not (ops[i].*
+            matches .intrinsic_op
+            or .call_simple
+            or .call
+            or .call_trait_witness
+            or .dyn_call);
         let id = ExprId.new(i.as(u32)).unwrap();
         continue while not graph.reachable_including_closures(id);
 
@@ -527,11 +564,27 @@ fn safety(fc: *Fcu, body: *BodyIr, graph: *Cfg, sig: *Signature) -> !VerifyErr v
                 .intrinsic { variant, checked_op, inputs, ... },
             ) =>
                 not safe_intrinsic_binding(checked_op, variant, inputs.len_usize())
-                    and not staged_binding(sig, checked_op, variant, inputs.len_usize()),
+                    and not staged_binding(sig, body, graph, id, checked_op, variant, inputs.len_usize()),
             .call(.simple { callee, ... }) or .call(.general { callee, ... }) => {
                 let t = body.ty_of(callee).ok_or(VerifyErr.CfgMalformed)!;
                 let call = Signature.decode(fc.pool, t.core)!;
                 call.is_unsafe
+            },
+
+            .call_witness(_) => {
+                -- A witness selects an implementation. It cannot discharge
+                -- the lexical obligation of the applied or declared method.
+                let site = calls.Call.read(body, id)!.ok_or(VerifyErr.CfgMalformed)!;
+                let head = site.function.ok_or(VerifyErr.CfgMalformed)!;
+                let t = body.ty_of(head).ok_or(VerifyErr.CfgMalformed)!;
+                let applied = Signature.decode_shape(fc.pool, t.core)!;
+                let declared = if site.callee is member? do {
+                    let shape = Signature.declared_shape(fc, member)!;
+                    shape.info.is_unsafe
+                } else {
+                    false
+                }
+                applied.info.is_unsafe or declared
             },
 
             .call(.dyn_call { member, ... }) => {
@@ -591,15 +644,14 @@ test portable_simd_purity_requires_a_registered_register_signature {
     std.panic.assert(not value_operation(u32.MAX, 2usize));
     std.panic.assert(not safe_intrinsic_binding(pair, 0u32, 2usize));
 
-    let memory =
-        [
-            luna_body_ir.IntrinsicOperation.simd_load_aligned,
-            .simd_load_unaligned,
-            .simd_masked_load,
-            .simd_store_aligned,
-            .simd_store_unaligned,
-            .simd_masked_store,
-        ];
+    let memory = [
+        luna_body_ir.IntrinsicOperation.simd_load_aligned,
+        .simd_load_unaligned,
+        .simd_masked_load,
+        .simd_store_aligned,
+        .simd_store_unaligned,
+        .simd_masked_store,
+    ];
     for i in 0usize..memory.len() {
         let op = memory[i].*;
         std.panic.assert(not value_operation(op.code(), op.arity()));
@@ -607,32 +659,36 @@ test portable_simd_purity_requires_a_registered_register_signature {
 }
 
 test non_sync_memory_intrinsics_exclude_writes_atomics_and_wrong_arity {
-    let allowed =
-        [
-            luna_body_ir.IntrinsicOperation.mem_raw_ptr,
-            .mem_ptr_addr,
-            .mem_borrow_str,
-            .mem_raw_read,
-            .mem_ptr_read,
-            .mem_read_unaligned,
-            .mem_compare_bytes,
-            .mem_zeroed,
-            .mem_uninit,
-        ];
+    let allowed = [
+        luna_body_ir.IntrinsicOperation.mem_raw_ptr,
+        .mem_ptr_addr,
+        .mem_borrow_str,
+        .mem_raw_read,
+        .mem_ptr_read,
+        .simd_load_aligned,
+        .simd_load_unaligned,
+        .simd_masked_load,
+        .mem_read_unaligned,
+        .mem_compare_bytes,
+        .mem_zeroed,
+        .mem_uninit,
+    ];
     for i in 0usize..allowed.len() {
         let op = allowed[i].*;
         std.panic.assert(non_sync_memory_intrinsic(op.code(), op.arity()));
         std.panic.assert(not non_sync_memory_intrinsic(op.code(), op.arity() + 1usize));
     }
 
-    let rejected =
-        [
-            luna_body_ir.IntrinsicOperation.mem_raw_write,
-            .mem_ptr_write,
-            .mem_volatile_read,
-            .mem_volatile_write,
-            .abort,
-        ];
+    let rejected = [
+        luna_body_ir.IntrinsicOperation.mem_raw_write,
+        .simd_store_aligned,
+        .simd_store_unaligned,
+        .simd_masked_store,
+        .mem_ptr_write,
+        .mem_volatile_read,
+        .mem_volatile_write,
+        .abort,
+    ];
     for i in 0usize..rejected.len() {
         let op = rejected[i].*;
         std.panic.assert(not non_sync_memory_intrinsic(op.code(), op.arity()));

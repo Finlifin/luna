@@ -242,7 +242,6 @@ where
     quote alloc: lift *A,
     W :- ByteWriter,
 {
-    let buf = headers.storage_str();
     let hcount = headers.len();
     var i: usize = 0usize;
     while i < hcount {
@@ -250,16 +249,16 @@ where
             s? => s,
             null => break,
         }
-        let hname = buf.slice(sp.name_start(), sp.name_end()) match {
-            s? => s,
-            null => "",
-        }
-        let hval = buf.slice(sp.value_start(), sp.value_end()) match {
+        let hname = headers.storage_str().slice(sp.name_start(), sp.name_end()) match {
             s? => s,
             null => "",
         }
         out.write_str(hname)!;
         out.write_str(": ")!;
+        let hval = headers.storage_str().slice(sp.value_start(), sp.value_end()) match {
+            s? => s,
+            null => "",
+        }
         out.write_str(hval)!;
         out.write_str("\r\n")!;
         i = i.wrapping_add(1usize);

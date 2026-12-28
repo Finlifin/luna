@@ -37,12 +37,14 @@ where
     c: Type.vars.Closure,
     d: Type.vars.Closure,
     requires repeatable_scoped(execute),
-    requires repeatable(apply),
+    requires repeatable_scoped(apply),
+    requires separated(commands.buffer(), union_view(execute'reach, apply'reach)),
     outcomes modify(commands, .external) and kill(commands.buffer(), .external) and system(),
 {
     var active = Access { reads: 0u64, writes: 0u64 }
     var batch = 0usize;
-    for i in 0usize..systems.len() {
+    let system_count = systems.len();
+    for i in 0usize..system_count {
         let next = systems[i].*;
         if active.conflicts(next) {
             batch += 1usize;
@@ -55,7 +57,7 @@ where
     while commands.receive() is command? do {
         apply(command);
     }
-    return 0usize while systems.is_empty();
+    return 0usize while system_count == 0usize;
     batch + 1usize
 }
 
@@ -131,7 +133,11 @@ impl Schedule<R, T, .A = A, .allocator = alloc> where R, T, A :- Allocator, quot
     }
 
     pub fn finish(self, lambda apply: %d fn(T)) -> usize
-    where d: Type.vars.Closure, requires repeatable(apply)
+    where
+        d: Type.vars.Closure,
+        requires repeatable(apply),
+        outcomes modify(self'cell, .external) and kill(self.commands.buffer(), .external)
+            and connect(self.commands'reach, .external) and system(),
     {
         self.commands.publish();
         while self.commands.receive() is command? do {
@@ -153,4 +159,18 @@ test resource_names_and_command_barrier {
     let dst = result.ref;
     let n = schedule.finish(|x| { dst.* = dst.* * 10usize + x; });
     std.panic.assert(n == 2usize and result == 123usize);
+}
+
+test run_flushes_before_return_including_empty_systems {
+    var q = Events<usize>.new();
+    q.emit(4usize);
+    var sum = 0usize;
+    let result = sum.ref;
+    let n = run(
+        Slice<Access>.empty(),
+        q.ref,
+        |i, batch, commands| commands.emit(i + batch),
+        |x| { result.* += x; },
+    );
+    std.panic.assert(n == 0usize and sum == 4usize and q.pending() == 0usize);
 }

@@ -6,10 +6,10 @@
 -}
 use input.UnitInput;
 use luna_base.{DeclId, emit_diag}
+use luna_body_ir.{ExprId, RawOp}
 use luna_comptime.VmBudget;
 use luna_fcu.{Fcu, Observation, PerThread}
 use luna_hir.HirNodeId;
-use luna_body_ir.{ExprId, RawOp}
 use luna_pool.{FrozenConstant, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
@@ -31,6 +31,109 @@ struct Answer {
 
 derive Copy, Clone for Answer;
 
+struct PendingInvocation where quote fc: *Fcu {
+    calls: *Invocations,
+    input: UnitInput,
+}
+
+impl PendingInvocation<fc> where quote fc: *Fcu {
+    fn evaluate(*self, pt: *PerThread<fc>, d: DeclId, site: Site) -> #emit_diag !ElabErr void {
+        let owner = self.input.*.owner(d).ok_or(ElabErr.InvalidDeclaration)!;
+        if not site.collector {
+            return error ElabErr.InvalidCall while owner.body.is_none();
+            pt.observe(Observation.new(.src_body_hash, d.raw_u32().as(u64), owner.body_hash));
+        }
+        let input = self.input.*;
+        if not site.collector and owner.item_tag == .const_def {
+            var cached_in_fcu = false;
+            let term = if
+                fc.const_value(d)! {
+                    _ => return error ElabErr.InvalidDeclaration,
+                } is cached? do
+            {
+                cached_in_fcu = true;
+                cached.term()
+            } else {
+                let evaluated = infra_eval
+                    .elaborate_const_val(pt, input, d, .fuel = self.calls.*.remaining.*)#! {
+                    err => {
+                        self.calls.*.diagnosed.* = err == ElabErr.ComptimeFailed;
+                        return error err;
+                    },
+                }
+                if FrozenConstant.from_term(fc.pool, evaluated) is frozen? do {
+                    cached_in_fcu = fc.decls.set_const_value(d, frozen);
+                }
+                evaluated
+            }
+            return error ElabErr.InvalidType while site.domain == TermId.ty_type
+                and fc.pool.sort(term) != .ty;
+            self.calls.*.remaining.* = self.calls.*.remaining.*.saturating_sub(1u64);
+            if not cached_in_fcu {
+                self.calls.*.done.push(Answer { site: site, value: term });
+            }
+            self.calls.*.pending.* = null;
+            self.calls.*.cursor.* = 0usize;
+            return;
+        }
+
+        var unit = UnitElab.new(d);
+        unit.ref.subst.extend_from_slice(self.calls.*.substitutions.as_slice());
+        if site.collector {
+            ingest.register_protocols<fc>(input, unit.ref);
+        } else {
+            sigs.bind_parameters<fc>(input, unit.ref)!;
+        }
+
+        let body_input = self.input.*;
+        let result = TypeRef.pure_core(site.domain);
+        unit.result = result;
+        unit.expected = site.domain;
+
+        let value = if site.collector {
+            let root = self.calls.*.collect(pt, body_input, site, unit.ref)!;
+            -- The values are already operands of the new root.
+            self.calls.*.args.truncate(0usize);
+            root
+        } else {
+            exprs.elaborate_body(pt, body_input, unit.ref)#! {
+                err => {
+                    self.calls.*.diagnosed.* = true;
+                    return error err;
+                },
+            }
+        }
+
+        infra_eval.flush_source_diags(unit.ref)#!;
+        let freeze.Frozen { body, keys } = freeze.freeze<fc>(unit, value)!;
+        return error ElabErr.FreezeFailed while not keys.is_empty();
+
+        var budget = VmBudget.default_budget();
+        budget.max_steps = self.calls.*.remaining.*;
+        let term = infra_eval
+            .eval_frozen(
+                pt,
+                body.ref,
+                self.calls.*.args.as_slice(),
+                budget.ref,
+                .input = self.input.*,
+                .caller = site.caller,
+                .root = if site.collector { host.EvalRoot.expression } else { host.EvalRoot.declaration },
+                .next_site = self.calls.*.next_site,
+            )#! {
+            err => {
+                self.calls.*.diagnosed.* = err == ElabErr.ComptimeFailed;
+
+                return error err;
+            },
+        }
+
+        return error ElabErr.InvalidType while site.domain == TermId.ty_type and fc.pool.sort(term) != .ty;
+        self.calls.*.remaining.* = budget.max_steps.saturating_sub(1u64);
+        self.calls.*.complete(site, term);
+    }
+}
+
 struct Invocations {
     done: Vec<Answer>,
     substitutions: Vec<TypeRef>,
@@ -44,7 +147,7 @@ struct Invocations {
     diagnosed: bool = false,
     cursor: usize = 0usize,
     remaining: u64 = 10000000u64,
-    next_site: u32 = 0u32,
+    next_site: infra_eval.SiteCursor = infra_eval.SiteCursor {},
 }
 
 impl Invocations {
@@ -108,7 +211,8 @@ impl Invocations {
             site: site.expression,
             frames: Vec<exprs.Frame>.new(),
         }
-        let call = state.ref.protocol_call(result, .variadic_collector, .comptime_phase, Slice<TypeRef>.empty())!;
+        let call =
+            state.ref.protocol_call(result, .variadic_collector, .comptime_phase, Slice<TypeRef>.empty())!;
         var fields = Vec<ExprId>.new();
         for i in 0usize..self.args.len() {
             let item = self.args.get(i).unwrap();
@@ -117,7 +221,8 @@ impl Invocations {
             fields.push(state.ref.emit(n, op, item.raw_u32().as(u64), TypeRef.pure_core(domain)));
         }
         let product = state.ref.argument_tuple(n, Slice<ExprId>.empty(), fields.as_slice())!;
-        state.ref.collect_arguments(n, call, product)!
+        let pack = state.ref.collect_arguments(n, call, product)!;
+        pack.closed()
     }
 
     fn evaluate(
@@ -128,96 +233,8 @@ impl Invocations {
         let site = self.pending.*.ok_or(ElabErr.InvalidDeclaration)!;
         let d = if site.collector { site.caller } else { site.callee }
         let input = source.for_decl(d).ok_or(ElabErr.InvalidDeclaration)!;
-        let owner = input.owner(d).ok_or(ElabErr.InvalidDeclaration)!;
-        if not site.collector {
-            return error ElabErr.InvalidCall while owner.body.is_none();
-            pt.observe(Observation.new(.src_body_hash, d.raw_u32().as(u64), owner.body_hash));
-        }
-        if not site.collector and owner.item_tag == .const_def {
-            var cached_in_fcu = false;
-            let term = if
-                fc.const_value(d)! {
-                    _ => return error ElabErr.InvalidDeclaration,
-                } is cached? do
-            {
-                cached_in_fcu = true;
-                cached.term()
-            } else {
-                let evaluated = infra_eval.elaborate_const_val(pt, input, d, .fuel = self.remaining.*)#! {
-                    err => {
-                        self.diagnosed.* = err == ElabErr.ComptimeFailed;
-                        return error err;
-                    },
-                }
-                if FrozenConstant.from_term(fc.pool, evaluated) is frozen? do {
-                    cached_in_fcu = fc.decls.set_const_value(d, frozen);
-                }
-                evaluated
-            }
-            return error ElabErr.InvalidType while site.domain == TermId.ty_type
-                and fc.pool.sort(term) != .ty;
-            self.remaining.* = self.remaining.*.saturating_sub(1u64);
-            if not cached_in_fcu {
-                self.done.push(Answer { site: site, value: term });
-            }
-            self.pending.* = null;
-            self.cursor.* = 0usize;
-            return;
-        }
-
-        var unit = UnitElab.new(d);
-        unit.ref.subst.extend_from_slice(self.substitutions.as_slice());
-        if site.collector {
-            ingest.register_protocols<fc>(input, unit.ref);
-        } else {
-            sigs.bind_parameters<fc>(input, unit.ref)!;
-        }
-
-        let result = TypeRef.pure_core(site.domain);
-        unit.result = result;
-        unit.expected = site.domain;
-
-        let value = if site.collector {
-            let root = self.collect(pt, input, site, unit.ref)!;
-            -- The values are already operands of the new root.
-            self.args.truncate(0usize);
-            root
-        } else {
-            exprs.elaborate_body(pt, input, unit.ref)#! {
-                err => {
-                    self.diagnosed.* = true;
-                    return error err;
-                },
-            }
-        }
-
-        infra_eval.flush_source_diags(unit.ref)#!;
-        let freeze.Frozen { body, keys } = freeze.freeze<fc>(unit, value)!;
-        return error ElabErr.FreezeFailed while not keys.is_empty();
-
-        var budget = VmBudget.default_budget();
-        budget.max_steps = self.remaining.*;
-        let term = infra_eval
-            .eval_frozen(
-                pt,
-                body.ref,
-                self.args.as_slice(),
-                budget.ref,
-                .input = input,
-                .caller = site.caller,
-                .root = if site.collector { host.EvalRoot.expression } else { host.EvalRoot.declaration },
-                .next_site = self.next_site,
-            )#! {
-            err => {
-                self.diagnosed.* = err == ElabErr.ComptimeFailed;
-
-                return error err;
-            },
-        }
-
-        return error ElabErr.InvalidType while site.domain == TermId.ty_type and fc.pool.sort(term) != .ty;
-        self.remaining.* = budget.max_steps.saturating_sub(1u64);
-        self.complete(site, term);
+        var pending = PendingInvocation<fc> { calls: self, input: input }
+        pending.ref.evaluate(pt, d, site)#
     }
 
     fn complete(*self, site: Site, value: TermId) {

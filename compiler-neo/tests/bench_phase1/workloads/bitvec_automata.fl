@@ -25,10 +25,10 @@ const STREAM_BYTES: usize = 32768usize;
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 enum PacketWord {
-    data_frame: 0b00 (prio: BitVec<3>) (chan: BitVec<5>) (flags: BitVec<6>) (payload_len: BitVec<16>),
-    ctrl_frame: 0b01 (opcode: BitVec<6>) (target: BitVec<8>) (seq: BitVec<16>),
-    ack_frame: 0b10 (window: BitVec<10>) (sack_mask: BitVec<20>),
-    ext_frame: 0b11 (kind: BitVec<4>) (tag: BitVec<10>) (meta: BitVec<16>),
+    data_frame: 0b00 (prio: BitVec<3>)(chan: BitVec<5>)(flags: BitVec<6>)(payload_len: BitVec<16>),
+    ctrl_frame: 0b01 (opcode: BitVec<6>)(target: BitVec<8>)(seq: BitVec<16>),
+    ack_frame: 0b10 (window: BitVec<10>)(sack_mask: BitVec<20>),
+    ext_frame: 0b11 (kind: BitVec<4>)(tag: BitVec<10>)(meta: BitVec<16>),
 }
 
 ^inline_always
@@ -71,25 +71,24 @@ fn build_packet_words(count: usize) -> Vec<u32> {
 fn build_byte_stream(count: usize) -> Vec<u8> {
     var out = Vec<u8>.with_capacity(count);
     var st: u64 = 0xDEADBEEFCAFEBABEu64;
-    let tokens: Array<u8, 16> =
-        [
-            0x66u8,
-            0x6Eu8,
-            0x20u8,
-            0x6Cu8,
-            0x65u8,
-            0x74u8,
-            0x20u8,
-            0x76u8,
-            0x61u8,
-            0x72u8,
-            0x20u8,
-            0x72u8,
-            0x65u8,
-            0x74u8,
-            0x3Bu8,
-            0x0Au8,
-        ];
+    let tokens: Array<u8, 16> = [
+        0x66u8,
+        0x6Eu8,
+        0x20u8,
+        0x6Cu8,
+        0x65u8,
+        0x74u8,
+        0x20u8,
+        0x76u8,
+        0x61u8,
+        0x72u8,
+        0x20u8,
+        0x72u8,
+        0x65u8,
+        0x74u8,
+        0x3Bu8,
+        0x0Au8,
+    ];
     var i: usize = 0usize;
     while i < count {
         st = xorshift64(st);

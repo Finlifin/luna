@@ -942,8 +942,11 @@ test p13_wave5_loop_inversion_single_latch_and_zero_iter_correctness {
             .execute_semantic(.dump_cmd(.flow_ir), SemanticRequest { path: src_path.as_str() })
             .unwrap();
     std.panic.assert_eq(flow.exit_code, 0i32);
-    let (_, after_ss_flow) =
-        flow.payload.as_str().split_once("(flow-graph (symbol \"sum_steps\")").unwrap();
+    let (_, after_ss_flow) = flow
+        .payload
+        .as_str()
+        .split_once("(flow-graph (symbol \"sum_steps\")")
+        .unwrap();
     let ss_flow = if after_ss_flow.split_once("(flow-graph ") is pair? do {
         let (head, _) = pair;
         head
@@ -1758,8 +1761,7 @@ test native_opt_private_returns_args {
             ("second", "(return-abi gprs (bytes 32))", 1usize),
             ("relay", "(return-abi gprs (bytes 32))", 2usize),
             ("main", "(return-abi gprs", 2usize),
-        ]
-            .as_slice(),
+        ].as_slice(),
     );
 }
 
@@ -1790,8 +1792,7 @@ test native_opt_private_returns_partial_word {
             ("short", "(return-abi gprs (bytes 19))", 1usize),
             ("relay", "(return-abi gprs (bytes 19))", 1usize),
             ("relay", "(return-abi sret)", 1usize),
-        ]
-            .as_slice(),
+        ].as_slice(),
     );
 }
 
@@ -1873,8 +1874,7 @@ test native_opt_private_returns_error_cleanup {
         [
             ("relay", "(return-abi gprs (bytes 32))", 1usize),
             ("recover", "(return-abi gprs (bytes 32))", 1usize),
-        ]
-            .as_slice(),
+        ].as_slice(),
     );
 }
 
@@ -1907,8 +1907,7 @@ test native_opt_private_returns_escape {
             ("apply", "(op apply_indirect)", 1usize),
             ("visible", "(return-abi sret)", 1usize),
             ("main", "(return-abi gprs", 0usize),
-        ]
-            .as_slice(),
+        ].as_slice(),
     );
 }
 
@@ -2094,11 +2093,11 @@ test native_baseline_scalar_spill_pressure {
     }
     src.push_str("    true\n}\n");
     for name in ["count_ones", "leading_zeros", "trailing_zeros"] {
-        std.fmt.format_into(src.ref, "^attrs.compilation.inline_never\nfn check_{}", name);
+        src.push_str(std.fmt.format("^attrs.compilation.inline_never\nfn check_{}", name).as_str());
         src.push_str("(x: u32) -> bool {\n");
         for i in 0u32..count {
             let value = if i == 1u32 { 0u32 } else { 1u32.wrapping_shl(i) }
-            std.fmt.format_into(src.ref, "    let v{} = (x + {}u32).{}();\n", i, value, name);
+            src.push_str(std.fmt.format("    let v{} = (x + {}u32).{}();\n", i, value, name).as_str());
         }
         for i in 0u32..count {
             let expected = name match {
@@ -4339,6 +4338,44 @@ test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     assert_native_tpde_and_max_opt_exit("mono-sret", source, 42i32);
 }
 
+test unmatched_error_exits_the_lexical_owner_of_a_direct_void_handler {
+    let source =
+        "enum IoErr { Eof, }\n"
+        "enum ParseErr { Bad(u32), }\n"
+        "effect ping(mode: u32);\n"
+        "\n"
+        "fn trigger(mode: u32) -> #ping void {\n"
+        "    ping(mode)#;\n"
+        "}\n"
+        "\n"
+        "fn check(mode: u32) -> ![IoErr, ParseErr] void {\n"
+        "    if mode == 1u32 { return error IoErr.Eof; }\n"
+        "    if mode == 2u32 { return error ParseErr.Bad(30u32); }\n"
+        "}\n"
+        "\n"
+        "fn run(mode: u32) -> !ParseErr u32 {\n"
+        "    trigger(mode)# {\n"
+        "        ping(x) => {\n"
+        "            check(x)! {\n"
+        "                IoErr.Eof => {},\n"
+        "            };\n"
+        "        },\n"
+        "    }\n"
+        "    6u32\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i32 {\n"
+        "    let a = run(0u32)! { _ => 99u32, };\n"
+        "    let b = run(1u32)! { _ => 99u32, };\n"
+        "    let c = run(2u32)! { ParseErr.Bad(v) => v, };\n"
+        "    (a + b + c).as(i32)\n"
+        "}\n";
+
+    -- The success and caught cases resume at 6. Only the unmatched
+    -- label with its payload escapes the handler's void ABI.
+    assert_native_tpde_and_max_opt_exit("err-direct-exit", source, 42i32, .sysroot = "library");
+}
+
 test wave8_error_rows_catch_and_retag_propagation {
     let source =
         "enum IoErr { Eof, Broken }\n"
@@ -5922,4 +5959,44 @@ test native_float_patterns_use_ordered_equality_across_signed_zero {
         "    42\n"
         "}\n";
     assert_native_tpde_and_max_opt_exit("float-pattern-eq", source, 42i32, .sysroot = "library");
+}
+
+test native_escaped_continuation_cancellation_drops_each_suspended_frame_once {
+    let source =
+        "use std.prelude.*;\n"
+        "static var TRACE: i32 = 0i32;\n"
+        "fn trace() -> i32 { unsafe { TRACE.ref.* } }\n"
+        "struct Token { digit: i32 }\n"
+        "impl Drop for Token {\n"
+        "    fn drop(*self) {\n"
+        "        let prev = trace();\n"
+        "        unsafe { TRACE.ref.* = prev * 10i32 + self.digit.*; }\n"
+        "    }\n"
+        "}\n"
+        "effect pause(v: i32, catch k: Continuation) -> i32;\n"
+        "enum State { done(i32), suspended(i32, Continuation) }\n"
+        "fn inner() -> #pause State {\n"
+        "    let second = Token { digit: 2i32 }\n"
+        "    let third = Token { digit: 3i32 }\n"
+        "    let v = pause(42i32)#;\n"
+        "    State.done(v)\n"
+        "}\n"
+        "fn outer() -> #pause State {\n"
+        "    let first = Token { digit: 1i32 }\n"
+        "    inner()#\n"
+        "}\n"
+        "fn spawn() -> State {\n"
+        "    outer()# { pause(v, k) => State.suspended(v, k), }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    spawn() match {\n"
+        "        .suspended(v, k) => {\n"
+        "            let before = trace();\n"
+        "            unsafe { k.abort_raw(); }\n"
+        "            if before == 0i32 and trace() == 321i32 { v } else { 1i32 }\n"
+        "        },\n"
+        "        .done(_) => 2i32,\n"
+        "    }\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("cancel-unwind", source, 42i32, .sysroot = "library");
 }

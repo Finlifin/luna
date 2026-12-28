@@ -10,7 +10,9 @@ fn next_byte(table: Slice<Plane>, crc: u32, byte: u8) -> u32 {
     bit_xor(entry(table, 0usize, index), crc'bitvec[8..32].as(u32))
 }
 
-fn update_slice8(table: Slice<Plane>, initial: u32, data: Slice<u8>) -> u32 {
+fn update_slice8(table: Slice<Plane>, initial: u32, data: Slice<u8>) -> u32
+where outcomes read(data, table) and system()
+{
     var crc = initial;
     var pos = 0usize;
     while data.len() - pos >= 8usize {
@@ -68,7 +70,9 @@ impl Crc32 {
         self.state.* = next_byte(self.table(), self.state.*, byte);
     }
 
-    pub fn update(*self, data: Slice<u8>) {
+    pub fn update(*self, data: Slice<u8>)
+    where outcomes modify(self) and read(data) and system()
+    {
         self.state.* = update_slice8(self.table(), self.state.*, data);
     }
 
@@ -87,7 +91,9 @@ pub fn crc32_ieee_str(text: str) -> u32 {
     crc32_ieee(str_as_bytes(text))
 }
 
-pub fn crc32c(data: Slice<u8>) -> u32 {
+pub fn crc32c(data: Slice<u8>) -> u32
+where outcomes read(data) and system()
+{
     var c = Crc32.castagnoli();
     c.ref.update(data);
     c.ref.finalize()

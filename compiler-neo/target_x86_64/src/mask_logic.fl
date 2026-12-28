@@ -136,8 +136,7 @@ where
                         MachOperand.def_reg(tmp, .vec256),
                         MachOperand.use_reg(lhs.vector, .vec256),
                         MachOperand.use_reg(rhs.vector, .vec256),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                     .span = span,
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
@@ -215,8 +214,7 @@ test private_byte_masks_fold_unless_scalar_flags_or_inputs_escape {
                         MachOperand.def_reg(z, .gpr64),
                         MachOperand.tied_use(t, .gpr64, 0u8),
                         MachOperand.use_reg(y, .gpr64),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                     .flags = flags,
                 )
                 .unwrap();

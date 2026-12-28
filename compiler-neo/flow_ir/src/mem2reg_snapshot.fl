@@ -271,7 +271,11 @@ where
             let pkt = graph.decode_packet(nid).ok_or(FlowErr.MalformedPacket)!;
             for k in 0usize..pkt.val_in.len_usize() {
                 let val = graph.packet_val_in(pkt, k).unwrap();
-                let (i, base)? = snapshot_base(owners.as_slice(), offsets.as_slice(), val) else {
+                let (i, base)? = snapshot_base(
+                    owners.as_slice(),
+                    offsets.as_slice(),
+                    val,
+                ) else {
                     continue;
                 }
                 let copy = copies[i].*;
@@ -813,7 +817,11 @@ where
                 objects[i].valid.* = false;
                 continue;
             }
-            if is_sroa_projection_op(hot.op) and owners[id.index()].* == i and offsets[id.index()].* < obj.size {
+            if
+                is_sroa_projection_op(hot.op)
+                    and owners[id.index()].* == i
+                    and offsets[id.index()].* < obj.size
+            {
                 objects[i].projected.* = true;
                 uses.try_push(LaneUse { node: id, object: i, lane: null })!;
                 continue;

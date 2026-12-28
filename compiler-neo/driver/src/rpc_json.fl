@@ -318,24 +318,22 @@ test rpc_json_requires_unambiguous_values_and_unicode_scalars {
 }
 
 test overlay_shapes_share_the_same_validation {
-    let raw =
-        [
-            "{\"p.fl\":\"body\"}",
-            "[{\"path\":\"p.fl\",\"content\":\"body\"}]",
-            "[{\"path\":\"p.fl\",\"text\":\"body\"}]",
-        ];
+    let raw = [
+        "{\"p.fl\":\"body\"}",
+        "[{\"path\":\"p.fl\",\"content\":\"body\"}]",
+        "[{\"path\":\"p.fl\",\"text\":\"body\"}]",
+    ];
     for i in 0usize..raw.len() {
         let entries = Json.parse(raw[i].*).unwrap().overlays(0usize).unwrap();
         std.panic.assert_eq(entries.len(), 1usize);
         std.panic.assert_eq(entries[0usize].path.as_str(), "p.fl");
         std.panic.assert_eq(entries[0usize].text.as_str(), "body");
     }
-    let invalid =
-        [
-            "[{\"path\":\"x\",\"text\":\"\",\"content\":\"x\"}]",
-            "{\"\":\"x\"}",
-            "[{\"path\":\"x\",\"text\":1}]",
-        ];
+    let invalid = [
+        "[{\"path\":\"x\",\"text\":\"\",\"content\":\"x\"}]",
+        "{\"\":\"x\"}",
+        "[{\"path\":\"x\",\"text\":1}]",
+    ];
     for i in 0usize..invalid.len() {
         std.panic.assert(Json.parse(invalid[i].*).unwrap().overlays(0usize).is_none());
     }

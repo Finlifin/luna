@@ -12,7 +12,14 @@ use primitives.{char, str, u32, u64, u8, usize, void}
 pub trait ByteWriter {
     assoc Err: Type;
 
-    fn write_byte(*self, byte: u8) -> !Err void;
+    -- A writer may forward bytes to an external device. In-memory
+    -- writers override this with the storage and allocator they use.
+    spec fn sink_effect(*self) -> MemoryEffect {
+        modify(self) and io_effect()
+    }
+
+    fn write_byte(*self, byte: u8) -> !Err void
+    where outcomes Self.as(ByteWriter).sink_effect(self);
 
     {-
         Zero-copy spare-capacity reservation protocol.
@@ -98,7 +105,9 @@ pub trait ByteWriter {
         Safety: `src` must be valid for reading `len` contiguous bytes for the
         duration of the call, and must not alias mutable storage owned by `self`.
     -}
-    unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !Err void {
+    unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !Err void
+    where outcomes Self.as(ByteWriter).sink_effect(self) and read(ptr_from_addr<u8>(src))
+    {
         if len == 0 {
             return;
         }
@@ -112,7 +121,9 @@ pub trait ByteWriter {
         }
     }
 
-    fn write_str(*self, text: str) -> !Err void {
+    fn write_str(*self, text: str) -> !Err void
+    where outcomes Self.as(ByteWriter).sink_effect(self) and read(text)
+    {
         let length = str_byte_length(text);
         var index: u64 = 0;
         while index < length {

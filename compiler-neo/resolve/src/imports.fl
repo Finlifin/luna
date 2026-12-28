@@ -218,7 +218,13 @@ impl:resolve_imports ModuleTree<.A = A, .allocator = alloc> where A :- Allocator
         self.walk_members(caller, first, tail.as_slice(), 0usize)
     }
 
-    fn walk_members(*self, caller: ModuleId, first: ?Slot, names: Slice<SymId>, start: usize) -> !ResolveErr ?Slot {
+    fn walk_members(
+        *self,
+        caller: ModuleId,
+        first: ?Slot,
+        names: Slice<SymId>,
+        start: usize,
+    ) -> !ResolveErr ?Slot {
         var cursor = first;
         for i in start..names.len() {
             let at? = cursor else { return null; }
@@ -256,10 +262,10 @@ impl:resolve_imports ModuleTree<.A = A, .allocator = alloc> where A :- Allocator
     where
         outcomes
             realloc_effect(
-                self,
-                union_view(self.negative_deps.buffer(), self.negative_deps.positions_view()),
-                alloc,
-            )
+            self,
+            union_view(self.negative_deps.buffer(), self.negative_deps.positions_view()),
+            alloc,
+        )
                 and read(names),
     {
         let slot? = luna_base
@@ -442,8 +448,10 @@ impl Import {
 
             let dest = self.binding();
             luna_base
-                .deliver_domain_alloc<
-                    DefaultAllocator.default>(ResolveErr, tree.install(caller, dest.name, imported))! {
+                .deliver_domain_alloc<DefaultAllocator.default>(
+                    ResolveErr,
+                    tree.install(caller, dest.name, imported),
+                )! {
                 .DuplicateName => {
                     let previous = tree.slots.get(dest);
 
@@ -474,8 +482,10 @@ impl Import {
         }
         if glob and not invalid {
             luna_base
-                .deliver_domain_alloc<
-                    DefaultAllocator.default>(ResolveErr, tree.add_glob(caller, scope, self.vis.*))!;
+                .deliver_domain_alloc<DefaultAllocator.default>(
+                    ResolveErr,
+                    tree.add_glob(caller, scope, self.vis.*),
+                )!;
         }
         null
     }
@@ -598,7 +608,8 @@ fn link_imports(
         for k in 0usize..count {
             let index = work.get(k).unwrap();
             let dependency = pending[index].apply(tree, strings, standalone)#! {
-                .InvalidPath or .AmbiguousName or .DuplicateName or .PrivateImport if standalone => continue,
+                .InvalidPath or .AmbiguousName or .DuplicateName or .PrivateImport
+                    if standalone => continue,
                 err => return error err,
             }
 

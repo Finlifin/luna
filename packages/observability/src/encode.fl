@@ -204,7 +204,11 @@ unsafe fn find_json_escape_ptr(base: *u8, len: usize) -> usize {
     len
 }
 
-pub unsafe fn write_json_escaped_raw(base: *u8, len: usize, out: *W) -> !W.Err void where W :- ByteWriter {
+pub unsafe fn write_json_escaped_raw(base: *u8, len: usize, out: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    requires separated(base, out),
+{
     out.write_byte(34u8)!;
     var pos: usize = 0usize;
     while pos < len {
@@ -225,7 +229,11 @@ pub unsafe fn write_json_escaped_raw(base: *u8, len: usize, out: *W) -> !W.Err v
     out.write_byte(34u8)
 }
 
-pub fn write_json_escaped(text: str, out: *W) -> !W.Err void where W :- ByteWriter {
+pub fn write_json_escaped(text: str, out: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    requires separated(text, out),
+{
     let len = text.byte_length().as(usize);
     if len == 0usize {
         return out.write_str("\"\"");
@@ -255,11 +263,16 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     W :- ByteWriter,
+    requires separated(s.buffer(), out),
 {
     write_json_escaped(s.as_str(), out)
 }
 
-pub fn write_logfmt_str(text: str, out: *W) -> !W.Err void where W :- ByteWriter {
+pub fn write_logfmt_str(text: str, out: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    requires separated(text, out),
+{
     return out.write_str("\"\"") while text.is_empty();
     for b in text.bytes() {
         if b <= 32u8 or b == 34u8 or b == 61u8 or b == 92u8 {
@@ -275,6 +288,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     W :- ByteWriter,
+    requires separated(s.buffer(), out),
 {
     write_logfmt_str(s.as_str(), out)
 }

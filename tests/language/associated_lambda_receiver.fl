@@ -1,0 +1,30 @@
+use std.prelude.*;
+
+struct Slot where A, B { value: u32 }
+impl Slot<A, B> where A, B {
+    fn read(*self) -> u32 { self.value.* }
+}
+
+trait Family {
+    assoc Storage: pure comptime fn(Type) -> Type;
+    fn read_storage(slot: *Storage(S)) -> u32 where S;
+}
+
+struct Owner where T {}
+impl Family for Owner<T> where T {
+    assoc Storage: pure comptime fn(Type) -> Type = |A: Type| -> Type { Slot<T, A> }
+    fn read_storage(slot: *Storage(S)) -> u32 where S {
+        inline if S == u32 {
+            slot.read()
+        } else {
+            slot.read() + 1u32
+        }
+    }
+}
+
+test associated_lambda_receiver_in_specialized_method {
+    let number = Slot<bool, u32> { value: 42u32 }
+    let bit = Slot<u16, bool> { value: 41u32 }
+    std.panic.assert_eq(Owner<bool>.as(Family).read_storage<u32>(number.ref), 42u32);
+    std.panic.assert_eq(Owner<u16>.as(Family).read_storage<bool>(bit.ref), 42u32);
+}

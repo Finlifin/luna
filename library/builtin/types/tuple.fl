@@ -43,7 +43,7 @@ impl Tuple<.Es = Es> where Es: List<Type> {
         tuple_elem_ptr<Self, TupleElemType(Es, index)>(self, index)
     }
 
-    pub fn get(*self, comptime index: usize) -> TupleElemType(Es, index)
+    pub fn get(*self, comptime index: usize) -> &self.* TupleElemType(Es, index)
     where
         requires index < integer_to_usize(Es.len()),
         requires TupleElemType(Es, index) :- Copy,

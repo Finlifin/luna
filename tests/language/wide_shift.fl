@@ -1,0 +1,21 @@
+use std.prelude.*;
+
+fn shifted(value: u128, signed: i128, amount: u32) -> Tuple<u128, u128, i128> {
+    (value.wrapping_shl(amount), value.wrapping_shr(amount), signed.wrapping_shr(amount))
+}
+
+test wide_shifts_keep_both_words_and_use_scalar_counts {
+    let source = 0x8000_0000_0000_0001_0000_0000_0000_0003u128;
+    let (left, right, signed) = shifted(source, i128.MIN, 64u32);
+    std.panic.assert_eq(left, 0x0000_0000_0000_0003_0000_0000_0000_0000u128);
+    std.panic.assert_eq(right, 0x8000_0000_0000_0001u128);
+    std.panic.assert_eq(signed, -9223372036854775808i128);
+    let (a, b, c) = shifted(source, i128.MIN, 127u32);
+    std.panic.assert_eq(a, 0x8000_0000_0000_0000_0000_0000_0000_0000u128);
+    std.panic.assert_eq(b, 1u128);
+    std.panic.assert_eq(c, -1i128);
+    let (x, y, z) = shifted(source, -9i128, 129u32);
+    std.panic.assert_eq(x, 0x0000_0000_0000_0002_0000_0000_0000_0006u128);
+    std.panic.assert_eq(y, 0x4000_0000_0000_0000_8000_0000_0000_0001u128);
+    std.panic.assert_eq(z, -5i128);
+}

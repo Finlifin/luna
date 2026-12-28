@@ -957,3 +957,28 @@ test channel_ring_wraparound_growth_drop_zst_and_string {
     }
     check(z_empty);
 }
+
+fn read_offset() -> #offset u32 = offset()#;
+
+fn delegate_from_parent(value: u32) -> #[builtin.AsyncRuntimeOps, offset] u32 {
+    do { fetch_pair(value, 0u32)#.await }# {
+        async fetch_pair(x, y) => {
+            yield_now()#;
+            let bias = read_offset()#;
+            fetch_with_offset(x + y)# {
+                offset() => offset()# + bias,
+            }
+        },
+    }
+}
+
+test ancestor_lexical_dispatch_is_not_reentered_by_an_operation_in_its_own_arm {
+    var rt = LocalRuntime.new();
+    let result =
+        (delegate_from_parent(40u32)# {
+            offset() => 1u32,
+        })
+            .use(rt.ref);
+    check_eq_u32(result, 42u32);
+    check_eq_u64(rt.tasks_completed(), 2u64);
+}

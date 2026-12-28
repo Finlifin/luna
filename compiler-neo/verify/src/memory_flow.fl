@@ -326,11 +326,10 @@ impl:origins Analysis {
             }
             if node.variant is tag? do {
                 if variant_indirect {
-                    child_borrowed =
-                        BorrowedSum {
-                            owner: variant_owner,
-                            value: variant_owner.payload(tag, i.as(u32), source)!,
-                        };
+                    child_borrowed = BorrowedSum {
+                        owner: variant_owner,
+                        value: variant_owner.payload(tag, i.as(u32), source)!,
+                    };
                 } else {
                     let base = path.unwrap_or(Place { root: .param, ordinal: 0u32 });
                     path = base.payload(tag, i.as(u32), source)!;
@@ -339,7 +338,12 @@ impl:origins Analysis {
             }
             if
                 not (node.op
-                    matches .observe or .binding or .guard or .or_op or .optional_present or .error_result)
+                    matches .observe
+                    or .binding
+                    or .guard
+                    or .or_op
+                    or .optional_present
+                    or .error_result)
             {
                 next_unwrapped_sum = false;
             }
@@ -486,6 +490,7 @@ impl:origins Analysis {
         .projected: bool = false,
         .result_view: bool = false,
         .observe: bool = false,
+        .environment: bool = false,
     ) -> !VerifyErr void {
         let t = self.body.*.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
         return while not carries_view(self.fc.*, t, 0u32, .ptc = self.ptc.*);
@@ -498,8 +503,10 @@ impl:origins Analysis {
         let pointer = pool.tag_of(carrier) == RawTermTag.pointer;
         let paths = graph.origins(.register(actual), id)!;
 
-        let view_result = infer_result and not paths.is_empty()
-            and carries_view(self.fc.*, self.body.*.ty_of(id).unwrap(), 0u32, .ptc = self.ptc.*);
+        let view_result =
+            infer_result
+                and not paths.is_empty()
+                and carries_view(self.fc.*, self.body.*.ty_of(id).unwrap(), 0u32, .ptc = self.ptc.*);
         for i in 0usize..paths.len() {
             let p = paths.get(i).unwrap();
 
@@ -519,8 +526,10 @@ impl:origins Analysis {
             -- publish a write to the caller's storage. An indirect literal
             -- origin is immutable too. A pointer actual, however, could
             -- authorize a real write and must still be checked.
+            let default_env = environment and not unknown_contract;
             if
                 not observe
+                    and not (default_env and graphs.stateless_global_singleton(self.fc.*, p))
                     and not read_only_view_type(self.fc.*, carrier)
                     and (not origin_is_read_only_param(self.fc.*, self.body.*, p) or pointer)
                     and (p.root != .constant or pointer)
@@ -532,7 +541,13 @@ impl:origins Analysis {
                         Fact {
                             action: .write,
                             place: p,
-                            target: if pointer { Place.EXTERNAL } else { Place.DEFAULT_VALUE_WRITE },
+                            target: if default_env {
+                                Place.DEFAULT_ENV_WRITE
+                            } else if pointer {
+                                Place.EXTERNAL
+                            } else {
+                                Place.DEFAULT_VALUE_WRITE
+                            },
                         },
                         id,
                         .projected = projected,
@@ -610,11 +625,14 @@ impl:origins Analysis {
         if op.simd_signature() is signature? do {
             return error VerifyErr.CfgMalformed while inputs.len_usize() != signature.arity();
             if signature.reads() or signature.writes() {
-                -- Portable vector memory operations use a raw address.
-                -- An integer address retains no proof of stack provenance.
                 let address = extra_expr(self.body.*, inputs, 0usize)!;
-                return error VerifyErr.CfgMalformed while self.body.*.ty_of(address)
-                    != TypeRef.pure_core(TermId.ty_usize);
+                let input = self.body.*.ty_of(address).ok_or(VerifyErr.CfgMalformed)!;
+                if self.fc.*.pool.tag_of(input.core) == RawTermTag.pointer {
+                    self.pointers(graph, id, address, null, signature.writes())!;
+                    return true;
+                }
+                -- A raw integer address retains no proof of stack provenance.
+                return error VerifyErr.CfgMalformed while input != TypeRef.pure_core(TermId.ty_usize);
                 let fact = Fact {
                     action: if signature.reads() { .read } else { .write },
                     place: Place.EXTERNAL,
@@ -691,7 +709,11 @@ impl:origins Analysis {
         }
 
         return false while not (op
-            matches .mem_ptr_addr or .mem_ptr_read or .atomic_load or .mem_borrow_str or .mem_representation_byte);
+            matches .mem_ptr_addr
+            or .mem_ptr_read
+            or .atomic_load
+            or .mem_borrow_str
+            or .mem_representation_byte);
         return error VerifyErr.CfgMalformed while inputs.len_usize() != op.arity();
         let body = self.body.*;
         let base = extra_expr(body, inputs, 0usize)!;

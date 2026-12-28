@@ -1,0 +1,345 @@
+{-
+    Index the frozen metadata once per plan. Hash tables select rows only.
+    Never encode bucket order, pool-local IDs, directory offsets or the
+    unrelated contents of the session snapshot into an atomic CGU key.
+-}
+use hash.{dependency, term_content_hash, ty}
+use keys.PhysicalCodegenKey;
+use luna_base.{Blake3Hasher, DeclId, SymId}
+use luna_pool.{SemanticPool, TermId}
+use pipeline.{CodegenInfo, DebugLevel}
+use reach.CodegenReach;
+use std.collections.{HashMap, HashSet}
+use std.prelude.*;
+use unit.{IirInstId, IirUnit}
+use views.IirInstView;
+
+struct Witness {
+    iface: DeclId,
+    erased: TermId,
+    selected: DeclId,
+    subject: TermId,
+}
+
+derive Clone, Copy, Eq, Hash for Witness;
+
+struct Case {
+    subject: TermId,
+    caller: ?PhysicalCodegenKey,
+}
+
+derive Clone, Copy, Eq, Hash for Case;
+
+struct Intrinsic {
+    family: DeclId,
+    variant: u32,
+}
+
+derive Clone, Copy, Eq, Hash for Intrinsic;
+
+struct Index {
+    methods: HashMap<Witness, usize> = HashMap<Witness, usize>.new(),
+    prev_method: Vec<?usize> = Vec<?usize>.new(),
+    options: HashMap<Case, usize> = HashMap<Case, usize>.new(),
+    prev_option: Vec<?usize> = Vec<?usize>.new(),
+    registered: HashSet<TermId> = HashSet<TermId>.new(),
+    intrinsics: HashMap<Intrinsic, usize> = HashMap<Intrinsic, usize>.new(),
+}
+
+impl Index {
+    fn build(source: ?*CodegenInfo) -> Self {
+        var result = Self {}
+        let info? = source else { return result; }
+        for i in 0usize..info.methods.len() {
+            let row = info.methods[i];
+            let key = Witness {
+                iface: row.iface.*,
+                erased: row.interface_type.*,
+                selected: row.impl_decl.*,
+                subject: row.subject.*,
+            }
+            let prev = result.methods.insert(key, i);
+            result.prev_method.push(prev);
+        }
+        for i in 0usize..info.option_cases.len() {
+            let row = info.option_cases.get(i).unwrap();
+            let _ = result.registered.insert(row.subject);
+            let key = Case { subject: row.subject, caller: row.caller }
+            let prev = result.options.insert(key, i);
+            result.prev_option.push(prev);
+        }
+        for i in 0usize..info.intrinsics.len() {
+            let row = info.intrinsics.get(i).unwrap();
+            let key = Intrinsic { family: row.family, variant: row.variant }
+            if not result.intrinsics.contains_key(key) {
+                let _ = result.intrinsics.insert(key, i);
+            }
+        }
+        result
+    }
+
+    fn sites(
+        *self,
+        out: *Blake3Hasher,
+        pool: *SemanticPool,
+        info: *CodegenInfo,
+        unit: *IirUnit,
+        reach: *CodegenReach,
+    ) {
+        for i in 0usize..reach.sites.len() {
+            let id = reach.sites.get(i).unwrap();
+            let view = IirInstView<.unit = unit> { id: id }
+            view match {
+                .intrinsic(call) => {
+                    continue while call.bindings.len() != 4u32;
+                    let variant = unit.extra_slice()[call.bindings.start_usize() + 1usize].*;
+                    let key = Intrinsic { family: call.target, variant: variant }
+                    let at? = self.intrinsics.get(key) else { continue; }
+                    let row = info.intrinsics.get(at).unwrap();
+                    out.write_str("intrinsic");
+                    out.write_u32(row.family.raw_u32());
+                    out.write_u32(row.variant);
+                    out.write_str(row.operation'tag_name);
+                },
+                .dyn_cast(cast) => {
+                    let typed = unit.ty_of(id).unwrap().term();
+                    let erased = if cast.by_pointer {
+                        TermId.from_raw(pool.data_of(typed)).unwrap()
+                    } else {
+                        typed
+                    }
+                    let key = Witness {
+                        iface: cast.iface,
+                        erased: erased,
+                        selected: cast.selected,
+                        subject: cast.subject.core,
+                    }
+                    var next = self.methods.get(key);
+                    while next is at? do {
+                        let row = info.methods[at];
+                        next = self.prev_method.get(at).unwrap();
+                        continue while cast.by_pointer and row.slot.* == dynamic.DESTRUCTOR_SLOT;
+                        out.write_str("witness");
+                        out.write_u32(row.iface.*.raw_u32());
+                        out.write_u32(row.impl_decl.*.raw_u32());
+                        out.write_u64(term_content_hash(pool, row.interface_type.*));
+                        out.write_u32(row.slot.*);
+                        out.write_u64(term_content_hash(pool, row.subject.*));
+                        reach.method(pool, row);
+                        row.body.* match {
+                            .invoke { member, target, signature } => {
+                                out.write_str("invoke");
+                                out.write_u32(member.raw_u32());
+                                out.write_u64(term_content_hash(pool, signature));
+                                dependency(out, target);
+                            },
+                            .destructor => {
+                                out.write_str("destructor");
+                                out.write_u64(row.steps.len().as(u64));
+                                for j in 0usize..row.steps.len() {
+                                    let step = row.steps.get(j).unwrap();
+                                    out.write_u64(term_content_hash(pool, step.ty));
+                                    out.write_u32(step.path.len());
+                                    for k in step.path.start_usize()..step.path.end_usize() {
+                                        out.write_u32(row.paths.get(k).unwrap());
+                                    }
+                                    out.write_u32(step.carriers);
+                                    out.write_u32(step.target.is_some().select(1u32, 0u32));
+                                    if step.target is target? do {
+                                        dependency(out, target);
+                                    }
+                                }
+                            },
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn cases(
+        *self,
+        out: *Blake3Hasher,
+        pool: *SemanticPool,
+        info: *CodegenInfo,
+        unit: *IirUnit,
+        reach: *CodegenReach,
+        key: Case,
+    ) {
+        var next = self.options.get(key);
+        while next is at? do {
+            next = self.prev_option.get(at).unwrap();
+            let row = info.option_cases.get(at).unwrap();
+            out.write_str("option");
+            ty(out, pool, row.subject, row.subject_env);
+            dependency(out, row.is_some);
+            dependency(out, row.make_null);
+            reach.pending.push(row.is_some.decl);
+            reach.pending.push(row.make_null.decl);
+            out.write_u32(row.env_count.as(u32));
+            out.write_u32(row.caller.is_some().select(1u32, 0u32));
+            if row.caller is caller? do {
+                dependency(out, caller);
+                out.write_u32(row.carriers.len());
+                for i in 0usize..row.carriers.len_usize() {
+                    let carrier = row.carrier(unit, i);
+                    out.write_u32(carrier.is_some().select(1u32, 0u32));
+                    if carrier is id? do {
+                        out.write_u32(id.raw_u32());
+                    }
+                }
+            }
+            out.write_u32(row.null_image.is_some().select(1u32, 0u32));
+            if row.null_image is image? do {
+                out.write_u64(term_content_hash(pool, image));
+                reach.term(pool, image);
+            }
+        }
+    }
+
+    fn digest(
+        *self,
+        out: *Blake3Hasher,
+        pool: *SemanticPool,
+        info: *CodegenInfo,
+        unit: *IirUnit,
+        detail: DebugLevel,
+    ) {
+        var reach = CodegenReach { indexed: true }
+        reach.unit(pool, unit);
+        self.sites(out, pool, info, unit, reach.ref);
+        if not info.projections.is_empty() {
+            for i in 0usize..unit.inst_count() {
+                let id = IirInstId.from_index(i).unwrap();
+                let op = unit.op_of(id).unwrap();
+                continue while not (op matches .record or .union_init or .variant_op or .variant_unit);
+                let target =
+                    luna_pool.TypeRef.with_env(unit.ty_of(id).unwrap().term(), unit.env_of(id).unwrap());
+                let range? = info.projection_ranges.get(target) else { continue; }
+                out.write_str("constructor-projections");
+                out.write_u32(id.raw_u32());
+                out.write_u32(range.len());
+                for j in range.start_usize()..range.end_usize() {
+                    let field = info.projections.get(j).unwrap();
+                    out.write_u64(field.index.as(u64));
+                    ty(out, pool, field.resolved.core, field.resolved.env);
+                    reach.term(pool, field.resolved.core);
+                }
+            }
+        }
+        var seen = HashSet<DeclId>.new();
+        while not reach.pending.is_empty() or not reach.subjects.is_empty() {
+            while reach.pending.pop() is id? do {
+                continue while not seen.insert(id);
+                declaration(out, pool, info, reach.ref, id, detail);
+            }
+            while reach.subjects.pop() is subject? do {
+                -- The layout world registers each subject even when all
+                -- executable carriers belong to another physical caller.
+                continue while not self.registered.contains(subject);
+                out.write_str("registered");
+                out.write_u64(term_content_hash(pool, subject));
+                self.cases(out, pool, info, unit, reach.ref, Case { subject: subject, caller: null });
+                let local = Case { subject: subject, caller: unit.physical_key.* }
+                self.cases(out, pool, info, unit, reach.ref, local);
+            }
+        }
+        if detail != .none {
+            debug_range(out, info, unit.physical_key.*, detail);
+        }
+        out.write_str("end-unit-inputs");
+    }
+}
+
+fn symbol(out: *Blake3Hasher, info: *CodegenInfo, id: SymId) {
+    let value = info.strings.*.get(id).unwrap_or("");
+    out.write_u64(value.byte_length());
+    out.write_str(value);
+}
+
+fn declaration(
+    out: *Blake3Hasher,
+    pool: *SemanticPool,
+    info: *CodegenInfo,
+    reach: *CodegenReach,
+    id: DeclId,
+    detail: DebugLevel,
+) {
+    let row? = info.declaration(id) else { return; }
+    out.write_str("declaration");
+    out.write_u32(id.raw_u32());
+    symbol(out, info, row.name);
+    out.write_u32(row.owner_module);
+    out.write_u32(row.owner_pkg.is_some().select(1u32, 0u32));
+    if row.owner_pkg is pkg? do {
+        out.write_u32(pkg.raw_u16().as(u32));
+    }
+    if detail != .none {
+        out.write_u32(row.source_path.is_some().select(1u32, 0u32));
+        if row.source_path is path? do {
+            symbol(out, info, path);
+            out.write_u32(row.source_line);
+        }
+    }
+    out.write_str(row.kind'tag_name);
+    out.write_str(row.niche'tag_name);
+    out.write_u32(row.encoding.is_some().select(1u32, 0u32));
+    if row.encoding is repr? do {
+        out.write_u64(term_content_hash(pool, repr.base));
+        out.write_u64(term_content_hash(pool, repr.bits));
+        out.write_u32(repr.width);
+        out.write_u32(repr.exhaustive.select(1u32, 0u32));
+        reach.term(pool, repr.base);
+        reach.term(pool, repr.bits);
+    }
+    out.write_u32(row.fields.len());
+    for i in row.fields.start_usize()..row.fields.end_usize() {
+        let field = info.fields.get(i).unwrap();
+        out.write_u64(term_content_hash(pool, field));
+        reach.term(pool, field);
+    }
+    out.write_u32(row.signature.is_some().select(1u32, 0u32));
+    if row.signature is sig? do {
+        out.write_u64(term_content_hash(pool, sig));
+        reach.term(pool, sig);
+    }
+    out.write_u32(row.value.is_some().select(1u32, 0u32));
+    if row.value is value? do {
+        out.write_u64(term_content_hash(pool, value));
+        reach.term(pool, value);
+    }
+    out.write_u32(row.link.is_some().select(1u32, 0u32));
+    if row.link is link? do {
+        out.write_str(link.call_conv'tag_name);
+        out.write_u32(link.export_c.select(1u32, 0u32));
+        out.write_u32(link.no_mangle.select(1u32, 0u32));
+        out.write_u32(link.is_cold.select(1u32, 0u32));
+        out.write_u32(link.is_weak.select(1u32, 0u32));
+        out.write_u32(link.is_variadic.select(1u32, 0u32));
+        out.write_u32(link.is_test.select(1u32, 0u32));
+    }
+}
+
+fn debug_range(out: *Blake3Hasher, info: *CodegenInfo, key: PhysicalCodegenKey, detail: DebugLevel) {
+    let row? = info.debug.ranges.get(key) else { return; }
+    out.write_str("debug");
+    out.write_u32(row.positions.len());
+    for i in row.positions.start_usize()..row.positions.end_usize() {
+        let pos = info.debug.positions.get(i).unwrap();
+        out.write_u32(pos.line);
+        out.write_u32(pos.column);
+    }
+    return while detail != .full;
+    out.write_u32(row.locals.len());
+    for i in row.locals.start_usize()..row.locals.end_usize() {
+        let local = info.debug.locals.get(i).unwrap();
+        symbol(out, info, local.name);
+        out.write_u32(local.position.line);
+        out.write_u32(local.position.column);
+        out.write_u32(local.argument.is_some().select(1u32, 0u32));
+        if local.argument is arg? do {
+            out.write_u32(arg);
+        }
+    }
+}

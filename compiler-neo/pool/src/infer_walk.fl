@@ -294,8 +294,11 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
 
             if context is pool? do {
                 if
-                    x is .instantiate { core_template: ca, env: ea, args: aa }
-                        and y is .instantiate { core_template: cb, env: eb, args: ab } do
+                    x is .instantiate { core_template: ca, env: ea, args: aa } and y is .instantiate {
+                        core_template: cb,
+                        env: eb,
+                        args: ab,
+                    } do
                 {
                     return false while not (self
                         .decompose(

@@ -33,6 +33,8 @@ pub enum RulePkgErr {
     SolverTimeout,
     SolverUnknown,
     Tier2Unauthorized,
+    MissingSandboxTelemetry,
+    InvalidSandboxLimits,
     SandboxFuelExceeded,
     SandboxMemoryExceeded,
     TargetFeatureUnsupported,

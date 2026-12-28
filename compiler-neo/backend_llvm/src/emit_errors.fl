@@ -184,7 +184,12 @@ impl:errors Writer {
             self.bind_error(after, source)!;
             return error LlvmBackendErr.VerificationFailed while e.handlers.is_empty();
             let last =
-                u.input(e.handlers, e.handlers.len() - 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+                self
+                    .frame
+                    .unit
+                    .*
+                    .input(e.handlers, e.handlers.len() - 1usize)
+                    .ok_or(LlvmBackendErr.VerificationFailed)!;
             let v = self.visit(last)!;
             if slot.ty != .unit_type {
                 self.ir.store_slot(slot, v);
@@ -208,10 +213,12 @@ impl:errors Writer {
                             next,
                         );
                     self.mark(send);
-                    self
-                        .finish(
-                            self.pack_error(target, tag_index, self.unpack_error(source, row, payload)!)!,
-                        );
+                    -- A direct handler owns a different physical return
+                    -- ABI. Forward unmatched labels to the enclosing
+                    -- function just like an unmatched named arm.
+                    let inner = self.unpack_error(source, row, payload)!;
+                    let out = self.pack_error(target, tag_index, inner)!;
+                    self.lexical_exit(null, false, out)!;
                     self.mark(next);
                 }
             }
@@ -229,7 +236,6 @@ impl:errors Writer {
         count: u32,
         after: u32,
     ) -> !LlvmBackendErr void {
-        let u = self.frame.unit.*;
 
         let source = state.source;
         let slot = state.slot;
@@ -243,9 +249,24 @@ impl:errors Writer {
         for i in 0usize..count.as(usize) {
             let payload =
                 TermId
-                    .from_raw(u.extra_slice().get(cursor).ok_or(LlvmBackendErr.VerificationFailed)!)
+                    .from_raw(
+                        self
+                            .frame
+                            .unit
+                            .*
+                            .extra_slice()
+                            .get(cursor)
+                            .ok_or(LlvmBackendErr.VerificationFailed)!,
+                    )
                     .ok_or(LlvmBackendErr.VerificationFailed)!;
-            let len = u.extra_slice().get(cursor + 2usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let len =
+                self
+                    .frame
+                    .unit
+                    .*
+                    .extra_slice()
+                    .get(cursor + 2usize)
+                    .ok_or(LlvmBackendErr.VerificationFailed)!;
             cursor += 3usize;
             let arm = self.fresh();
             let next = self.fresh();
@@ -261,9 +282,9 @@ impl:errors Writer {
                     > e.patterns.end_usize();
                 let tree = Switch {
                     scrutinee: e.source,
-                    root: u.extra_slice()[cursor].*,
+                    root: self.frame.unit.*.extra_slice()[cursor].*,
                     decisions: range,
-                    branches: u.operands(id).unwrap().inputs,
+                    branches: self.frame.unit.*.operands(id).unwrap().inputs,
                 }
                 self.decision_tree(tree, inner, payload, slot, end, miss)!;
                 cursor = range.end_usize();
@@ -274,7 +295,9 @@ impl:errors Writer {
             self.mark(miss);
             if after != u32.MAX {
                 self.jump(suffix);
-            } else if len != 0u32 and u.extra_slice()[cursor - len.as(usize) + 2usize].* == 1u32 {
+            } else if
+                len != 0u32 and self.frame.unit.*.extra_slice()[cursor - len.as(usize) + 2usize].* == 1u32
+            {
                 self.trap();
             } else {
                 let target = self.frame.error_return.*.ok_or(LlvmBackendErr.VerificationFailed)!;

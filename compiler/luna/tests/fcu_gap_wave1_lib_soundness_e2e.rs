@@ -757,3 +757,43 @@ pub fn main() -> i32 {
     );
     assert_exit_zero(&out, "pos_fmt_comptime_debug_and_alloc_err");
 }
+
+#[test]
+fn format_fields_must_not_borrow_the_output_buffer() {
+    let dir = TempCaseDir::new("fmt-output-separation");
+    let independent = r#"use std.prelude.*;
+use builtin.fmt.{ByteWriter, Display}
+
+struct Adapter { ptr: *Vec<u8> }
+impl Display for Adapter {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        output.write_byte(self.ptr.*.get(0usize).unwrap())
+    }
+}
+
+pub fn main() -> i32 {
+    var data = Vec<u8>.new();
+    data.push(65u8);
+    var target = Vec<u8>.new();
+    std.fmt.write_fmt(target.ref, "<{}>", Adapter { ptr: data.ref }).unwrap();
+    std.panic.assert_eq(target.get(1usize).unwrap(), 65u8);
+    var text = String.new();
+    std.fmt.format_into(text.ref, "<{}>", Adapter { ptr: data.ref });
+    std.panic.assert_eq(text.as_str(), "<A>");
+    0
+}
+"#;
+    let out = build_and_run_output(
+        dir.path(),
+        "independent",
+        independent,
+        OptimizationLevel::O2,
+    );
+    assert_exit_zero(&out, "formatting from an independent buffer");
+    let aliased = independent.replace("write_fmt(target.ref", "write_fmt(data.ref");
+    let (errors, diag) = check_case(dir.path(), "aliased", &aliased);
+    assert!(
+        errors > 0 && diag.contains("E7307"),
+        "growing the output may invalidate its own borrowed field:\n{diag}"
+    );
+}

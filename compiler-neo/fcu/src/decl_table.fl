@@ -11,7 +11,7 @@ use luna_pool.{NominalKind, SemanticPool, TermId, TypeLayout, TypeRef}
 use source_map.FileId;
 use std.mem.{AllocErr, Allocator, DefaultAllocator, Layout, RawBlock, deliver_alloc}
 use std.prelude.*;
-use std.sync.{Arc, RwLock, RwLockReadGuard, Send, Sync}
+use std.sync.{FrozenArc, RwLock, RwLockReadGuard, Send, Sync}
 use verify_summary.{FnVerificationSummary, SummaryErr}
 
 pub struct DeclMeta {
@@ -38,6 +38,8 @@ pub struct DeclMeta {
     pub intrinsic_enum: bool = false,
     pub builtin_callable: ?SymId = null,
     pub encoding: ?luna_pool.EnumRepr = null,
+    pub minimum_alignment: u32 = 1u32,
+    pub has_field_alignment: bool = false,
     pub comptime_phase: bool = false,
     pub is_spec: bool = false,
     pub is_final: bool = false,
@@ -145,12 +147,12 @@ unsafe impl Send for DenseDeclTable {}
 
 unsafe impl Sync for DenseDeclTable {}
 
--- Lock-free handle to an immutable `BodyIr` stored in `Arc<BodyIr>`.
--- Cloning the 8-byte `Arc` releases `DenseDeclTable.storage` immediately,
+-- Lock-free handle to an immutable `BodyIr` stored in `FrozenArc<BodyIr>`.
+-- Cloning the 8-byte `FrozenArc` releases `DenseDeclTable.storage` immediately,
 -- eliminating recursive writer-preferring `RwLock` deadlocks and read lock
 -- convoys across parallel elaboration and verification workers.
 pub struct BodyRead {
-    body: Arc<BodyIr>,
+    body: FrozenArc<BodyIr>,
 }
 
 unsafe impl Send for BodyRead {}
@@ -158,7 +160,7 @@ unsafe impl Send for BodyRead {}
 unsafe impl Sync for BodyRead {}
 
 impl BodyRead {
-    pub fn view(*self) -> &self *BodyIr = unsafe { self.body.as_ptr() }
+    pub fn view(*self) -> &self *BodyIr = unsafe { self.body.as_ref().as_ptr() }
 
     pub fn expr_count(*self) -> usize = self.view().expr_count();
 
@@ -187,7 +189,12 @@ impl BodySource {
 
     pub fn expr_count(*self) -> usize = self.entry.expr_count();
 
-    pub fn open(*self) -> BodyRead = BodyRead { body: self.entry.acquire_reader() }
+    pub fn open(*self) -> BodyRead
+    where
+        outcomes self.entry.retain_outcomes(),
+    {
+        BodyRead { body: self.entry.acquire_reader() }
+    }
 }
 
 impl DenseDeclTable {
@@ -244,6 +251,9 @@ impl DenseDeclTable {
 
     pub spec fn mutate_outcomes(*self) -> MemoryEffect =
         modify(self) and kill(self.storage) and io_effect();
+
+    spec fn header_outcomes(*self, changed: MemoryView) -> MemoryEffect =
+        modify(self) and kill(self.storage.payload().publication_buffers(), changed) and io_effect();
 
     pub spec fn body_outcomes(*self, body: MemoryView) -> MemoryEffect =
         self.mutate_outcomes() and modify(body) and connect(body, self);
@@ -347,7 +357,7 @@ impl DenseDeclTable {
                     .transparent = transparent,
                     .public_member = public_member,
                 )!;
-        self.published.publish(cols, id);
+        self.published.publish(guard.as_ptr(), id);
         id
     }
 
@@ -385,7 +395,7 @@ impl DenseDeclTable {
         let range = cols.register_hir(hir)!;
         for j in 0usize..range.len_usize() {
             let id = DeclId.from_index(range.start_usize() + j).ok_or(AllocErr.OutOfMemory)!;
-            self.published.publish(cols, id);
+            self.published.publish(guard.as_ptr(), id);
         }
         range
     }
@@ -544,12 +554,17 @@ impl DenseDeclTable {
         id: DeclId,
         fields: Slice<TermId>,
         .names: Slice<SymId> = Slice<SymId>.empty(),
+        .public_fields: Slice<bool> = Slice<bool>.empty(),
+        .minimum_alignment: u32 = 1u32,
+        .field_alignments: Slice<u32> = Slice<u32>.empty(),
         .kind: NominalKind = .structure,
         .encoding: ?luna_pool.EnumRepr = null,
         .has_quote_params: bool = false,
     ) -> bool
     where
-        outcomes self.mutate_outcomes(),
+        outcomes
+            self.header_outcomes(self.storage.payload().field_buffers())
+                and read(fields, names, public_fields, field_alignments),
     {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
@@ -558,6 +573,9 @@ impl DenseDeclTable {
                 id,
                 fields,
                 .names = names,
+                .public_fields = public_fields,
+                .minimum_alignment = minimum_alignment,
+                .field_alignments = field_alignments,
                 .kind = kind,
                 .encoding = encoding,
                 .has_quote_params = has_quote_params,
@@ -569,7 +587,20 @@ impl DenseDeclTable {
     -- Name and type come from the same published version.
     pub fn named_field(*self, id: DeclId, index: usize) -> ?Tuple<SymId, TermId> {
         let row = self.published.get(id)?;
-        row.fields.get(index)
+        let (name, ty, _, _) = row.fields.get(index)?;
+        (name, ty)
+    }
+
+    pub fn field_alignment(*self, id: DeclId, index: usize) -> ?u32 {
+        let row = self.published.get(id)?;
+        let (_, _, _, alignment) = row.fields.get(index)?;
+        alignment
+    }
+
+    pub fn field_is_public(*self, id: DeclId, index: usize) -> bool {
+        let row? = self.published.get(id) else { return false; }
+        let (_, _, visible, _)? = row.fields.get(index) else { return false; }
+        visible
     }
 
     pub fn field_type(*self, id: DeclId, index: usize) -> ?TermId {
@@ -585,7 +616,7 @@ impl DenseDeclTable {
 
     pub fn set_associated(*self, id: DeclId, items: Slice<DeclId>) -> bool
     where
-        outcomes self.mutate_outcomes(),
+        outcomes self.header_outcomes(self.storage.payload().associated.buffer()) and read(items),
     {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
@@ -601,7 +632,7 @@ impl DenseDeclTable {
 
     pub fn set_layout(*self, id: DeclId, value: TypeLayout, offsets: Slice<u64>) -> bool
     where
-        outcomes self.mutate_outcomes(),
+        outcomes self.header_outcomes(self.storage.payload().offsets.buffer()) and read(offsets),
     {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
@@ -627,7 +658,11 @@ impl DenseDeclTable {
 
     pub fn try_append_extra(*self, words: Slice<u32>) -> !AllocErr ExtraSlice
     where
-        outcomes self.mutate_outcomes(),
+        outcomes
+            modify(self)
+                and kill(self.storage.payload().summary_extra.buffer())
+                and read(words)
+                and io_effect(),
     {
         let guard = self.storage.write();
         guard.as_ptr().append_extra(words)
@@ -635,7 +670,11 @@ impl DenseDeclTable {
 
     pub fn append_extra(*self, words: Slice<u32>) -> ExtraSlice
     where
-        outcomes self.mutate_outcomes(),
+        outcomes
+            modify(self)
+                and kill(self.storage.payload().summary_extra.buffer())
+                and read(words)
+                and io_effect(),
     {
         deliver_alloc<DefaultAllocator.default>(self.try_append_extra(words))
     }
@@ -670,17 +709,23 @@ impl DenseDeclTable {
         unsafe { guard.as_ptr() }.cached_body_slot(id).is_some()
     }
 
-    pub fn body_source(*self, id: DeclId) -> &self ?BodySource {
+    spec fn retain_body_outcomes(*self) -> MemoryEffect = modify(self.storage, .external) and heap_effect();
+
+    pub fn body_source(*self, id: DeclId) -> ?BodySource
+    where
+        outcomes self.retain_body_outcomes(),
+    {
         let guard = self.storage.read();
         let cols = unsafe { guard.as_ptr() }
         let slot = cols.cached_body_slot(id)?;
-        if cols.bodies[slot.index()] is entry? do {
-            return BodySource { entry: entry.snapshot() }
-        }
-        null
+        let entry = cols.body_snapshot(slot)?;
+        BodySource { entry: entry }
     }
 
-    pub fn body(*self, id: DeclId) -> &self ?BodyRead {
+    pub fn body(*self, id: DeclId) -> ?BodyRead
+    where
+        outcomes self.retain_body_outcomes(),
+    {
         let guard = self.storage.read();
         let cols = unsafe { guard.as_ptr() }
         let slot = cols.cached_body_slot(id)?;
@@ -740,6 +785,21 @@ test field_names_follow_the_published_domain_range {
     std.panic.assert(table.set_fields(b, field.as_slice(), .names = names.as_slice()));
     let bad = [TermId.ty_bool, TermId.ty_str];
     std.panic.assert(not table.set_fields(b, bad.as_slice(), .names = names.as_slice()));
+    std.panic.assert(not table.field_is_public(b, 0usize));
+    std.panic.assert(not table.set_fields(b, field.as_slice(), .public_fields = [true, false].as_slice()));
+    std
+        .panic
+        .assert(
+            table
+                .set_fields(
+                    b,
+                    field.as_slice(),
+                    .names = names.as_slice(),
+                    .public_fields = [true].as_slice(),
+                ),
+        );
+    std.panic.assert(table.field_is_public(b, 0usize));
+    std.panic.assert(not table.field_is_public(b, 1usize));
     let (key, ty) = table.named_field(b, 0usize).unwrap();
     std.panic.assert_eq(key, names[0usize].*);
     std.panic.assert_eq(ty, TermId.ty_i32);
@@ -758,17 +818,23 @@ test budget_round_trip_preserves_replacement_discard_and_slot_repair {
     let other = table.ref.add();
     std.panic.assert(table.ref.set_body(hot, BodyIr.new(hot)));
     var build = luna_body_ir.BodyIrBuilder.new(cold);
-    let value = build.push_expr(
-        RawOp.lit_u64,
-        0x99884433u64,
-        TypeRef.pure_core(luna_pool.TermId.ty_u64),
-    );
+    let value =
+        build
+            .push_expr(
+                RawOp.lit_u64,
+                0x99884433u64,
+                TypeRef.pure_core(luna_pool.TermId.ty_u64),
+            );
     std.panic.assert(table.ref.set_body(cold, build.finish(value).unwrap()));
     std.panic.assert(table.ref.set_body(other, BodyIr.new(other)));
     std.panic.assert(table.ref.has_cached_body(cold));
     std.panic.assert_eq(table.ref.body(cold).unwrap().raw_data_of(value), 0x99884433u64);
     std.panic.assert(not table.ref.set_body(hot, BodyIr.new(other)));
     std.panic.assert_eq(table.ref.resident_body_bytes(), bytes);
+    -- A retained generation owns its reference independently of the table slot.
+    let resident = table.ref.body_source(hot).unwrap();
+    let archive = table.ref.body_source(cold).unwrap();
+    let opened = resident.open();
     std.panic.assert(table.ref.discard_body(hot));
     std.panic.assert_eq(table.ref.resident_body_bytes(), 0usize);
     std.panic.assert(table.ref.body(other).unwrap().view().owner.* == other);
@@ -777,6 +843,9 @@ test budget_round_trip_preserves_replacement_discard_and_slot_repair {
     std.panic.assert(table.ref.discard_body(cold));
     std.panic.assert(not table.ref.has_cached_body(cold));
     std.panic.assert(table.ref.body(cold).is_none());
+    std.panic.assert_eq(resident.open().view().owner.*, hot);
+    std.panic.assert_eq(opened.view().owner.*, hot);
+    std.panic.assert_eq(archive.open().raw_data_of(value), 0x99884433u64);
     std.panic.assert(table.ref.discard_body(other));
     std.panic.assert_eq(table.ref.resident_body_bytes(), 0usize);
 }

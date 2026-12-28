@@ -32,9 +32,16 @@ impl Members {
         if tag matches .optional or .lift_op {
             let item = TermId.from_raw(p.data_of(t.core)).ok_or(VerifyErr.MissingWitness)!;
             var fields = Vec<TypeRef>.new();
-            fields.push(
-                p.try_instantiate(TypeRef.with_env(item, t.env), Slice<TypeRef>.empty(), .local = local).unwrap(),
-            );
+            fields
+                .push(
+                    p
+                        .try_instantiate(
+                            TypeRef.with_env(item, t.env),
+                            Slice<TypeRef>.empty(),
+                            .local = local,
+                        )
+                        .unwrap(),
+                );
 
             return Self { fields: fields }
         }
@@ -124,7 +131,10 @@ impl Members {
                             == 1u32 => p.extra_word(count, 1usize).ok_or(VerifyErr.MissingWitness)!,
                     -- Keep one ownership slot while the count is a formal value.
                     -- Actual element locations are materialized at instantiation.
-                    .bound or .bound_large or .rigid_value or .comptime_call
+                    .bound
+                    or .bound_large
+                    or .rigid_value
+                    or .comptime_call
                         if p.sort(count)
                             == .comptime_val => return Self { fields: Vec<TypeRef>.new(), deferred: true },
                     _ => return error VerifyErr.MissingWitness,

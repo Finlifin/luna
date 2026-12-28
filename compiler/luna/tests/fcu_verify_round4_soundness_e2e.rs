@@ -485,6 +485,615 @@ where requires separated(src, dst.right.buffer())
 }
 
 #[test]
+fn direct_range_separation_preserves_the_declared_receiver() {
+    let dir = fresh_temp_dir("direct-range-separation");
+    let base = r#"use std.prelude.*;
+struct Pair { left: String, right: String, }
+fn sink(src: str, dst: *T) where T, requires separated(src, dst) {}
+fn bytes(src: Slice<u8>, dst: *T) where T, requires separated(src, dst) {}
+fn raw(src: *u8, dst: *T) where T, requires separated(src, dst) {}
+"#;
+    let valid = r#"
+fn pass(text: str, dst: *T) where T, requires separated(text, dst) {
+    sink(text, dst);
+    if text.byte_length() != 0u64 {
+        unsafe { raw(text.ptr(), dst); }
+    }
+}
+fn project(pair: *Pair, dst: *T) where T, requires separated(pair.left.buffer(), dst) {
+    sink(pair.left.as_str(), dst);
+    bytes(pair.left.as_bytes(), dst);
+}
+fn forward(src: Slice<u8>, dst: *T) where T, requires separated(src, dst) {
+    bytes(src, dst);
+}
+fn literal() {
+    var n = 0u8;
+    sink("static", n.ref);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "valid", &format!("{base}{valid}"));
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        (
+            "sibling",
+            "fn bad(p: *Pair, dst: *T) where T, requires separated(p.left.buffer(), dst) { sink(p.right.as_str(), dst); }",
+        ),
+        (
+            "receiver",
+            "fn bad(p: *Pair, dst: *T) where T, requires separated(p.left, dst) { sink(p.left.as_str(), dst); }",
+        ),
+        ("same", "fn bad(src: *String) { sink(src.as_str(), src); }"),
+        (
+            "loaded",
+            "fn bad(src: Slice<*u8>, dst: *T) where T, requires separated(src, dst) { raw(src[0usize].*, dst); }",
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &format!("{base}{invalid}"));
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn carried_local_allocation_preserves_the_provenance_of_its_elements() {
+    let dir = fresh_temp_dir("carried-buffer-elements");
+    let independent = r#"use std.prelude.*;
+
+struct Sink { calls: usize, }
+struct Label { message: ?str, }
+struct Report { labels: Slice<Label>, }
+derive Clone, Copy for Label;
+derive Clone, Copy for Report;
+
+fn write(report: Report, out: *Sink)
+where requires separated(report'reach, out)
+{
+    out.calls.* += report.labels.len();
+}
+
+pub fn main() {
+    let one = Label { message: "ok" }
+    let labels = [one];
+    var report = Report { labels: labels.as_slice() }
+    var writer = Sink { calls: 0usize }
+    write(report, writer.ref);
+    var many = Vec<Label>.new();
+    for i in 0usize..8usize { many.push(one); }
+    report.labels = many.as_slice();
+    write(report, writer.ref);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "independent", independent);
+    assert_eq!(errors, 0, "{diagnostics}");
+    // A connected literal must not need a stale direct dependency
+    // from a previous assignment of the same report field.
+    let fresh = independent
+        .replace("    var report = Report { labels: labels.as_slice() }", "")
+        .replace("    write(report, writer.ref);\n    var many", "    var many")
+        .replace(
+            "report.labels = many.as_slice();",
+            "let report = Report { labels: many.as_slice() }",
+        );
+    let (errors, diagnostics) = check_case(&dir, "fresh", &fresh);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let borrowed = r#"use std.prelude.*;
+
+struct Sink { calls: usize, }
+struct Label { message: *Sink, }
+struct Report { labels: Slice<Label>, }
+
+fn write(report: Report, out: *Sink)
+where requires separated(report'reach, out)
+{
+    out.calls.* += report.labels.len();
+}
+
+pub fn main() {
+    var writer = Sink { calls: 0usize }
+    var many = Vec<Label>.new();
+    many.push(Label { message: writer.ref });
+    let report = Report { labels: many.as_slice() }
+    write(report, writer.ref);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "borrowed", borrowed);
+    assert!(
+        errors > 0 && diagnostics.contains("E7307") && diagnostics.contains("same local `writer`"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn carried_local_projected_allocation_requires_distinct_owners() {
+    let dir = fresh_temp_dir("carried-projected-allocation");
+    let source = r#"use std.prelude.*;
+
+struct Value { text: str }
+struct Batch { values: Slice<Value> }
+fn append(batch: Batch, out: *String)
+where requires separated(batch'reach, out)
+{
+    out.push_str(batch.values[0usize].text.*);
+}
+pub fn replay() {
+    var sink = String.from_str("borrowed");
+    let input: Value = Value { text: sink.as_str() }
+    let items = [input];
+    var dest = String.new();
+    append(Batch { values: items.as_slice() }, dest.ref);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "independent", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let alias = source.replace("dest.ref", "sink.ref");
+    let (errors, diagnostics) = check_case(&dir, "alias", &alias);
+    assert!(
+        errors > 0 && diagnostics.contains("E7307") && diagnostics.contains("same local `sink`"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn carried_local_forwarding_requires_the_buffer_path_and_slot_capability() {
+    let dir = fresh_temp_dir("carried-project-forwarding");
+    let source = r#"use std.prelude.*;
+
+struct Pair { left: String, right: String, }
+struct Payload { text: str, tag: str, }
+fn send(input: Payload, out: *T)
+where T, requires separated(input'reach, out)
+{}
+fn forward(pair: *Pair, out: *T)
+where
+    T,
+    requires separated(pair.left.buffer(), out),
+    requires out.ghost.mutability == .writable,
+{
+    send(Payload { text: pair.left.as_str(), tag: "x" }, out);
+}
+"#;
+    // The usual shared cache is already warm. Retain the declared
+    // allocation path even if verifying the sysroot evicted a body.
+    let entry = dir.join("forward.fl");
+    let cache = dir.join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(&entry, source).unwrap();
+    for phase in ["cold", "warm"] {
+        let result = check_path_fcu(&entry, &repo_root().join("library"), &cache, 2).unwrap();
+        assert_eq!(result.error_count, 0, "{phase}: {:?}", result.diagnostics);
+    }
+    for (name, invalid) in [
+        (
+            "sibling",
+            source.replace("text: pair.left", "text: pair.right"),
+        ),
+        (
+            "receiver",
+            source.replace("pair.left.buffer()", "pair.left"),
+        ),
+        (
+            "no_capability",
+            source.replace("requires out.ghost.mutability == .writable,", ""),
+        ),
+        ("read_only", source.replace(".writable", ".read_only")),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn carried_local_quote_witness_does_not_replace_the_output_pointer() {
+    let dir = fresh_temp_dir("separated-pointer-quote");
+    let source = r#"use std.prelude.*;
+use std.mem.{Allocator, ArenaAllocator, DecideAllocErr}
+
+fn render(output: *String<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) void
+where A :- Allocator, quote alloc: lift *A
+{
+    std.fmt.format_into(output, "({}:{})", 3usize, 1usize)
+}
+
+pub fn main() -> i32 {
+    var arena = ArenaAllocator.new();
+    var output = String<.A = ArenaAllocator, .allocator = arena.ref>.new();
+    render(output.ref).unwrap();
+    std.panic.assert_eq(output.as_str(), "(3:1)");
+    0
+}
+"#;
+    let cache = dir.join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    let entry = dir.join("format.fl");
+    let bin = dir.join("format");
+    fs::write(&entry, source).unwrap();
+    for phase in ["cold", "warm"] {
+        let opts = FcuBuildOptions {
+            jobs: 2,
+            opt_level: OptimizationLevel::O0,
+            ..Default::default()
+        };
+        build_path_fcu(&entry, &repo_root().join("library"), &cache, &bin, opts)
+            .unwrap_or_else(|e| panic!("{phase}: {e}"));
+        assert!(Command::new(&bin).status().unwrap().success(), "{phase}");
+    }
+    let alias = source.replace(
+        "render(output.ref).unwrap();",
+        r#"std.fmt.format_into(output.ref, "{}", output.as_str()).unwrap();"#,
+    );
+    let (errors, diagnostics) = check_case(&dir, "alias", &alias);
+    assert!(
+        errors > 0 && diagnostics.contains("E7307") && diagnostics.contains("same local `output`"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn forwarded_allocation_element_excludes_loaded_pointer_fields() {
+    let dir = fresh_temp_dir("separated-element-address");
+    let source = r#"use std.prelude.*;
+struct Field { address: *u8 }
+struct Pair { left: Vec<Field>, right: Vec<Field>, }
+fn sink(value: *Field, out: *T)
+where T, requires separated(value, out)
+{}
+fn forward(pair: *Pair, out: *T)
+where T, requires separated(pair.left.buffer(), out)
+{
+    let field? = pair.left.get_ref(0usize) else { return; }
+    sink(field, out);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "field", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        ("sibling", source.replace("pair.left.get_ref", "pair.right.get_ref")),
+        ("descriptor", source.replace("pair.left.buffer()", "pair.left")),
+        (
+            "loaded",
+            source
+                .replace("value: *Field", "value: *u8")
+                .replace("sink(field, out)", "sink(field.address.*, out)"),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn forwarded_allocation_of_by_value_formal_keeps_its_entry_path() {
+    let dir = fresh_temp_dir("separated-inline-value");
+    let source = r#"use std.prelude.*;
+
+struct Pair { left: String, right: String, }
+struct Payload { text: str, tag: str, }
+fn send(input: Payload, out: *T)
+where T, requires separated(input'reach, out)
+{}
+fn forward(pair: Pair, out: *T)
+where
+    T,
+    requires separated(pair.left.buffer(), out),
+    requires out.ghost.mutability == .writable,
+{
+    send(Payload { text: pair.left.as_str(), tag: "x" }, out);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "owned", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let alias = source.replace("text: pair.left", "text: pair.right");
+    let (errors, diagnostics) = check_case(&dir, "sibling", &alias);
+    assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+}
+
+#[test]
+fn forwarded_allocation_element_requires_its_own_nested_buffer() {
+    let dir = fresh_temp_dir("separated-nested-element");
+    let source = r#"use std.prelude.*;
+
+struct Row { labels: Vec<u8>, notes: Vec<u8>, }
+struct Table { rows: Vec<Row>, other: Vec<Row>, }
+
+fn write(row: *Row, out: *T)
+where
+    T,
+    requires separated(row.labels, out),
+    requires separated(row.labels.buffer(), out),
+{}
+
+fn emit(table: *Table, out: *T)
+where
+    T,
+    requires separated(table.rows.buffer(), out),
+    requires separated(table.rows.elements().labels.buffer(), out),
+{
+    let item? = table.rows.get_ref(0usize) else { return; }
+    write(item, out);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "both", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        (
+            "outer_only",
+            source.replace(
+                "requires separated(table.rows.elements().labels.buffer(), out),",
+                "",
+            ),
+        ),
+        (
+            "inner_only",
+            source.replace("requires separated(table.rows.buffer(), out),", ""),
+        ),
+        (
+            "wrong_member",
+            source.replace("elements().labels", "elements().notes"),
+        ),
+        (
+            "wrong_owner",
+            source.replace("rows.elements()", "other.elements()"),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn forwarded_allocation_connected_elements_keep_both_owner_paths() {
+    let dir = fresh_temp_dir("separated-connected-elements");
+    let source = r#"use std.prelude.*;
+
+struct Item {
+    message: String,
+    sibling: String,
+}
+
+pub struct Input {
+    notes: Vec<Item>,
+    ignored: Vec<Item>,
+}
+
+struct Scratch {
+    entries: Vec<str>,
+}
+
+impl Scratch {
+    fn flush(self, out: *String)
+    where
+        requires separated(self'reach, out),
+        requires separated(self.entries.buffer(), out),
+        requires out.ghost.mutability == .writable,
+    {
+        for i in 0usize..self.entries.len() {
+            out.push_str(self.entries.get_ref(i).unwrap().*);
+        }
+    }
+}
+
+fn render(src: *Input, out: *String)
+where
+    requires separated(src, out),
+    requires separated(src.notes.buffer(), out),
+    requires separated(src.notes.elements().message.buffer(), out),
+    requires separated(.constant, out),
+    requires out.ghost.mutability == .writable,
+{
+    var entries = Vec<str>.new();
+    for i in 0usize..src.notes.len() {
+        entries.push(src.notes.get_ref(i).unwrap().message.as_str());
+    }
+    entries.push("constant");
+    let scratch = Scratch { entries: entries }
+    scratch.flush(out);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "valid", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        (
+            "outer_only",
+            source.replace(
+                "requires separated(src.notes.elements().message.buffer(), out),",
+                "",
+            ),
+        ),
+        (
+            "inner_only",
+            source.replace("requires separated(src.notes.buffer(), out),", ""),
+        ),
+        (
+            "wrong_member",
+            source.replace("elements().message", "elements().sibling"),
+        ),
+        (
+            "wrong_owner",
+            source.replace("src.notes.buffer()", "src.ignored.buffer()"),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn reflected_scalar_copy_drops_the_source_borrow_only_after_reading() {
+    let dir = fresh_temp_dir("reflected-scalar-copy");
+    let source = r#"use std.prelude.*;
+struct Delta { amount: i64, }
+struct Writer { text: String, }
+impl Writer {
+    fn write(*self, piece: str) { self.text.push_str(piece); }
+    fn param(*self, v: *V)
+    where V, outcomes read(v)
+    {}
+}
+fn assignments(w: *Writer, values: *P) where P {
+    const fields = meta.reflection.record_field_names(P);
+    inline for i in 0..fields.len() {
+        const sym: Symbol = fields[i];
+        let v = meta.structs.field_ptr(values, sym);
+        inline if meta.structs.FieldType(P, sym) == Delta {
+            let amount: i64 = v.amount.*;
+            w.write("n");
+            w.param(amount.ref);
+        }
+    }
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "copied", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        (
+            "pointer",
+            source.replace("let amount: i64 = v.amount.*;", "let amount = v.amount;"),
+        ),
+        (
+            "stale",
+            source.replace(
+                "let amount: i64 = v.amount.*;",
+                r#"w.write("m"); let amount: i64 = v.amount.*;"#,
+            ),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7302"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn owned_element_allocations_are_disjoint_from_a_distinct_local_slot() {
+    let dir = fresh_temp_dir("owned-element-direct-slot");
+    let source = r#"use std.prelude.*;
+
+struct Item { value: String, }
+struct Row { slots: Vec<Item>, notes: Vec<String>, }
+struct Batch { rows: Vec<Row>, }
+
+fn emit(row: *Row, out: *W)
+where
+    W,
+    requires separated(.constant, out),
+    requires separated(row, out),
+    requires separated(row.slots.buffer(), out),
+    requires separated(row.slots.elements().value.buffer(), out),
+    requires separated(row.notes.buffer(), out),
+    requires separated(row.notes.elements().buffer(), out),
+{}
+
+fn run(batch: Batch) {
+    var writer = String.new();
+    let row = batch.rows.get_ref(0usize).unwrap();
+    emit(row, writer.ref);
+}
+"#;
+    let indexed = source.replace("batch.rows.get_ref(0usize).unwrap()", "batch.rows[0usize]");
+    for (name, case) in [("borrow", source), ("index", indexed.as_str())] {
+        let (errors, diagnostics) = check_case(&dir, name, case);
+        assert_eq!(errors, 0, "{name}: {diagnostics}");
+    }
+    for (name, invalid) in [
+        (
+            "alias",
+            source.replace("writer.ref", "row.notes.get_ref(0usize).unwrap()"),
+        ),
+        (
+            "pointer_member",
+            source
+                .replace("value: String", "value: *String")
+                .replace("value.buffer()", "value.*.buffer()"),
+        ),
+        (
+            "other_region",
+            source
+                .replace("out: *W", "out: *String")
+                .replace("    W,", "")
+                .replace(
+                    "notes.elements().buffer(), out",
+                    "notes.elements().buffer(), out.buffer()",
+                ),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn projected_range_requires_an_independent_inline_owner() {
+    let dir = fresh_temp_dir("projected-range-separation");
+    let base = r#"use std.prelude.*;
+struct Target { bytes: Vec<u8> }
+fn consume(dst: *Target, src: Slice<u8>)
+where requires separated(src, dst.bytes.storage_view())
+{
+    dst.bytes.clear();
+    for i in 0usize..src.len() {
+        dst.bytes.push(src[i].*);
+    }
+}
+"#;
+    let good = r#"
+fn copy(dst: *Target, split: usize) {
+    let text = String.from_str("ab");
+    consume(dst, text.as_bytes());
+    consume(dst, text.as_bytes().slice(0usize, split).unwrap());
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "projected", &format!("{base}{good}"));
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        (
+            "same_storage",
+            "fn bad(dst: *Target) { consume(dst, dst.bytes.as_slice()); }",
+        ),
+        (
+            "loaded_pointer",
+            r#"struct Holder { ptr: *Target, bytes: Vec<u8> }
+fn bad(dst: *Target, holder: *Holder) {
+    consume(dst, holder.ptr.*.bytes.as_slice());
+}"#,
+        ),
+        (
+            "merged_alias",
+            r#"fn bad(dst: *Target, choose: bool) {
+    let text = String.from_str("ab");
+    let bytes = if choose { text.as_bytes() } else { dst.bytes.as_slice() }
+    consume(dst, bytes);
+}"#,
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &format!("{base}{invalid}"));
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn explicit_empty_result_discharges_only_carried_separation() {
     let dir = fresh_temp_dir("empty-carried-call");
     let source = r#"use std.prelude.*;
@@ -518,6 +1127,367 @@ fn retain(rows: Slice<Slice<u8>>) -> &empty_view() Slice<Slice<u8>> {
 }
 
 #[test]
+fn a_returned_payload_borrows_the_current_variant_until_the_next_overwrite() {
+    let dir = fresh_temp_dir("returned-layout");
+    let inline = r#"use std.prelude.*;
+
+struct Holder { slab: ?u32, count: u64 }
+
+fn step(p: *u32) -> &p *u32 {
+    p.* += 1u32;
+    p
+}
+
+impl Holder {
+    fn get(*self) -> &self.slab *u32 {
+        if self.slab is owner? do {
+            return owner;
+        }
+        std.panic.panic("no owner")
+    }
+
+    fn submit(*self) -> u32 {
+        if self.slab is null do { self.slab.* = 4u32; }
+        let result = step(self.get());
+        self.count.* += 1u64;
+        result.*
+    }
+}
+"#;
+    let boxed = inline
+        .replace("slab: ?u32", "slab: ?Box<u32>")
+        .replace("return owner;", "return owner.as_ptr();")
+        .replace("self.slab.* = 4u32", "self.slab.* = Box<u32>.new(4u32)");
+    for (name, source) in [("inline", inline), ("boxed", &boxed)] {
+        let (errors, diagnostics) = check_case(&dir, name, source);
+        assert_eq!(errors, 0, "{diagnostics}");
+        for (tag, use_view) in [("read", "result.*"), ("relay", "step(result).*")] {
+            let stale = source.replace("result.*", &format!("self.slab.* = null; {use_view}"));
+            let (errors, diagnostics) = check_case(&dir, &format!("{name}_{tag}"), &stale);
+            assert!(
+                errors > 0 && (diagnostics.contains("E7303") || diagnostics.contains("E7302")),
+                "{name} {tag}: {diagnostics}"
+            );
+        }
+    }
+}
+
+#[test]
+fn separated_pointer_loads_follow_stored_addresses_through_updates() {
+    let dir = fresh_temp_dir("separated-pointer-loads");
+    let source = r#"use std.prelude.*;
+struct Value { borrowed: *u32 }
+struct Context { target: *Value, sibling: *Value }
+fn render(ctx: *Context, source: ?*Value)
+where requires separated(source'reach, ctx.target.*'reach)
+{}
+fn run(input: *u32) {
+    var dst = Value { borrowed: input }
+    var ctx = Context { target: dst.ref, sibling: dst.ref }
+    let src = Value { borrowed: input }
+    UPDATE
+    render(ctx.ref, src.ref);
+}
+"#;
+    for (label, update, valid) in [
+        ("distinct", "", true),
+        ("sibling", "ctx.sibling = src.ref;", true),
+        ("direct", "ctx.target = src.ref;", false),
+        (
+            "branch",
+            "if input.* != 0u32 { ctx.target = src.ref; }",
+            false,
+        ),
+        (
+            "overwrite",
+            "ctx.target = src.ref; ctx.target = dst.ref;",
+            true,
+        ),
+        ("indirect", "let p = ctx.ref; p.target.* = src.ref;", false),
+        (
+            "indirect_sibling",
+            "let p = ctx.ref; p.sibling.* = src.ref;",
+            true,
+        ),
+        (
+            "indirect_overwrite",
+            "let p = ctx.ref; p.target.* = src.ref; p.target.* = dst.ref;",
+            true,
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, label, &source.replace("UPDATE", update));
+        if valid {
+            assert_eq!(errors, 0, "{label}: {diagnostics}");
+        } else {
+            assert!(
+                errors > 0 && diagnostics.contains("E7307"),
+                "{label}: {diagnostics}"
+            );
+        }
+    }
+    let plain = source
+        .replace("UPDATE", "")
+        .replace("?*Value", "*Value")
+        .replace("'reach", "")
+        .replace("ctx.ref, src.ref", "ctx.ref, dst.ref");
+    let (errors, diagnostics) = check_case(&dir, "plain", &plain);
+    assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+    let nested = source
+        .replace("UPDATE", "")
+        .replace("?*Value", "Value")
+        .replace("ctx.ref, src.ref", "ctx.ref, src")
+        .replace("ctx.target.*'reach", "ctx.target.*.borrowed.*'reach");
+    let (errors, diagnostics) = check_case(&dir, "nested", &nested);
+    assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+    let distinct = nested.replace(
+        "let src = Value { borrowed: input }",
+        "var local = 0u32; let src = Value { borrowed: local.ref }",
+    );
+    let (errors, diagnostics) = check_case(&dir, "distinct_nested", &distinct);
+    assert_eq!(errors, 0, "{diagnostics}");
+}
+
+#[test]
+fn aggregate_loans_follow_projection_and_scope_exit() {
+    let dir = fresh_temp_dir("aggregate_loan_scope");
+    let source = r#"use std.prelude.*;
+struct Unit { data: Vec<u32>, result: ?u32 = null }
+struct State { unit: *Unit, value: ?u32, other: *Unit }
+struct Wrap { payload: State }
+fn build() -> Unit {
+    var scratch = Unit { data: Vec<u32>.new() }
+    var sibling = Unit { data: Vec<u32>.new() }
+    let keep = do {
+        let unit = scratch.ref;
+        var state = State { unit: unit, value: unit.result.*, other: sibling.ref }
+        state.other
+    }
+    let out = scratch;
+    let _ = keep.data.len();
+    out
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "sibling_only", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (label, value) in [
+        ("pointer", "state.unit"),
+        ("nested", "let wrap = Wrap { payload: state } wrap.payload.unit"),
+    ] {
+        let src = source.replace("state.other", value);
+        let (errors, diagnostics) = check_case(&dir, label, &src);
+        assert!(
+            errors > 0 && diagnostics.contains("E7403"),
+            "{label}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn separation_survives_typed_sibling_stores_but_not_pointer_replacement() {
+    let dir = fresh_temp_dir("separation-slot-stores");
+    let source = r#"use std.prelude.*;
+struct Value { id: u32 }
+struct State { world: *Value, result: ?*?u32 }
+fn emit(module: *State, debug: ?*Value)
+where requires separated(debug'reach, module.world.*'reach)
+{}
+fn definitions(module: *State, session: ?*Value)
+where requires separated(session'reach, module.world.*'reach)
+{
+    for i in 0usize..2usize {
+        if module.result.* is out? do {
+            out.* = 1u32;
+        }
+        emit(module, session);
+    }
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "scalar", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let invalid = source
+        .replace("?*Value", "*Value")
+        .replace("?*?u32", "?**Value")
+        .replace("out.* = 1u32;", "out.* = session;");
+    let (errors, diagnostics) = check_case(&dir, "pointer_alias", &invalid);
+    assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+}
+
+#[test]
+fn separated_pointer_paths_can_share_a_formal_slot() {
+    let dir = fresh_temp_dir("same-formal-pointer-paths");
+    let source = r#"use std.prelude.*;
+struct Context { left: *u32, right: *u32 }
+fn touch(ctx: *Context)
+where requires separated(ctx.left.*, ctx.right.*)
+{}
+fn caller() {
+    var a = 0u32;
+    var b = 0u32;
+    var ctx = Context { left: a.ref, right: b.ref }
+    touch(ctx.ref);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "distinct", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (label, invalid) in [
+        ("initial", source.replace("right: b.ref", "right: a.ref")),
+        ("repeated", source.replace("ctx.right.*", "ctx.left.*")),
+        (
+            "store",
+            source.replace("touch(ctx.ref);", "ctx.left = b.ref; touch(ctx.ref);"),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, label, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{label}: {diagnostics}"
+        );
+    }
+    // Precondition erasure is diagnosed during function coercion,
+    // before argument alias checks.
+    let erased = source.replace("touch(ctx.ref);", "let f = touch; f(ctx.ref);");
+    let (errors, diagnostics) = check_case(&dir, "erased", &erased);
+    assert!(errors > 0 && diagnostics.contains("E2268"), "{diagnostics}");
+}
+
+#[test]
+fn separated_pointer_load_forwarding_requires_unchanged_paths() {
+    let dir = fresh_temp_dir("separated-pointer-forwarding");
+    let source = r#"use std.prelude.*;
+struct Context { target: *u32, sibling: *u32 }
+fn render(ctx: *Context, source: *u32)
+where requires separated(source, ctx.target.*)
+{}
+fn relay(ctx: *Context, source: *u32)
+where requires separated(ctx.target.*, source)
+{
+    render(ctx, source);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "exact", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (label, invalid) in [
+        (
+            "sibling",
+            source.replace("ctx.target.*, source", "ctx.sibling.*, source"),
+        ),
+        (
+            "root",
+            source.replace("ctx.target.*, source", "ctx, source"),
+        ),
+        (
+            "write",
+            source.replace(
+                "render(ctx, source);",
+                "ctx.target.* = source; render(ctx, source);",
+            ),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, label, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{label}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn pointer_separation_survives_pointee_updates_but_not_rebinding() {
+    let dir = fresh_temp_dir("loaded_pointer_loop");
+    let original = r#"use std.prelude.*;
+struct World { cached: Vec<u32>, id: usize }
+struct State { world: *World, failed: ?*?u32, serial: usize }
+fn emit(i: usize, module: *State, .debug: ?*World = null)
+where
+    requires separated(debug'reach, module.world.*'reach),
+{
+    module.serial.* += 1usize;
+    if debug is s? do { s.id.* += i; }
+    module.world.*.cached.push(3u32);
+}
+fn definitions(module: *State, session: ?*World)
+where
+    requires separated(session'reach, module.world.*'reach),
+{
+    for i in 0usize..2usize {
+        if module.failed.* is out? do { out.* = 1u32; }
+        emit(i, module, .debug = session);
+    }
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "pointees", original);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, source) in [
+        (
+            "direct",
+            original.replace(
+                "emit(i, module,",
+                "if session is s? do { module.world.* = s; } emit(i, module,",
+            ),
+        ),
+        (
+            "through_sibling",
+            original
+                .replace("?*?u32", "?**World")
+                .replace("out.* = 1u32;", "if session is s? do { out.* = s; }"),
+        ),
+        (
+            "through_peer",
+            original
+                .replace("cached: Vec<u32>,", "cached: Vec<u32>, slot: **World,")
+                .replace("s.id.* += i;", "s.slot.*.* = s;"),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &source);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn forwarded_allocation_proof_is_specific_to_both_field_paths() {
+    let dir = fresh_temp_dir("owned-buffer-relay");
+    let source = r#"use std.prelude.*;
+struct Pair { left: Vec<u8>, right: Vec<u8> }
+fn accept(view: Slice<u8>, dst: *Vec<u8>)
+where requires separated(dst.buffer(), view)
+{}
+fn relay(src: *Pair, dst: *Pair)
+where requires separated(dst.left.buffer(), src.right.buffer())
+{
+    let bytes = src.right.as_slice();
+    let part? = bytes.slice(0usize, 1usize) else { return; }
+    accept(part, dst.left);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "corresponding", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        (
+            "source",
+            source.replace("src.right.as_slice()", "src.left.as_slice()"),
+        ),
+        (
+            "destination",
+            source.replace("part, dst.left", "part, dst.right"),
+        ),
+        ("alias", source.replace("part, dst.left", "part, src.right")),
+        (
+            "partial",
+            source.replace("src.right.buffer()", "src.right.sub_view(1usize, 2usize)"),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn nested_owned_batches_require_every_connected_origin() {
     let dir = fresh_temp_dir("nested-owned-batches");
     let source = r#"use std.prelude.*;
@@ -540,6 +1510,20 @@ fn batch() {
 "#;
     let (errors, diagnostics) = check_case(&dir, "independent", source);
     assert_eq!(errors, 0, "{diagnostics}");
+    let param = source
+        .replace(
+            "fn batch() {\n    var dst = Vec<u32>.new();",
+            "fn batch(dst: *Vec<u32>) {",
+        )
+        .replace("dst.ref", "dst");
+    let (errors, diagnostics) = check_case(&dir, "parameter", &param);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let mixed = param.replace(
+        "    accept(views",
+        "    views.push(dst.as_slice());\n    accept(views",
+    );
+    let (errors, diagnostics) = check_case(&dir, "parameter_alias", &mixed);
+    assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
     for (name, invalid) in [
         (
             "connected",
@@ -3086,6 +4070,120 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn closure_buffer_arguments_are_not_fresh_stack_slots() {
+    let dir = fresh_temp_dir("closure-buffer-separation");
+    let source = r#"use std.prelude.*;
+struct Counter { value: u64 }
+struct Entry { addr: usize, version: u64 }
+struct Log { entries: Vec<Entry> }
+fn snapshot(counter: *Counter, log: *Log)
+where requires separated(counter, log.entries.buffer())
+{}
+fn apply(log: *Log, f: %c fn(*Log))
+where c: Type.vars.Closure, requires nonescaping_args(f)
+{
+    f(log);
+}
+fn run(log: *Log, counter: *Counter) {
+    apply(log, |transaction: *Log| {
+        snapshot(counter, transaction);
+    });
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "independent", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let nested = source.replace(
+        "snapshot(counter, transaction);",
+        "apply(transaction, |other: *Log| { snapshot(counter, other); });",
+    );
+    let (errors, diagnostics) = check_case(&dir, "independent_nested", &nested);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let helper = nested
+        .replace("requires separated(counter, log.entries.buffer())", "requires log.accepts(counter)")
+        .replace(
+            "fn snapshot",
+            "impl Log { spec fn accepts(*self, value: MemoryView) -> bool = separated(value, self.entries.buffer()); }\nfn snapshot",
+        );
+    let (errors, diagnostics) = check_case(&dir, "independent_spec", &helper);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let equal = source.replace("Vec<Entry>", "Vec<Counter>");
+    let example = format!(
+        r#"{equal}
+fn example() {{
+    var entries = Vec<Counter>.new();
+    entries.push(Counter {{ value: 42u64 }});
+    var log = Log {{ entries: entries }}
+    let counter = log.ref.entries[0usize];
+    run(log.ref, counter);
+}}
+"#
+    );
+    let captured_local = equal.replace(
+        "fn run(log: *Log, counter: *Counter) {",
+        "fn run(log: *Log) { let counter = log.entries[0usize];",
+    );
+    for (label, invalid) in [
+        ("same", equal),
+        ("helper", helper.replace("Vec<Entry>", "Vec<Counter>")),
+        ("captured_borrow", captured_local),
+        ("nested", nested.replace("Vec<Entry>", "Vec<Counter>")),
+        (
+            "embedded",
+            source.replace("version: u64", "counter: Counter"),
+        ),
+        ("observed", example),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, label, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{label}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn callback_escape_checks_only_connected_sources() {
+    let dir = fresh_temp_dir("connected-callback-sources");
+    let shared = r#"fn use_worker(f: %c fn(*u32) -> u32) -> u32
+where
+    c: Type.vars.Closure,
+    requires nonescaping_args(f),
+{
+    var worker = 11u32;
+    f(worker.ref)
+}
+fn select(worker: *u32, dst: **u32, source: *u32) -> u32
+where
+    outcomes read(worker) and write(dst) and connect(source, dst),
+{
+    dst.* = source;
+    worker.*
+}
+fn call(dst: **u32, keep: *u32) -> u32 {
+    use_worker(|worker| BODY)
+}
+"#;
+    let good = shared.replace("BODY", "select(worker, dst, keep)");
+    let (errors, diagnostics) = check_case(&dir, "read_only_worker", &good);
+    assert_eq!(errors, 0, "{diagnostics}");
+
+    for (name, body) in [
+        ("forwarded", "select(keep, dst, worker)"),
+        ("both", "select(worker, dst, worker)"),
+        (
+            "via_local",
+            "do { let alias = worker; select(keep, dst, alias) }",
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &shared.replace("BODY", body));
+        assert!(
+            errors > 0 && diagnostics.contains("E7306") && diagnostics.contains("nonescaping_args"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn issue_0412_refined_callback_field_guarantees() {
     let dir = TempDir::new("luna_issue_0412");
     let sysroot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../library");
@@ -3507,4 +4605,145 @@ impl Access for Wrapper<T> where T :- Access {
         rep.error_count > 0 && diag.contains("E7304"),
         "Issue 0414 overwritten spec view binding must reject old receiver with E7304, got:\n{diag}"
     );
+}
+
+#[test]
+fn deferred_tuple_keeps_input_origin_for_separation() {
+    let dir = fresh_temp_dir("deferred-tuple-origin");
+    let src = r#"use std.prelude.*;
+fn separated_write(dst: *u8, comptime fmt: str, args: defer std.fmt.Parse(fmt))
+where requires separated(dst, args'reach)
+{
+    dst.* = 1u8;
+}
+fn relay(comptime fmt: str, args: std.fmt.Parse(fmt)) -> u8 {
+    var dst = 0u8;
+    separated_write(dst.ref, fmt, args);
+    dst
+}
+pub fn main() -> i32 {
+    relay("{}", (1u32,)).as(i32)
+}
+"#;
+    let (errors, diag) = check_case(&dir, "fresh_target", src);
+    assert_eq!(
+        errors, 0,
+        "a fresh local cannot alias the incoming tuple:\n{diag}"
+    );
+}
+
+#[test]
+fn handler_frame_reachability_honors_checked_empty_result_contracts() {
+    let dir = fresh_temp_dir("handler_frame_result");
+    let owned = r#"use std.prelude.*;
+pub effect report(n: u32);
+pub enum BuildErr { Failed }
+pub struct Unit {
+    parked: ?builtin.Continuation = null,
+    items: Vec<u32>,
+}
+pub fn build() -> #report &empty_view() !BuildErr Unit {
+    var out = Unit { items: Vec<u32>.new() }
+    out.items.push(7u32);
+    report(1u32)#;
+    out
+}
+fn consume() -> usize {
+    let checked = build()# {
+        report(_) => {},
+    }
+    var unit = checked! { _ => std.panic.panic("no"), }
+    unit.ref.items.len()
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "owned_result", owned);
+    assert_eq!(errors, 0, "{diagnostics}");
+
+    let unknown = owned.replace("&empty_view() ", "");
+    let (errors, diagnostics) = check_case(&dir, "opaque_result", &unknown);
+    assert!(errors > 0 && diagnostics.contains("E7302"), "{diagnostics}");
+
+    let captured = r#"use std.prelude.*;
+effect paused(catch k: builtin.Continuation) -> u32;
+pub fn issue() -> &empty_view() ?builtin.Continuation {
+    do {
+        let _ = paused()#;
+        null
+    }# {
+        paused(k) => k,
+    }
+}
+"#;
+    for (label, src) in [
+        ("direct_capture", captured.to_owned()),
+        ("private_capture", captured.replace("pub fn", "fn")),
+        (
+            "forward_capture",
+            captured.replace("pub fn issue() -> &empty_view() ", "pub fn source() -> ")
+                + "pub fn issue() -> &empty_view() ?builtin.Continuation { source() }",
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, label, &src);
+        assert!(
+            errors > 0 && diagnostics.contains("E7304"),
+            "{label}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn nested_callback_carried_pointer_is_checked_against_input_elements() {
+    let dir = fresh_temp_dir("nested_callback_alias");
+    let source = r#"use std.prelude.*;
+struct Counter where T { address: usize, len: usize }
+struct Entry { address: usize, version: u64 }
+struct Log { entries: Vec<Entry> }
+fn apply(log: *Log, f: %c fn(*Log))
+where
+    c: Type.vars.Closure,
+    requires nonescaping_args(f),
+{
+    f(log);
+}
+fn inner(log: *Log, f: %c fn(*Log))
+where
+    c: Type.vars.Closure,
+    requires nonescaping_args(f),
+    requires separated(f'reach, log.entries.buffer()),
+{
+    f(log);
+}
+fn run(log: *Log, counter: *Counter<u64>) {
+    apply(log, |outer: *Log| {
+        inner(outer, |nested: *Log| { let _ = counter.len.*; });
+    });
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "disjoint", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let local = source.replace(
+        "fn run(log: *Log, counter: *Counter<u64>) {",
+        "fn run(log: *Log) { let owner = Counter<u64> { address: 0usize, len: 0usize } let counter = owner.ref;",
+    );
+    let (errors, diagnostics) = check_case(&dir, "local_capture", &local);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let paired = local
+        .replace("fn inner(log: *Log, f: %c fn(*Log))", "fn inner(log: *Log, f: %c fn(*Log), g: %d fn(*Log))")
+        .replace("requires separated(f'reach", "d: Type.vars.Closure, requires nonescaping_args(g), requires separated(g'reach, log.entries.buffer()), requires separated(f'reach")
+        .replace("counter.len.*; });", "counter.len.*; }, |other: *Log| { let _ = counter.address.*; });");
+    let (errors, diagnostics) = check_case(&dir, "two_callbacks", &paired);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (label, ty) in [("equal", "Counter<u64>"), ("inside", "EntryWithCounter")] {
+        let invalid = source
+            .replace(
+                "struct Log",
+                "struct EntryWithCounter { counter: Counter<u64>, version: u64 }\nstruct Log",
+            )
+            .replace("Vec<Entry>", &format!("Vec<{ty}>"));
+        let (errors, diagnostics) = check_case(&dir, label, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{label}: {diagnostics}"
+        );
+    }
 }

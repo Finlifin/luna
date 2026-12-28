@@ -72,8 +72,12 @@ fn transported_argument(
         let edge = graph.edges[i].*;
         continue while edge.slot != .register(value);
         edge.validate(value)!;
-        return false while found or edge.place != expected or not edge.transported_element or not edge.whole_element
-            or edge.layout_owner.is_some() or edge.projected_result;
+        return false while found
+            or edge.place != expected
+            or not edge.transported_element
+            or not edge.whole_element
+            or edge.layout_owner.is_some()
+            or edge.projected_result;
         found = true;
     }
     found
@@ -93,8 +97,11 @@ fn moved_element(
     expected: Place,
 ) -> !VerifyErr bool {
     return true while transported_argument(graph, value, expected)!;
-    return false while expected.root != .param or expected.depth < 3u32
-        or expected.indirect != 3u32 or expected.carried or expected.projection.is_some();
+    return false while expected.root != .param
+        or expected.depth < 3u32
+        or expected.indirect != 3u32
+        or expected.carried
+        or expected.projection.is_some();
     let prefix = expected.prefix(expected.depth - 3u32, value)!;
     let contents = prefix.pointee(value)!;
     return false while not (transported_argument(graph, value, contents)!);
@@ -118,9 +125,15 @@ fn moved_element(
     return false while not item.env.is_empty();
     var args = Vec<TermId>.new();
     var elems = Vec<TermId>.new();
-    return false while not alias_domain.resolve_nominal_args(
-        fc.pool, owner.core, Slice<TermId>.empty(), args.ref,
-    ) or not alias_domain.collect_buffer_elems(fc, body, owner.core, args.as_slice(), owner.env, elems.ref);
+    return false while not alias_domain
+        .resolve_nominal_args(
+            fc.pool,
+            owner.core,
+            Slice<TermId>.empty(),
+            args.ref,
+        )
+        or not alias_domain
+            .collect_buffer_elems(fc, body, owner.core, args.as_slice(), owner.env, elems.ref);
     elems.len() == 1usize and elems.get(0usize) == item.core
 }
 
@@ -360,6 +373,60 @@ fn origin(
     null
 }
 
+-- Unknown invocations expose the callback's environment and the actuals
+-- in its recipe. Other wrapper operands retain their declared effects.
+enum InputRole {
+    unrelated,
+    callable,
+    argument,
+}
+
+derive Clone, Copy, Eq for InputRole;
+
+struct OpaqueInputs {
+    whole: bool = false,
+    roles: Vec<InputRole> = Vec<InputRole>.new(),
+}
+
+impl OpaqueInputs {
+    fn limited(*self) -> bool = not self.whole.* and not self.roles.is_empty();
+
+    fn observes(*self, ordinal: usize) -> bool =
+        not self.limited() or self.roles.get(ordinal) != InputRole.unrelated;
+
+    fn argument(*self, ordinal: usize) -> bool =
+        not self.limited() or self.roles.get(ordinal) == InputRole.argument;
+
+    fn include(*self, n: usize, function: Place, inputs: Slice<Fact>) -> !VerifyErr void {
+        return while self.whole.*;
+        if function.root != .param or function.depth != 0u32 {
+            self.whole.* = true;
+            return;
+        }
+        let callee = function.ordinal.as(usize);
+        return error VerifyErr.CfgMalformed while callee >= n;
+        while self.roles.len() < n {
+            self.roles.push(.unrelated);
+        }
+        -- One formal may be invoked and also passed to another callback.
+        if self.roles.get(callee) == InputRole.unrelated {
+            self.roles.set(callee, .callable);
+        }
+        for i in 0usize..inputs.len() {
+            let actual = inputs[i].target.*;
+            -- Keep the conservative bound for a non-formal root. For
+            -- projections of a formal, account for the complete input.
+            if actual.root != .param {
+                self.whole.* = true;
+                return;
+            }
+            let j = actual.ordinal.as(usize);
+            return error VerifyErr.CfgMalformed while j >= n;
+            self.roles.set(j, .argument);
+        }
+    }
+}
+
 -- Resolve a known actual by its public declaration. Unknown targets
 -- keep the ordinary opaque effect bound, including possible retention.
 fn instantiate(
@@ -370,6 +437,7 @@ fn instantiate(
     id: ExprId,
     site: Call,
     d: *Draft,
+    pending: *OpaqueInputs,
     ranges: *Vec<Expansion>,
 ) -> !VerifyErr Tuple<bool, bool> {
     var projected = false;
@@ -423,7 +491,10 @@ fn instantiate(
                 or arg.place != fact.place;
         }
         i += count;
+        let list = d.facts.as_slice();
+        let args = list.slice(start, i).unwrap();
         let nested? = concrete(fc, oracle, scoped, body, site, fact.place)! else {
+            pending.include(site.count(), fact.place, args)!;
             d.default_bound.* = true;
             d.declared_bound.* = false;
             inst_no_sync = false;
@@ -434,18 +505,18 @@ fn instantiate(
         inst_no_sync = inst_no_sync and nested.behavior.flags.no_sync;
         inst_no_free = inst_no_free and nested.behavior.flags.no_free;
         if nested.default_bound {
+            pending.include(site.count(), fact.place, args)!;
             d.default_bound.* = true;
             d.declared_bound.* = false;
             inst_no_sync = false;
             inst_no_free = false;
         }
-        let list = d.facts.as_slice();
-        let args = list.slice(start, i).unwrap();
         let first = expanded.len();
         for j in 0usize..nested.facts.len() {
             let access = nested.facts.get(j).unwrap();
             continue while access.action matches .returned or .empty;
             if access.action matches .call_outcomes or .call_argument {
+                pending.include(site.count(), fact.place, args)!;
                 d.default_bound.* = true;
                 d.declared_bound.* = false;
                 inst_no_sync = false;
@@ -531,7 +602,16 @@ test callback_argument_preserves_unique_element_source_only {
     let extracted = ExprId.new(1u32).unwrap();
     let packed = ExprId.new(2u32).unwrap();
     let mut_path = ExprId.new(3u32).unwrap();
-    g.transfer(.register(id), .register(extracted), id, .component = payload, .sum_payload = true, .preserve = true).unwrap();
+    g
+        .transfer(
+            .register(id),
+            .register(extracted),
+            id,
+            .component = payload,
+            .sum_payload = true,
+            .preserve = true,
+        )
+        .unwrap();
     std.panic.assert(transported_argument(g.ref, extracted, first).unwrap());
     g.transfer(.register(extracted), .register(packed), id).unwrap();
     std.panic.assert(not transported_argument(g.ref, packed, first).unwrap());
@@ -556,9 +636,14 @@ test empty_callback_view_does_not_borrow_its_environment {
     let packet = [luna_body_ir.BodyOperand.word(0u32), .word(0u32)];
     let words = [ty.core.raw_u32(), 0u32];
     let callback = luna_pool.TypeRef.pure_core(pool.intern(RawTermTag.function, 0u32, words.as_slice()));
-    let literal = b.packet_expr(luna_body_ir.RawOp.closure, .expr(value), packet.as_slice(), callback).unwrap();
+    let literal =
+        b.packet_expr(luna_body_ir.RawOp.closure, .expr(value), packet.as_slice(), callback).unwrap();
     let body = b.finish(literal).unwrap();
-    let site = Call { callee: fc.decls.add(.exported = true), receiver: literal, arguments: luna_base.ExtraSlice.EMPTY }
+    let site = Call {
+        callee: fc.decls.add(.exported = true),
+        receiver: literal,
+        arguments: luna_base.ExtraSlice.EMPTY,
+    }
     var lookup = Oracle {}
     let env = Fact { action: .returned, place: Place { root: .env_param, ordinal: 0u32 } }
     for mode in 0u32..3u32 {
@@ -573,7 +658,9 @@ test empty_callback_view_does_not_borrow_its_environment {
         sig.views.push(view);
         var d = Draft.from_signature(fc, sig, site.callee).unwrap();
         var ranges = Vec<Expansion>.new();
-        let _ = instantiate(fc, lookup.ref, proofs.ref, body.ref, literal, site, d.ref, ranges.ref).unwrap();
+        var pending = OpaqueInputs { whole: d.default_bound }
+        let _ =
+            instantiate(fc, lookup.ref, proofs.ref, body.ref, literal, site, d.ref, pending.ref, ranges.ref).unwrap();
         std.panic.assert(ranges.is_empty());
         std.panic.assert(d.default_bound);
         std.panic.assert(d.empty_result == (mode == 0u32));
@@ -582,4 +669,69 @@ test empty_callback_view_does_not_borrow_its_environment {
             std.panic.assert(root.permits(d.facts.as_slice()));
         }
     }
+}
+
+test opaque_callbacks_are_limited_to_their_invocation_inputs {
+    let worker = Place { root: .param, ordinal: 0u32 }
+    let callback = Place { root: .param, ordinal: 1u32 }
+    let input = Place { root: .param, ordinal: 2u32 }
+    let second = Place { root: .param, ordinal: 3u32 }
+    let empty = Slice<Fact>.empty();
+    var pending = OpaqueInputs {}
+    pending.include(4usize, callback, empty).unwrap();
+    std.panic.assert(pending.limited() and not pending.observes(0usize));
+    std.panic.assert(pending.observes(1usize) and not pending.argument(1usize));
+    let actuals = [
+        Fact { action: .call_argument, place: second, target: callback },
+        Fact { action: .call_argument, place: second, target: input },
+    ];
+    pending.include(4usize, second, actuals.as_slice()).unwrap();
+    pending.include(4usize, callback, empty).unwrap();
+    std.panic.assert(not pending.observes(0usize));
+    std.panic.assert(pending.argument(1usize) and pending.argument(2usize));
+    std.panic.assert(pending.observes(3usize) and not pending.argument(3usize));
+    let captured = [Fact { action: .call_argument, place: worker, target: Place.EXTERNAL }];
+    pending.include(4usize, worker, captured.as_slice()).unwrap();
+    std.panic.assert(not pending.limited() and pending.argument(0usize));
+
+    var malformed = OpaqueInputs {}
+    std.panic.assert(malformed.include(2usize, second, empty) matches error VerifyErr.CfgMalformed);
+    var outer = OpaqueInputs { whole: true }
+    outer.include(4usize, callback, empty).unwrap();
+    std.panic.assert(not outer.limited() and outer.argument(0usize));
+}
+
+test unresolved_call_recipe_keeps_the_wrappers_own_footprint {
+    var unit = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let ty = luna_pool.TypeRef.pure_core(TermId.ty_usize);
+    var b = luna_body_ir.BodyIrBuilder.new(fc.decls.add());
+    let value = b.push_expr(luna_body_ir.RawOp.lit_u64, 0u64, ty);
+    let packet = [luna_body_ir.BodyOperand.word(0u32), .word(0u32)];
+    let words = [ty.core.raw_u32(), 0u32];
+    let callback = luna_pool.TypeRef.pure_core(fc.pool.intern(RawTermTag.function, 0u32, words.as_slice()));
+    let literal =
+        b.packet_expr(luna_body_ir.RawOp.closure, .expr(value), packet.as_slice(), callback).unwrap();
+    let site = Call {
+        callee: fc.decls.add(.exported = true),
+        receiver: value,
+        arguments: b.push_exprs([literal].as_slice()).unwrap(),
+    }
+    let body = b.finish(literal).unwrap();
+    var lookup = Oracle {}
+    var proofs = callbacks.ArgumentProofs {}
+    let worker = Place { root: .param, ordinal: 0u32 }
+    let function = Place { root: .param, ordinal: 1u32 }
+    let access = Fact { action: .write, place: worker }
+    var d = Draft.seed();
+    d.declared_bound = true;
+    d.facts.push(access);
+    d.facts.push(Fact { action: .call_outcomes, place: function, target: Place.EXTERNAL });
+    var pending = OpaqueInputs {}
+    var ranges = Vec<Expansion>.new();
+    let (no_sync, no_free) =
+        instantiate(fc, lookup.ref, proofs.ref, body.ref, literal, site, d.ref, pending.ref, ranges.ref).unwrap();
+    std.panic.assert(not no_sync and not no_free and d.default_bound);
+    std.panic.assert(d.facts.len() == 1usize and d.facts.get(0usize) == access);
+    std.panic.assert(not pending.observes(0usize) and pending.observes(1usize));
 }

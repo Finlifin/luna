@@ -15,7 +15,9 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn bit_vector(*self, t: TypeRef) -> bool = fc.pool.tag_of(t.core) == RawTermTag.primitive_bitvec;
 
     fn bit_domain(*self, width: u32) -> TypeRef =
-        ty(fc.pool.alloc_term(RawTermTag.primitive_bitvec, width));
+        ty(
+            fc.pool.alloc_term(RawTermTag.primitive_bitvec, width),
+        );
 
     fn bit_width(*self, t: TypeRef) -> !ElabErr u32 {
         if self.nominal(t.core) is d? do {

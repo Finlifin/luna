@@ -13,6 +13,8 @@
 -}
 use apfloat.{APFloat, BFLOAT16, BINARY16, BINARY32, BINARY64, Format, Rounding}
 use engine.ComptimeErr;
+use luna_base.StringPool;
+use luna_pool.{RawTermTag, SemanticPool, TermId}
 use num_big.BigInt;
 use std.prelude.*;
 use wide.low;
@@ -144,6 +146,43 @@ impl DecimalValue {
 
     pub fn is_zero(*self) -> bool = self.digits.as_str() == "0";
 
+    -- The VM arena and frozen pool share the flags and exponent encoding.
+    pub fn frozen_header(*self) -> !ComptimeErr Tuple<u32, usize> {
+        let exp = self.exponent();
+        let len = if exp.is_zero() { 0usize } else { exp.limb_count() }
+        return error ComptimeErr.ArenaBudgetExhausted while len > 0x3FFF_FFFFusize;
+        let flags =
+            self.is_negative().select(0x8000_0000u32, 0u32)
+                + (exp.is_negative() and len > 0usize).select(0x4000_0000u32, 0u32)
+                + len.as(u32);
+        (flags, len)
+    }
+
+    pub fn intern(
+        *self,
+        pool: *SemanticPool,
+        strings: *StringPool,
+        .local: ?*luna_pool.PoolLocal = null,
+    ) -> !ComptimeErr TermId
+    where
+        outcomes
+            pool.intern_local_outcomes(std.mem.DefaultAllocator.default, local)
+                and std.mem.realloc_effect(strings, strings.meta_view(), std.mem.DefaultAllocator.default)
+                and read(self),
+    {
+        let (flags, len) = self.frozen_header()!;
+        let sym = strings.intern_generated(self.digits())! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        var words = Vec<u32>.with_capacity(2usize + len);
+        words.push(sym.raw_u32());
+        words.push(flags);
+        for i in 0usize..len {
+            words.push(self.exponent().magnitude_word(i));
+        }
+        pool.intern(RawTermTag.val_decimal, 0u32, words.as_slice(), .local = local)
+    }
+
     pub fn try_clone(*self) -> !ComptimeErr Self {
         let exp = self.exponent.try_clone()! {
             _ => return error ComptimeErr.AllocationFailed,
@@ -254,7 +293,8 @@ impl DecimalValue {
         var frac = "";
         if dot_idx < mlen {
             whole = mantissa.slice(0u64, dot_idx.as(u64)).ok_or(ComptimeErr.InvalidValue)!;
-            frac = mantissa.slice((dot_idx + 1usize).as(u64), mlen.as(u64)).ok_or(ComptimeErr.InvalidValue)!;
+            frac =
+                mantissa.slice((dot_idx + 1usize).as(u64), mlen.as(u64)).ok_or(ComptimeErr.InvalidValue)!;
             return error ComptimeErr.InvalidValue while not check_digits_spelling(whole)
                 or not check_digits_spelling(frac);
         } else {
@@ -484,7 +524,8 @@ impl DecimalValue {
         if rem_q.equals(one.ref) {
             -- Terminating decimal: p / (2^k2 * 5^k5) = (p * 2^(k-k2) * 5^(k-k5)) * 10^(-k).
             let k = if k2 >= k5 { k2 } else { k5 }
-            return error ComptimeErr.ArenaBudgetExhausted while k.as(usize) > max_limbs.saturating_mul(10usize);
+            return error ComptimeErr.ArenaBudgetExhausted while k.as(usize)
+                > max_limbs.saturating_mul(10usize);
             let scale = if k > k2 {
                 pow_u64(2u64, k - k2)!
             } else if k > k5 {
@@ -737,6 +778,16 @@ impl DecimalValue {
         out
     }
 
+    -- Signed decimal point position. A nonpositive result has no whole
+    -- digits. Classify huge exponents before allocating an integer.
+    fn decimal_point(*self) -> i64 {
+        return 0i64 while self.is_zero();
+        let shift? = bigint_to_i64(self.exponent) else {
+            return if self.exponent.is_negative() { i64.MIN } else { i64.MAX };
+        }
+        shift.saturating_add(self.digits.len().as(i64))
+    }
+
     -- Truncate toward zero to exact arbitrary-precision `BigInt`.
     pub fn to_bigint_trunc(
         *self,
@@ -896,7 +947,8 @@ impl DecimalValue {
             } else {
                 shifted
             }
-            return Self.from_coefficient(signed_val.ref, BigInt.zero(), num.is_negative(), .max_limbs = max_limbs);
+            return Self
+                .from_coefficient(signed_val.ref, BigInt.zero(), num.is_negative(), .max_limbs = max_limbs);
         }
 
         let shift = (-scale).as(u32);

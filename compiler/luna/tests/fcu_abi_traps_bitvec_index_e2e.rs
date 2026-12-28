@@ -437,7 +437,7 @@ pub fn main() -> i32 {
 "#;
     assert_traps_o0_and_o2("0038_oob_index_assign", oob_write);
 
-    // 3. Rejections: immutable array index write, immutable nested struct write, type mismatch.
+    // Index writes retain their own policy. A field update does not rebind a let.
     assert_check_rejects(
         "0038_reject_immutable_array_assign",
         r#"
@@ -448,15 +448,42 @@ pub fn main() -> i32 {
 }
 "#,
     );
-    assert_check_rejects(
-        "0040_reject_immutable_nested_struct_assign",
+    assert_runs_with_code_o0_and_o2(
+        "0040_update_let_fields",
         r#"
 struct Inner { x: i32 }
 struct Outer { inner: Inner }
 pub fn main() -> i32 {
     let o = Outer { inner: Inner { x: 10i32 } };
-    o.inner.x = 42i32;
+    o.inner.x = 20i32;
+    o.inner.x += 1i32;
+    let bump = || { o.inner.x += 21i32; };
+    bump();
     o.inner.x
+}
+"#,
+        42,
+    );
+    assert_check_rejects(
+        "0040_reject_let_rebinding",
+        r#"
+struct Cell { value: i32 }
+pub fn main() -> i32 {
+    let cell = Cell { value: 1i32 };
+    cell = Cell { value: 42i32 };
+    cell.value
+}
+"#,
+    );
+    assert_check_rejects(
+        "0040_reject_let_rebinding_in_closure",
+        r#"
+struct Cell { value: i32 }
+pub fn main() -> i32 {
+    let cell = Cell { value: 1i32 };
+    let replace = || { cell = Cell { value: 42i32 }; };
+    replace();
+    cell.value
 }
 "#,
     );

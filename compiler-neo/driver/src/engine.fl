@@ -122,7 +122,15 @@ where
         *self,
         cmd: DriverCommand,
         input_path: str,
-    ) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
+    ) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc>
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(input_path)
+                and kill(self.state)
+                and io_effect()
+                and std.sync.thread.thread_id_effect(),
+    {
         cmd match {
             .check_cmd
             or .build_cmd(_)
@@ -155,7 +163,15 @@ where
         *self,
         cmd: DriverCommand,
         request: SemanticRequest,
-    ) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
+    ) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc>
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(request'reach)
+                and kill(self.state)
+                and io_effect()
+                and std.sync.thread.thread_id_effect(),
+    {
         let req = request;
         if self.options.locked.* and not (cmd matches .pkg_op_cmd(_)) {
             if (pkg_ops.enforce(req, self.options.*)!) is problem? do {

@@ -73,12 +73,13 @@ pub fn dump_iir(unit: *IirUnit, pool: *SemanticPool) -> String {
     for i in 0usize..unit.inst_count() {
         let id = IirInstId.new(i.as(u32)).unwrap();
         let op = unit.op_of(id).unwrap();
+        out.push_str("\n  (");
+        out.push_str(op.name());
         std
             .fmt
             .format_into(
                 out.ref,
-                "\n  ({} {} (ty {})",
-                op.name(),
+                " {} (ty {})",
                 i,
                 pool.content_hash(unit.ty_of(id).unwrap().term()),
             );

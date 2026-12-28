@@ -125,6 +125,16 @@ where
         let flow_op = map_raw_iir_op(raw_op);
         var val_in = Vec<FlowValId, .A = A, .allocator = alloc>.new();
         var aux_words = Vec<u32, .A = A, .allocator = alloc>.new();
+        -- Preserve label metadata after the control header.
+        raw_op match {
+            .return_op =>
+                aux_words.try_extend_from_slice(EarlyExitKind.ret_val.control_header().as_slice())!,
+            .break_op =>
+                aux_words.try_extend_from_slice(EarlyExitKind.break_loop.control_header().as_slice())!,
+            .continue_op =>
+                aux_words.try_extend_from_slice(EarlyExitKind.continue_loop.control_header().as_slice())!,
+            _ => {},
+        }
         var ptr_param_hint: ?u32 = null;
 
         if unit.operands(inst_id) is ops? do {
@@ -178,11 +188,7 @@ where
             continue;
         }
 
-        -- 若为 early_exit (break/continue/return)，将具体退出种类编码进 aux[0]
         raw_op match {
-            .return_op => aux_words.try_push(EarlyExitKind.ret_val.code())!,
-            .break_op => aux_words.try_push(EarlyExitKind.break_loop.code())!,
-            .continue_op => aux_words.try_push(EarlyExitKind.continue_loop.code())!,
             .int_binary => aux_words.try_push(OverflowMode.checked_trap.code())!,
             _ => {},
         }
@@ -304,8 +310,7 @@ where
     requires A :- Allocator,
     quote .alloc: lift *A = DefaultAllocator.default,
 {
-    deliver_domain_alloc<
-        alloc>(
+    deliver_domain_alloc<alloc>(
         FlowErr,
         try_lower_iir_to_flow<.A = A, .alloc = alloc>(
             unit,
@@ -319,5 +324,4 @@ where
 }
 
 -- 校验 FlowGraph 四大核心结构不变量（区域归属、Packet 边界、状态链有效性、区域树无环）
-
 pub use native_lower.lower_codegen_unit;

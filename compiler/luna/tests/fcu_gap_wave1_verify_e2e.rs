@@ -797,7 +797,11 @@ where
     assert_eq!(read.error_count, 0, "{:?}", read.diagnostics);
     let caller = source.replace("outcomes read(ptr)", "outcomes empty_effect()");
     let forwarded = check_source("quoted_descriptor_call", &caller);
-    assert_has_error_code(&forwarded, 7301, "the caller must allow the actual field read");
+    assert_has_error_code(
+        &forwarded,
+        7301,
+        "the caller must allow the actual field read",
+    );
     let denied = source.replace("outcomes read(self)", "outcomes empty_effect()");
     let empty = check_source("quoted_descriptor_empty", &denied);
     assert_has_error_code(&empty, 7301, "the actual field read still needs permission");
@@ -1232,4 +1236,298 @@ pub fn main() -> i32 {
             .replace("renewed.as_ptr().*", "old.*"),
     );
     assert_has_error_code(&bad, 7302, "sibling view must remain invalidated");
+}
+
+#[test]
+fn empty_result_view_excludes_implicit_element_sources_only() {
+    let detached = check_source(
+        "detached_generic_input",
+        r#"use std.prelude.*;
+struct Reader where T { input: str }
+impl Reader<T> where T {
+    pub fn next(*self) -> &empty_view() ?T { null }
+}
+pub fn collect(comptime T: Type, input: str) -> &empty_view() Vec<T> {
+    var reader = Reader<T> { input: input }
+    var result = Vec<T>.new();
+    while reader.ref.next() is item? do { result.push(item); }
+    result
+}
+"#,
+    );
+    assert_eq!(detached.error_count, 0, "{:?}", detached.diagnostics);
+
+    let retained = check_source(
+        "retained_generic_input",
+        "pub fn invalid(value: T) -> &empty_view() T where T { value }",
+    );
+    assert_has_error_code(
+        &retained,
+        7304,
+        "a real input dependency must remain visible",
+    );
+}
+
+#[test]
+fn range_separation_keeps_forwarded_fields_and_witness_members_distinct() {
+    let source = r#"pub struct Buffer { first: u8, second: u8 }
+fn emit(data: Slice<u8>, out: *u8) -> usize
+where requires separated(data, out)
+{
+    data.len()
+}
+pub fn forward(payload: Slice<u8>, out: *Buffer) -> usize
+where requires separated(payload, out.first)
+{
+    emit(payload, out.first)
+}
+"#;
+    let valid = check_source("forwarded_fields", source);
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+    let invalid = check_source(
+        "different_fields",
+        &source.replace("emit(payload, out.first)", "emit(payload, out.second)"),
+    );
+    assert_has_error_code(
+        &invalid,
+        7307,
+        "separation must retain the selected projection",
+    );
+    let source = r#"pub trait Windows {
+    spec fn left(*self) -> MemoryView;
+    spec fn right(*self) -> MemoryView;
+}
+fn emit(data: Slice<u8>, out: *W) -> usize
+where
+    W :- Windows,
+    requires separated(data, W.as(Windows).left(out)),
+{
+    data.len()
+}
+pub fn forward(payload: Slice<u8>, out: *W) -> usize
+where
+    W :- Windows,
+    requires separated(payload, W.as(Windows).left(out)),
+{
+    emit(payload, out)
+}
+"#;
+    let valid = check_source("forwarded_views", source);
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+    let invalid = check_source(
+        "different_views",
+        &source.replace(
+            "separated(payload, W.as(Windows).left(out))",
+            "separated(payload, W.as(Windows).right(out))",
+        ),
+    );
+    assert_has_error_code(
+        &invalid,
+        7307,
+        "separation must retain the selected projection",
+    );
+}
+
+#[test]
+fn range_separation_forwards_the_selected_concrete_override() {
+    let source = r#"pub trait Windows {
+    spec fn left(*self) -> MemoryView;
+    spec fn right(*self) -> MemoryView;
+}
+pub struct Rows { a: u32, b: u32 }
+impl Windows for Rows {
+    spec fn left(*self) -> MemoryView { self.a }
+    spec fn right(*self) -> MemoryView { self.b }
+}
+fn emit(data: Slice<u8>, out: *W) -> usize
+where
+    W :- Windows,
+    requires separated(data, W.as(Windows).left(out)),
+{
+    data.len()
+}
+pub fn forward(payload: Slice<u8>, out: *Rows) -> usize
+where
+    requires separated(payload, Rows.as(Windows).left(out)),
+{
+    emit(payload, out)
+}
+"#;
+    let valid = check_source("concrete_projection", source);
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+    let invalid = check_source(
+        "sibling_projection",
+        &source.replace("Rows.as(Windows).left(out)", "Rows.as(Windows).right(out)"),
+    );
+    assert_has_error_code(
+        &invalid,
+        7307,
+        "the sibling override cannot establish the selected region",
+    );
+}
+
+#[test]
+fn delegated_trait_effects_compare_only_the_bound_arguments() {
+    let source = r#"pub trait Sink {
+    spec fn usage(*self) -> MemoryEffect;
+    fn put(*self, byte: u8) -> void
+    where outcomes Self.as(Sink).usage(self);
+
+    fn forward(*self, other: *Self, byte: u8) -> void
+    where outcomes Self.as(Sink).usage(self)
+    {
+        self.put(byte);
+    }
+}
+"#;
+    let valid = check_source("effect_delegate", source);
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+    let invalid = check_source(
+        "effect_wrong_receiver",
+        &source.replace("self.put", "other.put"),
+    );
+    assert_has_error_code(
+        &invalid,
+        7308,
+        "an unrelated receiver cannot reuse the caller's delegated effect",
+    );
+}
+
+#[test]
+fn delegated_trait_effects_preserve_unrelated_reads() {
+    let source = r#"pub trait Sink {
+    spec fn usage(*self) -> MemoryEffect;
+    fn put(*self, ptr: *u8) -> void
+    where outcomes Self.as(Sink).usage(self) and read(ptr);
+
+    fn forward(*self, ptr: *u8) -> void
+    where outcomes Self.as(Sink).usage(self) and read(ptr)
+    {
+        self.put(ptr);
+    }
+}
+"#;
+    let valid = check_source("effect_with_read", source);
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+    let invalid = check_source(
+        "effect_missing_read",
+        &source.replace(" and read(ptr)\n", "\n"),
+    );
+    assert_has_error_code(
+        &invalid,
+        7308,
+        "the callee's independent read still needs a declared outcome",
+    );
+}
+
+#[test]
+fn delegated_trait_effects_relocate_runtime_clause_arguments() {
+    let source = r#"use std.mem.{Allocator, DefaultAllocator, alloc_effect}
+
+pub trait Sink {
+    fn put(value: u8) -> void
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+        outcomes alloc_effect(allocator);
+}
+
+pub fn write_byte(value: u8) -> void
+where
+    T :- Sink,
+    outcomes heap_effect(),
+{
+    T.as(Sink).put(value);
+}
+"#;
+    let implicit = check_source("effect_trait_allocator_default", source);
+    assert_eq!(implicit.error_count, 0, "{:?}", implicit.diagnostics);
+    let custom = source
+        .replace(
+            "T :- Sink,",
+            "T :- Sink, A :- Allocator, quote alloc: lift *A,",
+        )
+        .replace("put(value);", "put<.A = A, .allocator = alloc>(value);");
+    let invalid = check_source("effect_trait_allocator_unbound", &custom);
+    assert_has_error_code(
+        &invalid,
+        7301,
+        "a non-default allocator still needs its own state effect",
+    );
+    let valid = check_source(
+        "effect_trait_allocator_bound",
+        &custom.replace("outcomes heap_effect()", "outcomes alloc_effect(alloc)"),
+    );
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+}
+
+#[test]
+fn delegated_trait_effects_follow_another_trait_bound() {
+    let source = r#"pub trait Sink {
+    spec fn usage(*self) -> MemoryEffect {
+        modify(self) and io_effect()
+    }
+    fn put(*self, byte: u8) -> void
+    where outcomes Self.as(Sink).usage(self);
+}
+
+pub trait Emit {
+    fn emit(*self, out: *W) -> void
+    where
+        W :- Sink,
+        outcomes read(self) and modify(out) and W.as(Sink).usage(out);
+}
+
+pub trait Encode {
+    fn encode(*self, out: *W, other: *W, flags: u32) -> void
+    where
+        W :- Sink,
+        outcomes read(self) and modify(out, other) and W.as(Sink).usage(out);
+}
+
+impl Encode for T where T :- Emit {
+    fn encode(*self, out: *W, other: *W, flags: u32) -> void
+    where
+        W :- Sink,
+        outcomes read(self) and modify(out, other) and W.as(Sink).usage(out),
+    {
+        self.as(Emit).emit(out);
+    }
+}
+"#;
+    let ok = check_source("bound_direct", source);
+    assert_eq!(ok.error_count, 0, "{:?}", ok.diagnostics);
+    let inherited = check_source(
+        "bound_inherited",
+        &source.replace(
+            "        outcomes read(self) and modify(out, other) and W.as(Sink).usage(out),\n",
+            "",
+        ),
+    );
+    assert_eq!(inherited.error_count, 0, "{:?}", inherited.diagnostics);
+    for (name, input) in [
+        (
+            "sibling",
+            source.replace("self.as(Emit).emit(out)", "self.as(Emit).emit(other)"),
+        ),
+        (
+            "extra_system",
+            source.replacen("usage(out);", "usage(out) and system();", 1),
+        ),
+        (
+            "extra_read",
+            source.replace("read(self) and modify(out, other)", "modify(out, other)"),
+        ),
+    ] {
+        let result = check_source(name, &input);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("E7301") || d.contains("E7308")),
+            "{name}: {:?}",
+            result.diagnostics
+        );
+    }
 }

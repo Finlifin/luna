@@ -78,6 +78,7 @@ fn handle(
     var source = SourceMap.new(.line_breaks = .editor);
     let local = source.add(file, current);
     let selection = Selection.read(json, p, source.ref, local).ok_or(RpcErr.InvalidParams)!;
+    let uri = String.from_str(name);
     let req = SemanticRequest {
         path: project_root(file, .vfs = engine.fs),
         cache_dir: session.cache_dir.as_str(),
@@ -128,7 +129,7 @@ fn handle(
                 .push_str(
                     ",\"kind\":\"quickfix\",\"edit\":{\"documentChanges\":[{\"textDocument\":{\"uri\":",
                 );
-            json_quote(out.ref, name);
+            json_quote(out.ref, uri.as_str());
             std.fmt.format_into(out.ref, ",\"version\":{}", version);
             out.push_str("},\"edits\":[{\"range\":");
             range(out.ref, from, to);

@@ -169,10 +169,12 @@ test parallel_multichunk_flimg_integrity_and_nofsync_publish {
     let mapped = MappedFlimg.open(file.ref, abi).unwrap();
     std.panic.assert_eq(mapped.word(.term_section, 0usize).unwrap(), 7u32);
     std.panic.assert_eq(mapped.word(.body_index_and_ir, 0usize).unwrap(), 0u32);
-    std.panic.assert_eq(
-        mapped.word(.body_index_and_ir, 169999usize * 4usize).unwrap(),
-        169999u32.wrapping_mul(2654435761u32),
-    );
+    std
+        .panic
+        .assert_eq(
+            mapped.word(.body_index_and_ir, 169999usize * 4usize).unwrap(),
+            169999u32.wrapping_mul(2654435761u32),
+        );
     var remapped = StringPool.new();
     let syms = mapped.map_symbols(remapped.ref).unwrap();
     std.panic.assert_eq(syms.len(), strings.len());
@@ -226,7 +228,9 @@ test compact_export_swiss_and_cached_decl_tail_offsets {
             last = bb.push_expr(luna_body_ir.RawOp.lit_i64, k, open_ty);
         }
         std.panic.assert(fc.ref.decls.set_body(target, bb.finish(last).unwrap(), .transparent = true));
-        fc.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str(), .durability_fsync = false).unwrap()
+        fc
+            .export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str(), .durability_fsync = false)
+            .unwrap()
     }
     var consumer = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     consumer.mount_upstream_flimg(path.as_str(), key).unwrap();
@@ -239,9 +243,13 @@ test compact_export_swiss_and_cached_decl_tail_offsets {
 
     let d0 = luna_base.DeclId.new(0u32).unwrap();
     std.panic.assert_eq(consumer.contract_words(d0).unwrap().unwrap().get(1usize), 20u32);
-    std.panic.assert_eq(consumer.contract_words(d0, .trait_bound = true).unwrap().unwrap().get(0usize), 30u32);
+    std
+        .panic
+        .assert_eq(consumer.contract_words(d0, .trait_bound = true).unwrap().unwrap().get(0usize), 30u32);
     std.panic.assert_eq(consumer.effect_views(d0).unwrap().unwrap().len(), 3usize);
-    std.panic.assert_eq(consumer.forwarded_views(d0).unwrap().unwrap().get(0usize), luna_pool.TermId.ty_u32);
+    std
+        .panic
+        .assert_eq(consumer.forwarded_views(d0).unwrap().unwrap().get(0usize), luna_pool.TermId.ty_u32);
     std.panic.assert_eq(consumer.direct_view(d0).unwrap().unwrap(), luna_pool.TermId.ty_i64);
 
     let loaded = consumer.body_or_load(d0).unwrap().unwrap();

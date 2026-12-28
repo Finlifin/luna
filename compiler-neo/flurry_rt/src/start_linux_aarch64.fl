@@ -94,37 +94,36 @@ fn slice_to_vec(bytes: Slice<u8>) -> Vec<u8> {
       0x6C: brk  #1
 -}
 pub fn flurry_start_stub_aarch64_bytes() -> Vec<u8> {
-    let insns =
-        [
-            0xD280_001Du32,
-            0xD280_001Eu32,
-            0xF940_03E0u32,
-            0x9100_23E1u32,
-            0x8B00_0C22u32,
-            0x9100_2042u32,
-            0xAA02_03E9u32,
-            0xF840_852Au32,
-            0xB5FF_FFEAu32,
-            0xD282_0003u32,
-            0xD280_0004u32,
-            0xD280_0005u32,
-            0xA8C1_2D2Au32,
-            0xB400_010Au32,
-            0xF100_195Fu32,
-            0x9A83_0163u32,
-            0xF100_415Fu32,
-            0x9A84_0164u32,
-            0xF100_695Fu32,
-            0x9A85_0165u32,
-            0x17FF_FFF8u32,
-            0x9100_03E9u32,
-            0x927C_ED29u32,
-            0x9100_013Fu32,
-            0x9400_0000u32,
-            0xD280_0BC8u32,
-            0xD400_0001u32,
-            0xD420_0020u32,
-        ];
+    let insns = [
+        0xD280_001Du32,
+        0xD280_001Eu32,
+        0xF940_03E0u32,
+        0x9100_23E1u32,
+        0x8B00_0C22u32,
+        0x9100_2042u32,
+        0xAA02_03E9u32,
+        0xF840_852Au32,
+        0xB5FF_FFEAu32,
+        0xD282_0003u32,
+        0xD280_0004u32,
+        0xD280_0005u32,
+        0xA8C1_2D2Au32,
+        0xB400_010Au32,
+        0xF100_195Fu32,
+        0x9A83_0163u32,
+        0xF100_415Fu32,
+        0x9A84_0164u32,
+        0xF100_695Fu32,
+        0x9A85_0165u32,
+        0x17FF_FFF8u32,
+        0x9100_03E9u32,
+        0x927C_ED29u32,
+        0x9100_013Fu32,
+        0x9400_0000u32,
+        0xD280_0BC8u32,
+        0xD400_0001u32,
+        0xD420_0020u32,
+    ];
     encode_aarch64_insns(insns.as_slice())
 }
 
@@ -147,23 +146,22 @@ pub fn flurry_start_stub_aarch64_bytes() -> Vec<u8> {
       0x34: ret
 -}
 pub fn flurry_stack_probe_aarch64_bytes() -> Vec<u8> {
-    let insns =
-        [
-            0xB400_01A0u32,
-            0x9100_03E9u32,
-            0xAA00_03EAu32,
-            0xF140_055Fu32,
-            0x5400_00C9u32,
-            0xD140_0529u32,
-            0xF940_012Bu32,
-            0xF900_012Bu32,
-            0xD140_054Au32,
-            0x17FF_FFFAu32,
-            0xCB0A_0129u32,
-            0xF940_012Bu32,
-            0xF900_012Bu32,
-            0xD65F_03C0u32,
-        ];
+    let insns = [
+        0xB400_01A0u32,
+        0x9100_03E9u32,
+        0xAA00_03EAu32,
+        0xF140_055Fu32,
+        0x5400_00C9u32,
+        0xD140_0529u32,
+        0xF940_012Bu32,
+        0xF900_012Bu32,
+        0xD140_054Au32,
+        0x17FF_FFFAu32,
+        0xCB0A_0129u32,
+        0xF940_012Bu32,
+        0xF900_012Bu32,
+        0xD65F_03C0u32,
+    ];
     encode_aarch64_insns(insns.as_slice())
 }
 
@@ -249,52 +247,48 @@ pub fn flurry_syscall3_aarch64_bytes() -> Vec<u8> {
 }
 
 pub fn flurry_syscall4_aarch64_bytes() -> Vec<u8> {
-    let insns =
-        [
-            0xAA00_03E8u32,
-            0xAA01_03E0u32,
-            0xAA02_03E1u32,
-            0xAA03_03E2u32,
-            0xAA04_03E3u32,
-            0xD400_0001u32,
-            0xD65F_03C0u32,
-        ];
+    let insns = [
+        0xAA00_03E8u32,
+        0xAA01_03E0u32,
+        0xAA02_03E1u32,
+        0xAA03_03E2u32,
+        0xAA04_03E3u32,
+        0xD400_0001u32,
+        0xD65F_03C0u32,
+    ];
     encode_aarch64_insns(insns.as_slice())
 }
 
 pub fn flurry_syscall5_aarch64_bytes() -> Vec<u8> {
-    let insns =
-        [
-            0xAA00_03E8u32,
-            0xAA01_03E0u32,
-            0xAA02_03E1u32,
-            0xAA03_03E2u32,
-            0xAA04_03E3u32,
-            0xAA05_03E4u32,
-            0xD400_0001u32,
-            0xD65F_03C0u32,
-        ];
+    let insns = [
+        0xAA00_03E8u32,
+        0xAA01_03E0u32,
+        0xAA02_03E1u32,
+        0xAA03_03E2u32,
+        0xAA04_03E3u32,
+        0xAA05_03E4u32,
+        0xD400_0001u32,
+        0xD65F_03C0u32,
+    ];
     encode_aarch64_insns(insns.as_slice())
 }
 
 pub fn flurry_syscall6_aarch64_bytes() -> Vec<u8> {
-    let insns =
-        [
-            0xAA00_03E8u32,
-            0xAA01_03E0u32,
-            0xAA02_03E1u32,
-            0xAA03_03E2u32,
-            0xAA04_03E3u32,
-            0xAA05_03E4u32,
-            0xAA06_03E5u32,
-            0xD400_0001u32,
-            0xD65F_03C0u32,
-        ];
+    let insns = [
+        0xAA00_03E8u32,
+        0xAA01_03E0u32,
+        0xAA02_03E1u32,
+        0xAA03_03E2u32,
+        0xAA04_03E3u32,
+        0xAA05_03E4u32,
+        0xAA06_03E5u32,
+        0xD400_0001u32,
+        0xD65F_03C0u32,
+    ];
     encode_aarch64_insns(insns.as_slice())
 }
 
 -- ── Architecture-Dispatched Linux Startup & Syscall Stub Constructors ────────
-
 pub pure fn start_stub_call_reloc_off_for_arch(arch: RtTargetArch) -> u32 {
     arch match {
         .x86_64 => START_STUB_CALL_RELOC_OFF,

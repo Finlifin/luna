@@ -7,10 +7,14 @@ where
         const E = T.ElementType(i);
         let slot = p.elem_ptr(i);
         inline if E == u64 {
-            unsafe { builtin.mem.write(slot, 23u64); }
+            unsafe {
+                builtin.mem.write(slot, 23u64);
+            }
         }
         inline if E == u8 {
-            unsafe { builtin.mem.write(slot, 19u8); }
+            unsafe {
+                builtin.mem.write(slot, 19u8);
+            }
         }
     }
 }

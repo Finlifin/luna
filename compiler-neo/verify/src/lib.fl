@@ -10,21 +10,21 @@ pub use passes.{
     cleanup_count,
     cleanup_site,
 }
+use arith_domain;
 use call_projections;
 use element_origins;
 use places;
 use quote_origins;
 use tests;
 use view_relations;
-use arith_domain;
 use volatile_attrs;
 pub use conformance.requirement;
 pub use contracts.{
-    append_effect_decision,
     append_view_decision,
     boundary,
     checked_contract_data,
     checked_public_contract,
+    effect_decision_words,
     public_contract,
 }
 pub use drop_effects.{LateDropEffect, drop_method, projected_cleanup}

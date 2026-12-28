@@ -63,8 +63,11 @@ fn references(words: Slice<u32>) -> !FlimgErr Vec<Reference> {
     return error FlimgErr.InvalidRecord while words.len() < 4usize;
     let end = words[0usize].*.as(usize);
     let split = words[2usize].*.as(usize);
-    return error FlimgErr.InvalidRecord while end <= 3usize or end != words[1usize].*.as(usize)
-        or split < end or split > words.len() or (split - end) % 10usize != 0usize
+    return error FlimgErr.InvalidRecord while end <= 3usize
+        or end != words[1usize].*.as(usize)
+        or split < end
+        or split > words.len()
+        or (split - end) % 10usize != 0usize
         or (words.len() - split) % 10usize != 0usize;
     var refs = Vec<Reference>.new();
     return error FlimgErr.InvalidRecord while predicate_end(words, 3usize, refs.ref, 0u32) != end;
@@ -88,8 +91,10 @@ fn portable(words: Slice<u32>) -> !FlimgErr Vec<u32> {
     let public_end = words[0usize].*.as(usize);
     let start = words[1usize].*.as(usize);
     let middle = words[2usize].*.as(usize);
-    return error FlimgErr.InvalidRecord while public_end < 3usize or start < public_end
-        or middle < start or middle > words.len();
+    return error FlimgErr.InvalidRecord while public_end < 3usize
+        or start < public_end
+        or middle < start
+        or middle > words.len();
     var out = Vec<u32>.new();
     return out while public_end == 3usize;
     out.extend_from_slice(words.slice(0usize, public_end).unwrap());
@@ -106,4 +111,42 @@ test conditional_recipes_reject_private_paths_and_bad_directories {
     std.panic.assert(references(bad_split.as_slice()) matches error FlimgErr.InvalidRecord);
     let local = [3u32, 8u32, 8u32, 1u32, 0u32, 0u32, 0u32, 1u32];
     std.panic.assert(portable(local.as_slice()).unwrap().is_empty());
+}
+
+-- A reusable exit equation has an ordering mask and two scalar operands.
+-- Only the second (public) equation may travel outside the defining module.
+const EXIT_WORDS: usize = 15usize;
+
+fn public_exit(words: Slice<u32>) -> !FlimgErr Vec<u32> {
+    var result = Vec<u32>.new();
+    return result while words.len() == EXIT_WORDS;
+    return error FlimgErr.InvalidRecord while words.len() != 2usize * EXIT_WORDS;
+    let public = words.slice(EXIT_WORDS, words.len()).ok_or(FlimgErr.InvalidRecord)!;
+    let _ = exit_references(public)!;
+    result.extend_from_slice(public);
+    result
+}
+
+fn exit_references(words: Slice<u32>) -> !FlimgErr Vec<Reference> {
+    return error FlimgErr.InvalidRecord while words.len() != EXIT_WORDS or words[0usize].* >= 7u32;
+    var refs = Vec<Reference>.new();
+    for i in [1usize, 8usize] {
+        refs.push(Reference { index: i, kind: .term });
+        let code = words[i + 6usize].*;
+        let kind = words[i + 1usize].*;
+        if kind == 0u32 {
+            return error FlimgErr.InvalidRecord while code != 0u32;
+            continue;
+        }
+        -- A public observation may name a formal or a public accessor.
+        -- Paths into representation fields and non-parameter roots stay local.
+        return error FlimgErr.InvalidRecord while kind != 1u32
+            or words[i + 2usize].* != 6u32
+            or words[i + 4usize].* != 0u32
+            or words[i + 5usize].* != 0u32;
+        if code != 0u32 {
+            refs.push(Reference { index: i + 6usize, kind: .projection });
+        }
+    }
+    refs
 }

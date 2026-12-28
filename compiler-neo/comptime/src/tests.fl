@@ -41,16 +41,14 @@ test comptime_val_64bit_and_bc_inst_32bit_layouts {
 }
 
 test exact_immediate_codecs {
-    for
-        bits in [
-            0u64,
-            0x8000000000000000u64,
-            0x7ff0000000000000u64,
-            0xfff0000000000000u64,
-            0x7ff0000000000123u64,
-            0xfff800000000cafeu64,
-        ]
-    {
+    for bits in [
+        0u64,
+        0x8000000000000000u64,
+        0x7ff0000000000000u64,
+        0xfff0000000000000u64,
+        0x7ff0000000000123u64,
+        0xfff800000000cafeu64,
+    ] {
         std.panic.assert_eq(ComptimeVal.from_f64_bits(bits).unwrap().as_f64_bits().unwrap(), bits);
     }
     std.panic.assert(ComptimeVal.from_f64_bits(1u64).is_none());

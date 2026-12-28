@@ -82,15 +82,8 @@ where
     where
         outcomes verification.read(self) and verification.read(.heap) and verification.write(.heap) and kill(self.pointee()) and system(),
     {
-        let addr = self.raw_addr.*;
-        if addr != 0usize {
-            let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, addr) }
-            let prev = inner_ptr.strong.fetch_add(1usize, AtomicOrdering.relaxed);
-            if prev == 0usize or prev >= (0usize -% 2usize) {
-                builtin.control.runtime_abort();
-            }
-        }
-        Arc<T, .A = A, .allocator = alloc> { raw_addr: addr }
+        -- A unique pointer obtained through get_mut must not survive sharing.
+        unsafe { self.retain_handle() }
     }
 }
 
@@ -101,6 +94,23 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    -- Private to the owning handles. A caller must either revoke all
+    -- exclusive views (Clone for Arc) or exclude them by construction.
+    unsafe fn retain_handle(*self) -> Self
+    where
+        outcomes verification.read(self, .heap) and verification.write(.heap) and system(),
+    {
+        let addr = self.raw_addr.*;
+        if addr != 0usize {
+            let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, addr) }
+            let prev = inner_ptr.strong.fetch_add(1usize, AtomicOrdering.relaxed);
+            if prev == 0usize or prev >= (0usize -% 2usize) {
+                builtin.control.runtime_abort();
+            }
+        }
+        Arc<T, .A = A, .allocator = alloc> { raw_addr: addr }
+    }
+
     -- Identify a payload field in an effect clause without loading the
     -- reference count or obtaining a runtime handle to the shared value.
     pub spec fn payload(*self) -> *T {
@@ -357,6 +367,71 @@ where
 {}
 
 unsafe impl Sync for Arc<T, .A = A, .allocator = alloc>
+where
+    T :- Send + Sync,
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{}
+
+-- An atomically shared owner that never grants exclusive access. It is
+-- constructed from a value, never from a live Arc or its storage.
+pub struct FrozenArc
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    handle: Arc<T, .A = A, .allocator = allocator>,
+}
+
+impl FrozenArc<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn try_new(value: T) -> !AllocErr Self {
+        Self { handle: Arc<T, .A = A, .allocator = alloc>.try_new(value)! }
+    }
+
+    pub fn new(value: T) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(value))
+    }
+
+    pub fn as_ref(*self) -> &self.handle.pointee() ArcRef<T> {
+        self.handle.as_ref()
+    }
+
+    pub fn strong_count(*self) -> usize = self.handle.strong_count();
+}
+
+impl Clone for FrozenArc<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn clone(*self) -> Self
+    where
+        outcomes verification.read(self, .heap) and verification.write(.heap) and system(),
+    {
+        Self { handle: unsafe { self.handle.retain_handle() } }
+    }
+}
+
+unsafe impl Send for FrozenArc<T, .A = A, .allocator = alloc>
+where
+    T :- Send + Sync,
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{}
+
+unsafe impl Sync for FrozenArc<T, .A = A, .allocator = alloc>
 where
     T :- Send + Sync,
     A: Type,

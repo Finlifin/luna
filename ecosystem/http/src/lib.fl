@@ -11,3 +11,15 @@ pub use headers.{HeaderEntry, Headers}
 pub use message.{HttpBody, HttpRequest, HttpResponse}
 pub use service.{HttpService, Middleware}
 pub use types.{Method, StatusCode, Version}
+
+test headers_clear_retires_entries_and_reuses_capacity {
+    let headers = Headers.with_capacity(2usize);
+    headers.ref.append_strs("Accept", "text/plain");
+    headers.ref.append(HeaderEntry.from_strs("Content-Type", "application/json"));
+    std.panic.assert(headers.ref.len() == 2usize);
+    headers.ref.clear();
+    std.panic.assert(headers.ref.is_empty());
+    headers.ref.clear();
+    headers.ref.append_strs("Accept", "*/*");
+    std.panic.assert(headers.ref.len() == 1usize);
+}

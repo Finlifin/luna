@@ -16,6 +16,12 @@ use std.collections.HashMap;
 use std.mem.Allocator;
 use std.prelude.*;
 
+-- Resource protocols have no type arguments. Keep just the two
+-- identities across proof checkpoints and construct the query at use.
+fn resource_query(subject: TypeRef, iface: DeclId) -> Query {
+    Query { subject: subject, trait_decl: iface, args: Slice<TypeRef>.empty(), phase: .runtime_phase }
+}
+
 pub enum CopyConflict {
     destructor,
     field_destructor,
@@ -89,9 +95,8 @@ fn has_reach_bound(pool: *SemanticPool, t: TermId) -> bool =
 -- supplies operations for this particular width. Never infer a method
 -- implementation or grant copying to a nominal wrapper here.
 fn copyable_scalar(pool: *SemanticPool, t: TermId) -> bool =
-    pool.primitive_family(t).is_some()
-        -- A callback predicate constrains calls but leaves a bare function
-        -- address copyable. A closure still has an environment.
+    pool.primitive_family(t).is_some() -- A callback predicate constrains calls but leaves a bare function
+    -- address copyable. A closure still has an environment.
         or pool.function_core(pool.callback_base(t)).is_some();
 
 struct CachedWalk {
@@ -123,6 +128,10 @@ where
     declared_linear: bool = false,
     representation: ?TypeRef = null,
     include_sync_markers: bool = true,
+
+    -- During default Once selection inspect only ownership and Linear
+    -- evidence. Nested constraints share the original search budget.
+    transfer_depth: ?u32 = null,
     frame: ?frame_choices.FrameChoices = null,
 }
 
@@ -146,8 +155,13 @@ where
     N: Type,
     requires N :- TermNormalizer,
 {
-    fn evidence(*self, subject: TypeRef, key: ResourceKind) -> !ResourceErr bool {
-        let (present, _) = self.evidence_at(subject, key, 0u32)!;
+    fn evidence(
+        *self,
+        subject: TypeRef,
+        key: ResourceKind,
+        .structural: bool = false,
+    ) -> !ResourceErr bool {
+        let (present, _) = self.evidence_at(subject, key, 0u32, .structural = structural)!;
         present
     }
 
@@ -220,13 +234,14 @@ where
         depth: u32,
         guard: ImplRequirement,
         reason: ResourceErr,
+        structural: bool,
     ) -> !ResourceErr bool {
         let mark = self.search.ptc.*.checkpoint();
         if not self.assume_split_gate(guard) {
             self.search.ptc.*.rollback(mark);
             return error reason;
         }
-        let result = self.evidence_at(subject, key, depth);
+        let result = self.evidence_at(subject, key, depth, .structural = structural);
         self.search.ptc.*.rollback(mark);
         let (present, _) = result!;
         present
@@ -235,10 +250,16 @@ where
     -- A universal capability can be used only if it is selected for
     -- every arm of the immutable local. No conditional witness escapes
     -- this trial, and a failed branch keeps the original diagnostic.
-    fn frame_evidence(*self, query: Query, key: ResourceKind) -> !ResourceErr bool {
+    fn frame_evidence(
+        *self,
+        subject: TypeRef,
+        iface: DeclId,
+        key: ResourceKind,
+        structural: bool,
+    ) -> !ResourceErr bool {
         let frame? = self.frame.* else { return false; }
         let ptc = self.search.ptc.*;
-        let (domains, left) = frame.domains(self.search.unit.*.pool, query.subject.core, self.search.fuel.*);
+        let (domains, left) = frame.domains(self.search.unit.*.pool, subject.core, self.search.fuel.*);
         self.search.fuel.* = left;
         return error ResourceErr.BudgetExceeded while left == 0u32;
         for j in 0usize..domains.len() {
@@ -255,11 +276,14 @@ where
                 }
                 let previous = self.search.bitwise_clone_ok.*;
                 self.search.bitwise_clone_ok.* = key matches .clone;
-                let trial = self.search.choose(query, 0u32);
+                let trial = self.search.choose(resource_query(subject, iface), 0u32);
                 self.search.bitwise_clone_ok.* = previous;
                 self.search.open_qualifier.* = null;
                 ptc.rollback(mark);
                 return error ResourceErr.BudgetExceeded while trial.outcome matches .budget_exceeded;
+                continue while structural
+                    and (trial.outcome matches .no_matching_impl)
+                    and trial.entry.is_none();
                 if not (trial.outcome matches .selected(_)) {
                     all = false;
                     break;
@@ -275,41 +299,41 @@ where
         subject: TypeRef,
         key: ResourceKind,
         depth: u32,
+        .structural: bool = false,
     ) -> !ResourceErr Tuple<bool, bool> {
         let id? = self.search.world.*.lookup(.resource(key)) else {
+            return (structural, false) while key matches .send or .sync;
+
             -- In standalone mode the builtin package is absent. Supply only
             -- its primitive descriptor contracts. No aggregate derives Copy
             -- from its fields or Once, and a registered trait always wins.
-            return (false, false) while not self.search.world.*.standalone.* or not (key matches .copy or .clone);
+            return (
+                false,
+                false,
+            ) while not self.search.world.*.standalone.* or not (key matches .copy or .clone);
 
             let pool = self.search.unit.*.pool;
             let t = subject.core;
-            let present = copyable_scalar(pool, t)
-                or pool.tag_of(t) == RawTermTag.pointer
-                or t == TermId.ty_bool
-                or t == TermId.ty_char
-                or t == TermId.ty_str
-                or t == TermId.ty_symbol
-                or t == TermId.ty_void
-                or t == TermId.ty_isize
-                or t == TermId.ty_usize
-                or t == TermId.ty_f32
-                or t == TermId.ty_f64;
+            let present =
+                copyable_scalar(pool, t)
+                    or pool.tag_of(t) == RawTermTag.pointer
+                    or t == TermId.ty_bool
+                    or t == TermId.ty_char
+                    or t == TermId.ty_str
+                    or t == TermId.ty_symbol
+                    or t == TermId.ty_void
+                    or t == TermId.ty_isize
+                    or t == TermId.ty_usize
+                    or t == TermId.ty_f32
+                    or t == TermId.ty_f64;
             return (present, false);
         }
 
-        let empty = Vec<TypeRef>.new();
-        let query = Query {
-            subject: subject,
-            trait_decl: id,
-            args: empty.as_slice(),
-            phase: .runtime_phase,
-        }
-
+        let query = resource_query(subject, id);
         self.search.open_qualifier.* = null;
         let saved_bitwise_clone = self.search.bitwise_clone_ok.*;
         self.search.bitwise_clone_ok.* = key matches .clone;
-        let result = self.search.choose(query, 0u32);
+        let result = self.search.choose(query, self.transfer_depth.*.unwrap_or(0u32), .classifying = true);
         self.search.bitwise_clone_ok.* = saved_bitwise_clone;
         result.outcome match {
             .selected(w) => (true, w.kind matches .caller_assumption(_)),
@@ -317,15 +341,20 @@ where
             -- runtime. A comptime-only witness grants no such permission.
             -- Actual invocations still report the missing winning phase.
             .missing_phase { ... } if key matches .clone or .copy => (false, false),
+            -- A negative marker suppresses field-derived evidence even for
+            -- an empty aggregate. Apply the fallback per constraint branch.
+            .no_matching_impl
+                if key matches .send or .sync => (structural and result.entry.is_none(), false),
             -- Copy is selected by the ordinary search. A bitwise clone
             -- requires no method for classification, but this evidence
             -- cannot dispatch a Clone method.
-            .no_matching_impl => (
-                not self.search.world.*.standalone.*
-                    and (key matches .clone)
-                    and copyable_scalar(self.search.unit.*.pool, subject.core),
-                false,
-            ),
+            .no_matching_impl =>
+                (
+                    not self.search.world.*.standalone.*
+                        and (key matches .clone)
+                        and copyable_scalar(self.search.unit.*.pool, subject.core),
+                    false,
+                ),
             .budget_exceeded => error ResourceErr.BudgetExceeded,
             -- A capability guarded by an open unary type predicate or type
             -- equality holds universally iff it holds under both polarities.
@@ -334,13 +363,15 @@ where
             .unresolved_requirement(.unprovable) if key matches .copy or .clone or .send or .sync => {
                 let reason = ResourceErr.Unresolved(subject, key, result.outcome);
                 let gate? = self.search.open_qualifier.* else {
-                    return (true, false) while self.frame_evidence(query, key)!;
+                    return (true, false) while self.frame_evidence(subject, id, key, structural)!;
                     return error reason;
                 }
                 let opposite? = opposite_split_gate(gate) else { return error reason; }
                 return error ResourceErr.BudgetExceeded while depth >= 32u32;
-                let yes = self.evidence_under_guard(subject, key, depth + 1u32, gate, reason)!;
-                let no = self.evidence_under_guard(subject, key, depth + 1u32, opposite, reason)!;
+                let yes = self.evidence_under_guard(subject, key, depth + 1u32, gate, reason, structural)!;
+                let no =
+                    self.evidence_under_guard(subject, key, depth + 1u32, opposite, reason, structural)!;
+
                 -- If equality fixes an abstract type head, disagreement
                 -- between the two branches leaves an unresolved witness.
                 -- An owner assumption may still resolve the equation. For
@@ -348,7 +379,11 @@ where
                 -- only its universally available permissions.
                 if gate is .equal(a, b) do {
                     let pool = self.search.unit.*.pool;
-                    if yes != no and (overlay.abstract_head(pool.tag_of(a)) or overlay.abstract_head(pool.tag_of(b))) {
+                    if
+                        yes != no
+                            and (overlay.abstract_head(pool.tag_of(a))
+                                or overlay.abstract_head(pool.tag_of(b)))
+                    {
                         self.search.open_qualifier.* = null;
                         return error reason;
                     }
@@ -365,12 +400,17 @@ where
         let id? = TermId.from_raw(raw) else { return error ResourceErr.MissingLayout; }
         let empty = Vec<TypeRef>.new();
         pool
-            .try_instantiate(TypeRef.with_env(id, subject.env), empty.as_slice(), .local = self.search.local.*)
+            .try_instantiate(
+                TypeRef.with_env(id, subject.env),
+                empty.as_slice(),
+                .local = self.search.local.*,
+            )
             .unwrap()
     }
 
     fn owned_fields(*self, subject: TypeRef, drops: *Vec<TypeRef>) -> !ResourceErr Aggregate
-    where requires separated(drops, self.search.ptc.*.state_view())
+    where
+        requires separated(drops, self.search.ptc.*.state_view()),
     {
         let repr = fields.representation(self.search.unit.*, subject, .local = self.search.local.*)!;
         var acc = Aggregate { owns: not repr.unresolved, unresolved_layout: repr.unresolved }
@@ -412,7 +452,8 @@ where
     }
 
     fn aggregate(*self, subject: TypeRef, drops: *Vec<TypeRef>) -> !ResourceErr Aggregate
-    where requires separated(drops, self.search.ptc.*.state_view())
+    where
+        requires separated(drops, self.search.ptc.*.state_view()),
     {
         let pool = self.search.unit.*.pool;
         let tag = pool.tag_of(subject.core);
@@ -543,7 +584,8 @@ where
     }
 
     fn walk(*self, annotated: TypeRef, drops: *Vec<TypeRef>) -> !ResourceErr ResourceTraits
-    where requires separated(drops, self.search.ptc.*.state_view())
+    where
+        requires separated(drops, self.search.ptc.*.state_view()),
     {
         -- A reachability annotation constrains the origins of a value,
         -- not its ownership protocol. Project the underlying type only
@@ -554,17 +596,18 @@ where
         -- of the enclosing type. Resolve it before inspecting either the
         -- field layout or its ownership evidence. Rigid slots keep their
         -- own identity and must still prove each capability explicitly.
-        while
-            has_reach_bound(self.search.unit.*.pool, subject.core)
-                or (self.search.unit.*.pool.tag_of(subject.core) matches .associated_type or .associated_type_call)
-        {
+        while has_reach_bound(self.search.unit.*.pool, subject.core)
+            or (self.search.unit.*.pool.tag_of(subject.core)
+                matches .associated_type
+                or .associated_type_call) {
             return error ResourceErr.BudgetExceeded while self.search.fuel.* == 0u32;
             self.search.fuel.* -= 1u32;
             if has_reach_bound(self.search.unit.*.pool, subject.core) {
                 subject = self.child(subject, 0usize)!;
                 continue;
             }
-            let projected = self.search.normalize_projection(subject, 0u32);
+            let projected =
+                self.search.normalize_projection(subject, self.transfer_depth.*.unwrap_or(0u32));
 
             -- A projection contributes no physical field step. Keep the full
             -- substituted type used by the witness, including its own env.
@@ -618,10 +661,34 @@ where
         -- also supplies Once can discharge that obligation by cleanup.
         -- A blanket Once impl cannot relax an explicit linear resource.
         let (transfer, linear_bound) = self.evidence_at(subject, .linear, 0u32)!;
-        let (once, once_bound) = self.evidence_at(subject, .once, 0u32)!;
+        let (once, once_bound) = if self.transfer_depth.*.is_none() or linear_bound {
+            self.evidence_at(subject, .once, 0u32)!
+        } else {
+            (false, false)
+        }
         self.declared_linear.* = transfer and not (linear_bound and once_bound);
 
         let linear = self.declared_linear.* or fields.must_consume;
+        if self.transfer_depth.*.is_some() {
+            -- A transfer-only query must not recursively ask for Copy,
+            -- Clone, Drop or thread-safety witnesses. Only is_linear is
+            -- consumed by its parent. The cache belongs to this walk.
+            let traits = ResourceTraits {
+                is_copy: false,
+                is_clone: false,
+                is_linear: linear,
+                is_once: false,
+                needs_drop: false,
+                has_custom_drop: false,
+                is_send: false,
+                is_sync: false,
+            }
+            let _ =
+                self
+                    .cache
+                    .insert(subject, CachedWalk { traits: traits, drop_start: 0usize, drop_len: 0usize });
+            return traits;
+        }
         let custom = self.evidence(subject, .drop)!;
         let dependent = self.open_destructor(subject, custom)!;
         self.has_open_destructor.* = self.has_open_destructor.* or dependent;
@@ -645,7 +712,8 @@ where
                     and not fields.drop_fields
                     and fields.copy
                     and fields.clone);
-        let clone = explicit_clone or (product and not linear and not custom and not dependent and fields.clone);
+        let clone =
+            explicit_clone or (product and not linear and not custom and not dependent and fields.clone);
         return error ResourceErr.LinearConflict while linear and (custom or copy or clone);
         if copy {
             return error ResourceErr.InvalidCopy(subject, .destructor) while custom;
@@ -653,8 +721,12 @@ where
             return error ResourceErr.InvalidCopy(subject, .field_destructor) while fields.drop_fields;
             return error ResourceErr.InvalidCopy(subject, .missing_clone) while not clone;
         }
-        let send = if self.include_sync_markers.* { self.evidence(subject, .send)! } else { false }
-        let sync = if self.include_sync_markers.* { self.evidence(subject, .sync)! } else { false }
+        let send =
+            self.include_sync_markers.*
+                and self.evidence(subject, .send, .structural = fields.owns and fields.send)!;
+        let sync =
+            self.include_sync_markers.*
+                and self.evidence(subject, .sync, .structural = fields.owns and fields.sync)!;
         let result = ResourceTraits {
             is_copy: copy,
             is_clone: clone,
@@ -665,8 +737,8 @@ where
                 or fields.drop_fields
                 or (fields.unresolved_layout and not copy and not linear),
             has_custom_drop: custom,
-            is_send: send or (fields.owns and fields.send),
-            is_sync: sync or (fields.owns and fields.sync),
+            is_send: send,
+            is_sync: sync,
         }
         let drop_start = self.cached_drops.len();
         for k in 0usize..own.len() {
@@ -685,6 +757,59 @@ where
     }
 }
 
+-- Reuse the resource walk so that representation, substitutions, shared
+-- storage, projections and non-owning pointers agree with verification.
+fn requires_consumption(
+    parent: *Search<OA, oa, IA, ia, PA, pa, .N = N>,
+    subject: TypeRef,
+    depth: u32,
+) -> !ResourceErr bool
+where
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+    N: Type,
+    requires N :- TermNormalizer,
+{
+    let search = Search<OA, oa, IA, ia, PA, pa, .N = N> {
+        unit: parent.unit.*,
+        world: parent.world.*,
+        inf: parent.inf.*,
+        ptc: parent.ptc.*,
+        local: parent.local.*,
+        normalizer: parent.normalizer.*,
+        fuel: parent.fuel.*,
+    }
+    var classifier = Classifier<OA, oa, IA, ia, PA, pa, .N = N> {
+        search: search,
+        path: Vec<TypeRef>.new(),
+        custom_drops: Vec<TypeRef>.new(),
+        cache: HashMap<TypeRef, CachedWalk>.new(),
+        cached_drops: Vec<TypeRef>.new(),
+        transfer_depth: depth,
+    }
+    let result = classifier.universal(subject, 0u32);
+    parent.fuel.* = classifier.search.fuel;
+    let traits = result!;
+    traits.is_linear
+}
+
+fn transfer_failure(reason: ResourceErr) -> SelectOutcome {
+    reason match {
+        .Unresolved(_, _, why) => why,
+        .UnresolvedProjection(_, .selection_failed(why)) => why,
+        .UnresolvedProjection(
+            _,
+            .blocked { wait_key, observed_gen },
+        ) => .blocked { wait_key: wait_key, observed_gen: observed_gen, higher_precision_pending: true },
+        .UnresolvedProjection(_, .budget_exceeded) or .BudgetExceeded => .budget_exceeded,
+        _ => .unresolved_requirement(.unprovable),
+    }
+}
+
 pub struct ResourceReport {
     pub has_open_error_row: bool = false,
     pub has_open_destructor: bool = false,
@@ -692,6 +817,35 @@ pub struct ResourceReport {
     pub traits: ResourceTraits,
     pub declared_linear: bool,
     pub custom_drops: Vec<TypeRef>,
+}
+
+-- Call transfer checks must not depend on a destructor, Clone or
+-- thread-safety witness unrelated to the ownership obligation.
+pub fn requires_exact_use(
+    pt: *PerThread<fcu>,
+    ty: TypeRef,
+    overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
+    .fuel: u32 = 65536u32,
+) -> !ResourceErr bool
+where
+    quote fcu: *Fcu,
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
+    var parent = Search<
+        OA,
+        oa,
+        IA,
+        ia,
+        PA,
+        pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel, local: pt.pool_local }
+    requires_consumption(parent.ref, ty, 0u32)!
 }
 
 pub fn classify_resource_traits(
@@ -713,7 +867,15 @@ where
     quote pa: lift *PA,
 {
     let report =
-        resource_report(pt, ty, overlay, inf, ptc, .fuel = fuel, .include_sync_markers = include_sync_markers)!;
+        resource_report(
+            pt,
+            ty,
+            overlay,
+            inf,
+            ptc,
+            .fuel = fuel,
+            .include_sync_markers = include_sync_markers,
+        )!;
     report.traits
 }
 
@@ -1111,11 +1273,8 @@ test function_address_copy_does_not_extend_to_capture_environments {
         let traits = classify_resource_traits(pt.ref, addr, overlay.ref, inf.ref, ptc.ref).unwrap();
         std.panic.assert(traits.is_copy and traits.is_clone and not traits.needs_drop);
     }
-    let wrapped = pool.intern(
-        RawTermTag.refinement,
-        0u32,
-        [closure.core.raw_u32(), axis.raw_u32()].as_slice(),
-    );
+    let wrapped =
+        pool.intern(RawTermTag.refinement, 0u32, [closure.core.raw_u32(), axis.raw_u32()].as_slice());
     std.panic.assert(not copyable_scalar(pool, wrapped));
     let owned = classify_resource_traits(pt.ref, closure, overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(not owned.is_copy and not owned.is_clone);
@@ -1759,8 +1918,7 @@ test optional_and_error_product_copy_and_clone_agree_without_exposing_clone_disp
                 [
                     ImplRequirement.satisfies(bound_e, copy_trait),
                     ImplRequirement.satisfies(bound_t, copy_trait),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let req_et_clone =
         builder
@@ -1769,8 +1927,7 @@ test optional_and_error_product_copy_and_clone_agree_without_exposing_clone_disp
                 [
                     ImplRequirement.satisfies(bound_e, clone_trait),
                     ImplRequirement.satisfies(bound_t, clone_trait),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     std
         .panic
@@ -2133,8 +2290,7 @@ test open_type_equality_guard_splits_clone_evidence_without_relaxing_drop {
                 [
                     ImplRequirement.satisfies(b0, clone_trait),
                     ImplRequirement.unequal(id_of_b1, id_of_default),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     std
         .panic
@@ -2218,7 +2374,8 @@ test ordinary_type_equality_covers_both_clone_guards_without_leaking_facts {
     let pat = unit.ref.pool.application(RawTermTag.nominal, family, [a, b].as_slice());
     let x = unit.ref.pool.try_bound(1u32, 0u32, 0u32).unwrap();
     let y = unit.ref.pool.try_bound(1u32, 1u32, 0u32).unwrap();
-    let subject = TypeRef.pure_core(unit.ref.pool.application(RawTermTag.nominal, family, [x, y].as_slice()));
+    let subject =
+        TypeRef.pure_core(unit.ref.pool.application(RawTermTag.nominal, family, [x, y].as_slice()));
     var world = ImplOverlay.new();
     world.ref.register(.resource(.clone), clone_trait);
     var inf = InferenceArena.new();
@@ -2273,11 +2430,108 @@ test open_row_producers_postpone_storage_without_erasing_known_obligations {
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
     protocol_tests.bind(overlay.ref, .resource(.linear), table.add(), token);
-    let unresolved = resource_report(pt.ref, TypeRef.pure_core(open), overlay.ref, inf.ref, ptc.ref).unwrap();
+    let unresolved =
+        resource_report(pt.ref, TypeRef.pure_core(open), overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(unresolved.has_open_error_row and unresolved.traits.needs_drop);
     std.panic.assert(not unresolved.traits.is_copy and not unresolved.traits.is_send);
     let mixed = resource_report(pt.ref, TypeRef.pure_core(both), overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(mixed.has_open_error_row and mixed.traits.is_linear);
     let closed = resource_report(pt.ref, token, overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(not closed.has_open_error_row and closed.traits.is_linear);
+}
+
+test negative_markers_override_structural_fields_independently {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let decls = unit.ref.decls;
+    let family = decls.add();
+    let wrapper = decls.add();
+    let send = decls.add();
+    let sync = decls.add();
+    let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    std.panic.assert(decls.set_fields(family, [t].as_slice()));
+    let pat = pool.application(RawTermTag.nominal, family, [t].as_slice());
+    let denied = pool.application(RawTermTag.nominal, family, [TermId.ty_u32].as_slice());
+    let allowed = pool.application(RawTermTag.nominal, family, [TermId.ty_bool].as_slice());
+    let outer = pool.alloc_term(RawTermTag.nominal_nullary, wrapper.raw_u32());
+    std.panic.assert(decls.set_fields(wrapper, [denied].as_slice()));
+
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let gate = builder.requirements([ImplRequirement.equal(t, TermId.ty_u32)].as_slice());
+    let send_opt_out = luna_fcu.ImplEntry {
+        impl_decl: decls.add(),
+        trait_decl: send,
+        subject: pat,
+        phase: .runtime,
+        params: 1u32,
+        constraints: gate,
+        negative: true,
+    }
+    let sync_opt_out = luna_fcu.ImplEntry {
+        impl_decl: decls.add(),
+        trait_decl: sync,
+        subject: outer,
+        phase: .runtime,
+        negative: true,
+    }
+    std.panic.assert(builder.add_for(pool, send_opt_out));
+    std.panic.assert(builder.add_for(pool, sync_opt_out));
+    unit.ref.impl_index.* = builder.freeze();
+
+    var pt = PerThread<unit.ref>.new(0u16);
+    var world = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+    for base in [TermId.ty_u32, TermId.ty_bool] {
+        protocol_tests.bind(world.ref, .resource(.send), send, TypeRef.pure_core(base));
+        protocol_tests.bind(world.ref, .resource(.sync), sync, TypeRef.pure_core(base));
+    }
+    let first =
+        classify_resource_traits(pt.ref, TypeRef.pure_core(denied), world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not first.is_send and first.is_sync);
+    let sibling =
+        classify_resource_traits(pt.ref, TypeRef.pure_core(allowed), world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(sibling.is_send and sibling.is_sync);
+    let last =
+        classify_resource_traits(pt.ref, TypeRef.pure_core(outer), world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not last.is_send and not last.is_sync);
+}
+
+test mounted_opt_out_survives_anonymous_lookup_and_repeated_reads {
+    let path = std.fmt.format("/tmp/luna-resources-negative-{}.flimg", std.process.id());
+    let key = do {
+        var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+        let trait_decl = unit.ref.decls.add();
+        let target = unit.ref.decls.add();
+        std.panic.assert(unit.ref.decls.set_fields(target, Slice<TermId>.empty()));
+        let opt_out = luna_fcu.ImplEntry {
+            impl_decl: unit.ref.decls.add(),
+            trait_decl: trait_decl,
+            subject: unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, target.raw_u32()),
+            phase: .runtime,
+            negative: true,
+        }
+        var builder = luna_fcu.ImplIndexBuilder.new();
+        std.panic.assert(builder.add_for(unit.ref.pool, opt_out));
+        unit.ref.impl_index.* = builder.freeze();
+        unit.export_flimg(luna_base.PackageId.new(1u16).unwrap(), path.as_str()).unwrap()
+    }
+    var reader = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    reader.mount_upstream_flimg(path.as_str(), key).unwrap();
+    let entry = reader.impl_entry(128u32, 0usize).unwrap();
+    let mapped = reader.mapped_candidates(128u32).unwrap();
+    std.panic.assert_eq(mapped.positive_count(), 0usize);
+    std.panic.assert_eq(mapped.first_anonymous(entry.trait_decl), 0usize);
+    std.panic.assert_eq(mapped.after_anonymous(0usize), 1usize);
+    var pt = PerThread<reader.ref>.new(0u16);
+    var world = ImplOverlay.new();
+    world.register(.resource(.sync), entry.trait_decl);
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+    let ty = TypeRef.pure_core(entry.subject);
+    for _ in 0usize..2usize {
+        let traits = classify_resource_traits(pt.ref, ty, world.ref, inf.ref, ptc.ref).unwrap();
+        std.panic.assert(traits.is_send and not traits.is_sync);
+    }
+    std.fs.remove_file(path.as_str()).unwrap();
 }

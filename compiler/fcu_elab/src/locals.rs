@@ -110,6 +110,9 @@ pub struct LocalExtra {
     pub type_views: Vec<TypeRef>,
     pub refined_ty: Option<TypeRef>,
     pub runtime_atom: Option<RuntimeAtom>,
+    /// Constructor supplying a field's original stable runtime binding.
+    /// Only valid while the record is unmodified and has no aliases.
+    pub record_init: Option<body_ir::ExprId>,
     pub comptime_cell: Option<SlotCellId>,
     pub comptime_const_val: Option<TermId>,
     /// Symbolic rigid identity for a `comptime` parameter local in an open `FnBody`, used to

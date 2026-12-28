@@ -288,7 +288,6 @@ where
             }
         }
     }
-
     (true, write_chain)
 }
 
@@ -329,11 +328,8 @@ where
             .simd_mem => {
                 let pkt? = graph.decode_packet(nid) else { return true; }
                 let mode_is_store =
-                    graph
-                        .packet_aux(pkt, 0usize)
-                        .and_then(|c: u32| SimdMemMode.decode(c))
-                        .map(|m| m.is_store())
-                        .unwrap_or(true);
+                    graph.packet_aux(pkt, 0usize).and_then(|c: u32| SimdMemMode.decode(c)).map(|m|
+                        m.is_store()).unwrap_or(true);
                 if mode_is_store {
                     let ptr_v? = graph.packet_val_in(pkt, 0usize) else { return true; }
                     if strip_ptr_field_chain(graph, ptr_v) is (root_v, _)? do {
@@ -646,7 +642,8 @@ where
             return false while base_off >= sz;
             return false while not region_is_ancestor_or_eq(graph, rhot.region, arid);
             return false while rhot.region.index() < in_catch.len() and in_catch[rhot.region.index()].*;
-            let (ok, wch) = slot_is_non_escaping_for_gamma(graph, rnid, sz, arms.as_slice(), res_idx, in_catch)!;
+            let (ok, wch) =
+                slot_is_non_escaping_for_gamma(graph, rnid, sz, arms.as_slice(), res_idx, in_catch)!;
             return false while not ok;
             if not contains_nid_slice(watched_slots.as_slice(), rnid) {
                 watched_slots.try_push(rnid)!;

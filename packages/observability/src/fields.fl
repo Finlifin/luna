@@ -222,6 +222,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     W :- ByteWriter,
+    requires separated(field, out),
 {
     write_json_escaped_string(field.key, out)!;
     out.write_byte(58u8)!; -- ':'
@@ -240,6 +241,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     W :- ByteWriter,
+    requires separated(field, out),
 {
     write_string_bytes(field.key, out)!;
     out.write_byte(61u8)!; -- '='

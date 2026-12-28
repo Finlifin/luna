@@ -5,7 +5,7 @@ use luna_base.Digest128;
 use std.prelude.*;
 
 test llvm_backend_abi_identity {
-    std.panic.assert_eq(LLVM_BACKEND_ABI_VERSION, 26u32);
+    std.panic.assert_eq(LLVM_BACKEND_ABI_VERSION, 28u32);
     let backend = LlvmBackend.new();
     let id = backend.backend_abi_id();
     std.panic.assert(id != Digest128.ZERO);
@@ -151,16 +151,18 @@ test codegen_attributes_rejected_definition_and_clears_stale_owner {
     let cgu = module.groups[0usize];
     let second = DeclId.new(17u32).unwrap();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
-    let invalid = IirUnit.new(
-        MonoKey { decl: second, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty },
-        PhysicalCodegenKey {
-            decl: second,
-            erased_abi_args: Digest128.ZERO,
-            env_abi_kind: .empty_env,
-            dispatch_hash: Digest128.ZERO,
-        },
-        ty,
-    );
+    let invalid =
+        IirUnit
+            .new(
+                MonoKey { decl: second, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty },
+                PhysicalCodegenKey {
+                    decl: second,
+                    erased_abi_args: Digest128.ZERO,
+                    env_abi_kind: .empty_env,
+                    dispatch_hash: Digest128.ZERO,
+                },
+                ty,
+            );
     cgu.units.push(invalid);
     var owner: ?DeclId = cfg.entry;
     let result = backend.compile_cgu(cgu, pool.ref, cfg.ref, .failed_decl = owner.ref);
@@ -358,4 +360,177 @@ test logical_not_supports_wide_bitvec_widths {
                 span,
             );
     emit_data.execute(pool.ref, u, 42i32);
+}
+
+test scalar_float_casts_saturate_before_integer_use {
+    let cases = [
+        (f64.NAN, TermId.ty_i32, 0i32),
+        (f64.INFINITY, TermId.ty_i32, 255i32),
+        (f64.NEG_INFINITY, TermId.ty_i8, 128i32),
+        (257.0f64, TermId.ty_u8, 255i32),
+        (-3.5f64, TermId.ty_u32, 0i32),
+        (-3.5f64, TermId.ty_i32, 253i32),
+        (42.75f64, TermId.ty_u128, 42i32),
+    ];
+    for i in 0usize..cases.len() {
+        let (x, dest, expected) = cases[i].*;
+        var pool = SemanticPool.new();
+        var u = emit_data.test_unit(pool.ref);
+        let float = TypeId.from_term(pool.ref, TermId.ty_f64).unwrap();
+        let integer = TypeId.from_term(pool.ref, dest).unwrap();
+        let e = RuntimeEnvId.empty;
+        let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
+        let raw = u.append(.lit_f64, x'bitvec.as(u64), float, e, s);
+        let packet = u.encode([raw].as_slice(), [6u32].as_slice());
+        let cast = u.append(.unary_conv, packet, integer, e, s);
+        let widen = u.encode([cast].as_slice(), [6u32].as_slice());
+        u.root = u.append(.unary_conv, widen, u.return_ty, e, s);
+        emit_data.execute(pool.ref, u, expected);
+    }
+}
+
+test scalar_representations_preserve_signed_storage_and_reject_alias_cycles {
+    let backend = LlvmBackend.open().unwrap();
+    let api = backend.api().unwrap();
+    let ctx = llvm_kit.Context.new(api.ref);
+    let ir = ctx.module("representation").unwrap();
+    var pool = SemanticPool.new();
+    var strings = luna_base.StringPool.new();
+    var info = luna_iir.CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<luna_iir.CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: luna_base.Digest256.ZERO,
+    }
+    let base = pool.alloc_term(.nominal_nullary, 0u32);
+    let wrapper = pool.alloc_term(.nominal_nullary, 1u32);
+    let cycle = pool.alloc_term(.nominal_nullary, 2u32);
+    var table = luna_pool.EncodingTable.new(8u32).unwrap();
+    std.panic.assert(table.append(luna_pool.BitEncoding.fixed(8u32, 255u128).unwrap()));
+    let repr = table.freeze(pool.ref, TermId.ty_i8).unwrap();
+    var desc = luna_iir.CodegenDecl {
+        name: luna_base.SymId.empty,
+        kind: .enumeration,
+        fields: ExtraSlice.new(0u32, 1u32).unwrap(),
+        signature: null,
+        value: null,
+        encoding: repr,
+    }
+    info.fields.push(TermId.ty_i8);
+    info.declarations.push(desc);
+    info.fields.push(base);
+    info
+        .declarations
+        .push(
+            luna_iir.CodegenDecl {
+                name: luna_base.SymId.empty,
+                kind: .transparent,
+                fields: ExtraSlice.new(1u32, 1u32).unwrap(),
+                signature: null,
+                value: null,
+            },
+        );
+    var cyclic = repr;
+    cyclic.base = cycle;
+    desc.encoding = cyclic;
+    info.declarations.push(desc);
+
+    var world = luna_pool.PoolLayoutWorld.new(pool.ref);
+    world.register(DeclId.new(0u32).unwrap(), .enumeration, [TermId.ty_i8].as_slice(), .encoding = repr);
+    world.register(DeclId.new(1u32).unwrap(), .transparent, [base].as_slice());
+    let lifted = pool.alloc_term(.lift_op, wrapper.raw_u32());
+    let core = pool.intern(.type_core, 0u32, [lifted.raw_u32()].as_slice());
+    let refined = pool.intern(.refinement, 0u32, [core.raw_u32(), TermId.val_int_0.raw_u32()].as_slice());
+    var cfg = config(0u8, .llvm_ir_text);
+    cfg.info = info.ref;
+    let group = plan(pool.ref, cfg);
+    let p = emit.Program {
+        ctx: ctx.ref,
+        ir: ir.ref,
+        cgu: group.groups[0usize],
+        pool: pool.ref,
+        cfg: cfg.ref,
+        world: world.ref,
+    }
+    for value in [base, wrapper, lifted, core, refined] {
+        std.panic.assert_eq(p.kind(value).unwrap(), .integer(8u32));
+        std.panic.assert(p.signed(value).unwrap());
+    }
+    std.panic.assert(not p.signed(TermId.ty_u8).unwrap());
+    std.panic.assert(p.kind(cycle) matches error LlvmBackendErr.VerificationFailed);
+}
+
+test safety_analysis_distinguishes_a_diamond_from_a_recursive_back_edge {
+    let backend = LlvmBackend.open().unwrap();
+    let api = backend.api().unwrap();
+    let ctx = llvm_kit.Context.new(api.ref);
+    let ir = ctx.module("safety_scan").unwrap();
+    var pool = SemanticPool.new();
+    var world = luna_pool.PoolLayoutWorld.new(pool.ref);
+    var cfg = config(0u8, .llvm_ir_text);
+    var cgu = luna_iir.CguUnit {
+        kind: .continuation_runtime,
+        cache_key: luna_base.Digest256.ZERO,
+        uses_capturing_continuations: false,
+        units: Vec<IirUnit>.new(),
+    }
+    let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let e = RuntimeEnvId.empty;
+    for n in 0u32..4u32 {
+        var u = emit_data.test_unit(pool.ref);
+        u.key.decl = DeclId.new(n).unwrap();
+        u.physical_key.decl = u.key.decl;
+        u.root = u.append(.lit_u64, 1u64, u.return_ty, e, s);
+        u.behavior.no_trap_or_unwind = true;
+        u.behavior.terminates = true;
+        cgu.units.push(u);
+    }
+    let edges = [(0usize, 1usize), (0usize, 2usize), (1usize, 3usize), (2usize, 3usize), (3usize, 2usize)];
+    for i in 0usize..edges.len() {
+        let (from, to) = edges[i].*;
+        let key = cgu.units[to].physical_key.*;
+        let caller = cgu.units[from];
+        let aux = [key.decl.raw_u32(), 0u32, 0u32, 0u32, 0u32, 0u32];
+        let packet = caller.encode(Slice<luna_iir.IirInstId>.empty(), aux.as_slice());
+        let call = caller.append(.call_direct, packet, caller.return_ty.*, e, s);
+        caller.bind_callee(call, key);
+        continue while i < 3usize;
+        let p = emit.Program {
+            ctx: ctx.ref,
+            ir: ir.ref,
+            cgu: cgu.ref,
+            pool: pool.ref,
+            cfg: cfg.ref,
+            world: world.ref,
+        }
+        let scan = emit_fn.scan_emit_safety(cgu.units[0usize], p.ref);
+        std.panic.assert(scan.has_cycle == (i == 4usize));
+    }
+}
+
+test safety_analysis_tracks_traps_after_operand_truncation {
+    var pool = SemanticPool.new();
+    var u = emit_data.test_unit(pool.ref);
+    let ty = TypeId.from_term(pool.ref, TermId.ty_i32).unwrap();
+    let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let neg = u.append(.lit_u64, 0xFFFF_FFFFu64, ty, RuntimeEnvId.empty, s);
+    let zero = u.append(.lit_u64, 0x1_0000_0000u64, ty, RuntimeEnvId.empty, s);
+    let minus_one = emit_fn.divisor_literal(u.ref, neg);
+    let trunc_zero = emit_fn.divisor_literal(u.ref, zero);
+    std.panic.assert(not emit_fn.is_provably_safe_divisor(minus_one, 32u32, true));
+    std.panic.assert(emit_fn.is_provably_safe_divisor(minus_one, 32u32, false));
+    std.panic.assert(not emit_fn.is_provably_safe_divisor(trunc_zero, 32u32, false));
+    let ops = [
+        luna_iir.IntrinsicOperation.simd_extract,
+        .simd_insert,
+        .bit_left,
+        .bit_right,
+        .bit_signed_right,
+        .atomic_load,
+    ];
+    for op in ops {
+        var scan = emit_fn.EmitSafety {}
+        emit_fn.scan_intrinsic_safety(op, scan.ref);
+        std.panic.assert(scan.may_trap);
+    }
 }

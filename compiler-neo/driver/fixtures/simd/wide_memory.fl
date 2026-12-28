@@ -27,13 +27,36 @@ unsafe fn check_bytes() -> i32 {
         return 3i32 while dst.padding_add(i).* != expect;
     }
     return 4i32 while base.* != 0u8 or base.padding_add(65usize).* != 0u8;
-    let tail = u8x64.load_masked_addr(src.padding_add(31usize).addr(), Mask<64>.from_bitmask(0x1_FFFF_FFFFu64), fill);
+    let tail =
+        u8x64
+            .load_masked_addr(
+                src.padding_add(31usize).addr(),
+                Mask<64>.from_bitmask(0x1_FFFF_FFFFu64),
+                fill,
+            );
     return 5i32 while tail.get_unchecked(32usize) != 95u8 or tail.get_unchecked(33usize) != 0xFFu8;
     0i32
 }
 
 unsafe fn check_words() -> i32 {
-    var data = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32];
+    var data = [
+        1u32,
+        2u32,
+        3u32,
+        4u32,
+        5u32,
+        6u32,
+        7u32,
+        8u32,
+        9u32,
+        10u32,
+        11u32,
+        12u32,
+        13u32,
+        14u32,
+        15u32,
+        16u32,
+    ];
     let p = data.as_mut_ptr();
     let mid = Mask<16>.from_bitmask(0x0180u64);
     let v = Simd<u32, 16>.load_masked_addr(p.addr(), mid, Simd<u32, 16>.splat(0u32));

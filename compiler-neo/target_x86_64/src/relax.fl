@@ -131,7 +131,7 @@ where
         blocks: Slice<BbLayoutEntry>,
     ) -> !AllocErr void
     where
-        outcomes self.emit_outcomes(alloc) and modify(blocks, edits),
+        outcomes self.emit_outcomes(alloc) and kill(self.bytes.live_view()) and modify(blocks, edits),
     {
         return while edits.len() == 0usize;
         return while not plan_layout(edits, self.fixups.fixups_slice(), self.fixups.labels_slice());

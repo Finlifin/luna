@@ -299,8 +299,7 @@ test simd_shift_loop_packs_bytes_without_losing_traps {
                 one.raw_u32(),
                 next.raw_u32(),
                 cmp.raw_u32(),
-            ]
-                .as_slice(),
+            ].as_slice(),
             [value(cmp).raw_u32(), value(next).raw_u32()].as_slice(),
         );
         set_region(

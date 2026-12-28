@@ -61,6 +61,7 @@ struct Lower {
     words: Slice<u32>,
     args: Slice<TypeRef>,
     runtime: RuntimeEnvId,
+    declared_env_start: usize = 0usize,
     carried: ?Slice<TypeRef>,
     input: ?luna_elab.UnitInput,
     memo: ?*luna_elab.ComptimeMemo,
@@ -250,11 +251,18 @@ impl Lower {
         let key = edges.keys.get(i.as(usize)).ok_or(IirVerifyErr.InvalidControlTarget)!;
         let slots = edges.cleanup_slots.get(i.as(usize)).ok_or(IirVerifyErr.InvalidControlTarget)!;
         let origins =
-            edges.cleanup_origins.as_slice().slice(slots.start_usize(), slots.end_usize())
+            edges
+                .cleanup_origins
+                .as_slice()
+                .slice(slots.start_usize(), slots.end_usize())
                 .ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-        return error IirVerifyErr.DanglingRuntimeEnv while not discovery.valid_drop(
-            self.out.*, instruction, key.decl, origins,
-        );
+        return error IirVerifyErr.DanglingRuntimeEnv while not discovery
+            .valid_drop(
+                self.out.*,
+                instruction,
+                key.decl,
+                origins,
+            );
         self.out.*.bind_callee(instruction, key);
     }
 
@@ -267,13 +275,14 @@ impl Lower {
         }
 
         let original = body.ty_of(id).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let span = body.spans_slice()[id.index()].*;
         let ready = self.resolve_type(original)!;
         let t = ready.ty;
         let proof = self.flow.*.get(id.index() / 32usize).unwrap_or(0u32);
         let frame = Frame {
             source: id,
             row_emptied: ready.row_emptied,
-            span: body.spans_slice()[id.index()].*,
+            span: span,
             ty: TypeId.from_term(self.fc.*.pool, t.core).ok_or(IirVerifyErr.MalformedTypeRef)!,
             env: t.env,
             elided: builtin.math.bit_and(proof, 1u32.wrapping_shl(id.raw_u32() % 32u32)) != 0u32,
@@ -310,6 +319,8 @@ impl Lower {
                 if selector == RawOp.ENUM_VARIANT_INDEX_PTR => self.variant_index(frame, operand),
             .reflection(.binary { op, left, right })
                 if op == RawOp.field_ptr => self.reflected_pointer(frame, left, right, null),
+            .reflection(.binary { op, left, right })
+                if op matches .list_concat or .tuple_append => self.product(frame, op, left, right),
             .reflection(.projection { op, subject, variant, field })
                 if op
                     == RawOp.enum_variant_field_ptr =>
@@ -332,8 +343,7 @@ impl Lower {
     }
 
     fn prepare(*self, summary: FnVerificationSummary, declared_result: ?TypeRef) -> !IirVerifyErr void {
-        let body = self.body.*;
-        let meta = self.fc.*.metadata(body.owner.*)! {
+        let meta = self.fc.*.metadata(self.body.*.owner.*)! {
             _ => return error IirVerifyErr.MalformedTypeRef,
         }
 
@@ -346,7 +356,7 @@ impl Lower {
         }
 
         let flags = summary.flags;
-        let body_flags = body.flags.*;
+        let body_flags = self.body.*.flags.*;
         self.out.*.verified_hash.* = summary.summary_hash;
         self.out.*.unsafe_function.* = flags.is_unsafe and summary.safety == 2u8;
         self.out.*.non_direct_effect_verified.* = flags.has_non_direct_effect;
@@ -363,6 +373,7 @@ impl Lower {
 
         self.parameters(summary)!;
         self.result(summary, declared_result)!;
+        let body = self.body.*;
         let pat_count = body.pat_count();
         if pat_count > 0usize {
             self.out.*.patterns.hot.try_reserve(pat_count)! {
@@ -411,7 +422,8 @@ impl Lower {
         while i > 0usize {
             i -= 1usize;
 
-            var site = cleanup_site(cleanup, i).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            let records = summary.words(self.words.*, 3usize).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            var site = cleanup_site(records, i).ok_or(IirVerifyErr.InvalidControlTarget)!;
             if not site.path.is_empty() {
                 site.path =
                     ExtraSlice
@@ -438,6 +450,9 @@ pub fn lower_body(
     type_args: Slice<TypeRef>,
     .runtime: RuntimeEnvId = RuntimeEnvId.empty,
     .declared_result: ?TypeRef = null,
+    -- A specialized body may already include the carriers of the
+    -- enclosing type. The declaration's quote indices start after them.
+    .declared_env_start: usize = 0usize,
     .carried: ?Slice<TypeRef> = null,
     .input: ?luna_elab.UnitInput = null,
     .memo: ?*luna_elab.ComptimeMemo = null,
@@ -466,6 +481,7 @@ where
     let param_cap = if local_n < 8usize { local_n } else { 8usize }
     ir.reserve_for_body(expr_n, body.extra_slice().len() + expr_n * 2usize, local_n, param_cap);
     ir.simd_storage = fc.simd_storage();
+    ir.async_spawn_task = fc.async_spawn_task.*;
     ir.root =
         materialize(
             ir.ref,
@@ -482,6 +498,7 @@ where
             edges,
             root,
             declared_result,
+            declared_env_start,
         )!;
     verify_iir_unit(ir.ref, fc.pool, .site = verification)!;
     if not pending_discovery {
@@ -505,6 +522,7 @@ fn materialize(
     edges: ?*discovery.Discovered,
     root: ExprId,
     declared_result: ?TypeRef,
+    declared_env_start: usize,
 ) -> !IirVerifyErr IirInstId {
     let expr_n = body.expr_count();
     var ctx = Lower {
@@ -514,6 +532,7 @@ fn materialize(
         words: words,
         args: type_args,
         runtime: runtime,
+        declared_env_start: declared_env_start,
         carried: carried,
         input: input,
         memo: memo,

@@ -253,8 +253,7 @@ impl TpdeBankCache {
         free.as(u32).trailing_zeros().as(u8)
     }
 
-    pub fn find_free_callee_saved(*self) -> ?u8 =
-        self.find_free_in_mask(self.callee_saved.*);
+    pub fn find_free_callee_saved(*self) -> ?u8 = self.find_free_in_mask(self.callee_saved.*);
 
     pub fn pick_clock_victim(*self) -> ?u8 {
         let evictable = self.allocatable.* and not (self.fixed.* or self.locked.*);
@@ -341,8 +340,7 @@ impl TpdeBankCache {
         self.owner[hw.as(usize)].*
     }
 
-    pub fn caller_saved_assigned_mask(*self) -> BitVec<32> =
-        self.assigned.* and self.caller_saved.*;
+    pub fn caller_saved_assigned_mask(*self) -> BitVec<32> = self.assigned.* and self.caller_saved.*;
 
     pub fn non_fixed_assigned_mask(*self) -> BitVec<32> =
         self.assigned.* and not (self.fixed.* or self.locked.*);
@@ -367,20 +365,22 @@ impl TpdeRegCache {
         let gp_n = target.reg_count(0usize);
         let vec_n = target.reg_count(1usize);
         Self {
-            gpr: TpdeBankCache.new(
-                target.gpr_allocable_mask,
-                target.gpr_caller_saved_mask,
-                target.gpr_callee_saved_mask,
-                .reg_count = gp_n,
-                .bank = TPDE_BANK_GPR,
-            ),
-            vec: TpdeBankCache.new(
-                target.vec_allocable_mask,
-                target.vec_caller_saved_mask,
-                target.vec_callee_saved_mask,
-                .reg_count = vec_n,
-                .bank = TPDE_BANK_VEC,
-            ),
+            gpr: TpdeBankCache
+                .new(
+                    target.gpr_allocable_mask,
+                    target.gpr_caller_saved_mask,
+                    target.gpr_callee_saved_mask,
+                    .reg_count = gp_n,
+                    .bank = TPDE_BANK_GPR,
+                ),
+            vec: TpdeBankCache
+                .new(
+                    target.vec_allocable_mask,
+                    target.vec_caller_saved_mask,
+                    target.vec_callee_saved_mask,
+                    .reg_count = vec_n,
+                    .bank = TPDE_BANK_VEC,
+                ),
             target: target,
         }
     }
@@ -397,8 +397,10 @@ impl TpdeRegCache {
         let gp_n = target.reg_count(0usize);
         let vec_n = target.reg_count(1usize);
         Self {
-            gpr: TpdeBankCache.new(gpr_alloc, gpr_caller, gpr_callee, .reg_count = gp_n, .bank = TPDE_BANK_GPR),
-            vec: TpdeBankCache.new(vec_alloc, vec_caller, vec_callee, .reg_count = vec_n, .bank = TPDE_BANK_VEC),
+            gpr: TpdeBankCache
+                .new(gpr_alloc, gpr_caller, gpr_callee, .reg_count = gp_n, .bank = TPDE_BANK_GPR),
+            vec: TpdeBankCache
+                .new(vec_alloc, vec_caller, vec_callee, .reg_count = vec_n, .bank = TPDE_BANK_VEC),
             target: target,
         }
     }
@@ -606,7 +608,7 @@ impl TpdeFrameAllocator<.A = A, .allocator = alloc> where A :- Allocator, quote 
             self.cursor.* = start + sz;
             start.as(i32)
         } else {
-            let aligned = tpde_align_up_u32(self.cursor.*, al) + sz;
+            let aligned = tpde_align_up_u32(self.cursor.* + sz, al);
             self.cursor.* = aligned;
             0i32 - aligned.as(i32)
         }
@@ -664,7 +666,7 @@ impl TpdeFrameAllocator<.A = A, .allocator = alloc> where A :- Allocator, quote 
                 frame_payload_bytes: payload,
                 save_bytes: save_bytes,
                 sub_imm_bytes: total,
-                needs_stack_probe: total > 4096u32,
+                needs_stack_probe: total >= 4096u32,
             }
         } else {
             let frame = tpde_align_up_u32(self.cursor.* + save_bytes, policy.stack_align_bytes);
@@ -779,9 +781,10 @@ impl TpdeValueTable<.A = A, .allocator = alloc> where A :- Allocator, quote allo
         let c_idx = self.const_vals.len().as(u32);
         self.const_vals.try_push(val)!;
         var sl = self.slots.get(slot_idx).unwrap();
-        sl.set_flag(
-            (TPDE_FLAG_TRIVIALLY_RECOMP'bitvec or TPDE_FLAG_IS_CONST_INT'bitvec).as(u16),
-        );
+        sl
+            .set_flag(
+                (TPDE_FLAG_TRIVIALLY_RECOMP'bitvec or TPDE_FLAG_IS_CONST_INT'bitvec).as(u16),
+            );
         sl.aux = c_idx;
         self.slots.set(slot_idx, sl);
     }
@@ -793,9 +796,10 @@ impl TpdeValueTable<.A = A, .allocator = alloc> where A :- Allocator, quote allo
         self.try_ensure_slot(slot_idx)!;
         var sl = self.slots.get(slot_idx).unwrap();
         sl.frame_off = frame_off;
-        sl.set_flag(
-            (TPDE_FLAG_TRIVIALLY_RECOMP'bitvec or TPDE_FLAG_IS_STACK_ADDR'bitvec).as(u16),
-        );
+        sl
+            .set_flag(
+                (TPDE_FLAG_TRIVIALLY_RECOMP'bitvec or TPDE_FLAG_IS_STACK_ADDR'bitvec).as(u16),
+            );
         self.slots.set(slot_idx, sl);
     }
 
@@ -808,11 +812,7 @@ impl TpdeValueTable<.A = A, .allocator = alloc> where A :- Allocator, quote allo
 
     pub fn const_i32_of(*self, slot_idx: usize) -> ?i32 {
         let v? = self.const_u64_of(slot_idx) else { return null; }
-        if v <= 0x7FFF_FFFFu64 or v >= 0xFFFF_FFFF_8000_0000u64 {
-            v'bitvec[0..32].as(i32)
-        } else {
-            null
-        }
+        if v <= 0x7FFF_FFFFu64 or v >= 0xFFFF_FFFF_8000_0000u64 { v'bitvec[0..32].as(i32) } else { null }
     }
 
     pub fn try_ensure_scalar_home(

@@ -41,7 +41,9 @@ fn direct_referent(input: UnitInput, iface: DeclId, member: DeclId) -> bool {
     let body? = owner.body else { return false; }
     let block = h.node(body).unwrap();
     let .expr(root) = block.element else { return false; }
-    return false while h.expr_tag(root) != .block_expr or block.children.len() != 1u32 or block.flags != 0u16;
+    return false while h.expr_tag(root) != .block_expr
+        or block.children.len() != 1u32
+        or block.flags != 0u16;
     let tail = h.child(body, 0usize).unwrap();
     let row = h.node(tail).unwrap();
     let view? = row.view else { return false; }
@@ -99,13 +101,14 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
 
         let args = [calls.Argument { source: self.site.*, index: 0usize, value: value }];
+        let delivery = Vec<ExprId>.new();
         let call =
             self
                 .emit_call(
                     n,
                     invoke,
                     args.as_slice(),
-                    Slice<ExprId>.empty(),
+                    delivery.ref,
                     out,
                     luna_pool.RuntimeEnvId.empty,
                 )!;
@@ -116,7 +119,9 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let slot? = invoke.witness else { return call; }
         let selected = body.body.witness_of(slot).ok_or(ElabErr.InvalidCall)!;
         return call while not (selected.kind
-            matches .frozen_impl(_) or .local_impl(_) or .mounted_named_impl(_));
+            matches .frozen_impl(_)
+            or .local_impl(_)
+            or .mounted_named_impl(_));
         spec_views.referent(self, n, call)
     }
 
@@ -246,7 +251,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
         var query = requirements
             .TraitQuery<
-                fc> {
+            fc> {
             pt: self.pt.*,
             u: self.unit.*,
             input: self.input.*,
@@ -362,18 +367,29 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return false while not self.proven_envs_compatible(actual, target);
         return true while self.unit.*.ptc.prove(.ty_eq(actual.core, target.core), .pool = fc.pool)
             matches .proved(_);
-        if
+        -- Receiver adaptation may compare the original place with a
+        -- specialized nominal containing the value of a nested call.
+        -- Use ordinary reduction on both sides, preserving both envs.
+        let concrete =
+            self.unit.*.normalized_instance.*
+                and not self.checking_inline.*
+                and not self.allow_open_defer.*
+                and self.quote_scope.*.is_none();
+        let reduce_actual =
+            fc.pool.tag_of(actual.core) == RawTermTag.comptime_call
+                or (concrete and (self.type_calls(actual.core, 0u32, true)!).is_some());
+        let reduce_target =
             fc.pool.tag_of(target.core) == RawTermTag.comptime_call
-                or fc.pool.tag_of(actual.core) == RawTermTag.comptime_call
-        {
-            let a_red = if fc.pool.tag_of(actual.core) == RawTermTag.comptime_call {
+                or (concrete and (self.type_calls(target.core, 0u32, true)!).is_some());
+        if reduce_actual or reduce_target {
+            let a_red = if reduce_actual {
                 self.reduce_type_call(actual)! {
                     _ => actual,
                 }
             } else {
                 actual
             }
-            let t_red = if fc.pool.tag_of(target.core) == RawTermTag.comptime_call {
+            let t_red = if reduce_target {
                 self.reduce_type_call(target)! {
                     _ => target,
                 }
@@ -414,7 +430,10 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     -- impossible equation A = *A, including a pure forwarding alias.
     fn open_pointer_cycle(*self, open: TermId, pointer: TermId) -> bool {
         let child? = TermId.from_raw(fc.pool.data_of(pointer)) else { return false; }
-        if open == child or (self.unit.*.ptc.prove(.ty_eq(open, child), .pool = fc.pool) matches .proved(_)) {
+        if
+            open == child
+                or (self.unit.*.ptc.prove(.ty_eq(open, child), .pool = fc.pool) matches .proved(_))
+        {
             return true;
         }
         return false while fc.pool.tag_of(child) != RawTermTag.comptime_call;
@@ -439,14 +458,18 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if n > 0usize {
             let frame = body.impl_frame?;
             return null while n != 1usize or frame.prefix() != 1usize;
-            let meta = fc.metadata(d)! { _ => return null, }
+            let meta = fc.metadata(d)! {
+                _ => return null,
+            }
             -- Speculative resolution cannot commit inference or diagnostics.
             let mark = self.unit.*.begin_trial();
             let saved = self.issues.len();
             let selected = self.inherent_member(ty(all[0usize].*), meta.name, false);
             self.unit.*.rollback_trial(mark);
             self.issues.truncate(saved);
-            let resolved = selected! { _ => return null, }
+            let resolved = selected! {
+                _ => return null,
+            }
             let member = resolved?;
             return null while member.id != d or not member.open_receiver or member.inputs.len() != 1usize;
             let arg = member.inputs[0usize].*;
@@ -577,11 +600,27 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
         }
         if
+            self.phase() == .runtime_phase
+                and target == ty(TermId.ty_any)
+                and (self.needs_transfer(actual)!)
+        {
+            return error self
+                .reject(
+                    .InvalidType,
+                    luna_base.diag_codes.E2237,
+                    "cannot erase a Linear value into Any",
+                );
+        }
+        if
             self.phase() == .comptime_phase
                 and actual == ty(TermId.ty_any)
                 and not target.has_runtime_env()
                 and (fc.pool.tag_of(target.core)
-                    matches .contextual_code or .code_pattern or .bound or .bound_large or .rigid_type)
+                    matches .contextual_code
+                    or .code_pattern
+                    or .bound
+                    or .bound_large
+                    or .rigid_type)
         {
             return self.emit(n, RawOp.reflect_unary, pack_sub(RawOp.VALUE_AS, e.raw_u32()), target);
         }
@@ -1411,16 +1450,21 @@ test open_comptime_call_coercion_rejects_recursive_pointer_equations {
         "pure comptime fn Element(i: usize) -> Type { if i == 0usize { u32 } else { bool } } "
         "fn get(comptime i: usize) -> Element(i); "
         "fn pointer(comptime i: usize) -> *Element(i); ";
-    let invalid = [
-        "let p: *T = get(i);",
-        "let q: T = pointer(i);",
-    ];
+    let invalid =
+        [
+            "let p: *T = get(i);",
+            "let q: T = pointer(i);",
+        ];
     for k in 0usize..2usize {
         var code = 0u16;
-        let bad = std.fmt.format(
-            "{}fn run() {{ inline for i in 0usize..2usize {{ const T = Element(i); {} }} }}",
-            declarations, invalid[k].*,
-        );
+        let bad =
+            std
+                .fmt
+                .format(
+                    "{}fn run() {{ inline for i in 0usize..2usize {{ const T = Element(i); {} }} }}",
+                    declarations,
+                    invalid[k].*,
+                );
         std.panic.assert(expr_tests.program(bad.as_str(), code.ref).is_err());
         std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
     }
@@ -1432,25 +1476,34 @@ test deferred_open_type_computations_preserve_a_replay_obligation {
         "pure comptime fn Left(b: bool) -> Type { if b { u32 } else { bool } } "
         "pure comptime fn Right(b: bool) -> Type { if b { u32 } else { bool } } "
         "fn read(comptime b: bool) -> ?*Left(b); ";
-    let ok = std.fmt.format(
-        "{}fn forward(comptime b: bool) -> ?*defer Right(b) {{ defer read(b) }}",
-        defs,
-    );
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn forward(comptime b: bool) -> ?*defer Right(b) {{ defer read(b) }}",
+                defs,
+            );
     let body = expr_tests.program(ok.as_str(), code.ref)! {
         err => std.panic.panic("deferred open result {} {}", code, err'tag_name),
     }
     std.panic.assert(body.flags.has_inline_control);
     -- The source still returns an optional in both rejected calls.
-    let closed = std.fmt.format(
-        "{}fn bad() -> ?*defer Right(true) {{ defer read(false) }}",
-        defs,
-    );
+    let closed =
+        std
+            .fmt
+            .format(
+                "{}fn bad() -> ?*defer Right(true) {{ defer read(false) }}",
+                defs,
+            );
     std.panic.assert(expr_tests.program(closed.as_str(), code.ref) matches error ElabErr.TypeMismatch);
     std.panic.assert_eq(code, luna_base.diag_codes.E6002.number);
-    let shape = std.fmt.format(
-        "{}fn bad(comptime b: bool) -> *defer Right(b) {{ defer read(b) }}",
-        defs,
-    );
+    let shape =
+        std
+            .fmt
+            .format(
+                "{}fn bad(comptime b: bool) -> *defer Right(b) {{ defer read(b) }}",
+                defs,
+            );
     std.panic.assert(expr_tests.program(shape.as_str(), code.ref) matches error ElabErr.TypeMismatch);
     std.panic.assert_eq(code, luna_base.diag_codes.E6002.number);
 }
@@ -1475,20 +1528,26 @@ test generator_type_alias_preserves_pure_receiver_identity_inside_quotes {
         "    pub fn find(comptime self, p: *S) -> &p ?*defer self.Item(); "
         "} "
         "fn consume(p: *T) -> u32 where T; ";
-    let ok = std.fmt.format(
-        "{}comptime fn code(a: Lens<u32>) -> <p:*u32 |- u32> {{ "
-        "const T = a.Item(); '(a.find(p) match {{ q? => consume<T>(q), null => 0u32, }}) }}",
-        defs,
-    );
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}comptime fn code(a: Lens<u32>) -> <p:*u32 |- u32> {{ "
+                "const T = a.Item(); '(a.find(p) match {{ q? => consume<T>(q), null => 0u32, }}) }}",
+                defs,
+            );
     let body = expr_tests.program(ok.as_str(), code.ref)! {
         err => std.panic.panic("generator type alias {} {}", code, err'tag_name),
     }
     std.panic.assert(expr_tests.contains(body.ref, RawOp.quote_expr));
-    let different = std.fmt.format(
-        "{}comptime fn code(a: Lens<u32>, b: Lens<u32>) -> <p:*u32 |- u32> {{ "
-        "const T = a.Item(); '(b.find(p) match {{ q? => consume<T>(q), null => 0u32, }}) }}",
-        defs,
-    );
+    let different =
+        std
+            .fmt
+            .format(
+                "{}comptime fn code(a: Lens<u32>, b: Lens<u32>) -> <p:*u32 |- u32> {{ "
+                "const T = a.Item(); '(b.find(p) match {{ q? => consume<T>(q), null => 0u32, }}) }}",
+                defs,
+            );
     std.panic.assert(expr_tests.program(different.as_str(), code.ref) matches error ElabErr.TypeMismatch);
     std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
 }

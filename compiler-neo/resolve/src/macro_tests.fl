@@ -156,14 +156,19 @@ test include_overlays_shadow_disk_until_closed_and_keep_path_checks {
     fs.set_text(asset.as_str(), "in memory").unwrap();
     let virtual = session.expand(text, input, .caller_path = caller, .vfs = fs.ref).unwrap();
     std.panic.assert_eq(virtual.ref.expanded_source.as_str(), "\"in memory\"");
-    std.panic.assert(
-        session.expand(text, "\"../resolve/package.fl\"", .caller_path = caller, .vfs = fs.ref)
-            matches error MacroErr.IncludePathEscape,
-    );
+    std
+        .panic
+        .assert(
+            session.expand(text, "\"../resolve/package.fl\"", .caller_path = caller, .vfs = fs.ref)
+                matches error MacroErr.IncludePathEscape,
+        );
     fs.hide(asset.as_str()).unwrap();
-    std.panic.assert(
-        session.expand(text, input, .caller_path = caller, .vfs = fs.ref) matches error MacroErr.IncludeFileMissing,
-    );
+    std
+        .panic
+        .assert(
+            session.expand(text, input, .caller_path = caller, .vfs = fs.ref)
+                matches error MacroErr.IncludeFileMissing,
+        );
     std.panic.assert(fs.clear_overlay(asset.as_str()));
     let disk = session.expand(text, input, .caller_path = caller, .vfs = fs.ref).unwrap();
     std.panic.assert(disk.ref.expanded_source.as_str().contains("pub const PACKAGE"));

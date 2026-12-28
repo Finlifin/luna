@@ -637,8 +637,7 @@ test guarded_arithmetic_requires_a_private_use_path {
                         MachOperand.use_reg(y, .vec128),
                         MachOperand.imm_i32(FlowFloatBinOp.add.code().as(i32)),
                         MachOperand.imm_i32(32i32),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                 )
                 .unwrap();
         let kind = if mode == 3usize { FlowFloatBinOp.div } else { FlowFloatBinOp.mul }
@@ -652,8 +651,7 @@ test guarded_arithmetic_requires_a_private_use_path {
                         MachOperand.use_reg(y, .vec128),
                         MachOperand.imm_i32(kind.code().as(i32)),
                         MachOperand.imm_i32(32i32),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                 )
                 .unwrap();
         var flags = MachInstFlags.empty();
@@ -782,8 +780,7 @@ test single_arm_base_pointer_loads_sink_only_without_intervening_writes {
                         MachOperand.def_reg(ptr, .gpr64),
                         MachOperand.use_reg(base, .gpr64),
                         MachOperand.imm_i32(40i32),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                     .flags = rf,
                 )
                 .unwrap();
@@ -795,8 +792,7 @@ test single_arm_base_pointer_loads_sink_only_without_intervening_writes {
                         MachOperand.def_reg(val, .gpr64),
                         MachOperand.use_reg(ptr, .gpr64),
                         MachOperand.imm_i32(0i32),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                     .flags = rf,
                 )
                 .unwrap();
@@ -847,8 +843,7 @@ test single_arm_base_pointer_loads_sink_only_without_intervening_writes {
                                 MachOperand.use_reg(base, .gpr64),
                                 MachOperand.use_reg(base, .gpr64),
                                 MachOperand.imm_i32(0i32),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                             .flags = wf,
                         )
                         .unwrap(),

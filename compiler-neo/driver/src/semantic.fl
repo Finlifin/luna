@@ -145,6 +145,7 @@ fn publish_upstream_cache(
         _ => return false,
     }
 
+    var items = luna_elab.LanguageItems.new();
     var up_fc = Fcu.new(opts.target);
     for si in 1usize..main_strings.len() {
         let sid = SymId.new(si.as(u32)).unwrap();
@@ -157,8 +158,7 @@ fn publish_upstream_cache(
     let pkgs_slice = project.packages.as_slice();
     let upstream_pkgs? = pkgs_slice.slice(0usize, tier.upstream_count) else { return false; }
     var up_diags = Vec<CompilerDiag>.new();
-    let built_res = luna_resolve
-        .build_package_set_observed(upstream_pkgs, sources, up_fc.ref.strings)# {
+    let built_res = luna_resolve.build_package_set_observed(upstream_pkgs, sources, up_fc.ref.strings)# {
         luna_resolve.stop_resolution() => cancellation.stopped(cancel),
         luna_base.emit_diag(d) => frontend.record(up_diags.ref, d),
     }
@@ -231,7 +231,10 @@ fn publish_upstream_cache(
     let markers = collect_structural_markers(up_fc.ref, up_files.as_slice(), standard, paths.as_slice());
     var generated = derivations
         .expand(
-            up_fc.ref, up_files.as_slice(), problems.ref, .structural_markers = markers,
+            up_fc.ref,
+            up_files.as_slice(),
+            problems.ref,
+            .structural_markers = markers.as_slice(),
             .cancel = cancel,
         )! {
         _ => return false,
@@ -242,7 +245,6 @@ fn publish_upstream_cache(
     var links = Vec<?DeclId>.new();
     var ranges = Vec<ExtraSlice>.new();
     var memo = luna_comptime.ComptimeMemo.new();
-    var items = luna_elab.LanguageItems.new();
     var deferred_sources = Vec<luna_resolve.FlresDeferredSource>.new();
     var protocols = Vec<luna_resolve.FlresProtocolEntry>.new();
 
@@ -313,7 +315,9 @@ fn publish_upstream_cache(
     }
     let source_names = luna_elab.SourceNames.collect(up_files.as_slice(), ranges.as_slice());
 
-    let ok = do {
+    let packages = luna_elab.NameColumn { values: names }
+    let modules = luna_elab.NameColumn { values: paths };
+    do {
         var inputs = Vec<UnitInput>.new();
         for i in 0usize..up_files.len() {
             var input = UnitInput.new(up_files[i], ranges[i].*).unwrap();
@@ -326,23 +330,26 @@ fn publish_upstream_cache(
             input.sysroot_count = up_sysroot_count;
             input.builtin_root = builtin_root;
             input.attrs_root = attrs_root;
-            input.package_names = names.as_slice();
-            input.module_names = paths.as_slice();
-            input.package_name = names.get(up_files[i].pkg.*.index());
-            input.module_name = paths.get(up_files[i].module.*.index());
-            if i == 0usize {
-                items = luna_elab.LanguageItems.collect(up_fc.ref, input);
-            }
-            input.language_items = items.ref;
+            input.package_names = packages.ref;
+            input.module_names = modules.ref;
+            input.package_name = packages.values.get(up_files[i].pkg.*.index());
+            input.module_name = modules.values.get(up_files[i].module.*.index());
             inputs.push(input);
         }
+        -- Collect once from the complete file list. All workers borrow
+        -- the same finalized table through the last joined analysis.
+        if inputs.get(0usize) is first? do {
+            items = luna_elab.LanguageItems.collect(up_fc.ref, first);
+            up_fc.async_spawn_task = items.ref.async_spawn_task();
+        }
+        for i in 0usize..inputs.len() {
+            inputs[i].language_items.* = items.ref;
+        }
 
-        analyze(up_fc.ref, inputs.as_slice(), opts.jobs, fuel, false, .cancel = cancel)! {
+        analyze(up_fc.ref, inputs.ref, opts.jobs, fuel, false, .cancel = cancel)! {
             _ => return false,
         }
-        true
     }
-    return false while not ok;
 
     var up_reported = up_fc.ref.take_diagnostics().sorted(sources);
     return false while has_errors(up_reported.ref);
@@ -379,7 +386,12 @@ fn publish_upstream_cache(
     let flimg_path = upstream_flimg_path(cache_dir, tier.key);
     let flimg_merkle = up_fc
         .ref
-        .export_flimg(last_up_pkg, flimg_path.as_str(), .include_all_bodies = true, .durability_fsync = false)! {
+        .export_flimg(
+            last_up_pkg,
+            flimg_path.as_str(),
+            .include_all_bodies = true,
+            .durability_fsync = false,
+        )! {
         _ => return false,
     }
 
@@ -416,8 +428,8 @@ fn publish_upstream_cache(
         std_pkg: standard,
         protocols: protocols,
         deferred_sources: deferred_sources,
-        package_names: names,
-        module_paths: paths,
+        package_names: packages.values,
+        module_paths: modules.values,
         template_symbols: template_symbols,
         template_words: template_words,
     }
@@ -566,7 +578,7 @@ where
     var deriver_starts = std.collections.HashMap<u32, bool>.new();
     for i in 0usize..bundle.meta.protocols.len() {
         let p = bundle.meta.protocols.get(i).unwrap();
-        if p.kind <= 5u32 {
+        if luna_elab.LanguageItems.is_record(p.kind) {
             item_records.push((p.kind, p.key, p.decl, p.aux));
         } else if p.kind == UP_PROTO_LINK {
             let idx = p.aux.as(usize);
@@ -721,7 +733,7 @@ where
                     fc,
                     all_files.as_slice(),
                     problems.ref,
-                    .structural_markers = markers,
+                    .structural_markers = markers.as_slice(),
                     .first_application_file = pre_user_count,
                     .cancel = cancel,
                 )!;
@@ -882,6 +894,7 @@ where
     }
 
     let items = luna_elab.LanguageItems.from_records(metadata.standalone, item_records.as_slice());
+    fc.async_spawn_task.* = items.ref.async_spawn_task();
     var names = Vec<SymId>.new();
     for i in 0usize..project.packages.len() {
         names.push(project.packages[i].name.*);
@@ -897,7 +910,10 @@ where
     -- already represented by metadata. Inherent constants also need the
     -- mounted HIR templates when resolving a receiver across packages.
     let user_start = all_files.len() - user_file_count;
-    let source_names = luna_elab.SourceNames.collect(all_files.as_slice(), all_ranges.as_slice(), .local_start = user_start);
+    let source_names =
+        luna_elab
+            .SourceNames
+            .collect(all_files.as_slice(), all_ranges.as_slice(), .local_start = user_start);
     let sysroot_count = metadata.sysroot_count.as(usize);
     let builtin_root = metadata.builtin_root;
     let attrs_root = metadata.attrs_root;
@@ -905,6 +921,8 @@ where
 
     var cleanup = codegen.CleanupReplay {}
     let delayed: ?*codegen.CleanupReplay = if bindings.is_none() { cleanup.ref } else { null }
+    let packages = luna_elab.NameColumn { values: names }
+    let modules = luna_elab.NameColumn { values: paths }
     let projections = do {
         var user_inputs = Vec<UnitInput>.new();
         for i in user_start..all_files.len() {
@@ -918,18 +936,25 @@ where
             input.sysroot_count = sysroot_count;
             input.builtin_root = builtin_root;
             input.attrs_root = attrs_root;
-            input.package_names = names.as_slice();
-            input.module_names = paths.as_slice();
-            input.package_name = names.get(all_files[i].pkg.*.index());
-            input.module_name = paths.get(all_files[i].module.*.index());
+            input.package_names = packages.ref;
+            input.module_names = modules.ref;
+            input.package_name = packages.values.get(all_files[i].pkg.*.index());
+            input.module_name = modules.values.get(all_files[i].module.*.index());
             input.language_items = items.ref;
             user_inputs.push(input);
         }
 
         project.analysis.reset();
         analyze(
-            fc, user_inputs.as_slice(), jobs, fuel, discard,
-            .cleanup = delayed, .analysis = project.analysis, .inc_ctx = inc_ctx, .cancel = cancel,
+            fc,
+            user_inputs.ref,
+            jobs,
+            fuel,
+            discard,
+            .cleanup = delayed,
+            .analysis = project.analysis,
+            .inc_ctx = inc_ctx,
+            .cancel = cancel,
         )! {
             err => {
                 timings.add_elab_us(prof, t_elab);
@@ -942,7 +967,7 @@ where
                 return MountAttempt.compiled(null);
             }
         }
-        let projections = pipeline_session.discover(fc, user_inputs.as_slice())!;
+        let projections = pipeline_session.discover(fc, user_inputs.ref)!;
         if bindings is output? do {
             if not user_inputs.is_empty() {
                 output.world.* = luna_elab.protocol_overlay<fc>(user_inputs.get(0usize).unwrap());
@@ -962,8 +987,8 @@ where
                         all_files,
                         all_ranges,
                         links,
-                        names,
-                        paths,
+                        packages.values,
+                        modules.values,
                         source_names,
                         items,
                         snapshot,
@@ -980,7 +1005,9 @@ where
         }
     }
 
-    if cleanup.active() { cleanup.ref.check<fc>(primary)!; }
+    if cleanup.active() {
+        cleanup.ref.check<fc>(primary)!;
+    }
     timings.add_elab_us(prof, t_elab);
     MountAttempt.compiled(selected)
 }
@@ -1167,39 +1194,53 @@ fn compile(
     .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr ?DeclId
 where
+    requires separated(project.asts, fc.strings),
     requires separated(revision'reach, union_view(project, sources, fc, diags)),
     requires separated(navigation'reach, diags),
     requires separated(fc, project),
 {
+    let selected_entry = String.from_str(entry);
     timings.analysis_boundary("resolve");
     let t_res = timings.mark_opt(prof);
-    let scope = resolve_inputs(
-        project, sources, fc.strings, diags,
-        .recover = navigation.is_some(),
-        .jobs = jobs,
-        .inputs = inputs,
-        .vfs = vfs,
-        .revision = revision,
-        .cancel = cancel,
-    )!;
+    let scope =
+        resolve_inputs(
+            project,
+            sources,
+            fc.strings,
+            diags,
+            .recover = navigation.is_some(),
+            .jobs = jobs,
+            .inputs = inputs,
+            .vfs = vfs,
+            .revision = revision,
+            .cancel = cancel,
+        )!;
     origins_out.extend_from_slice(scope.tree.expansions.as_slice());
     timings.add_resolve_us(prof, t_res);
     if not has_errors(diags) {
-        if revision is edit? do { resident.activate_baseline(project, sources, fc, edit); }
+        if revision is edit? do {
+            resident.activate_baseline(project, sources, fc, edit);
+        }
     }
     timings.analysis_boundary("hir");
     let t_hir = timings.mark_opt(prof);
-    let files = lower_inputs(
-        project, scope.ref, sources, fc.strings, diags,
-        .recover = navigation.is_some(),
-        .navigation = navigation,
-        .revision = revision,
-        .cancel = cancel,
-    )!;
+    let files =
+        lower_inputs(
+            project,
+            scope.ref,
+            sources,
+            fc.strings,
+            diags,
+            .recover = navigation.is_some(),
+            .navigation = navigation,
+            .revision = revision,
+            .cancel = cancel,
+        )!;
     timings.add_hir_us(prof, t_hir);
     if navigation is builder? do {
         resident.copy_diagnostics(diags, builder.front_messages);
-        luna_resolve.restore_expansion_diagnostics(builder.front_messages, scope.tree.expansions.as_slice());
+        luna_resolve
+            .restore_expansion_diagnostics(builder.front_messages, scope.tree.expansions.as_slice());
         -- A recovered tree can supply navigation but is never safe to elaborate.
         if has_errors(diags) {
             builder.tree.* = scope.tree;
@@ -1220,7 +1261,7 @@ where
             diags,
             jobs,
             fuel,
-            entry,
+            selected_entry.as_str(),
             discard,
             bindings,
             scope.ref,
@@ -1296,11 +1337,20 @@ where
     var problems = Vec<CompilerDiag>.new();
     let markers = collect_structural_markers(fc, files.as_slice(), standard, paths.as_slice());
     cancellation.checkpoint(cancel)!;
-    let (generated, replay) = derivations.expand_cached(
-        fc, files.as_slice(), problems.ref, .structural_markers = markers, .cancel = cancel,
-        .saved = if revision is edit? do { edit.previous_derived.take() } else { null },
-        .unchanged = if revision is edit? do { edit.unchanged.as_slice() } else { null },
-    )!;
+    -- The revision cache is consumed during expansion. Keep the entry
+    -- spelling independent until both selection and HIR capture finish.
+    let entry_name = String.from_str(entry);
+    let (generated, replay) =
+        derivations
+            .expand_cached(
+                fc,
+                files.as_slice(),
+                problems.ref,
+                .structural_markers = markers.as_slice(),
+                .cancel = cancel,
+                .saved = if revision is edit? do { edit.previous_derived.take() } else { null },
+                .unchanged = if revision is edit? do { edit.unchanged.as_slice() } else { null },
+            )!;
     cancellation.checkpoint(cancel)!;
 
     if not problems.is_empty() {
@@ -1332,13 +1382,23 @@ where
         if timings.is_enabled() {
             var dirty = 0usize;
             for k in 0usize..edit.changed.len() {
-                if edit.changed[k].* { dirty += 1usize; }
+                if edit.changed[k].* {
+                    dirty += 1usize;
+                }
             }
             eprintln(
                 "[resident] refresh={} sources={} derived={} dirty={} previous={} synth={} ast={} hir={} replay={} calls={} generated_hits={}",
-                edit.incremental.*, project.original_files.*, files.len().saturating_sub(project.original_files.*),
-                dirty, before, synthetic, edit.reused_syntax.*.saturating_sub(edit.replayed_tokens.*),
-                edit.reused_hirs.*, edit.replayed_tokens.*, edit.reused_calls.*, edit.replay.hits.*,
+                edit.incremental.*,
+                project.original_files.*,
+                files.len().saturating_sub(project.original_files.*),
+                dirty,
+                before,
+                synthetic,
+                edit.reused_syntax.*.saturating_sub(edit.replayed_tokens.*),
+                edit.reused_hirs.*,
+                edit.replayed_tokens.*,
+                edit.reused_calls.*,
+                edit.replay.hits.*,
             );
         }
     }
@@ -1364,20 +1424,16 @@ where
         -- The interner is carried forward whenever a revision is
         -- refreshed. Tokens, operator suffixes and decoded strings in
         -- clean HIR inputs are already interned against that same pool.
-        let prepare = if revision is edit? do {
-            not edit.incremental.* or edit.changed[i].*
-        } else {
-            true
-        }
+        let prepare = if revision is edit? do { not edit.incremental.* or edit.changed[i].* } else { true }
         if prepare {
             luna_elab.prepare_literals(fc, input);
         }
 
-        if not entry.is_empty() and input.hir.pkg.* == primary {
+        if not entry_name.is_empty() and input.hir.pkg.* == primary {
             for j in 0usize..range.len_usize() {
                 let owner = input.hir.owners_slice()[j].*;
                 continue while owner.lexical_parent.is_some();
-                continue while fc.strings.get(owner.name).unwrap_or("") != entry;
+                continue while fc.strings.get(owner.name).unwrap_or("") != entry_name.as_str();
                 return error DriverErr.InvalidRequest while selected.is_some();
                 selected = input.decl(j);
             }
@@ -1395,7 +1451,7 @@ where
                     files.as_slice(),
                     ranges.as_slice(),
                     links.as_slice(),
-                    entry,
+                    entry_name.as_str(),
                 );
         ctx.header_digest.* = hdig;
         ctx.owners.* = cur_owners;
@@ -1431,6 +1487,8 @@ where
     -- the deferred pipeline session, including on early returns.
     var cleanup = codegen.CleanupReplay {}
     let delayed: ?*codegen.CleanupReplay = if bindings.is_none() { cleanup.ref } else { null }
+    let packages = luna_elab.NameColumn { values: names }
+    let modules = luna_elab.NameColumn { values: paths }
     let projections = do {
         var inputs = Vec<UnitInput>.new();
         for i in 0usize..files.len() {
@@ -1445,24 +1503,34 @@ where
             input.sysroot_count = sysroot_count;
             input.builtin_root = builtin_root;
             input.attrs_root = attrs_root;
-            input.package_names = names.as_slice();
-            input.module_names = paths.as_slice();
-            input.package_name = names.get(files[i].pkg.*.index());
-            input.module_name = paths.get(files[i].module.*.index());
+            input.package_names = packages.ref;
+            input.module_names = modules.ref;
+            input.package_name = packages.values.get(files[i].pkg.*.index());
+            input.module_name = modules.values.get(files[i].module.*.index());
 
             -- The first complete view covers every file and dense interval.
             -- Build the shared index before publishing any borrow of it.
             if i == 0usize {
                 items = luna_elab.LanguageItems.collect(fc, input);
+                fc.async_spawn_task.* = items.ref.async_spawn_task();
             }
             input.language_items = items.ref;
             inputs.push(input);
         }
 
-        let analysis = analyze(
-            fc, inputs.as_slice(), jobs, fuel, discard, .analysis = progress,
-            .cleanup = delayed, .revision = revision, .inc_ctx = inc_ctx, .cancel = cancel,
-        );
+        let analysis =
+            analyze(
+                fc,
+                inputs.ref,
+                jobs,
+                fuel,
+                discard,
+                .cleanup = delayed,
+                .analysis = progress,
+                .revision = revision,
+                .inc_ctx = inc_ctx,
+                .cancel = cancel,
+            );
         if revision is edit? do {
             edit.trace(fc, inputs.as_slice(), cancel, .discard = discard)!;
         }
@@ -1480,7 +1548,7 @@ where
                 return null;
             }
         }
-        let projections = pipeline_session.discover(fc, inputs.as_slice())!;
+        let projections = pipeline_session.discover(fc, inputs.ref)!;
         if bindings is output? do {
             if not inputs.is_empty() {
                 output.world.* = luna_elab.protocol_overlay<fc>(inputs.get(0usize).unwrap());
@@ -1500,8 +1568,8 @@ where
                         files,
                         ranges,
                         links,
-                        names,
-                        paths,
+                        packages.values,
+                        modules.values,
                         source_names,
                         items,
                         snapshot,
@@ -1565,12 +1633,17 @@ fn test_roots(
     bindings: *codegen.Bindings,
     payload: *String,
     sources: *SourceMap,
-) -> !DriverErr i32 where quote fc: *Fcu {
+) -> !DriverErr i32
+where
+    quote fc: *Fcu,
+    requires separated(union_view(fc, bindings, host), payload),
+    requires separated(fc, req'reach),
+{
     var code = 0i32;
     for i in 0usize..project.roots.len() {
         let pkg = project.roots.get(i).unwrap();
         let name = fc.strings.get(project.packages[pkg.index()].name.*).unwrap();
-        std.fmt.format_into(payload, "Testing {}\n", name);
+        payload.push_str(std.fmt.format("Testing {}\n", name).as_str());
 
         let outcome = native_build
             .execute<fc>(host, pkg, null, cmd, req, opts, bindings, payload, .sources = sources)! {
@@ -1620,10 +1693,37 @@ fn process(
     .vfs: ?*vfs_kit.Vfs = null,
     .state: ?*resident.Session = null,
 ) -> !DriverErr DriverResponse {
+    let opts = native_attrs.resolve_cpu(options);
+    -- Resolve the artifact directory once for the entire native request.
+    -- Keep the original request for project keys and sysroot publication:
+    -- only an explicit directory should redirect the shared upstream tier.
+    let artifact_dir = if
+        cmd == .build_cmd(.native_object)
+            and vfs.is_none()
+            and not opts.no_cache
+            and (opts.backend == .tpde or opts.backend == .max_opt)
+            and opts.hydrate_mode != .hotpatch
+    { codegen_cache.directory(req.cache_dir, false)! } else { String.new() }
+    var build_req = req;
+    if not artifact_dir.is_empty() {
+        build_req.cache_dir = artifact_dir.as_str();
+    }
+
+    process_request(cmd, req, build_req, opts, backend, vfs, state)
+}
+
+fn process_request(
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    build_req: SemanticRequest,
+    opts: SessionOptions,
+    backend: ?*luna_backend_llvm.LlvmBackend,
+    vfs: ?*vfs_kit.Vfs,
+    state: ?*resident.Session,
+) -> !DriverErr DriverResponse {
     let token = cancellation.capture(state);
     let cancel = token.active();
     cancellation.checkpoint(cancel)!;
-    let opts = native_attrs.resolve_cpu(options);
     var watch = resident.Watch {}
     if cmd == .check_cmd and not opts.no_cache {
         if state is shared? do {
@@ -1639,25 +1739,6 @@ fn process(
     var diags = Vec<CompilerDiag>.new();
     var fc = Fcu.new(opts.target);
     var prof = timings.PhaseTimings.from_env();
-
-    -- Resolve the artifact directory once for the entire native request.
-    -- Keep the original request for project keys and sysroot publication:
-    -- only an explicit directory should redirect the shared upstream tier.
-    let artifact_dir = if
-        cmd == .build_cmd(.native_object)
-            and vfs.is_none()
-            and not opts.no_cache
-            and (opts.backend == .tpde or opts.backend == .max_opt)
-            and opts.hydrate_mode != .hotpatch
-    {
-        codegen_cache.directory(req.cache_dir, false)!
-    } else {
-        String.new()
-    }
-    var build_req = req;
-    if not artifact_dir.is_empty() {
-        build_req.cache_dir = artifact_dir.as_str();
-    }
 
     -- Stat-first Path-1 incremental hot-patch BEFORE `read_project`: when no in-memory
     -- VFS overlays are active, avoid full workspace scanning and untouched file reads.
@@ -1811,7 +1892,8 @@ fn process(
             if shared.begin_revision(req, project.ref, .checked, vfs) is old? do {
                 let epoch = shared.epochs.remove(old).unwrap();
                 if not cache or editor {
-                    resident.adopt(epoch, project.ref, sources.ref, fc.ref, edit.ref, .defer_check = editor);
+                    resident
+                        .adopt(epoch, project.ref, sources.ref, fc.ref, edit.ref, .defer_check = editor);
                 }
             }
         }
@@ -2287,8 +2369,16 @@ fn process(
         } else {
             let host = backend.ok_or(DriverErr.InvalidRequest)!;
             code =
-                test_roots<
-                    fc.ref>(host, project.ref, cmd, req, opts, bindings.ref, payload.ref, sources.ref)!;
+                test_roots<fc.ref>(
+                    host,
+                    project.ref,
+                    cmd,
+                    req,
+                    opts,
+                    bindings.ref,
+                    payload.ref,
+                    sources.ref,
+                )!;
         }
     } else if code == 0i32 and use_p13_stack and (entry.is_empty() or selected.is_some()) {
         let p13_status =
@@ -2315,9 +2405,7 @@ fn process(
         let host = backend.ok_or(DriverErr.InvalidRequest)!;
         let native_status =
             native_build
-                .execute<
-                    fc
-                        .ref>(
+                .execute<fc.ref>(
                     host,
                     project.primary,
                     selected,
@@ -2403,9 +2491,13 @@ fn process(
         if code != 0i32 and timings.is_enabled() {
             eprintln(
                 "[resident] retry_inputs clean={} front={} total={} package={} sysroot={} isolated={} incomplete={}",
-                navigation.clean_lowering, navigation.front_messages.len(), diags.len(),
-                edit.failed_package.unwrap_or(usize.MAX), project.sysroot_count,
-                edit.contract_files.len(), edit.incomplete.len(),
+                navigation.clean_lowering,
+                navigation.front_messages.len(),
+                diags.len(),
+                edit.failed_package.unwrap_or(usize.MAX),
+                project.sysroot_count,
+                edit.contract_files.len(),
+                edit.incomplete.len(),
             );
         }
         if code != 0i32 and edit.failed_package.is_some() {
@@ -2434,12 +2526,18 @@ fn process(
             if external and not navigation.ready {
                 navigation.tree.expansions = expansions;
             }
-            shared.store(
-                req, project.ref, sources.ref, fc, code, diags.ref,
-                .revision = edit,
-                .navigation = navigation,
-                .watch = watch,
-            )!;
+            shared
+                .store(
+                    req,
+                    project.ref,
+                    sources.ref,
+                    fc,
+                    code,
+                    diags.ref,
+                    .revision = edit,
+                    .navigation = navigation,
+                    .watch = watch,
+                )!;
         }
     }
 
@@ -2815,7 +2913,8 @@ test upstream_cache_publishes_mounts_and_skips_upstream_elaboration {
     var batch = fc.ref.take_diagnostics().sorted(sources.ref);
     std.panic.assert_eq(batch.len(), 1usize);
     std.panic.assert(sources.name(batch[0usize].primary.file.*).is_none());
-    pipeline_session.restore_mounted_sites(bindings.ref.pipeline, batch.ref, sources.ref, proj.original_files);
+    pipeline_session
+        .restore_mounted_sites(bindings.ref.pipeline, batch.ref, sources.ref, proj.original_files);
     let site = batch[0usize].primary.*;
     std.panic.assert(site.file.index() < proj.original_files);
     std.panic.assert(sources.name(site.file).unwrap().ends_with("/dep/src/lib.fl"));
@@ -3537,15 +3636,14 @@ test upstream_cache_mounted_stateless_allocator_with_capacity_reserve_slow_and_d
     std.fs.remove_dir(out_dir.as_str())! {
         _ => {},
     }
-    let sr_dirs =
-        [
-            sr_attrs.as_str(),
-            sr_builtin.as_str(),
-            sr_build.as_str(),
-            sr_meta.as_str(),
-            sr_std.as_str(),
-            sr_verif.as_str(),
-        ];
+    let sr_dirs = [
+        sr_attrs.as_str(),
+        sr_builtin.as_str(),
+        sr_build.as_str(),
+        sr_meta.as_str(),
+        sr_std.as_str(),
+        sr_verif.as_str(),
+    ];
     for i in 0usize..sr_dirs.len() {
         let dir = sr_dirs[i].*;
         let f = join_paths(dir, "lib.fl");

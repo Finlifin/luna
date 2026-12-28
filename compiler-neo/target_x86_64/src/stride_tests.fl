@@ -1,8 +1,15 @@
 use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86}
 use luna_base.{ExtraSlice, ItemRelSpan, SymId}
 use luna_flow_ir.{
-    FlowGraph, FlowIntBinOp, FlowNodeColdRow, FlowNodeFlags, FlowNodeHotRow,
-    FlowOpKind, FlowRegionRow, FlowValId, StateChainId,
+    FlowGraph,
+    FlowIntBinOp,
+    FlowNodeColdRow,
+    FlowNodeFlags,
+    FlowNodeHotRow,
+    FlowOpKind,
+    FlowRegionRow,
+    FlowValId,
+    StateChainId,
 }
 use luna_mach_ir.{MachBlockId, RegTargetConfig, allocate_chordal, verify_allocation}
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
@@ -12,7 +19,10 @@ use tests.make_test_cgu_key;
 test composite_strides_only_elide_scaling_for_private_full_width_indices {
     var pool = SemanticPool.new();
     let cold = FlowNodeColdRow {
-        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
     }
     let strides = [6u64, 10u64, 12u64, 18u64, 20u64, 24u64, 36u64, 40u64, 72u64, 24u64, 24u64];
     for i in 0usize..strides.len() {
@@ -23,24 +33,54 @@ test composite_strides_only_elide_scaling_for_private_full_width_indices {
         let base = graph.alloc_region_arg_val().unwrap();
         let index = graph.alloc_region_arg_val().unwrap();
         var region = FlowRegionRow {
-            kind: .fn_region, purity_bound: .p5, owner_node: null, parent: null,
+            kind: .fn_region,
+            purity_bound: .p5,
+            owner_node: null,
+            parent: null,
             args: graph.push_extra_words([base.raw_u32(), index.raw_u32()].as_slice()),
-            results: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
-            state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY,
+            results: ExtraSlice.EMPTY,
+            nodes: ExtraSlice.EMPTY,
+            state_in: ExtraSlice.EMPTY,
+            state_out: ExtraSlice.EMPTY,
         }
         let root = graph.append_region(region);
         graph.root_region = root;
-        let c = graph.append_node(FlowNodeHotRow {
-            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: strides[i].*,
-        }, cold, RuntimeEnvId.empty);
+        let c =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .const_int,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: root,
+                        result_ty: ty,
+                        data: strides[i].*,
+                    },
+                    cold,
+                    RuntimeEnvId.empty
+                );
         let k = FlowValId.out_at(c.raw_u32()).unwrap();
         let st = Slice<StateChainId>.empty();
         let factors = if i % 2usize == 0usize { [k, index] } else { [index, k] }
-        let mul = graph.append_node(FlowNodeHotRow {
-            op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
-            data: graph.encode_packet(factors.as_slice(),
-                st, [ty].as_slice(), st, [FlowIntBinOp.int_mul.code()].as_slice()),
-        }, cold, RuntimeEnvId.empty);
+        let mul =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .int_binary,
+                        flags: FlowNodeFlags.PURE_PACKET,
+                        region: root,
+                        result_ty: ty,
+                        data: graph
+                            .encode_packet(
+                                factors.as_slice(),
+                                st,
+                                [ty].as_slice(),
+                                st,
+                                [FlowIntBinOp.int_mul.code()].as_slice(),
+                            ),
+                    },
+                    cold,
+                    RuntimeEnvId.empty
+                );
         let product = FlowValId.out_at(mul.raw_u32()).unwrap();
         let address = if shared {
             [product, product]
@@ -49,15 +89,32 @@ test composite_strides_only_elide_scaling_for_private_full_width_indices {
         } else {
             [base, product]
         }
-        let add = graph.append_node(FlowNodeHotRow {
-            op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
-            data: graph.encode_packet(address.as_slice(),
-                st, [ty].as_slice(), st, [FlowIntBinOp.int_add.code()].as_slice()),
-        }, cold, RuntimeEnvId.empty);
+        let add =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .int_binary,
+                        flags: FlowNodeFlags.PURE_PACKET,
+                        region: root,
+                        result_ty: ty,
+                        data: graph
+                            .encode_packet(
+                                address.as_slice(),
+                                st,
+                                [ty].as_slice(),
+                                st,
+                                [FlowIntBinOp.int_add.code()].as_slice(),
+                            ),
+                    },
+                    cold,
+                    RuntimeEnvId.empty
+                );
         let sum = FlowValId.out_at(add.raw_u32()).unwrap();
         region.nodes = graph.push_extra_words([c.raw_u32(), mul.raw_u32(), add.raw_u32()].as_slice());
         region.results = graph.push_extra_words([sum.raw_u32()].as_slice());
-        graph.try_update_region_row(root, region)! { _ => std.panic.panic("update root failed"), }
+        graph.try_update_region_row(root, region)! {
+            _ => std.panic.panic("update root failed"),
+        }
         var f = lower_flow_to_mach_x86(graph.ref, IselConfig { certified_max_frame: null }).unwrap();
         let block = f.block_inst_slice(MachBlockId.from_index(0usize).unwrap());
         var shifts = 0usize;
@@ -65,8 +122,12 @@ test composite_strides_only_elide_scaling_for_private_full_width_indices {
         for j in 0usize..block.len() {
             let id = block[j].*;
             let op = X86MachOp.from_code(f.inst_row(id).unwrap().opcode).unwrap();
-            if op == .lea_sib { scales.push(f.inst_operands(id)[3usize].*.payload); }
-            if op == .shl_ri8 { shifts += 1usize; }
+            if op == .lea_sib {
+                scales.push(f.inst_operands(id)[3usize].*.payload);
+            }
+            if op == .shl_ri8 {
+                shifts += 1usize;
+            }
         }
         if narrow or shared {
             std.panic.assert_eq(shifts, 1usize);
@@ -88,7 +149,10 @@ test ptr_elem_composite_strides_fold_into_field_get_and_elide_lea {
     let u8_ty = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
     let ptr_ty = TypeId.from_term(pool.ref, TermId.ty_ptr_u8).unwrap();
     let cold = FlowNodeColdRow {
-        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
     }
     let io = [StateChainId.root_io];
     let io_w = [StateChainId.root_io.raw_u32()];
@@ -101,36 +165,69 @@ test ptr_elem_composite_strides_fold_into_field_get_and_elide_lea {
         let base = graph.alloc_region_arg_val().unwrap();
         let index = graph.alloc_region_arg_val().unwrap();
         var region = FlowRegionRow {
-            kind: .fn_region, purity_bound: .p3, owner_node: null, parent: null,
+            kind: .fn_region,
+            purity_bound: .p3,
+            owner_node: null,
+            parent: null,
             args: graph.push_extra_words([base.raw_u32(), index.raw_u32()].as_slice()),
-            results: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+            results: ExtraSlice.EMPTY,
+            nodes: ExtraSlice.EMPTY,
             state_in: graph.push_extra_words(io_w.as_slice()),
             state_out: graph.push_extra_words(io_w.as_slice()),
         }
         let root = graph.append_region(region);
         graph.root_region = root;
-        let pe = graph.append_node(FlowNodeHotRow {
-            op: .ptr_elem, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ptr_ty,
-            data: graph.encode_packet(
-                [base, index].as_slice(), Slice<StateChainId>.empty(), [ptr_ty].as_slice(),
-                Slice<StateChainId>.empty(), [esz, 0u32].as_slice(),
-            ),
-        }, cold, RuntimeEnvId.empty);
+        let pe =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .ptr_elem,
+                        flags: FlowNodeFlags.PURE_PACKET,
+                        region: root,
+                        result_ty: ptr_ty,
+                        data: graph
+                            .encode_packet(
+                                [base, index].as_slice(),
+                                Slice<StateChainId>.empty(),
+                                [ptr_ty].as_slice(),
+                                Slice<StateChainId>.empty(),
+                                [esz, 0u32].as_slice(),
+                            ),
+                    },
+                    cold,
+                    RuntimeEnvId.empty
+                );
         let pe_v = FlowValId.out_at(pe.raw_u32()).unwrap();
         let load_ty = if use_tag { u8_ty } else { u64_ty }
         let load_op = if use_tag { FlowOpKind.enum_tag_get } else { FlowOpKind.field_get }
         let aux_tag = [0u32, 1u32, 1u32];
         let aux_fld = [1u32, 8u32, 8u32, 1u32];
-        let rd = graph.append_node(FlowNodeHotRow {
-            op: load_op, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: load_ty,
-            data: graph.encode_packet(
-                [pe_v].as_slice(), io.as_slice(), [load_ty].as_slice(), io.as_slice(),
-                if use_tag { aux_tag.as_slice() } else { aux_fld.as_slice() },
-            ),
-        }, cold, RuntimeEnvId.empty);
+        let rd =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: load_op,
+                        flags: FlowNodeFlags.STATEFUL_PACKET,
+                        region: root,
+                        result_ty: load_ty,
+                        data: graph
+                            .encode_packet(
+                                [pe_v].as_slice(),
+                                io.as_slice(),
+                                [load_ty].as_slice(),
+                                io.as_slice(),
+                                if use_tag { aux_tag.as_slice() } else { aux_fld.as_slice() },
+                            ),
+                    },
+                    cold,
+                    RuntimeEnvId.empty
+                );
         region.nodes = graph.push_extra_words([pe.raw_u32(), rd.raw_u32()].as_slice());
-        region.results = graph.push_extra_words([FlowValId.out_at(rd.raw_u32()).unwrap().raw_u32()].as_slice());
-        graph.try_update_region_row(root, region)! { _ => std.panic.panic("update root failed"), }
+        region.results =
+            graph.push_extra_words([FlowValId.out_at(rd.raw_u32()).unwrap().raw_u32()].as_slice());
+        graph.try_update_region_row(root, region)! {
+            _ => std.panic.panic("update root failed"),
+        }
 
         var f = lower_flow_to_mach_x86(graph.ref, IselConfig { certified_max_frame: null }).unwrap();
         let block = f.block_inst_slice(MachBlockId.from_index(0usize).unwrap());
@@ -140,10 +237,18 @@ test ptr_elem_composite_strides_fold_into_field_get_and_elide_lea {
         var sib_loads = 0usize;
         for j in 0usize..block.len() {
             let op = X86MachOp.from_code(f.inst_row(block[j].*).unwrap().opcode).unwrap();
-            if op == .lea_sib { leas += 1usize; }
-            if op == .shl_ri8 { shls += 1usize; }
-            if op == .imul_rri32 { imuls += 1usize; }
-            if op == .mov_rm64_sib or op == .movzx_r64_m8_sib { sib_loads += 1usize; }
+            if op == .lea_sib {
+                leas += 1usize;
+            }
+            if op == .shl_ri8 {
+                shls += 1usize;
+            }
+            if op == .imul_rri32 {
+                imuls += 1usize;
+            }
+            if op == .mov_rm64_sib or op == .movzx_r64_m8_sib {
+                sib_loads += 1usize;
+            }
         }
         std.panic.assert_eq(sib_loads, 1usize);
         if esz == 16u32 or esz == 24u32 {

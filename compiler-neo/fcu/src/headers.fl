@@ -101,7 +101,7 @@ struct Row {
     summary: ?FnVerificationSummary,
     contract_raw: ?decl_columns.Contract,
     contract: ?Arc<PublishedContract>,
-    fields: Vec<Tuple<SymId, TermId>>,
+    fields: Vec<Tuple<SymId, TermId, bool, u32>>,
     associated: Vec<DeclId>,
 }
 
@@ -219,10 +219,18 @@ impl Headers {
                 }
             }
         }
-        var fields = Vec<Tuple<SymId, TermId>>.with_capacity(meta.fields.len_usize());
+        var fields = Vec<Tuple<SymId, TermId, bool, u32>>.with_capacity(meta.fields.len_usize());
         for k in 0usize..meta.fields.len_usize() {
             let j = meta.fields.start_usize() + k;
-            fields.push((cols.field_names.get(j).unwrap(), cols.fields.get(j).unwrap()));
+            fields
+                .push(
+                    (
+                        cols.field_names.get(j).unwrap(),
+                        cols.fields.get(j).unwrap(),
+                        cols.field_public.get(j).unwrap(),
+                        cols.field_alignments.get(j).unwrap(),
+                    ),
+                );
         }
         var associated = Vec<DeclId>.with_capacity(meta.associated.len_usize());
         for k in 0usize..meta.associated.len_usize() {
@@ -272,6 +280,6 @@ impl Headers {
         let ptr = cols.headers.get_ref(i).unwrap().as_ptr();
         let slot_addr = page_addr + offset * builtin.mem.stride_of(AtomicUsize);
         unsafe { builtin.mem.raw_ptr(AtomicUsize, slot_addr) }
-            .store(unsafe { builtin.mem.ptr_addr(ptr) }, .release);
+        .store(unsafe { builtin.mem.ptr_addr(ptr) }, .release);
     }
 }

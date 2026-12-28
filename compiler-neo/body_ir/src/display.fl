@@ -116,8 +116,17 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         self.sections.* = self.append(self.sections.*, section)!;
     }
 
-    fn interval(*self, label: str, r: ExtraSlice) -> !DecideAllocErr(alloc) void {
-        format_into(self.line, " ({} {} {})", label, r.start(), r.len())
+    -- S-expression heads are unquoted static atoms. Append the name
+    -- directly, then format only the numeric operands.
+    fn head(*self, atom: str) -> !DecideAllocErr(alloc) void {
+        self.line.push_str("(")!;
+        self.line.push_str(atom)
+    }
+
+    fn interval(*self, comptime label: str, r: ExtraSlice) -> !DecideAllocErr(alloc) void {
+        self.line.push_str(" ")!;
+        self.head(label)!;
+        format_into(self.line, " {} {})", r.start(), r.len())
     }
 
     fn header(*self) -> !DecideAllocErr(alloc) void {
@@ -157,7 +166,9 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
     fn source(*self, delivery: RuntimeDelivery) -> !DecideAllocErr(alloc) void {
         let source = delivery.source;
-        format_into(self.line, " ({} ", source'tag_name)!;
+        self.line.push_str(" ")!;
+        self.head(source'tag_name)!;
+        self.line.push_str(" ")!;
         source match {
             .omitted_default_global => self.line.push_str(")")!,
             .from_env_param(i) => format_into(self.line, "{})", i)!,
@@ -232,13 +243,8 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let n_witnesses = self.body.*.witnesses.len();
         for i in 0usize..n_witnesses {
             let w = self.body.*.witnesses.get(i).unwrap();
-            format_into(
-                self.line,
-                "(witness {} (trait {}) {}",
-                i,
-                w.trait_decl.raw_u32(),
-                w.phase'tag_name,
-            )!;
+            format_into(self.line, "(witness {} (trait {}) ", i, w.trait_decl.raw_u32())!;
+            self.line.push_str(w.phase'tag_name)!;
 
             let kind = w.kind;
             let id = kind match {
@@ -249,7 +255,9 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
             let core = self.number(w.subject.core.raw_u32(), .term)!;
             let env = self.number(w.subject.env.raw_u32(), .env)!;
-            format_into(self.line, " ({} {}) (subject {} {})", kind'tag_name, id, core, env)!;
+            self.line.push_str(" ")!;
+            self.head(kind'tag_name)!;
+            format_into(self.line, " {}) (subject {} {})", id, core, env)!;
             self.interval("impl-subst", w.impl_subst)!;
             self.interval("env-deliveries", w.env_deliveries)!;
             self.flush()!;
@@ -436,11 +444,19 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let hi = self.number(data'bitvec[32..64].as(u32), upper)!;
             let core = self.number(ty.core.raw_u32(), .term)!;
             let env = self.number(ty.env.raw_u32(), .env)!;
-            format_into(self.line, "({} {} (type {} {}", op.name(), i, core, env)!;
+            self.head(op.name())!;
+            format_into(self.line, " {} (type {} {}", i, core, env)!;
             if expr_tags.get(i).unwrap() is tag_code? do {
                 format_into(self.line, " (tag {})", tag_code)!;
             }
-            format_into(self.line, ") (span {} {}) (data {} {})", span.rel_start(), span.rel_len(), lo, hi)!;
+            format_into(
+                self.line,
+                ") (span {} {}) (data {} {})",
+                span.rel_start(),
+                span.rel_len(),
+                lo,
+                hi,
+            )!;
             self.edges(op, lo, hi)!;
             self.flush()!;
         }
@@ -454,7 +470,8 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let op = self.body.*.patterns.hot.col_get(.op, i).unwrap();
             let data = self.body.*.patterns.hot.col_get(.data, i).unwrap();
             let span = self.body.*.patterns.spans.get(i).unwrap();
-            format_into(self.line, "({} {} (span {} {})", op.name(), i, span.rel_start(), span.rel_len())!;
+            self.head(op.name())!;
+            format_into(self.line, " {} (span {} {})", i, span.rel_start(), span.rel_len())!;
 
             let lo = self.number(data'bitvec[0..32].as(u32), wire.pat_direct(op))!;
             let kind: Word = if op == RawPatOp.error_result { .term } else { .raw }
@@ -514,7 +531,8 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 value = builder.pack2(lo, value'bitvec[32..64].as(u32));
             }
 
-            format_into(self.line, "({} {} (value {})", node.kind'tag_name, i, value)!;
+            self.head(node.kind'tag_name)!;
+            format_into(self.line, " {} (value {})", i, value)!;
             self.interval("path", node.path)!;
             if node.pattern is p? do {
                 format_into(self.line, " (pattern {})", p.raw_u32())!;

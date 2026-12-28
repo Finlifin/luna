@@ -7,24 +7,52 @@ use std.prelude.*;
 
 fn region(g: *FlowGraph, kind: RegionKind, parent: ?FlowRegionId, args: Slice<u32>) -> FlowRegionId {
     let fields = g.push_extra_words(args);
-    g.append_region(FlowRegionRow {
-        kind: kind, purity_bound: .p5, parent: parent, owner_node: null, args: fields,
-        state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY, results: ExtraSlice.EMPTY,
-    })
+    g
+        .append_region(
+            FlowRegionRow {
+                kind: kind,
+                purity_bound: .p5,
+                parent: parent,
+                owner_node: null,
+                args: fields,
+                state_in: ExtraSlice.EMPTY,
+                state_out: ExtraSlice.EMPTY,
+                nodes: ExtraSlice.EMPTY,
+                results: ExtraSlice.EMPTY,
+            }
+        )
 }
 
 fn node(
-    g: *FlowGraph, r: FlowRegionId, op: FlowOpKind, ty: TypeId, inputs: Slice<FlowValId>, aux: Slice<u32>,
+    g: *FlowGraph,
+    r: FlowRegionId,
+    op: FlowOpKind,
+    ty: TypeId,
+    inputs: Slice<FlowValId>,
+    aux: Slice<u32>,
 ) -> FlowNodeId {
     let empty = Slice<StateChainId>.empty();
     let data = g.encode_packet(inputs, empty, [ty].as_slice(), empty, aux);
-    g.append_node(FlowNodeHotRow {
-        op: op, flags: FlowNodeFlags.PURE_PACKET, region: r, result_ty: ty, data: data,
-    }, tests.w8_cold(), RuntimeEnvId.empty)
+    g
+        .append_node(
+            FlowNodeHotRow {
+                op: op,
+                flags: FlowNodeFlags.PURE_PACKET,
+                region: r,
+                result_ty: ty,
+                data: data,
+            },
+            tests.w8_cold(),
+            RuntimeEnvId.empty
+        )
 }
 
 fn set_region(
-    g: *FlowGraph, rid: FlowRegionId, owner: ?FlowNodeId, nodes: Slice<u32>, results: Slice<u32>,
+    g: *FlowGraph,
+    rid: FlowRegionId,
+    owner: ?FlowNodeId,
+    nodes: Slice<u32>,
+    results: Slice<u32>,
 ) {
     -- Snapshot later columns before the first append can grow extra.
     var saved_results = Vec<u32>.new();
@@ -51,8 +79,14 @@ test loop_upper_bound_must_hold_at_entry_and_on_the_backedge {
         let next = g.alloc_region_arg_val().unwrap();
         let other = g.alloc_region_arg_val().unwrap();
         let iv = g.alloc_region_arg_val().unwrap();
-        let root = region(g.ref, .fn_region, null,
-            [start.raw_u32(), stop.raw_u32(), len.raw_u32(), next.raw_u32(), other.raw_u32()].as_slice());
+        let root =
+            region(
+                g.ref,
+                .fn_region,
+                null,
+                [start.raw_u32(), stop.raw_u32(), len.raw_u32(), next.raw_u32(), other.raw_u32()]
+                    .as_slice(),
+            );
         g.root_region = root;
         let inside = region(g.ref, .gamma, root, none);
         let outside = region(g.ref, .gamma, root, none);
@@ -60,26 +94,68 @@ test loop_upper_bound_must_hold_at_entry_and_on_the_backedge {
         let skip = region(g.ref, .gamma, inside, none);
         let body = region(g.ref, .theta, run, [iv.raw_u32()].as_slice());
         let relation = if mode == 2usize { FlowCmpKind.sle } else { FlowCmpKind.ule }
-        let outer = node(g.ref, root, .scalar_cmp, ty, [stop, len].as_slice(), [relation.code()].as_slice());
-        let branches = if mode == 3usize { [outside.raw_u32(), inside.raw_u32()] }
-            else { [inside.raw_u32(), outside.raw_u32()] }
+        let outer =
+            node(g.ref, root, .scalar_cmp, ty, [stop, len].as_slice(), [relation.code()].as_slice());
+        let branches = if mode == 3usize {
+            [outside.raw_u32(), inside.raw_u32()]
+        } else {
+            [inside.raw_u32(), outside.raw_u32()]
+        }
         let guard = node(g.ref, root, .gamma_branch, word, [value(outer)].as_slice(), branches.as_slice());
-        let first = node(g.ref, inside, .scalar_cmp, ty,
-            [start, if mode == 4usize { other } else { stop }].as_slice(), [FlowCmpKind.ult.code()].as_slice());
-        let entry = node(g.ref, inside, .gamma_branch, word, [value(first)].as_slice(),
-            [run.raw_u32(), skip.raw_u32()].as_slice());
+        let first =
+            node(
+                g.ref,
+                inside,
+                .scalar_cmp,
+                ty,
+                [start, if mode == 4usize { other } else { stop }].as_slice(),
+                [FlowCmpKind.ult.code()].as_slice(),
+            );
+        let entry =
+            node(
+                g.ref,
+                inside,
+                .gamma_branch,
+                word,
+                [value(first)].as_slice(),
+                [run.raw_u32(), skip.raw_u32()].as_slice(),
+            );
         let theta = node(g.ref, run, .theta_loop, word, [start].as_slice(), [body.raw_u32()].as_slice());
         let cmp = if mode == 1usize { FlowCmpKind.uge } else { FlowCmpKind.ult }
         let index = node(g.ref, body, .scalar_cmp, ty, [iv, len].as_slice(), [cmp.code()].as_slice());
-        let latch = node(g.ref, body, .scalar_cmp, ty,
-            [if mode == 5usize { other } else { stop }, next].as_slice(), [FlowCmpKind.ugt.code()].as_slice());
-        set_region(g.ref, root, null, [outer.raw_u32(), guard.raw_u32()].as_slice(), [value(guard).raw_u32()].as_slice());
-        set_region(g.ref, inside, guard, [first.raw_u32(), entry.raw_u32()].as_slice(), [value(entry).raw_u32()].as_slice());
+        let latch =
+            node(
+                g.ref,
+                body,
+                .scalar_cmp,
+                ty,
+                [if mode == 5usize { other } else { stop }, next].as_slice(),
+                [FlowCmpKind.ugt.code()].as_slice(),
+            );
+        set_region(
+            g.ref,
+            root,
+            null,
+            [outer.raw_u32(), guard.raw_u32()].as_slice(),
+            [value(guard).raw_u32()].as_slice(),
+        );
+        set_region(
+            g.ref,
+            inside,
+            guard,
+            [first.raw_u32(), entry.raw_u32()].as_slice(),
+            [value(entry).raw_u32()].as_slice(),
+        );
         set_region(g.ref, outside, guard, none, [start.raw_u32()].as_slice());
         set_region(g.ref, run, entry, [theta.raw_u32()].as_slice(), [value(theta).raw_u32()].as_slice());
         set_region(g.ref, skip, entry, none, [start.raw_u32()].as_slice());
-        set_region(g.ref, body, theta, [index.raw_u32(), latch.raw_u32()].as_slice(),
-            [value(latch).raw_u32(), next.raw_u32()].as_slice());
+        set_region(
+            g.ref,
+            body,
+            theta,
+            [index.raw_u32(), latch.raw_u32()].as_slice(),
+            [value(latch).raw_u32(), next.raw_u32()].as_slice(),
+        );
         lower_iir.verify_flow_graph(g.ref).unwrap();
         let proof = dce.loop_guard_constant(g.ref, body, value(index));
         if mode <= 1usize {
@@ -91,13 +167,27 @@ test loop_upper_bound_must_hold_at_entry_and_on_the_backedge {
 }
 
 fn action(
-    g: *FlowGraph, r: FlowRegionId, op: FlowOpKind, ty: TypeId, inputs: Slice<FlowValId>, aux: Slice<u32>,
+    g: *FlowGraph,
+    r: FlowRegionId,
+    op: FlowOpKind,
+    ty: TypeId,
+    inputs: Slice<FlowValId>,
+    aux: Slice<u32>,
 ) -> FlowNodeId {
     let io = [StateChainId.root_io];
     let data = g.encode_packet(inputs, io.as_slice(), Slice<TypeId>.empty(), io.as_slice(), aux);
-    g.append_node(FlowNodeHotRow {
-        op: op, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: ty, data: data,
-    }, tests.w8_cold(), RuntimeEnvId.empty)
+    g
+        .append_node(
+            FlowNodeHotRow {
+                op: op,
+                flags: FlowNodeFlags.STATEFUL_PACKET,
+                region: r,
+                result_ty: ty,
+                data: data,
+            },
+            tests.w8_cold(),
+            RuntimeEnvId.empty
+        )
 }
 
 test invariant_bounds_guard_stays_after_observable_work {
@@ -114,7 +204,15 @@ test invariant_bounds_guard_stays_after_observable_work {
         let body = region(g.ref, .theta, root, none);
         let pass = region(g.ref, .gamma, body, none);
         let fail = region(g.ref, .gamma, body, none);
-        let cmp = node(g.ref, root, .scalar_cmp, boolean, [idx, n].as_slice(), [FlowCmpKind.ult.code()].as_slice());
+        let cmp =
+            node(
+                g.ref,
+                root,
+                .scalar_cmp,
+                boolean,
+                [idx, n].as_slice(),
+                [FlowCmpKind.ult.code()].as_slice(),
+            );
         let empty = Slice<FlowValId>.empty();
         let theta = action(g.ref, root, .theta_loop, unit, empty, [body.raw_u32()].as_slice());
         var inner = Vec<u32>.new();
@@ -122,8 +220,15 @@ test invariant_bounds_guard_stays_after_observable_work {
             let write = action(g.ref, body, .mem_store, unit, [n, idx].as_slice(), [0u32, 8u32].as_slice());
             inner.push(write.raw_u32());
         }
-        let guard = action(g.ref, body, .gamma_branch, unit, [value(cmp)].as_slice(),
-            [pass.raw_u32(), fail.raw_u32()].as_slice());
+        let guard =
+            action(
+                g.ref,
+                body,
+                .gamma_branch,
+                unit,
+                [value(cmp)].as_slice(),
+                [pass.raw_u32(), fail.raw_u32()].as_slice(),
+            );
         inner.push(guard.raw_u32());
         let trap = action(g.ref, fail, .runtime_trap, unit, empty, none);
         set_region(g.ref, root, null, [cmp.raw_u32(), theta.raw_u32()].as_slice(), none);
@@ -131,7 +236,10 @@ test invariant_bounds_guard_stays_after_observable_work {
         set_region(g.ref, pass, guard, none, none);
         set_region(g.ref, fail, guard, [trap.raw_u32()].as_slice(), none);
         lower_iir.verify_flow_graph(g.ref).unwrap();
-        let report = hoist_opt.hoist_loop_invariants_with_lospre(g.ref, lospre.LospreConfig.X86_64_DEFAULT, 1u16).unwrap();
+        let report =
+            hoist_opt
+                .hoist_loop_invariants_with_lospre(g.ref, lospre.LospreConfig.X86_64_DEFAULT, 1u16)
+                .unwrap();
         lower_iir.verify_flow_graph(g.ref).unwrap();
         let expected = if mode == 0usize { root } else { body }
         std.panic.assert_eq(report.bounds_guards_hoisted, 1u32 - mode.as(u32));
@@ -153,17 +261,39 @@ test enclosing_integer_guards_preserve_order_and_operand_identity {
     g.root_region = root;
     let yes = region(g.ref, .gamma, root, none);
     let no = region(g.ref, .gamma, root, none);
-    let cmp = node(g.ref, root, .scalar_cmp, ty, [x, bound].as_slice(), [FlowCmpKind.uge.code()].as_slice());
-    let guard = node(g.ref, root, .gamma_branch, ty, [value(cmp)].as_slice(),
-        [yes.raw_u32(), no.raw_u32()].as_slice());
-    let reverse = node(g.ref, no, .scalar_cmp, ty, [bound, x].as_slice(), [FlowCmpKind.ugt.code()].as_slice());
+    let cmp =
+        node(g.ref, root, .scalar_cmp, ty, [x, bound].as_slice(), [FlowCmpKind.uge.code()].as_slice());
+    let guard =
+        node(
+            g.ref,
+            root,
+            .gamma_branch,
+            ty,
+            [value(cmp)].as_slice(),
+            [yes.raw_u32(), no.raw_u32()].as_slice(),
+        );
+    let reverse =
+        node(g.ref, no, .scalar_cmp, ty, [bound, x].as_slice(), [FlowCmpKind.ugt.code()].as_slice());
     let equal = node(g.ref, no, .scalar_cmp, ty, [x, bound].as_slice(), [FlowCmpKind.eq.code()].as_slice());
-    let signed = node(g.ref, no, .scalar_cmp, ty, [x, bound].as_slice(), [FlowCmpKind.slt.code()].as_slice());
-    let changed = node(g.ref, no, .scalar_cmp, ty, [x, other].as_slice(), [FlowCmpKind.ult.code()].as_slice());
-    set_region(g.ref, root, null, [cmp.raw_u32(), guard.raw_u32()].as_slice(), [value(guard).raw_u32()].as_slice());
+    let signed =
+        node(g.ref, no, .scalar_cmp, ty, [x, bound].as_slice(), [FlowCmpKind.slt.code()].as_slice());
+    let changed =
+        node(g.ref, no, .scalar_cmp, ty, [x, other].as_slice(), [FlowCmpKind.ult.code()].as_slice());
+    set_region(
+        g.ref,
+        root,
+        null,
+        [cmp.raw_u32(), guard.raw_u32()].as_slice(),
+        [value(guard).raw_u32()].as_slice(),
+    );
     set_region(g.ref, yes, guard, none, [value(cmp).raw_u32()].as_slice());
-    set_region(g.ref, no, guard, [reverse.raw_u32(), equal.raw_u32(), signed.raw_u32(), changed.raw_u32()].as_slice(),
-        [value(reverse).raw_u32()].as_slice());
+    set_region(
+        g.ref,
+        no,
+        guard,
+        [reverse.raw_u32(), equal.raw_u32(), signed.raw_u32(), changed.raw_u32()].as_slice(),
+        [value(reverse).raw_u32()].as_slice(),
+    );
     lower_iir.verify_flow_graph(g.ref).unwrap();
     std.panic.assert_eq(dce.dominated_guard_constant(g.ref, no, value(reverse)).unwrap(), 1u64);
     std.panic.assert_eq(dce.dominated_guard_constant(g.ref, no, value(equal)).unwrap(), 0u64);
@@ -182,17 +312,34 @@ test repeated_guard_depends_on_the_nonreturning_arm {
     g.root_region = root;
     let yes = region(g.ref, .gamma, root, none);
     let no = region(g.ref, .gamma, root, none);
-    let cmp = node(g.ref, root, .scalar_cmp, ty, [x, bound].as_slice(), [FlowCmpKind.ult.code()].as_slice());
-    let guard = action(g.ref, root, .gamma_branch, ty, [value(cmp)].as_slice(), [yes.raw_u32(), no.raw_u32()].as_slice());
-    let check = node(g.ref, root, .scalar_cmp, ty, [bound, x].as_slice(), [FlowCmpKind.ule.code()].as_slice());
-    set_region(g.ref, root, null, [cmp.raw_u32(), guard.raw_u32(), check.raw_u32()].as_slice(),
-        [value(check).raw_u32()].as_slice());
+    let cmp =
+        node(g.ref, root, .scalar_cmp, ty, [x, bound].as_slice(), [FlowCmpKind.ult.code()].as_slice());
+    let guard =
+        action(
+            g.ref,
+            root,
+            .gamma_branch,
+            ty,
+            [value(cmp)].as_slice(),
+            [yes.raw_u32(), no.raw_u32()].as_slice(),
+        );
+    let check =
+        node(g.ref, root, .scalar_cmp, ty, [bound, x].as_slice(), [FlowCmpKind.ule.code()].as_slice());
+    set_region(
+        g.ref,
+        root,
+        null,
+        [cmp.raw_u32(), guard.raw_u32(), check.raw_u32()].as_slice(),
+        [value(check).raw_u32()].as_slice(),
+    );
     set_region(g.ref, yes, guard, none, none);
     set_region(g.ref, no, guard, none, none);
     std.panic.assert(dce.dominated_guard_constant(g.ref, root, value(check), .before = check).is_none());
     let trap = action(g.ref, no, .runtime_trap, ty, Slice<FlowValId>.empty(), none);
     set_region(g.ref, no, guard, [trap.raw_u32()].as_slice(), none);
     lower_iir.verify_flow_graph(g.ref).unwrap();
-    std.panic.assert_eq(dce.dominated_guard_constant(g.ref, root, value(check), .before = check).unwrap(), 0u64);
+    std
+        .panic
+        .assert_eq(dce.dominated_guard_constant(g.ref, root, value(check), .before = check).unwrap(), 0u64);
     std.panic.assert(dce.dominated_guard_constant(g.ref, root, value(check), .before = guard).is_none());
 }

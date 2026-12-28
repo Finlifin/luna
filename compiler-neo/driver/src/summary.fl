@@ -7,7 +7,13 @@ fn cleanup(out: *String, words: Slice<u32>) -> !DriverErr void {
     let count = luna_verify.cleanup_count(words).ok_or(DriverErr.CacheCorrupted)!;
     for i in 0usize..count {
         let site = luna_verify.cleanup_site(words, i).ok_or(DriverErr.CacheCorrupted)!;
-        std.fmt.format_into(out, "\n    ({} (site {})", site.kind'tag_name, site.site_expr.raw_u32());
+        out
+            .push_str(
+                std
+                    .fmt
+                    .format("\n    ({} (site {})", site.kind'tag_name, site.site_expr.raw_u32())
+                    .as_str(),
+            );
         site.kind match {
             .drop_local(x) or .drop_trait_object(x) => std.fmt.format_into(out, " (local {})", x.raw_u32()),
             .drop_field {
@@ -97,19 +103,18 @@ fn render(fc: *Fcu, decl: DeclId) -> !DriverErr String {
             fc.pool.content_hash(s.effect_row.term()),
         );
 
-    let labels =
-        [
-            "footprint",
-            "reachability",
-            "param-contracts",
-            "cleanup-sites",
-            "flow-elisions",
-            "text-regions",
-            "callsite-behaviors",
-        ];
+    let labels = [
+        "footprint",
+        "reachability",
+        "param-contracts",
+        "cleanup-sites",
+        "flow-elisions",
+        "text-regions",
+        "callsite-behaviors",
+    ];
     for i in 0usize..7usize {
         let words = s.words(cert.words.as_slice(), i).ok_or(DriverErr.CacheCorrupted)!;
-        std.fmt.format_into(text.ref, "\n  ({}", labels[i].*);
+        text.push_str(std.fmt.format("\n  ({}", labels[i].*).as_str());
 
         if i == 3usize {
             cleanup(text.ref, words)!;

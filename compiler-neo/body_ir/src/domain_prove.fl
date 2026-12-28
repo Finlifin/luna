@@ -685,7 +685,11 @@ derive Clone, Copy, Eq, Debug for IntTermValue;
 
 impl IntTermValue {
     pub pure fn unsigned(term: TermId, value: u128) -> Self =
-        Self { term: term, signed: false, bits: value }
+        Self {
+            term: term,
+            signed: false,
+            bits: value,
+        }
 
     pub pure fn signed_val(term: TermId, value: i128) -> Self =
         Self { term: term, signed: true, bits: value'bitvec.as(u128) }

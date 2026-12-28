@@ -353,11 +353,9 @@ fn diagnostics(
                 message.push_str(d.suggestions[0usize].message.as_str());
             }
             if incomplete {
-                std.fmt.format_into(
-                    message.ref,
-                    "\nCheck incomplete: {} failed. The normal function body pass did not run.",
-                    barrier.take().unwrap().description(),
-                );
+                message.push_str("\nCheck incomplete: ");
+                message.push_str(barrier.take().unwrap().description());
+                message.push_str(" failed. The normal function body pass did not run.");
                 reply.analysis.recovery_summary(message.ref);
             }
             json_quote(out.ref, message.as_str());
@@ -477,68 +475,86 @@ test one_based_query_columns_respect_surrogates_and_crlf {
 
 test rpc_edits_reseek_after_backtracking_or_crlf_join {
     do {
-        let changes = Json.parse(
-            "["
-                "{\"range\":{\"start\":{\"line\":0,\"character\":4},\"end\":{\"line\":0,\"character\":7}},\"rangeLength\":3,\"text\":\"😃\"}"
-                ","
-                "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":3}},\"rangeLength\":3,\"text\":\"xyz\"}"
-                ","
-                "{\"range\":{\"start\":{\"line\":0,\"character\":4},\"end\":{\"line\":0,\"character\":6}},\"rangeLength\":2,\"text\":\"end\"}"
-            "]",
-        ).unwrap();
+        let changes =
+            Json
+                .parse(
+                    "["
+                    "{\"range\":{\"start\":{\"line\":0,\"character\":4},\"end\":{\"line\":0,\"character\":7}},\"rangeLength\":3,\"text\":\"😃\"}"
+                    ","
+                    "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":3}},\"rangeLength\":3,\"text\":\"xyz\"}"
+                    ","
+                    "{\"range\":{\"start\":{\"line\":0,\"character\":4},\"end\":{\"line\":0,\"character\":6}},\"rangeLength\":2,\"text\":\"end\"}"
+                    "]",
+                )
+                .unwrap();
         let updated = edits(changes.ref, 0usize, String.from_str("abc def"));
         std.panic.assert(updated.unwrap().as_str() == "xyz end");
     };
     do {
-        let changes = Json.parse(
-            "["
-                "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":1}},\"rangeLength\":1,\"text\":\"\"}"
-                ","
-                "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":1}},\"rangeLength\":1,\"text\":\"c\"}"
-            "]",
-        ).unwrap();
+        let changes =
+            Json
+                .parse(
+                    "["
+                    "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":1}},\"rangeLength\":1,\"text\":\"\"}"
+                    ","
+                    "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":1}},\"rangeLength\":1,\"text\":\"c\"}"
+                    "]",
+                )
+                .unwrap();
         let updated = edits(changes.ref, 0usize, String.from_str("a\rX\nb"));
         std.panic.assert(updated.unwrap().as_str() == "a\r\nc");
     };
     do {
-        let changes = Json.parse(
-            "["
-                "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":0}},\"rangeLength\":0,\"text\":\"\\n\"}"
-                ","
-                "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":1}},\"rangeLength\":1,\"text\":\"c\"}"
-            "]",
-        ).unwrap();
+        let changes =
+            Json
+                .parse(
+                    "["
+                    "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":0}},\"rangeLength\":0,\"text\":\"\\n\"}"
+                    ","
+                    "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":1}},\"rangeLength\":1,\"text\":\"c\"}"
+                    "]",
+                )
+                .unwrap();
         let updated = edits(changes.ref, 0usize, String.from_str("a\rb"));
         std.panic.assert(updated.unwrap().as_str() == "a\r\nc");
     };
     do {
-        let changes = Json.parse(
-            "["
-                "{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":1,\"character\":0}},\"rangeLength\":4,\"text\":\"\\n\"}"
-                ","
-                "{\"range\":{\"start\":{\"line\":1,\"character\":1},\"end\":{\"line\":1,\"character\":1}},\"rangeLength\":0,\"text\":\"!\"}"
-            "]",
-        ).unwrap();
+        let changes =
+            Json
+                .parse(
+                    "["
+                    "{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":1,\"character\":0}},\"rangeLength\":4,\"text\":\"\\n\"}"
+                    ","
+                    "{\"range\":{\"start\":{\"line\":1,\"character\":1},\"end\":{\"line\":1,\"character\":1}},\"rangeLength\":0,\"text\":\"!\"}"
+                    "]",
+                )
+                .unwrap();
         let updated = edits(changes.ref, 0usize, String.from_str("a😃\r\nb"));
         std.panic.assert(updated.unwrap().as_str() == "a\nb!");
     };
     do {
-        let changes = Json.parse(
-            "["
-                "{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,\"character\":3}},\"rangeLength\":1,\"text\":\"hi\"}"
-            "]",
-        ).unwrap();
+        let changes =
+            Json
+                .parse(
+                    "["
+                    "{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,\"character\":3}},\"rangeLength\":1,\"text\":\"hi\"}"
+                    "]",
+                )
+                .unwrap();
         let updated = edits(changes.ref, 0usize, String.from_str("a😃\r\nb"));
         std.panic.assert(updated matches error RpcErr.InvalidParams);
     };
     do {
-        let changes = Json.parse(
-            "["
-                "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"rangeLength\":1,\"text\":\"xx\"}"
-                ","
-                "{\"range\":{\"start\":{\"line\":0,\"character\":2},\"end\":{\"line\":0,\"character\":3}},\"rangeLength\":1,\"text\":\"\"}"
-            "]",
-        ).unwrap();
+        let changes =
+            Json
+                .parse(
+                    "["
+                    "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"rangeLength\":1,\"text\":\"xx\"}"
+                    ","
+                    "{\"range\":{\"start\":{\"line\":0,\"character\":2},\"end\":{\"line\":0,\"character\":3}},\"rangeLength\":1,\"text\":\"\"}"
+                    "]",
+                )
+                .unwrap();
         let updated = edits(changes.ref, 0usize, String.from_str("a😃\r\nb"));
         std.panic.assert(updated matches error RpcErr.InvalidParams);
     }
@@ -558,7 +574,9 @@ test lsp_resolution_filter_only_hides_e4xxx_and_preserves_the_snapshot {
     diags.push(luna_base.CompilerDiag.new(warning, .warning, span, "warning"));
     let result = DriverResponse { exit_code: 1i32, sources: map, diagnostics: diags, payload: String.new() }
     let filtered = diagnostics(result.ref, "/a.fl", usize.MAX, .ignore_resolve_errors = true);
-    std.panic.assert(filtered.contains("E3999") and filtered.contains("E5000") and filtered.contains("W4005"));
+    std
+        .panic
+        .assert(filtered.contains("E3999") and filtered.contains("E5000") and filtered.contains("W4005"));
     std.panic.assert(not filtered.contains("E4000") and not filtered.contains("E4999"));
     let all = diagnostics(result.ref, "/a.fl", usize.MAX);
     std.panic.assert(all.contains("E4000") and all.contains("E4999"));

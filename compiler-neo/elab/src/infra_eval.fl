@@ -99,11 +99,10 @@ fn publish_result(
     result: TermId,
     generated: ?SynthDefinition,
     caller: ?DeclId,
-    next_site: ?*u32,
-    .site_map: ?*Vec<Tuple<u32, TermId>> = null,
-) -> #emit_diag !ElabErr TermId {
+    start_site: ?u32,
+) -> #emit_diag !ElabErr Tuple<TermId, u32, Vec<Tuple<u32, TermId>>> {
     let first = keys.len();
-    var site = if next_site is counter? do { counter.* } else { first.as(u32) }
+    var site = start_site.unwrap_or(first.as(u32));
     for i in 0usize..unit.staged.len() {
         var def = unit.staged.definition(i).unwrap();
 
@@ -169,9 +168,6 @@ fn publish_result(
                 )
                 .ok_or(ElabErr.FreezeFailed)!;
         local_map.push((i.as(u32), materialized));
-        if site_map is map? do {
-            map.push((i.as(u32), materialized));
-        }
         if is_target {
             value = materialized;
             materialized_generated = true;
@@ -179,6 +175,9 @@ fn publish_result(
     }
     return error ElabErr.FreezeFailed while not materialized_generated;
     if not local_map.is_empty() {
+        if returned_idx.is_none() and fc.pool.sort(value) == .ty {
+            value = synth_methods.remap_staged(fc.pool, value, local_map.as_slice(), 0u32)!;
+        }
         for i in 0usize..staged_len {
             var def = snapshot[first + i].*;
             continue while def.key.kind == .structure;
@@ -191,10 +190,8 @@ fn publish_result(
     return error ElabErr.FreezeFailed while not snapshot.is_empty()
         and not fc.decls.publish_definitions(snapshot.as_slice());
 
-    if next_site is counter? do {
-        counter.* = site;
-    }
-    value
+    -- The caller advances its counter only after publication succeeded.
+    (value, site, local_map)
 }
 
 -- Nested source calls cannot deliver diagnostics while the VM host is
@@ -210,6 +207,12 @@ fn flush_source_diags(unit: *UnitElab) -> #emit_diag !ElabErr void {
     return error ElabErr.ComptimeFailed while failed;
 }
 
+-- Site numbers belong to one enclosing invocation. Advance the cursor only
+-- after the complete set of synthesized declarations has been published.
+pub struct SiteCursor {
+    pub next: u32 = 0u32,
+}
+
 pub fn eval_frozen(
     pt: *PerThread<fc>,
     body: *BodyIr,
@@ -218,7 +221,7 @@ pub fn eval_frozen(
     .memo: ?*ComptimeMemo = null,
     .input: ?UnitInput = null,
     .caller: ?DeclId = null,
-    .next_site: ?*u32 = null,
+    .next_site: ?*SiteCursor = null,
     .root: EvalRoot = .declaration,
     .instance: ?TermId = null,
 ) -> #emit_diag !ElabErr TermId
@@ -228,25 +231,76 @@ where
         pt_elab_outcomes(pt, fc)
             and modify(body, budget.max_steps, next_site'cell)
             and external_io_effect(memo'cell)
+            and connect(memo'cell, input'cell)
             and read(budget, args),
 {
-    var unit = UnitElab.new(body.owner.*);
-    var scoped_input = input;
+    -- Keep a stable descriptor for publication. Its memo pointer may refer
+    -- to the active cache, but the descriptor itself lives in this frame.
+    let source = input;
+    eval_invocation<fc>(
+        source.ref,
+        pt,
+        body,
+        args,
+        budget,
+        .memo = memo,
+        .caller = caller,
+        .next_site = next_site,
+        .root = root,
+        .instance = instance,
+    )#
+}
+
+fn eval_invocation(
+    source: *?UnitInput,
+    pt: *PerThread<fc>,
+    body: *BodyIr,
+    args: Slice<TermId>,
+    budget: *VmBudget,
+    .memo: ?*ComptimeMemo = null,
+    .caller: ?DeclId = null,
+    .next_site: ?*SiteCursor = null,
+    .root: EvalRoot = .declaration,
+    .instance: ?TermId = null,
+) -> #emit_diag !ElabErr TermId
+where
+    quote fc: *Fcu,
+    requires separated(source, unit_elab.fcu_elab_view(fc)),
+    requires separated(source, pt.scratch()),
+    requires separated(source, memo'reach),
+    outcomes
+        pt_elab_outcomes(pt, fc)
+            and modify(body, budget.max_steps, next_site'cell)
+            and external_io_effect(memo'cell)
+            and connect(memo'cell, source)
+            and read(budget, args),
+{
+    var scoped_input = source.*;
     if scoped_input is s? do {
         var copy = s;
         copy.synth_decls = fc.decls;
         scoped_input = copy;
     }
+    var unit = UnitElab.new(body.owner.*);
     let origin = initial_span(fc, body.owner.*);
     let span = body_span(scoped_input, body.owner.*, origin);
     var events = Vec<Event>.new();
     var generated: ?SynthDefinition = null;
-    let outcome = run<fc, pt, unit.ref, body, budget>(args, memo, events.ref, scoped_input, generated.ref, .root = root, .instance = instance);
+    let outcome =
+        run<fc, pt, unit.ref, body, budget>(
+            args,
+            memo,
+            events.ref,
+            scoped_input.ref,
+            generated.ref,
+            .root = root,
+            .instance = instance,
+        );
     flush_source_diags(unit.ref)#!;
     let result = send<fc>(events.ref, origin, span, outcome)#!;
     var keys = Vec<SynthDefinition>.new();
-    var site_map = Vec<Tuple<u32, TermId>>.new();
-    let value =
+    let start_site: ?u32 = if next_site is counter? do { counter.next.* } else { null }
+    let (value, site, site_map) =
         publish_result(
             fc,
             unit.ref,
@@ -255,11 +309,13 @@ where
             result,
             generated,
             caller,
-            next_site,
-            .site_map = site_map.ref,
+            start_site,
         )#!;
-    if scoped_input is scope? do {
-        synth_methods.materialize_impls<fc>(pt, scope, keys.as_slice(), site_map.as_slice(), origin)#!;
+    if next_site is counter? do {
+        counter.next.* = site;
+    }
+    if source.* is file? do {
+        synth_methods.materialize_impls<fc>(pt, file, keys, 0usize, site_map, origin)#!;
     }
     value
 }
@@ -339,11 +395,14 @@ fn relocation_source(
         let node = input.hir.node(cursor)?;
         let .expr(e) = node.element else { return null; }
         let tag = input.hir.expr_tag(e)?;
-        if tag == .refer { return (cursor, guarded); }
+        if tag == .refer {
+            return (cursor, guarded);
+        }
         -- Only a single tail expression is transparent. Never skip
         -- statements, a trailing semicolon, or a different stage.
         return null while not (tag matches .unsafe_block or .block_expr)
-            or node.flags != 0u16 or node.children.len_usize() != 1usize;
+            or node.flags != 0u16
+            or node.children.len_usize() != 1usize;
         guarded = guarded or tag == .unsafe_block;
         cursor = input.hir.child(cursor, 0usize)?;
     }
@@ -394,37 +453,53 @@ where
         }
     }
 
-    let Frozen { body, keys } = freeze.elaborate(pt, input, decl, .const_eval_depth = const_eval_depth)#!;
+    evaluate_constant(pt, input.ref, decl, fuel, const_eval_depth)#
+}
+
+-- VM callbacks may install declarations. Keep the source descriptor
+-- outside the mutable publication tables and read it again for impls.
+fn evaluate_constant(
+    pt: *PerThread<fc>,
+    file: *UnitInput,
+    decl: DeclId,
+    fuel: u64,
+    const_eval_depth: u32,
+) -> #emit_diag !ElabErr TermId
+where
+    quote fc: *Fcu,
+    requires separated(file, unit_elab.fcu_elab_view(fc)),
+{
+    let Frozen { body, keys } = freeze.elaborate(pt, file.*, decl, .const_eval_depth = const_eval_depth)#!;
     let args = Vec<TermId>.new();
     var budget = VmBudget.default_budget();
     budget.max_steps = fuel;
 
     var unit = UnitElab.new(decl);
-    ingest.register_protocols<fc>(input, unit.ref);
+    ingest.register_protocols<fc>(file.*, unit.ref);
     var events = Vec<Event>.new();
     var generated: ?SynthDefinition = null;
+    let source: ?UnitInput = file.*;
     let outcome =
-        run<
-            fc,
-            pt,
-            unit.ref,
-            body.ref,
-            budget.ref>(args.as_slice(), null, events.ref, input, generated.ref);
+        run<fc, pt, unit.ref, body.ref, budget.ref>(
+            args.as_slice(),
+            null,
+            events.ref,
+            source.ref,
+            generated.ref,
+        );
     flush_source_diags(unit.ref)#!;
 
     let origin = initial_span(fc, decl);
     let result =
-        send<
-            fc>(
+        send<fc>(
             events.ref,
             origin,
-            body_span(input, decl, origin),
+            body_span(file.*, decl, origin),
             outcome,
             .code = luna_base.diag_codes.E2503,
         )#!;
     let first = keys.len();
-    var site_map = Vec<Tuple<u32, TermId>>.new();
-    let value =
+    let (value, _, site_map) =
         publish_result(
             fc,
             unit.ref,
@@ -434,11 +509,8 @@ where
             generated,
             null,
             null,
-            .site_map = site_map.ref,
         )#!;
-    let all = keys.as_slice();
-    let batch = all.slice(first, keys.len()).unwrap();
-    synth_methods.materialize_impls<fc>(pt, input, batch, site_map.as_slice(), origin)#!;
+    synth_methods.materialize_impls<fc>(pt, file.*, keys, first, site_map, origin)#!;
     value
 }
 
@@ -457,6 +529,7 @@ test generated_structure_replays_by_owner_and_keeps_declared_fields {
             );
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
+    let source = input;
     input.synth_decls = fc.ref.decls;
     literals.prepare_literals(fc.ref, input);
     let first = infra_tests.registered_signature(fc.ref, input, "First");
@@ -468,12 +541,52 @@ test generated_structure_replays_by_owner_and_keeps_declared_fields {
     std.panic.assert_eq(fc.ref.field_type(id, 1usize), TermId.ty_u32);
     std.panic.assert_eq(infra_reflect.layout(fc.ref, first, 0u32, 0u32), 16u64);
     std.panic.assert_eq(infra_reflect.layout(fc.ref, first, 4u32, 1u32), 4u64);
-    let names = infra_reflect.members(fc.ref, first, true, input).unwrap();
+    var reflected = source;
+    reflected.synth_decls = fc.ref.decls;
+    let names = infra_reflect.members(fc.ref, first, true, reflected).unwrap();
     let symbol = names.get(1usize).unwrap().as_term_id().unwrap();
     std.panic.assert_eq(fc.ref.strings.lookup("code").unwrap().raw_u32(), fc.ref.pool.data_of(symbol));
-    std.panic.assert_eq(first, infra_tests.registered_signature(fc.ref, input, "First"));
-    std.panic.assert(first != infra_tests.registered_signature(fc.ref, input, "Second"));
+    var replay = source;
+    replay.synth_decls = fc.ref.decls;
+    std.panic.assert_eq(first, infra_tests.registered_signature(fc.ref, replay, "First"));
+    var second = source;
+    second.synth_decls = fc.ref.decls;
+    std.panic.assert(first != infra_tests.registered_signature(fc.ref, second, "Second"));
     std.panic.assert_eq(fc.ref.decls.synth_count(), 2usize);
+}
+
+test staged_members_retain_predecessor_identity_until_publication {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; pub const Product: "
+                "pure comptime fn<...Es: Seq<Type>> -> Type = .Tuple'builtin; const Build: comptime "
+                "fn(Symbol, Seq<Symbol>, Seq<Type>, usize, bool) -> Type = .build_struct'builtin; "
+                "const names: comptime fn(Type) -> Seq<Symbol> = .struct_field_names'builtin; "
+                "const types: comptime fn(Type) -> Seq<Type> = .struct_field_types'builtin; "
+                "const identity: comptime fn(Type) -> u128 = .type_id'builtin; "
+                "comptime fn Make() -> Type { "
+                "let child = Build(.Child, [.key], [u32], 0usize, false); "
+                "let _ = identity(child); "
+                "let pair = Build(.Pair, [.left, .right], [child, child], 0usize, false); "
+                "Build(.Outer, names(pair), types(pair), 0usize, false) } typealias Root = Make();",
+                fc.ref.strings,
+            );
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    input.synth_decls = fc.ref.decls;
+    literals.prepare_literals(fc.ref, input);
+    let root = infra_tests.registered_signature(fc.ref, input, "Root");
+    std.panic.assert_eq(fc.ref.pool.tag_of(root), RawTermTag.nominal_nullary);
+    let outer = DeclId.new(fc.ref.pool.data_of(root)).unwrap();
+    let child = fc.ref.field_type(outer, 0usize).unwrap();
+    std.panic.assert_eq(fc.ref.field_type(outer, 1usize), child);
+    std.panic.assert_eq(fc.ref.field_name(outer, 1usize), fc.ref.strings.lookup("right"));
+    std.panic.assert_eq(fc.ref.pool.tag_of(child), RawTermTag.nominal_nullary);
+    let id = DeclId.new(fc.ref.pool.data_of(child)).unwrap();
+    std.panic.assert_eq(fc.ref.field_type(id, 0usize), TermId.ty_u32);
+    std.panic.assert_eq(fc.ref.decls.synth_count(), 3usize);
 }
 
 test invalid_structure_fields_do_not_allocate_declarations {

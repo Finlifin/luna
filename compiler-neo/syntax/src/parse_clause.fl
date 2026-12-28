@@ -76,7 +76,10 @@ where
             self.eat(.punct_dot);
         }
 
-        if self.peek() == TokenKind.punct_star and (self.ahead(1usize) matches .kw_self_lower or .kw_itself) {
+        if
+            self.peek() == TokenKind.punct_star
+                and (self.ahead(1usize) matches .kw_self_lower or .kw_itself)
+        {
             self.bump();
         }
 

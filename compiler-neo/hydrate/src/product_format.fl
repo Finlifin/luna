@@ -4,11 +4,11 @@
     Imports canonical Layer 3A wire PODs directly from `luna_pipeline` (zero duplication)
     and provides:
       - `encode_flprod`: serializes a `CguProduct` + `StringPool` into a 4 KiB aligned 3-region image:
-          * Region 0 `[0 .. region0_bytes)`: FlprodHeader (128B) + IpraFnSummary (16B) +
-            Region0Dir (32B) + SectionToc[] + BbLayoutEntry[] + BbEdgeSummary[] +
-            PatchPointEntry[] + WireExport[] + WireImport[] + WireContract[] + inline strtab
-          * Region 1 `[region1_offset .. +region1_bytes)` (4 KiB aligned): raw payload sections +
-            CompactReloc[] (or frozen_mach_ir / wasm_module / llvm_bitcode / ext_blob bytes)
+          * Region 0 `[0 .. region0_bytes)`: FlprodHeader (144B) + IpraFnSummary (24B) +
+            Region0Dir (88B) + SectionToc[] + BbLayoutEntry[] + BbEdgeSummary[] +
+            PatchPointEntry[] + WireExport[] + WireImport[] + WireContract[] + CompactReloc[] + inline strtab
+          * Region 1 `[region1_offset .. +region1_bytes)` (4 KiB aligned): raw payload sections
+            (or frozen_mach_ir / wasm_module / llvm_bitcode / ext_blob bytes)
           * Region 2 `[region2_offset .. +region2_bytes)` (4 KiB aligned, 0 if absent): DWARF stream
       - `decode_flprod_region0`: Phase A header-only zero-payload reader (never touches Region 1 or 2!).
       - `decode_flprod_region1`: Phase B window-scoped payload reader.
@@ -308,7 +308,10 @@ pub fn compute_canonical_section_hash(
     icf_flags: u8,
     raw_bytes: Slice<u8>,
     relocs: Slice<CompactReloc>,
-) -> Digest256 {
+) -> Digest256
+where
+    outcomes read(raw_bytes, relocs, .heap) and write(.heap) and system(),
+{
     var h = Blake3Hasher.new();
     h.write_str("luna.hydrate.icf.sec.v1");
     let meta = [kind.code(), align_log2, icf_flags];
@@ -331,11 +334,7 @@ pub fn compute_canonical_section_hash(
                 or rkind == R_AARCH64_JUMP_SLOT
                 or rkind == R_AARCH64_RELATIVE
                 or rkind == 0x8000u32
-        {
-            8usize
-        } else {
-            4usize
-        }
+        { 8usize } else { 4usize }
         if r_off >= pos and r_off <= raw_bytes.len() {
             if r_off > pos {
                 let prefix = raw_bytes.slice(pos, r_off).unwrap();
@@ -437,7 +436,10 @@ where
     push_u64_le(out, hdr._reserved0)!;
 }
 
-pub fn decode_flprod_header(buf: Slice<u8>) -> !ProductErr FlprodHeader {
+pub fn decode_flprod_header(buf: Slice<u8>) -> !ProductErr FlprodHeader
+where
+    outcomes read(buf) and system(),
+{
     return error ProductErr.TruncatedBuffer while buf.len() < FLPROD_HEADER_BYTES;
     let magic = read_u64_le(buf, 0usize)!;
     return error ProductErr.InvalidMagic while magic != FLPROD_MAGIC;
@@ -475,6 +477,54 @@ pub fn decode_flprod_header(buf: Slice<u8>) -> !ProductErr FlprodHeader {
     hdr
 }
 
+-- FLPROD v4 uses the reserved halfword at byte six to distinguish a
+-- branch from a PC-relative address. The full relocation kind is already
+-- in bytes four and five. Derive the flag from the original instructions
+-- before Region 0 is sealed, never from producer padding.
+fn classified_relocation(
+    sections: Slice<SectionBlob>,
+    rows: Slice<CompactReloc>,
+    i: usize,
+) -> CompactReloc {
+    var r = rows[i].*;
+    r._pad1 = 0u16;
+    let s = r.section_idx.as(usize);
+    return r while s >= sections.len() or r._pad0 != 0u8 or r.addend != -4i32;
+    let sec = sections.get_ref(s).unwrap();
+    return r while builtin.math.bit_and(sec.toc.icf_flags.*, SECTION_FLAG_EXECUTABLE) == 0u8;
+    let off = r.offset.as(usize);
+    let code = sec.bytes.as_slice();
+    return r while off + 4usize > code.len();
+    var prev_end = 0usize;
+    if i > 0usize {
+        let prev = rows[i - 1usize].*;
+        if prev.section_idx == r.section_idx {
+            prev_end = prev.offset.as(usize) + if prev.kind == elf64_emit.R_X86_64_64 {
+                8usize
+            } else {
+                4usize
+            }
+        }
+    }
+    if native_icf.is_direct_local_branch(code, prev_end, off, r.kind) {
+        r._pad1 = 1u16;
+    }
+    r
+}
+
+fn planning_relocations(product: *CguProduct) -> !AllocErr Vec<CompactReloc>
+where
+    outcomes read(product, product'reach) and heap_effect(),
+{
+    let .native_sections { sections, relocs, ... } = product.payload else { return Vec<CompactReloc>
+        .new(); }
+    var result = Vec<CompactReloc>.try_with_capacity(relocs.len())!;
+    for i in 0usize..relocs.len() {
+        result.try_push(classified_relocation(sections.as_slice(), relocs.as_slice(), i))!;
+    }
+    result
+}
+
 {-
     Encode a `CguProduct` into a 4 KiB page-aligned 3-region `.flprod` byte image.
     Region 0 is self-contained for zero-payload Phase A streaming scans;
@@ -492,7 +542,7 @@ where
     var strtab = Vec<u8, .A = A, .allocator = allocator>.new();
     let hdr = product.header;
 
-    -- Build Region 0 body first (everything after the 128B FlprodHeader)
+    -- Build Region 0 body first (everything after the 144B FlprodHeader)
     var r0_body = Vec<u8, .A = A, .allocator = allocator>.new();
 
     -- 1. 24B IpraFnSummary (.flprod v3: 32-bit GPR & VEC clobber masks)
@@ -529,20 +579,6 @@ where
                 }
             }
 
-            -- Align reloc table to 8B inside Region 1
-            while (r1_buf.len() % 8usize) != 0usize {
-                push_u8(r1_buf.ref, 0u8)!;
-            }
-            for i in 0usize..relocs.len() {
-                let r = relocs.get(i).unwrap();
-                push_u32_le(r1_buf.ref, r.section_idx)!;
-                push_u8(r1_buf.ref, r.kind)!;
-                push_u8(r1_buf.ref, r._pad0)!;
-                push_u16_le(r1_buf.ref, 0u16)!;
-                push_u32_le(r1_buf.ref, r.offset)!;
-                push_u32_le(r1_buf.ref, r.target.to_u32())!;
-                push_i32_le(r1_buf.ref, r.addend)!;
-            }
             push_slice(r2_buf.ref, debug_bytes.as_slice())!;
         },
         .frozen_mach_ir { bytes } => push_slice(r1_buf.ref, bytes.as_slice())!,
@@ -552,17 +588,12 @@ where
     }
 
     -- 3. Region 0 directory (88B):
-    --    [0..32):  domain(2), group(2), decl(4), patch_count(4), reloc_count(4), relocs_rel_off(4), strtab_bytes(4),
+    --    [0..32):  domain(2), group(2), decl(4), patch_count(4), reloc_count(4), reserved(4), strtab_bytes(4),
     --              atom_kind(1), role_tag(1), env_abi_kind(1), _pad(1), role_payload(4)
     --    [32..48): augment_hash (16B)
     --    [48..64): erased_abi_args (16B)
     --    [64..80): dispatch_hash (16B)
     --    [80..88): reserved (8B)
-    let relocs_rel_off: u32 = if reloc_count_u32 > 0u32 {
-        (r1_buf.len() - reloc_count_u32.as(usize) * FLPROD_RELOC_BYTES).as(u32)
-    } else {
-        0u32
-    }
     let dir_pos = r0_body.len();
     let atom_key = hdr.key.*;
     let (role_tag, role_payload) = atom_key.role match {
@@ -578,7 +609,7 @@ where
     push_u32_le(r0_body.ref, atom_key.physical.decl.raw_u32())!;
     push_u32_le(r0_body.ref, hdr.patch_points.len().as(u32))!;
     push_u32_le(r0_body.ref, reloc_count_u32)!;
-    push_u32_le(r0_body.ref, relocs_rel_off)!;
+    push_u32_le(r0_body.ref, 0u32)!;
     push_u32_le(r0_body.ref, 0u32)!; -- placeholder for strtab_bytes (patched below)
     push_u8(r0_body.ref, encode_atom_kind(atom_key.kind))!;
     push_u8(r0_body.ref, role_tag)!;
@@ -729,6 +760,21 @@ where
         }
     }
 
+    -- A single ordered relocation table serves both equivalence
+    -- refinement in Phase A and byte patching in Phase B.
+    if product.payload is .native_sections { sections, relocs, ... } do {
+        for i in 0usize..relocs.len() {
+            let r = classified_relocation(sections.as_slice(), relocs.as_slice(), i);
+            push_u32_le(r0_body.ref, r.section_idx)!;
+            push_u8(r0_body.ref, r.kind)!;
+            push_u8(r0_body.ref, r._pad0)!;
+            push_u16_le(r0_body.ref, r._pad1)!;
+            push_u32_le(r0_body.ref, r.offset)!;
+            push_u32_le(r0_body.ref, r.target.to_u32())!;
+            push_i32_le(r0_body.ref, r.addend)!;
+        }
+    }
+
     -- Patch strtab_bytes in directory + append inline strtab
     let strtab_len_bytes = strtab.len().as(u32).to_le_bytes();
     for i in 0usize..4usize {
@@ -795,14 +841,15 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    deliver_domain_alloc<
-        allocator>(ProductErr, try_encode_flprod<.A = A, .allocator = allocator>(product, strings))
+    deliver_domain_alloc<allocator>(
+        ProductErr,
+        try_encode_flprod<.A = A, .allocator = allocator>(product, strings),
+    )
 }
 
 pub struct DecodedRegion0 {
     pub header: CguProductHeader,
-    pub reloc_count: u32,
-    pub relocs_rel_off: u32,
+    pub relocs: Vec<CompactReloc>,
 }
 
 {-
@@ -842,7 +889,7 @@ where
     let decl = DeclId.new(read_u32_le(buf, pos + 4usize)!).ok_or(ProductErr.InvalidEnumTag)!;
     let patch_count = read_u32_le(buf, pos + 8usize)!.as(usize);
     let reloc_count = read_u32_le(buf, pos + 12usize)!;
-    let relocs_rel_off = read_u32_le(buf, pos + 16usize)!;
+    return error ProductErr.InvalidEnumTag while read_u32_le(buf, pos + 16usize)! != 0u32;
     let strtab_bytes = read_u32_le(buf, pos + 20usize)!.as(usize);
     let atom_kind = decode_atom_kind(read_u8(buf, pos + 24usize)!)!;
     let role_tag = read_u8(buf, pos + 25usize)!;
@@ -1030,23 +1077,40 @@ where
         pos += WIRE_CONTRACT_BYTES;
     }
 
-    DecodedRegion0 { header: header, reloc_count: reloc_count, relocs_rel_off: relocs_rel_off }
+    let end = buf.len() - strtab_bytes;
+    return error ProductErr.TruncatedBuffer while pos > end
+        or end - pos != reloc_count.as(usize) * FLPROD_RELOC_BYTES;
+    var relocs = Vec<CompactReloc>.try_with_capacity(reloc_count.as(usize))!;
+    var rpos = pos;
+    for _ in 0usize..reloc_count.as(usize) {
+        return error ProductErr.TruncatedBuffer while rpos + FLPROD_RELOC_BYTES > buf.len();
+        return error ProductErr.InvalidEnumTag while read_u16_le(buf, rpos + 6usize)! > 1u16;
+        relocs
+            .try_push(
+                CompactReloc {
+                    section_idx: read_u32_le(buf, rpos)!,
+                    kind: read_u8(buf, rpos + 4usize)!,
+                    _pad0: read_u8(buf, rpos + 5usize)!,
+                    _pad1: read_u16_le(buf, rpos + 6usize)!,
+                    offset: read_u32_le(buf, rpos + 8usize)!,
+                    target: DiskHandle.from_u32(read_u32_le(buf, rpos + 12usize)!),
+                    addend: read_i32_le(buf, rpos + 16usize)!,
+                },
+            )!;
+        rpos += FLPROD_RELOC_BYTES;
+    }
+
+    DecodedRegion0 { header: header, relocs: relocs }
 }
 
 pub struct DecodedRegion1 {
     pub sections: Vec<SectionBlob>,
-    pub relocs: Vec<CompactReloc>,
 }
 
-{-
-    Phase B payload decoder: decodes ONLY Region 1 bytes `[region1_offset .. +region1_bytes)`
-    for native sections and compact relocations.
--}
+-- Phase B only decodes section contents. Relocations already belong to Region 0.
 pub fn decode_flprod_region1(
     region1_buf: Slice<u8>,
     tocs: Slice<SectionToc>,
-    reloc_count: u32,
-    relocs_rel_off: u32,
 ) -> ![AllocErr, ProductErr] DecodedRegion1
 where
     outcomes read(region1_buf, tocs) and heap_effect(),
@@ -1067,35 +1131,21 @@ where
         sections.try_push(SectionBlob { toc: toc, bytes: bytes })!;
     }
 
-    var relocs = Vec<CompactReloc>.try_with_capacity(reloc_count.as(usize))!;
-    var rpos = relocs_rel_off.as(usize);
-    for _ in 0usize..reloc_count.as(usize) {
-        return error ProductErr.TruncatedBuffer while rpos + FLPROD_RELOC_BYTES > region1_buf.len();
-        relocs
-            .try_push(
-                CompactReloc {
-                    section_idx: read_u32_le(region1_buf, rpos)!,
-                    kind: read_u8(region1_buf, rpos + 4usize)!,
-                    _pad0: read_u8(region1_buf, rpos + 5usize)!,
-                    _pad1: 0u16,
-                    offset: read_u32_le(region1_buf, rpos + 8usize)!,
-                    target: DiskHandle.from_u32(read_u32_le(region1_buf, rpos + 12usize)!),
-                    addend: read_i32_le(region1_buf, rpos + 16usize)!,
-                },
-            )!;
-        rpos += FLPROD_RELOC_BYTES;
-    }
-
-    DecodedRegion1 { sections: sections, relocs: relocs }
+    DecodedRegion1 { sections: sections }
 }
 
 {-
     Phase C debug region slice helper (zero-copy view into Region 2).
 -}
-pub fn flprod_region2_slice(full_buf: Slice<u8>, wire: FlprodHeader) -> &full_buf !ProductErr Slice<u8> {
+pub fn flprod_region2_slice(full_buf: Slice<u8>, wire: FlprodHeader) -> &full_buf !ProductErr Slice<u8>
+where
+    outcomes read(full_buf),
+{
     return Slice<u8>.empty() while wire.region2_offset == 0u64 or wire.region2_bytes == 0u64;
     let start = wire.region2_offset.as(usize);
-    let end = start.checked_add(wire.region2_bytes.as(usize)).ok_or(ProductErr.TruncatedBuffer)!;
+    let end? = start.checked_add(wire.region2_bytes.as(usize)) else {
+        return error ProductErr.TruncatedBuffer;
+    }
     let slice? = full_buf.slice(start, end) else { return error ProductErr.TruncatedBuffer; }
     slice
 }
@@ -1121,12 +1171,10 @@ where
                 decode_flprod_region1(
                     r1_slice,
                     r0.header.section_tocs.as_slice(),
-                    r0.reloc_count,
-                    r0.relocs_rel_off,
                 )!;
             var dbg = Vec<u8>.try_with_capacity(r2_slice.len())!;
             push_slice(dbg.ref, r2_slice)!;
-            ProductPayload.native_sections { sections: r1.sections, relocs: r1.relocs, debug_bytes: dbg }
+            ProductPayload.native_sections { sections: r1.sections, relocs: r0.relocs, debug_bytes: dbg }
         },
         .frozen_mach_ir => {
             var b = Vec<u8>.try_with_capacity(r1_slice.len())!;

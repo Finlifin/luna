@@ -538,3 +538,28 @@ test thumb_capture_preserves_selection_and_matches_direct_renderer {
     }
     assert(gpu.last_stats().emitted_quads + 1usize == count);
 }
+
+test entity_ranges_and_nested_link_text_keep_independent_offsets {
+    assert(try_decode_entity(str_bytes("&amp;"), usize.MAX) matches null);
+    assert(try_decode_entity(str_bytes("A&#x26;"), 1usize) matches (38u32, 7usize)?);
+    assert(try_decode_entity(str_bytes("&#38;"), 0usize) matches (38u32, 5usize)?);
+    assert(try_decode_entity(str_bytes("&#x;"), 0usize) matches null);
+    let doc = parse_markdown("prefix [**word**](/a&amp;b \"A&amp;B\") suffix")! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    let block = doc.block(doc.top_block_at(0usize));
+    var found = false;
+    for i in block.inline_start.as(usize)..(block.inline_start + block.inline_count).as(usize) {
+        let span = doc.inline_at(i);
+        if span.link is id? do {
+            let link = doc.link_meta(id);
+            assert(doc.slice_str(link.url) == "/a&b");
+            assert(doc.slice_str(link.title) == "A&B");
+            if span.style.bold and doc.slice_str(span.text) == "word" { found = true; }
+        }
+    }
+    assert(found);
+}

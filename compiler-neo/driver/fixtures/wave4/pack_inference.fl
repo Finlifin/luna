@@ -1,0 +1,18 @@
+struct Receiver {
+    base: i32,
+}
+
+impl Receiver {
+    fn write(*self, comptime label: str, ...params: P) -> P where P { params }
+    fn finish(*self, comptime label: str, ...params: P) -> i32 where P { self.base.* }
+}
+
+fn pack(...inputs: T) -> T where T { inputs }
+
+pub fn main() -> i32 {
+    let empty = pack();
+    let (delta, enabled) = pack(4i32, true);
+    var out = Receiver { base: 35i32 }
+    let row = out.write { "row", count: 3i32 }
+    if enabled { out.finish { "done" } + row.count + delta } else { 0i32 }
+}

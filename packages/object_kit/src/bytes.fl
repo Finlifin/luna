@@ -24,7 +24,10 @@ impl AsCell for Name {
 }
 
 impl Name {
-    pub fn bytes(self) -> &self Slice<u8> = self.data;
+    pub fn bytes(self) -> &self Slice<u8>
+    where
+        outcomes read(self) =
+        self.data;
 
     pub fn equals(self, text: str) -> bool {
         return false while text.len() != self.data.len();

@@ -718,6 +718,14 @@ where
 {
     assoc Err: Type = AllocErr;
 
+    spec fn spare_view(*self) -> MemoryView {
+        self.buffer()
+    }
+
+    spec fn sink_effect(*self) -> MemoryEffect {
+        self.grow_effect(a)
+    }
+
     {-
         Preserves `String`'s UTF-8 invariant: ASCII bytes (`< 0x80`) append
         directly, while isolated non-ASCII bytes append U+FFFD (`\x{FFFD}`) so

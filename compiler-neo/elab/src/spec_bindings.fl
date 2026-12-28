@@ -95,65 +95,72 @@ impl Operation {
     }
 }
 
-fn lower(
-    state: *Expressions<fc, OwnerPhase>,
-    n: HirNode,
-    decl: DeclId,
-    op: Operation,
-    want: ?TypeRef,
-) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
-    if not state.in_spec_context() or not state.frames.is_empty() or state.quote_scope.*.is_some() {
-        return error state
-            .reject(
-                .InvalidCall,
-                luna_base.diag_codes.E2253,
-                "a memory specification operation requires a specification context",
-                .hint = "use this operation in a specification or a contract",
-            );
-    }
+impl:lower_spec_binding_ops Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn lower_spec_binding(
+        *self,
+        n: HirNode,
+        decl: DeclId,
+        op: Operation,
+        want: ?TypeRef,
+    ) -> !ElabErr ExprId {
+        if not self.in_spec_context() or not self.frames.is_empty() or self.quote_scope.*.is_some() {
+            return error self
+                .reject(
+                    .InvalidCall,
+                    luna_base.diag_codes.E2253,
+                    "a memory specification operation requires a specification context",
+                    .hint = "use this operation in a specification or a contract",
+                );
+        }
 
-    let sig = op.signature(fc);
-    return error ElabErr.InvalidDeclaration while state.signature(decl)! != sig;
-    let arity = fc.pool.extra_word(sig, 1usize).ok_or(ElabErr.InvalidDeclaration)!;
-    return error ElabErr.InvalidCall while n.children.len() != arity + 1u32;
-    let result = ty(state.signature_term(sig, 0usize)!);
+        let sig = op.signature(fc);
+        return error ElabErr.InvalidDeclaration while self.signature(decl)! != sig;
+        let arity = fc.pool.extra_word(sig, 1usize).ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidCall while n.children.len() != arity + 1u32;
+        let result = ty(self.signature_term(sig, 0usize)!);
 
-    -- Anonymous compiler binders are local to this schema. In particular
-    -- their indices must not capture a generic wrapper's own parameters.
-    var args = Vec<ExprId>.new();
-    for i in 0usize..arity.as(usize) {
-        let formal = state.signature_term(sig, 2usize + i)!;
-        let domain: ?TypeRef = if fc.pool.tag_of(formal) == RawTermTag.bound { null } else { ty(formal) }
-        args.push(state.check(state.child(n, i + 1usize)!, domain)!);
-    }
-    let x = exprs.encoded(args.get(0usize));
-    let y = exprs.encoded(args.get(1usize));
-    if op.effect_kind() is kind? do {
-        let operands = [BodyOperand.word(x), .word(y)];
-        return state.packet(n, RawOp.mem_effect_atomic, .word(kind), operands.as_slice(), result);
-    }
+        -- Anonymous compiler binders are local to this schema. In particular
+        -- their indices must not capture a generic wrapper's own parameters.
+        var args = Vec<ExprId>.new();
+        for i in 0usize..arity.as(usize) {
+            let formal = self.signature_term(sig, 2usize + i)!;
+            let domain: ?TypeRef = if fc.pool.tag_of(formal) == RawTermTag.bound {
+                null
+            } else {
+                ty(formal)
+            }
+            args.push(self.check(self.child(n, i + 1usize)!, domain)!);
+        }
+        let x = exprs.encoded(args.get(0usize));
+        let y = exprs.encoded(args.get(1usize));
+        if op.effect_kind() is kind? do {
+            let operands = [BodyOperand.word(x), .word(y)];
+            return self.packet(n, RawOp.mem_effect_atomic, .word(kind), operands.as_slice(), result);
+        }
 
-    op match {
-        .empty_view => state.emit(n, RawOp.mem_spec_nullary, pack_sub(1u8, 0u32), result),
-        .union_view => {
-            let items = [BodyOperand.expr(args.get(0usize).unwrap())];
-            state.packet(n, RawOp.mem_view_union, .word(1u32), items.as_slice(), result)
-        },
-        .str_view => state.emit(n, RawOp.mem_spec_unary, pack_sub(2u8, x), result),
-        .sub_view => state.emit(n, RawOp.mem_sub_view, pack2(x, y), result),
-        .separated => state.emit(n, RawOp.mem_separated, pack2(x, y), result),
-        .reach_static => state.emit(n, RawOp.mem_reach_static, x.as(u64), result),
-        .reach_subset => state.emit(n, RawOp.mem_reach_subset, pack2(x, y), result),
-        .addr_ptr => {
-            let source = state.value_type(args.get(0usize).unwrap());
-            let carrier = state.value_operand(source).ok_or(ElabErr.InvalidType)!;
-            return error ElabErr.TypeMismatch while carrier.core != TermId.ty_usize
-                and state.pointee(carrier).is_none();
-            let output = want.ok_or(ElabErr.InvalidType)!;
-            return error ElabErr.TypeMismatch while state.pointee(output).is_none();
-            state.emit(n, RawOp.mem_spec_unary, pack_sub(1u8, x), output)
-        },
-        _ => error ElabErr.InvalidCall,
+        op match {
+            .empty_view => self.emit(n, RawOp.mem_spec_nullary, pack_sub(1u8, 0u32), result),
+            .union_view => {
+                let items = [BodyOperand.expr(args.get(0usize).unwrap())];
+                self.packet(n, RawOp.mem_view_union, .word(1u32), items.as_slice(), result)
+            },
+            .str_view => self.emit(n, RawOp.mem_spec_unary, pack_sub(2u8, x), result),
+            .sub_view => self.emit(n, RawOp.mem_sub_view, pack2(x, y), result),
+            .separated => self.emit(n, RawOp.mem_separated, pack2(x, y), result),
+            .reach_static => self.emit(n, RawOp.mem_reach_static, x.as(u64), result),
+            .reach_subset => self.emit(n, RawOp.mem_reach_subset, pack2(x, y), result),
+            .addr_ptr => {
+                let source = self.value_type(args.get(0usize).unwrap());
+                let carrier = self.value_operand(source).ok_or(ElabErr.InvalidType)!;
+                return error ElabErr.TypeMismatch while carrier.core != TermId.ty_usize
+                    and self.pointee(carrier).is_none();
+                let output = want.ok_or(ElabErr.InvalidType)!;
+                return error ElabErr.TypeMismatch while self.pointee(output).is_none();
+                let operand = spec_views.address_operand(self, args.get(0usize).unwrap(), n.span);
+                self.emit(n, RawOp.mem_spec_unary, pack_sub(1u8, operand.raw_u32()), output)
+            },
+            _ => error ElabErr.InvalidCall,
+        }
     }
 }
 
@@ -203,15 +210,14 @@ test authenticated_spec_operations_lower_without_executable_calls {
 
 test authenticated_spec_operations_reject_invalid_domains_and_runtime_use {
     var code = 0u16;
-    let bad =
-        [
-            "const test_arg = .mem_addr_ptr'builtin; spec fn bad(x:bool) -> *u8 { test_arg(x) }",
-            "const test_arg = .mem_addr_ptr'builtin; spec fn bad(x:usize) -> u32 { test_arg(x) }",
-            "const test_arg = .mem_reach_subset'builtin; spec fn bad(x:u32) -> bool { test_arg(x) }",
-            "const test_arg = .mem_reach_static'builtin; fn bad(x:u32) -> bool { test_arg(x) }",
-            "const test_arg = .mem_system'builtin; fn bad() { let f = test_arg; }",
-            "const test_arg:fn(u32)->bool = .mem_read'builtin; spec fn bad(x:u32) -> bool { test_arg(x) }",
-        ];
+    let bad = [
+        "const test_arg = .mem_addr_ptr'builtin; spec fn bad(x:bool) -> *u8 { test_arg(x) }",
+        "const test_arg = .mem_addr_ptr'builtin; spec fn bad(x:usize) -> u32 { test_arg(x) }",
+        "const test_arg = .mem_reach_subset'builtin; spec fn bad(x:u32) -> bool { test_arg(x) }",
+        "const test_arg = .mem_reach_static'builtin; fn bad(x:u32) -> bool { test_arg(x) }",
+        "const test_arg = .mem_system'builtin; fn bad() { let f = test_arg; }",
+        "const test_arg:fn(u32)->bool = .mem_read'builtin; spec fn bad(x:u32) -> bool { test_arg(x) }",
+    ];
     for i in 0usize..bad.len() {
         std.panic.assert(expr_tests.program(bad[i].*, code.ref, .builtin_protocols = true).is_err());
     }

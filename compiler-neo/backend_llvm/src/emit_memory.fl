@@ -127,7 +127,14 @@ impl:memory_intrinsics IntrinsicCall {
                     let v = w.ir.builder.load_with(w.ir.storage(addr_of(addr), k), access)! {
                         _ => return error LlvmBackendErr.VerificationFailed,
                     }
-                    w.ir.builder.store_with(w.ir.storage(dst.ptr, k), v, Access { alignment: dst.ptr.alignment() })! {
+                    w
+                        .ir
+                        .builder
+                        .store_with(
+                            w.ir.storage(dst.ptr, k),
+                            v,
+                            Access { alignment: dst.ptr.alignment() },
+                        )! {
                         _ => return error LlvmBackendErr.VerificationFailed,
                     }
                     return w.ir.slot_value(dst);
@@ -139,10 +146,7 @@ impl:memory_intrinsics IntrinsicCall {
                 alignment: if op == .mem_read_unaligned { 1u32 } else { addr_of(addr).alignment() },
                 is_volatile: op == .mem_volatile_read,
             }
-            let v = w.ir.builder.load_with(w.ir.storage(addr_of(addr), k), access)! {
-                _ => return error LlvmBackendErr.VerificationFailed,
-            }
-            return w.ir.keep(k, v);
+            return w.ir.load_scalar(addr_of(addr), k, access);
         }
 
         let other = args[1usize].*;
@@ -163,12 +167,25 @@ impl:memory_intrinsics IntrinsicCall {
                         let word_k = LlvmTypeKind.integer(bytes.as(u32) * 8u32);
                         let raw_val = w.ir.load(word_k, w.ir.byte_ptr(other));
                         let access = Access { alignment: dst_align, is_volatile: true }
-                        w.ir.builder.store_with(w.ir.storage(addr_of(addr), word_k), w.ir.resolve_value(raw_val), access)! {
+                        w
+                            .ir
+                            .builder
+                            .store_with(
+                                w.ir.storage(addr_of(addr), word_k),
+                                w.ir.resolve_value(raw_val),
+                                access,
+                            )! {
                             _ => return error LlvmBackendErr.VerificationFailed,
                         }
                         return null;
                     }
-                    let src_val = w.ir.builder.load_with(w.ir.storage(w.ir.byte_ptr(other), ok), Access { alignment: w.ir.byte_ptr(other).alignment() })! {
+                    let src_val = w
+                        .ir
+                        .builder
+                        .load_with(
+                            w.ir.storage(w.ir.byte_ptr(other), ok),
+                            Access { alignment: w.ir.byte_ptr(other).alignment() },
+                        )! {
                         _ => return error LlvmBackendErr.VerificationFailed,
                     }
                     let access = Access { alignment: dst_align, is_volatile: true }
@@ -184,16 +201,7 @@ impl:memory_intrinsics IntrinsicCall {
                 alignment: if op == .mem_write_unaligned { 1u32 } else { addr_of(addr).alignment() },
                 is_volatile: op == .mem_volatile_write,
             }
-            w
-                .ir
-                .builder
-                .store_with(
-                    w.ir.storage(addr_of(addr), kind_of(other)),
-                    w.ir.resolve_value(other),
-                    access,
-                )! {
-                _ => return error LlvmBackendErr.VerificationFailed,
-            }
+            w.ir.store_scalar(addr_of(addr), other, access, true)!;
             return null;
         }
         self.bulk_memory(addr, other, args[2usize].*)

@@ -184,6 +184,18 @@ where
 
     pub fn code_bytes(*self) -> &self.code_view() Slice<u8> = self.code.as_slice();
 
+    fn declared_local_type(*self, id: WasmLocalId) -> ?ValType {
+        let raw = id.raw_u32();
+        return null while raw < self.param_count.* or raw >= self.total_locals.*;
+        var index = raw - self.param_count.*;
+        for i in 0usize..self.local_runs.len() {
+            let run = self.local_runs.get(i).unwrap();
+            return run.ty while index < run.count;
+            index -= run.count;
+        }
+        null
+    }
+
     pub fn local_runs_slice(*self) -> &self.locals_view() Slice<LocalRun> = self.local_runs.as_slice();
 
     pub fn code_len(*self) -> usize = self.code.len();
@@ -693,6 +705,17 @@ where
         outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_mem_op(op, offset))
+    }
+
+    -- Non-trapping f32/f64 -> i64 truncation. NaNs map to zero.
+    pub fn try_trunc_sat_i64(*self, wide: bool, signed: bool) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let base = if wide { 6u8 } else { 4u8 }
+        self.code.try_reserve(2usize)!;
+        self.code.try_push(OP_PREFIX_FC)!;
+        self.code.try_push(if signed { base } else { base + 1u8 })
     }
 
     {- Bulk Memory `memory.copy 0 0` (`0xFC 0x0A 0x00 0x00`). -}

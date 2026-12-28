@@ -96,11 +96,10 @@ fn save(path: str, field: str, .shift: bool = false) -> !FlimgErr Digest256 {
     let name = source.ref.strings.intern(field).unwrap();
     let owner = source.ref.decls.add(.name = name, .exported = true);
     let core = record(source.ref, name);
-    let values =
-        [
-            source.ref.pool.alloc_term(RawTermTag.val_str, name.raw_u32()),
-            source.ref.pool.alloc_term(RawTermTag.val_symbol, name.raw_u32()),
-        ];
+    let values = [
+        source.ref.pool.alloc_term(RawTermTag.val_str, name.raw_u32()),
+        source.ref.pool.alloc_term(RawTermTag.val_symbol, name.raw_u32()),
+    ];
     std
         .panic
         .assert(
@@ -223,12 +222,11 @@ fn extend_image(path: str, key: Digest256, output: str) -> !FlimgErr Digest256 {
     check_heads(fc.ref, 0u32, iface, first, second, nf)!;
     std.panic.assert(fc.ref.decls.set_fields(iface, heads.as_slice()));
 
-    let atoms =
-        [
-            RuntimeAtom { kind: .rigid_param, payload_a: upstream.raw_u32(), payload_b: 4u32 },
-            RuntimeAtom { kind: .rigid_param, payload_a: local.raw_u32(), payload_b: 8u32 },
-            RuntimeAtom.local_slot(9u32),
-        ];
+    let atoms = [
+        RuntimeAtom { kind: .rigid_param, payload_a: upstream.raw_u32(), payload_b: 4u32 },
+        RuntimeAtom { kind: .rigid_param, payload_a: local.raw_u32(), payload_b: 8u32 },
+        RuntimeAtom.local_slot(9u32),
+    ];
     let ty = TypeRef.with_env(second, fc.ref.pool.intern_env(atoms.as_slice()));
     let name = fc.ref.strings.intern("arg").unwrap();
     var builder = BodyIrBuilder.new(entry);
@@ -568,16 +566,15 @@ test certificate_effect_members_roundtrip_and_relocate_across_nonzero_decl_base 
         cert.cleanup_sites = ExtraSlice.new(0u32, 3u32).unwrap();
         let sealed = cert.seal(up.ref.pool, words.as_slice()).unwrap();
         let em = [0u32, local_view.raw_u32(), 1u32, imported_view.raw_u32()];
-        let recs =
-            [
-                VerificationRecord {
-                    decl: helper,
-                    summary: sealed,
-                    words: words.as_slice(),
-                    effect_members: em.as_slice(),
-                },
-                VerificationRecord { decl: plain, summary: sealed, words: words.as_slice() },
-            ];
+        let recs = [
+            VerificationRecord {
+                decl: helper,
+                summary: sealed,
+                words: words.as_slice(),
+                effect_members: em.as_slice(),
+            },
+            VerificationRecord { decl: plain, summary: sealed, words: words.as_slice() },
+        ];
         std.panic.assert(up.ref.decls.publish_verified(up.ref.pool, recs.as_slice()));
         up.export_flimg(PackageId.new(1u16).unwrap(), target_path.as_str()).unwrap()
     }
@@ -659,10 +656,12 @@ test dependency_wave_symbol_keys_survive_export_and_mount {
     fc.mount_upstream_flimg(b.as_str(), shifted).unwrap();
     let mounted = check_name(fc.ref, 128u32, "fieldλ").unwrap();
     std.panic.assert_eq(mounted, existing);
-    std.panic.assert(
-        fc.ref.pool.intern_checked(RawTermTag.val_symbol, 9999u32, Slice<u32>.empty())
-            matches error luna_pool.PoolErr.InvalidReference,
-    );
+    std
+        .panic
+        .assert(
+            fc.ref.pool.intern_checked(RawTermTag.val_symbol, 9999u32, Slice<u32>.empty())
+                matches error luna_pool.PoolErr.InvalidReference,
+        );
     std.fs.remove_file(a.as_str()).unwrap();
     std.fs.remove_file(b.as_str()).unwrap();
 }

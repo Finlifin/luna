@@ -472,8 +472,7 @@ test x86_64_discrete_tag_enum_variant_index_contiguous_sparse_and_fixed_bit_patt
             (0xBFu8, 2u64),
             (0xC0u8, 3u64),
             (0xFFu8, 3u64),
-        ]
-            .as_slice(),
+        ].as_slice(),
     );
 
     -- 4. Non-uniform fixed-bit masks + range + singleton.
@@ -500,8 +499,7 @@ test x86_64_discrete_tag_enum_variant_index_contiguous_sparse_and_fixed_bit_patt
             (0xFFu8, 3u64),
             (0xE0u8, 4u64),
             (0xFEu8, 4u64),
-        ]
-            .as_slice(),
+        ].as_slice(),
     );
 }
 
@@ -558,12 +556,11 @@ test x86_64_discrete_tag_enum_variant_index_u16_u128_and_register_packed {
     var g128 = lower_enum_index_from_iir(pool.ref, strings.ref, repr128, 2u32, 8806u32);
     let (tpde128, opt128) = compile_x86_tpde_and_maxopt(g128.ref, 8806u32);
     if host_is_x86_64_linux() {
-        let cases128 =
-            [
-                (0x11u64, 0x0001_0000_0000_0000u64, 0u64),
-                (0x22u64, 0x0002_0000_0000_0000u64, 1u64),
-                (0x11u64, 0x0002_0000_0000_0000u64, 2u64),
-            ];
+        let cases128 = [
+            (0x11u64, 0x0001_0000_0000_0000u64, 0u64),
+            (0x22u64, 0x0002_0000_0000_0000u64, 1u64),
+            (0x11u64, 0x0002_0000_0000_0000u64, 2u64),
+        ];
         for ci in 0usize..cases128.len() {
             let (lo, hi, expected) = cases128[ci].*;
             var mem = Vec<u8>.new();

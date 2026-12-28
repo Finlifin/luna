@@ -28,25 +28,24 @@ const ATOMIC_RELAXED: u8 = 0u8;
 const ATOMIC_ACQUIRE: u8 = 1u8;
 const ATOMIC_RELEASE: u8 = 2u8;
 
-static var global_stack_cache: Array<usize, 16usize> =
-    [
-        0usize,
-        0usize,
-        0usize,
-        0usize,
-        0usize,
-        0usize,
-        0usize,
-        0usize,
-        0usize,
-        0usize,
-        0usize,
-        0usize,
-        0usize,
-        0usize,
-        0usize,
-        0usize,
-    ];
+static var global_stack_cache: Array<usize, 16usize> = [
+    0usize,
+    0usize,
+    0usize,
+    0usize,
+    0usize,
+    0usize,
+    0usize,
+    0usize,
+    0usize,
+    0usize,
+    0usize,
+    0usize,
+    0usize,
+    0usize,
+    0usize,
+    0usize,
+];
 
 {-
     Zero-libc thread identity using Linux `SYS_gettid` (replacing `pthread_self`).
@@ -87,7 +86,9 @@ pub pure fn round_stack_size(request: usize, page_size: usize) -> ?usize {
 
 {-
     Validate acquired stack bounds and custom pool receipt before computing in-frame addresses.
-    Mirrors `backend_llvm/src/rt_start.fl::check_capacity` verbatim.
+    requested_min is the entry's execution budget. The initial switch frame
+    and the running entry reuse the same space below the aligned output.
+    Only statically certified slots can omit the system stack margin.
 -}
 pub pure fn validate_stack_capacity(
     base_addr: usize,
@@ -97,15 +98,26 @@ pub pure fn validate_stack_capacity(
     output_bytes: usize,
     is_custom_pool: bool,
     receipt: StackReceipt,
+    .is_certified: bool = false,
 ) -> !RtErr usize {
-    return error RtErr.StackTooSmall while actual_len < requested_min;
-    let header_need? = switch_frame_bytes.checked_add(FRAME_RESERVE + STACK_MARGIN) else {
-        return error RtErr.StackTooSmall;
+    let high? = base_addr.checked_add(actual_len) else { return error RtErr.StackTooSmall; }
+    let aligned = high - high % 16usize;
+    let record? = aligned.checked_sub(FRAME_RESERVE) else { return error RtErr.StackTooSmall; }
+    let raw? = record.checked_sub(output_bytes) else { return error RtErr.StackTooSmall; }
+    let top = raw - raw % 16usize;
+    let usable? = top.checked_sub(base_addr) else { return error RtErr.StackTooSmall; }
+    let margin = if is_certified { 0usize } else { STACK_MARGIN }
+    let available? = usable.checked_sub(margin) else { return error RtErr.StackTooSmall; }
+    -- x86 call pushes a return address. AArch64 blr uses the link register.
+    let call_bytes = if switch_frame_bytes == switch_frame_bytes_for_arch(.aarch64) {
+        0usize
+    } else {
+        8usize
     }
-    return error RtErr.StackTooSmall while actual_len < header_need;
-    return error RtErr.StackTooSmall while output_bytes > actual_len - header_need;
-    let high = builtin.math.wrapping_add(base_addr, actual_len);
-    return error RtErr.StackTooSmall while high < base_addr;
+    let running? = requested_min.checked_add(call_bytes) else { return error RtErr.StackTooSmall; }
+    return error RtErr.StackTooSmall while switch_frame_bytes == 0usize
+        or available < switch_frame_bytes
+        or available < running;
     if is_custom_pool and receipt.top != high.as(u64) {
         return error RtErr.InvalidStackReceipt;
     }
@@ -124,6 +136,7 @@ pub pure fn validate_stack_capacity_for_arch(
     output_bytes: usize,
     is_custom_pool: bool,
     receipt: StackReceipt,
+    .is_certified: bool = false,
 ) -> !RtErr usize {
     validate_stack_capacity(
         base_addr,
@@ -133,6 +146,7 @@ pub pure fn validate_stack_capacity_for_arch(
         output_bytes,
         is_custom_pool,
         receipt,
+        .is_certified = is_certified,
     )
 }
 
@@ -142,9 +156,9 @@ pub pure fn validate_stack_capacity_for_arch(
     rounded up to 16-byte stack alignment (320B on x86-64, 432B on AArch64).
 -}
 pub pure fn min_certified_slot_bytes(switch_frame_bytes: usize) -> usize {
-    let raw = FRAME_RESERVE +% switch_frame_bytes;
+    let raw? = FRAME_RESERVE.checked_add(switch_frame_bytes) else { return usize.MAX; }
     let rem = raw % 16usize;
-    if rem == 0usize { raw } else { raw +% (16usize - rem) }
+    if rem == 0usize { raw } else { raw.checked_add(16usize - rem).unwrap_or(usize.MAX) }
 }
 
 pub pure fn min_certified_slot_bytes_for_arch(arch: RtTargetArch) -> usize =
@@ -334,7 +348,10 @@ impl CertifiedSlabPool {
         let ps = flurry_page_size();
         let min_slab = slot_bytes + ps;
         let raw_slab = if slab_bytes < min_slab { min_slab } else { slab_bytes }
-        let aligned_slab? = round_stack_size(raw_slab, ps) else {
+        let aligned_slab? = round_stack_size(
+            raw_slab,
+            ps,
+        ) else {
             return error RtErr.StackAllocationFailed;
         }
         let header_stride = if slot_bytes >= ps { slot_bytes } else { ps }
@@ -369,18 +386,17 @@ impl CertifiedSlabPool {
     -}
     pub fn abi_field_offsets(*self) -> Array<usize, 9usize> {
         let base = unsafe { builtin.mem.ptr_addr(self) }
-        let res =
-            [
-                unsafe { builtin.mem.ptr_addr(self.slot_bytes) } - base,
-                unsafe { builtin.mem.ptr_addr(self.slab_bytes) } - base,
-                unsafe { builtin.mem.ptr_addr(self.slots_per_slab) } - base,
-                unsafe { builtin.mem.ptr_addr(self.slab_head) } - base,
-                unsafe { builtin.mem.ptr_addr(self.slab_count_val) } - base,
-                unsafe { builtin.mem.ptr_addr(self.free_head) } - base,
-                unsafe { builtin.mem.ptr_addr(self.bump_ptr) } - base,
-                unsafe { builtin.mem.ptr_addr(self.bump_remaining) } - base,
-                unsafe { builtin.mem.ptr_addr(self.active_count) } - base,
-            ];
+        let res = [
+            unsafe { builtin.mem.ptr_addr(self.slot_bytes) } - base,
+            unsafe { builtin.mem.ptr_addr(self.slab_bytes) } - base,
+            unsafe { builtin.mem.ptr_addr(self.slots_per_slab) } - base,
+            unsafe { builtin.mem.ptr_addr(self.slab_head) } - base,
+            unsafe { builtin.mem.ptr_addr(self.slab_count_val) } - base,
+            unsafe { builtin.mem.ptr_addr(self.free_head) } - base,
+            unsafe { builtin.mem.ptr_addr(self.bump_ptr) } - base,
+            unsafe { builtin.mem.ptr_addr(self.bump_remaining) } - base,
+            unsafe { builtin.mem.ptr_addr(self.active_count) } - base,
+        ];
         res
     }
 
@@ -410,6 +426,29 @@ impl CertifiedSlabPool {
         self.slab_count_val.* += 1usize;
         self.bump_ptr.* = builtin.math.wrapping_add(base, header_stride);
         self.bump_remaining.* = self.slots_per_slab.*;
+    }
+
+    -- A certificate bounds execution, whereas acquire accepts a total slot
+    -- size. Validate the exact layout before touching the pool's free list.
+    pub fn acquire_for_frame(
+        *self,
+        requested_min: usize,
+        output_bytes: usize,
+        .arch: RtTargetArch = RtTargetArch.host(),
+    ) -> !RtErr usize {
+        let slot = self.slot_bytes.*;
+        let _ =
+            validate_stack_capacity_for_arch(
+                arch,
+                0usize,
+                slot,
+                requested_min,
+                output_bytes,
+                false,
+                StackReceipt.zeroed(),
+                .is_certified = true,
+            )!;
+        self.acquire(slot)
     }
 
     pub fn acquire(*self, min_bytes: usize) -> !RtErr usize {

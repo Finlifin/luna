@@ -589,7 +589,8 @@ where
                         if er_opt is er? do {
                             let trow? = graph.region_row(tr) else { continue; }
                             let erow? = graph.region_row(er) else { continue; }
-                            var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after.as_slice())!;
+                            var read_after =
+                                clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after.as_slice())!;
                             collect_read_slots_in_region_from(
                                 graph,
                                 rid,
@@ -668,9 +669,11 @@ where
                                     let e = e_def[s].*;
                                     let info = slots[s].*;
                                     let single =
-                                        t != e
-                                            and info.can_pad_exit()
-                                            and graph.arm_always_exits(if t { er } else { tr });
+                                        t != e and info.can_pad_exit() and graph.arm_always_exits(if t {
+                                            er
+                                        } else {
+                                            tr
+                                        });
                                     defined.set(s, (t and e) or single);
                                 }
                             }
@@ -770,7 +773,8 @@ where
                         let theta_compatible =
                             pkt.val_in.len_usize() == k0 and brow.results.len_usize() == 1usize + k0;
 
-                        var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after.as_slice())!;
+                        var read_after =
+                            clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after.as_slice())!;
                         collect_read_slots_in_region_from(
                             graph,
                             rid,

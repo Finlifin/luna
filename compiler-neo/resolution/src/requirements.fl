@@ -84,7 +84,10 @@ where
         inputs: *Vec<TypeRef>,
         phase: StagePhase,
         depth: u32,
-    ) -> !TrialErr void {
+    ) -> !TrialErr void
+    where
+        requires separated(inputs, union_view(self.ptc.*.state_view(), self.inf.*.state_view())),
+    {
         let mark = self.inf.*.checkpoint();
         let scope = self.ptc.*.checkpoint();
         let answer = self.conjunction(lane, start, end, inputs, phase, depth);
@@ -158,7 +161,10 @@ where
         inputs: *Vec<TypeRef>,
         phase: StagePhase,
         depth: u32,
-    ) -> !TrialErr void {
+    ) -> !TrialErr void
+    where
+        requires separated(inputs, union_view(self.ptc.*.state_view(), self.inf.*.state_view())),
+    {
         return error TrialErr.Budget while depth >= 64u32;
         var i = start;
         while i < end {
@@ -186,7 +192,8 @@ where
                     .Rejected => self.branch(lane, mid, stop, inputs, phase, depth + 1u32)!,
                     pending => {
                         return error pending while not (pending
-                            matches .Pending(_, _) or .Failed(.unresolved_requirement(.unprovable)));
+                            matches .Pending(_, _)
+                            or .Failed(.unresolved_requirement(.unprovable)));
                         self.branch(lane, mid, stop, inputs, phase, depth + 1u32)! {
                             .Rejected => return error pending,
                             other => return error other,
@@ -199,7 +206,7 @@ where
                 if clause matches .test_type(_, _) {
                     continue while self.caller_guard(lane, i - 1usize, i, inputs.as_slice())!;
                 }
-                self.requirement(clause, inputs.as_slice(), phase, depth)!;
+                self.requirement(clause, inputs, phase, depth)!;
             }
         }
     }
@@ -278,9 +285,16 @@ where
                 }
                 let outer_p? = lp else { return true; }
                 let outer_q? = lq else { return true; }
-                return self.match_rigid_spec(
-                    cand_params, cand_slots, rigid_keys, rigid_vals, outer_p, outer_q, depth + 1u32,
-                );
+                return self
+                    .match_rigid_spec(
+                        cand_params,
+                        cand_slots,
+                        rigid_keys,
+                        rigid_vals,
+                        outer_p,
+                        outer_q,
+                        depth + 1u32,
+                    );
             }
             if pool.sort(q) == .ty {
                 if self.prove(.ty_neq(q, p)).outcome matches .proved(_) {
@@ -335,7 +349,16 @@ where
             let cp? = TermId.from_raw(pool.data_of(p)) else { return false; }
             let cq? = TermId.from_raw(pool.data_of(q)) else { return false; }
             return self
-                .match_rigid_spec(cand_params, cand_slots, rigid_keys, rigid_vals, cp, cq, depth + 1u32, .binders = binders);
+                .match_rigid_spec(
+                    cand_params,
+                    cand_slots,
+                    rigid_keys,
+                    rigid_vals,
+                    cp,
+                    cq,
+                    depth + 1u32,
+                    .binders = binders,
+                );
         }
         let inner = binders + tp.opens_binder().select(1u32, 0u32);
         let count = left.len;
@@ -489,14 +512,18 @@ where
 
             let e? = pick.entry else { return .not_found; }
             return associated
-                .preserve(self.unit.*, current.ref, .local = self.local.*) while current.index
-                >= e.assoc_types.len_usize();
+                .preserve(
+                    self.unit.*,
+                    current.ref,
+                    .local = self.local.*,
+                ) while current.index >= e.assoc_types.len_usize();
             if associated.witness_layer(record.kind) is winner_layer? do {
                 if self.has_specialization_override(query, e, winner_layer) {
                     let sealed = self.unit.*.final_associated(e, current.index)! {
                         err => return .selection_failed(.invalid_image(err)),
                     }
-                    return associated.preserve(self.unit.*, current.ref, .local = self.local.*) while not sealed;
+                    return associated
+                        .preserve(self.unit.*, current.ref, .local = self.local.*) while not sealed;
                 }
             }
             let slot = e.assoc_types.start_usize() + current.index;
@@ -557,6 +584,8 @@ where
         }
         return search.Choice.failure(.no_matching_impl) while repr.kind != .product or repr.unresolved;
 
+        let trait_decl = query.trait_decl;
+        let subject = query.subject;
         self.fuel.* -= 1u32;
         for i in 0usize..repr.owned.len() {
             let elem = repr.owned.get(i).unwrap();
@@ -567,8 +596,8 @@ where
             let sub_query = Query {
                 subject: elem,
                 trait_decl: copy_id,
-                args: query.args,
-                phase: query.phase,
+                args: Slice<TypeRef>.empty(),
+                phase: .runtime_phase,
             }
             var sub = self.choose(sub_query, depth + 1u32);
             if sub.outcome matches .no_matching_impl {
@@ -599,9 +628,9 @@ where
 
         let record = luna_body_ir.BodyWitnessRecord {
             kind: .builtin_canonical(search.REPRESENTATION_COPY),
-            trait_decl: query.trait_decl,
-            phase: query.phase,
-            subject: query.subject,
+            trait_decl: trait_decl,
+            phase: .runtime_phase,
+            subject: subject,
             impl_subst: ExtraSlice.EMPTY,
             env_deliveries: ExtraSlice.EMPTY,
         }
@@ -664,7 +693,8 @@ where
             }
             var call_args = Vec<TypeRef>.new();
             for i in 0usize..call_argc {
-                let arg? = associated.project(pool, current, 5usize + iface_argc + i, .local = self.local.*) else {
+                let arg? = associated
+                    .project(pool, current, 5usize + iface_argc + i, .local = self.local.*) else {
                     return .rigid_projection(current);
                 }
                 call_args.push(arg);
@@ -727,7 +757,9 @@ where
                 err => return .selection_failed(.invalid_image(err)),
             }
             let sig_ty? = fn_sig else { return .rigid_projection(current); }
-            let core? = selected_pool.function_core(sig_ty.term()) else { return .rigid_projection(current); }
+            let core? = selected_pool.function_core(sig_ty.term()) else {
+                return .rigid_projection(current);
+            }
             let expected_arity = selected_pool.extra_word(core, 1usize).unwrap().as(usize);
             return .rigid_projection(current) while call_args.len() != expected_arity;
 
@@ -743,7 +775,8 @@ where
             if fn_tag == luna_pool.RawTermTag.val_fn {
                 let cap_count = selected_pool.extra_word(resolved_fn.core, 1usize).unwrap().as(usize);
                 for i in 0usize..cap_count {
-                    let cap? = associated.project(selected_pool, resolved_fn, 2usize + i, .local = self.local.*) else {
+                    let cap? = associated
+                        .project(selected_pool, resolved_fn, 2usize + i, .local = self.local.*) else {
                         return .rigid_projection(current);
                     }
                     captures.push(cap);
@@ -898,7 +931,8 @@ where
             }
         }
         return value while not (unit.pool.tag_of(value.core)
-            matches .associated_type or .associated_type_call);
+            matches .associated_type
+            or .associated_type_call);
         self.spend()!;
         self.normalize_projection(value, depth + 1u32) match {
             .normalized(t) or .rigid_projection(t) => t,
@@ -914,14 +948,17 @@ where
     fn requirement(
         *self,
         clause: ImplRequirement,
-        inputs: Slice<TypeRef>,
+        inputs: *Vec<TypeRef>,
         phase: StagePhase,
         depth: u32,
-    ) -> !TrialErr void {
+    ) -> !TrialErr void
+    where
+        requires separated(inputs, union_view(self.ptc.*.state_view(), self.inf.*.state_view())),
+    {
         let fact: PtcProp = clause match {
             .either(_, _) => return error TrialErr.InvalidImage(.InvalidRecord),
             .test_type(t, code) => {
-                let value = self.requirement_term(t, inputs, depth)!;
+                let value = self.requirement_term(t, inputs.as_slice(), depth)!;
                 let subject = value.core;
                 let raw = if overlay.abstract_head(self.unit.*.pool.tag_of(subject)) {
                     self.constructor_of(subject)!.unwrap_or(subject)
@@ -948,20 +985,17 @@ where
                     }
                     return error TrialErr.Failed(.unresolved_requirement(.unprovable));
                 }
-                let verdict = if axis < 16u32 {
-                    type_predicates.type_qualifier(tag, axis)
-                } else {
-                    type_predicates.type_kind(self.unit.*, raw, axis - 16u32)
-                }
-
-                let yes = verdict.ok_or(TrialErr.Failed(.unresolved_requirement(.unsupported_fragment)))!;
-                return error TrialErr.Rejected while yes == (code >= 0x80000000u32);
+                let yes =
+                    type_predicates
+                        .type_test(self.unit.*, raw, code)
+                        .ok_or(TrialErr.Failed(.unresolved_requirement(.unsupported_fragment)))!;
+                return error TrialErr.Rejected while not yes;
                 return;
             },
 
             .equal(a, b) or .unequal(a, b) => {
-                let x = self.requirement_term(a, inputs, depth)!;
-                let y = self.requirement_term(b, inputs, depth)!;
+                let x = self.requirement_term(a, inputs.as_slice(), depth)!;
+                let y = self.requirement_term(b, inputs.as_slice(), depth)!;
                 let unequal = clause matches .unequal(_, _);
 
                 if x.env != y.env {
@@ -998,7 +1032,7 @@ where
             },
 
             .satisfies(a, _) or .applied(a, _) => {
-                let captured = self.requirement_term(a, inputs, depth)!;
+                let captured = self.requirement_term(a, inputs.as_slice(), depth)!;
                 var arguments = Vec<TypeRef>.new();
                 let id = clause match {
                     .satisfies(_, iface) => iface,
@@ -1007,16 +1041,25 @@ where
                             .InvalidImage(
                                 .InvalidRecord,
                             ) while self.unit.*.pool.tag_of(head) != luna_pool.RawTermTag.nominal;
-                        let n = self.unit.*.pool.extra_word(head, 1usize).ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
+                        let n =
+                            self
+                                .unit
+                                .*
+                                .pool
+                                .extra_word(head, 1usize)
+                                .ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
                         return error TrialErr.InvalidImage(.InvalidRecord) while n == 0u32;
 
                         for i in 0usize..n.as(usize) {
                             let raw =
-                                self.unit.*.pool
+                                self
+                                    .unit
+                                    .*
+                                    .pool
                                     .extra_word(head, 2usize + i)
                                     .ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
                             let term = TermId.from_raw(raw).ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
-                            arguments.push(self.requirement_term(term, inputs, depth)!);
+                            arguments.push(self.requirement_term(term, inputs.as_slice(), depth)!);
                         }
 
                         DeclId

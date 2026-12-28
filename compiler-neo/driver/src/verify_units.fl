@@ -6,13 +6,14 @@
 use jobs.Pending;
 use luna_base.{DeclId, emit_diag}
 use luna_body_ir.BodyIr;
-use luna_elab.{UnitElab, UnitInput}
+use luna_elab.UnitInput;
 use luna_fcu.{AnalUnit, Fcu, PerThread, QueryErr, UnitResult, VerificationRecord}
 use luna_verify.VerifyOutput;
 use luna_verify.run_verification;
 use parallel_kit.ThreadPool;
 use requests.DriverErr;
 use std.prelude.*;
+use std.sync.{Arc, Mutex, Send}
 
 -- Apply a trait's own contract to this implementation. Substitution may
 -- change a Self-associated effect, but may never adopt the implementing
@@ -51,16 +52,14 @@ fn applied_bound(
     for i in 0usize..file.hir.node(declaration.node).unwrap().children.len_usize() {
         let child = file.hir.child(declaration.node, i).unwrap();
         continue while not (file.hir.node(child).unwrap().element matches .clause(.outcomes_clause));
-        var unit = UnitElab.new(required);
-        unit.spec_instance = (iface, owner);
-        let checked = luna_elab.elaborate_contract(pt, file, unit.ref)# {
+        let checked = luna_elab.elaborate_contract(pt, file, required, .spec_instance = (iface, owner))# {
             emit_diag(d) => fc.report(d),
         }
-        checked! {
+        var unit = checked! {
             _ => return error DriverErr.CompilationFailed,
         }
         return Vec<u32>.new() while not unit.used_spec_override;
-        let bound = luna_verify.checked_contract_data<fc>(unit.ref.body.body)# {
+        let bound = luna_verify.checked_contract_data<fc>(unit.ref.body)# {
             emit_diag(d) => fc.report(d),
         }
         let (facts, projections) = bound! {
@@ -91,30 +90,40 @@ fn register(
 ) -> !DriverErr void
 where
     quote fc: *Fcu,
-    requires separated(input'reach, fc.pool),
 {
-    let owner = input.owner(id).unwrap();
-    let h = input.hir;
+    register_source(pt, input.ref, id, view_phase)
+}
+
+fn register_source(
+    pt: *PerThread<fc>,
+    source: *UnitInput,
+    id: DeclId,
+    view_phase: bool,
+) -> !DriverErr void
+where
+    quote fc: *Fcu,
+    requires separated(source, fc.pool),
+{
+    let owner = source.*.owner(id).unwrap();
     var words = Vec<u32>.new();
     var declared = false;
     var conditions = Vec<u32>.new();
     var views = Vec<u32>.new();
     var forwarding = Vec<luna_pool.TermId>.new();
     var proved_empty = false;
-    let pending_spec = view_phase and has_spec_clauses(input, id);
-    for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
+    let pending_spec = view_phase and has_spec_clauses(source.*, id);
+    for i in 0usize..source.*.hir.node(owner.node).unwrap().children.len_usize() {
         break while view_phase;
-        let child = h.child(owner.node, i).unwrap();
-        let clause = h.node(child).unwrap().element;
+        let child = source.*.hir.child(owner.node, i).unwrap();
+        let clause = source.*.hir.node(child).unwrap().element;
         if clause matches .clause(.ensures_clause) {
             continue while owner.body.is_none() or owner.modifiers.is_comptime or owner.modifiers.is_spec;
         } else {
             continue while not (clause matches .clause(.outcomes_clause) or .clause(.requires_clause));
         }
-        var unit = UnitElab.new(id);
         var reported = false;
         var methods = Vec<DeclId>.new();
-        let checked = luna_elab.elaborate_contract(pt, input, unit.ref, .scalar_specs = methods.ref)# {
+        let checked = luna_elab.elaborate_contract(pt, source.*, id, .scalar_specs = methods.ref)# {
             emit_diag(d) => {
                 if d.severity == .error_sev {
                     reported = true;
@@ -124,10 +133,10 @@ where
             },
         }
 
-        checked! {
+        var unit = checked! {
             err => {
                 if not reported {
-                    fc.report(err.diagnostic(input.span(child)));
+                    fc.report(err.diagnostic(source.*.span(child)));
                 }
 
                 return error DriverErr.CompilationFailed;
@@ -135,7 +144,7 @@ where
         }
 
         var diagnostics = Vec<luna_base.CompilerDiag>.new();
-        let encoded = luna_verify.checked_contract_data<fc>(unit.ref.body.body)# {
+        let encoded = luna_verify.checked_contract_data<fc>(unit.ref.body)# {
             emit_diag(d) => frontend.record(diagnostics.ref, d),
         }
 
@@ -152,18 +161,17 @@ where
         if not owner.modifiers.is_spec {
             -- Keep public scalar calls intact in a separate recipe. The
             -- ordinary pass above is authoritative for checks and effects.
-            let body = unit.ref.body.body;
-            var abstract_unit = UnitElab.new(id);
-            var symbolic: ?*BodyIr = null;
+            let body = unit.ref.body;
+            var abstract_unit: ?luna_elab.CheckedContract = null;
             if not methods.is_empty() and body.contracts.outcomes_exprs.*.len() == 1u32 {
-                let replay = luna_elab
-                    .elaborate_contract(pt, input, abstract_unit.ref, .abstract_scalars = true)# {
+                let replay = luna_elab.elaborate_contract(pt, source.*, id, .abstract_scalars = true)# {
                     emit_diag(_) => {},
                 }
-                if replay matches _! {
-                    symbolic = abstract_unit.ref.body.body;
+                if replay is ready! do {
+                    abstract_unit = ready;
                 }
             }
+            let symbolic: ?*BodyIr = if abstract_unit.ref is checked? do { checked.body } else { null }
             conditions = luna_verify.conditional_effects(fc, body, methods.as_slice(), symbolic)! {
                 _ => return error DriverErr.CompilationFailed,
             }
@@ -186,12 +194,12 @@ where
     -- from declaration evidence only, before assembling the call graph.
     if not declared and not owner.modifiers.is_spec and luna_verify.boundary(fc, id) {
         if owner.lexical_parent is local? do {
-            let parent = input.relocate(local).ok_or(DriverErr.CompilationFailed)!;
-            let enclosing = input.owner(parent).ok_or(DriverErr.CompilationFailed)!;
+            let parent = source.*.relocate(local).ok_or(DriverErr.CompilationFailed)!;
+            let enclosing = source.*.owner(parent).ok_or(DriverErr.CompilationFailed)!;
             if enclosing.item_tag matches .impl_def or .impl_trait_def {
-                var facts = luna_elab.body_assumptions<fc>(input, id)! {
+                var facts = luna_elab.body_assumptions<fc>(source.*, id)! {
                     err => {
-                        fc.report(err.diagnostic(input.span(owner.node)));
+                        fc.report(err.diagnostic(source.*.span(owner.node)));
                         return error DriverErr.CompilationFailed;
                     },
                 }
@@ -204,16 +212,14 @@ where
 
     if owner.modifiers.is_spec or owner.lexical_parent.is_some() {
         let paths = if owner.modifiers.is_spec {
-            luna_elab.transparent_view_roots(pt, input, id)
+            luna_elab.transparent_view_roots(pt, source.*, id)
         } else {
-            luna_elab.inherited_view_roots(pt, input, id)
+            luna_elab.inherited_view_roots(pt, source.*, id)
         }
 
         if owner.modifiers.is_spec and paths.is_empty() {
-            var unit = UnitElab.new(id);
-            if luna_elab.view_decision(pt, input, unit.ref) is root? do {
-                let decision = luna_verify
-                    .append_view_decision(fc.pool, unit.ref.body.body, root, words.ref)! {
+            if luna_elab.view_decision(pt, source.*, id) is (unit, root)? do {
+                let decision = luna_verify.append_view_decision(fc.pool, unit.ref, root, words.ref)! {
                     _ => return error DriverErr.CompilationFailed,
                 }
                 if decision is recipes? do {
@@ -221,12 +227,11 @@ where
                     forwarding = recipes;
                 }
             } else {
-                var eff_unit = UnitElab.new(id);
-                if luna_elab.effect_decision(pt, input, eff_unit.ref) is eff_root? do {
-                    let _ = luna_verify
-                        .append_effect_decision(fc, eff_unit.ref.body.body, eff_root, words.ref)! {
+                if luna_elab.effect_decision(pt, source.*, id) is (eff_unit, eff_root)? do {
+                    let effects = luna_verify.effect_decision_words(fc, eff_unit.ref, eff_root)! {
                         _ => return error DriverErr.CompilationFailed,
                     }
+                    words.append(effects.ref);
                 }
             }
         }
@@ -240,7 +245,7 @@ where
             }
         }
         if forwarding.is_empty() {
-            let alloc_only = is_unranged_refcell(input, id);
+            let alloc_only = is_unranged_refcell(source.*, id);
             for i in 0usize..paths.len() {
                 luna_verify
                     .append_view_root(
@@ -255,9 +260,9 @@ where
         }
     }
 
-    let direct = luna_elab.direct_view_root(pt, input, id);
+    let direct = luna_elab.direct_view_root(pt, source.*, id);
     var bound_views = Vec<u32>.new();
-    let bound = applied_bound(pt, input, id, bound_views.ref)!;
+    let bound = applied_bound(pt, source.*, id, bound_views.ref)!;
     if
         pending_spec
             or not bound.is_empty()
@@ -321,6 +326,7 @@ fn check_exit(
     pt: *PerThread<fc>,
     input: UnitInput,
     decl: DeclId,
+    defer_missing: bool,
 ) -> !DriverErr ?Vec<u32> where quote fc: *Fcu {
     let _ = providers.ensure_fn_body(pt, input, decl)! {
         _ => return error DriverErr.CompilationFailed,
@@ -330,32 +336,54 @@ fn check_exit(
     -- inner receiver methods too, as a local wrapper can expand to a
     -- call on an imported component.
     var methods = Vec<DeclId>.new();
-    var expanded = UnitElab.new(decl);
-    let local = luna_elab.elaborate_contract(pt, input, expanded.ref, .scalar_specs = methods.ref)# {
-        emit_diag(_) => {},
+    var reported = false;
+    let local = luna_elab.elaborate_contract(pt, input, decl, .scalar_specs = methods.ref)# {
+        emit_diag(d) => {
+            reported = reported or d.severity == .error_sev;
+            fc.report(d);
+        },
     }
-    local! {
-        _ => return null,
+    var expanded = local! {
+        err => {
+            if not reported {
+                fc.report(err.diagnostic(input.span(input.owner(decl).unwrap().node)));
+            }
+            return error DriverErr.CompilationFailed;
+        },
     }
-    var abstract_unit = UnitElab.new(decl);
     let replay = luna_elab
         .elaborate_contract(
             pt,
             input,
-            abstract_unit.ref,
+            decl,
             .abstract_scalars = true,
             .scalar_specs = methods.ref,
         )# {
-        emit_diag(_) => {},
+        emit_diag(d) => {
+            reported = reported or d.severity == .error_sev;
+            fc.report(d);
+        },
     }
-    replay! {
-        _ => return null,
+    var abstract_unit = replay! {
+        err => {
+            if not reported {
+                fc.report(err.diagnostic(input.span(input.owner(decl).unwrap().node)));
+            }
+            return error DriverErr.CompilationFailed;
+        },
     }
     var diagnostics = Vec<luna_base.CompilerDiag>.new();
     let checked = do {
         let guard = fc.decls.body(decl).ok_or(DriverErr.CompilationFailed)!;
         luna_verify
-            .prove_exit(fc, guard.ref.view(), abstract_unit.ref.body.body, methods.as_slice(), input.hir)# {
+            .prove_exit(
+                fc,
+                guard.ref.view(),
+                abstract_unit.ref.body,
+                methods.as_slice(),
+                input.hir,
+                .defer_missing = defer_missing,
+            )# {
             emit_diag(d) => frontend.record(diagnostics.ref, d),
         }
     }
@@ -373,24 +401,33 @@ fn certify_exits(
     pt: *PerThread<fc>,
     inputs: Slice<UnitInput>,
     pending: *Vec<Pending>,
-) -> !DriverErr void where quote fc: *Fcu {
-    for _ in 0usize..32usize {
+) -> !DriverErr void
+where
+    quote fc: *Fcu,
+    requires separated(fc.decls.proven_exit_buffer(), inputs),
+{
+    -- Each productive pass removes at least one job. At a fixed point
+    -- force a diagnostic on the unresolved obligation, including cycles.
+    var defer_missing = true;
+    while not pending.is_empty() {
         let n = pending.len();
-        return while n == 0usize;
         var keep = 0usize;
         for i in 0usize..n {
             let job = pending.get(i).unwrap();
-            let proof = check_exit(pt, inputs[job.source].*, job.decl)!;
+            let proof = check_exit(pt, inputs[job.source].*, job.decl, defer_missing)!;
             if proof is words? do {
+                -- Not every proof exports a reusable scalar observation.
+                continue while words.is_empty();
                 return error DriverErr.CompilationFailed while not fc
                     .decls
                     .set_proven_exit(job.decl, words.as_slice());
             } else {
+                return error DriverErr.CompilationFailed while not defer_missing;
                 pending.set(keep, job);
                 keep += 1usize;
             }
         }
-        return while keep == n;
+        defer_missing = keep != n;
         pending.truncate(keep);
     }
 }
@@ -400,27 +437,58 @@ struct AssumptionsSlot {
     diag: ?luna_base.CompilerDiag = null,
 }
 
+-- Both payloads own their storage and only contain declaration/term
+-- identities. No worker state or FCU reference is stored in a result.
+unsafe impl Send for AssumptionsSlot {}
+
+-- Each job owns a share of the result buffer until publication. Compute
+-- outside the lock and commit only the assigned slot, in batch order.
+struct AssumptionsResults {
+    slots: Arc<Mutex<Vec<AssumptionsSlot>>>,
+}
+
+impl AssumptionsResults {
+    fn new(count: usize) -> Self {
+        var batch = Vec<AssumptionsSlot>.with_capacity(count);
+        for _ in 0usize..count {
+            batch.push(AssumptionsSlot {});
+        }
+        Self { slots: Arc<Mutex<Vec<AssumptionsSlot>>>.new(Mutex<Vec<AssumptionsSlot>>.new(batch)) }
+    }
+
+    fn share(*self) -> Self = Self { slots: Arc<Mutex<Vec<AssumptionsSlot>>>.as(Clone).clone(self.slots) }
+
+    fn publish(*self, index: usize, slot: AssumptionsSlot) {
+        let cell = self.slots.as_ref();
+        let guard = cell.lock();
+        guard.as_ptr().set(index, slot);
+    }
+}
+
 struct AssumptionsTask {
     fc: *Fcu,
     input: UnitInput,
     decl: DeclId,
-    slot: *AssumptionsSlot,
+    results: AssumptionsResults,
+    index: usize,
 }
 
 unsafe impl std.sync.Send for AssumptionsTask {}
 
 impl AssumptionsTask {
     fn run(self, _worker: usize) {
-        let AssumptionsTask { fc, input, decl, slot } = self;
+        let AssumptionsTask { fc, input, decl, results, index } = self;
         let facts = luna_elab.body_assumptions<fc>(input, decl)! {
             err => {
                 if input.owner(decl) is row? do {
-                    slot.diag.* = err.diagnostic(input.span(row.node));
+                    results
+                        .ref
+                        .publish(index, AssumptionsSlot { diag: err.diagnostic(input.span(row.node)) });
                 }
                 return;
             },
         }
-        slot.facts.* = facts;
+        results.ref.publish(index, AssumptionsSlot { facts: facts });
     }
 }
 
@@ -443,17 +511,21 @@ fn certify(
         let _ = providers.ensure_fn_body(pt, inputs[job.source].*, job.decl)!;
     }
     if private_group and batch.len() > 1usize and pool.is_some() {
-        var slots = Vec<AssumptionsSlot>.with_capacity(batch.len());
-        for _ in 0usize..batch.len() {
-            slots.push(AssumptionsSlot {});
-        }
-        return error QueryErr.Failed while not jobs.assumptions_wave(pool, cancel, fc, inputs, batch, slots.as_slice());
+        let results = AssumptionsResults.new(batch.len());
+        return error QueryErr.Failed while not jobs
+            .assumptions_wave(pool.unwrap(), cancel, fc, inputs, batch, results.share());
+        -- A successful join retires every worker's share. Consume the
+        -- buffer before delivering diagnostics, outside any mutex guard.
+        let cell? = results.slots.into_inner() else { return error QueryErr.Failed; }
+        var slots = cell.into_inner();
+        slots.reverse();
         for i in 0usize..batch.len() {
-            if slots[i].diag.take() is d? do {
+            let slot = slots.pop().unwrap();
+            if slot.diag is d? do {
                 emit_diag(d)#;
                 return error QueryErr.Failed;
             }
-            let facts? = slots[i].facts.take() else { return error QueryErr.Failed; }
+            let facts? = slot.facts else { return error QueryErr.Failed; }
             scopes.push(facts);
             hirs.push(inputs[batch[i].source.*].*.hir);
         }
@@ -569,8 +641,8 @@ fn publish(
 ) -> !DriverErr void where quote fc: *Fcu {
     let first = batch[0usize].decl.*;
     let leader = AnalUnit.of(.fn_verify, first.raw_u32());
-    let _ = pt
-        .ensure_unit(leader, |worker, key| provide(worker, inputs, batch, private_group, checks, pool, cancel, capture))! {
+    let _ = pt.ensure_unit(leader, |worker, key|
+        provide(worker, inputs, batch, private_group, checks, pool, cancel, capture))! {
         _ => return error DriverErr.CompilationFailed,
     }
 
@@ -594,7 +666,9 @@ fn publish(
         for i in 0usize..batch.len() {
             let id = batch[i].decl.*;
             continue while fc.decls.metadata(id).unwrap().transparent;
-            if replay is plan? do { plan.observe(fc, id); }
+            if replay is plan? do {
+                plan.observe(fc, id);
+            }
             return error DriverErr.CompilationFailed while not fc.decls.discard_body(id);
         }
     }
@@ -828,8 +902,9 @@ fn check_private_deps(workers: u16) {
     let hir = lowering.lower(tree.ref, resolved.ref, fc.ref.strings, package, module, diagnostics.ref);
     std.panic.assert(diagnostics.is_empty());
     let input = UnitInput.new(hir.ref, luna_elab.ingest_file(fc.ref, hir.ref)).unwrap();
-    let inputs = [input];
-    jobs.analyze(fc.ref, inputs.as_slice(), workers, 1_000_000u64, false).unwrap();
+    var inputs = Vec<UnitInput>.new();
+    inputs.push(input);
+    jobs.analyze(fc.ref, inputs.ref, workers, 1_000_000u64, false).unwrap();
     let leader = AnalUnit.of(.fn_verify, input.decl(0usize).unwrap().raw_u32());
     let member = input.decl(1usize).unwrap();
     let edges = fc.ref.deps.dependencies(leader);
@@ -838,7 +913,9 @@ fn check_private_deps(workers: u16) {
         let body = luna_fcu.Dependee.of(AnalUnit.of(.fn_body, id.raw_u32()));
         var found = false;
         for j in 0usize..edges.len() {
-            if edges.get(j).unwrap().dependee == body { found = true; }
+            if edges.get(j).unwrap().dependee == body {
+                found = true;
+            }
         }
         std.panic.assert(found);
     }

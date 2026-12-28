@@ -1,0 +1,30 @@
+use std.prelude.*;
+use std.mem.{Allocator, ArenaAllocator, DefaultAllocator};
+
+struct Settings { skip: bool = false }
+
+struct Record
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    name: String<.A = A, .allocator = allocator>,
+}
+
+impl Record<.A = Storage, .allocator = storage>
+where Storage :- Allocator, quote storage: lift *Storage
+{
+    fn first_skipped() -> bool {
+        const fields = Self.fields(.include_private = true);
+        const field = fields[0];
+        const settings = field.attrs().decode_attrs(Settings);
+        settings.skip
+    }
+}
+
+test independent_metadata {
+    var arena = ArenaAllocator.new();
+    let skip = Record<.A = ArenaAllocator, .allocator = arena.ref>.first_skipped();
+    std.panic.assert(not skip);
+}

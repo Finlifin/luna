@@ -82,7 +82,8 @@ impl:data Writer {
                 let val = self.visit(child)!;
                 var index = i;
                 if mapping.len() != 0u32 {
-                    return error LlvmBackendErr.VerificationFailed while mapping.len_usize() != fields.len();
+                    return error LlvmBackendErr.VerificationFailed while mapping.len_usize()
+                        != fields.len();
                     index =
                         self
                             .frame
@@ -146,10 +147,10 @@ impl:data Writer {
         if k.is_bytes() {
             let slot = self.ir.zero_bytes_slot(k);
             let total = k.byte_size(self.frame.module.*.bits());
-            let tag_bytes = layout.align.as(u64).min(4u64).min(total);
+            let tag_bytes = layout.tagged_payload_offset().as(u64).min(4u64).min(total);
             let tag_ty = LlvmTypeKind.integer(tag_bytes.as(u32) * 8u32);
             self.ir.put_at_byte(slot.ptr, total, self.ir.number(tag_ty, code.as(u64)), 0u64)!;
-            var byte_off = layout.align.as(u64);
+            var byte_off = layout.tagged_payload_offset().as(u64);
             for i in 0usize..c.fields.len() {
                 let child = self.frame.unit.*.input(c.fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let val = self.visit(child)!;
@@ -162,7 +163,7 @@ impl:data Writer {
             return self.ir.slot_value(slot);
         }
         var result = self.ir.number(k, code.as(u64));
-        var offset = layout.align * 8u32;
+        var offset = layout.tagged_payload_offset() * 8u32;
         for i in 0usize..c.fields.len() {
             let child = self.frame.unit.*.input(c.fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let val = self.visit(child)!;
@@ -185,23 +186,24 @@ impl:data Writer {
                     .ok_or(LlvmBackendErr.VerificationFailed)!;
             if p.variant is variant? do {
                 let m = self.frame.module.*;
-                if m.nominal(stored) is decl? do {
-                    -- Captures are values, not separately addressable fields.
-                    return error LlvmBackendErr.UnsupportedIirOp while decl.encoding.is_some();
-                }
+                let decl = m.nominal(stored).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let payload = self.frame.member(stored, variant.as(usize))!;
-                let layout = m.layout(stored)!;
-                let byte_off = if m.pool.*.tag_of(payload) == RawTermTag.record {
-                    let b? = self.frame.field_byte_offset(payload, p.index.as(usize))! else {
-                        return error LlvmBackendErr.UnsupportedIirOp;
-                    }
-                    b
+                let byte_off = if decl.encoding is repr? do {
+                    self.encoded_field_offset(repr, variant, payload, p.index.as(usize))!
                 } else {
-                    0u64
+                    let start = m.layout(stored)!.tagged_payload_offset().as(u64);
+                    if m.pool.*.tag_of(payload) == RawTermTag.record {
+                        let b? = self.frame.field_byte_offset(payload, p.index.as(usize))! else {
+                            return error LlvmBackendErr.UnsupportedIirOp;
+                        }
+                        start + b
+                    } else {
+                        start
+                    }
                 }
                 let tag = self.variant_tag_at(value, stored)!;
                 let valid = self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), variant.as(u64)));
-                let addr = emit_fn.pointer(self.ir.at_offset_u64(addr_of(value), layout.align.as(u64) + byte_off));
+                let addr = emit_fn.pointer(self.ir.at_offset_u64(addr_of(value), byte_off));
                 return self.ir.choose(valid, addr, self.ir.number(.pointer, 0u64));
             }
             if self.frame.field_byte_offset(stored, p.index.as(usize))! is byte_off? do {
@@ -249,7 +251,14 @@ impl:data Writer {
             while at < s.path.end_usize() {
                 let where_index = at + (mode == 0u32).select(1usize, 0usize);
                 let index =
-                    unit.extra_slice().get(where_index).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+                    self
+                        .frame
+                        .unit
+                        .*
+                        .extra_slice()
+                        .get(where_index)
+                        .ok_or(LlvmBackendErr.VerificationFailed)!
+                        .as(usize);
                 if all_bytes {
                     if self.frame.field_byte_offset(base, index)! is b? do {
                         byte_off += b;
@@ -282,7 +291,14 @@ impl:data Writer {
         while at < s.path.end_usize() {
             let where_index = at + (mode == 0u32).select(1usize, 0usize);
             let index =
-                unit.extra_slice().get(where_index).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+                self
+                    .frame
+                    .unit
+                    .*
+                    .extra_slice()
+                    .get(where_index)
+                    .ok_or(LlvmBackendErr.VerificationFailed)!
+                    .as(usize);
             offset += self.frame.field_offset(base, index)!;
             at += if mode == 0u32 { 2usize } else { 1usize }
             if at < s.path.end_usize() {
@@ -334,7 +350,7 @@ fn execute(pool: *SemanticPool, unit: IirUnit, expected: i32, .info: ?*luna_iir.
     var cfg = tests.config(0u8, .native_object);
     cfg.info = info;
     cfg.include_runtime = unit.behavior.has_capturing_effect;
-    let plan = tests.single_unit_plan(unit, cfg, pool);
+    let plan = luna_iir.CguPlan.single(unit, cfg, pool);
     for i in 0u8..2u8 {
         cfg.opt_level = 2u8 * i;
         let obj = backend.compile_cgu(plan.groups[0usize], pool, cfg.ref).unwrap();

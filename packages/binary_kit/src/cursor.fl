@@ -131,6 +131,7 @@ impl Cursor {
 
 impl ByteWriter for Cursor {
     assoc Err: Type = BinaryErr;
+    spec fn sink_effect(*self) -> MemoryEffect = modify(self, self.*'cell) and system();
 
     fn write_byte(*self, byte: u8) -> !BinaryErr void = self.put(1usize, byte.as(u64));
 }

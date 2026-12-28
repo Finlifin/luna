@@ -150,14 +150,12 @@ impl:scan Cursor {
                         DefaultAllocator.default>(
                         diag.try_add_label(span, "missing closing delimiter", .is_primary = true),
                     );
-                    deliver_alloc<
-                        DefaultAllocator.default>(
+                    deliver_alloc<DefaultAllocator.default>(
                         diag.try_add_label(DiagSpan.new(file, begin, width), "opened here"),
                     );
 
                     let insertion = DiagSpan.new(file, span.end(), 0u32);
-                    deliver_alloc<
-                        DefaultAllocator.default>(
+                    deliver_alloc<DefaultAllocator.default>(
                         diag
                             .try_add_suggestion(
                                 insertion,

@@ -18,14 +18,13 @@ test unresolved_requirements_preserve_the_reason_over_a_blanket {
     let partial = id(11u32);
     let partial_impl = id(12u32);
     let rigid = p.alloc_term(RawTermTag.rigid_type, 1u32);
-    let rules =
-        [
-            ImplRequirement.equal(TermId.ty_memory_view, TermId.ty_memory_view),
-            ImplRequirement.satisfies(target, ambiguous),
-            ImplRequirement.satisfies(target, partial),
-            ImplRequirement.equal(rigid, target),
-            ImplRequirement.satisfies(TermId.ty_memory_effect, partial),
-        ];
+    let rules = [
+        ImplRequirement.equal(TermId.ty_memory_view, TermId.ty_memory_view),
+        ImplRequirement.satisfies(target, ambiguous),
+        ImplRequirement.satisfies(target, partial),
+        ImplRequirement.equal(rigid, target),
+        ImplRequirement.satisfies(TermId.ty_memory_effect, partial),
+    ];
     var index = ImplIndexBuilder.new();
     for i in 0usize..rules.as_slice().len() {
         let iface = id(20u32 + i.as(u32));
@@ -96,14 +95,13 @@ test unresolved_requirements_preserve_the_reason_over_a_blanket {
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
     let empty = Vec<TypeRef>.new();
-    let expected =
-        [
-            SelectOutcome.unresolved_requirement(.unsupported_fragment),
-            SelectOutcome.ambiguous { candidate_count: 2u16 },
-            SelectOutcome.missing_phase { impl_decl: partial_impl, expected: .runtime_phase },
-            SelectOutcome.unresolved_requirement(.unprovable),
-            SelectOutcome.unresolved_requirement(.unsupported_fragment),
-        ];
+    let expected = [
+        SelectOutcome.unresolved_requirement(.unsupported_fragment),
+        SelectOutcome.ambiguous { candidate_count: 2u16 },
+        SelectOutcome.missing_phase { impl_decl: partial_impl, expected: .runtime_phase },
+        SelectOutcome.unresolved_requirement(.unprovable),
+        SelectOutcome.unresolved_requirement(.unsupported_fragment),
+    ];
     for i in 0usize..expected.as_slice().len() {
         let iface = id(20u32 + i.as(u32));
         let result =
@@ -426,13 +424,12 @@ test later_obligations_share_the_budget_spent_on_earlier_proofs {
     let p = unit.ref.pool;
     let iface = id(42u32);
     let target = TermId.ty_i32;
-    let clauses =
-        [
-            ImplRequirement.equal(TermId.ty_u8, TermId.ty_u8),
-            ImplRequirement.equal(TermId.ty_i32, TermId.ty_i32),
-            ImplRequirement.equal(TermId.ty_bool, TermId.ty_bool),
-            ImplRequirement.equal(TermId.ty_u32, TermId.ty_u32),
-        ];
+    let clauses = [
+        ImplRequirement.equal(TermId.ty_u8, TermId.ty_u8),
+        ImplRequirement.equal(TermId.ty_i32, TermId.ty_i32),
+        ImplRequirement.equal(TermId.ty_bool, TermId.ty_bool),
+        ImplRequirement.equal(TermId.ty_u32, TermId.ty_u32),
+    ];
     var index = ImplIndexBuilder.new();
     let reqs = index.requirements(clauses.as_slice());
     std
@@ -945,8 +942,7 @@ test error_qualified_fn_pointer_classifies_copy_and_clone_without_allowing_clone
                 [
                     ImplRequirement.satisfies(bound_t, copy_trait),
                     ImplRequirement.satisfies(bound_e, copy_trait),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let req_clone =
         index
@@ -954,8 +950,7 @@ test error_qualified_fn_pointer_classifies_copy_and_clone_without_allowing_clone
                 [
                     ImplRequirement.satisfies(bound_t, clone_trait),
                     ImplRequirement.satisfies(bound_e, clone_trait),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let err_nom = p.alloc_term(RawTermTag.nominal_nullary, err_ty.raw_u32());
     std.panic.assert(unit.ref.decls.set_fields(err_ty, Slice<TermId>.empty()));

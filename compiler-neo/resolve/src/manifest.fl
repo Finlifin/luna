@@ -185,7 +185,9 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     var doc = evaluate(source, manifest_path, .issue = issue)!;
-    let decoder = Decoder<A, allocator> { doc: doc.ref, root: parent(manifest_path), inputs: inputs, vfs: vfs }
+    let decoder = Decoder<
+        A,
+        allocator> { doc: doc.ref, root: parent(manifest_path), inputs: inputs, vfs: vfs }
     deliver_domain_alloc<allocator>(ManifestErr, decoder.package())
 }
 
@@ -209,6 +211,28 @@ spec fn cycle_path_view(path: ?*String) -> MemoryView {
         report? => union_view(report.buffer(), report.live_view()),
         null => empty_view(),
     }
+}
+
+fn registered_input(graph: *Graph, input_path: str, standalone: bool) -> !ManifestErr ?usize {
+    -- An explicitly selected sysroot entry keeps its registered package
+    -- identity. A sibling named lib.fl outside that root remains ordinary.
+    var registered: ?usize = null;
+    if graph.sysroot_count.* != 0usize and input_path != "<eval>" and not input_path.is_empty() {
+        let full = paths.canonical(input_path, .vfs = graph.vfs.*, .inputs = graph.inputs.*)! {
+            -- A standalone file can be supplied later by the editor.
+            .IoFailed if standalone => String.new(),
+            e => return error e,
+        }
+        for i in 0usize..graph.sysroot_count.* {
+            let node = graph.nodes[i];
+            let name = if standalone { node.entry.* } else { node.root.* }
+            if graph.text(name) == full.as_str() {
+                registered = i;
+                break;
+            }
+        }
+    }
+    registered
 }
 
 -- The optional cycle path contains the closed walk, including its repeated origin.
@@ -241,29 +265,14 @@ where
     graph.vfs = vfs;
     graph.inputs = inputs;
     graph.issue = issue;
-    if issue is out? do { out.* = ManifestIssue {} }
+    if issue is out? do {
+        out.* = ManifestIssue {}
+    }
     return error ManifestErr.ParseFailed while manifest_only and (standalone or sysroot.is_some());
     if sysroot is path? do {
         graph.load_sysroot(path)!;
     }
-    -- An explicitly selected sysroot entry keeps its registered package
-    -- identity. A sibling named lib.fl outside that root remains ordinary.
-    var registered: ?usize = null;
-    if graph.sysroot_count != 0usize and input_path != "<eval>" and not input_path.is_empty() {
-        let full = paths.canonical(input_path, .vfs = vfs, .inputs = inputs)! {
-            -- A standalone file can be supplied later by the editor.
-            .IoFailed if standalone => String.new(),
-            e => return error e,
-        }
-        for i in 0usize..graph.sysroot_count {
-            let node = graph.ref.nodes[i];
-            let name = if standalone { node.entry.* } else { node.root.* }
-            if graph.ref.text(name) == full.as_str() {
-                registered = i;
-                break;
-            }
-        }
-    }
+    let registered = registered_input(graph.ref, input_path, standalone)!;
     let primary = if registered is index? do {
         return error ManifestErr.MissingMember while member.is_some() or workspace_all;
         index

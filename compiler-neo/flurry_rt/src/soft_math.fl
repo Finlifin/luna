@@ -43,14 +43,14 @@ const THREE_PIO4: f64 = 2.356194490192344836998f64;
 const INV_PIO2: f64 = 0.636619772367581382433f64;
 
 -- 3-part exact Cody-Waite split of pi/2 (each part has >= 20 trailing zero bits)
-const CW_PIO2_1: f64 = 1.57079632673412561417f64;      -- 0x3FF921FB54400000
-const CW_PIO2_2: f64 = 6.07710050650619224932e-11f64;  -- 0x3DD0B4611A600000
-const CW_PIO2_3: f64 = 2.02226624879595063154e-21f64;  -- 0x3BA3198A2E037073
+const CW_PIO2_1: f64 = 1.57079632673412561417f64;     -- 0x3FF921FB54400000
+const CW_PIO2_2: f64 = 6.07710050650619224932e-11f64; -- 0x3DD0B4611A600000
+const CW_PIO2_3: f64 = 2.02226624879595063154e-21f64; -- 0x3BA3198A2E037073
 
-const LN2_HI: f64 = 0.693147180369123816490f64;        -- 0x3FE62E42FEE00000 (33 exact bits)
-const LN2_LO: f64 = 1.90821492927058770002e-10f64;     -- 0x3DEA39EF35793C76
-const LN2_FULL: f64 = 0.693147180559945309417f64;      -- 0x3FE62E42FEFA39EF
-const LOG10_2: f64 = 0.301029995663981195214f64;       -- log10(2)
+const LN2_HI: f64 = 0.693147180369123816490f64;    -- 0x3FE62E42FEE00000 (33 exact bits)
+const LN2_LO: f64 = 1.90821492927058770002e-10f64; -- 0x3DEA39EF35793C76
+const LN2_FULL: f64 = 0.693147180559945309417f64;  -- 0x3FE62E42FEFA39EF
+const LOG10_2: f64 = 0.301029995663981195214f64;   -- log10(2)
 const INV_LN2: f64 = 1.44269504088896340736f64;
 const INV_LN2_HI: f64 = 1.44269504072144627571f64;     -- 0x3FF7154765200000 (33 exact bits)
 const INV_LN2_LO: f64 = 1.67517131648865118353e-10f64; -- 0x3DE705FC2EFA2000
@@ -59,14 +59,13 @@ const INV_LN10_LO: f64 = 2.50829467116452752298e-11f64;
 
 const SQRT2: f64 = 1.414213562373095145475f64;
 const HALF_SQRT2: f64 = 0.707106781186547572737f64;
-const TAN_PIO8: f64 = 0.414213562373095048802f64;      -- sqrt(2) - 1
-const TAN_3PIO8: f64 = 2.414213562373095048802f64;     -- sqrt(2) + 1
-const TWO_POW_54: f64 = 18014398509481984.0f64;        -- 2^54
+const TAN_PIO8: f64 = 0.414213562373095048802f64;  -- sqrt(2) - 1
+const TAN_3PIO8: f64 = 2.414213562373095048802f64; -- sqrt(2) + 1
+const TWO_POW_54: f64 = 18014398509481984.0f64;    -- 2^54
 const TWO_POW_N54: f64 = 5.55111512312578270212e-17f64; -- 2^-54
-const TWO_POW_27_PLUS_1: f64 = 134217729.0f64;         -- 2^27 + 1 (Veltkamp split)
+const TWO_POW_27_PLUS_1: f64 = 134217729.0f64;          -- 2^27 + 1 (Veltkamp split)
 
 -- ── Low-level IEEE-754 Bit Helpers ───────────────────────────────────────────
-
 pure fn f64_bits(x: f64) -> u64 = x'bitvec.as(u64);
 
 pure fn f64_from_bits(b: u64) -> f64 = b'bitvec.as(f64);
@@ -181,7 +180,6 @@ pure fn two_prod_norm_f64(a: f64, b: f64) -> Tuple<f64, f64> {
 }
 
 -- ── Rounding: `trunc`, `floor`, `ceil`, `round` ──────────────────────────────
-
 pub pure fn flurry_f64_trunc(x: f64) -> f64 {
     let b = f64_bits(x);
     let exp_raw = builtin.math.bit_and(builtin.math.wrapping_shr(b, 52u32), 0x7FFu64).as(i32);
@@ -271,7 +269,6 @@ pub pure fn flurry_f32_round(x: f32) -> f32 {
 }
 
 -- ── Square Root & Cube Root: `sqrt`, `cbrt` ──────────────────────────────────
-
 pub pure fn flurry_f64_sqrt(x: f64) -> f64 {
     return f64_qnan() while f64_is_nan(x);
     return x while f64_is_zero(x);
@@ -342,7 +339,6 @@ pub pure fn flurry_f32_cbrt(x: f32) -> f32 {
 }
 
 -- ── Fused Multiply-Add, Hypot, Fmod: `fma`, `hypot`, `fmod` ──────────────────
-
 pub pure fn flurry_f64_fma(a: f64, b: f64, c: f64) -> f64 {
     return f64_qnan() while f64_is_nan(a) or f64_is_nan(b) or f64_is_nan(c);
     let a_inf = f64_is_inf(a);
@@ -399,9 +395,14 @@ pub pure fn flurry_f64_fma(a: f64, b: f64, c: f64) -> f64 {
         rem
     } else if rem != 0.0f64 and r_hi + rem == r_hi {
         let r_b = f64_bits(r_hi);
-        let same_sign = builtin.math.bit_and(r_b, F64_SIGN_MASK)
-            == builtin.math.bit_and(f64_bits(rem), F64_SIGN_MASK);
-        if builtin.math.bit_and(r_b, 1u64) == 0u64 and r_lo != 0.0f64 and t_lo != 0.0f64 and r_lo + t_lo != r_lo {
+        let same_sign =
+            builtin.math.bit_and(r_b, F64_SIGN_MASK) == builtin.math.bit_and(f64_bits(rem), F64_SIGN_MASK);
+        if
+            builtin.math.bit_and(r_b, 1u64) == 0u64
+                and r_lo != 0.0f64
+                and t_lo != 0.0f64
+                and r_lo + t_lo != r_lo
+        {
             if same_sign { f64_from_bits(r_b +% 1u64) } else { f64_from_bits(r_b -% 1u64) }
         } else {
             r_hi
@@ -426,8 +427,8 @@ pub pure fn flurry_f32_fma(a: f32, b: f32, c: f32) -> f32 {
     -- Round-to-odd in f64 avoids double rounding when narrowing to f32
     let sb = f64_bits(s);
     if builtin.math.bit_and(sb, 0x1FFF_FFFFu64) == 0x1000_0000u64 {
-        let same_sign = builtin.math.bit_and(sb, F64_SIGN_MASK)
-            == builtin.math.bit_and(f64_bits(err), F64_SIGN_MASK);
+        let same_sign =
+            builtin.math.bit_and(sb, F64_SIGN_MASK) == builtin.math.bit_and(f64_bits(err), F64_SIGN_MASK);
         let adjusted = if same_sign { sb +% 1u64 } else { sb -% 1u64 }
         return f64_from_bits(adjusted).as(f32);
     }
@@ -816,14 +817,22 @@ pub pure fn flurry_f64_pow(x: f64, y: f64) -> f64 {
         if x_zero {
             let neg_out = x_neg and y_is_odd;
             if y < 0.0f64 {
-                return if neg_out { f64_from_bits(F64_NEG_INF_BITS) } else { f64_from_bits(F64_POS_INF_BITS) }
+                return if neg_out {
+                    f64_from_bits(F64_NEG_INF_BITS)
+                } else {
+                    f64_from_bits(F64_POS_INF_BITS)
+                }
             }
             return if neg_out { -0.0f64 } else { 0.0f64 }
         }
         if x_inf {
             let neg_out = x_neg and y_is_odd;
             if y > 0.0f64 {
-                return if neg_out { f64_from_bits(F64_NEG_INF_BITS) } else { f64_from_bits(F64_POS_INF_BITS) }
+                return if neg_out {
+                    f64_from_bits(F64_NEG_INF_BITS)
+                } else {
+                    f64_from_bits(F64_POS_INF_BITS)
+                }
             }
             return if neg_out { -0.0f64 } else { 0.0f64 }
         }
@@ -1123,11 +1132,7 @@ pub pure fn flurry_f64_atan2(y: f64, x: f64) -> f64 {
         ediff < -60i32 => 0.0f64,
         else => flurry_f64_atan(ay / ax),
     }
-    if x_neg {
-        f64_copysign((PI_HI - r) + PI_LO, y)
-    } else {
-        f64_copysign(r, y)
-    }
+    if x_neg { f64_copysign((PI_HI - r) + PI_LO, y) } else { f64_copysign(r, y) }
 }
 
 pub pure fn flurry_f32_atan2(y: f32, x: f32) -> f32 {

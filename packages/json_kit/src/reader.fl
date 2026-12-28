@@ -704,7 +704,7 @@ impl JsonRawReader {
     ^inline_always
     pub fn set_position(*self, pos: *u8)
     where
-        outcomes modify(self, pos, .heap) and system(),
+        outcomes modify(self),
     {
         let base = self.base.*;
         self.pos.* = unsafe { base.padding_add(pos.byte_diff(base)) }

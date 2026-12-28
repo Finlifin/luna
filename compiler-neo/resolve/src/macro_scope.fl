@@ -81,7 +81,9 @@ impl MacroScope {
     -- zero net depth between import and call sites. Allocate a frame
     -- only for blocks which introduce a macro binding.
     fn advance(*self, ast: *AstTree<map, file>, limit: usize)
-    where quote map: *SourceMap, quote file: FileId
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
     {
         while self.position.* < limit {
             let token = TokenId.new(self.position.*.as(u32)).unwrap();
@@ -90,7 +92,10 @@ impl MacroScope {
                 self.depth.* += 1usize;
             } else if ast.token_kind(token) == TokenKind.punct_rbrace and self.depth.* > 0usize {
                 self.depth.* -= 1usize;
-                if not self.frames.is_empty() and self.frames[self.frames.len() - 1usize].depth.* > self.depth.* {
+                if
+                    not self.frames.is_empty()
+                        and self.frames[self.frames.len() - 1usize].depth.* > self.depth.*
+                {
                     let _ = self.frames.pop();
                 }
             }
@@ -100,11 +105,15 @@ impl MacroScope {
     fn local_frame(*self) -> usize {
         let n = self.frames.len();
         return n - 1usize while n > 0usize and self.frames[n - 1usize].depth.* == self.depth.*;
-        self.frames.push(Imports {
-            depth: self.depth.*,
-            explicit: OrderedMap<SymId, Tuple<Target, DiagSpan>>.new(),
-            globs: Vec<Tuple<Namespace, DiagSpan>>.new(),
-        });
+        self
+            .frames
+            .push(
+                Imports {
+                    depth: self.depth.*,
+                    explicit: OrderedMap<SymId, Tuple<Target, DiagSpan>>.new(),
+                    globs: Vec<Tuple<Namespace, DiagSpan>>.new(),
+                }
+            );
         n
     }
 

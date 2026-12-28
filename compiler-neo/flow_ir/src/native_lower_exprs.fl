@@ -11,9 +11,9 @@
       from `SemanticPool` (never emitting raw `TermId` indices as integer payloads).
 -}
 use luna_base.{DeclId, ItemRelSpan, SymId}
-use luna_body_ir.LocalIdx;
+use errors.LoweringErr;
 use ids.{FlowRegionId, FlowValId, StateChainId}
-use ops.{FLOW_AGG_PACK_MAGIC, FlowCmpKind, FlowFloatUnOp, FlowIntBinOp, FlowNodeFlags, FlowScalarConvKind, OverflowMode, pack_agg_field_desc}
+use luna_body_ir.LocalIdx;
 use luna_iir.{
     Binary,
     BitSlice,
@@ -40,17 +40,26 @@ use native_lower.{
     is_unsigned_int_term,
     layout_field_byte_offset,
     layout_member_term,
-    sequence_stride,
-    layout_type_align_bytes,
+    layout_tagged_payload_offset,
     map_float_binary_subop,
     map_int_binary_subop,
     map_scalar_cmp_cc,
     nominal_decl_for_term,
+    sequence_stride,
     unsigned_narrow_mask,
     width_hint_for_term,
 }
 use native_lower_wide.wide_integer;
-use errors.LoweringErr;
+use ops.{
+    FLOW_AGG_PACK_MAGIC,
+    FlowCmpKind,
+    FlowFloatUnOp,
+    FlowIntBinOp,
+    FlowNodeFlags,
+    FlowScalarConvKind,
+    OverflowMode,
+    pack_agg_field_desc,
+}
 use std.prelude.*;
 
 fn canonicalize_const_int(term: TermId, raw: u64) -> u64 {
@@ -119,16 +128,18 @@ impl:exprs FlowLowerer {
                         layout_member_term(self.fc.*, self.info.*, target_core, variant_idx.as(usize));
                     let is_rec = p.tag_of(member) == RawTermTag.record;
                     for i in 0usize..count {
-                        let c_raw = p.extra_word(term, 3usize + i).ok_or(LoweringErr.InvalidLowering)!;
+                        let c_raw =
+                            self.fc.*.pool.extra_word(term, 3usize + i).ok_or(LoweringErr.InvalidLowering)!;
                         let c_term = TermId.from_raw(c_raw).ok_or(LoweringErr.InvalidLowering)!;
                         let fcore = if is_rec {
                             layout_member_term(self.fc.*, self.info.*, member, i)
                         } else {
                             member
                         }
-                        let w = bitvec_width_of_term(p, fcore).ok_or(LoweringErr.InvalidLowering)!;
+                        let w =
+                            bitvec_width_of_term(self.fc.*.pool, fcore).ok_or(LoweringErr.InvalidLowering)!;
                         let offset = remaining.ref.consume(w).ok_or(LoweringErr.InvalidLowering)!;
-                        let fty = TypeId.from_term(p, fcore).unwrap_or(self.ty_u64.*);
+                        let fty = TypeId.from_term(self.fc.*.pool, fcore).unwrap_or(self.ty_u64.*);
                         let fv = self.lower_lit_term(rid, c_term, fty, span, origin)!;
                         let vin = [result, fv];
                         let aux = [offset, w];
@@ -155,24 +166,27 @@ impl:exprs FlowLowerer {
         } else {
             target_core
         }
-        let direct_payload = is_enum and p.tag_of(payload_core) != RawTermTag.record;
+        let direct_payload = is_enum and self.fc.*.pool.tag_of(payload_core) != RawTermTag.record;
         var fvals = Vec<FlowValId>.with_capacity(count);
         var ftys = Vec<TypeId>.with_capacity(count);
         for i in 0usize..count {
             let word_idx = if named { i * 2usize + 2usize } else { i + 3usize }
-            let c_raw = p.extra_word(term, word_idx).ok_or(LoweringErr.InvalidLowering)!;
+            let c_raw = self.fc.*.pool.extra_word(term, word_idx).ok_or(LoweringErr.InvalidLowering)!;
             let c_term = TermId.from_raw(c_raw).ok_or(LoweringErr.InvalidLowering)!;
             let fcore = if direct_payload {
                 payload_core
             } else if typed_record {
-                p
+                self
+                    .fc
+                    .*
+                    .pool
                     .extra_word(term, extra_len - count + i)
                     .and_then(|r| TermId.from_raw(r))
                     .unwrap_or(layout_member_term(self.fc.*, self.info.*, payload_core, i))
             } else {
                 layout_member_term(self.fc.*, self.info.*, payload_core, i)
             }
-            let fty = TypeId.from_term(p, fcore).unwrap_or(self.ty_u64.*);
+            let fty = TypeId.from_term(self.fc.*.pool, fcore).unwrap_or(self.ty_u64.*);
             fvals.push(self.lower_lit_term(rid, c_term, fty, span, origin)!);
             ftys.push(fty);
         }
@@ -181,7 +195,7 @@ impl:exprs FlowLowerer {
             return self.packed_make(rid, ty, fvals.ref, ftys.ref, span, origin);
         }
 
-        let agg_sz = flow_value_size_bytes(p, self.layouts.*, target_core);
+        let agg_sz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, target_core);
         let tag_opt: ?u32 = if is_enum { variant_idx } else { null }
         let stride = sequence_stride(self.layouts.*, self.fc.*, self.info.*, target_core)!;
         if agg_sz > 8u32 or self.has_row_field(ftys.as_slice()) {
@@ -208,7 +222,7 @@ impl:exprs FlowLowerer {
                 256u32
             }
             let tag_bytes = discriminant_bytes(domain);
-            let base_pay_off = layout_type_align_bytes(self.layouts.*, target_core);
+            let base_pay_off = layout_tagged_payload_offset(self.layouts.*, target_core);
             let tag_v = self.emit_const_int(rid, self.ty_u64.*, variant_idx.as(u64), span);
             var pack_in = Vec<FlowValId>.with_capacity(1usize + fvals.len());
             var pack_aux = Vec<u32>.with_capacity(3usize + fvals.len());
@@ -223,7 +237,8 @@ impl:exprs FlowLowerer {
                 } else {
                     base_pay_off
                 }
-                let fsz = flow_value_size_bytes(p, self.layouts.*, ftys.get(k).unwrap().term());
+                let fsz =
+                    flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ftys.get(k).unwrap().term());
                 pack_in.push(fvals.get(k).unwrap());
                 pack_aux
                     .push(
@@ -255,7 +270,8 @@ impl:exprs FlowLowerer {
                     let off = layout_field_byte_offset(self.layouts.*, self.fc.*, target_core, k.as(u32));
                     if off > 0i32 { off.as(u32) } else { 0u32 }
                 }
-                let fsz = flow_value_size_bytes(p, self.layouts.*, ftys.get(k).unwrap().term());
+                let fsz =
+                    flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ftys.get(k).unwrap().term());
                 pack_aux
                     .push(
                         pack_agg_field_desc(
@@ -311,7 +327,10 @@ impl:exprs FlowLowerer {
                 let hi = if n >= 2usize { p.extra_word(term, 2usize).unwrap_or(0u32) } else { 0u32 }
                 var raw = (hi'bitvec ++ lo'bitvec).as(u64);
                 let negative = tag == RawTermTag.val_int_big and head >= 0x8000_0000u32;
-                if wide_integer(ty.term()) or (tag == RawTermTag.val_bitvec and head > 64u32 and head <= 128u32) {
+                if
+                    wide_integer(ty.term())
+                        or (tag == RawTermTag.val_bitvec and head > 64u32 and head <= 128u32)
+                {
                     let w2 = p.extra_word(term, 3usize).unwrap_or(0u32);
                     let w3 = p.extra_word(term, 4usize).unwrap_or(0u32);
                     var high = (w3'bitvec ++ w2'bitvec).as(u64);
@@ -363,9 +382,9 @@ impl:exprs FlowLowerer {
                 let payload_w = width_hint_for_term(p, self.layouts.*, child_ty_term);
                 let p_opt: ?FlowValId = if payload_w == 0u32 {
                     null
-                } else if p.extra_word(term, payload_idx) is p_raw? do {
+                } else if self.fc.*.pool.extra_word(term, payload_idx) is p_raw? do {
                     let p_term = TermId.from_raw(p_raw).ok_or(LoweringErr.InvalidLowering)!;
-                    let cty = TypeId.from_term(p, child_ty_term).unwrap_or(self.ty_u64.*);
+                    let cty = TypeId.from_term(self.fc.*.pool, child_ty_term).unwrap_or(self.ty_u64.*);
                     self.lower_lit_term(rid, p_term, cty, span, origin)!
                 } else {
                     null
@@ -445,10 +464,18 @@ impl:exprs FlowLowerer {
             -- The caller initialized this private slot before installing
             -- the handler. Stability stops at the slot, even for pointers.
             let stable = self.slot_states.get(i) == SlotState.inherited;
-            return self.emit_mem_load(
-                rid, slot, 0i32, ty, false, span, inst,
-                .proven_readable = stable, .immutable = stable,
-            );
+            return self
+                .emit_mem_load(
+                    rid,
+                    slot,
+                    0i32,
+                    ty,
+                    false,
+                    span,
+                    inst,
+                    .proven_readable = stable,
+                    .immutable = stable,
+                );
         }
         if i < self.local_ssa.len() {
             if self.local_ssa.get(i).unwrap() is bound? do {
@@ -473,12 +500,17 @@ impl:exprs FlowLowerer {
             let vty = self.unit.*.ty_of(st.value).unwrap_or(ty);
             let defines = self.unit.*.op_of(inst) == RawIirOp.let_local;
             let private_def = defines and self.slot_states.get(i) == SlotState.eligible;
-            if defines { self.localize_arm_binding(i, vty, span); }
+            if defines {
+                self.localize_arm_binding(i, vty, span);
+            }
             let slot = self.ensure_local_slot(i, vty, span);
             self.emit_mem_store(rid, slot, rhs, vty, 0i32, false, span, inst);
             -- An arm may also initialize an outer cell. Only a newly
             -- allocated local slot can establish a new immutable binding.
-            if private_def and (self.arm_out_ptr.*.is_none() or self.slot_states.get(i) == SlotState.localized) {
+            if
+                private_def
+                    and (self.arm_out_ptr.*.is_none() or self.slot_states.get(i) == SlotState.localized)
+            {
                 self.slot_states.set(i, SlotState.initialized);
             }
             self.set_local_drop_flags(rid, i, 1u64, span, inst);
@@ -679,7 +711,8 @@ impl:exprs FlowLowerer {
         if wide_integer(dst_term) and src_size <= 8u32 and float_bit_width(src_term).is_none() {
             let signed = is_signed_int_term(src_term);
             if signed {
-                cur = self.emit_canonicalize_int(rid, cur, self.unit.*.ty_of(cv.source).unwrap(), span, inst);
+                cur =
+                    self.emit_canonicalize_int(rid, cur, self.unit.*.ty_of(cv.source).unwrap(), span, inst);
             }
             return self.widen_word(rid, cur, signed, span, inst);
         }
@@ -847,7 +880,8 @@ impl:exprs FlowLowerer {
             -- straddle the join, even when one input already spans a pair.
             if lo_width >= 64u32 {
                 let low = self.emit_extract_bits(rid, rhs, rhs_term, 0u32, 64u32, word, span, inst);
-                let head = self.emit_extract_bits(rid, lhs, lhs_term, 0u32, width - lo_width, word, span, inst);
+                let head =
+                    self.emit_extract_bits(rid, lhs, lhs_term, 0u32, width - lo_width, word, span, inst);
                 return self.wide_pair(rid, low, head, span, inst) while lo_width == 64u32;
                 let n = lo_width - 64u32;
                 let tail = self.emit_extract_bits(rid, rhs, rhs_term, 64u32, n, word, span, inst);
@@ -920,10 +954,9 @@ impl:exprs FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !LoweringErr FlowValId {
-        let u = self.unit.*;
         let val = self.lower_inst(rid, bs.source)!;
         let lidx = bs.local.index();
-        let local_core = u.locals.get(lidx).map(|tr| tr.core).unwrap_or(TermId.ty_u64);
+        let local_core = self.unit.*.locals.get(lidx).map(|tr| tr.core).unwrap_or(TermId.ty_u64);
         let local_ty = TypeId.from_term(self.fc.*.pool, local_core).unwrap_or(ty);
         let slot = self.ensure_local_slot(lidx, local_ty, span);
 
@@ -935,16 +968,16 @@ impl:exprs FlowLowerer {
         var bit_width =
             bitvec_width_of_term(
                 self.fc.*.pool,
-                u.ty_of(bs.source).map(|t| t.term()).unwrap_or(TermId.ty_bv8),
+                self.unit.*.ty_of(bs.source).map(|t| t.term()).unwrap_or(TermId.ty_bv8),
             )
                 .unwrap_or(8u32);
         if sel_start + 4usize <= sel_end {
-            let fcount = u.extra_slice().get(sel_start + 3usize).unwrap_or(0u32).as(usize);
+            let fcount = self.unit.*.extra_slice().get(sel_start + 3usize).unwrap_or(0u32).as(usize);
             var pos = sel_start + 4usize;
             var cur_term = local_core;
             for _ in 0usize..fcount {
                 break while pos + 2usize > sel_end;
-                let fidx = u.extra_slice().get(pos + 1usize).unwrap_or(0u32);
+                let fidx = self.unit.*.extra_slice().get(pos + 1usize).unwrap_or(0u32);
                 if self.packed_record(cur_term) {
                     if packed_base.is_none() {
                         packed_base = cur_term;
@@ -954,25 +987,31 @@ impl:exprs FlowLowerer {
                     bit_start += self.packed_offset(cur_term, fidx.as(usize))!;
                 } else {
                     let foff_bytes = layout_field_byte_offset(self.layouts.*, self.fc.*, cur_term, fidx);
-                    if foff_bytes > 0i32 { bit_start += foff_bytes.as(u32) * 8u32; }
+                    if foff_bytes > 0i32 {
+                        bit_start += foff_bytes.as(u32) * 8u32;
+                    }
                 }
                 cur_term = layout_member_term(self.fc.*, self.info.*, cur_term, fidx.as(usize));
                 pos += 2usize;
             }
-            let is_fixed = if u.op_of(inst) is rop? do { rop == RawIirOp.bit_assign } else { false }
+            let is_fixed = if self.unit.*.op_of(inst) is rop? do {
+                rop == RawIirOp.bit_assign
+            } else {
+                false
+            }
             if is_fixed and pos + 2usize <= sel_end {
-                let lo = u.extra_slice().get(pos).unwrap_or(0u32);
-                let hi = u.extra_slice().get(pos + 1usize).unwrap_or(lo);
+                let lo = self.unit.*.extra_slice().get(pos).unwrap_or(0u32);
+                let hi = self.unit.*.extra_slice().get(pos + 1usize).unwrap_or(lo);
                 bit_start += lo;
                 if hi > lo {
                     bit_width = hi - lo;
                 }
             } else if not is_fixed and pos + 4usize <= sel_end {
-                let n_sel = u.extra_slice().get(pos).unwrap_or(0u32);
-                let kind = u.extra_slice().get(pos + 1usize).unwrap_or(99u32);
+                let n_sel = self.unit.*.extra_slice().get(pos).unwrap_or(0u32);
+                let kind = self.unit.*.extra_slice().get(pos + 1usize).unwrap_or(99u32);
                 if n_sel >= 1u32 and kind == 0u32 {
-                    let lo = u.extra_slice().get(pos + 2usize).unwrap_or(0u32);
-                    let hi = u.extra_slice().get(pos + 3usize).unwrap_or(lo);
+                    let lo = self.unit.*.extra_slice().get(pos + 2usize).unwrap_or(0u32);
+                    let hi = self.unit.*.extra_slice().get(pos + 3usize).unwrap_or(lo);
                     bit_start += lo;
                     if hi > lo {
                         bit_width = hi - lo;
@@ -982,21 +1021,27 @@ impl:exprs FlowLowerer {
         }
 
         if packed_base is storage? do {
-            let source = u.ty_of(bs.source).ok_or(LoweringErr.InvalidLowering)!.term();
-            self.packed_write(
-                rid, slot, storage_offset, storage, bit_start, bit_width, val, source, span, inst,
-            )!;
+            let source = self.unit.*.ty_of(bs.source).ok_or(LoweringErr.InvalidLowering)!.term();
+            self
+                .packed_write(
+                    rid,
+                    slot,
+                    storage_offset,
+                    storage,
+                    bit_start,
+                    bit_width,
+                    val,
+                    source,
+                    span,
+                    inst,
+                )!;
             return self.emit_const_unit(rid, span);
         }
         let byte_off = (bit_start / 64u32 * 8u32).as(i32);
         let word_bit_start = bit_start % 64u32;
         let word_ty = if
             byte_off == 0i32 and flow_value_size_bytes(self.fc.*.pool, self.layouts.*, local_core) <= 8u32
-        {
-            local_ty
-        } else {
-            self.ty_u64.*
-        }
+        { local_ty } else { self.ty_u64.* }
         let old_word = self.emit_mem_load(rid, slot, byte_off, word_ty, false, span, inst);
         let vin = [old_word, val];
         let aux = [word_bit_start, bit_width];
@@ -1050,7 +1095,15 @@ impl:exprs FlowLowerer {
                 if wide_integer(ty.term()) {
                     self.wide_literal(rid, raw, (v < 0i64).select(u64.MAX, 0u64), span, inst)
                 } else {
-                    self.emit_inline(rid, .const_int, ty, canonicalize_const_int(ty.term(), raw), span, inst)
+                    self
+                        .emit_inline(
+                            rid,
+                            .const_int,
+                            ty,
+                            canonicalize_const_int(ty.term(), raw),
+                            span,
+                            inst,
+                        )
                 }
             },
             .lit_u64(v) => {
@@ -1066,7 +1119,8 @@ impl:exprs FlowLowerer {
             or .lit_f64(b) => self.emit_inline(rid, .const_float, ty, b, span, inst),
             -- Both literal kinds use a read-only text slice at runtime.
             -- The compiler's intern key is local to this compilation.
-            .lit_str(sym) or .lit_sym(sym) => self.emit_const_str(rid, sym, ty, span, inst)!,
+            .lit_str(sym)
+            or .lit_sym(sym) => self.emit_const_str(rid, sym, ty, span, inst)!,
             .lit_term(term) => self.lower_lit_term(rid, term, ty, span, inst)!,
             .fn_ref(decl) => self.lower_fn_ref(rid, decl, ty, span, inst),
             .static_addr(decl) => self.lower_static_addr(rid, decl, ty, span, inst),
@@ -1128,13 +1182,21 @@ impl:exprs FlowLowerer {
             .logical_not(src) => {
                 let value = self.lower_inst(rid, src)!;
                 if ty.term() == TermId.ty_bool {
-                    return self.emit_pure_packet(
-                        rid, .bool_logic, ty, [value].as_slice(), [0u32].as_slice(), span, inst,
-                    );
+                    return self
+                        .emit_pure_packet(
+                            rid,
+                            .bool_logic,
+                            ty,
+                            [value].as_slice(),
+                            [0u32].as_slice(),
+                            span,
+                            inst,
+                        );
                 }
                 -- BitVec complement flips every declared bit. Boolean not
                 -- lowers to XOR 1, which only inverts the least significant bit.
-                let bits = bitvec_width_of_term(self.fc.*.pool, ty.term()).ok_or(LoweringErr.InvalidLowering)!;
+                let bits =
+                    bitvec_width_of_term(self.fc.*.pool, ty.term()).ok_or(LoweringErr.InvalidLowering)!;
                 return error LoweringErr.InvalidLowering while bits > 128u32;
                 let top = if bits > 64u32 { bits - 64u32 } else { bits }
                 let mask = if top == 64u32 { u64.MAX } else { 1u64.wrapping_shl(top) - 1u64 }
@@ -1163,7 +1225,7 @@ impl:exprs FlowLowerer {
                 let ptr_v = self.lower_inst(rid, b.left)!;
                 let val = self.lower_inst(rid, b.right)!;
                 self.clear_move_flag(rid, b.right, span, inst);
-                let vty = u.ty_of(b.right).unwrap_or(self.ty_u64.*);
+                let vty = self.unit.*.ty_of(b.right).unwrap_or(self.ty_u64.*);
                 self.emit_mem_store(rid, ptr_v, val, vty, 0i32, false, span, inst);
                 self.emit_const_unit(rid, span)
             },
@@ -1178,7 +1240,7 @@ impl:exprs FlowLowerer {
                         rid,
                         items,
                         .tuple_make,
-                        Slice<u32>.empty(),
+                        null,
                         false,
                         ty,
                         span,
@@ -1192,7 +1254,7 @@ impl:exprs FlowLowerer {
                         rid,
                         items,
                         .array_make,
-                        Slice<u32>.empty(),
+                        null,
                         true,
                         ty,
                         span,
@@ -1218,7 +1280,10 @@ impl:exprs FlowLowerer {
             .invalid => return error LoweringErr.InvalidLowering,
         }
         if self.fc.*.pool.tag_of(ty.term()) == RawTermTag.effect_qualified {
-            if self.local_request_root.* != inst and (view matches .call_direct or .call_indirect or .dyn_call) {
+            if
+                self.local_request_root.* != inst
+                    and (view matches .call_direct or .call_indirect or .dyn_call)
+            {
                 let ctx = self.active_ctx.*.ok_or(LoweringErr.InvalidLowering)!;
                 self.check_direct_return(rid, ctx, span, inst)!;
             }

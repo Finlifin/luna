@@ -1,9 +1,16 @@
-use std.prelude.*;
-use std.mem.ArenaAllocator;
 use json_kit.{
-    Deserialize, JsonString, Serialize, from_json, from_json_str, parse_json,
-    parse_json_borrowed, to_json_string, without_allocation,
+    Deserialize,
+    JsonString,
+    Serialize,
+    from_json,
+    from_json_str,
+    parse_json,
+    parse_json_borrowed,
+    to_json_string,
+    without_allocation,
 }
+use std.mem.ArenaAllocator;
+use std.prelude.*;
 
 pub struct Record
 where
@@ -16,10 +23,16 @@ where
     pub text: JsonString<.A = A, .allocator = allocator>,
 }
 
-derive Serialize<.json>.use(without_allocation) for Record<.A = A, .allocator = alloc>
-where A :- std.mem.Allocator, quote alloc: lift *A;
-derive Deserialize<.json>.use(from_json) for Record<.A = A, .allocator = alloc>
-where A :- std.mem.Allocator, quote alloc: lift *A;
+derive Serialize<.json>
+    .use(without_allocation) for Record<.A = A, .allocator = alloc>
+where
+    A :- std.mem.Allocator,
+    quote alloc: lift *A;
+derive Deserialize<.json>
+    .use(from_json) for Record<.A = A, .allocator = alloc>
+where
+    A :- std.mem.Allocator,
+    quote alloc: lift *A;
 
 pub fn main() -> i32 {
     let input = "{\"id\":7,\"label\":\"a\\\"b\",\"text\":\"a long field that needs storage\\nnext\"}";

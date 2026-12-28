@@ -39,13 +39,53 @@ fn loc_in_pending(pending: *Vec<ParallelMove>, loc: PhysLoc) -> bool {
     false
 }
 
--- Formally-verified Rideau/Serpette/Leroy (JAR '08) parallel move lowering.
+-- Sources stop being live after their last transfer. Completed destinations
+-- (including self-copies) retain their values until the edge is taken.
+fn free_scratch(
+    moves: Slice<ParallelMove>,
+    pending: *Vec<ParallelMove>,
+    candidate: ?PReg,
+) -> ?PReg {
+    let reg? = candidate else { return null; }
+    let loc = PhysLoc.from_reg(reg);
+    return null while loc_in_pending(pending, loc);
+    for i in 0usize..moves.len() {
+        return null while moves[i].dst.* == loc;
+    }
+    reg
+}
+
+fn select_scratch(
+    moves: Slice<ParallelMove>,
+    pending: *Vec<ParallelMove>,
+    cls: RegClass,
+    primary: ?PReg,
+    secondary: ?PReg,
+    vector: ?PReg,
+    vector2: ?PReg,
+) -> ?PReg {
+    if cls.bank_index() == 1usize {
+        if free_scratch(moves, pending, vector) is r? do {
+            return r;
+        }
+        return free_scratch(moves, pending, vector2);
+    }
+    return null while cls.bank_index() != 0usize;
+    if free_scratch(moves, pending, primary) is r? do {
+        return r;
+    }
+    free_scratch(moves, pending, secondary)
+}
+
+-- Rideau/Serpette/Leroy (JAR '08) parallel move lowering.
 -- Resolves arbitrary fan-out trees, chains, stack-to-stack moves, and permutation cycles
 -- using a scratch register (only when scratch is not live in `pending`) or zero-scratch x86-64 GPR swap (`xchg`).
 pub fn lower_parallel_moves(
     moves: Slice<ParallelMove>,
     gpr_scratch: ?PReg,
     vec_scratch: ?PReg,
+    .gpr_scratch2: ?PReg = null,
+    .vec_scratch2: ?PReg = null,
 ) -> !RegAllocErr Vec<SeqMove> {
     var pending = Vec<ParallelMove>.new();
     for i in 0usize..moves.len() {
@@ -64,6 +104,8 @@ pub fn lower_parallel_moves(
 
         -- 1. Try to find a ready move whose dst is not read by any pending move.
         var ready_idx: ?usize = null;
+        var transit: ?PReg = null;
+        var blocked_transfer = false;
         for i in 0usize..pending.len() {
             let cand = pending.get(i).unwrap();
             var dst_is_read = false;
@@ -74,6 +116,23 @@ pub fn lower_parallel_moves(
                 }
             }
             if not dst_is_read {
+                if (cand.src.is_stack() or cand.src.as_recipe().is_some()) and cand.dst.is_stack() {
+                    transit =
+                        select_scratch(
+                            moves,
+                            pending.ref,
+                            cand.reg_class,
+                            gpr_scratch,
+                            gpr_scratch2,
+                            vec_scratch,
+                            vec_scratch2,
+                        );
+                    if transit.is_none() {
+                        -- An independent move may release a scratch source.
+                        blocked_transfer = true;
+                        continue;
+                    }
+                }
                 ready_idx = i;
                 break;
             }
@@ -85,14 +144,8 @@ pub fn lower_parallel_moves(
             -- Like a load, a recipe can require an actual register (e.g.
             -- a frame address). Expose that transfer to the verifier.
             if (m.src.is_stack() or m.src.as_recipe().is_some()) and m.dst.is_stack() {
-                let scratch_cand = if m.reg_class.bank_index() == 0usize {
-                    gpr_scratch
-                } else {
-                    vec_scratch
-                }
-                let scratch? = scratch_cand else { return error RegAllocErr.NoAllocatableRegister; }
+                let scratch? = transit else { return error RegAllocErr.NoAllocatableRegister; }
                 let s_loc = PhysLoc.from_reg(scratch);
-                return error RegAllocErr.NoAllocatableRegister while loc_in_pending(pending.ref, s_loc);
                 out.push(.copy_move { src: m.src, dst: s_loc, reg_class: m.reg_class });
                 out.push(.copy_move { src: s_loc, dst: m.dst, reg_class: m.reg_class });
             } else {
@@ -101,14 +154,20 @@ pub fn lower_parallel_moves(
             continue;
         }
 
+        return error RegAllocErr.NoAllocatableRegister while blocked_transfer;
+
         -- 2. All remaining moves form disjoint permutation cycles; break the first cycle.
         let head = pending.get(0usize).unwrap();
-        let scratch_cand = if head.reg_class.bank_index() == 0usize { gpr_scratch } else { vec_scratch }
-        let scratch_opt: ?PReg = if scratch_cand is sc? do {
-            if loc_in_pending(pending.ref, PhysLoc.from_reg(sc)) { null } else { sc }
-        } else {
-            null
-        }
+        let scratch_opt =
+            select_scratch(
+                moves,
+                pending.ref,
+                head.reg_class,
+                gpr_scratch,
+                gpr_scratch2,
+                vec_scratch,
+                vec_scratch2,
+            );
 
         if scratch_opt is scratch? do {
             let s_loc = PhysLoc.from_reg(scratch);
@@ -299,13 +358,11 @@ impl LivenessInfo {
 
     pub fn is_live_in(*self, bi: usize, vi: usize) -> bool
     where
-        outcomes read(self) and system() =
-        self.dist_in(bi, vi) < INF_DIST;
+        outcomes read(self) and system() = self.dist_in(bi, vi) < INF_DIST;
 
     pub fn is_live_out(*self, bi: usize, vi: usize) -> bool
     where
-        outcomes read(self) and system() =
-        self.dist_out(bi, vi) < INF_DIST;
+        outcomes read(self) and system() = self.dist_out(bi, vi) < INF_DIST;
 }
 
 pub fn compute_liveness_and_next_use(func: *MachFunc<.A = A, .allocator = alloc>) -> LivenessInfo
@@ -731,7 +788,14 @@ where
             }
             continue while pmoves.is_empty();
 
-            let seq = lower_parallel_moves(pmoves.as_slice(), target.gpr_scratch, target.vec_scratch)!;
+            let seq =
+                lower_parallel_moves(
+                    pmoves.as_slice(),
+                    target.gpr_scratch,
+                    target.vec_scratch,
+                    .gpr_scratch2 = target.gpr_scratch2,
+                    .vec_scratch2 = target.vec_scratch2,
+                )!;
             for mi in 0usize..seq.len() {
                 let sm = seq.get(mi).unwrap();
                 sm match {
@@ -741,6 +805,7 @@ where
                                 EdgeCopy {
                                     from_block: bid,
                                     to_block: succ_id,
+                                    succ_pos: si.as(u32),
                                     src: src,
                                     dst: dst,
                                     reg_class: reg_class,
@@ -753,26 +818,25 @@ where
                     .swap_regs { a, b, reg_class } => {
                         let la = PhysLoc.from_reg(a);
                         let lb = PhysLoc.from_reg(b);
-                        let scratch_loc = if target.gpr_scratch is sc? do {
-                            PhysLoc.from_reg(sc)
-                        } else {
-                            let slot = func
-                                .try_add_spill_slot(
-                                    SpillSlotDesc {
-                                        size_bytes: 8u32,
-                                        align_bytes: 8u32,
-                                        kind: .parmov_scratch,
-                                    },
-                                )! {
-                                _ => return error RegAllocErr.NoAllocatableRegister,
-                            }
-                            PhysLoc.from_stack(slot.raw_u32()).unwrap()
+                        -- A swap was requested precisely because both scratch
+                        -- registers are live or absent. Use private stack space.
+                        let slot = func
+                            .try_add_spill_slot(
+                                SpillSlotDesc {
+                                    size_bytes: 8u32,
+                                    align_bytes: 8u32,
+                                    kind: .parmov_scratch,
+                                }
+                            )! {
+                            _ => return error RegAllocErr.NoAllocatableRegister,
                         }
+                        let scratch_loc = PhysLoc.from_stack(slot.raw_u32()).unwrap();
                         func
                             .try_record_edge_copy(
                                 EdgeCopy {
                                     from_block: bid,
                                     to_block: succ_id,
+                                    succ_pos: si.as(u32),
                                     src: la,
                                     dst: scratch_loc,
                                     reg_class: reg_class,
@@ -785,6 +849,7 @@ where
                                 EdgeCopy {
                                     from_block: bid,
                                     to_block: succ_id,
+                                    succ_pos: si.as(u32),
                                     src: lb,
                                     dst: la,
                                     reg_class: reg_class,
@@ -797,6 +862,7 @@ where
                                 EdgeCopy {
                                     from_block: bid,
                                     to_block: succ_id,
+                                    succ_pos: si.as(u32),
                                     src: scratch_loc,
                                     dst: lb,
                                     reg_class: reg_class,
@@ -841,9 +907,12 @@ where
     var mask = Array<u32, 4usize>.from_repeat(0u32);
     let row = func.inst_row(iid).unwrap();
     if row.flags.is_call {
-        mask[0usize].* = builtin.math.bit_or(mask[0usize].*, target.caller_saved_mask(0usize));
-        mask[1usize].* = builtin.math.bit_or(mask[1usize].*, target.caller_saved_mask(1usize));
-        mask[2usize].* = builtin.math.bit_or(mask[2usize].*, 0xFFu32);
+        for bank in 0usize..4usize {
+            mask[bank].* = target.caller_saved_mask(bank);
+        }
+    }
+    if row.flags.defs_flags or row.flags.is_macro_fusible {
+        mask[3usize].* = 1u32;
     }
     let ops = func.inst_operands(iid);
     for oi in 0usize..ops.len() {
@@ -1303,7 +1372,8 @@ where
     for bi in 0usize..nb {
         let insts = func.block_inst_slice(MachBlockId.from_index(bi).unwrap());
         for ii in 0usize..insts.len() {
-            if func.inst_row(insts[ii].*).unwrap().flags.is_call {
+            let flags = func.inst_row(insts[ii].*).unwrap().flags;
+            if flags.is_call or flags.defs_flags or flags.is_macro_fusible {
                 has_constraints = true;
             }
             let ops = func.inst_operands(insts[ii].*);
@@ -1392,6 +1462,9 @@ where
             -- Fixed inputs and results stay hard constraints. In
             -- particular a restore may never overwrite a call result.
             var hard = if call { Array<u32, 4usize>.from_repeat(0u32) } else { inst_kill_mask }
+            -- A condition-code value cannot be moved through the ordinary
+            -- spill/reload path. Calls unconditionally destroy that bank.
+            hard[3usize].* = inst_kill_mask[3usize].*;
 
             for oi in 0usize..ops.len() {
                 let op = ops[oi].*;
@@ -1535,6 +1608,5 @@ where
             }
         }
     }
-
     (forbidden, constraints)
 }

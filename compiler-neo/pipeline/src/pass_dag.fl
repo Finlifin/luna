@@ -102,6 +102,8 @@ pub trait PipelinePass where InStage: Type, OutStage: Type, InData: Type, OutDat
 
 pub struct PassCacheKey {
     pub atom_key: CguAtomKey,
+    pub build_digest: Digest128,
+    pub declaration: Digest128,
     pub pass_abi_hash: Digest128,
     pub input_digest: Digest256,
     pub target_layout_digest: Digest128,
@@ -120,6 +122,8 @@ unsafe impl Sync for PassCacheKey {}
 impl PassCacheKey {
     pub fn seal(
         atom_key: CguAtomKey,
+        build: atom.AtomBuild,
+        declaration: Digest128,
         pass_abi_hash: Digest128,
         input_digest: Digest256,
         target_layout_digest: Digest128,
@@ -128,8 +132,11 @@ impl PassCacheKey {
         certified_bound_bytes: u32,
     ) -> Self {
         var h = Blake3Hasher.new();
-        h.write_str("luna.pipeline.pass-cache-key.v1");
-        let ak = atom_key.digest_256().bytes;
+        h.write_str("luna.pipeline.pass-cache-key.v2");
+        let build_digest = build.digest();
+        let context = build_digest.bytes;
+        h.write_bytes(context.as_slice());
+        let ak = atom_key.digest_256(declaration).bytes;
         h.write_bytes(ak.as_slice());
         let abi = pass_abi_hash.bytes;
         h.write_bytes(abi.as_slice());
@@ -144,6 +151,8 @@ impl PassCacheKey {
         h.write_u32(certified_bound_bytes);
         Self {
             atom_key: atom_key,
+            build_digest: build_digest,
+            declaration: declaration,
             pass_abi_hash: pass_abi_hash,
             input_digest: input_digest,
             target_layout_digest: target_layout_digest,

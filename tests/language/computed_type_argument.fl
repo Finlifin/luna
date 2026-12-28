@@ -1,0 +1,20 @@
+use std.prelude.*;
+
+pure comptime fn Via(user: Type, value: Type) -> Type {
+    if value == u32 { return user; }
+    u8
+}
+
+fn accepts(comptime S: Type) -> bool {
+    inline if S == u32 { true } else { false }
+}
+
+fn check_input(comptime User: Type, v: E) -> bool where E {
+    accepts(Via(User, E))
+}
+
+test computed_type_arguments_select_distinct_instances {
+    std.panic.assert(check_input(u32, 0u32));
+    std.panic.assert(not check_input(u32, 0u8));
+    std.panic.assert(not check_input(u64, 0u32));
+}

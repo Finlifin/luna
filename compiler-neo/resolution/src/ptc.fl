@@ -218,6 +218,7 @@ pub enum PtcProp {
     trait_sat { subject: TypeRef, trait_decl: DeclId, args: ExtraSlice, phase: StagePhase },
     trait_not_sat { subject: TypeRef, trait_decl: DeclId, args: ExtraSlice, phase: StagePhase },
     predicate_app(DeclId, ExtraSlice),
+
     -- Full Stage-0 20-atom coverage:
     type_ref_eq(TypeRef, TypeRef),
     type_ref_neq(TypeRef, TypeRef),
@@ -395,12 +396,33 @@ where
     -- index. It never retires the source assumptions or guard trees.
     pub spec fn proof_view(*self) -> MemoryView {
         union_view(
-            self.active.uf,
+            self.active.uf.storage_view(),
             self.active.facts.storage_view(),
             self.active.graph.terms.storage_view(),
             self.active.graph.ids.buffer(),
         )
     }
+
+    -- Constructor comparison interns width arguments when an open
+    -- primitive appears. No binding or mounted table is replaced.
+    spec fn width_view(pool: ?*SemanticPool) -> MemoryView {
+        pool match {
+            p? => p.intern_view(),
+            null => empty_view(),
+        }
+    }
+
+    spec fn proof_outcomes(*self, pool: *SemanticPool) -> MemoryEffect =
+        realloc_effect(self, self.proof_view(), alloc) and pool.intern_outcomes(DefaultAllocator.default);
+
+    spec fn optional_proof_outcomes(*self, pool: ?*SemanticPool) -> MemoryEffect =
+        realloc_effect(
+            union_view(self, pool'cell, pool'reach),
+            union_view(self.proof_view(), Self.width_view(pool)),
+            alloc,
+        )
+            and read(pool, .external)
+            and write(.external);
 
     pub spec fn state_view(*self) -> MemoryView {
         union_view(
@@ -429,7 +451,8 @@ where
                     self.pattern_children.sub_view(mark.pattern_child_len, self.pattern_children.length()),
                     self.formulas.sub_view(mark.formula_len, self.formulas.length()),
                     self.formula_children.sub_view(mark.formula_child_len, self.formula_children.length()),
-                    self.formula_assumptions
+                    self
+                        .formula_assumptions
                         .sub_view(mark.formula_assumption_len, self.formula_assumptions.length()),
                     self.super_traits.sub_view(mark.super_trait_len, self.super_traits.length()),
                     self.active.uf.checkpoint_view(),
@@ -659,27 +682,46 @@ where
     ) -> !DecideAllocErr(alloc) bool
     where
         outcomes
-            realloc_effect(
-                union_view(self, pool),
-                union_view(self.guards.buffer(), self.proof_view()),
-                alloc,
-            )
-                and read(tree, .external),
+            self.proof_outcomes(pool)
+                and realloc_effect(self, self.guards.storage_view(), alloc)
+                and read(tree),
     {
         return false while tree.is_empty();
         let first = tree[0usize].*;
         if first is .either(left, right) do {
+            let remaining = tree.len() - 1usize;
             return false while left == 0u32
-                or right == 0u32
-                or 1usize + left.as(usize) + right.as(usize) != tree.len();
+                or left.as(usize) >= remaining
+                or right.as(usize) != remaining - left.as(usize);
         } else {
             return false while tree.len() != 1usize or not (first matches .test_type(_, _));
         }
 
-        -- Proving reflexivity can rebuild the active forest, so consume
-        -- the source view first. Neither proof engine consults guards.
+        -- A nested disjunction must end inside the enclosing alternative,
+        -- even when both of its counts fit the complete input. Stage the
+        -- validated records before mutating solver or pool storage.
+        var pending = Vec<ImplRequirement, .A = A, .allocator = alloc>.with_capacity(tree.len())!;
+        var ends = Vec<usize, .A = A, .allocator = alloc>.new();
+        for i in 0usize..tree.len() {
+            while ends.last().unwrap_or(tree.len()) == i {
+                let _ = ends.pop();
+            }
+            let entry = tree[i].*;
+            if entry is .either(left, right) do {
+                let limit = ends.last().unwrap_or(tree.len());
+                let remaining = limit - i - 1usize;
+                return false while left == 0u32
+                    or right == 0u32
+                    or left.as(usize) >= remaining
+                    or right.as(usize) > remaining - left.as(usize);
+                let middle = i + 1usize + left.as(usize);
+                ends.push(middle + right.as(usize))!;
+                ends.push(middle)!;
+            }
+            pending.push(entry)!;
+        }
         let start = self.guards.len();
-        self.guards.extend_from_slice(tree)!;
+        self.guards.append(pending.ref)!;
         return true while self.admissible_guard_leaves(pool, start);
         self.guards.truncate(start);
         false
@@ -687,7 +729,7 @@ where
 
     fn admissible_guard_leaves(*self, pool: *SemanticPool, start: usize) -> bool
     where
-        outcomes realloc_effect(union_view(self, pool), self.proof_view(), alloc),
+        outcomes self.proof_outcomes(pool),
     {
         -- A program predicate or a memory view cannot be stored here.
         for i in start..self.guards.len() {
@@ -715,7 +757,7 @@ where
     -- without establishing any individual alternative as a fact.
     fn guard_operand(*self, pool: *SemanticPool, term: TermId) -> bool
     where
-        outcomes realloc_effect(union_view(self, pool), self.proof_view(), alloc),
+        outcomes self.proof_outcomes(pool),
     {
         let prop: PtcProp = pool.sort(term) match {
             .ty => .ty_eq(term, term),
@@ -726,10 +768,26 @@ where
     }
 
     fn prove_in(*self, prop: PtcProp, pool: ?*SemanticPool, fuel: u32) -> Evidence {
+        self.prove_using(self.active, prop, pool, fuel)
+    }
+
+    fn prove_using(
+        *self,
+        active: *Active<A, alloc>,
+        prop: PtcProp,
+        pool: ?*SemanticPool,
+        fuel: u32,
+    ) -> Evidence {
         if prop.is_pure_euf() and not self.has_extended_theories() {
-            return self
-                .active
-                .prove(self.assumptions.as_slice(), self.args.as_slice(), self.scope_depth.*, prop, pool, fuel);
+            return active
+                .prove(
+                    self.assumptions.as_slice(),
+                    self.args.as_slice(),
+                    self.scope_depth.*,
+                    prop,
+                    pool,
+                    fuel,
+                );
         }
         let outcome =
             ptc_theories
@@ -771,7 +829,7 @@ where
     -- of sibling requirements. The caller owns the enclosing checkpoint.
     fn single_alternative(*self, pool: *SemanticPool, start: usize, end: usize) -> ?PtcProp
     where
-        outcomes realloc_effect(union_view(self, pool), self.proof_view(), alloc),
+        outcomes self.proof_outcomes(pool),
     {
         return null while end - start > 127usize;
         var pending: ?PtcProp = null;
@@ -799,7 +857,7 @@ where
     -- in the guard store or reuse it after the supporting facts expire.
     pub fn next_guard_implication(*self, pool: *SemanticPool, start: usize) -> ?Tuple<usize, PtcProp>
     where
-        outcomes realloc_effect(union_view(self, pool), self.proof_view(), alloc),
+        outcomes self.proof_outcomes(pool),
     {
         var at = 0usize;
         while at < self.guards.len() {
@@ -821,7 +879,7 @@ where
     -- current scope. Never inspect a normal-form definition.
     pub fn projected_type(*self, pool: *SemanticPool, projection: TermId) -> ?TermId
     where
-        outcomes realloc_effect(union_view(self, pool), self.proof_view(), alloc),
+        outcomes self.proof_outcomes(pool),
     {
         return null while not (pool.tag_of(projection) matches .associated_type or .associated_type_call);
         for i in 0usize..self.assumptions.len() {
@@ -840,7 +898,7 @@ where
     -- Callers must not retain it after rolling back the supporting facts.
     pub fn proven_constructor(*self, pool: *SemanticPool, term: TermId) -> ?TermId
     where
-        outcomes realloc_effect(self, self.proof_view(), alloc) and read(pool),
+        outcomes self.proof_outcomes(pool),
     {
         let proof =
             self
@@ -894,11 +952,12 @@ where
     -- `is_float` = 22) is proven in the active scope for `term`.
     pub fn proven_type_pred(*self, pool: *SemanticPool, term: TermId, code: u32) -> bool
     where
-        outcomes realloc_effect(union_view(self, pool), self.proof_view(), alloc),
+        outcomes self.proof_outcomes(pool),
     {
         if self.has_extended_theories() {
             if PtcTypeKind.from_pred_code(code) is kind? do {
-                return true while self.prove_in(.has_kind(term, kind), pool, 4096u32).outcome matches .proved(_);
+                return true while self.prove_in(.has_kind(term, kind), pool, 4096u32).outcome
+                    matches .proved(_);
             }
         }
         var at = 0usize;
@@ -924,18 +983,42 @@ where
 
     pub fn prove(*self, prop: PtcProp, .pool: ?*SemanticPool = null, .fuel: u32 = 65536u32) -> PtcOutcome
     where
-        outcomes
-            realloc_effect(union_view(self, pool'cell, pool'reach), self.proof_view(), alloc)
-                and read(pool),
+        outcomes self.optional_proof_outcomes(pool),
     {
         self.prove_in(prop, pool, fuel).outcome
     }
 
-    pub fn prove_formula(*self, formula: u32, .pool: ?*SemanticPool = null, .fuel: u32 = 65536u32) -> PtcOutcome
+    -- Independent queries share a scratch forest without retiring the
+    -- caller's active proof graph. Each query gets its own fuel.
+    pub fn prove_batch(
+        *self,
+        props: Slice<PtcProp>,
+        .pool: ?*SemanticPool = null,
+        .fuel: u32 = 65536u32,
+    ) -> !DecideAllocErr(alloc) Vec<PtcOutcome, .A = A, .allocator = alloc>
     where
         outcomes
-            realloc_effect(union_view(self, pool'cell, pool'reach), self.proof_view(), alloc)
-                and read(pool),
+            read(self, props, pool)
+                and realloc_effect(union_view(pool'cell, pool'reach), Self.width_view(pool), alloc)
+                and io_effect(),
+    {
+        var results = Vec<PtcOutcome, .A = A, .allocator = alloc>.with_capacity(props.len())!;
+        var scratch = Active<A, alloc>.new();
+        for i in 0usize..props.len() {
+            let answer = self.prove_using(scratch.ref, props[i].*, pool, fuel);
+            results.push(answer.outcome)!;
+        }
+        results
+    }
+
+    pub fn prove_formula(
+        *self,
+        formula: u32,
+        .pool: ?*SemanticPool = null,
+        .fuel: u32 = 65536u32,
+    ) -> PtcOutcome
+    where
+        outcomes self.optional_proof_outcomes(pool),
     {
         ptc_theories
             .prove_formula_in(
@@ -956,9 +1039,7 @@ where
         .fuel: u32 = 65536u32,
     ) -> PtcOutcome
     where
-        outcomes
-            realloc_effect(union_view(self, pool'cell, pool'reach), self.proof_view(), alloc)
-                and read(pool),
+        outcomes self.optional_proof_outcomes(pool),
     {
         ptc_theories
             .is_satisfiable_in(

@@ -119,3 +119,39 @@ test numeric_type_kinds_use_the_same_integer_descriptor_at_all_widths {
     std.panic.assert(type_kind(fc.ref, bv31, 16u32).unwrap());
     std.panic.assert(not type_kind(fc.ref, TermId.ty_u32, 16u32).unwrap());
 }
+
+-- The top bit negates the ordinary Type predicate. A still-abstract
+-- subject has no known constructor, even for a syntactically concrete
+-- test like is_pointer.
+pub fn type_test(fc: *Fcu, t: TermId, code: u32) -> ?bool {
+    let tag = fc.pool.tag_of(t);
+    return null while overlay.abstract_head(tag);
+    let axis = code % 0x80000000u32;
+    let yes = if axis < 16u32 { type_qualifier(tag, axis)? } else { type_kind(fc, t, axis - 16u32)? }
+    yes != (code >= 0x80000000u32)
+}
+
+-- For open subjects use only stable predicate implications. Signed
+-- and unsigned integers are both integers, but have disjoint domains.
+-- Function and storage views can coexist with other qualifiers.
+pub fn type_tests_disjoint(a: u32, b: u32) -> bool {
+    let x = a % 0x80000000u32;
+    let y = b % 0x80000000u32;
+    let nx = a != x;
+    let ny = b != y;
+    return nx != ny while x == y;
+    if x == 19u32 and (y == 20u32 or y == 21u32) {
+        return nx and not ny;
+    }
+    if y == 19u32 and (x == 20u32 or x == 21u32) {
+        return ny and not nx;
+    }
+    return false while nx or ny;
+    return true while x <= 4u32 and y <= 4u32;
+    -- Primitive kinds have distinct constructors. Qualified and
+    -- nominal types do not denote primitive types.
+    let primitive_x = (x >= 16u32 and x <= 22u32) or x == 32u32;
+    let primitive_y = (y >= 16u32 and y <= 22u32) or y == 32u32;
+    return true while primitive_x or primitive_y;
+    x >= 23u32 and x <= 28u32 and y >= 23u32 and y <= 28u32
+}

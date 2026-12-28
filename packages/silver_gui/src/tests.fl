@@ -1205,6 +1205,9 @@ test keyed_virtual_window_reuses_stacks {
     var duplicate = [2u64, 2u64];
     check(not queue.reconcile(list, duplicate.as_slice(), row_stack));
     check(queue.list(list).len() == 3usize);
+    check(queue.list(list).at(0usize).contains(second));
+    check(queue.list(list).at(1usize) == queue.list(list).slot(3u64));
+    check(queue.list(list).at(2usize) == queue.list(list).slot(1u64));
     for first in [0usize, 50usize, 51usize, 25000usize, 49999usize, 0usize] {
         let window = scheduler.VirtualWindow.fit(50000usize, first, 20usize, 3usize);
         check(queue.virtual_list(list, window, row_stack));

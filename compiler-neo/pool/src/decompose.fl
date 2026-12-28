@@ -105,7 +105,15 @@ fn project(
         if kind == .term {
             let old = TermId.from_raw(raw).unwrap();
             let nested_path = path or (is_reach_refinement and i == 2usize);
-            let item? = project(pool, old, amount, inner, open, slots, .path = nested_path)! else {
+            let item? = project(
+                pool,
+                old,
+                amount,
+                inner,
+                open,
+                slots,
+                .path = nested_path,
+            )! else {
                 return null;
             }
             if item != old {

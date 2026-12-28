@@ -495,7 +495,10 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
             nodes
                 .try_push(
                     NodeMeta {
-                        tag: tag, data: data, extra_start: extra_start, extra_len: extra_len,
+                        tag: tag,
+                        data: data,
+                        extra_start: extra_start,
+                        extra_len: extra_len,
                         open_row: ptc_rows.has_splice(p, t),
                     },
                 )! {
@@ -753,9 +756,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
             return false;
         }
-        self
-            .base
-            .* = Activation {
+        self.base.* = Activation {
             session: session,
             assertions: facts.len(),
             cost: initial - self.graph.fuel.*,

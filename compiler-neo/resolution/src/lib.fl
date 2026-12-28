@@ -35,7 +35,12 @@ pub use solver.{
     select_trait_impl_with_normalizer,
 }
 
-pub use associated.{has_pending_specialization, normalize_assoc_type, signature_phase}
+pub use associated.{
+    has_pending_specialization,
+    normalize_assoc_projection,
+    normalize_assoc_type,
+    signature_phase,
+}
 pub use precision.structural_precision;
 pub use protocols.{
     PatternOutcome,
@@ -45,7 +50,15 @@ pub use protocols.{
     resolve_capability,
     resolve_pattern_view,
 }
-pub use resources.{CopyConflict, ResourceErr, ResourceReport, classify_resource_traits, resource_report, resource_report_with_normalizer}
+pub use resources.{
+    CopyConflict,
+    ResourceErr,
+    ResourceReport,
+    classify_resource_traits,
+    requires_exact_use,
+    resource_report,
+    resource_report_with_normalizer,
+}
 
 use obligations_tests;
 use protocol_tests;
@@ -53,4 +66,4 @@ use ptc_tests;
 use regression;
 use tests;
 pub use fields.{projected_field_type, resource_fields}
-pub use type_predicates.{nominal_head, type_kind, type_qualifier}
+pub use type_predicates.{nominal_head, type_kind, type_qualifier, type_test, type_tests_disjoint}

@@ -83,23 +83,22 @@ pub fn flurry_start_stub_darwin_aarch64_bytes() -> Vec<u8> {
       0x34: ret
 -}
 pub fn flurry_stack_probe_darwin_aarch64_bytes() -> Vec<u8> {
-    let insns =
-        [
-            0xB400_01A0u32,
-            0x9100_03E9u32,
-            0xAA00_03EAu32,
-            0xF140_115Fu32,
-            0x5400_00C9u32,
-            0xD140_1129u32,
-            0xF940_012Bu32,
-            0xF900_012Bu32,
-            0xD140_114Au32,
-            0x17FF_FFFAu32,
-            0xCB0A_0129u32,
-            0xF940_012Bu32,
-            0xF900_012Bu32,
-            0xD65F_03C0u32,
-        ];
+    let insns = [
+        0xB400_01A0u32,
+        0x9100_03E9u32,
+        0xAA00_03EAu32,
+        0xF140_115Fu32,
+        0x5400_00C9u32,
+        0xD140_1129u32,
+        0xF940_012Bu32,
+        0xF900_012Bu32,
+        0xD140_114Au32,
+        0x17FF_FFFAu32,
+        0xCB0A_0129u32,
+        0xF940_012Bu32,
+        0xF900_012Bu32,
+        0xD65F_03C0u32,
+    ];
     encode_aarch64_insns(insns.as_slice())
 }
 

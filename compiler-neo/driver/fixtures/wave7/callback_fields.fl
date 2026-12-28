@@ -1,5 +1,7 @@
 struct Runner where c: Type.vars.Closure {
-    f: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*u32) -> u32),
+    f: refines {
+        repeatable(itself) and nonescaping_args(itself)
+    } (%c fn(*u32) -> u32),
 }
 
 fn apply(r: Runner<c>) -> u32 where c: Type.vars.Closure {

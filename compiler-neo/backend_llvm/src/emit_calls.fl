@@ -9,7 +9,6 @@ impl:calls Writer {
     -- A divergent operand aborts argument evaluation. An empty vector
     -- still represents a normal call with no operands.
     fn arguments(*self, id: IirInstId, call: Invocation) -> !LlvmBackendErr ?Vec<Operand> {
-        let u = self.frame.unit.*;
         let module = self.frame.module.*;
         var values = Vec<Operand>.new();
         for i in 0usize..call.arguments.len() {
@@ -17,7 +16,7 @@ impl:calls Writer {
         }
 
         for i in 0usize..call.arguments.len() {
-            let arg = u.argument(call, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let arg = self.frame.unit.*.argument(call, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let value = if arg.passing == .value {
                 self.visit(arg.value)!
             } else {
@@ -32,7 +31,8 @@ impl:calls Writer {
         }
 
         for i in 0usize..call.environments.len() {
-            let arg = u.input(call.environments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let arg =
+                self.frame.unit.*.input(call.environments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             values.push(self.visit(arg)!);
             return null while self.ir.terminated.*;
         }
@@ -44,11 +44,10 @@ impl:calls Writer {
     }
 
     fn direct(*self, id: IirInstId, c: Call) -> !LlvmBackendErr Operand {
-        let u = self.frame.unit.*;
         let module = self.frame.module.*;
-        let call = u.direct_call(c).ok_or(LlvmBackendErr.VerificationFailed)!;
-        let values? = self.arguments(id, call)! else { return null; }
-        let key = u.callee_for(id);
+        let call = self.frame.unit.*.direct_call(c).ok_or(LlvmBackendErr.VerificationFailed)!;
+        var values? = self.arguments(id, call)! else { return null; }
+        let key = self.frame.unit.*.callee_for(id);
 
         var conv = luna_iir.CallConv.c_abi;
         var name = String.new();
@@ -63,12 +62,19 @@ impl:calls Writer {
         }
 
         return error LlvmBackendErr.UnsupportedIirOp while name.is_empty();
+        if
+            module.hidden_context(c.target)
+                and module.pool.*.tag_of(self.frame.core(id)!) != RawTermTag.effect_qualified
+        {
+            let ctx = if self.rt.active.* is active? do { active } else { self.root_context() }
+            values.push(emit_fn.pointer(ctx));
+        }
         var reps = Vec<backend.CAbiParamPlan>.new();
         for i in 0usize..values.len() {
             reps.push(abi.direct(kind_of(values.get(i).unwrap())));
         }
         for i in 0usize..call.arguments.len() {
-            let arg = u.argument(call, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let arg = self.frame.unit.*.argument(call, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let idx = arg.parameter.as(usize);
             reps
                 .set(
@@ -79,7 +85,8 @@ impl:calls Writer {
         }
         let env_base = call.arguments.len();
         for i in 0usize..call.environments.len() {
-            let arg = u.input(call.environments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let arg =
+                self.frame.unit.*.input(call.environments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let idx = env_base + i;
             reps
                 .set(
@@ -301,11 +308,7 @@ impl:calls Writer {
             let ctx = self.rt.active.*.ok_or(LlvmBackendErr.VerificationFailed)!;
             self.check_transfer(ctx)!;
         }
-        if indirect {
-            self.ir.load_slot(storage.unwrap())
-        } else {
-            self.ir.transfer(saved, k)
-        }
+        if indirect { self.ir.load_slot(storage.unwrap()) } else { self.ir.transfer(saved, k) }
     }
 }
 
@@ -336,10 +339,9 @@ impl:references FnCtx {
     }
 
     fn reference(*self, ir: *ir_helpers.IrEmit, id: IirInstId, decl: DeclId) -> !LlvmBackendErr Operand {
-        let u = self.unit.*;
         let m = self.module.*;
         let sig = self.signature(self.core(id)!)!;
-        let key = u.callee_for(id);
+        let key = self.unit.*.callee_for(id);
         let conv = if key is k? do { m.link(k).call_conv } else { m.import_convention(decl) }
 
         let name = if key is k? do { m.symbol(k) } else { String.from_str(m.name(decl)) }
@@ -379,7 +381,8 @@ impl:references FnCtx {
         }
 
         let requested = self.signature_cc(sig)!;
-        if requested == conv {
+        let bridge = not ctx and m.hidden_context(decl);
+        if requested == conv and not bridge {
             let target =
                 m
                     .declare(
@@ -415,8 +418,15 @@ impl:references FnCtx {
             adapter_params.push(fp.wire_ty);
         }
         let f =
-            m.declare(label.as_str(), adapter_ret_wire, adapter_params.as_slice(), .fast, .local = true)!;
-        var thunk = Writer.new(u, m, f, adapter_ret_wire);
+            m
+                .declare(
+                    label.as_str(),
+                    adapter_ret_wire,
+                    adapter_params.as_slice(),
+                    .fast,
+                    .role = .internal,
+                )!;
+        var thunk = Writer.new(self.unit.*, m, f, adapter_ret_wire);
         thunk.frame.returns = k;
 
         var param_off = 0u32;
@@ -441,6 +451,10 @@ impl:references FnCtx {
             args.push(val);
         }
 
+        if bridge {
+            args.push(emit_fn.pointer(thunk.root_context()));
+            plans.push(abi.direct(.pointer));
+        }
         let output =
             thunk
                 .invoke_abi(null, name.as_str(), conv, null, ret, args.as_slice(), plans.as_slice(), null)!;

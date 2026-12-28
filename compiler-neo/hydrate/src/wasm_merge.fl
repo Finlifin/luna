@@ -55,7 +55,8 @@ where
 }
 
 pub fn read_uleb128(buf: Slice<u8>, start: usize) -> !HydrateErr Tuple<u32, usize>
-where outcomes read(buf) and system()
+where
+    outcomes read(buf) and system()
 {
     var result: u32 = 0u32;
     var shift: u32 = 0u32;
@@ -217,9 +218,7 @@ fn merge_limits(a: WasmLimits, b: WasmLimits) -> WasmLimits {
 
 fn read_name_slice(buf: Slice<u8>, start: usize, end: usize) -> !HydrateErr Tuple<Slice<u8>, usize> {
     let (len_u32, p1) = read_uleb128(buf, start)!;
-    let name_end? = p1.checked_add(len_u32.as(usize)) else {
-        return error HydrateErr.CorruptProductFormat;
-    }
+    let name_end? = p1.checked_add(len_u32.as(usize)) else { return error HydrateErr.CorruptProductFormat; }
     return error HydrateErr.CorruptProductFormat while name_end > end;
     let name? = buf.slice(p1, name_end) else { return error HydrateErr.CorruptProductFormat; }
     (name, name_end)
@@ -311,17 +310,16 @@ impl ModuleIndexMap {
 
 fn lookup_map(map: *Vec<u32>, idx: u32) -> !HydrateErr u32 {
     let i = idx.as(usize);
-    if i < map.len() {
-        map.get(i).unwrap()
-    } else {
-        error HydrateErr.CorruptProductFormat
-    }
+    if i < map.len() { map.get(i).unwrap() } else { error HydrateErr.CorruptProductFormat }
 }
 
 fn is_valtype_byte(b: u8) -> bool =
     b == 0x7Fu8 or b == 0x7Eu8 or b == 0x7Du8 or b == 0x7Cu8 or b == 0x7Bu8 or b == 0x70u8 or b == 0x6Fu8;
 
-fn copy_raw_bytes(buf: Slice<u8>, pos: usize, count: usize, end: usize, out: *Vec<u8>) -> ![AllocErr, HydrateErr] usize
+fn copy_raw_bytes(buf: Slice<u8>, pos: usize, count: usize, end: usize, out: *Vec<u8>) -> ![
+    AllocErr,
+    HydrateErr,
+] usize
 where
     outcomes modify(out) and kill(out.buffer()) and heap_effect() and read(buf),
 {
@@ -618,6 +616,37 @@ where
 pub fn merge_wasm32_modules(modules: Slice<Slice<u8>>) -> ![AllocErr, HydrateErr] Vec<u8> {
     var out = Vec<u8>.new();
 
+    var scratch = RewriteBuffers {}
+    assemble_wasm32_modules(modules, out.ref, scratch.ref)!;
+    out
+}
+
+-- Keep the inputs and destinations separate across every rewrite. Reuse
+-- the function body buffer when serializing successive code entries.
+struct RewriteBuffers {
+    globals: Vec<u8> = Vec<u8>.new(),
+    elements: Vec<u8> = Vec<u8>.new(),
+    data: Vec<u8> = Vec<u8>.new(),
+    code: Vec<u8> = Vec<u8>.new(),
+}
+
+fn assemble_wasm32_modules(
+    modules: Slice<Slice<u8>>,
+    out: *Vec<u8>,
+    scratch: *RewriteBuffers,
+) -> ![AllocErr, HydrateErr] void
+where
+    requires separated(
+        modules'reach,
+        union_view(
+            out.buffer(),
+            scratch.globals.buffer(),
+            scratch.elements.buffer(),
+            scratch.data.buffer(),
+            scratch.code.buffer(),
+        )
+    ),
+{
     -- Standard 8-byte Wasm v1 header
     out.try_push(WASM_MAGIC_0)!;
     out.try_push(WASM_MAGIC_1)!;
@@ -955,15 +984,12 @@ pub fn merge_wasm32_modules(modules: Slice<Slice<u8>>) -> ![AllocErr, HydrateErr
     }
 
     -- Pass 4: Rewrite Globals, Exports, Start, Elements, Code, and Data using finalized maps.
-    var merged_globals_body = Vec<u8>.new();
     var merged_global_count: u32 = 0u32;
     var merged_exports = Vec<MergedExport>.new();
     var merged_start_func: ?u32 = null;
-    var merged_elems_body = Vec<u8>.new();
     var merged_elem_count: u32 = 0u32;
     var merged_codes_body = Vec<u8>.new();
     var merged_code_count: u32 = 0u32;
-    var merged_data_body = Vec<u8>.new();
     var merged_data_count: u32 = 0u32;
 
     for m in 0usize..n_mods {
@@ -979,10 +1005,16 @@ pub fn merge_wasm32_modules(modules: Slice<Slice<u8>>) -> ![AllocErr, HydrateErr
                     var pos = p0;
                     for _ in 0usize..cnt.as(usize) {
                         return error HydrateErr.CorruptProductFormat while pos + 2usize > sec.payload_end;
-                        merged_globals_body.try_push(mod_bytes[pos].*)!;
-                        merged_globals_body.try_push(mod_bytes[pos + 1usize].*)!;
+                        scratch.globals.try_push(mod_bytes[pos].*)!;
+                        scratch.globals.try_push(mod_bytes[pos + 1usize].*)!;
                         let (pn, _) =
-                            rewrite_wasm_expr(mod_bytes, pos + 2usize, sec.payload_end, mmap, merged_globals_body.ref)!;
+                            rewrite_wasm_expr(
+                                mod_bytes,
+                                pos + 2usize,
+                                sec.payload_end,
+                                mmap,
+                                scratch.globals,
+                            )!;
                         pos = pn;
                         merged_global_count += 1u32;
                     }
@@ -1047,46 +1079,79 @@ pub fn merge_wasm32_modules(modules: Slice<Slice<u8>>) -> ![AllocErr, HydrateErr
                     var pos = p0;
                     for _ in 0usize..cnt.as(usize) {
                         let (flags, p1) = read_uleb128(mod_bytes, pos)!;
-                        return error HydrateErr.CorruptProductFormat while p1 > sec.payload_end or flags > 7u32;
-                        write_uleb128(merged_elems_body.ref, flags)!;
+                        return error HydrateErr.CorruptProductFormat while p1 > sec.payload_end
+                            or flags > 7u32;
+                        write_uleb128(scratch.elements, flags)!;
                         pos = p1;
 
                         let is_active = builtin.math.bit_and(flags, 1u32) == 0u32;
                         let has_table_idx = flags == 2u32 or flags == 6u32;
                         let uses_exprs = flags >= 4u32;
-                        let has_elemkind_or_reftype = flags == 1u32 or flags == 2u32 or flags == 3u32
-                            or flags == 5u32 or flags == 6u32 or flags == 7u32;
+                        let has_elemkind_or_reftype =
+                            flags == 1u32
+                                or flags == 2u32
+                                or flags == 3u32
+                                or flags == 5u32
+                                or flags == 6u32
+                                or flags == 7u32;
 
                         if has_table_idx {
-                            pos = remap_uleb32(mod_bytes, pos, sec.payload_end, mmap.table_map, merged_elems_body.ref)!;
+                            pos =
+                                remap_uleb32(
+                                    mod_bytes,
+                                    pos,
+                                    sec.payload_end,
+                                    mmap.table_map,
+                                    scratch.elements,
+                                )!;
                         }
                         if is_active {
                             let (pn, _) =
-                                rewrite_wasm_expr(mod_bytes, pos, sec.payload_end, mmap, merged_elems_body.ref)!;
+                                rewrite_wasm_expr(
+                                    mod_bytes,
+                                    pos,
+                                    sec.payload_end,
+                                    mmap,
+                                    scratch.elements,
+                                )!;
                             pos = pn;
                         }
                         if has_elemkind_or_reftype {
-                            pos = copy_raw_bytes(mod_bytes, pos, 1usize, sec.payload_end, merged_elems_body.ref)!;
+                            pos =
+                                copy_raw_bytes(
+                                    mod_bytes,
+                                    pos,
+                                    1usize,
+                                    sec.payload_end,
+                                    scratch.elements,
+                                )!;
                         }
                         let (item_cnt, p_items) = read_uleb128(mod_bytes, pos)!;
                         return error HydrateErr.CorruptProductFormat while p_items > sec.payload_end;
-                        write_uleb128(merged_elems_body.ref, item_cnt)!;
+                        write_uleb128(scratch.elements, item_cnt)!;
                         pos = p_items;
                         if uses_exprs {
                             for _ in 0usize..item_cnt.as(usize) {
                                 let (pn, _) =
-                                    rewrite_wasm_expr(mod_bytes, pos, sec.payload_end, mmap, merged_elems_body.ref)!;
+                                    rewrite_wasm_expr(
+                                        mod_bytes,
+                                        pos,
+                                        sec.payload_end,
+                                        mmap,
+                                        scratch.elements,
+                                    )!;
                                 pos = pn;
                             }
                         } else {
                             for _ in 0usize..item_cnt.as(usize) {
-                                pos = remap_uleb32(
-                                    mod_bytes,
-                                    pos,
-                                    sec.payload_end,
-                                    mmap.func_map,
-                                    merged_elems_body.ref,
-                                )!;
+                                pos =
+                                    remap_uleb32(
+                                        mod_bytes,
+                                        pos,
+                                        sec.payload_end,
+                                        mmap.func_map,
+                                        scratch.elements,
+                                    )!;
                             }
                         }
                         merged_elem_count += 1u32;
@@ -1103,24 +1168,25 @@ pub fn merge_wasm32_modules(modules: Slice<Slice<u8>>) -> ![AllocErr, HydrateErr
                         }
                         return error HydrateErr.CorruptProductFormat while b_end > sec.payload_end;
 
-                        var new_body = Vec<u8>.try_with_capacity(body_len.as(usize) + 8usize)!;
+                        scratch.code.clear();
+                        scratch.code.try_reserve(body_len.as(usize))!;
                         let (n_local_decls, p_loc0) = read_uleb128(mod_bytes, b_start)!;
                         return error HydrateErr.CorruptProductFormat while p_loc0 > b_end;
-                        write_uleb128(new_body.ref, n_local_decls)!;
+                        write_uleb128(scratch.code, n_local_decls)!;
                         var bpos = p_loc0;
                         for _ in 0usize..n_local_decls.as(usize) {
-                            bpos = copy_uleb32(mod_bytes, bpos, b_end, new_body.ref)!;
-                            bpos = copy_raw_bytes(mod_bytes, bpos, 1usize, b_end, new_body.ref)!;
+                            bpos = copy_uleb32(mod_bytes, bpos, b_end, scratch.code)!;
+                            bpos = copy_raw_bytes(mod_bytes, bpos, 1usize, b_end, scratch.code)!;
                         }
                         let (after_expr, body_uses_dc) =
-                            rewrite_wasm_expr(mod_bytes, bpos, b_end, mmap, new_body.ref)!;
+                            rewrite_wasm_expr(mod_bytes, bpos, b_end, mmap, scratch.code)!;
                         return error HydrateErr.CorruptProductFormat while after_expr != b_end;
                         if body_uses_dc {
                             has_data_count_sec = true;
                         }
 
-                        write_uleb128(merged_codes_body.ref, new_body.len().as(u32))!;
-                        merged_codes_body.try_extend_from_slice(new_body.as_slice())!;
+                        write_uleb128(merged_codes_body.ref, scratch.code.len().as(u32))!;
+                        merged_codes_body.try_extend_from_slice(scratch.code.as_slice())!;
                         merged_code_count += 1u32;
                         pos = b_end;
                     }
@@ -1131,21 +1197,42 @@ pub fn merge_wasm32_modules(modules: Slice<Slice<u8>>) -> ![AllocErr, HydrateErr
                     var pos = p0;
                     for _ in 0usize..cnt.as(usize) {
                         let (flags, p1) = read_uleb128(mod_bytes, pos)!;
-                        return error HydrateErr.CorruptProductFormat while p1 > sec.payload_end or flags > 2u32;
-                        write_uleb128(merged_data_body.ref, flags)!;
+                        return error HydrateErr.CorruptProductFormat while p1 > sec.payload_end
+                            or flags > 2u32;
+                        write_uleb128(scratch.data, flags)!;
                         pos = p1;
                         if flags == 2u32 {
-                            pos = remap_uleb32(mod_bytes, pos, sec.payload_end, mmap.mem_map, merged_data_body.ref)!;
+                            pos =
+                                remap_uleb32(
+                                    mod_bytes,
+                                    pos,
+                                    sec.payload_end,
+                                    mmap.mem_map,
+                                    scratch.data,
+                                )!;
                         }
                         if flags == 0u32 or flags == 2u32 {
                             let (pn, _) =
-                                rewrite_wasm_expr(mod_bytes, pos, sec.payload_end, mmap, merged_data_body.ref)!;
+                                rewrite_wasm_expr(
+                                    mod_bytes,
+                                    pos,
+                                    sec.payload_end,
+                                    mmap,
+                                    scratch.data,
+                                )!;
                             pos = pn;
                         }
                         let (dlen, p_bytes) = read_uleb128(mod_bytes, pos)!;
                         return error HydrateErr.CorruptProductFormat while p_bytes > sec.payload_end;
-                        write_uleb128(merged_data_body.ref, dlen)!;
-                        pos = copy_raw_bytes(mod_bytes, p_bytes, dlen.as(usize), sec.payload_end, merged_data_body.ref)!;
+                        write_uleb128(scratch.data, dlen)!;
+                        pos =
+                            copy_raw_bytes(
+                                mod_bytes,
+                                p_bytes,
+                                dlen.as(usize),
+                                sec.payload_end,
+                                scratch.data,
+                            )!;
                         merged_data_count += 1u32;
                     }
                 },
@@ -1157,13 +1244,12 @@ pub fn merge_wasm32_modules(modules: Slice<Slice<u8>>) -> ![AllocErr, HydrateErr
     -- Pass 5: Emit all sections in Wasm Core 2.0 canonical order:
     -- Type(1), Import(2), Function(3), Table(4), Memory(5), Global(6),
     -- Export(7), Start(8), Element(9), DataCount(12), Code(10), Data(11), Custom(0).
-
     if not merged_types.is_empty() {
         var body = Vec<u8>.new();
         for i in 0usize..merged_types.len() {
             body.try_extend_from_slice(merged_types.get_ref(i).unwrap().as_slice())!;
         }
-        emit_prefixed_section(out.ref, WASM_SEC_TYPE, merged_types.len().as(u32), body.as_slice())!;
+        emit_prefixed_section(out, WASM_SEC_TYPE, merged_types.len().as(u32), body.as_slice())!;
     }
 
     if not merged_imports.is_empty() {
@@ -1179,7 +1265,7 @@ pub fn merge_wasm32_modules(modules: Slice<Slice<u8>>) -> ![AllocErr, HydrateErr
                 body.try_extend_from_slice(imp.desc_bytes.as_slice())!;
             }
         }
-        emit_prefixed_section(out.ref, WASM_SEC_IMPORT, merged_imports.len().as(u32), body.as_slice())!;
+        emit_prefixed_section(out, WASM_SEC_IMPORT, merged_imports.len().as(u32), body.as_slice())!;
     }
 
     if not merged_func_types.is_empty() {
@@ -1187,23 +1273,33 @@ pub fn merge_wasm32_modules(modules: Slice<Slice<u8>>) -> ![AllocErr, HydrateErr
         for i in 0usize..merged_func_types.len() {
             write_uleb128(body.ref, merged_func_types.get(i).unwrap())!;
         }
-        emit_prefixed_section(out.ref, WASM_SEC_FUNCTION, merged_func_types.len().as(u32), body.as_slice())!;
+        emit_prefixed_section(
+            out,
+            WASM_SEC_FUNCTION,
+            merged_func_types.len().as(u32),
+            body.as_slice(),
+        )!;
     }
 
     if merged_table_count > 0u32 {
-        emit_prefixed_section(out.ref, WASM_SEC_TABLE, merged_table_count, merged_tables_body.as_slice())!;
+        emit_prefixed_section(out, WASM_SEC_TABLE, merged_table_count, merged_tables_body.as_slice())!;
     }
 
     if imp_mem_import_idx.is_none() {
         if merged_def_memory is mem_lim? do {
             var body = Vec<u8>.new();
             write_limits(body.ref, mem_lim)!;
-            emit_prefixed_section(out.ref, WASM_SEC_MEMORY, 1u32, body.as_slice())!;
+            emit_prefixed_section(out, WASM_SEC_MEMORY, 1u32, body.as_slice())!;
         }
     }
 
     if merged_global_count > 0u32 {
-        emit_prefixed_section(out.ref, WASM_SEC_GLOBAL, merged_global_count, merged_globals_body.as_slice())!;
+        emit_prefixed_section(
+            out,
+            WASM_SEC_GLOBAL,
+            merged_global_count,
+            scratch.globals.as_slice(),
+        )!;
     }
 
     if not merged_exports.is_empty() {
@@ -1214,27 +1310,27 @@ pub fn merge_wasm32_modules(modules: Slice<Slice<u8>>) -> ![AllocErr, HydrateErr
             body.try_push(exp.kind.*)!;
             write_uleb128(body.ref, exp.idx.*)!;
         }
-        emit_prefixed_section(out.ref, WASM_SEC_EXPORT, merged_exports.len().as(u32), body.as_slice())!;
+        emit_prefixed_section(out, WASM_SEC_EXPORT, merged_exports.len().as(u32), body.as_slice())!;
     }
 
     if merged_start_func is start_fn? do {
-        emit_prefixed_section(out.ref, WASM_SEC_START, start_fn, Slice<u8>.empty())!;
+        emit_prefixed_section(out, WASM_SEC_START, start_fn, Slice<u8>.empty())!;
     }
 
     if merged_elem_count > 0u32 {
-        emit_prefixed_section(out.ref, WASM_SEC_ELEMENT, merged_elem_count, merged_elems_body.as_slice())!;
+        emit_prefixed_section(out, WASM_SEC_ELEMENT, merged_elem_count, scratch.elements.as_slice())!;
     }
 
     if has_data_count_sec {
-        emit_prefixed_section(out.ref, WASM_SEC_DATA_COUNT, merged_data_count, Slice<u8>.empty())!;
+        emit_prefixed_section(out, WASM_SEC_DATA_COUNT, merged_data_count, Slice<u8>.empty())!;
     }
 
     if merged_code_count > 0u32 {
-        emit_prefixed_section(out.ref, WASM_SEC_CODE, merged_code_count, merged_codes_body.as_slice())!;
+        emit_prefixed_section(out, WASM_SEC_CODE, merged_code_count, merged_codes_body.as_slice())!;
     }
 
     if merged_data_count > 0u32 {
-        emit_prefixed_section(out.ref, WASM_SEC_DATA, merged_data_count, merged_data_body.as_slice())!;
+        emit_prefixed_section(out, WASM_SEC_DATA, merged_data_count, scratch.data.as_slice())!;
     }
 
     -- Append custom sections (id == 0) in deterministic module order
@@ -1245,12 +1341,10 @@ pub fn merge_wasm32_modules(modules: Slice<Slice<u8>>) -> ![AllocErr, HydrateErr
             let sec = secs.get(s).unwrap();
             continue while sec.sec_id != WASM_SEC_CUSTOM;
             emit_raw_section(
-                out.ref,
+                out,
                 WASM_SEC_CUSTOM,
                 mod_bytes.slice(sec.payload_start, sec.payload_end).unwrap(),
             )!;
         }
     }
-
-    out
 }

@@ -380,18 +380,17 @@ test selected_derivation_rejects_wrong_interface_and_invalid_method {
     let path = overlay_path("luna-derive-invalid");
     let req = SemanticRequest { path: path.as_str() }
     var engine = DriverEngine.new(SessionOptions.default_options());
-    let cases =
-        [
-            "trait A {} trait B {} derive fn local for B {} struct S {} derive A.use(local) for S;",
-            "trait A { fn val(self) -> bool; } derive fn local for A {} struct S {} derive "
-            "A.use(local) for S;",
-            "trait A { fn val(self) -> bool; } derive fn local for A { fn val(self) -> u32 { 3u32 } } "
-            "struct S {} derive A.use(local) for S;",
-            "trait A { fn val() -> bool; } derive fn local for A { fn val() -> bool { true } } struct "
-            "S {} derive A.use(local) for S; fn bad(x:S) -> bool { x.as(A).val() }",
-            "trait A {} const choose = { __flurry_derivation_default: true } ^choose derive fn x for "
-            "A {} ^choose derive fn y for A {} struct S {} derive A for S;",
-        ];
+    let cases = [
+        "trait A {} trait B {} derive fn local for B {} struct S {} derive A.use(local) for S;",
+        "trait A { fn val(self) -> bool; } derive fn local for A {} struct S {} derive "
+        "A.use(local) for S;",
+        "trait A { fn val(self) -> bool; } derive fn local for A { fn val(self) -> u32 { 3u32 } } "
+        "struct S {} derive A.use(local) for S;",
+        "trait A { fn val() -> bool; } derive fn local for A { fn val() -> bool { true } } struct "
+        "S {} derive A.use(local) for S; fn bad(x:S) -> bool { x.as(A).val() }",
+        "trait A {} const choose = { __flurry_derivation_default: true } ^choose derive fn x for "
+        "A {} ^choose derive fn y for A {} struct S {} derive A for S;",
+    ];
     for i in 0usize..cases.len() {
         engine.set_overlay(req.path, cases[i].*).unwrap();
         let response = engine.execute_semantic(.check_cmd, req).unwrap();
@@ -556,24 +555,23 @@ test opaque_closure_results_keep_only_their_declared_or_owned_origins {
     let path = overlay_path("closure-origins");
     let req = SemanticRequest { path: path.as_str() }
     var engine = DriverEngine.new(SessionOptions.default_options());
-    let cases =
-        [
-            "pub fn forward(f:%c fn()->u32) -> %c fn()->u32 where c:Type.vars.Closure { f }",
-            "struct Packet where C:Type.vars.Closure { callback:%C fn()->u32, } "
-            "pub fn save(f:%c fn()->u32) -> Packet<c> where c:Type.vars.Closure { "
-            "Packet<c> { callback:f } }",
-            "struct Packet where C:Type.vars.Closure { callback:%C fn()->u32, } "
-            "pub fn save(f:%c fn()->u32,g:%c fn()->u32) -> &g Packet<c> where c:Type.vars.Closure { "
-            "Packet<c> { callback:f } }",
-            "struct Packet where C:Type.vars.Closure { callback:%C fn()->u32, text:str, } "
-            "pub fn save(f:%c fn()->u32,text:str) -> Packet<c> where c:Type.vars.Closure { "
-            "Packet<c> { callback:f, text:text } }",
-            "struct Packet where C:Type.vars.Closure { callback:%C fn()->u32, } "
-            "pub fn save(f:%c fn()->u32) -> Packet<c> where c:Type.vars.Closure { "
-            "Packet<c> { callback:f } } "
-            "pub fn forward(a:%c fn()->u32,b:%c fn()->u32) -> &a Packet<c> where c:Type.vars.Closure { "
-            "save(b) }",
-        ];
+    let cases = [
+        "pub fn forward(f:%c fn()->u32) -> %c fn()->u32 where c:Type.vars.Closure { f }",
+        "struct Packet where C:Type.vars.Closure { callback:%C fn()->u32, } "
+        "pub fn save(f:%c fn()->u32) -> Packet<c> where c:Type.vars.Closure { "
+        "Packet<c> { callback:f } }",
+        "struct Packet where C:Type.vars.Closure { callback:%C fn()->u32, } "
+        "pub fn save(f:%c fn()->u32,g:%c fn()->u32) -> &g Packet<c> where c:Type.vars.Closure { "
+        "Packet<c> { callback:f } }",
+        "struct Packet where C:Type.vars.Closure { callback:%C fn()->u32, text:str, } "
+        "pub fn save(f:%c fn()->u32,text:str) -> Packet<c> where c:Type.vars.Closure { "
+        "Packet<c> { callback:f, text:text } }",
+        "struct Packet where C:Type.vars.Closure { callback:%C fn()->u32, } "
+        "pub fn save(f:%c fn()->u32) -> Packet<c> where c:Type.vars.Closure { "
+        "Packet<c> { callback:f } } "
+        "pub fn forward(a:%c fn()->u32,b:%c fn()->u32) -> &a Packet<c> where c:Type.vars.Closure { "
+        "save(b) }",
+    ];
     for i in 0usize..cases.len() {
         engine.set_overlay(req.path, cases[i].*).unwrap();
         let checked = engine.execute_semantic(.check_cmd, req).unwrap();
@@ -603,13 +601,12 @@ test open_field_names_require_a_fixed_head_and_a_transparent_query {
         "pure comptime fn labels(t:Type) -> meta.Sequence<Symbol> { "
         "const bytes:u32 = false; meta.names(t) } ";
     let wrapped = std.fmt.format("{}labels(Self){}", record, body);
-    let programs =
-        [
-            std.fmt.format("{}meta.names(Self){}", record, body),
-            std.fmt.format("{}{}", transparent, wrapped.as_str()),
-            std.fmt.format("{}{}", wrapped.as_str(), transparent),
-            std.fmt.format("{}{}", ill_typed, wrapped.as_str()),
-        ];
+    let programs = [
+        std.fmt.format("{}meta.names(Self){}", record, body),
+        std.fmt.format("{}{}", transparent, wrapped.as_str()),
+        std.fmt.format("{}{}", wrapped.as_str(), transparent),
+        std.fmt.format("{}{}", ill_typed, wrapped.as_str()),
+    ];
     for i in 0usize..programs.len() {
         engine.set_overlay(req.path, programs[i].as_str()).unwrap();
         let checked = engine.execute_semantic(.check_cmd, req).unwrap();
@@ -652,12 +649,10 @@ test canonical_mounts_preserve_lexical_scope_and_compete_in_the_ordinary_index {
         "impl:build Thing { pub fn value()->u32 { seven() } } "
         "impl:extra Thing { pub fn add()->u32 { 3u32 } } } ";
     let calls = "fn main()->i32 { (Thing.value() + Thing.add()).as(i32) }";
-    for
-        location in [
-            "pub struct Thing { impl use parts.{build, extra}; } ",
-            "pub struct Thing {} impl use parts.build; impl use parts.extra; ",
-        ]
-    {
+    for location in [
+        "pub struct Thing { impl use parts.{build, extra}; } ",
+        "pub struct Thing {} impl use parts.build; impl use parts.extra; ",
+    ] {
         let source = std.fmt.format("{}{}{}", parts, location, calls);
         engine.set_overlay(req.path, source.as_str()).unwrap();
         std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
@@ -667,13 +662,11 @@ test canonical_mounts_preserve_lexical_scope_and_compete_in_the_ordinary_index {
     let consumer =
         "struct Thing { p:u32, impl use parts.show; } "
         "fn main()->i32 { Thing { p:1u32 }.as(Key).read().as(i32) }";
-    for
-        provider in [
-            "pub mod parts { impl:show Key for Thing { pub fn read(*self)->u32 { 7u32 } } } ",
-            "pub mod parts { derive fn make for Key { fn read(*self)->u32 { 7u32 } } "
-            "derive:show Key.use(make) for Thing; } ",
-        ]
-    {
+    for provider in [
+        "pub mod parts { impl:show Key for Thing { pub fn read(*self)->u32 { 7u32 } } } ",
+        "pub mod parts { derive fn make for Key { fn read(*self)->u32 { 7u32 } } "
+        "derive:show Key.use(make) for Thing; } ",
+    ] {
         let source = std.fmt.format("{}{}{}", api, provider, consumer);
         engine.set_overlay(req.path, source.as_str()).unwrap();
         std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
@@ -707,25 +700,23 @@ test invalid_mounts_do_not_bind_or_reactivate_the_fragment {
     let parts =
         "pub struct Thing {} pub mod parts { impl:build Thing { pub fn value()->u32 { 7u32 } } "
         "pub impl:exposed Thing {} } ";
-    for
-        invalid in [
-            "impl use parts.build; impl use parts.build;",
-            "use parts.build as b; impl use b; impl use parts.build;",
-            "impl use parts.exposed;",
-            "struct Wrong { impl use parts.build; }",
-            "mod wrong { impl use parts.build; }",
-            "impl use parts.build as chosen;",
-            "impl use parts.*;",
-            "pub impl use parts.build;",
-            "comptime impl use parts.build;",
-            "trait Other { impl use parts.build; }",
-            "impl Thing { impl use parts.build; }",
-            "impl use Thing;",
-            "impl use parts.build; fn w(t:Thing)->Thing { t.as(parts.build) }",
-            "impl use parts.build; fn w()->u32 { build.value() }",
-            "use parts.build; fn w()->u32 { Thing.value() }",
-        ]
-    {
+    for invalid in [
+        "impl use parts.build; impl use parts.build;",
+        "use parts.build as b; impl use b; impl use parts.build;",
+        "impl use parts.exposed;",
+        "struct Wrong { impl use parts.build; }",
+        "mod wrong { impl use parts.build; }",
+        "impl use parts.build as chosen;",
+        "impl use parts.*;",
+        "pub impl use parts.build;",
+        "comptime impl use parts.build;",
+        "trait Other { impl use parts.build; }",
+        "impl Thing { impl use parts.build; }",
+        "impl use Thing;",
+        "impl use parts.build; fn w(t:Thing)->Thing { t.as(parts.build) }",
+        "impl use parts.build; fn w()->u32 { build.value() }",
+        "use parts.build; fn w()->u32 { Thing.value() }",
+    ] {
         let source = std.fmt.format("{}{}", parts, invalid);
         engine.set_overlay(req.path, source.as_str()).unwrap();
         std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 1i32);
@@ -794,17 +785,16 @@ test gradual_comptime_recovery_rejects_unrelated_or_stale_evidence {
     let path = overlay_path("luna-gradual");
     let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
     var engine = DriverEngine.new(SessionOptions.default_options());
-    let cases =
-        [
-            "pub fn main() -> i32 { const n=meta.value_as(42u32,i32); n }",
-            "struct A { x:i32, } struct B { x:i32, } pub fn main() -> i32 { "
-            "const r=meta.value_as(A { x:42i32 },B); r.x }",
-            "comptime fn stale() -> i32 { var item:Any=42i32; let before=meta.value_type(item); "
-            "item=42u64; let _=meta.value_as(item,before); 42i32 } "
-            "pub fn main() -> i32 { const n=stale(); n }",
-            "pub fn main() -> i32 { const code:<|-i32> = do { "
-            "let open:<x:i32|-i32> = '(x); meta.value_as(open,<|-i32>) } ~<code> }",
-        ];
+    let cases = [
+        "pub fn main() -> i32 { const n=meta.value_as(42u32,i32); n }",
+        "struct A { x:i32, } struct B { x:i32, } pub fn main() -> i32 { "
+        "const r=meta.value_as(A { x:42i32 },B); r.x }",
+        "comptime fn stale() -> i32 { var item:Any=42i32; let before=meta.value_type(item); "
+        "item=42u64; let _=meta.value_as(item,before); 42i32 } "
+        "pub fn main() -> i32 { const n=stale(); n }",
+        "pub fn main() -> i32 { const code:<|-i32> = do { "
+        "let open:<x:i32|-i32> = '(x); meta.value_as(open,<|-i32>) } ~<code> }",
+    ];
     for source in cases {
         engine.set_overlay(req.path, source).unwrap();
         let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
@@ -817,16 +807,15 @@ test code_composition_checks_all_children_before_runtime_selection {
     let path = overlay_path("luna-code-join");
     let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
     var engine = DriverEngine.new(SessionOptions.default_options());
-    let inputs =
-        [
-            "meta.seq(x,x)",
-            "meta.seq(42i32,x)",
-            "meta.branch(x,x,x)",
-            "meta.branch(c,x,c)",
-            "meta.branch(c,x,false)",
-            "do { let p:<a:i32|-i32> = '(a); let q:<a:bool|-i32> = '(0i32); meta.branch(c,p,q) }",
-            "do { let p:<a:i32|-i32> = '(a); meta.branch(c,p,x) }",
-        ];
+    let inputs = [
+        "meta.seq(x,x)",
+        "meta.seq(42i32,x)",
+        "meta.branch(x,x,x)",
+        "meta.branch(c,x,c)",
+        "meta.branch(c,x,false)",
+        "do { let p:<a:i32|-i32> = '(a); let q:<a:bool|-i32> = '(0i32); meta.branch(c,p,q) }",
+        "do { let p:<a:i32|-i32> = '(a); meta.branch(c,p,x) }",
+    ];
     for input in inputs {
         let source =
             std
@@ -975,11 +964,14 @@ test witnessed_pointer_results_keep_the_declared_projection_in_outcomes {
 
     -- The selected method borrows only the left field. Replacing its
     -- result by the receiver would also authorize the right field.
-    let invalid = std.fmt.format(
-        "{}{}",
-        valid,
-        "pub fn invalid(p: *Pair) where outcomes kill(p[0usize]'refcell) { other(p); }\n",
-    );
+    let invalid =
+        std
+            .fmt
+            .format(
+                "{}{}",
+                valid,
+                "pub fn invalid(p: *Pair) where outcomes kill(p[0usize]'refcell) { other(p); }\n",
+            );
     engine.set_overlay(req.path, invalid.as_str()).unwrap();
     let bad = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(bad.exit_code, 1i32);

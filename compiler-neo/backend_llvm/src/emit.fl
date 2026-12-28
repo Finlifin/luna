@@ -6,15 +6,25 @@ use luna_pool.{PoolLayoutWorld, SemanticPool, TermId}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
+enum FunctionRole {
+    imported,
+    internal,
+    exported,
+}
+
+derive Clone, Copy, Eq for FunctionRole;
+
 struct Static {
     decl: DeclId,
+    core: TermId,
+    constant: ?luna_base.Digest256,
     symbol: llvm_kit.Global,
 }
 
 derive Clone, Copy for Static;
 
 struct PendingOptionCtor {
-    decl: DeclId,
+    index: usize,
     offset: usize,
     subject: TermId,
     key: PhysicalCodegenKey,
@@ -34,6 +44,7 @@ struct Program {
     pending_ctors: Vec<PendingOptionCtor> = Vec<PendingOptionCtor>.new(),
     lookup_ready: bool = false,
     sequence: u32 = 0u32,
+    failed_decl: ?*?DeclId = null,
 
     impl use types.types;
     impl use abi.classify;
@@ -52,7 +63,7 @@ impl Program {
         args: Slice<LlvmTypeKind>,
         cc: llvm_kit.CallingConvention,
         .variadic: bool = false,
-        .local: bool = false,
+        .role: FunctionRole = .imported,
     ) -> &(self.ctx.*, self.ir.*) !LlvmBackendErr llvm_kit.Function
     where
         outcomes read(self, name, args) and io_effect(),
@@ -96,8 +107,13 @@ impl Program {
             }
         }
 
-        if local {
-            f.symbol(.internal).unwrap();
+        if role == .internal {
+            f.symbol(.internal)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        }
+        if role != .imported {
+            emit_fn.attach_target_string_attributes(self, f)!;
         }
         f
     }
@@ -112,13 +128,28 @@ impl Program {
 
     fn name(*self, id: DeclId) -> &self str {
         let info? = self.cfg.*.info.* else { return ""; }
-        let entry? = info.declarations.get(id.index()) else { return ""; }
+        let entry? = info.declaration(id) else { return ""; }
         info.strings.*.get(entry.name).unwrap_or("")
     }
 
     fn owner(*self, id: DeclId) -> Tuple<u32, u32> {
         let d? = self.decl(id) else { return (65536u32, 0u32); }
         (if d.owner_pkg is pkg? do { pkg.raw_u16().as(u32) } else { 65536u32 }, d.owner_module)
+    }
+
+    fn storage_symbol(*self, decl: DeclId, identity: ?luna_base.Digest256) -> String {
+        let (pkg, origin) = self.owner(decl);
+        var name = std.fmt.format("_FL3D{}_{}_{}", pkg, origin, decl.raw_u32());
+        if identity is digest? do {
+            name.push_str("C");
+            append_suffix(name.ref, digest);
+        }
+        name
+    }
+
+    fn hidden_context(*self, id: DeclId) -> bool {
+        let row? = self.decl(id) else { return false; }
+        row.hidden_context
     }
 
     fn import_convention(*self, id: DeclId) -> luna_iir.CallConv {
@@ -183,22 +214,26 @@ impl Program {
         let dispatch = key.dispatch_hash.bytes;
         hash.write_bytes(args.as_slice());
         hash.write_bytes(dispatch.as_slice());
-        let data = hash.finish_256().bytes;
-        let chars = "abcdefghijklmnopqrstuvwxyz234567";
-        var acc = 0u32;
-
-        var n = 0u32;
-        for i in 0usize..20usize {
-            acc = acc * 256u32 + data[i].*.as(u32);
-            n += 8u32;
-            while n >= 5u32 {
-                n -= 5u32;
-                let at = acc.wrapping_shr(n).as(u64);
-                result.push_str(chars.slice(at, at + 1u64).unwrap());
-                acc = acc % 1u32.wrapping_shl(n);
-            }
-        }
+        append_suffix(result.ref, hash.finish_256());
         result
+    }
+}
+
+fn append_suffix(result: *String, digest: luna_base.Digest256) {
+    let data = digest.bytes;
+    let chars = "abcdefghijklmnopqrstuvwxyz234567";
+    var acc = 0u32;
+
+    var n = 0u32;
+    for i in 0usize..20usize {
+        acc = acc * 256u32 + data[i].*.as(u32);
+        n += 8u32;
+        while n >= 5u32 {
+            n -= 5u32;
+            let at = acc.wrapping_shr(n).as(u64);
+            result.push_str(chars.slice(at, at + 1u64).unwrap());
+            acc = acc % 1u32.wrapping_shl(n);
+        }
     }
 }
 
@@ -227,16 +262,30 @@ fn render(
                     .ok_or(LlvmBackendErr.VerificationFailed)!;
             world
                 .register(
-                    DeclId.new(j.as(u32)).unwrap(),
+                    if info.selected.is_empty() {
+                        DeclId.new(j.as(u32)).unwrap()
+                    } else {
+                        info.selected.get(j).ok_or(LlvmBackendErr.VerificationFailed)!
+                    },
                     definition.kind,
                     fields,
                     .niche = definition.niche,
                     .encoding = definition.encoding,
+                    .minimum_alignment = definition.minimum_alignment,
+                    .field_alignments = info.field_alignments(definition),
                 );
         }
     }
 
-    var module = Program { ctx: ctx, ir: ir, cgu: cgu, pool: pool, cfg: cfg, world: world.ref }
+    var module = Program {
+        ctx: ctx,
+        ir: ir,
+        cgu: cgu,
+        pool: pool,
+        cfg: cfg,
+        world: world.ref,
+        failed_decl: failed_decl,
+    }
     if cfg.debug.* != .none {
         let detail = if cfg.debug.* == .full {
             llvm_kit.DebugDetail.full
@@ -255,31 +304,32 @@ fn render(
         let debug = ir.debug_info(primary, ".", detail, cfg.opt_level.* != 0u8 or cfg.opt_size.* != 0u8)! {
             _ => return error LlvmBackendErr.EmitFailed,
         }
-        definitions(module.ref, debug.ref, failed_decl)!;
+        definitions(module.ref, debug.ref)!;
         debug.annotate_all()! {
             _ => return error LlvmBackendErr.EmitFailed,
         }
     } else {
-        definitions(module.ref, null, failed_decl)!;
+        definitions(module.ref, null)!;
     }
 }
 
-fn definitions(
-    module: *Program,
-    session: ?*llvm_kit.DebugInfo,
-    failed_decl: ?*?DeclId,
-) -> !LlvmBackendErr void {
+fn definitions(module: *Program, session: ?*llvm_kit.DebugInfo) -> !LlvmBackendErr void
+where
+    requires separated(session'reach, module.world.*.cache_view()),
+{
     for i in 0usize..module.cgu.*.units.len() {
         let unit = module.cgu.*.units[i];
-        if failed_decl is out? do {
+        if module.failed_decl.* is out? do {
             out.* = unit.key.decl.*;
         }
         luna_iir.verify_iir_unit(unit, module.pool.*, .info = module.cfg.*.info.*)! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
-        emit_fn.function(unit, module, .debug = session)!;
+        -- Verification may intern types. Take the emission input from
+        -- the CGU again after the pool update.
+        emit_fn.function(i, module, .debug = session)!;
     }
-    if failed_decl is out? do {
+    if module.failed_decl.* is out? do {
         out.* = null;
     }
     emit_global_ctors(module)!;
@@ -290,40 +340,11 @@ fn emit_global_ctors(module: *Program) -> !LlvmBackendErr void {
     return error LlvmBackendErr.VerificationFailed while module.cgu.*.units.is_empty();
     let ctor_name = std.fmt.format(".ctor.opt{}", module.serial());
     let f =
-        module
-            .declare(ctor_name.as_str(), .unit_type, Slice<LlvmTypeKind>.empty(), .c, .local = true)!;
+        module.declare(ctor_name.as_str(), .unit_type, Slice<LlvmTypeKind>.empty(), .c, .role = .internal)!;
     var w = Writer.new(module.cgu.*.units[0usize], module, f, .unit_type);
     for i in 0usize..module.pending_ctors.len() {
         let item = module.pending_ctors.get(i).unwrap();
-        var found: ?llvm_kit.Global = null;
-        for g in 0usize..module.globals.len() {
-            let st = module.globals.get(g).unwrap();
-            if st.decl == item.decl {
-                found = st.symbol;
-                break;
-            }
-        }
-        let global = found.ok_or(LlvmBackendErr.VerificationFailed)!;
-        let base_ptr = ir_helpers.addr_of(w.ir.keep(.pointer, w.ir.f.global_address(global).unwrap()));
-        let sym = module.symbol(item.key);
-        var args = Vec<ir_helpers.Operand>.new();
-        var reps = Vec<backend.CAbiParamPlan>.new();
-        -- A module initializer has no enclosing function environment.
-        return error LlvmBackendErr.VerificationFailed while item.env_count != 0u16;
-        let val =
-            w
-                .invoke_abi(
-                    null,
-                    sym.as_str(),
-                    .flurry_fast,
-                    null,
-                    item.subject,
-                    args.as_slice(),
-                    reps.as_slice(),
-                    null,
-                )!;
-        let dst = w.ir.at_offset(base_ptr, item.offset.as(u32));
-        w.ir.store(dst, val);
+        emit_initializer(w.ref, item)!;
     }
     w.finish(null);
 
@@ -349,4 +370,62 @@ fn emit_global_ctors(module: *Program) -> !LlvmBackendErr void {
     global.symbol(.appending)! {
         _ => return error LlvmBackendErr.EmitFailed,
     }
+}
+
+fn emit_initializer(w: *Writer, item: PendingOptionCtor) -> !LlvmBackendErr void {
+    let module = w.frame.module.*;
+    let owner = module.globals.get(item.index).ok_or(LlvmBackendErr.VerificationFailed)!;
+    let global = owner.symbol;
+    let name = module.storage_symbol(owner.decl, owner.constant);
+
+    -- Coalesced storage may have constructors in several modules.
+    -- All entries for one field share a single initialization flag.
+    let guard_name = std.fmt.format("{}.init.{}", name.as_str(), item.offset);
+    let zero = w.ir.f.*.constant_of(w.ir.ty(.integer(8u32)), 0u64).unwrap();
+    let guard = module.ir.*.global_variable(zero, .symbol = guard_name.as_str())! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    guard.symbol(.link_once_odr).unwrap();
+    let flag = w.ir.keep(.pointer, w.ir.f.*.global_address(guard).unwrap());
+    let byte = LlvmTypeKind.integer(8u32);
+    let first = w.ir.number(byte, 1u64);
+    let old = w
+        .ir
+        .builder
+        .atomic_rmw(
+            .exchange,
+            w.ir.storage(ir_helpers.addr_of(flag), byte),
+            w.ir.resolve_value(first),
+            .monotonic,
+        )! {
+        _ => return error LlvmBackendErr.VerificationFailed,
+    }
+    let initialize = w.fresh();
+    let done = w.fresh();
+    let needed = w.ir.cmp(.eq, w.ir.keep(byte, old), w.ir.number(byte, 0u64));
+    w.branch(needed, initialize, done);
+    w.mark(initialize);
+    let base_ptr = ir_helpers.addr_of(w.ir.keep(.pointer, w.ir.f.*.global_address(global).unwrap()));
+    let sym = module.symbol(item.key);
+    var args = Vec<ir_helpers.Operand>.new();
+    var reps = Vec<backend.CAbiParamPlan>.new();
+
+    -- A module initializer has no enclosing function environment.
+    return error LlvmBackendErr.VerificationFailed while item.env_count != 0u16;
+    let val =
+        w
+            .invoke_abi(
+                null,
+                sym.as_str(),
+                .flurry_fast,
+                null,
+                item.subject,
+                args.as_slice(),
+                reps.as_slice(),
+                null,
+            )!;
+    let dst = w.ir.at_offset(base_ptr, item.offset.as(u32));
+    w.ir.store(dst, val);
+    w.jump(done);
+    w.mark(done);
 }

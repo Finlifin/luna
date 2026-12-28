@@ -22,7 +22,7 @@ use luna_base.{
     SymId,
     TargetSpec,
 }
-use luna_pool.{NominalKind, SemanticPool, TermId}
+use luna_pool.{NominalKind, SemanticPool, TermId, TypeRef}
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 use unit.{IirInstId, IirUnit}
@@ -143,6 +143,9 @@ derive Clone, Copy, Eq, Debug for DebugLevel;
 -- Frozen declaration inputs for a code generation session. A backend
 -- borrows this snapshot and never enters an FCU query or reads a body.
 pub struct CodegenDecl {
+    -- The body may read the execution context even when its surface
+    -- signature has no explicit effect row (e.g. a continuation bridge).
+    pub hidden_context: bool = false,
     pub owner_pkg: ?PackageId = null,
     pub owner_module: u32 = 0u32,
     pub source_path: ?SymId = null,
@@ -151,6 +154,8 @@ pub struct CodegenDecl {
     pub kind: NominalKind,
     pub niche: luna_pool.NicheKind = .none,
     pub encoding: ?luna_pool.EnumRepr = null,
+    pub minimum_alignment: u32 = 1u32,
+    pub alignments: ExtraSlice = ExtraSlice.EMPTY,
     pub fields: ExtraSlice,
     pub value: ?TermId,
     pub signature: ?TermId,
@@ -159,21 +164,52 @@ pub struct CodegenDecl {
 
 derive Clone, Copy for CodegenDecl;
 
--- Method slots belong to the interface. Slot zero holds the destructor.
--- A concrete entry references the already selected, erased callable. No
--- backend is permitted to repeat trait selection.
+-- An ordinary method and a verified destructor have different ABIs.
+-- The latter may call several concrete methods in order, or none at all.
+pub enum CodegenMethodBody {
+    invoke { member: DeclId, target: keys.PhysicalCodegenKey, signature: TermId },
+    destructor,
+}
+
+derive Clone, Copy, Eq, Debug for CodegenMethodBody;
+
+pub struct CodegenDropStep {
+    pub ty: TermId,
+    pub path: ExtraSlice,
+
+    -- A missing static target delegates to a nested dynamic object's slot zero.
+    pub target: ?keys.PhysicalCodegenKey = null,
+    pub carriers: u32 = 0u32,
+}
+
+derive Clone, Copy, Eq, Debug for CodegenDropStep;
+
 pub struct CodegenMethod {
     pub interface_type: TermId,
     pub impl_decl: DeclId,
     pub iface: DeclId,
-    pub member: ?DeclId,
     pub slot: u32,
     pub subject: TermId,
-    pub target: keys.PhysicalCodegenKey,
-    pub signature: TermId,
+    pub body: CodegenMethodBody,
+
+    -- The verifier supplies the path order and the corresponding variant
+    -- guards. A destructor with no steps is an explicit trivial slot.
+    pub paths: Vec<u32> = Vec<u32>.new(),
+    pub steps: Vec<CodegenDropStep> = Vec<CodegenDropStep>.new(),
 }
 
-derive Clone, Copy, Eq, Debug for CodegenMethod;
+impl CodegenMethod {
+    pub fn destructor(iface: DeclId, erased: TermId, selected: DeclId, subject: TermId) -> Self {
+        Self {
+            interface_type: erased,
+            impl_decl: selected,
+            iface: iface,
+            slot: dynamic.DESTRUCTOR_SLOT,
+            subject: subject,
+            body: .destructor,
+        }
+    }
+}
 
 pub use luna_body_ir.IntrinsicOperation;
 
@@ -204,7 +240,8 @@ impl CodegenOptionCase {
     pub fn applies(self, unit: *IirUnit, child: TermId, site: ?IirInstId) -> bool {
         return false while self.subject != child;
         return self.env_count == 0u16 while self.caller.is_none();
-        return false while self.caller != unit.physical_key.* or self.carriers.len() != self.env_count.as(u32);
+        return false while self.caller != unit.physical_key.*
+            or self.carriers.len() != self.env_count.as(u32);
         let id? = site else { return false; }
         let view = views.IirInstView<.unit = unit> { id: id }
         let source = view match {
@@ -225,8 +262,24 @@ impl CodegenOptionCase {
     }
 }
 
+-- Sparse, immutable projection results for instantiated constructor fields.
+-- The key includes the runtime origins of the nominal application.
+pub struct ProjectedField {
+    index: usize,
+    source: TypeRef,
+    resolved: TypeRef,
+}
+
+derive Clone, Copy for ProjectedField;
 
 pub struct CodegenInfo {
+    pub projection_ranges: std
+        .collections
+        .HashMap<TypeRef, ExtraSlice> = std
+        .collections
+        .HashMap<TypeRef, ExtraSlice>
+        .new(),
+    pub projections: Vec<ProjectedField> = Vec<ProjectedField>.new(),
     -- Digest snapshots use dense rows. Native snapshots keep the original
     -- DeclIds in a directory and store only the reachable rows.
     pub selected: Vec<DeclId> = Vec<DeclId>.new(),
@@ -238,10 +291,92 @@ pub struct CodegenInfo {
     pub strings: *StringPool,
     pub declarations: Vec<CodegenDecl>,
     pub fields: Vec<TermId>,
+    pub alignments: Vec<u32> = Vec<u32>.new(),
     pub digest: Digest256,
 }
 
 impl CodegenInfo {
+    -- Freeze the same impl selection used during lowering before the
+    -- backend borrows the snapshot. No CGU worker may query the FCU.
+    pub fn freeze_projections(
+        *self,
+        world: *luna_resolution.ImplOverlay,
+        units: Slice<IirUnit>,
+    ) -> !IirVerifyErr void
+    where
+        quote fc: *luna_fcu.Fcu,
+        outcomes
+            modify(self, fc)
+                and kill(
+                    self.projection_ranges.buffer(),
+                    self.projections.storage_view(),
+                    fc.decls,
+                    fc.pool,
+                    fc.pool.bindings_view(),
+                )
+                and read(world, units)
+                and io_effect(),
+    {
+        var seen = std.collections.HashSet<TypeRef>.new();
+        for i in 0usize..units.len() {
+            let u = units[i];
+            for j in 0usize..u.inst_count() {
+                let id = IirInstId.from_index(j).ok_or(IirVerifyErr.InvalidInstruction)!;
+                let op = u.op_of(id).ok_or(IirVerifyErr.InvalidInstruction)!;
+                continue while not (op matches .record or .union_init or .variant_op or .variant_unit);
+                let core = u.ty_of(id).ok_or(IirVerifyErr.MalformedTypeRef)!.term();
+                let env = u.env_of(id).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                let target = TypeRef.with_env(core, env);
+                continue while not seen.insert(target);
+                self.freeze_fields<fc>(world, target)!;
+            }
+        }
+    }
+
+    fn freeze_fields(
+        *self,
+        world: *luna_resolution.ImplOverlay,
+        target: TypeRef,
+    ) -> !IirVerifyErr void where quote fc: *luna_fcu.Fcu {
+        let pool = fc.pool;
+        let raw = pool.tag_of(target.core) match {
+            .nominal_nullary => pool.data_of(target.core),
+            .nominal
+            or .normal_form_type =>
+                pool.extra_word(target.core, 0usize).ok_or(IirVerifyErr.MalformedTypeRef)!,
+            _ => return error IirVerifyErr.MalformedTypeRef,
+        }
+        let owner = DeclId.new(raw).ok_or(IirVerifyErr.InvalidTableIndex)!;
+        let row = self.declaration(owner).ok_or(IirVerifyErr.InvalidTableIndex)!;
+        let start = self.projections.len();
+        var args = Vec<TypeRef>.new();
+        for j in 0usize..row.fields.len_usize() {
+            let field =
+                self.fields.get(row.fields.start_usize() + j).ok_or(IirVerifyErr.InvalidTableIndex)!;
+            continue while not lower_rows.contains_associated_type(pool, field, 0usize);
+            if args.is_empty() {
+                for k in 2usize..pool.extra_slice(target.core).len_usize() {
+                    args.push(lower_rows.row_component(pool, target, k)!);
+                }
+            }
+            let source = verify_operands.declared_payload(pool, self, row, j, args.as_slice())!;
+            let resolved = lower_rows.normalize_associated_type<fc>(world, source, 0usize)!;
+            continue while resolved == source;
+            self.projections.push(ProjectedField { index: j, source: source, resolved: resolved });
+        }
+        if start != self.projections.len() {
+            let range =
+                ExtraSlice
+                    .from_range(start, self.projections.len() - start)
+                    .ok_or(IirVerifyErr.InvalidTableIndex)!;
+            let _ = self.projection_ranges.insert(target, range);
+        }
+    }
+
+    pub fn field_alignments(*self, row: CodegenDecl) -> &self Slice<u32> {
+        self.alignments.as_slice().slice(row.alignments.start_usize(), row.alignments.end_usize()).unwrap()
+    }
+
     pub fn declaration(*self, id: DeclId) -> ?CodegenDecl {
         if self.selected.is_empty() {
             return self.declarations.get(id.index());
@@ -259,6 +394,7 @@ pub struct CodegenConfig {
     pub include_runtime: bool = false,
     pub artifact: ArtifactKind,
     pub entry: ?DeclId = null,
+    pub test_wrappers: bool = false,
     pub opt_size: u8 = 0u8,
     pub info: ?*CodegenInfo = null,
     pub target_cpu: str = "",
@@ -267,6 +403,10 @@ pub struct CodegenConfig {
 }
 
 derive Clone, Copy for CodegenConfig;
+
+impl CodegenConfig {
+    pub fn test_symbol(id: DeclId) -> String = std.fmt.format("__flurry_test_{}", id.raw_u32());
+}
 
 pub struct CguUnit
 where

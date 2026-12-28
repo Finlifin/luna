@@ -42,11 +42,16 @@ impl Pages<T, A, alloc> where T, A :- Allocator, quote alloc: lift *A {
             -- level is initialized, just like the cells in each level below.
             var table = Vec<Block<T, A, alloc>, .A = A, .allocator = alloc>.try_with_capacity(25usize)!;
             for _ in 0usize..25usize {
-                table.try_push(
-                    Block<T, A, alloc> {
-                        cells: Vec<Vec<T, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
-                    },
-                )!;
+                table
+                    .try_push(
+                        Block<
+                            T,
+                            A,
+                            alloc> {
+                            cells: Vec<Vec<T, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>
+                                .new(),
+                        },
+                    )!;
             }
             self.table.* = table;
         }

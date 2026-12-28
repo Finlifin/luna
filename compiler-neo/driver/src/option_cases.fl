@@ -193,7 +193,8 @@ impl Discovery {
                 inputs.push(input);
             }
             let data = unit.encode(inputs.as_slice(), Slice<u32>.empty());
-            sources = luna_base.ExtraSlice.new(data'bitvec[0..32].as(u32) + 1u32, inputs.len().as(u32)).unwrap();
+            sources =
+                luna_base.ExtraSlice.new(data'bitvec[0..32].as(u32) + 1u32, inputs.len().as(u32)).unwrap();
         }
         self
             .entries
@@ -255,17 +256,14 @@ impl Discovery {
             for i in 0usize..pool.extra_slice(core).len_usize() {
                 continue while not pool.extra_is_term(core, i);
                 let child =
-                    TermId
-                        .from_raw(pool.extra_word(core, i).unwrap())
-                        .ok_or(DriverErr.CompilationFailed)!;
+                    TermId.from_raw(pool.extra_word(core, i).unwrap()).ok_or(DriverErr.CompilationFailed)!;
                 pending.push(TypeRef.with_env(child, env));
             }
 
             continue while tag != RawTermTag.nominal
                 and tag != RawTermTag.nominal_nullary
                 and tag != RawTermTag.normal_form_type;
-            let fields = luna_resolution
-                .resource_fields(fc, cur, .all_layouts = true)! {
+            let fields = luna_resolution.resource_fields(fc, cur, .all_layouts = true)! {
                 _ => return error DriverErr.CompilationFailed,
             }
 
@@ -366,7 +364,10 @@ test optional_witness_frame_preserves_hidden_parameter_slots {
     unit.locals.push(local);
     let hidden = luna_body_ir.LocalIdx.from_index(1usize).unwrap();
     let param = luna_body_ir.RuntimeEnvParam {
-        local: hidden, hole_index: 0u16, by_pointer: false, ty: TermId.ty_u32,
+        local: hidden,
+        hole_index: 0u16,
+        by_pointer: false,
+        ty: TermId.ty_u32,
     }
     unit.env_params.push(param);
     var frame = BodyIrBuilder.new(owner);
@@ -379,7 +380,10 @@ test optional_witness_frame_preserves_hidden_parameter_slots {
 
     unit.locals.set(hidden.index(), TypeRef.pure_core(TermId.ty_bool));
     var wrong = BodyIrBuilder.new(owner);
-    std.panic.assert(
-        luna_iir.install_witness_frame(unit.ref, wrong.ref) matches error luna_iir.IirVerifyErr.DanglingRuntimeEnv,
-    );
+    std
+        .panic
+        .assert(
+            luna_iir.install_witness_frame(unit.ref, wrong.ref)
+                matches error luna_iir.IirVerifyErr.DanglingRuntimeEnv,
+        );
 }

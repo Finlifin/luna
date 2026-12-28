@@ -225,7 +225,8 @@ impl ReorderableList {
     pub fn transfer(source: *Vec<T>, index: usize, dest: *Vec<T>, slot: usize) -> bool
     where
         T :- Copy,
-        outcomes modify(source, dest) and kill(source.buffer(), dest.buffer()) and heap_effect(),
+        outcomes modify(source, dest) and kill(source.sub_view(index, source.length()), dest.buffer())
+            and connect(source'reach, dest) and heap_effect(),
     {
         let item? = source.remove(index) else { return false; }
         let at = slot.min(dest.len());

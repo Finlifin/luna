@@ -89,9 +89,7 @@ where
             or .lit_real
             or .lit_real_sci
             or .lit_str_plain => self.literal(.pat_lit),
-            .lit_int_bin
-            or .lit_int_hex
-            or .lit_int_oct => {
+            .lit_int_bin or .lit_int_hex or .lit_int_oct => {
                 -- Only a terminal non-mask identifier is a LiteralInto suffix.
                 -- Keep a following sequence of bit segments together.
                 let next = self.at(self.pos.* + 1usize);
@@ -99,16 +97,15 @@ where
                     self.ahead(2usize) match {
                         .ident or .lit_int_dec or .punct_lt or .punct_lparen => {},
                         _ => {
-                            let tail = map.slice_bytes(file, next.start.as(usize), next.end().as(usize)).unwrap();
+                            let tail =
+                                map.slice_bytes(file, next.start.as(usize), next.end().as(usize)).unwrap();
                             return self.literal(.pat_lit) while not mask_tail(self.peek(), tail);
                         },
                     }
                 }
                 self.bit_pattern(cp)
             },
-            .lit_bit_bin_prefix
-            or .lit_bit_oct_prefix
-            or .lit_bit_hex_prefix => self.bit_pattern(cp),
+            .lit_bit_bin_prefix or .lit_bit_oct_prefix or .lit_bit_hex_prefix => self.bit_pattern(cp),
             .kw_not or .kw_ref or .kw_async or .kw_error => {
                 let tag = self.peek() match {
                     .kw_not => AstTag.pat_not,

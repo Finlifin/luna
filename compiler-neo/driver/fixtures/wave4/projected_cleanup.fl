@@ -1,24 +1,23 @@
-struct DeliverPair { left: *i32, right: *i32, }
+struct DeliverPair {
+    left: *i32,
+    right: *i32,
+}
 
-struct Guard where quote dst: lift *i32 { amount: i32, }
+struct Guard where quote dst: lift *i32 {
+    amount: i32,
+}
 
-impl Drop for Guard<dst>
-where quote dst: lift *i32
-{
+impl Drop for Guard<dst> where quote dst: lift *i32 {
     fn drop(*self) {
         dst.* += self.amount.*;
     }
 }
 
-fn keep(x: T) -> &x T
-where T
-{
+fn keep(x: T) -> &x T where T {
     x
 }
 
-fn make() -> Guard<dst>
-where quote dst: lift *i32
-{
+fn make() -> Guard<dst> where quote dst: lift *i32 {
     Guard<dst> { amount: 42i32 }
 }
 

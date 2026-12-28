@@ -111,9 +111,9 @@ fn render(rows: *Vec<Row>) -> String {
             quoted(out.ref, row.fields[j].as_str());
             out.push_str("\n");
         }
-        std.fmt.format_into(out.ref, "dependencies = {}\n", strings(row.runtime).as_str());
+        out.push_str(std.fmt.format("dependencies = {}\n", strings(row.runtime).as_str()).as_str());
         if not row.dev.is_empty() {
-            std.fmt.format_into(out.ref, "dev_dependencies = {}\n", strings(row.dev).as_str());
+            out.push_str(std.fmt.format("dev_dependencies = {}\n", strings(row.dev).as_str()).as_str());
         }
     }
     out
@@ -282,15 +282,18 @@ fn diff(old: *Vec<Row>, actual: *Vec<Row>) -> String {
             }
 
             if left.as_str() != right.as_str() {
-                std
-                    .fmt
-                    .format_into(
-                        out.ref,
-                        "  - {} drift for {}: luna.lock has '{}', workspace has '{}'\n",
-                        keys[k].*,
-                        key.as_str(),
-                        left.as_str(),
-                        right.as_str(),
+                out
+                    .push_str(
+                        std
+                            .fmt
+                            .format(
+                                "  - {} drift for {}: luna.lock has '{}', workspace has '{}'\n",
+                                keys[k].*,
+                                key.as_str(),
+                                left.as_str(),
+                                right.as_str(),
+                            )
+                            .as_str()
                     );
             }
         }
@@ -298,7 +301,13 @@ fn diff(old: *Vec<Row>, actual: *Vec<Row>) -> String {
 
     for i in 0usize..old.len() {
         if locate(actual, old[i]).is_none() {
-            std.fmt.format_into(out.ref, "  - unexpected package {} in luna.lock\n", old[i].key().as_str());
+            out
+                .push_str(
+                    std
+                        .fmt
+                        .format("  - unexpected package {} in luna.lock\n", old[i].key().as_str())
+                        .as_str(),
+                );
         }
     }
     out

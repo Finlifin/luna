@@ -64,6 +64,19 @@ impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: li
         false
     }
 
+    -- At the revision barrier a failed body has no successful product
+    -- to revalidate. Leave dirty inputs and dependency observations for
+    -- the regular revision pass and retry only this failed generation.
+    pub fn retry_failure(*self, unit: AnalUnit) -> !QueryErr void {
+        let slot? = self.units.lookup(unit) else { return; }
+        let observed = slot.load();
+        let status = decode(observed);
+        return while status == .done or status == .unstarted;
+        return error QueryErr.Busy while status == .in_progress;
+        return error QueryErr.EpochExhausted while epoch(observed) >= MAX_SLOT_EPOCH;
+        return error QueryErr.Busy while not self.units.reset_if(slot, observed);
+    }
+
     pub fn emit_diagnostic(*self, code: DiagCode, span: DiagSpan, message: str)
     where
         outcomes self.diag_outcomes() and read(message),
@@ -268,7 +281,6 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
                 },
             }
         }
-
         .claimed(slot, claimed.unwrap())
     }
 
@@ -490,11 +502,19 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
         } else {
             Vec<u32>.new()
         }
+        self.hash_recipe(h, recipe.ref, false)
+    }
+
+    fn hash_recipe(*self, h: *Blake3Hasher, recipe: *Vec<u32>, exits: bool) -> !flimg.FlimgErr void {
         if recipe.is_empty() {
             h.write_u64(u64.MAX);
             return;
         }
-        let refs = case_recipe.references(recipe.as_slice())!;
+        let refs = if exits {
+            case_recipe.exit_references(recipe.as_slice())!
+        } else {
+            case_recipe.references(recipe.as_slice())!
+        }
         var next = 0usize;
         h.write_u64(recipe.len().as(u64));
         for i in 0usize..recipe.len() {
@@ -524,7 +544,12 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
         self.hash_views(h, optional_words(c.trait_bound_views))!;
         self.hash_recipes(h, c.forwarding, c.direct_view.*);
         self.hash_conditions(h, optional_words(c.conditions))!;
-        contract_words(h, optional_words(c.proven_exit));
+        let visible = if optional_words(c.proven_exit) is local? do {
+            case_recipe.public_exit(local.as_slice())!
+        } else {
+            Vec<u32>.new()
+        }
+        self.hash_recipe(h, visible.ref, true)!;
         h.write_u32(c.raw.pending_spec.*.select(1u32, 0u32));
     }
 
@@ -533,7 +558,7 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
     -- Mounted contracts reconstruct only the portable subset.
     pub fn declaration_digest(*self, id: DeclId, core: TermId) -> !flimg.FlimgErr luna_base.Digest128 {
         var h = Blake3Hasher.new();
-        h.write_str("luna.decl-signature.v8");
+        h.write_str("luna.decl-signature.v11");
         hash_key(h.ref, self.pool.canonical_decl_key(id));
         hash_key(h.ref, self.pool.canonical_term_digest(core));
         let published = self.decls.published.get(id);
@@ -541,24 +566,23 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
         hash_symbol(h.ref, self.strings, m.name)!;
         hash_symbol(h.ref, self.strings, m.abi)!;
         hash_symbol(h.ref, self.strings, m.builtin_callable)!;
-        let flags =
-            [
-                m.exported,
-                m.transparent,
-                m.public_member,
-                m.is_module,
-                m.is_struct,
-                m.is_static,
-                m.is_mutable_static,
-                m.is_uninit_static,
-                m.inherent_member,
-                m.c_variadic,
-                m.intrinsic_enum,
-                m.comptime_phase,
-                m.is_spec,
-                m.value_receiver,
-                m.has_quote_params,
-            ];
+        let flags = [
+            m.exported,
+            m.transparent,
+            m.public_member,
+            m.is_module,
+            m.is_struct,
+            m.is_static,
+            m.is_mutable_static,
+            m.is_uninit_static,
+            m.inherent_member,
+            m.c_variadic,
+            m.intrinsic_enum,
+            m.comptime_phase,
+            m.is_spec,
+            m.value_receiver,
+            m.has_quote_params,
+        ];
         var mask = 0u32;
         for flag in flags {
             mask = mask * 2u32 + flag.select(1u32, 0u32);
@@ -586,15 +610,22 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
             h.write_u32(code.width);
             h.write_u32(code.exhaustive.select(1u32, 0u32));
         }
+        h.write_u32(m.minimum_alignment);
         h.write_u32(m.fields.len());
         for i in 0usize..m.fields.len_usize() {
             if published is r? do {
-                let (name, ty) = r.fields.get(i).unwrap();
+                let (name, ty, visible, alignment) = r.fields.get(i).unwrap();
+                h.write_u32(alignment);
+                h.write_u32(visible.select(1u32, 0u32));
                 hash_symbol(h.ref, self.strings, name)!;
                 hash_key(h.ref, self.pool.canonical_term_digest(ty));
             } else {
                 let ty = self.field_type(id, i).ok_or(flimg.FlimgErr.InvalidHandle)!;
-                hash_symbol(h.ref, self.strings, null)!;
+                let img = self.upstream(id).ok_or(flimg.FlimgErr.InvalidHandle)!;
+                let (name, visible) = img.field_identity(self.pool, id.raw_u32() - img.decl_base.*, i)!;
+                h.write_u32(img.field_alignment(id.raw_u32() - img.decl_base.*, i)!);
+                h.write_u32(visible.select(1u32, 0u32));
+                hash_symbol(h.ref, self.strings, name)!;
                 hash_key(h.ref, self.pool.canonical_term_digest(ty));
             }
         }
@@ -640,7 +671,8 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
             self.hash_recipes(h.ref, forwarding.ref, self.direct_view(id)!);
             let cases = self.conditional_effects(id)!;
             self.hash_conditions(h.ref, optional_words(cases.ref))!;
-            contract_words(h.ref, null);
+            let visible = self.public_exit(id)!.unwrap_or(Vec<u32>.new());
+            self.hash_recipe(h.ref, visible.ref, true)!;
             h.write_u32(0u32);
         }
         h.finish_128()
@@ -694,6 +726,33 @@ test signature_digest_covers_calling_convention_and_verification_boundary {
     std.panic.assert(base != signature_fixture(.pending = true));
 }
 
+test member_identity_and_export_changes_invalidate_signatures {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let id = fc.ref.decls.add();
+    let domain = [TermId.ty_u32];
+    let name = [fc.ref.strings.intern("first").unwrap()];
+    let next = [fc.ref.strings.intern("second").unwrap()];
+    std.panic.assert(fc.ref.decls.set_fields(id, domain.as_slice(), .names = name.as_slice()));
+    let initial = fc.declaration_digest(id, TermId.ty_u32).unwrap();
+    std.panic.assert(fc.ref.decls.set_fields(id, domain.as_slice(), .names = next.as_slice()));
+    let renamed = fc.declaration_digest(id, TermId.ty_u32).unwrap();
+    std.panic.assert(initial != renamed);
+    std
+        .panic
+        .assert(
+            fc
+                .ref
+                .decls
+                .set_fields(
+                    id,
+                    domain.as_slice(),
+                    .names = next.as_slice(),
+                    .public_fields = [true].as_slice(),
+                ),
+        );
+    std.panic.assert(renamed != fc.declaration_digest(id, TermId.ty_u32).unwrap());
+}
+
 test provisional_signature_tracks_clauses_before_verification {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let id = fc.ref.decls.add();
@@ -742,12 +801,19 @@ test late_contract_replaces_header_digest_and_keeps_source_observations {
     std.panic.assert(installed.digest != fresh.digest);
     std.panic.assert_eq(installed.digest, fc.declaration_digest(id, core).unwrap());
     let declarations = fc.ref.decls;
-    let again = pt.ensure_unit(caller, |p, _k| do {
-        let result = p.ensure_unit(key, |_q, _k| error QueryErr.Failed)!;
-        std.panic.assert(not declarations.has_cached_body(owner));
-        std.panic.assert(declarations.set_body(owner, luna_body_ir.BodyIr.new(owner)));
-        result
-    }).unwrap();
+    let again =
+        pt
+            .ensure_unit(
+                caller,
+                |p, _k|
+                    do {
+                        let result = p.ensure_unit(key, |_q, _k| error QueryErr.Failed)!;
+                        std.panic.assert(not declarations.has_cached_body(owner));
+                        std.panic.assert(declarations.set_body(owner, luna_body_ir.BodyIr.new(owner)));
+                        result
+                    }
+            )
+            .unwrap();
     std.panic.assert_eq(again.digest, installed.digest);
     std.panic.assert(not fc.ref.decls.set_body(owner, luna_body_ir.BodyIr.new(owner)));
     let warm = pt.ensure_unit(caller, |_p, _k| error QueryErr.Failed).unwrap();
@@ -780,12 +846,11 @@ fn fact_signature(
     .root: u32 = 3u32,
 ) -> luna_base.Digest128 {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
-    let paths =
-        [
-            fc.ref.strings.intern("api").unwrap(),
-            fc.ref.strings.intern("state").unwrap(),
-            fc.ref.strings.intern("other").unwrap(),
-        ];
+    let paths = [
+        fc.ref.strings.intern("api").unwrap(),
+        fc.ref.strings.intern("state").unwrap(),
+        fc.ref.strings.intern("other").unwrap(),
+    ];
     fc.ref.decls.bind_module_paths(paths.as_slice());
     if padding {
         let _ = fc.ref.decls.add(.module = 2u32);

@@ -13,7 +13,6 @@ use types.str_bytes;
 -- ── Comptime-Baked ASCII Classification Table ────────────────────────────────
 const CHAR_ASCII_PUNCT: u8 = 1u8;
 const CHAR_ASCII_SPACE: u8 = 2u8;
-const CHAR_ASCII_ALPHA: u8 = 4u8;
 const CHAR_ASCII_DIGIT: u8 = 8u8;
 const CHAR_ASCII_HEX: u8 = 16u8;
 const CHAR_INLINE_SPECIAL: u8 = 32u8;
@@ -54,9 +53,6 @@ pure comptime fn build_ascii_table() -> Array<Array<u8, 16>, 16> {
         -- Whitespace: space, tab, LF, VT, FF, CR
         if b == 32u8 or (b >= 9u8 and b <= 13u8) {
             flags = flags + CHAR_ASCII_SPACE;
-        }
-        if (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) {
-            flags = flags + CHAR_ASCII_ALPHA;
         }
         if b >= 48u8 and b <= 57u8 {
             flags = flags + CHAR_ASCII_DIGIT;
@@ -119,13 +115,13 @@ pub fn is_ascii_punct(b: u8) -> bool = builtin.math.bit_and(ascii_flags(b), CHAR
 pub fn is_ascii_space(b: u8) -> bool = builtin.math.bit_and(ascii_flags(b), CHAR_ASCII_SPACE) != 0u8;
 
 ^attrs.compilation.inline_always
-pub fn is_ascii_alpha(b: u8) -> bool = builtin.math.bit_and(ascii_flags(b), CHAR_ASCII_ALPHA) != 0u8;
+pub pure fn is_ascii_alpha(b: u8) -> bool = builtin.math.bit_or(b, 32u8).wrapping_sub(97u8) <= 25u8;
 
 ^attrs.compilation.inline_always
 pub pure fn is_ascii_digit(b: u8) -> bool = b.wrapping_sub(48u8) <= 9u8;
 
 ^attrs.compilation.inline_always
-pub fn is_ascii_alnum(b: u8) -> bool = is_ascii_alpha(b) or is_ascii_digit(b);
+pub pure fn is_ascii_alnum(b: u8) -> bool = is_ascii_alpha(b) or is_ascii_digit(b);
 
 ^attrs.compilation.inline_always
 pub fn is_inline_special(b: u8) -> bool = builtin.math.bit_and(ascii_flags(b), CHAR_INLINE_SPECIAL) != 0u8;
@@ -197,10 +193,11 @@ where
 
 -- ── HTML5 Entity & Numeric Character Reference Decoder ───────────────────────
 fn eq_ascii_slice(bytes: Slice<u8>, start: usize, end: usize, lit: str) -> bool {
-    let target = str_bytes(lit);
-    return false while (end - start) != target.len();
-    for i in 0usize..target.len() {
-        return false while bytes[start + i].* != target[i].*;
+    return false while (end - start).as(u64) != lit.byte_length();
+    for i in 0usize..(end - start) {
+        let value? = bytes.get_ref(start + i) else { return false; }
+        let expected? = lit.byte(i.as(u64)) else { return false; }
+        return false while value.* != expected;
     }
     true
 }
@@ -208,7 +205,7 @@ fn eq_ascii_slice(bytes: Slice<u8>, start: usize, end: usize, lit: str) -> bool 
 fn lookup_named_entity(bytes: Slice<u8>, start: usize, end: usize) -> ?u32 {
     let n = end - start;
     return null while n < 2usize or n > 12usize;
-    let first = bytes[start].*;
+    let first = bytes.get_ref(start)?.*;
     when {
         first == 97u8 => {
             when {
@@ -353,44 +350,47 @@ fn lookup_named_entity(bytes: Slice<u8>, start: usize, end: usize) -> ?u32 {
 
 -- Attempt to decode `&...;` starting at `pos` (`bytes[pos] == '&'`).
 -- Returns `(decoded_codepoint, next_byte_index)` or `null` if not a valid entity.
-pub fn try_decode_entity(bytes: Slice<u8>, pos: usize) -> ?Tuple<u32, usize> {
+pub fn try_decode_entity(bytes: Slice<u8>, pos: usize) -> ?Tuple<u32, usize>
+where
+    outcomes read(bytes),
+{
     let n = bytes.len();
-    return null while pos + 3usize >= n or bytes[pos].* != 38u8;
+    return null while pos >= n or n - pos < 4usize or bytes.get_ref(pos)?.* != 38u8;
     var p = pos + 1usize;
-    if bytes[p].* == 35u8 {
+    if bytes.get_ref(p)?.* == 35u8 {
         p += 1usize;
         return null while p >= n;
-        if bytes[p].* == 120u8 or bytes[p].* == 88u8 {
+        if bytes.get_ref(p)?.* == 120u8 or bytes.get_ref(p)?.* == 88u8 {
             -- Hex numeric reference: &#xH...; (1..=6 hex digits per CommonMark §2.5)
             p += 1usize;
             let start = p;
             var val = 0u32;
             while p < n and (p - start) < 6usize {
-                let d? = hex_digit_value(bytes[p].*) else { break; }
+                let d? = hex_digit_value(bytes.get_ref(p)?.*) else { break; }
                 val = val * 16u32 + d;
                 p += 1usize;
             }
-            return null while p == start or p >= n or bytes[p].* != 59u8;
+            return null while p == start or p >= n or bytes.get_ref(p)?.* != 59u8;
             return (val, p + 1usize);
         }
 
         -- Decimal numeric reference: &#D...; (1..=7 decimal digits per CommonMark §2.5)
         let start = p;
         var val = 0u32;
-        while p < n and (p - start) < 7usize and is_ascii_digit(bytes[p].*) {
-            val = val * 10u32 + (bytes[p].* - 48u8).as(u32);
+        while p < n and (p - start) < 7usize and is_ascii_digit(bytes.get_ref(p)?.*) {
+            val = val * 10u32 + (bytes.get_ref(p)?.* - 48u8).as(u32);
             p += 1usize;
         }
-        return null while p == start or p >= n or bytes[p].* != 59u8;
+        return null while p == start or p >= n or bytes.get_ref(p)?.* != 59u8;
         return (val, p + 1usize);
     }
 
     -- Named reference: &Name;
     let start = p;
-    while p < n and (p - start) < 16usize and is_ascii_alnum(bytes[p].*) {
+    while p < n and (p - start) < 16usize and is_ascii_alnum(bytes.get_ref(p)?.*) {
         p += 1usize;
     }
-    return null while p < start + 2usize or p >= n or bytes[p].* != 59u8;
+    return null while p - start < 2usize or p >= n or bytes.get_ref(p)?.* != 59u8;
     let cp? = lookup_named_entity(bytes, start, p) else { return null; }
     (cp, p + 1usize)
 }
@@ -403,6 +403,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     requires separated(alloc, out.buffer()),
+    requires separated(bytes, out.storage_view()),
     outcomes realloc_effect(out, out.storage_view(), alloc) and read(bytes),
 {
     var needs_decode = false;
@@ -451,6 +452,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(bytes, out.storage_view()),
     outcomes realloc_effect(out, out.storage_view(), alloc) and read(bytes),
 {
     out.clear();
@@ -483,6 +485,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(text, out.storage_view()),
     outcomes realloc_effect(out, out.storage_view(), alloc) and read(text),
 {
     out.clear();

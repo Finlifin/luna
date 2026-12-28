@@ -44,11 +44,15 @@ fn bit_capacity(pool: *SemanticPool, core: TermId, info: ?*CodegenInfo) -> !IirV
         let raw = if tag == .nominal { pool.extra_word(core, 0usize).unwrap() } else { pool.data_of(core) }
         let decl = DeclId.new(raw).ok_or(IirVerifyErr.InvalidTableIndex)!;
         let record = meta.declaration(decl).ok_or(IirVerifyErr.InvalidTableIndex)!;
-        if record.encoding is enc? do { return enc.width; }
+        if record.encoding is enc? do {
+            return enc.width;
+        }
         return error IirVerifyErr.MalformedTypeRef while record.kind != .packed_bit;
         return null;
     }
-    if pool.integer_shape(core) is shape? do { return shape.width.as(u32); }
+    if pool.integer_shape(core) is shape? do {
+        return shape.width.as(u32);
+    }
     core match {
         .ty_bool => 1u32,
         .ty_bf16 or .ty_f16 => 16u32,
@@ -69,22 +73,27 @@ fn check_binary(
     let bits = pool.tag_of(left.core) == .primitive_bitvec;
     let valid = op match {
         .int_binary => left == right and right == out and integer(pool, left.core),
-        .float_binary => left == right and right == out
-            and (left.core matches .ty_f16 or .ty_bf16 or .ty_f32 or .ty_f64),
+        .float_binary =>
+            left == right
+                and right == out
+                and (left.core matches .ty_f16 or .ty_bf16 or .ty_f32 or .ty_f64),
         .scalar_cmp => left == right and out.core == TermId.ty_bool,
         .bit_eq => bits and left == right and out.core == TermId.ty_bool,
         .and_op or .or_op => (bits or left.core == TermId.ty_bool) and left == right and right == out,
         .bit_index => bits and right.core == TermId.ty_usize and out.core == TermId.ty_bv1,
-        .bit_concat => bits and pool.tag_of(right.core) == .primitive_bitvec
-            and pool.tag_of(out.core) == .primitive_bitvec
-            and pool.data_of(left.core).checked_add(pool.data_of(right.core)) == pool.data_of(out.core),
+        .bit_concat =>
+            bits
+                and pool.tag_of(right.core) == .primitive_bitvec
+                and pool.tag_of(out.core) == .primitive_bitvec
+                and pool.data_of(left.core).checked_add(pool.data_of(right.core)) == pool.data_of(out.core),
         .write_ptr => fits(right, data_child(pool, left, RawTermTag.pointer)!),
         -- RawOp.index also projects a product or array by value.
-        .ptr_elem => integer(pool, right.core) and (if pool.tag_of(left.core) == .pointer {
-            data_child(pool, left, RawTermTag.pointer)! == out
-        } else {
-            pool.tag_of(left.core) matches .nominal or .normal_form_type
-        }),
+        .ptr_elem =>
+            integer(pool, right.core) and (if pool.tag_of(left.core) == .pointer {
+                data_child(pool, left, RawTermTag.pointer)! == out
+            } else {
+                pool.tag_of(left.core) matches .nominal or .normal_form_type
+            }),
         _ => false,
     }
     return error IirVerifyErr.MalformedTypeRef while not valid;
@@ -151,7 +160,8 @@ fn aggregate_inputs(
         }
         for j in 0usize..fields.len() {
             let field = payload_type(pool, lower_rows.component_ref(pool, arg, fields.get(j).unwrap()))!;
-            return error IirVerifyErr.MalformedTypeRef while k >= n or not fits(operand(unit, start + k), field);
+            return error IirVerifyErr.MalformedTypeRef while k >= n
+                or not fits(operand(unit, start + k), field);
             k += 1usize;
         }
     }
@@ -198,11 +208,12 @@ fn check_return(
         or pool.extra_slice(errors.core).len_usize() + 1usize != count;
     for i in 1usize..count - 1usize {
         let label = lower_rows.row_component(pool, errors, i)!;
-        return error IirVerifyErr.ErrorEffectAbiMismatch while not lower_rows.has_error_member(pool, actual, label)!;
+        return error IirVerifyErr.ErrorEffectAbiMismatch while not lower_rows
+            .has_error_member(pool, actual, label)!;
     }
 }
 
-fn field_type(
+fn declared_payload(
     pool: *SemanticPool,
     info: *CodegenInfo,
     row: pipeline.CodegenDecl,
@@ -217,6 +228,25 @@ fn field_type(
         _ => return error IirVerifyErr.MalformedTypeRef,
     }
     payload_type(pool, actual)
+}
+
+fn field_type(
+    pool: *SemanticPool,
+    info: *CodegenInfo,
+    row: pipeline.CodegenDecl,
+    owner: TypeRef,
+    position: usize,
+    args: Slice<TypeRef>,
+) -> !IirVerifyErr TypeRef {
+    let source = declared_payload(pool, info, row, position, args)!;
+    let range? = info.projection_ranges.get(owner) else { return source; }
+    for i in range.start_usize()..range.end_usize() {
+        let field = info.projections.get(i).ok_or(IirVerifyErr.InvalidTableIndex)!;
+        continue while field.index != position;
+        return error IirVerifyErr.MalformedTypeRef while field.source != source;
+        return field.resolved;
+    }
+    source
 }
 
 -- A declaration reference identifies the constructor. Validate it even
@@ -242,7 +272,8 @@ fn nominal_inputs(
     let id = DeclId.new(raw).ok_or(IirVerifyErr.MalformedInstruction)!;
     let head = pool.tag_of(target.core) match {
         .nominal_nullary => pool.data_of(target.core),
-        .nominal or .normal_form_type => pool.extra_word(target.core, 0usize).ok_or(IirVerifyErr.MalformedTypeRef)!,
+        .nominal
+        or .normal_form_type => pool.extra_word(target.core, 0usize).ok_or(IirVerifyErr.MalformedTypeRef)!,
         _ => return error IirVerifyErr.MalformedTypeRef,
     }
     return error IirVerifyErr.MalformedTypeRef while head != raw;
@@ -255,7 +286,7 @@ fn nominal_inputs(
     if variant {
         return error IirVerifyErr.MalformedTypeRef while row.kind != .enumeration;
         let index = unit.extra.get(start + n + 1usize).unwrap().as(usize);
-        let payload = field_type(pool, meta, row, index, args.as_slice())!;
+        let payload = field_type(pool, meta, row, target, index, args.as_slice())!;
         if n == 0usize {
             return error IirVerifyErr.MalformedTypeRef while payload.core != TermId.ty_unit;
             return;
@@ -269,16 +300,17 @@ fn nominal_inputs(
     if op == .union_init {
         return error IirVerifyErr.MalformedTypeRef while row.kind != .shared_storage;
         for j in 0usize..row.fields.len_usize() {
-            let expected = field_type(pool, meta, row, j, args.as_slice())!;
+            let expected = field_type(pool, meta, row, target, j, args.as_slice())!;
             return while fits(operand(unit, start), expected);
         }
         return error IirVerifyErr.MalformedTypeRef;
     }
     return error IirVerifyErr.MalformedTypeRef while row.kind == .enumeration
-        or row.kind == .shared_storage or n != row.fields.len_usize()
+        or row.kind == .shared_storage
+        or n != row.fields.len_usize()
         or (shape != 1usize and row.kind != .packed_bit);
     for j in 0usize..n {
-        let expected = field_type(pool, meta, row, j, args.as_slice())!;
+        let expected = field_type(pool, meta, row, target, j, args.as_slice())!;
         return error IirVerifyErr.MalformedTypeRef while not fits(operand(unit, start + j), expected);
     }
 }

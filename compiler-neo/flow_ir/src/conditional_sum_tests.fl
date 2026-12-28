@@ -340,27 +340,24 @@ fn check_identity_update(
 
 test conditional_identity_select_preserves_integer_domains_and_overflow_modes {
     var pool = SemanticPool.new();
-    let modes =
-        [
-            OverflowMode.checked_trap,
-            OverflowMode.wrapping,
-            OverflowMode.saturating,
-            OverflowMode.elided_proven,
-        ];
-    for
-        term in [
-            TermId.ty_i8,
-            TermId.ty_u8,
-            TermId.ty_i16,
-            TermId.ty_u16,
-            TermId.ty_i32,
-            TermId.ty_u32,
-            TermId.ty_i64,
-            TermId.ty_u64,
-            TermId.ty_isize,
-            TermId.ty_usize,
-        ]
-    {
+    let modes = [
+        OverflowMode.checked_trap,
+        OverflowMode.wrapping,
+        OverflowMode.saturating,
+        OverflowMode.elided_proven,
+    ];
+    for term in [
+        TermId.ty_i8,
+        TermId.ty_u8,
+        TermId.ty_i16,
+        TermId.ty_u16,
+        TermId.ty_i32,
+        TermId.ty_u32,
+        TermId.ty_i64,
+        TermId.ty_u64,
+        TermId.ty_isize,
+        TermId.ty_usize,
+    ] {
         let ty = TypeId.from_term(pool.ref, term).unwrap();
         for policy in modes {
             check_identity_update(ty, .int_add, policy, 0u64, .swapped = true);

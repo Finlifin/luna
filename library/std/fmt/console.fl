@@ -21,12 +21,18 @@ use sys;
       formatted stdout/stderr output in tests and pure application logic.
 -}
 pub trait ConsoleSink where .Err: Type = IoErr {
+    spec fn console_effect(*self) -> MemoryEffect {
+        modify(self)
+    }
+
     spec fn sink_state_view(*self) -> MemoryView {
         self
     }
 
-    fn write_stdout(*self, bytes: Slice<u8>) -> !Err void;
-    fn write_stderr(*self, bytes: Slice<u8>) -> !Err void;
+    fn write_stdout(*self, bytes: Slice<u8>) -> !Err void
+    where outcomes read(bytes) and io_effect() and Self.as(ConsoleSink<.Err = Err>).console_effect(self);
+    fn write_stderr(*self, bytes: Slice<u8>) -> !Err void
+    where outcomes read(bytes) and io_effect() and Self.as(ConsoleSink<.Err = Err>).console_effect(self);
 }
 
 const SYSTEM_CONSOLE_GLOBAL: SystemConsole = SystemConsole {}
@@ -42,6 +48,10 @@ derive Clone, Copy for SystemConsole;
 pub typealias DefaultConsole = SystemConsole;
 
 impl ConsoleSink for SystemConsole {
+    spec fn console_effect(*self) -> MemoryEffect {
+        empty_effect()
+    }
+
     spec fn sink_state_view(*self) -> MemoryView {
         empty_view()
     }
@@ -145,6 +155,10 @@ where
     quote console: lift *C,
 {
     assoc Err: Type = E;
+
+    spec fn sink_effect(*self) -> MemoryEffect {
+        modify(self) and io_effect() and C.as(ConsoleSink<.Err = E>).console_effect(console)
+    }
 
     fn write_byte(*self, byte: u8) -> !E void {
         if self.len.* >= CONSOLE_STACK_BUF_CAP {

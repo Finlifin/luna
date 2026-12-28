@@ -73,7 +73,9 @@ fn check_source(
         for i in 0usize..range.len_usize() {
             let decl = input.decl(i).unwrap();
             continue while input.owner(decl).unwrap().item_tag
-                matches .mod_def or .use_stmt or .impl_use_stmt;
+                matches .mod_def
+                or .use_stmt
+                or .impl_use_stmt;
             let sig = infra_headers.elaborate_decl_sig(pt.ref, input, decl)# {
                 emit_diag(d) => {
                     if d.severity == .error_sev {
@@ -211,7 +213,7 @@ fn check_two_packages(vault_src: str, app_src: str) -> CheckSummary {
         tokenize_file<map.ref, f_vault>(fc.ref.strings)# {
             emit_diag(_) => std.panic.panic("lex vault"),
         }
-            .unwrap();
+        .unwrap();
     var ast_v = parse_file(tv.ref, fc.ref.strings)# {
         emit_diag(_) => std.panic.panic("parse vault"),
     }
@@ -223,7 +225,7 @@ fn check_two_packages(vault_src: str, app_src: str) -> CheckSummary {
         tokenize_file<map.ref, f_app>(fc.ref.strings)# {
             emit_diag(_) => std.panic.panic("lex app"),
         }
-            .unwrap();
+        .unwrap();
     var ast_a = parse_file(ta.ref, fc.ref.strings)# {
         emit_diag(_) => std.panic.panic("parse app"),
     }
@@ -283,7 +285,9 @@ fn check_two_packages(vault_src: str, app_src: str) -> CheckSummary {
             for i in 0usize..inp.range.len_usize() {
                 let decl = inp.decl(i).unwrap();
                 continue while inp.owner(decl).unwrap().item_tag
-                    matches .mod_def or .use_stmt or .impl_use_stmt;
+                    matches .mod_def
+                    or .use_stmt
+                    or .impl_use_stmt;
                 let sig = infra_headers.elaborate_decl_sig(pt.ref, inp, decl)# {
                     emit_diag(d) => {
                         if d.severity == .error_sev {
@@ -713,7 +717,7 @@ test p0_wave8_unannotated_effect_handle_null_and_parameterized_assoc {
             infra_headers.elaborate_decl_sig(pt.ref, input, d)# {
                 emit_diag(_) => std.panic.panic("sig diag"),
             }
-                .unwrap();
+            .unwrap();
         let _ = fc.ref.decls.set_signature(d, TypeId.from_term(fc.ref.pool, sig).unwrap());
         let name = fc.ref.strings.get(input.owner(d).unwrap().name).unwrap();
         if name == "Hold" {
@@ -728,7 +732,7 @@ test p0_wave8_unannotated_effect_handle_null_and_parameterized_assoc {
         elaborate_and_publish_body(pt.ref, input, ok_id)# {
             emit_diag(_) => std.panic.panic("effect handle body diag"),
         }
-            .unwrap();
+        .unwrap();
     let res_sym = fc.ref.strings.intern("res").unwrap();
     let body_read = fc.ref.decls.body(ok_id).unwrap();
     let bv = body_read.view();
@@ -789,14 +793,13 @@ test p0_wave8_unannotated_effect_handle_null_and_parameterized_assoc {
 -- ============================================================================
 test p0_wave9_null_rejected_for_non_optional_and_mutating_and_or_narrowing {
     -- Issue 0149: `null` rejected for non-optional call params & composites.
-    let bad_nulls =
-        [
-            "fn take_ptr(p: *i32) -> i32 { p.* } pub fn bad() -> i32 { take_ptr(null) }",
-            "fn take_i32(x: i32) -> i32 { x } pub fn bad() -> i32 { take_i32(null) }",
-            "fn take_nr(x: NoReturn) -> i32 { let _ = x; 99i32 } pub fn bad() -> i32 { take_nr(null) }",
-            "pub fn bad(c: bool) -> i32 { let x: i32 = if c { null } else { 1i32 }; x }",
-            "struct Wrap where T { p: *T } pub fn bad() -> Wrap<i32> { Wrap { p: null } }",
-        ];
+    let bad_nulls = [
+        "fn take_ptr(p: *i32) -> i32 { p.* } pub fn bad() -> i32 { take_ptr(null) }",
+        "fn take_i32(x: i32) -> i32 { x } pub fn bad() -> i32 { take_i32(null) }",
+        "fn take_nr(x: NoReturn) -> i32 { let _ = x; 99i32 } pub fn bad() -> i32 { take_nr(null) }",
+        "pub fn bad(c: bool) -> i32 { let x: i32 = if c { null } else { 1i32 }; x }",
+        "struct Wrap where T { p: *T } pub fn bad() -> Wrap<i32> { Wrap { p: null } }",
+    ];
     for i in 0usize..bad_nulls.len() {
         if check_source(bad_nulls[i].*).is_ok() {
             std.panic.panic("wave9: bad_nulls[{}] unexpectedly passed", i);
@@ -846,21 +849,20 @@ test p0_wave10_wave12_bodyless_trait_requires_and_verified_subtyping {
             infra_headers.elaborate_decl_sig(pt.ref, input, d)# {
                 emit_diag(_) => std.panic.panic("sig diag"),
             }
-                .unwrap();
+            .unwrap();
         let _ = fc.ref.decls.set_signature(d, TypeId.from_term(fc.ref.pool, sig).unwrap());
         if input.owner(d).unwrap().item_tag == .fn_decl {
             op_decl = d;
         }
     }
     let op = op_decl.unwrap();
-    var unit = unit_elab.UnitElab.new(op);
-    let _ =
-        exprs.elaborate_contract(pt.ref, input, unit.ref)# {
-            emit_diag(_) => std.panic.panic("contract body diag"),
-        }
-            .unwrap();
-    std.panic.assert(unit.body.body.root.is_none());
-    std.panic.assert(unit.body.body.contracts.requires_exprs.len() > 0u32);
+    var unit = exprs.elaborate_contract(pt.ref, input, op)# {
+        emit_diag(_) => std.panic.panic("contract body diag"),
+    }! {
+        err => std.panic.panic("contract error {}", err'tag_name),
+    }
+    std.panic.assert(unit.body.root.is_none());
+    std.panic.assert(unit.body.contracts.requires_exprs.len() > 0u32);
 
     -- Issue 0158: impl dropping `verified` required by trait must be rejected.
     let drop_verified =
@@ -904,16 +906,15 @@ test p0_wave16_parametric_error_row_forgery_rejected_and_widening_accepted {
     let common =
         "struct AErr { raw: u64 } struct BErr { ptr: *i32 } fn make_a(v: u64) -> ![AErr] i32 { "
         "error AErr { raw: v } } fn id_rt(x: ![E] i32) -> &x ![E] i32 where E, { x } ";
-    let bad_bodies =
-        [
-            "pub fn bad(v: u64) -> ![E] i32 where E, { make_a(v) }",
-            "pub fn bad(x: ![A] i32) -> &x ![B] i32 where A, B, { id_rt(x) }",
-            "pub fn bad(x: ![E] i32) -> &x ![BErr] i32 where E, { id_rt(x) }",
-            "pub fn bad(c: bool, v: u64) -> ![E] i32 where E, { if c { make_a(v) } else { 0i32 } }",
-            "pub fn bad(a: AErr) -> ![E] i32 where E, { error a }",
-            "pub fn bad(x: ![A] i32) -> ![B] i32 where A, B, { let y = x!; y }",
-            "pub fn bad(x: ![E] i32) -> i32 where E, { x! {} }",
-        ];
+    let bad_bodies = [
+        "pub fn bad(v: u64) -> ![E] i32 where E, { make_a(v) }",
+        "pub fn bad(x: ![A] i32) -> &x ![B] i32 where A, B, { id_rt(x) }",
+        "pub fn bad(x: ![E] i32) -> &x ![BErr] i32 where E, { id_rt(x) }",
+        "pub fn bad(c: bool, v: u64) -> ![E] i32 where E, { if c { make_a(v) } else { 0i32 } }",
+        "pub fn bad(a: AErr) -> ![E] i32 where E, { error a }",
+        "pub fn bad(x: ![A] i32) -> ![B] i32 where A, B, { let y = x!; y }",
+        "pub fn bad(x: ![E] i32) -> i32 where E, { x! {} }",
+    ];
     for i in 0usize..bad_bodies.len() {
         let src = std.fmt.format("{}{}", common, bad_bodies[i].*);
         std.panic.assert(not check_source(src.as_str()).is_ok());
@@ -991,7 +992,7 @@ test p0_wave17_f16_bf16_exact_body_nodes_and_comptime_arithmetic {
             infra_headers.elaborate_decl_sig(pt.ref, input, d)# {
                 emit_diag(_) => std.panic.panic("sig"),
             }
-                .unwrap();
+            .unwrap();
         let _ = fc.ref.decls.set_signature(d, TypeId.from_term(fc.ref.pool, sig).unwrap());
     }
     var bf16_div_term: ?TermId = null;
@@ -1002,7 +1003,7 @@ test p0_wave17_f16_bf16_exact_body_nodes_and_comptime_arithmetic {
             infra_eval.elaborate_const_val(pt.ref, input, d)# {
                 emit_diag(_) => std.panic.panic("const eval"),
             }
-                .unwrap();
+            .unwrap();
         let _ = fc.ref.decls.set_const_value(d, FrozenConstant.from_term(fc.ref.pool, term).unwrap());
         let name = fc.ref.strings.get(input.owner(d).unwrap().name).unwrap();
         if name == "CT_BF16_DIV" {
@@ -1130,8 +1131,12 @@ test m2_mounted_flimg_open_tuple_variadic_collector_evaluates_without_source_hir
     var map = SourceMap.new();
     let p_up = PackageId.new(0u16).unwrap();
     let p_app = PackageId.new(1u16).unwrap();
-    let f_up = map.add("up/lib.fl", up_src)! { _ => std.panic.panic("up source"), }
-    let f_app = map.add("app/lib.fl", down_src)! { _ => std.panic.panic("app source"), }
+    let f_up = map.add("up/lib.fl", up_src)! {
+        _ => std.panic.panic("up source"),
+    }
+    let f_app = map.add("app/lib.fl", down_src)! {
+        _ => std.panic.panic("app source"),
+    }
 
     let s_up = PackageSources.new(p_up, fc.ref.strings.intern("up").unwrap(), f_up);
     var s_app = PackageSources.new(p_app, fc.ref.strings.intern("app").unwrap(), f_app);
@@ -1139,19 +1144,31 @@ test m2_mounted_flimg_open_tuple_variadic_collector_evaluates_without_source_hir
     let pkgs = [s_up, s_app];
     let base = build_package_set_base(pkgs.as_slice(), map.ref, fc.ref.strings)# {
         emit_diag(_) => std.panic.panic("resolve failed"),
-    }! { _ => std.panic.panic("resolve err"), }
+    }! {
+        _ => std.panic.panic("resolve err"),
+    }
     var resolved = ResolvedPackageSet { tree: base.tree, upstream_decl_end: 0u32 }
     let m_up = resolved.tree.module_for_file(f_up).unwrap();
     let m_app = resolved.tree.module_for_file(f_app).unwrap();
 
-    var tup = tokenize_file<map.ref, f_up>(fc.ref.strings)# { emit_diag(_) => std.panic.panic("lex up") }.unwrap();
-    var ast_up = parse_file(tup.ref, fc.ref.strings)# { emit_diag(_) => std.panic.panic("parse up") }
+    var tup =
+        tokenize_file<map.ref, f_up>(fc.ref.strings)# {
+            emit_diag(_) => std.panic.panic("lex up")
+        }.unwrap();
+    var ast_up = parse_file(tup.ref, fc.ref.strings)# {
+        emit_diag(_) => std.panic.panic("parse up")
+    }
     let hir_up = lower_file_to_hir(ast_up.ref, resolved.ref, fc.ref.strings, p_up, m_up)# {
         emit_diag(_) => std.panic.panic("hir up"),
     }
 
-    var tapp = tokenize_file<map.ref, f_app>(fc.ref.strings)# { emit_diag(_) => std.panic.panic("lex app") }.unwrap();
-    var ast_app = parse_file(tapp.ref, fc.ref.strings)# { emit_diag(_) => std.panic.panic("parse app") }
+    var tapp =
+        tokenize_file<map.ref, f_app>(fc.ref.strings)# {
+            emit_diag(_) => std.panic.panic("lex app")
+        }.unwrap();
+    var ast_app = parse_file(tapp.ref, fc.ref.strings)# {
+        emit_diag(_) => std.panic.panic("parse app")
+    }
     let hir_app = lower_file_to_hir(ast_app.ref, resolved.ref, fc.ref.strings, p_app, m_app)# {
         emit_diag(_) => std.panic.panic("hir app"),
     }
@@ -1171,7 +1188,8 @@ test m2_mounted_flimg_open_tuple_variadic_collector_evaluates_without_source_hir
                 let d = uin.decl(i).unwrap();
                 continue while uin.owner(d).unwrap().item_tag != .const_def;
                 let cv = infra_eval.elaborate_const_val(pt.ref, uin, d)# {
-                    emit_diag(diag) => std.panic.panic("up const {} {}", diag.code.number, diag.message.as_str()),
+                    emit_diag(diag) =>
+                        std.panic.panic("up const {} {}", diag.code.number, diag.message.as_str()),
                 }
                 std
                     .panic
@@ -1212,7 +1230,8 @@ test m2_mounted_flimg_open_tuple_variadic_collector_evaluates_without_source_hir
 
     -- Mount upstream `.flimg` and elaborate `hir_app` with ZERO upstream `FileHir` in `UnitInput`.
     fc.mount_upstream_flimg(path.as_str(), key).unwrap();
-    var up_meta_in = UnitInput.new(hir_up.ref, luna_base.ExtraSlice.new(0u32, up_range_len.as(u32)).unwrap()).unwrap();
+    var up_meta_in =
+        UnitInput.new(hir_up.ref, luna_base.ExtraSlice.new(0u32, up_range_len.as(u32)).unwrap()).unwrap();
     up_meta_in.builtin_root = m_up;
     let up_items = ingest.LanguageItems.collect(fc.ref, up_meta_in);
     let r_app = ingest_file(fc.ref, hir_app.ref);
@@ -1222,14 +1241,20 @@ test m2_mounted_flimg_open_tuple_variadic_collector_evaluates_without_source_hir
     var max_decl_idx = 0usize;
     for i in 0usize..up_owners.len() {
         let di = up_owners[i].decl_id.*.index();
-        if di + 1usize > max_decl_idx { max_decl_idx = di + 1usize; }
+        if di + 1usize > max_decl_idx {
+            max_decl_idx = di + 1usize;
+        }
     }
     for i in 0usize..app_owners.len() {
         let di = app_owners[i].decl_id.*.index();
-        if di + 1usize > max_decl_idx { max_decl_idx = di + 1usize; }
+        if di + 1usize > max_decl_idx {
+            max_decl_idx = di + 1usize;
+        }
     }
     var links = Vec<?DeclId>.with_capacity(max_decl_idx);
-    for _ in 0usize..max_decl_idx { links.push(null); }
+    for _ in 0usize..max_decl_idx {
+        links.push(null);
+    }
     for i in 0usize..up_owners.len() {
         links.set(up_owners[i].decl_id.*.index(), DeclId.new(i.as(u32)).unwrap());
     }
@@ -1247,15 +1272,20 @@ test m2_mounted_flimg_open_tuple_variadic_collector_evaluates_without_source_hir
         let d = input.decl(i).unwrap();
         continue while input.owner(d).unwrap().item_tag matches .mod_def or .use_stmt or .impl_use_stmt;
         let sig = infra_headers.elaborate_decl_sig(pt.ref, input, d)# {
-            emit_diag(diag) => std.panic.panic(
-                "down sig {} (decl={}) {} {}",
-                fc.ref.strings.get(input.owner(d).unwrap().name).unwrap_or(""),
-                d.index(),
-                diag.code.number,
-                diag.message.as_str(),
-            ),
+            emit_diag(diag) =>
+                std
+                    .panic
+                    .panic(
+                        "down sig {} (decl={}) {} {}",
+                        fc.ref.strings.get(input.owner(d).unwrap().name).unwrap_or(""),
+                        d.index(),
+                        diag.code.number,
+                        diag.message.as_str(),
+                    ),
         }
-        std.panic.assert(fc.ref.decls.set_signature(d, TypeId.from_term(fc.ref.pool, sig.unwrap()).unwrap()));
+        std
+            .panic
+            .assert(fc.ref.decls.set_signature(d, TypeId.from_term(fc.ref.pool, sig.unwrap()).unwrap()));
     }
     let boxed = infra_tests.find(fc.ref, input, "Boxed");
     std.panic.assert_eq(fc.ref.field_type(boxed, 0usize), TermId.ty_u64);
@@ -1382,7 +1412,7 @@ test issue_0216_and_0217_synth_impl_validation_rejects_trait_impl_and_bodyless_s
                     [
                         TermId.ty_object.raw_u32(),
                         u32.MAX,
-                        10u32,
+                        17u32,
                         name_term.raw_u32(),
                         flags_term.raw_u32(),
                         TermId.val_unit.raw_u32(),
@@ -1391,6 +1421,13 @@ test issue_0216_and_0217_synth_impl_validation_rejects_trait_impl_and_bodyless_s
                         TermId.val_unit.raw_u32(),
                         empty_list.raw_u32(),
                         empty_list.raw_u32(),
+                        empty_list.raw_u32(),
+                        empty_list.raw_u32(),
+                        empty_list.raw_u32(),
+                        TermId.val_unit.raw_u32(),
+                        empty_list.raw_u32(),
+                        empty_list.raw_u32(),
+                        TermId.val_unit.raw_u32(),
                         empty_list.raw_u32(),
                         empty_list.raw_u32(),
                     ].as_slice(),
@@ -1407,7 +1444,8 @@ test issue_0216_and_0217_synth_impl_validation_rejects_trait_impl_and_bodyless_s
                 .intern(
                     RawTermTag.val_nominal,
                     0u32,
-                    [TermId.ty_object.raw_u32(), u32.MAX, 2u32, TermId.ty_u32.raw_u32(), mlist.raw_u32()].as_slice(),
+                    [TermId.ty_object.raw_u32(), u32.MAX, 2u32, TermId.ty_u32.raw_u32(), mlist.raw_u32()]
+                        .as_slice(),
                 );
         let def = luna_fcu.SynthDefinition {
             key: luna_fcu.SynthDeclKey {
@@ -1456,10 +1494,13 @@ test issue_0283_bit_packed_pointer_fields_are_values_only {
         "^attrs.packed.bit struct Inner { b: u16, } "
         "^attrs.packed.bit struct Packed { a: u8, inner: Inner, } "
         "impl Inner { fn get(*self) -> u16 { self.b.* } } ";
-    let ok = std.fmt.format(
-        "{}fn run(p: *Packed) -> u16 {{ p.inner.b.* = 5u16; p.*.inner.b += 1u16; p.inner.b.* }}",
-        header,
-    );
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn run(p: *Packed) -> u16 {{ p.inner.b.* = 5u16; p.*.inner.b += 1u16; p.inner.b.* }}",
+                header,
+            );
     var code = 0u16;
     let body = expr_tests.program(ok.as_str(), code.ref, .attrs_protocols = true)! {
         err => std.panic.panic("bit-packed field access failed {} {}", code, err'tag_name),

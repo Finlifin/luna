@@ -26,8 +26,8 @@ pub fn compiler_abi_hash(target: TargetSpec) -> Digest128 {
     var h = Blake3Hasher.new();
     h
         .write_str(
-            "luna.flimg.v8/probe2-term128-decl128/1-31/1-31/term73-int2-global2-collector-map1/decl84-sym31-const1-attrs8-contract16-owner1-vector2/"
-            "summary96-verified4-paths3/bir13/impl20/dual-csr1/synth1/optional2/sym-key1",
+            "luna.flimg.v8/probe2-term128-decl128/1-31/1-31/term73-int2-global2-collector-map1/decl84-sym31-const1-attrs9-align1-contract16-owner1-vector3/"
+            "summary96-verified4-paths3/bir13/impl20/dual-csr1/synth1/optional2/sym-key1/async-task1",
         );
     h
         .write_u32(
@@ -111,11 +111,13 @@ fn publish(path: str, data: *Vec<u8>, .durability_fsync: bool = true) -> !FlimgE
 impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     fn summaries(*self, table: *DeclColumns, input: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
         var plan = input;
-        var out = Section.with_capacity(
-            .fn_summary_section,
-            table.len(),
-            table.len() * 96usize + table.summary_words().len() * 4usize,
-        );
+        var out =
+            Section
+                .with_capacity(
+                    .fn_summary_section,
+                    table.len(),
+                    table.len() * 96usize + table.summary_words().len() * 4usize,
+                );
         var cursor = 0u32;
 
         for i in 0usize..table.len() {
@@ -147,7 +149,11 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
                 for k in r.start_usize()..r.end_usize() {
                     let word = extra[k].*;
                     let index = k - r.start_usize();
-                    if j < 2usize and index > 0usize and verify_summary.fact_decl(index, extra[k - 1usize].*) {
+                    if
+                        j < 2usize
+                            and index > 0usize
+                            and verify_summary.fact_decl(index, extra[k - 1usize].*)
+                    {
                         out.word(plan.decl(word)!);
                     } else {
                         out.word(word);
@@ -179,7 +185,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
             -- Export holds the table read guard throughout both passes.
             -- Borrow resident payloads and materialize archived rows locally.
             stored match {
-                .resident(body) => out.append(unsafe { body.as_ptr() }, pool)!,
+                .resident(body) => out.append(unsafe { body.as_ref().as_ptr() }, pool)!,
                 .archived { owner, image, ... } => {
                     let body = StoredBody.decode_archive(owner.*, image);
                     out.append(body.ref, pool)!;

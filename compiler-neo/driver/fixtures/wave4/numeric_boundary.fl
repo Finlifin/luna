@@ -1,0 +1,35 @@
+use std.prelude.*;
+
+pure comptime fn count() -> Integer { 7 }
+
+pure comptime fn scale() -> Float { 1.5 }
+
+pure comptime fn positive() -> Float { 9007199254740993.99 }
+pure comptime fn negative() -> Float { -19.75 }
+pure comptime fn decimal_sum() -> Float { 0.1 + 0.2 }
+pure comptime fn huge() -> Float { 1.0e2000000 }
+
+fn offset(comptime i: Integer) -> u32 {
+    i.as(u32)
+}
+
+fn accepted(comptime i: Integer) -> bool {
+    i >= count()
+}
+
+pub fn main() -> i32 {
+    const n = count();
+    return 1i32 while n + 1 != 8 or 7 != count();
+    return 2i32 while scale().as(f64) != 1.5f64;
+    return 3i32 while not accepted(7) or accepted(6);
+    return 4i32 while positive().as(i64) != 9007199254740993i64;
+    return 5i32 while negative().as(i8) != -19i8 or negative().as(u8) != 0u8;
+    return 6i32 while huge().as(i8) != 127i8;
+    return 7i32 while decimal_sum() != 0.3;
+    return 8i32 while decimal_sum().as(f64) != 0.3f64;
+    var sum = offset(27);
+    inline for i in 0..4 {
+        sum += 1u32.wrapping_shl(i.as(u32));
+    }
+    sum.as(i32)
+}

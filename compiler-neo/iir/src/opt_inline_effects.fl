@@ -193,9 +193,16 @@ fn safe_subtree(
     return true while not op.is_packet();
     return false while op matches .effect_resume or .effect_handle or .effect_run or .effect_using;
     return false while not no_requests and op == .effect_computation;
-    return false while no_requests and (op matches .effect_request
-        or .call_direct or .call_indirect or .dyn_call
-        or .drop_call or .drop_call_ptr or .drop_trait_object or .intrinsic_op);
+    return false while no_requests
+        and (op
+            matches .effect_request
+            or .call_direct
+            or .call_indirect
+            or .dyn_call
+            or .drop_call
+            or .drop_call_ptr
+            or .drop_trait_object
+            or .intrinsic_op);
 
     if op == .match_op {
         -- A tag projection is an actual call. Its carried expressions
@@ -209,7 +216,9 @@ fn safe_subtree(
         let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: root }
         let .let_pattern(bind) = view else { return false; }
         var side = verify_edges.SideInputs {}
-        verify_edges.pattern_inputs(unit, root, bind.pat, side.ref)! { _ => return false, }
+        verify_edges.pattern_inputs(unit, root, bind.pat, side.ref)! {
+            _ => return false,
+        }
         for i in 0usize..side.links.len() {
             let child = IirInstId.new(side.links.get(i).unwrap().child.as(u32)).unwrap();
             return false while not safe_subtree(unit, child, fuel, no_requests);
@@ -603,10 +612,18 @@ test effect_scans_follow_guards_and_switch_tag_calls {
     std.panic.assert(not expr_is_effect_free(ir.ref, bind, fuel.ref));
     let switch = ir.append(.match_op, packet, ty, env, tests.origin());
     std.panic.assert(expr_is_effect_free(ir.ref, switch, fuel.ref));
-    ir.switch_tag_calls.push(unit.SwitchTagViewCall {
-        switch_inst: switch, decision_idx: 0u32,
-        method: DeclId.new(6u32).unwrap(), iface: DeclId.new(7u32).unwrap(),
-        subject: TypeRef.pure_core(TermId.ty_bool), type_args: luna_base.ExtraSlice.EMPTY, tag_term: TermId.ty_bool,
-    });
+    ir
+        .switch_tag_calls
+        .push(
+            unit.SwitchTagViewCall {
+                switch_inst: switch,
+                decision_idx: 0u32,
+                method: DeclId.new(6u32).unwrap(),
+                iface: DeclId.new(7u32).unwrap(),
+                subject: TypeRef.pure_core(TermId.ty_bool),
+                type_args: luna_base.ExtraSlice.EMPTY,
+                tag_term: TermId.ty_bool,
+            }
+        );
     std.panic.assert(not expr_is_effect_free(ir.ref, switch, fuel.ref));
 }

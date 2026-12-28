@@ -1,5 +1,5 @@
 {-
-    DeclTable contains 21-word local records followed by field TermIds,
+    DeclTable contains 21-word local records followed by field (term, name/visibility) pairs,
     associated DeclIds and u64 layout offsets. Word 20 carries the full
     31-bit ABI or builtin-callable disk symbol index (u32.MAX when absent).
     All references are disk handles except image-local symbol and module
@@ -26,6 +26,11 @@ const STRIDE: usize = 84usize;
 -- Older readers reject the unknown role instead of adding a second tag.
 const ENCODED_ENUM: u32 = 9u32;
 const REPR_WORDS: u32 = 2u32;
+
+-- Symbol slots occupy 31 bits. A field's high bit records whether
+-- importers may access it without the declaring package's privileges.
+const FIELD_PUBLIC: u32 = 0x8000_0000u32;
+const FIELD_WORDS: u32 = 2u32;
 
 -- Word four has an eight-bit nominal role and independent declaration
 -- flags. Keep the ABI symbol index in word two at its original width.
@@ -56,8 +61,34 @@ const SPEC_DECL: u32 = 65536u32;
 -- Preserve the source constructor independently of its storage layout.
 const STRUCT_DECL: u32 = 131072u32;
 
-fn check_roles(attributes: u32, flags: u32, abi_sym: u32, fields: u32) -> !FlimgErr void {
-    return error FlimgErr.InvalidRecord while attributes >= 2u32 * STRUCT_DECL;
+-- An inherent receiver is distinct from a free or witness-dispatched
+-- declaration even when all three share the same signature.
+const INHERENT_MEMBER: u32 = 262144u32;
+
+-- Keep member term/name pairs and the fixed declaration stride intact.
+-- An aligned declaration appends one (minimum, reserved) pair per
+-- declaration and field. Old readers reject the nonzero role bit.
+const ALIGNMENT: u32 = 1048576u32;
+
+fn alignment_words(count: u32) -> !FlimgErr u32 {
+    let n = count.checked_add(1u32).ok_or(FlimgErr.ImageTooLarge)!;
+    n.checked_mul(2u32).ok_or(FlimgErr.ImageTooLarge)!
+}
+
+fn check_roles(raw_attributes: u32, flags: u32, abi_sym: u32, fields: u32) -> !FlimgErr void {
+    let roles = raw_attributes % ALIGNMENT;
+    return error FlimgErr.InvalidRecord while roles >= 2u32 * INHERENT_MEMBER
+        or raw_attributes >= 2u32 * ALIGNMENT;
+    let attributes = roles % INHERENT_MEMBER;
+    return error FlimgErr.InvalidRecord while roles >= INHERENT_MEMBER and flags % 2u32 == 1u32;
+    if raw_attributes >= ALIGNMENT {
+        let code = attributes % PACKAGE_SOURCE;
+        return error FlimgErr.InvalidRecord while roles >= INHERENT_MEMBER
+            or (code != ENCODED_ENUM
+                and code != role(.enumeration)
+                and code != role(.transparent)
+                and (code != role(.structure) or attributes < STRUCT_DECL));
+    }
     return error FlimgErr.InvalidRecord while flags >= 128u32;
     return error FlimgErr.InvalidRecord while flags >= 64u32
         and (attributes >= SPEC_DECL
@@ -150,7 +181,8 @@ fn append_layout(out: *Section, layout: ?TypeLayout) {
     out.word(niche_code(l.niche));
     out.word(l.fields.start());
     out.word(l.fields.len());
-    out.word(l.is_zst.select(1u32, 0u32));
+    let offset = if l.payload_log2.is_some() { l.tagged_payload_offset() } else { 0u32 }
+    out.word(offset * 2u32 + l.is_zst.select(1u32, 0u32));
 }
 
 fn exports(table: *DeclColumns, strings: *StringPool, plan: *TermPlan) -> !FlimgErr Section {
@@ -217,7 +249,12 @@ fn append_outcomes(table: *DeclColumns, out: *Section, plan: *TermPlan, applied:
                 let declaration = if projections {
                     j % 3usize != 0usize
                 } else {
-                    j > 0usize and verify_summary.fact_decl(j, table.contract_extra.get(span.start_usize() + j - 1usize).unwrap())
+                    j > 0usize
+                        and verify_summary
+                            .fact_decl(
+                                j,
+                                table.contract_extra.get(span.start_usize() + j - 1usize).unwrap(),
+                            )
                 }
                 out.word(if declaration { plan.decl(word)! } else { word });
             }
@@ -225,17 +262,23 @@ fn append_outcomes(table: *DeclColumns, out: *Section, plan: *TermPlan, applied:
     }
 }
 
-fn append_conditions(table: *DeclColumns, out: *Section, plan: *TermPlan) -> !FlimgErr void {
+fn append_recipe_column(
+    table: *DeclColumns,
+    out: *Section,
+    plan: *TermPlan,
+    exits: bool,
+) -> !FlimgErr void {
     var payload = Vec<u32>.new();
     var rows = Vec<u32>.new();
     for i in 0usize..table.len() {
         let span = table.contracts.get(i).unwrap() match {
-            contract? => contract.conditions,
+            contract? => if exits { contract.proven_exit } else { contract.conditions },
             null => null,
         }
         let recipe = if span is range? do {
-            let words = table.contract_extra.as_slice().slice(range.start_usize(), range.end_usize()).unwrap();
-            case_recipe.portable(words)!
+            let words =
+                table.contract_extra.as_slice().slice(range.start_usize(), range.end_usize()).unwrap();
+            if exits { case_recipe.public_exit(words)! } else { case_recipe.portable(words)! }
         } else {
             Vec<u32>.new()
         }
@@ -249,7 +292,11 @@ fn append_conditions(table: *DeclColumns, out: *Section, plan: *TermPlan) -> !Fl
         rows.push(base.as(u32));
         rows.push(recipe.len().as(u32));
         payload.extend_from_slice(recipe.as_slice());
-        let refs = case_recipe.references(recipe.as_slice())!;
+        let refs = if exits {
+            case_recipe.exit_references(recipe.as_slice())!
+        } else {
+            case_recipe.references(recipe.as_slice())!
+        }
         for k in 0usize..refs.len() {
             let item = refs.get(k).unwrap();
             let raw = recipe.get(item.index).unwrap();
@@ -276,7 +323,7 @@ fn declarations(
     pkg: luna_base.PackageId,
 ) -> !FlimgErr Tuple<TermPlan, Section> {
     var plan = input;
-    var out = Section.with_capacity(.decl_table, table.len(), table.len() * (STRIDE + 56usize));
+    var out = Section.with_capacity(.decl_table, table.len(), table.len() * (STRIDE + 64usize));
 
     -- Repack live ranges by DeclId. Worker publication order and obsolete
     -- storage from earlier generations must never affect the image.
@@ -290,7 +337,14 @@ fn declarations(
             return error FlimgErr.InvalidRecord while row.kind != .enumeration;
             field_end = field_end.checked_add(REPR_WORDS).ok_or(FlimgErr.ImageTooLarge)!;
         }
-        field_end = field_end.checked_add(row.fields.len()).ok_or(FlimgErr.ImageTooLarge)!;
+        field_end =
+            field_end
+                .checked_add(row.fields.len().checked_mul(FIELD_WORDS).ok_or(FlimgErr.ImageTooLarge)!)
+                .ok_or(FlimgErr.ImageTooLarge)!;
+        if row.minimum_alignment != 1u32 or row.has_field_alignment {
+            field_end =
+                field_end.checked_add(alignment_words(row.fields.len())!).ok_or(FlimgErr.ImageTooLarge)!;
+        }
         assoc_len = assoc_len.checked_add(row.associated.len()).ok_or(FlimgErr.ImageTooLarge)!;
 
         if table.layouts.get(i).unwrap() is layout? do {
@@ -405,10 +459,19 @@ fn declarations(
         if row.is_struct {
             kind += STRUCT_DECL;
         }
+        if row.inherent_member {
+            kind += INHERENT_MEMBER;
+        }
+        if row.minimum_alignment != 1u32 or row.has_field_alignment {
+            kind += ALIGNMENT;
+        }
         check_roles(kind, flags, abi_sym, row.fields.len())!;
         out.word(kind);
         out.word(fields);
-        fields += row.fields.len();
+        fields += row.fields.len() * FIELD_WORDS;
+        if kind >= ALIGNMENT {
+            fields += alignment_words(row.fields.len())!;
+        }
         out.word(row.fields.len());
         out.word(items);
         items += row.associated.len();
@@ -445,6 +508,17 @@ fn declarations(
         let span = row.fields;
         for j in span.start_usize()..span.end_usize() {
             out.word(plan.term(table.fields.get(j).unwrap())!);
+            let name = plan.symbol(table.field_names.get(j).unwrap().raw_u32())!;
+            let visible = table.field_public.get(j).unwrap();
+            out.word(name + visible.select(FIELD_PUBLIC, 0u32));
+        }
+        if row.minimum_alignment != 1u32 or row.has_field_alignment {
+            out.word(row.minimum_alignment);
+            out.word(row.has_field_alignment.select(1u32, 0u32));
+            for j in span.start_usize()..span.end_usize() {
+                out.word(table.field_alignments.get(j).unwrap());
+                out.word(0u32);
+            }
         }
     }
 
@@ -466,7 +540,8 @@ fn declarations(
     -- distinct from both the member's own outcomes and the generic bound.
     append_outcomes(table, out.ref, plan.ref, false)!;
     append_outcomes(table, out.ref, plan.ref, true)!;
-    append_conditions(table, out.ref, plan.ref)!;
+    append_recipe_column(table, out.ref, plan.ref, false)!;
+    append_recipe_column(table, out.ref, plan.ref, true)!;
 
     -- Forwarded view recipes (`Some([])` encodes `proved_empty`, distinct
     -- from `null` encoded as `(u32.MAX, 0)`) and direct view roots follow
@@ -561,7 +636,13 @@ fn declarations(
 
 fn cold_meta(table: *DeclColumns, input: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
     var plan = input;
-    var out = Section.with_capacity(.cold_meta, table.len(), 4usize + table.len() * 32usize + table.synth.len() * 32usize);
+    var out =
+        Section
+            .with_capacity(
+                .cold_meta,
+                table.len(),
+                4usize + table.len() * 32usize + table.synth.len() * 32usize,
+            );
     var extended = false;
 
     for i in 0usize..table.synth.len() {
@@ -610,8 +691,8 @@ fn col(v: ReadView, i: usize) -> u32 = uint(v, 4usize * i, 4usize).as(u32);
 
 struct DeclTailOffsets {
     end: u64,
-    cols: Array<usize, 6usize>,
-    totals: Array<u32, 6usize>,
+    cols: Array<usize, 7usize>,
+    totals: Array<u32, 7usize>,
     direct_start: usize,
     members_base: usize,
     member_count: u32,
@@ -669,12 +750,14 @@ impl:decl_access MappedFlimg {
         -- All tail counts are determined by the same nonzero end
         -- within this image. A row with a different end must validate it.
         return v while self.checked_decl_tail.load(.acquire) == end;
-        var cols = Array<usize, 6usize>.from_repeat(0usize);
-        var totals = Array<u32, 6usize>.from_repeat(0u32);
+        var cols = Array<usize, 7usize>.from_repeat(0usize);
+        var totals = Array<u32, 7usize>.from_repeat(0u32);
         var fwd_end = end;
-        for i in 0usize..5usize {
+        for i in 0usize..6usize {
             let words = self.word(.decl_table, fwd_end.as(usize))!;
-            return error FlimgErr.InvalidRecord while i % 2usize != 0usize and words % 3u32 != 0u32;
+            return error FlimgErr.InvalidRecord while (i == 1usize or i == 3usize) and words % 3u32 != 0u32;
+            return error FlimgErr.InvalidRecord while i == 5usize
+                and words.as(usize) % case_recipe.EXIT_WORDS != 0usize;
             cols[i].* = (fwd_end + 4u64).as(usize);
             totals[i].* = words;
             fwd_end += 4u64 + d.entry_count * 8u64 + 4u64 * words.as(u64);
@@ -683,8 +766,8 @@ impl:decl_access MappedFlimg {
         let fwd_min = fwd_end + 4u64 + d.entry_count * 8u64;
         return error FlimgErr.InvalidRecord while fwd_min > d.byte_len;
         let fwd_count = self.word(.decl_table, fwd_end.as(usize))!;
-        cols[5usize].* = (fwd_end + 4u64).as(usize);
-        totals[5usize].* = fwd_count;
+        cols[6usize].* = (fwd_end + 4u64).as(usize);
+        totals[6usize].* = fwd_count;
         let direct_start = fwd_min + 4u64 * fwd_count.as(u64);
         let members_end = direct_start + 4u64 * d.entry_count;
         let members_min = members_end + 4u64 + d.entry_count * 8u64;
@@ -717,7 +800,7 @@ impl:decl_access MappedFlimg {
     }
 
     -- Indexed arrays in wire order: public words and projections,
-    -- applied words and projections, public cases, then forwarding recipes.
+    -- applied words and projections, public cases, public exits, then forwarding recipes.
     fn contract_column_info(*self, v: ReadView, skip: usize) -> !FlimgErr Tuple<usize, u32> {
         if self.decl_tail_offsets.get_copy() is cached? do {
             return (cached.cols[skip].*, cached.totals[skip].*);
@@ -770,7 +853,7 @@ impl:decl_access MappedFlimg {
         if self.decl_tail_offsets.get_copy() is cached? do {
             return cached.direct_start;
         }
-        let (base, words) = self.contract_column_info(v, 5usize)!;
+        let (base, words) = self.contract_column_info(v, 6usize)!;
         let count = self.section(.decl_table).entry_count.as(usize);
         base + 8usize * count + 4usize * words.as(usize)
     }
@@ -818,37 +901,53 @@ impl:decl_access MappedFlimg {
         result
     }
 
-    pub fn conditional_effects(
+    pub fn scalar_recipe(
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
+        exits: bool,
     ) -> !FlimgErr ?Vec<u32> where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
-        let (base, total) = self.contract_column_info(v, 4usize)!;
+        let (base, total) = self.contract_column_info(v, exits.select(5usize, 4usize))!;
         let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
         let start = col(entry, 0usize);
         let len = col(entry, 1usize);
         return null while start == u32.MAX and len == 0u32;
+        return error FlimgErr.InvalidRecord while exits
+            and (len.as(usize) != case_recipe.EXIT_WORDS
+                or start.as(usize) % case_recipe.EXIT_WORDS != 0usize);
         let range = ExtraSlice.new(start, len).ok_or(FlimgErr.InvalidRecord)!;
         return error FlimgErr.InvalidRecord while range.end_usize() > total.as(usize);
-        let data = self.view(
-            .decl_table,
-            base + 8usize * count + range.start_usize() * 4usize,
-            range.len_usize() * 4usize,
-        )!;
+        let data =
+            self
+                .view(
+                    .decl_table,
+                    base + 8usize * count + range.start_usize() * 4usize,
+                    range.len_usize() * 4usize,
+                )!;
         var result = Vec<u32>.with_capacity(range.len_usize());
         for k in 0usize..range.len_usize() {
             result.push(col(data, k));
         }
-        let refs = case_recipe.references(result.as_slice())!;
+        let refs = if exits {
+            case_recipe.exit_references(result.as_slice())!
+        } else {
+            case_recipe.references(result.as_slice())!
+        }
         for k in 0usize..refs.len() {
             let item = refs.get(k).unwrap();
             let raw = result.get(item.index).unwrap();
             let value = item.kind match {
                 .term => decode_term_in(pool, self.image_idx.*, raw)!.raw_u32(),
-                .declaration => pool.mapped_decl_in(self.image_idx.*, raw).ok_or(FlimgErr.InvalidHandle)!.raw_u32(),
-                .projection => pool.mapped_decl_in(self.image_idx.*, raw - 1u32).ok_or(FlimgErr.InvalidHandle)!.raw_u32() + 1u32,
+                .declaration =>
+                    pool.mapped_decl_in(self.image_idx.*, raw).ok_or(FlimgErr.InvalidHandle)!.raw_u32(),
+                .projection =>
+                    pool
+                        .mapped_decl_in(self.image_idx.*, raw - 1u32)
+                        .ok_or(FlimgErr.InvalidHandle)!
+                        .raw_u32()
+                        + 1u32,
             }
             result.set(item.index, value);
         }
@@ -862,7 +961,7 @@ impl:decl_access MappedFlimg {
     ) -> !FlimgErr ?Vec<TermId> where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
-        let (base, _) = self.contract_column_info(v, 5usize)!;
+        let (base, _) = self.contract_column_info(v, 6usize)!;
         let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
         let start = col(entry, 0usize);
         let len = col(entry, 1usize);
@@ -996,7 +1095,11 @@ impl:decl_access MappedFlimg {
         }
 
         let code = col(v, 4usize) % PACKAGE_SOURCE;
+        -- The start is a word offset. The length counts logical fields.
         let fields = span(v, 5usize, col(v, 17usize))!;
+        return error FlimgErr.InvalidRecord while fields.len()
+            > (col(v, 17usize) - fields.start()) / FIELD_WORDS
+            or fields.start() % FIELD_WORDS != 0u32;
         var encoding: ?luna_pool.EnumRepr = null;
         if code == ENCODED_ENUM {
             return error FlimgErr.InvalidRecord while fields.start() < REPR_WORDS;
@@ -1021,7 +1124,16 @@ impl:decl_access MappedFlimg {
             _ => return error FlimgErr.InvalidRecord,
         }
 
-        let raw_attrs = col(v, 4usize);
+        let raw_attrs = col(v, 4usize) % ALIGNMENT;
+        var minimum_alignment = 1u32;
+        var has_field_alignment = false;
+        if col(v, 4usize) >= ALIGNMENT {
+            let (requested, flag) = self.alignment_pair(v, 0usize)!;
+            return error FlimgErr.InvalidRecord while flag > 1u32
+                or (flag == 1u32 and (kind != .structure or fields.is_empty()));
+            minimum_alignment = requested;
+            has_field_alignment = flag == 1u32;
+        }
         let is_spec = raw_attrs % STRUCT_DECL >= SPEC_DECL;
         let without_spec = raw_attrs % SPEC_DECL;
         let public_member = without_spec >= PUBLIC_MEMBER;
@@ -1034,7 +1146,10 @@ impl:decl_access MappedFlimg {
             public_member: public_member,
             is_spec: is_spec,
             is_final: flags >= 64u32,
-            is_struct: raw_attrs >= STRUCT_DECL,
+            is_struct: raw_attrs % INHERENT_MEMBER >= STRUCT_DECL,
+            minimum_alignment: minimum_alignment,
+            has_field_alignment: has_field_alignment,
+            inherent_member: raw_attrs >= INHERENT_MEMBER,
             abi: if op == 7u8 { null } else { abi },
             builtin_callable: if op == 7u8 { abi } else { null },
             c_variadic: attrs % INTRINSIC_ENUM >= C_VARIADIC,
@@ -1082,6 +1197,47 @@ impl:decl_access MappedFlimg {
         valid
     }
 
+    fn alignment_pair(*self, v: ReadView, pair: usize) -> !FlimgErr Tuple<u32, u32> {
+        let end = col(v, 17usize).as(usize);
+        let field_span = span(v, 5usize, col(v, 17usize))!;
+        let count = field_span.len_usize();
+        let first = field_span.start_usize();
+        return error FlimgErr.InvalidRecord while pair > count or count > (end - first) / 2usize;
+        let pos = first + count * 2usize;
+        return error FlimgErr.InvalidRecord while count >= (end - pos) / 2usize;
+        let bytes =
+            self.section(.decl_table).entry_count.as(usize) * STRIDE + (pos + pair * 2usize) * 4usize;
+        let alignment = self.word(.decl_table, bytes)!;
+        let flag = self.word(.decl_table, bytes + 4usize)!;
+        return error FlimgErr.InvalidRecord while not luna_pool.valid_minimum_alignment(alignment);
+        (alignment, flag)
+    }
+
+    pub fn field_alignment(*self, index: u32, i: usize) -> !FlimgErr u32 {
+        let v = self.decl_view(index)!;
+        return error FlimgErr.InvalidHandle while i >= col(v, 6usize).as(usize);
+        return 1u32 while col(v, 4usize) < ALIGNMENT;
+        let (value, flag) = self.alignment_pair(v, i + 1usize)!;
+        return error FlimgErr.InvalidRecord while flag != 0u32;
+        value
+    }
+
+    pub fn field_identity(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: u32,
+        i: usize,
+    ) -> !FlimgErr Tuple<SymId, bool> where A :- Allocator, quote a: lift *A {
+        let r = self.metadata(pool, index)!.fields;
+        return error FlimgErr.InvalidHandle while i >= r.len_usize();
+        let start = self.section(.decl_table).entry_count.as(usize) * STRIDE;
+        let word = r.start_usize() + i * FIELD_WORDS.as(usize) + 1usize;
+        let packed = self.word(.decl_table, start + word * 4usize)!;
+        let name =
+            pool.mapped_symbol_in(self.image_idx.*, packed % FIELD_PUBLIC).ok_or(FlimgErr.InvalidHandle)!;
+        (name, packed >= FIELD_PUBLIC)
+    }
+
     pub fn field_type(
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
@@ -1091,7 +1247,7 @@ impl:decl_access MappedFlimg {
         let r = self.metadata(pool, index)!.fields;
         return error FlimgErr.InvalidHandle while i >= r.len_usize();
         let start = self.section(.decl_table).entry_count.as(usize) * STRIDE;
-        let raw = self.word(.decl_table, start + (r.start_usize() + i) * 4usize)!;
+        let raw = self.word(.decl_table, start + (r.start_usize() + i * FIELD_WORDS.as(usize)) * 4usize)!;
         decode_term_in(pool, self.image_idx.*, raw)
     }
 
@@ -1124,12 +1280,16 @@ impl:decl_access MappedFlimg {
             5u32 => .discrete_sentinel,
             _ => return error FlimgErr.InvalidRecord,
         }
+        let offset = col(v, 16usize) / 2u32;
+        return error FlimgErr.InvalidRecord while offset != 0u32
+            and (offset >= alignment or not luna_pool.valid_minimum_alignment(offset));
         TypeLayout {
             size: uint(v, 44usize, 8usize),
+            payload_log2: if offset == 0u32 { null } else { offset.trailing_zeros().as(u8) },
             align: alignment,
             niche: niche,
             fields: span(v, 14usize, col(v, 19usize))!,
-            is_zst: col(v, 16usize) != 0u32,
+            is_zst: col(v, 16usize) % 2u32 != 0u32,
         }
     }
 
@@ -1159,7 +1319,22 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
         let contract = [42u32, 4u32];
         std.panic.assert(upstream.ref.decls.set_contract(compact, contract.as_slice()));
         let fields = [TermId.ty_bool];
-        std.panic.assert(upstream.ref.decls.set_fields(compact, fields.as_slice(), .kind = .packed_bit));
+        let tag = upstream.ref.strings.intern("payload_tag").unwrap();
+        let data = upstream.ref.strings.intern("payload_data").unwrap();
+        std
+            .panic
+            .assert(
+                upstream
+                    .ref
+                    .decls
+                    .set_fields(
+                        compact,
+                        [TermId.ty_bool, TermId.ty_u16].as_slice(),
+                        .names = [tag, data].as_slice(),
+                        .public_fields = [true, false].as_slice(),
+                        .kind = .packed_bit,
+                    ),
+            );
         let shared = upstream.ref.decls.add();
         let observer = upstream.ref.decls.add();
         std
@@ -1218,12 +1393,52 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
         let symbol = upstream.ref.strings.intern("try_integer_convert").unwrap();
         std.panic.assert(upstream.ref.decls.set_builtin_callable(binding, symbol));
         std.panic.assert(not upstream.ref.decls.set_builtin_callable(binding, c));
+        let aligned = upstream.ref.decls.add();
+        -- Reproduce the source constructor flag set by register_hir.
+        do {
+            let guard = upstream.ref.decls.storage.write();
+            let cols = guard.as_ptr();
+            cols.meta[cols.local_index(aligned).unwrap()].is_struct.* = true;
+        }
+        std
+            .panic
+            .assert(
+                not upstream
+                    .ref
+                    .decls
+                    .set_fields(
+                        aligned,
+                        fields.as_slice(),
+                        .kind = .packed_byte,
+                        .minimum_alignment = 32u32,
+                    ),
+            );
+        std
+            .panic
+            .assert(
+                upstream
+                    .ref
+                    .decls
+                    .set_fields(
+                        aligned,
+                        [TermId.ty_u8, TermId.ty_u16].as_slice(),
+                        .kind = .structure,
+                        .minimum_alignment = 32u32,
+                        .field_alignments = [1u32, 16u32].as_slice(),
+                    ),
+            );
         upstream.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
     }
     var fc = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let _ = fc.ref.strings.intern("different symbol sequence").unwrap();
     fc.mount_upstream_flimg(path.as_str(), key).unwrap();
     let row = fc.metadata(DeclId.new(0u32).unwrap()).unwrap();
+    let aligned = DeclId.new(10u32).unwrap();
+    std.panic.assert_eq(fc.metadata(aligned).unwrap().minimum_alignment, 32u32);
+    std.panic.assert(fc.metadata(aligned).unwrap().has_field_alignment);
+    std.panic.assert_eq(fc.field_alignment(aligned, 0usize), 1u32);
+    std.panic.assert_eq(fc.field_alignment(aligned, 1usize), 16u32);
+    std.panic.assert(fc.field_alignment(aligned, 2usize).is_none());
     let binding = fc.metadata(DeclId.new(9u32).unwrap()).unwrap();
     std.panic.assert_eq(fc.ref.strings.get(binding.builtin_callable.unwrap()), "try_integer_convert");
     std.panic.assert(binding.abi.is_none() and binding.operation_abi.is_none());
@@ -1234,6 +1449,14 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     std.panic.assert_eq(fc.ref.strings.get(row.abi.unwrap()), "system");
     let layout = fc.metadata(DeclId.new(1u32).unwrap()).unwrap();
     std.panic.assert_eq(layout.kind, NominalKind.packed_bit);
+    let compact = DeclId.new(1u32).unwrap();
+    std.panic.assert_eq(fc.ref.strings.get(fc.field_name(compact, 0usize).unwrap()), "payload_tag");
+    std.panic.assert_eq(fc.ref.strings.get(fc.field_name(compact, 1usize).unwrap()), "payload_data");
+    std.panic.assert_eq(fc.field_type(compact, 1usize), TermId.ty_u16);
+    std.panic.assert(fc.field_is_public(compact, 0usize));
+    std.panic.assert(not fc.field_is_public(compact, 1usize));
+    std.panic.assert(not fc.field_is_public(compact, 2usize));
+    std.panic.assert(fc.field_name(compact, 2usize).is_none());
     std.panic.assert(layout.abi.is_none() and not layout.comptime_phase);
     let shared = fc.metadata(DeclId.new(2u32).unwrap()).unwrap();
     std.panic.assert_eq(shared.kind, NominalKind.shared_storage);
@@ -1278,6 +1501,10 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
 
 test final_headers_and_reserved_bits_are_checked_independently {
     check_roles(PACKAGE_SOURCE, 1u32, u32.MAX, 0u32).unwrap();
+    check_roles(INHERENT_MEMBER + SPEC_DECL + PUBLIC_MEMBER, 0u32, u32.MAX, 0u32).unwrap();
+    std
+        .panic
+        .assert(check_roles(INHERENT_MEMBER, 1u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
     check_roles(PUBLIC_MEMBER + PACKAGE_SOURCE, 0u32, u32.MAX, 0u32).unwrap();
     check_roles(SPEC_DECL + PACKAGE_SOURCE, 1u32, u32.MAX, 0u32).unwrap();
     check_roles(SPEC_DECL + PUBLIC_MEMBER + PACKAGE_SOURCE, 2u32, u32.MAX, 0u32).unwrap();
@@ -1285,30 +1512,29 @@ test final_headers_and_reserved_bits_are_checked_independently {
     check_roles(STATIC_STORAGE + PACKAGE_SOURCE, 1u32, u32.MAX, 0u32).unwrap();
     check_roles(STATIC_STORAGE + MUTABLE_STATIC + UNINIT_STATIC, 1u32, 70_000_000u32, 0u32).unwrap();
     check_roles(C_VARIADIC, 1u32, 0x7FFF_FFFEu32, 0u32).unwrap();
-    let invalid =
-        [
-            STRUCT_DECL * 2u32,
-            STRUCT_DECL + SPEC_DECL,
-            STRUCT_DECL + MODULE,
-            STRUCT_DECL + role(.enumeration),
-            SPEC_DECL + MODULE,
-            SPEC_DECL + STATIC_STORAGE,
-            SPEC_DECL + C_VARIADIC,
-            SPEC_DECL + INTRINSIC_ENUM,
-            SPEC_DECL + role(.vector),
-            PUBLIC_MEMBER + MODULE,
-            PUBLIC_MEMBER + STATIC_STORAGE,
-            MUTABLE_STATIC,
-            UNINIT_STATIC,
-            MUTABLE_STATIC + UNINIT_STATIC,
-            STATIC_STORAGE + MODULE,
-            STATIC_STORAGE + role(.vector),
-            STATIC_STORAGE + C_VARIADIC,
-            STATIC_STORAGE + INTRINSIC_ENUM,
-            MODULE + role(.vector),
-            MODULE + C_VARIADIC,
-            MODULE + INTRINSIC_ENUM,
-        ];
+    let invalid = [
+        INHERENT_MEMBER * 2u32,
+        STRUCT_DECL + SPEC_DECL,
+        STRUCT_DECL + MODULE,
+        STRUCT_DECL + role(.enumeration),
+        SPEC_DECL + MODULE,
+        SPEC_DECL + STATIC_STORAGE,
+        SPEC_DECL + C_VARIADIC,
+        SPEC_DECL + INTRINSIC_ENUM,
+        SPEC_DECL + role(.vector),
+        PUBLIC_MEMBER + MODULE,
+        PUBLIC_MEMBER + STATIC_STORAGE,
+        MUTABLE_STATIC,
+        UNINIT_STATIC,
+        MUTABLE_STATIC + UNINIT_STATIC,
+        STATIC_STORAGE + MODULE,
+        STATIC_STORAGE + role(.vector),
+        STATIC_STORAGE + C_VARIADIC,
+        STATIC_STORAGE + INTRINSIC_ENUM,
+        MODULE + role(.vector),
+        MODULE + C_VARIADIC,
+        MODULE + INTRINSIC_ENUM,
+    ];
     for i in 0usize..invalid.len() {
         std
             .panic
@@ -1365,8 +1591,8 @@ test indexed_vector_is_unique_even_with_valid_image_checksums {
     }
 
     -- Public and applied contracts each have words and projections,
-    -- followed by the forwarded view column.
-    for _ in 0usize..6usize {
+    -- followed by cases, public exits and forwarded views.
+    for _ in 0usize..7usize {
         decls.word(0u32);
         for row in 0usize..2usize {
             decls.word(u32.MAX);
@@ -1422,10 +1648,31 @@ test effect_views_roundtrip_and_relocate_across_nonzero_decl_base {
         -- A public scalar comparison, one private predicate and a true
         -- fact mentioning a global root plus a projected view.
         let cases = [
-            10u32, 15u32, 25u32,
-            1u32, 2u32, 0u32, member.raw_u32(), 0u32, 0u32, 1u32,
-            1u32, 0u32, 0u32, 0u32, 1u32,
-            0u32, 3u32, iface.raw_u32(), 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, member.raw_u32() + 1u32,
+            10u32,
+            15u32,
+            25u32,
+            1u32,
+            2u32,
+            0u32,
+            member.raw_u32(),
+            0u32,
+            0u32,
+            1u32,
+            1u32,
+            0u32,
+            0u32,
+            0u32,
+            1u32,
+            0u32,
+            3u32,
+            iface.raw_u32(),
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            member.raw_u32() + 1u32,
         ];
         let views = [2u32, member.raw_u32(), iface.raw_u32()];
         std
@@ -1447,6 +1694,46 @@ test effect_views_roundtrip_and_relocate_across_nonzero_decl_base {
             );
         std.panic.assert(up.ref.decls.set_contract(plain, words.as_slice()));
         std.panic.assert(up.ref.decls.set_contract(empty_impl, Slice<u32>.empty(), .proved_empty = true));
+        let ty = TermId.ty_usize.raw_u32();
+        let accessor = member.raw_u32() + 1u32;
+        let exits = [
+            0u32,
+            ty,
+            1u32,
+            6u32,
+            0u32,
+            1u32,
+            3u32,
+            0u32,
+            ty,
+            1u32,
+            6u32,
+            0u32,
+            1u32,
+            3u32,
+            0u32,
+            0u32,
+            ty,
+            1u32,
+            6u32,
+            0u32,
+            0u32,
+            0u32,
+            accessor,
+            ty,
+            1u32,
+            6u32,
+            0u32,
+            0u32,
+            0u32,
+            accessor,
+        ];
+        let private_path = exits.as_slice().slice(0usize, 15usize).unwrap();
+        std.panic.assert(case_recipe.exit_references(private_path) matches error FlimgErr.InvalidRecord);
+        std.panic.assert(up.ref.decls.set_proven_exit(plain, private_path));
+        std.panic.assert(up.ref.decls.set_proven_exit(method, exits.as_slice()));
+        std.panic.assert(up.ref.public_exit(plain).unwrap().is_none());
+        std.panic.assert_eq(up.ref.public_exit(method).unwrap().unwrap().get(7usize), accessor);
         up.export_flimg(luna_base.PackageId.new(1u16).unwrap(), target_path.as_str()).unwrap()
     }
 
@@ -1462,6 +1749,12 @@ test effect_views_roundtrip_and_relocate_across_nonzero_decl_base {
     std.panic.assert(fc.direct_view(DeclId.new(6u32).unwrap()).unwrap().is_none());
     let mounted = DeclId.new(5u32).unwrap();
     std.panic.assert(fc.contract_words(DeclId.new(6u32).unwrap(), .trait_bound = true).unwrap().is_none());
+    let exposed = fc.public_exit(mounted).unwrap().unwrap();
+    std.panic.assert_eq(exposed.len(), 15usize);
+    std.panic.assert_eq(exposed.get(1usize), TermId.ty_usize.raw_u32());
+    std.panic.assert_eq(exposed.get(7usize), 5u32);
+    std.panic.assert_eq(exposed.get(14usize), 5u32);
+    std.panic.assert(fc.public_exit(DeclId.new(6u32).unwrap()).unwrap().is_none());
     let cases = fc.conditional_effects(mounted).unwrap().unwrap();
     std.panic.assert_eq(cases.len(), 20usize);
     std.panic.assert_eq(cases.get(1usize), 10u32);

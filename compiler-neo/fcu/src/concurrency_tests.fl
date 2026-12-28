@@ -239,12 +239,11 @@ test opaque_body_early_cutoff {
                     },
             )
             .unwrap();
-    let changed =
-        [
-            changed_body[0usize].*,
-            Observation.new(.decl_sig, 2u64, stable),
-            Observation.new(.fn_summary, 2u64, summary),
-        ];
+    let changed = [
+        changed_body[0usize].*,
+        Observation.new(.decl_sig, 2u64, stable),
+        Observation.new(.fn_summary, 2u64, summary),
+    ];
     std.panic.assert(fc.verify_or_invalidate(caller, changed.as_slice()));
     let reuse = pt.ensure_unit(caller, |_p, _u| value(0u32)).unwrap();
     std.panic.assert_eq(reuse, original);
@@ -817,7 +816,14 @@ unsafe impl Send for PoolLocalStressJob {}
 impl Task for PoolLocalStressJob {
     fn run(self, _worker: usize) -> Control
     where
-        outcomes modify(self'cell, self'reach) and kill(self.target.pool.intern_view(), self.target.decls.storage, self.shared_out.buffer()) and io_effect(),
+        outcomes
+            modify(self'cell, self'reach)
+                and kill(
+                    self.target.pool.intern_view(),
+                    self.target.decls.storage,
+                    self.shared_out.buffer(),
+                )
+                and io_effect(),
     {
         let fc = self.target;
         var pt = PerThread<fc>.new(self.worker_id);
@@ -825,12 +831,12 @@ impl Task for PoolLocalStressJob {
 
         -- 1. Contended shared keys across all workers: must dedup to identical TermIds.
         for i in 0u32..self.shared_count {
-            let words = [i + 1u32, 1u32, luna_pool.TermId.ty_u64.raw_u32()];
+            let words = [65_536u32, i, 0u32];
             let id =
                 fc
                     .pool
                     .intern(
-                        luna_pool.RawTermTag.nominal,
+                        luna_pool.RawTermTag.bound_large,
                         0u32,
                         words.as_slice(),
                         .local = pt.ref.pool_local,
@@ -844,7 +850,11 @@ impl Task for PoolLocalStressJob {
             let id =
                 fc
                     .pool
-                    .alloc_term(luna_pool.RawTermTag.nominal_nullary, base + j, .local = pt.ref.pool_local);
+                    .alloc_term(
+                        luna_pool.RawTermTag.primitive_bitvec,
+                        base + j,
+                        .local = pt.ref.pool_local,
+                    );
             if j < self.decls_count {
                 let d = luna_base.DeclId.new(self.decls_start + j).unwrap();
                 let ty_id = luna_pool.TypeId.from_term(fc.pool, id).unwrap();
@@ -958,13 +968,13 @@ test per_thread_pool_local_concurrent_chunks_dedup_and_deterministic_flimg {
         }
     }
     for i in 0u32..shared_count {
-        let words = [i + 1u32, 1u32, luna_pool.TermId.ty_u64.raw_u32()];
+        let words = [65_536u32, i, 0u32];
         let _ =
             serial_fc
                 .ref
                 .pool
                 .intern(
-                    luna_pool.RawTermTag.nominal,
+                    luna_pool.RawTermTag.bound_large,
                     0u32,
                     words.as_slice(),
                     .local = serial_pt.ref.pool_local,
@@ -978,7 +988,7 @@ test per_thread_pool_local_concurrent_chunks_dedup_and_deterministic_flimg {
                     .ref
                     .pool
                     .alloc_term(
-                        luna_pool.RawTermTag.nominal_nullary,
+                        luna_pool.RawTermTag.primitive_bitvec,
                         base + j,
                         .local = serial_pt.ref.pool_local,
                     );
@@ -1607,7 +1617,10 @@ unsafe impl Send for SignatureJob {}
 impl Task for SignatureJob {
     fn run(self, worker: usize) -> Control
     where
-        outcomes modify(self'cell, self'reach) and kill(self.target.pool.intern_view(), self.target.decls.storage) and io_effect(),
+        outcomes
+            modify(self'cell, self'reach)
+                and kill(self.target.pool.intern_view(), self.target.decls.storage)
+                and io_effect(),
     {
         let fc = self.target;
         var pt = PerThread<fc>.new(worker.as(u16));
@@ -1685,4 +1698,28 @@ test observation_batches_replay_and_retain_identity {
     batch[0usize].* = Observation.new(.src_body_hash, 5u64, next);
     std.panic.assert(not fc.try_verify_batch(unit, batch.ref).unwrap());
     std.panic.assert_eq(batch[0usize].digest.*, next);
+}
+
+test retry_failure_advances_only_terminal_failures {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let unit = key(20u32);
+    fc.retry_failure(unit).unwrap();
+    std.panic.assert_eq(fc.ref.units.status(unit), UnitState.unstarted);
+    let active = InFlightGuard<fc.ref>.begin(unit, 0u16)! {
+        _ => abort(),
+    }
+    std.panic.assert(fc.retry_failure(unit) matches error QueryErr.Busy);
+    std.panic.assert(active.publish_failed());
+    std.panic.assert_eq(fc.ref.units.status(unit), UnitState.failed);
+    fc.retry_failure(unit).unwrap();
+    std.panic.assert_eq(fc.ref.units.status(unit), UnitState.unstarted);
+    let retry = InFlightGuard<fc.ref>.begin(unit, 1u16)! {
+        _ => abort(),
+    }
+    std.panic.assert(retry.publish_done(42u32, .digest = value(42u32).digest));
+    let cell = fc.ref.units.lookup(unit).unwrap();
+    let published = cell.load();
+    fc.retry_failure(unit).unwrap();
+    std.panic.assert_eq(fc.ref.units.lookup(unit).unwrap().load(), published);
+    std.panic.assert_eq(fc.ref.units.status(unit), UnitState.done);
 }

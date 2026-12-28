@@ -1,0 +1,20 @@
+use std.prelude.*;
+
+pub struct Payload { value: usize }
+derive Clone, Copy for Payload;
+
+impl Payload {
+    spec fn contents(self) -> MemoryView { self'reach }
+}
+
+pub fn pick(values: *Vec<Payload>) -> ?Payload {
+    values.get(0usize)
+}
+
+test copy_carried_content {
+    var values = Vec<Payload>.new();
+    values.push(Payload { value: 42usize });
+    let first = pick(values.ref).unwrap();
+    values.clear();
+    std.panic.assert_eq(first.value, 42usize);
+}

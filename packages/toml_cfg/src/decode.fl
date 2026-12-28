@@ -1,20 +1,21 @@
 use config.{ConfigErr, ConfigLoad}
 use dom.TomlDoc;
+use errors.TomlErr;
 use layered.LayeredConfig;
-use parser.parse_toml;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use parser.{parse_toml, parse_toml_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_domain_alloc}
 use std.prelude.*;
 use types.TomlNodeId;
 
 pure comptime fn field_at(fields: meta.List<meta.FieldOf<S>>, i: Integer) -> meta.FieldOf<S> where S = fields[i];
 
 pub trait TomlDecode {
-    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> !ConfigErr Self
+    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> &empty_view() !ConfigErr Self
     where A :- Allocator, quote a: lift *A;
 }
 
 impl TomlDecode for T where T, requires Type.predicates.is_integer(T) {
-    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> !ConfigErr Self
+    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> &empty_view() !ConfigErr Self
     where A :- Allocator, quote a: lift *A
     {
         let .int_val(n)? = doc.node(id) else { return error ConfigErr.TypeMismatch; }
@@ -31,7 +32,7 @@ impl TomlDecode for T where T, requires Type.predicates.is_integer(T) {
 }
 
 impl TomlDecode for bool {
-    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> !ConfigErr Self
+    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> &empty_view() !ConfigErr Self
     where A :- Allocator, quote a: lift *A
     {
         let .bool_val(n)? = doc.node(id) else { return error ConfigErr.TypeMismatch; }
@@ -40,7 +41,7 @@ impl TomlDecode for bool {
 }
 
 impl TomlDecode for f64 {
-    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> !ConfigErr Self
+    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> &empty_view() !ConfigErr Self
     where A :- Allocator, quote a: lift *A
     {
         let .float_val(n)? = doc.node(id) else { return error ConfigErr.TypeMismatch; }
@@ -49,7 +50,7 @@ impl TomlDecode for f64 {
 }
 
 impl TomlDecode for String {
-    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> !ConfigErr Self
+    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> &empty_view() !ConfigErr Self
     where A :- Allocator, quote a: lift *A
     {
         let text? = doc.node_as_str(id) else { return error ConfigErr.TypeMismatch; }
@@ -58,14 +59,14 @@ impl TomlDecode for String {
 }
 
 impl TomlDecode for ?T where T {
-    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> !ConfigErr Self
+    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> &empty_view() !ConfigErr Self
     where A :- Allocator, quote a: lift *A
     {
         read(T, doc, id)!
     }
 }
 
-fn read(comptime T: Type, doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> !ConfigErr T
+fn read(comptime T: Type, doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> &empty_view() !ConfigErr T
 where A :- Allocator, quote a: lift *A
 {
     inline if T :- TomlDecode {
@@ -102,19 +103,35 @@ where A :- Allocator, quote a: lift *A
 }
 
 impl:document TomlDoc<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
-    pub fn decode(*self, comptime T: Type) -> !ConfigErr T {
+    pub fn decode(*self, comptime T: Type) -> &empty_view() !ConfigErr T {
         read(T, self, self.root_id())
     }
 }
 
 impl:layers LayeredConfig<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
-    pub fn decode(*self, comptime T: Type) -> !ConfigErr T {
+    pub fn decode(*self, comptime T: Type) -> &empty_view() !ConfigErr T {
         self.doc_ref().decode(T)
     }
 }
 
-pub fn from_str(comptime T: Type, text: str) -> !ConfigErr T {
+pub fn from_str(comptime T: Type, text: str) -> &empty_view() !ConfigErr T {
     let doc = parse_toml(text)! { e => return error e.to_config_err(), }
+    doc.ref.decode(T)
+}
+
+fn decode_config(comptime T: Type, bytes: Slice<u8>) -> &empty_view() ![AllocErr, ConfigErr] T
+where A :- Allocator, quote allocator: lift *A
+{
+    let text = builtin.text.from_utf8(bytes.ref)! {
+        _ => return error ConfigErr.ParseFailed,
+    }
+    let doc = parse_toml_alloc<.A = A, .allocator = allocator>(text)! {
+        TomlErr.TypeConflict => return error ConfigErr.TypeMismatch,
+        TomlErr.UnexpectedEof or TomlErr.SyntaxError or TomlErr.InvalidKey
+            or TomlErr.DuplicateKey or TomlErr.InvalidString or TomlErr.InvalidEscape
+            or TomlErr.InvalidNumber or TomlErr.DepthLimitExceeded or TomlErr.InvalidUtf8 =>
+            return error ConfigErr.ParseFailed,
+    }!;
     doc.ref.decode(T)
 }
 
@@ -125,10 +142,7 @@ pub derive fn config_load for ConfigLoad<.toml> {
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        let doc = TomlDoc<.A = A, .allocator = allocator>.from_bytes(bytes)! {
-            e => return error e.to_config_err(),
-        }!;
-        doc.ref.decode(Self)
+        deliver_domain_alloc<allocator>(ConfigErr, decode_config<.A = A, .allocator = allocator>(Self, bytes))
     }
 }
 

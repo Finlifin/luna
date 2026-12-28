@@ -39,7 +39,9 @@ fn assert_is_aarch64_elf64(path: str) {
         std.panic.panic("assert_is_aarch64_elf64: file {} too short ({} bytes)", path, sl.len());
     }
     -- ELF magic "\x7fELF", ELFCLASS64 (2), ELFDATA2LSB (1), e_machine @ +18 = EM_AARCH64 (183)
-    if sl[0usize].* != 0x7Fu8 or sl[1usize].* != 0x45u8 or sl[2usize].* != 0x4Cu8 or sl[3usize].* != 0x46u8 {
+    if
+        sl[0usize].* != 0x7Fu8 or sl[1usize].* != 0x45u8 or sl[2usize].* != 0x4Cu8 or sl[3usize].* != 0x46u8
+    {
         std.panic.panic("assert_is_aarch64_elf64: bad ELF magic in {}", path);
     }
     if sl[4usize].* != 2u8 or sl[5usize].* != 1u8 {
@@ -99,23 +101,29 @@ fn build_aarch64_binary(
     }
     let reply = drv.execute_semantic(.build_cmd(.native_object), req) match {
         r! => r,
-        error e => std.panic.panic(
-            "aarch64 build error for {} ({}): err={}",
-            tag,
-            backend'tag_name,
-            e'tag_name,
-        ),
+        error e =>
+            std
+                .panic
+                .panic(
+                    "aarch64 build error for {} ({}): err={}",
+                    tag,
+                    backend'tag_name,
+                    e'tag_name,
+                ),
     }
     if not reply.diagnostics.is_empty() or reply.exit_code != 0i32 {
-        let diag_buf = diagnostics.diagnostic_report(reply.ref, "build", requests.OutputFormat.json, 5usize, 0u64);
-        std.panic.panic(
-            "aarch64 build failed for {} ({}): exit={}, diags={}, payload={}",
-            tag,
-            backend'tag_name,
-            reply.exit_code,
-            diag_buf.as_str(),
-            reply.payload.as_str(),
-        );
+        let diag_buf =
+            diagnostics.diagnostic_report(reply.ref, "build", requests.OutputFormat.json, 5usize, 0u64);
+        std
+            .panic
+            .panic(
+                "aarch64 build failed for {} ({}): exit={}, diags={}, payload={}",
+                tag,
+                backend'tag_name,
+                reply.exit_code,
+                diag_buf.as_str(),
+                reply.payload.as_str(),
+            );
     }
     assert_is_aarch64_elf64(out_path);
 }
@@ -129,19 +137,37 @@ fn assert_3way_aarch64_exit(tag: str, source: str, expected_exit: i32, .sysroot:
 
     -- 1. Track-1 Native TPDE (-O0, baseline ARMv8-A)
     build_aarch64_binary(
-        tag, source, BackendKind.tpde, 0u8, TargetCpuProfile.armv8_a, bin_tpde.as_str(), .sysroot = sysroot,
+        tag,
+        source,
+        BackendKind.tpde,
+        0u8,
+        TargetCpuProfile.armv8_a,
+        bin_tpde.as_str(),
+        .sysroot = sysroot,
     );
     let r_tpde = run_qemu_aarch64(bin_tpde.as_str());
 
     -- 2. Track-2 Native max-opt (-O3, Neoverse V2)
     build_aarch64_binary(
-        tag, source, BackendKind.max_opt, 3u8, TargetCpuProfile.neoverse_v2, bin_opt.as_str(), .sysroot = sysroot,
+        tag,
+        source,
+        BackendKind.max_opt,
+        3u8,
+        TargetCpuProfile.neoverse_v2,
+        bin_opt.as_str(),
+        .sysroot = sysroot,
     );
     let r_opt = run_qemu_aarch64(bin_opt.as_str());
 
     -- 3. Oracle backend_llvm (-O2, AArch64 Linux GNU)
     build_aarch64_binary(
-        tag, source, BackendKind.llvm, 2u8, TargetCpuProfile.armv8_a, bin_llvm.as_str(), .sysroot = sysroot,
+        tag,
+        source,
+        BackendKind.llvm,
+        2u8,
+        TargetCpuProfile.armv8_a,
+        bin_llvm.as_str(),
+        .sysroot = sysroot,
     );
     let r_llvm = run_qemu_aarch64(bin_llvm.as_str(), .sysroot_dir = "/usr/aarch64-linux-gnu");
 
@@ -152,17 +178,19 @@ fn assert_3way_aarch64_exit(tag: str, source: str, expected_exit: i32, .sysroot:
             or r_tpde.stdout.as_str() != r_opt.stdout.as_str()
             or r_opt.stdout.as_str() != r_llvm.stdout.as_str()
     {
-        std.panic.panic(
-            "3-way mismatch for {}: expected={}, tpde={} (stderr={}), max_opt={} (stderr={}), llvm={} (stderr={})",
-            tag,
-            expected_exit,
-            r_tpde.exit_code,
-            r_tpde.stderr.as_str(),
-            r_opt.exit_code,
-            r_opt.stderr.as_str(),
-            r_llvm.exit_code,
-            r_llvm.stderr.as_str(),
-        );
+        std
+            .panic
+            .panic(
+                "3-way mismatch for {}: expected={}, tpde={} (stderr={}), max_opt={} (stderr={}), llvm={} (stderr={})",
+                tag,
+                expected_exit,
+                r_tpde.exit_code,
+                r_tpde.stderr.as_str(),
+                r_opt.exit_code,
+                r_opt.stderr.as_str(),
+                r_llvm.exit_code,
+                r_llvm.stderr.as_str(),
+            );
     }
 }
 
@@ -218,12 +246,23 @@ test aarch64_e2e_3way_recursion_and_loops {
     let bin_p2 = join_paths(scratch.path.as_str(), "p2_arm64");
     let bin_p3 = join_paths(scratch.path.as_str(), "p3_arm64");
     build_aarch64_binary(
-        "rec-p2", source, BackendKind.max_opt, 3u8, TargetCpuProfile.neoverse_v2, bin_p2.as_str(),
+        "rec-p2",
+        source,
+        BackendKind.max_opt,
+        3u8,
+        TargetCpuProfile.neoverse_v2,
+        bin_p2.as_str(),
         .hydrate_mode = HydrateMode.parallel,
     );
     build_aarch64_binary(
-        "rec-p3", source, BackendKind.max_opt, 3u8, TargetCpuProfile.neoverse_v2, bin_p3.as_str(),
-        .hydrate_mode = HydrateMode.streaming, .hydrate_budget = 1_048_576u64,
+        "rec-p3",
+        source,
+        BackendKind.max_opt,
+        3u8,
+        TargetCpuProfile.neoverse_v2,
+        bin_p3.as_str(),
+        .hydrate_mode = HydrateMode.streaming,
+        .hydrate_budget = 1_048_576u64,
     );
     let b2 = std.fs.read_str(bin_p2.as_str()).unwrap();
     let b3 = std.fs.read_str(bin_p3.as_str()).unwrap();
@@ -425,15 +464,30 @@ test aarch64_e2e_3way_syscalls_stdout_and_dumps {
     let bin_llvm = join_paths(scratch.path.as_str(), "sys_llvm");
 
     build_aarch64_binary(
-        "sys-tpde", native_src, BackendKind.tpde, 0u8, TargetCpuProfile.armv8_a, bin_tpde.as_str(),
+        "sys-tpde",
+        native_src,
+        BackendKind.tpde,
+        0u8,
+        TargetCpuProfile.armv8_a,
+        bin_tpde.as_str(),
         .sysroot = MINIMAL_SYSROOT,
     );
     build_aarch64_binary(
-        "sys-opt", native_src, BackendKind.max_opt, 3u8, TargetCpuProfile.neoverse_v2, bin_opt.as_str(),
+        "sys-opt",
+        native_src,
+        BackendKind.max_opt,
+        3u8,
+        TargetCpuProfile.neoverse_v2,
+        bin_opt.as_str(),
         .sysroot = MINIMAL_SYSROOT,
     );
     build_aarch64_binary(
-        "sys-llvm", llvm_src, BackendKind.llvm, 2u8, TargetCpuProfile.armv8_a, bin_llvm.as_str(),
+        "sys-llvm",
+        llvm_src,
+        BackendKind.llvm,
+        2u8,
+        TargetCpuProfile.armv8_a,
+        bin_llvm.as_str(),
         .sysroot = MINIMAL_SYSROOT,
     );
 
@@ -459,12 +513,14 @@ test aarch64_e2e_3way_syscalls_stdout_and_dumps {
     dump_opts.target_cpu = TargetCpuProfile.neoverse_v2;
     var drv = DriverEngine.new(dump_opts);
     drv.set_overlay(dump_path.as_str(), "pub fn main() -> i32 { 20i32 + 22i32 }").unwrap();
-    let mach_dump = drv.execute_semantic(.dump_cmd(.mach_ir), SemanticRequest { path: dump_path.as_str() }).unwrap();
+    let mach_dump =
+        drv.execute_semantic(.dump_cmd(.mach_ir), SemanticRequest { path: dump_path.as_str() }).unwrap();
     std.panic.assert_eq(mach_dump.exit_code, 0i32);
     std.panic.assert(not mach_dump.payload.as_str().contains("aarch64.op"));
     std.panic.assert(mach_dump.payload.as_str().contains("ret"));
 
-    let flprod_dump = drv.execute_semantic(.dump_cmd(.flprod), SemanticRequest { path: dump_path.as_str() }).unwrap();
+    let flprod_dump =
+        drv.execute_semantic(.dump_cmd(.flprod), SemanticRequest { path: dump_path.as_str() }).unwrap();
     std.panic.assert_eq(flprod_dump.exit_code, 0i32);
     std.panic.assert(flprod_dump.payload.as_str().contains("flprod-bundle"));
 }
@@ -581,83 +637,89 @@ fn create_math_neon_mini_sysroot(scratch_dir: str) -> String {
     std.fs.create_dir_all(meta_dir.as_str()).unwrap();
     std.fs.create_dir_all(std_dir.as_str()).unwrap();
     std.fs.create_dir_all(verif_dir.as_str()).unwrap();
-    std.fs.write_str(
-        join_paths(attrs_dir.as_str(), "lib.fl").as_str(),
-        "pub mod prelude {}\n"
-        "pub mod compilation {\n"
-        "    pub const intrinsic_enum = { __flurry_intrinsic_enum: true }\n"
-        "    pub const inline_always = { __flurry_inline: \"always\" }\n"
-        "}\n",
-    ).unwrap();
-    std.fs.write_str(
-        join_paths(builtin_dir.as_str(), "lib.fl").as_str(),
-        "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin;\n"
-        "pub trait Linear {}\n"
-        "pub trait Once :- Linear {}\n"
-        "impl Once for T where T {}\n"
-        "pub trait Drop { fn drop(*self); }\n"
-        "pub trait Clone :- Once { fn clone(*self) -> Self; }\n"
-        "pub trait Copy :- Clone {}\n"
-        "impl Clone for bool { fn clone(*self) -> Self { self.* } } impl Copy for bool {}\n"
-        "impl Clone for u32 { fn clone(*self) -> Self { self.* } } impl Copy for u32 {}\n"
-        "impl Clone for i32 { fn clone(*self) -> Self { self.* } } impl Copy for i32 {}\n"
-        "impl Clone for u64 { fn clone(*self) -> Self { self.* } } impl Copy for u64 {}\n"
-        "impl Clone for i64 { fn clone(*self) -> Self { self.* } } impl Copy for i64 {}\n"
-        "impl Clone for usize { fn clone(*self) -> Self { self.* } } impl Copy for usize {}\n"
-        "impl Clone for u128 { fn clone(*self) -> Self { self.* } } impl Copy for u128 {}\n"
-        "impl Clone for i128 { fn clone(*self) -> Self { self.* } } impl Copy for i128 {}\n"
-        "impl Clone for f32 { fn clone(*self) -> Self { self.* } } impl Copy for f32 {}\n"
-        "impl Clone for f64 { fn clone(*self) -> Self { self.* } } impl Copy for f64 {}\n"
-        "pub mod prelude {\n"
-        "    pub spec fn read(...views: MemoryView) -> MemoryEffect;\n"
-        "    pub spec fn write(...views: MemoryView) -> MemoryEffect;\n"
-        "    pub spec fn connect(holder: MemoryView, target: MemoryView) -> MemoryEffect;\n"
-        "    pub spec fn system() -> MemoryEffect;\n"
-        "    pub spec fn separated(a: MemoryView, b: MemoryView) -> bool;\n"
-        "    pub spec fn union_view(...views: MemoryView) -> MemoryView;\n"
-        "}\n"
-        "pub mod math {\n"
-        "    pub mod target {\n"
-        "        ^attrs.compilation.intrinsic_enum\n"
-        "        pub enum Scalar {\n"
-        "            sqrt, floor, ceil, trunc, round,\n"
-        "            sin, cos, tan, atan, atan2,\n"
-        "            exp, exp2, log, log2, log10, pow, cbrt,\n"
-        "        }\n"
-        "    }\n"
-        "    pub pure fn sin(x: T) -> T where T: Type = unsafe { target.Scalar.sin'intrinsic(x).as(T) };\n"
-        "    pub pure fn cos(x: T) -> T where T: Type = unsafe { target.Scalar.cos'intrinsic(x).as(T) };\n"
-        "    pub pure fn tan(x: T) -> T where T: Type = unsafe { target.Scalar.tan'intrinsic(x).as(T) };\n"
-        "    pub pure fn atan(x: T) -> T where T: Type = unsafe { target.Scalar.atan'intrinsic(x).as(T) };\n"
-        "    pub pure fn atan2(y: T, x: T) -> T where T: Type = unsafe { target.Scalar.atan2'intrinsic(y, x).as(T) };\n"
-        "    pub pure fn exp(x: T) -> T where T: Type = unsafe { target.Scalar.exp'intrinsic(x).as(T) };\n"
-        "    pub pure fn exp2(x: T) -> T where T: Type = unsafe { target.Scalar.exp2'intrinsic(x).as(T) };\n"
-        "    pub pure fn log(x: T) -> T where T: Type = unsafe { target.Scalar.log'intrinsic(x).as(T) };\n"
-        "    pub pure fn log2(x: T) -> T where T: Type = unsafe { target.Scalar.log2'intrinsic(x).as(T) };\n"
-        "    pub pure fn log10(x: T) -> T where T: Type = unsafe { target.Scalar.log10'intrinsic(x).as(T) };\n"
-        "    pub pure fn pow(x: T, y: T) -> T where T: Type = unsafe { target.Scalar.pow'intrinsic(x, y).as(T) };\n"
-        "    pub pure fn cbrt(x: T) -> T where T: Type = unsafe { target.Scalar.cbrt'intrinsic(x).as(T) };\n"
-        "    pub pure fn sqrt(x: T) -> T where T: Type = unsafe { target.Scalar.sqrt'intrinsic(x).as(T) };\n"
-        "    pub pure fn floor(x: T) -> T where T: Type = unsafe { target.Scalar.floor'intrinsic(x).as(T) };\n"
-        "    pub pure fn ceil(x: T) -> T where T: Type = unsafe { target.Scalar.ceil'intrinsic(x).as(T) };\n"
-        "    pub pure fn trunc(x: T) -> T where T: Type = unsafe { target.Scalar.trunc'intrinsic(x).as(T) };\n"
-        "    pub pure fn round(x: T) -> T where T: Type = unsafe { target.Scalar.round'intrinsic(x).as(T) };\n"
-        "}\n"
-        "pub mod raw {\n"
-        "    pub mod target {\n"
-        "        ^attrs.compilation.intrinsic_enum\n"
-        "        pub enum Memory { ptr_addr, raw_ptr }\n"
-        "    }\n"
-        "    ^attrs.compilation.inline_always\n"
-        "    pub unsafe fn arr32_addr(arr: *Array<f32, 32>) -> usize {\n"
-        "        target.Memory.ptr_addr'intrinsic(arr).as(usize)\n"
-        "    }\n"
-        "    ^attrs.compilation.inline_always\n"
-        "    pub unsafe fn elem_f32(base: usize, idx: usize) -> *f32 {\n"
-        "        target.Memory.raw_ptr'intrinsic(base + idx * 4usize).as(*f32)\n"
-        "    }\n"
-        "}\n",
-    ).unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(attrs_dir.as_str(), "lib.fl").as_str(),
+            "pub mod prelude {}\n"
+            "pub mod compilation {\n"
+            "    pub const intrinsic_enum = { __flurry_intrinsic_enum: true }\n"
+            "    pub const inline_always = { __flurry_inline: \"always\" }\n"
+            "}\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(builtin_dir.as_str(), "lib.fl").as_str(),
+            "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin;\n"
+            "pub trait Linear {}\n"
+            "pub trait Once :- Linear {}\n"
+            "impl Once for T where T {}\n"
+            "pub trait Drop { fn drop(*self); }\n"
+            "pub trait Clone :- Once { fn clone(*self) -> Self; }\n"
+            "pub trait Copy :- Clone {}\n"
+            "impl Clone for bool { fn clone(*self) -> Self { self.* } } impl Copy for bool {}\n"
+            "impl Clone for u32 { fn clone(*self) -> Self { self.* } } impl Copy for u32 {}\n"
+            "impl Clone for i32 { fn clone(*self) -> Self { self.* } } impl Copy for i32 {}\n"
+            "impl Clone for u64 { fn clone(*self) -> Self { self.* } } impl Copy for u64 {}\n"
+            "impl Clone for i64 { fn clone(*self) -> Self { self.* } } impl Copy for i64 {}\n"
+            "impl Clone for usize { fn clone(*self) -> Self { self.* } } impl Copy for usize {}\n"
+            "impl Clone for u128 { fn clone(*self) -> Self { self.* } } impl Copy for u128 {}\n"
+            "impl Clone for i128 { fn clone(*self) -> Self { self.* } } impl Copy for i128 {}\n"
+            "impl Clone for f32 { fn clone(*self) -> Self { self.* } } impl Copy for f32 {}\n"
+            "impl Clone for f64 { fn clone(*self) -> Self { self.* } } impl Copy for f64 {}\n"
+            "pub mod prelude {\n"
+            "    pub spec fn read(...views: MemoryView) -> MemoryEffect;\n"
+            "    pub spec fn write(...views: MemoryView) -> MemoryEffect;\n"
+            "    pub spec fn connect(holder: MemoryView, target: MemoryView) -> MemoryEffect;\n"
+            "    pub spec fn system() -> MemoryEffect;\n"
+            "    pub spec fn separated(a: MemoryView, b: MemoryView) -> bool;\n"
+            "    pub spec fn union_view(...views: MemoryView) -> MemoryView;\n"
+            "}\n"
+            "pub mod math {\n"
+            "    pub mod target {\n"
+            "        ^attrs.compilation.intrinsic_enum\n"
+            "        pub enum Scalar {\n"
+            "            sqrt, floor, ceil, trunc, round,\n"
+            "            sin, cos, tan, atan, atan2,\n"
+            "            exp, exp2, log, log2, log10, pow, cbrt,\n"
+            "        }\n"
+            "    }\n"
+            "    pub pure fn sin(x: T) -> T where T: Type = unsafe { target.Scalar.sin'intrinsic(x).as(T) };\n"
+            "    pub pure fn cos(x: T) -> T where T: Type = unsafe { target.Scalar.cos'intrinsic(x).as(T) };\n"
+            "    pub pure fn tan(x: T) -> T where T: Type = unsafe { target.Scalar.tan'intrinsic(x).as(T) };\n"
+            "    pub pure fn atan(x: T) -> T where T: Type = unsafe { target.Scalar.atan'intrinsic(x).as(T) };\n"
+            "    pub pure fn atan2(y: T, x: T) -> T where T: Type = unsafe { target.Scalar.atan2'intrinsic(y, x).as(T) };\n"
+            "    pub pure fn exp(x: T) -> T where T: Type = unsafe { target.Scalar.exp'intrinsic(x).as(T) };\n"
+            "    pub pure fn exp2(x: T) -> T where T: Type = unsafe { target.Scalar.exp2'intrinsic(x).as(T) };\n"
+            "    pub pure fn log(x: T) -> T where T: Type = unsafe { target.Scalar.log'intrinsic(x).as(T) };\n"
+            "    pub pure fn log2(x: T) -> T where T: Type = unsafe { target.Scalar.log2'intrinsic(x).as(T) };\n"
+            "    pub pure fn log10(x: T) -> T where T: Type = unsafe { target.Scalar.log10'intrinsic(x).as(T) };\n"
+            "    pub pure fn pow(x: T, y: T) -> T where T: Type = unsafe { target.Scalar.pow'intrinsic(x, y).as(T) };\n"
+            "    pub pure fn cbrt(x: T) -> T where T: Type = unsafe { target.Scalar.cbrt'intrinsic(x).as(T) };\n"
+            "    pub pure fn sqrt(x: T) -> T where T: Type = unsafe { target.Scalar.sqrt'intrinsic(x).as(T) };\n"
+            "    pub pure fn floor(x: T) -> T where T: Type = unsafe { target.Scalar.floor'intrinsic(x).as(T) };\n"
+            "    pub pure fn ceil(x: T) -> T where T: Type = unsafe { target.Scalar.ceil'intrinsic(x).as(T) };\n"
+            "    pub pure fn trunc(x: T) -> T where T: Type = unsafe { target.Scalar.trunc'intrinsic(x).as(T) };\n"
+            "    pub pure fn round(x: T) -> T where T: Type = unsafe { target.Scalar.round'intrinsic(x).as(T) };\n"
+            "}\n"
+            "pub mod raw {\n"
+            "    pub mod target {\n"
+            "        ^attrs.compilation.intrinsic_enum\n"
+            "        pub enum Memory { ptr_addr, raw_ptr }\n"
+            "    }\n"
+            "    ^attrs.compilation.inline_always\n"
+            "    pub unsafe fn arr32_addr(arr: *Array<f32, 32>) -> usize {\n"
+            "        target.Memory.ptr_addr'intrinsic(arr).as(usize)\n"
+            "    }\n"
+            "    ^attrs.compilation.inline_always\n"
+            "    pub unsafe fn elem_f32(base: usize, idx: usize) -> *f32 {\n"
+            "        target.Memory.raw_ptr'intrinsic(base + idx * 4usize).as(*f32)\n"
+            "    }\n"
+            "}\n",
+        )
+        .unwrap();
     std.fs.write_str(join_paths(build_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
     std.fs.write_str(join_paths(meta_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
     std.fs.write_str(join_paths(std_dir.as_str(), "lib.fl").as_str(), "-- empty\n").unwrap();

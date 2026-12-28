@@ -42,6 +42,15 @@ pub struct Discovered {
     indices: Vec<u32>,
     cleanup_slots: Vec<ExtraSlice> = Vec<ExtraSlice>.new(),
     cleanup_origins: Vec<RuntimeAtom> = Vec<RuntimeAtom>.new(),
+    -- Explicit quote captures are verified during lowering, while the
+    -- lexical stack is still available. Discovery needs the unrenamed
+    -- environment to compose the parent and child instance substitutions.
+    closure_envs: std
+        .collections
+        .HashMap<ExprId, RuntimeEnvId> = std
+        .collections
+        .HashMap<ExprId, RuntimeEnvId>
+        .new(),
     refs: Vec<Tuple<ExprId, unit.IirInstId>> = Vec<Tuple<ExprId, unit.IirInstId>>.new(),
     resolved_calls: Vec<ResolvedCall> = Vec<ResolvedCall>.new(),
     resolved_types: Vec<TypeRef> = Vec<TypeRef>.new(),
@@ -114,9 +123,10 @@ fn valid_drop(
         _ => return false,
     }
     return false while witness != target;
-    let args? = ir.deliveries.as_slice().slice(range.start_usize(), range.end_usize()) else {
-        return false;
-    }
+    let args? = ir
+        .deliveries
+        .as_slice()
+        .slice(range.start_usize(), range.end_usize()) else { return false; }
     valid_packet(args, origins)
 }
 
@@ -178,6 +188,59 @@ fn local_origin(body: *BodyIr, local: luna_body_ir.LocalIdx) -> !MonoErr Runtime
     error MonoErr.DanglingEnvironment
 }
 
+fn delivery_origin(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    source: ExprId,
+    captures: Slice<ExtraSlice>,
+) -> !MonoErr RuntimeAtom {
+    var id = source;
+    -- A capture index belongs to its immediate lexical frame. Walk
+    -- initializers outwards until the original delivery is reached;
+    -- compare that actual origin against the frozen identity below.
+    var depth = captures.len();
+    while true {
+        let step = BodyExprView<.body = body> { id: id }
+        let .capture(.load(key)) = step else { break; }
+        return error MonoErr.DanglingEnvironment while depth == 0usize;
+        depth -= 1usize;
+        let row = captures[depth].*;
+        let off = key.raw_u32().as(usize);
+        return error MonoErr.DanglingEnvironment while off >= row.len_usize() / 4usize
+            or row.end_usize() > body.extra_slice().len();
+        let init = body.extra_slice()[row.start_usize() + off * 4usize + 3usize].*;
+        let parent = ExprId.new(init).ok_or(MonoErr.DanglingEnvironment)!;
+        return error MonoErr.DanglingEnvironment while parent.index() >= id.index()
+            or body.ty_of(parent) != body.ty_of(id);
+        id = parent;
+    }
+    let view = BodyExprView<.body = body> { id: id }
+    let actual = view match {
+        .local_read(local) => local_origin(body, local)!,
+        .constant(.term(t)) if pool.tag_of(t) matches .bound or .bound_large => {
+            let (level, index, sort) = pool.bound_parts(t);
+            return error MonoErr.DanglingEnvironment while sort != 2u32;
+            RuntimeAtom.inherited(level, index)
+        },
+        .memory(.unary { op, value }) if op == luna_body_ir.RawOp.address_of => {
+            let base = BodyExprView<.body = body> { id: value }
+            let .local_read(local) = base else { return error MonoErr.DanglingEnvironment; }
+            let mut = local_origin(body, local)!;
+            return error MonoErr.DanglingEnvironment while mut.kind != .local_slot;
+            RuntimeAtom { kind: .local_slot, payload_a: local.raw_u32(), payload_b: 1u32 }
+        },
+
+        .aggregate(.field { value, index, ... }) => {
+            let base = BodyExprView<.body = body> { id: value }
+            let .local_read(local) = base else { return error MonoErr.DanglingEnvironment; }
+            RuntimeAtom { kind: .field_proj, payload_a: local.raw_u32(), payload_b: index }
+        },
+
+        _ => return error MonoErr.DanglingEnvironment,
+    }
+    actual
+}
+
 -- Raw environment arguments are evaluated in caller scope. A frozen
 -- instance also contains global identities, which need no delivery value.
 -- Require both records to agree before projecting through the caller.
@@ -187,6 +250,7 @@ fn actual_env(
     site: ExprId,
     env: ExtraSlice,
     frozen: RuntimeEnvId,
+    .captures: Slice<ExtraSlice> = Slice<ExtraSlice>.empty(),
 ) -> !MonoErr RuntimeEnvId {
     return error MonoErr.DanglingEnvironment while not pool.has_env(frozen)
         or env.end_usize() > body.extra_slice().len();
@@ -208,30 +272,7 @@ fn actual_env(
         cursor += 1usize;
         return error MonoErr.DanglingEnvironment while id.index() >= site.index()
             or body.ty_of(id).is_none();
-        let view = BodyExprView<.body = body> { id: id }
-        let actual = view match {
-            .local_read(local) => local_origin(body, local)!,
-            .constant(.term(t)) if pool.tag_of(t) matches .bound or .bound_large => {
-                let (level, index, sort) = pool.bound_parts(t);
-                return error MonoErr.DanglingEnvironment while sort != 2u32;
-                RuntimeAtom.inherited(level, index)
-            },
-            .memory(.unary { op, value }) if op == luna_body_ir.RawOp.address_of => {
-                let base = BodyExprView<.body = body> { id: value }
-                let .local_read(local) = base else { return error MonoErr.DanglingEnvironment; }
-                let mut = local_origin(body, local)!;
-                return error MonoErr.DanglingEnvironment while mut.kind != .local_slot;
-                RuntimeAtom { kind: .local_slot, payload_a: local.raw_u32(), payload_b: 1u32 }
-            },
-
-            .aggregate(.field { value, index, ... }) => {
-                let base = BodyExprView<.body = body> { id: value }
-                let .local_read(local) = base else { return error MonoErr.DanglingEnvironment; }
-                RuntimeAtom { kind: .field_proj, payload_a: local.raw_u32(), payload_b: index }
-            },
-
-            _ => return error MonoErr.DanglingEnvironment,
-        }
+        let actual = delivery_origin(pool, body, id, captures)!;
         return error MonoErr.DanglingEnvironment while expected.is_some() and expected != actual;
         atoms.push(actual);
     }
@@ -256,7 +297,7 @@ fn default_body(fc: *Fcu, iface: DeclId, member: DeclId) -> !MonoErr bool {
     false
 }
 
-fn call(fc: *Fcu, body: *BodyIr, id: ExprId) -> !MonoErr ?Target {
+fn call(fc: *Fcu, body: *BodyIr, id: ExprId, captured: ?RuntimeEnvId) -> !MonoErr ?Target {
     let idx = id.index();
     let expr_count = body.expr_count();
     if idx < expr_count and body.ops_slice()[idx].* == luna_body_ir.RawOp.call_simple {
@@ -290,7 +331,11 @@ fn call(fc: *Fcu, body: *BodyIr, id: ExprId) -> !MonoErr ?Target {
         .call(.general { callee, arguments: _, environments, bindings: _ }) => {
             let t? = target(body, callee)! else { return null; }
             var candidate = t;
-            candidate.runtime = actual_env(pool, body, id, environments, candidate.runtime)!;
+            candidate.runtime = if captured is checked? do {
+                checked
+            } else {
+                actual_env(pool, body, id, environments, candidate.runtime)!
+            }
             candidate
         },
 
@@ -325,7 +370,11 @@ fn call(fc: *Fcu, body: *BodyIr, id: ExprId) -> !MonoErr ?Target {
             }
 
             if not w.runtime.is_empty() or not w.environments.is_empty() {
-                candidate.runtime = actual_env(pool, body, id, w.environments, w.runtime)!;
+                candidate.runtime = if captured is checked? do {
+                    checked
+                } else {
+                    actual_env(pool, body, id, w.environments, w.runtime)!
+                }
             }
 
             candidate
@@ -341,7 +390,8 @@ fn inherited_origin(pool: *SemanticPool, types: Slice<TypeRef>, index: u32) -> ?
     let arg = types.get(index.as(usize))?;
     let data = pool.data_of(arg.core);
     pool.tag_of(arg.core) match {
-        .runtime_global_addr or .runtime_global_val =>
+        .runtime_global_addr
+        or .runtime_global_val =>
             RuntimeAtom.from_global_term(pool.tag_of(arg.core), luna_base.GlobalRuntimeId.new(data)?),
         .hole
             if pool.sort(arg.core) == .runtime_val => pool.env_atom(arg.env, data'bitvec[0..16].as(usize)),
@@ -536,7 +586,7 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             }
             let candidate = ir.op_of(site).ok_or(MonoErr.InvalidArgument)! match {
                 .fn_ref => target(body, source)!,
-                .call_direct => call(fc, body, source)!,
+                .call_direct => call(fc, body, source, edges.closure_envs.get(source))!,
                 _ => return error MonoErr.InvalidArgument,
             }
             let t = candidate.ok_or(MonoErr.InvalidArgument)!;
@@ -654,7 +704,8 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
                     ExtraSlice
                         .new(start.as(u32), instance.type_carriers)
                         .ok_or(MonoErr.DanglingEnvironment)!;
-                return error MonoErr.DanglingEnvironment while slots.end_usize() != out.cleanup_origins.len();
+                return error MonoErr.DanglingEnvironment while slots.end_usize()
+                    != out.cleanup_origins.len();
                 out.indices.set(i, out.keys.len().as(u32));
                 out.keys.push(instance.physical);
                 out.cleanup_slots.push(slots);
@@ -690,7 +741,9 @@ test cached_instances_report_each_callers_actual_carriers {
     let carriers = [pointer, pointer];
     var cold = MonoQueue<fc.ref>.new();
     let instance =
-        cold.enqueue(body.ref, [a, b].as_slice(), RuntimeEnvId.empty, .carriers = carriers.as_slice()).unwrap();
+        cold
+            .enqueue(body.ref, [a, b].as_slice(), RuntimeEnvId.empty, .carriers = carriers.as_slice())
+            .unwrap();
     var cached = MonoQueue<fc.ref>.new();
     cached.add_skip_physical(instance.physical);
     var origins = Vec<RuntimeAtom>.new();

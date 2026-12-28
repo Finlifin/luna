@@ -1,4 +1,4 @@
-use json_kit_neo.{JsonReader, JsonErr}
+use json_kit_neo.{JsonErr, JsonReader}
 use std.prelude.*;
 
 const ITERS: usize = 32768usize;
@@ -28,7 +28,9 @@ pub fn main() -> i32 {
     var i = 0usize;
     while i < ITERS {
         let k = i % 4usize;
-        let value = read_record(inputs[k].*)! { _ => return 2i32, }
+        let value = read_record(inputs[k].*)! {
+            _ => return 2i32,
+        }
         return 3i32 while value != expected[k].*;
         checksum = checksum *% 16777619u64 +% value;
         i += 1usize;

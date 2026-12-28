@@ -1,0 +1,49 @@
+use std.prelude.*;
+
+struct Row {
+    tag: u8,
+    ^attrs.layout.align(16usize)
+    item: u16,
+    tail: u8,
+}
+
+unsafe impl Sync for Row {}
+
+^attrs.layout.align(131072usize)
+struct Table where N: usize {
+    rows: Array<Row, N>,
+}
+
+unsafe impl Sync for Table<N> where N: usize {}
+
+^attrs.layout.align(32usize)
+enum Packet {
+    none,
+    data(u16),
+}
+
+static DATA: Table<2usize> = Table<2usize> {
+    rows: [
+        Row { tag: 1u8, item: 2u16, tail: 3u8 },
+        Row { tag: 9u8, item: 29u16, tail: 4u8 },
+    ],
+};
+
+fn unwrap(p: Packet) -> u16 {
+    p match {
+        .none => 0u16,
+        .data(n) => n,
+    }
+}
+
+pub fn main() -> i32 {
+    return 1i32 while Type.align_of(Row) != 16usize or Type.size_of(Row) != 32usize;
+    return 2i32 while Type.align_of(Table<2usize>) != 131072usize;
+    return 3i32 while Type.align_of(Packet) != 32usize or Type.size_of(Packet) != 32usize;
+    let base = unsafe { DATA.rows.as_ptr().addr() }
+    return 4i32 while base % 131072usize != 0usize;
+    let row = DATA.rows[1usize];
+    return 5i32 while unsafe { row.item.addr() } - base != 48usize;
+    return 6i32 while unsafe { row.tail.addr() } - base != 50usize;
+    unwrap(.data(row.item.*)).as(i32) + row.tag.*.as(i32) + row.tail.*.as(i32)
+}

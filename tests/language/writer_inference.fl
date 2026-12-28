@@ -1,0 +1,42 @@
+use builtin.fmt.ByteWriter;
+
+pub struct Wrapper where W :- ByteWriter {
+    out: *W,
+}
+impl ByteWriter for Wrapper<W> where W :- ByteWriter {
+    assoc Err: Type = W.Err;
+
+    fn write_byte(*self, b: u8) -> !W.Err void {
+        self.out.*.write_byte(b)
+    }
+}
+
+pub fn nested(writer: *W) -> !W.Err void where W :- ByteWriter {
+    writer.write_byte(1u8)
+}
+
+pub fn forward(writer: *W) -> &writer !W.Err void where W :- ByteWriter {
+    var wrap = Wrapper<W> { out: writer }
+    nested(wrap.ref)
+}
+
+enum EmitErr { Closed }
+struct Sink { calls: usize }
+
+impl ByteWriter for Sink {
+    assoc Err: Type = EmitErr;
+
+    fn write_byte(*self, b: u8) -> !EmitErr void {
+        self.calls.* += 1usize;
+        error EmitErr.Closed
+    }
+}
+
+test equal_error_labels_do_not_identify_their_receiver {
+    var sink = Sink { calls: 0usize }
+    forward(sink.ref) match {
+        error EmitErr.Closed => {},
+        _ => std.panic.panic("writer failure did not propagate"),
+    }
+    std.panic.assert_eq(sink.calls, 1usize);
+}

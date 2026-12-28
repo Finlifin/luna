@@ -2322,6 +2322,51 @@ impl<'a> UnitLowerer<'a> {
                     term
                 }
             }
+            // Closure signatures can contain projections of the enclosing
+            // method's type parameters in both argument and result positions.
+            TermData::Function { params, result } => {
+                let mut normalized: SmallVec<[semantic_pool::ParamSpec; 8]> = SmallVec::new();
+                let mut changed = false;
+                for mut param in params {
+                    let ty = self.normalize_field_types(param.ty, depth + 1);
+                    changed |= ty != param.ty;
+                    param.ty = ty;
+                    normalized.push(param);
+                }
+                let output = self.normalize_field_types(result, depth + 1);
+                if changed || output != result {
+                    pool.intern_term(
+                        self.tid,
+                        &TermKey::Function {
+                            params: &normalized,
+                            result: output,
+                        },
+                    )
+                } else {
+                    term
+                }
+            }
+            TermData::PureFunction(inner)
+            | TermData::UnsafeFunction(inner)
+            | TermData::ComptimeFunction(inner)
+            | TermData::AbiFunction { inner, .. } => {
+                let normalized = self.normalize_field_types(inner, depth + 1);
+                if normalized == inner {
+                    return term;
+                }
+                let key = match pool.view(term) {
+                    TermData::PureFunction(_) => TermKey::PureFunction(normalized),
+                    TermData::UnsafeFunction(_) => TermKey::UnsafeFunction(normalized),
+                    TermData::ComptimeFunction(_) => TermKey::ComptimeFunction(normalized),
+                    TermData::AbiFunction { abi, variadic, .. } => TermKey::AbiFunction {
+                        abi,
+                        variadic,
+                        inner: normalized,
+                    },
+                    _ => unreachable!(),
+                };
+                pool.intern_term(self.tid, &key)
+            }
             TermData::RefinedCallback { base, .. } => self.normalize_field_types(base, depth + 1),
             TermData::ContextualClosure { context, signature } => {
                 let nc = self.normalize_field_types(context, depth + 1);
@@ -5490,7 +5535,7 @@ impl<'a> UnitLowerer<'a> {
                 let raw = self.fcu.pool.sym_str(spelling).replace('_', "");
                 let float_prim = Self::float_prim_of_term(&self.fcu.pool, ty.core);
                 if is_float || float_prim.is_some() {
-                    let target_fp = float_prim.unwrap_or(semantic_pool::Primitive::F64);
+                    let target_fp = self.machine_float_format(ty, span)?;
                     if let Some(bits) =
                         crate::llvm_emit::decimal_text_to_float_bits(&raw, negative, target_fp)
                     {
@@ -7526,13 +7571,18 @@ impl<'a> UnitLowerer<'a> {
                         | body_ir::IntegerOp::Greater
                         | body_ir::IntegerOp::GreaterEqual
                 );
-                let l_raw = self.lower_expr(left)?;
+                let left_ty = self.subst_type_ref_concrete(self.body.ty(left));
+                let right_ty = self.subst_type_ref_concrete(self.body.ty(right));
+                if is_cmp_op && left_ty.core == TermId::FLOAT && right_ty.core == TermId::FLOAT {
+                    return self.lower_comptime_float_result(expr_id, ty, span);
+                }
+                let l_raw = self.lower_numeric_operand(left, left_ty, right_ty)?;
                 let (l, l_tmp) = if is_cmp_op {
                     self.maybe_hoist_temp_drop_operand(left, l_raw, span)
                 } else {
                     (l_raw, None)
                 };
-                let r_raw = self.lower_expr(right)?;
+                let r_raw = self.lower_numeric_operand(right, right_ty, left_ty)?;
                 let (r, r_tmp) = if is_cmp_op {
                     self.maybe_hoist_temp_drop_operand(right, r_raw, span)
                 } else {
@@ -7553,8 +7603,8 @@ impl<'a> UnitLowerer<'a> {
                 Ok(self.unit.push_inst(IirOp::FloatNeg, v.0 as u64, ty, span))
             }
             ExprView::FloatBinary { op, left, right } => {
-                let l = self.lower_expr(left)?;
-                let r = self.lower_expr(right)?;
+                let l = self.lower_numeric_operand(left, self.subst_type_ref_concrete(self.body.ty(left)), ty)?;
+                let r = self.lower_numeric_operand(right, self.subst_type_ref_concrete(self.body.ty(right)), ty)?;
                 let extra_idx = self.unit.extra.len() as u32;
                 self.unit.extra.extend_from_slice(&[l.0, r.0]);
                 Ok(self.unit.push_inst(
@@ -7608,6 +7658,15 @@ impl<'a> UnitLowerer<'a> {
                 Ok(self.unit.push_inst(IirOp::Or, pack2(lv.0, rv.0), ty, span))
             }
             ExprView::UnaryConv { op, operand } => {
+                if matches!(
+                    op,
+                    body_ir::UnaryConvOp::PrimitiveConvert
+                        | body_ir::UnaryConvOp::ComptimeFloatConvert
+                ) && self.subst_type_ref_concrete(self.body.ty(operand)).core == TermId::FLOAT
+                    && !matches!(ty.core, TermId::FLOAT | TermId::INTEGER)
+                {
+                    return self.lower_comptime_float_result(expr_id, ty, span);
+                }
                 let v = self.lower_expr(operand)?;
                 if op == body_ir::UnaryConvOp::PrimitiveConvert && ty.core == TermId::STR {
                     if let Some(crate::IirInstView::LitSym(sym)) = self.unit.inst_view(v) {
@@ -10838,6 +10897,47 @@ impl<'a> UnitLowerer<'a> {
         }
     }
 
+    // Preserve runtime evaluation of a machine operand. Only a comptime operand
+    // can adopt the machine format of the other side of the operation.
+    fn lower_numeric_operand(
+        &mut self,
+        expr: ExprId,
+        source: TypeRef,
+        target: TypeRef,
+    ) -> Result<IirId, DiagId> {
+        if source.core == TermId::FLOAT
+            && Self::float_prim_of_term(&self.fcu.pool, target.core).is_some()
+        {
+            return self.lower_comptime_float_result(expr, target, self.body.span(expr));
+        }
+        self.lower_expr(expr)
+    }
+
+    fn machine_float_format(
+        &self,
+        ty: TypeRef,
+        span: SourceRange,
+    ) -> Result<semantic_pool::Primitive, DiagId> {
+        Self::float_prim_of_term(&self.fcu.pool, ty.core).ok_or_else(|| {
+            self.emit_lower_error(span, "floating-point literal requires a machine float type")
+        })
+    }
+
+    // An abstract Float has no runtime layout. Evaluate the enclosing comparison
+    // or conversion in the instantiated frame, before lowering either operand.
+    // In particular rounding each operand to f64 first can change the result.
+    fn lower_comptime_float_result(
+        &mut self,
+        expr: ExprId,
+        ty: TypeRef,
+        span: SourceRange,
+    ) -> Result<IirId, DiagId> {
+        let term = self.eval_comptime_arg_via_vm(expr).ok_or_else(|| {
+            self.emit_lower_error(span, "cannot evaluate comptime Float expression")
+        })?;
+        self.lower_const_term_value(term, ty, span)
+    }
+
     fn push_float_lit_from_f64_or_direct(
         &mut self,
         src_prim: semantic_pool::Primitive,
@@ -10846,7 +10946,7 @@ impl<'a> UnitLowerer<'a> {
         ty: TypeRef,
         span: SourceRange,
     ) -> Result<IirId, DiagId> {
-        let target_prim = Self::float_prim_of_term(&self.fcu.pool, ty.core).unwrap_or(src_prim);
+        let target_prim = self.machine_float_format(ty, span)?;
         let bits = if target_prim == src_prim {
             raw_bits
         } else {
@@ -10942,8 +11042,7 @@ impl<'a> UnitLowerer<'a> {
                 }
             }
             TermData::ValDecimal(dec) => {
-                let fp = Self::float_prim_of_term(&self.fcu.pool, ty.core)
-                    .unwrap_or(semantic_pool::Primitive::F64);
+                let fp = self.machine_float_format(ty, span)?;
                 let bits = crate::llvm_emit::decimal_data_to_float_bits(self.fcu, &dec, fp);
                 Ok(self.push_float_lit_bits(fp, bits, ty, span))
             }

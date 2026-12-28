@@ -1,6 +1,8 @@
 use std.prelude.*;
 
-fn label(comptime key: Symbol) -> str { key'tag_name }
+fn label(comptime key: Symbol) -> str {
+    key'tag_name
+}
 
 fn alias(comptime key: Symbol) -> str {
     const first = key;

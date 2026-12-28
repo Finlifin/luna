@@ -160,7 +160,7 @@ impl CsvFieldEvent {
     pub fn write_unescaped(self, input: str, out: *W, .quote_char: u8 = 34u8) -> !W.Err void
     where
         W :- ByteWriter,
-        outcomes modify(out) and read(input) and heap_effect(),
+        outcomes read(input) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
     {
         let raw? = self.raw_slice(input) else { return; }
         if self.has_escaped_quote { write_quote_runs(raw, quote_char, QuoteMode.unescape, out) } else { out.write_str(raw) }

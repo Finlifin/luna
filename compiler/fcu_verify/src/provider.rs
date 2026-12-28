@@ -176,8 +176,12 @@ impl CalleeContractView {
                     | SignatureGuarantee::DropOutcomesParam(..)
             )
         });
-        let has_trait_effect = SignatureGuarantee::decode(guarantees)
-            .any(|g| matches!(g, SignatureGuarantee::TraitEffect(_)));
+        let has_trait_effect = SignatureGuarantee::decode(guarantees).any(|g| {
+            matches!(
+                g,
+                SignatureGuarantee::TraitEffect(_) | SignatureGuarantee::BoundTraitEffect(..)
+            )
+        });
         let precise_accesses = abstract_views
             || has_poly_outcomes
             || SignatureGuarantee::decode(guarantees).any(|g| {
@@ -242,7 +246,11 @@ impl CalleeContractView {
                 disposition,
                 ptr_attrs,
             });
-            if is_ptr && !precise_accesses {
+            // A bound hook may additionally mutate the operands it receives.
+            let hook_input = has_trait_effect && SignatureGuarantee::decode(guarantees).any(|g| {
+                matches!(g, SignatureGuarantee::BoundTraitEffect(_, _, slots) if slots.contains(&(i as u32)))
+            });
+            if is_ptr && (!precise_accesses || hook_input) {
                 footprint.push(FootprintEntry {
                     kind: FootprintKind::Read,
                     root_kind: FootprintRootKind::Param,
@@ -279,7 +287,7 @@ impl CalleeContractView {
                         separated_pairs.push(pair);
                     }
                 }
-                SignatureGuarantee::SeparatedCarried(a, b, mask) => {
+                SignatureGuarantee::SeparatedCarried(a, b, mask) if a != b => {
                     if let Some(pair) = SeparatedPair::canonical(a as u16, b as u16)
                         && !separated_pairs.contains(&pair)
                     {
@@ -314,7 +322,7 @@ impl CalleeContractView {
         }
 
         if let Some(s) = sig {
-            crate::memory_effects::append_parametric_reachability(fcu, s.sig, &mut reachability);
+            crate::memory_effects::append_parametric_reachability(fcu, &s, &mut reachability);
         }
 
         let (purity_tier, memory_effect) = if is_pure {
@@ -1559,17 +1567,28 @@ pub trait VerifyBodyProvider: Sync {
         // Preserve the checked declarations for callers after SCC eviction.
         if let VerifyKey::Decl(decl) = key
             && let Some(sig) = fcu.decls.sigs.get(decl.0)
-            && SignatureGuarantee::decode(fcu.pool.extra_slice(sig.result_guarantees))
-                .any(|g| match g {
+            && SignatureGuarantee::decode(fcu.pool.extra_slice(sig.result_guarantees)).any(|g| {
+                match g {
                     SignatureGuarantee::KillInterior(_)
                     | SignatureGuarantee::KillAllocation(_)
                     | SignatureGuarantee::KillInteriorPath(..)
-                    | SignatureGuarantee::KillAllocationPath(..) => body.contracts.outcomes.is_some(),
-                    SignatureGuarantee::Separated(..) => {
+                    | SignatureGuarantee::KillAllocationPath(..) => {
+                        body.contracts.outcomes.is_some()
+                    }
+                    // An opaque receiver-level return guarantee can hide
+                    // a nested allocation path. Keep the checked target for
+                    // the same field refinement after cold SCC publication
+                    // that callers get from a loaded package image.
+                    SignatureGuarantee::Reach(_, []) => {
+                        !body.contracts.result_reachability.is_empty()
+                    }
+                    SignatureGuarantee::Separated(..)
+                    | SignatureGuarantee::SeparatedCarried(..) => {
                         body.header.flags.contains(BodyFlags::HAS_SPEC_OPS)
                     }
                     _ => false,
-                })
+                }
+            })
         {
             return false;
         }

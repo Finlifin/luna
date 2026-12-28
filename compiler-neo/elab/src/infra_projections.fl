@@ -19,9 +19,25 @@ fn merge(left: ?TermId, right: ?TermId) -> !ElabErr ?TermId {
     b
 }
 
-fn projection_member(item: HirOwnerRecord, spec_method: bool) -> bool {
-    return item.item_tag == .assoc_decl while not spec_method;
-    item.modifiers.is_spec and (item.item_tag matches .fn_def or .fn_decl)
+-- A plain associated name and a call have different candidates. In
+-- particular B.Item must not evaluate the argument of Finish<B.Item>
+-- just because Finish declares a method named Item.
+enum Lookup {
+    associated,
+    callable,
+    spec_view,
+}
+
+derive Clone, Copy, Eq for Lookup;
+
+fn projection_member(item: HirOwnerRecord, lookup: Lookup) -> bool {
+    if item.item_tag == .assoc_decl {
+        return lookup != .spec_view;
+    }
+    return false while not (item.item_tag matches .fn_def or .fn_decl);
+    return item.modifiers.is_spec while lookup == .spec_view;
+    return false while lookup != .callable;
+    item.modifiers.is_comptime and item.modifiers.is_pure and not item.modifiers.is_spec
 }
 
 impl:projections Binder {
@@ -31,7 +47,7 @@ impl:projections Binder {
         args: Slice<TermId>,
         base: TermId,
         name: SymId,
-        .spec_method: bool = false,
+        .lookup: Lookup = .associated,
     ) -> !ElabErr ?TermId {
         if self.input.*.for_decl(iface).is_none() {
             let fc = self.fc.*;
@@ -40,7 +56,7 @@ impl:projections Binder {
                 _ => return null,
             }
             var tag = RawTermTag.associated_value;
-            if spec_method {
+            if lookup == .spec_view {
                 return null while not md.is_spec;
             } else {
                 return null while md.is_spec or md.comptime_phase;
@@ -74,8 +90,10 @@ impl:projections Binder {
             let item = file.owner(member).ok_or(ElabErr.InvalidDeclaration)!;
             var tag = RawTermTag.associated_value;
 
-            return null while not projection_member(item, spec_method);
-            if not spec_method {
+            return null while not projection_member(item, lookup);
+            -- A method denotes a callable value. Validate its result at
+            -- application, without treating the method itself as a type.
+            if item.item_tag == .assoc_decl {
                 var declaration = self.nested(member)!;
                 let annotation = declaration.expression(item.node, 0usize).ok_or(ElabErr.InvalidType)!;
                 let .expr(e) = h.element(annotation).unwrap() else { return error ElabErr.InvalidType; }
@@ -112,14 +130,14 @@ impl:projections Binder {
         for i in 0usize..h.node(node).unwrap().children.len_usize() {
             let edge = scope.child(node, i)!;
             continue while not (h.element(edge).unwrap() matches .expr(_));
-            parent = merge(parent, scope.constraint_member(edge, base, name, .spec_method = spec_method)!)!;
+            parent = merge(parent, scope.constraint_member(edge, base, name, .lookup = lookup)!)!;
         }
         parent
     }
 
     -- Eliminate only impossible providers. Keep all matching paths for
     -- interface_member to instantiate and merge, including inherited ones.
-    fn can_provide(*self, iface: DeclId, name: SymId, spec_method: bool) -> !ElabErr bool {
+    fn can_provide(*self, iface: DeclId, name: SymId, lookup: Lookup) -> !ElabErr bool {
         let fc = self.fc.*;
         let input = self.input.*;
         var pending = Vec<DeclId>.new();
@@ -131,7 +149,7 @@ impl:projections Binder {
             let file? = input.for_decl(current) else { return true; }
             if self.member(current, name) is candidate? do {
                 let item = file.owner(candidate).ok_or(ElabErr.InvalidDeclaration)!;
-                return true while projection_member(item, spec_method);
+                return true while projection_member(item, lookup);
                 continue;
             }
             let owner = file.owner(current).ok_or(ElabErr.InvalidDeclaration)!;
@@ -163,7 +181,7 @@ impl:projections Binder {
         bound: HirNodeId,
         base: TermId,
         name: SymId,
-        .spec_method: bool = false,
+        .lookup: Lookup = .associated,
     ) -> !ElabErr ?TermId {
         let h = self.input.hir.*;
         let row = h.node(bound).unwrap();
@@ -175,7 +193,7 @@ impl:projections Binder {
                             self.child(bound, 0usize)!,
                             base,
                             name,
-                            .spec_method = spec_method,
+                            .lookup = lookup,
                         )!;
                 let rhs =
                     self
@@ -183,20 +201,20 @@ impl:projections Binder {
                             self.child(bound, 1usize)!,
                             base,
                             name,
-                            .spec_method = spec_method,
+                            .lookup = lookup,
                         )!;
                 return merge(lhs, rhs);
             }
         }
 
         let (target, applied) = infra_impls.trait_target(self.fc.*, self.input.*, bound)!;
-        return null while applied and not (self.can_provide(target, name, spec_method)!);
+        return null while applied and not (self.can_provide(target, name, lookup)!);
         var args = Vec<TermId>.new();
         let iface = trait_head(self, bound, args.ref, .subject = base)!;
-        self.interface_member(iface, args.as_slice(), base, name, .spec_method = spec_method)
+        self.interface_member(iface, args.as_slice(), base, name, .lookup = lookup)
     }
 
-    fn self_projection(*self, name: SymId) -> !ElabErr ?TermId {
+    fn self_projection(*self, name: SymId, .lookup: Lookup = .associated) -> !ElabErr ?TermId {
         let iface = self.decl.*;
         let kind = self.owner.item_tag.*;
         return null while not (kind matches .trait_def or .impl_trait_def or .deriver_def);
@@ -205,21 +223,26 @@ impl:projections Binder {
             -- in the formal scope. Looking through that same edge again
             -- would make a primitive argument recursively depend on itself.
             return null while kind != .trait_def or self.alias_args.*.is_some();
-            return self.trait_projection(self.receiver()!, name);
+            return self.trait_projection(self.receiver()!, name, .lookup = lookup);
         }
-        return null while self.input.*.owner(member).unwrap().item_tag != .assoc_decl;
+        return null while not projection_member(self.input.*.owner(member).unwrap(), lookup);
         let base = self.receiver()!;
         if kind != .trait_def {
             let head = self.expression(self.owner.node.*, 0usize).ok_or(ElabErr.InvalidDeclaration)!;
-            return self.constraint_member(head, base, name);
+            return self.constraint_member(head, base, name, .lookup = lookup);
         }
-        self.trait_projection(base, name)
+        self.trait_projection(base, name, .lookup = lookup)
     }
 
-    fn trait_projection(*self, base: TermId, name: SymId, .spec_method: bool = false) -> !ElabErr ?TermId {
-        let pool = self.fc.*.pool;
+    fn trait_projection(
+        *self,
+        base: TermId,
+        name: SymId,
+        .lookup: Lookup = .associated,
+    ) -> !ElabErr ?TermId {
         let iface = self.decl.*;
         let trait_type = self.nominal(iface)!;
+        let pool = self.fc.*.pool;
         var args = Vec<TermId>.new();
         let n = pool.extra_slice(trait_type).len_usize().saturating_sub(2usize);
         for i in 0usize..n {
@@ -230,22 +253,20 @@ impl:projections Binder {
                         .ok_or(ElabErr.InvalidDeclaration)!,
                 );
         }
-        self.interface_member(iface, args.as_slice(), base, name, .spec_method = spec_method)
+        self.interface_member(iface, args.as_slice(), base, name, .lookup = lookup)
     }
 
-    fn associated(*self, base: TermId, name: SymId, .spec_method: bool = false) -> !ElabErr TermId {
-        let input = self.input.*;
-        let h = input.hir;
+    fn associated(*self, base: TermId, name: SymId, .lookup: Lookup = .associated) -> !ElabErr TermId {
         let item = self.owner.node.*;
         var found: ?TermId = null;
 
         if self.owner.item_tag.* == .trait_def and base == (self.receiver()!) {
-            found = self.trait_projection(base, name, .spec_method = spec_method)!;
+            found = self.trait_projection(base, name, .lookup = lookup)!;
         }
 
-        for i in 0usize..h.node(item).unwrap().children.len_usize() {
+        for i in 0usize..self.input.hir.*.node(item).unwrap().children.len_usize() {
             let child = self.child(item, i)!;
-            let row = h.node(child).unwrap();
+            let row = self.input.hir.*.node(child).unwrap();
 
             if row.element matches .clause(.clause_parameter) {
                 continue while not infra_binders.has(row.flags, 1024u16);
@@ -259,7 +280,7 @@ impl:projections Binder {
                                 self.child(child, 0usize)!,
                                 base,
                                 name,
-                                .spec_method = spec_method,
+                                .lookup = lookup,
                             )!,
                     )!;
             }
@@ -267,13 +288,16 @@ impl:projections Binder {
             continue while not (row.element matches .clause(.requires_clause));
             for j in 0usize..row.children.len_usize() {
                 let req = self.child(child, j)!;
-                let op? = h.node(req).unwrap().token else { continue; }
+                let op? = self.input.hir.*.node(req).unwrap().token else { continue; }
                 continue while self.fc.*.strings.get(op) != ":-";
 
                 let subject = self.child(req, 0usize)!;
-                let .expr(e) = h.element(subject).unwrap() else { continue; }
-                continue while not (h.expr_tag(e).unwrap()
-                    matches .ty_self or .resolved_clause_param or .resolved_param or .path);
+                let .expr(e) = self.input.hir.*.element(subject).unwrap() else { continue; }
+                continue while not (self.input.hir.*.expr_tag(e).unwrap()
+                    matches .ty_self
+                    or .resolved_clause_param
+                    or .resolved_param
+                    or .path);
                 continue while self.resolve(subject)! != base;
                 found =
                     merge(
@@ -283,7 +307,7 @@ impl:projections Binder {
                                 self.child(req, 1usize)!,
                                 base,
                                 name,
-                                .spec_method = spec_method,
+                                .lookup = lookup,
                             )!,
                     )!;
             }
@@ -297,20 +321,32 @@ impl:projections Binder {
             var outer = self.nested(parent)!;
             outer.frames = self.outer_frames();
 
-            return outer.associated(base, name, .spec_method = spec_method);
+            return outer.associated(base, name, .lookup = lookup);
         }
         error ElabErr.UnknownName
     }
 
-    fn family_call(*self, head: HirNodeId, args: Slice<TermId>, nf: bool) -> !ElabErr ?TermId {
+    fn family_call(
+        *self,
+        head: HirNodeId,
+        args: Slice<TermId>,
+        nf: bool,
+        .projected: ?TermId = null,
+    ) -> !ElabErr ?TermId {
         let h = self.input.hir.*;
         let row = h.node(head).unwrap();
         let .expr(e) = row.element else { return null; }
         let tag? = h.expr_tag(e) else { return null; }
-        return null while not (tag matches .path or .resolved_def);
-
-        let key? = row.name else { return null; }
-        let target? = self.binding(key)! else { return null; }
+        var actuals = Vec<TermId>.new();
+        actuals.extend_from_slice(args);
+        let target = if projected is method? do {
+            method
+        } else {
+            return null while not (tag matches .path or .resolved_def);
+            let key? = row.name else { return null; }
+            let term? = self.binding(key, .callable = true)! else { return null; }
+            term
+        }
         let pool = self.fc.*.pool;
         return null while pool.tag_of(target) != RawTermTag.associated_value;
 
@@ -320,22 +356,29 @@ impl:projections Binder {
         if self.input.*.for_decl(member).is_some() {
             var binder = self.nested(member)!;
             let scope = binder.input.hir;
-            let annotation = binder.expression(binder.owner.node, 0usize).ok_or(ElabErr.InvalidType)!;
-            let .expr(kind) = scope.element(annotation).unwrap() else { return error ElabErr.InvalidCall; }
-            let family = scope.expr_tag(kind).unwrap();
-            return error ElabErr.InvalidCall while not (family matches .ty_for or .ty_fn or .ty_nf_fn)
-                or nf != (family != .ty_fn);
+            let owner = binder.owner;
+            let annotation = if owner.item_tag == .assoc_decl {
+                let ty = binder.expression(owner.node, 0usize).ok_or(ElabErr.InvalidType)!;
+                let .expr(kind) = scope.element(ty).unwrap() else { return error ElabErr.InvalidCall; }
+                let family = scope.expr_tag(kind).unwrap();
+                return error ElabErr.InvalidCall while not (family matches .ty_for or .ty_fn or .ty_nf_fn)
+                    or nf != (family != .ty_fn);
+                ty
+            } else {
+                return error ElabErr.InvalidCall while nf or not projection_member(owner, .callable);
+                owner.node
+            }
             let output = binder.expression(annotation, 0usize).ok_or(ElabErr.InvalidType)!;
-            return error ElabErr.InvalidType while binder.resolve(output)! != TermId.ty_type;
+            return error ElabErr.InvalidType while binder.result_type(output)! != TermId.ty_type;
 
             for i in 0usize..scope.node(annotation).unwrap().children.len_usize() {
                 let edge = binder.child(annotation, i)!;
                 let param = scope.node(edge).unwrap();
                 continue while not (param.element matches .clause(.parameter));
-                return error ElabErr.InvalidCall while count >= args.len();
+                return error ElabErr.InvalidCall while count >= actuals.len();
 
                 let domain = binder.domain_sort(edge, param);
-                let sort = pool.sort(args[count].*);
+                let sort = pool.sort(actuals.get(count).unwrap());
                 return error ElabErr.InvalidType while (domain == 0u32 and sort != .ty)
                     or (domain == 1u32 and sort != .comptime_val);
                 count += 1usize;
@@ -357,18 +400,18 @@ impl:projections Binder {
                 TermId.from_raw(pool.extra_word(core, 0usize).unwrap()).ok_or(ElabErr.InvalidType)!;
             return error ElabErr.InvalidType while output != TermId.ty_type;
             count = pool.extra_word(core, 1usize).unwrap().as(usize);
-            return error ElabErr.InvalidCall while count != args.len();
+            return error ElabErr.InvalidCall while count != actuals.len();
             for i in 0usize..count {
                 let param_ty =
                     TermId.from_raw(pool.extra_word(core, 2usize + i).unwrap()).ok_or(ElabErr.InvalidType)!;
                 let domain = if param_ty == TermId.ty_type { 0u32 } else { 1u32 }
-                let sort = pool.sort(args[i].*);
+                let sort = pool.sort(actuals.get(i).unwrap());
                 return error ElabErr.InvalidType while (domain == 0u32 and sort != .ty)
                     or (domain == 1u32 and sort != .comptime_val);
             }
         }
 
-        return error ElabErr.InvalidCall while count != args.len();
+        return error ElabErr.InvalidCall while count != actuals.len();
         var words = Vec<u32>.new();
         for i in 0usize..4usize {
             words.push(pool.extra_word(target, i).unwrap());
@@ -380,7 +423,7 @@ impl:projections Binder {
         }
 
         for i in 0usize..count {
-            words.push(args[i].*.raw_u32());
+            words.push(actuals.get(i).unwrap().raw_u32());
         }
         pool.intern(RawTermTag.associated_type_call, 0u32, words.as_slice())
     }

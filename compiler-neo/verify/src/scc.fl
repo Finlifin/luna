@@ -4,9 +4,9 @@
     verifier stack. Components are returned in callee-first order.
 -}
 use calls.Call;
-use group.Member;
 use contracts.boundary;
 use graph_kit.{Csr, Graph}
+use group.Member;
 use luna_base.{DeclId, PackageId}
 use luna_body_ir.ExprId;
 use luna_fcu.Fcu;
@@ -75,9 +75,11 @@ impl Search {
         }
         var cyclic = members.len() > 1usize;
         if cyclic {
-            members.as_slice().sort_unstable_by(
-                |a, b| owners[a.*].*.raw_u32().cmp(owners[b.*].*.raw_u32().ref),
-            );
+            members
+                .as_slice()
+                .sort_unstable_by(
+                    |a, b| owners[a.*].*.raw_u32().cmp(owners[b.*].*.raw_u32().ref),
+                );
         }
         for j in 0usize..graph.degree(root).unwrap() {
             cyclic = cyclic or graph.neighbor(root, j).unwrap() == root;
@@ -335,18 +337,17 @@ test tarjan_orders_private_cycles_and_self_edges {
         let _ = graph.add_node(i);
         owners.push(DeclId.new(7u32 - i.as(u32)).unwrap());
     }
-    let edges =
-        [
-            (0usize, 1usize),
-            (1usize, 2usize),
-            (2usize, 1usize),
-            (2usize, 3usize),
-            (3usize, 4usize),
-            (4usize, 5usize),
-            (5usize, 3usize),
-            (5usize, 6usize),
-            (6usize, 6usize),
-        ];
+    let edges = [
+        (0usize, 1usize),
+        (1usize, 2usize),
+        (2usize, 1usize),
+        (2usize, 3usize),
+        (3usize, 4usize),
+        (4usize, 5usize),
+        (5usize, 3usize),
+        (5usize, 6usize),
+        (6usize, 6usize),
+    ];
     for i in 0usize..edges.len() {
         let (a, b) = edges[i].*;
         let _ = graph.add_edge(a, b, 0u8).unwrap();

@@ -138,10 +138,13 @@ where
     outcomes modify(fc) and kill(fc.pool.bindings_view()) and io_effect(),
 {
     return false while proven_scalar(fc.pool, ty.core, ptc);
-    return true while borrowed(fc.pool, ty.core)
-        or element_origins.open_parameter(fc.pool, ty.core)
-        or depth >= 64u32;
+    -- A projected or computed type can specialize to an aggregate with
+    -- external dependencies. Keep the formal root while its representation
+    -- is opaque. An empty origin set cannot prove separation at a call.
     let tag = fc.pool.tag_of(ty.core);
+    return true while borrowed(fc.pool, ty.core)
+        or alias_domain.opaque_head(ty.core, tag, false)
+        or depth >= 64u32;
     if tag matches .optional or .lift_op {
         let child = TermId.from_raw(fc.pool.data_of(ty.core)).unwrap();
 
@@ -218,9 +221,13 @@ fn record_stored_element(
     owner: Place,
 ) -> !VerifyErr bool {
     let resources = ctx.output.resources;
-    return false while not resources.element_bound.* or resources.explicit_return.*
-        or owner.root != .param or owner.depth == 0u32 or owner.indirect != 0u32
-        or owner.carried or owner.projection.is_some()
+    return false while not resources.element_bound.*
+        or resources.explicit_return.*
+        or owner.root != .param
+        or owner.depth == 0u32
+        or owner.indirect != 0u32
+        or owner.carried
+        or owner.projection.is_some()
         or not graph.projected_result(.register(value), owner, .whole_element = true);
     let signature? = resources.default_signature.* else { return false; }
     let result = signatures.term(ctx.fc.*.pool, signature, 0usize)!;
@@ -231,9 +238,14 @@ fn record_stored_element(
     for j in 0usize..roots.len() {
         let source = roots.get(j).unwrap();
         continue while not owner.covers(source) or source.depth <= owner.depth or source.indirect == 0u32;
-        resources.record(
-            Fact { action: .returned, place: source }, at, .created = created, .fc = ctx.fc.*, .body = ctx.body.*,
-        )!;
+        resources
+            .record(
+                Fact { action: .returned, place: source },
+                at,
+                .created = created,
+                .fc = ctx.fc.*,
+                .body = ctx.body.*,
+            )!;
         found = true;
     }
     found
@@ -280,6 +292,44 @@ fn field_index(body: *BodyIr, id: ExprId) -> ?u32 {
         .constant(.signed(n)) if n >= 0i64 and n <= u32.MAX.as(i64) => n.as(u32),
         _ => null,
     }
+}
+
+-- A quote returned as a pointer may be its lifetime anchor.
+-- Keep the root intact until specialization proves that it is
+-- an empty singleton. Only types that cannot be such a singleton
+-- can establish this distinction.
+fn quoted_pointer_target(fc: *Fcu, body: *BodyIr, id: ExprId, formal: Place, source: Place) -> bool {
+    return false while not (formal.root matches .impl_quote or .env_param)
+        or formal.depth != 0u32
+        or formal.projection.is_some()
+        or not (source.root matches .impl_quote or .env_param or .global)
+        or source.depth != 0u32
+        or source.projection.is_some();
+    let ty? = body.ty_of(id) else { return false; }
+    let pool = fc.pool;
+    let carrier = alias_domain.peel_type(pool, ty.core);
+    return false while pool.tag_of(carrier) != RawTermTag.pointer;
+    let raw? = TermId.from_raw(pool.data_of(carrier)) else { return false; }
+    let pointee = alias_domain.peel_type(pool, raw);
+    let tag = pool.tag_of(pointee);
+    if tag matches .nominal or .nominal_nullary {
+        let head? = luna_resolution.nominal_head(fc, pointee) else { return false; }
+        let meta = fc.metadata(head)! {
+            _ => return false,
+        }
+        return meta.kind == .structure and not meta.fields.is_empty();
+    }
+    pool.integer_shape(pointee).is_some()
+        or (pointee
+            matches .ty_bool
+            or .ty_char
+            or .ty_usize
+            or .ty_isize
+            or .ty_f16
+            or .ty_f32
+            or .ty_f64
+            or .ty_bf16)
+        or (tag matches .pointer or .function or .optional or .primitive_bitvec)
 }
 
 -- Field pointers preserve the value receiver's storage. A pointer
@@ -404,12 +454,10 @@ fn private_carried_disjoint(
 ) -> bool {
     return false while direct.root != .stack
         or direct.depth != 0u32
-        or direct.ordinal >= 64u32
         or other.root != .stack
         or other.ordinal == direct.ordinal
         or other.indirect == 0u32;
-    let flag = 1u64.wrapping_shl(direct.ordinal);
-    return false while builtin.math.bit_and(graph.unescaped_addr_mask.*, flag) == 0u64;
+    return false while graph.escaped.has(direct.ordinal);
     let local? = body.locals_slice().get(direct.ordinal.as(usize)) else { return false; }
     return false while local.is_param
         or local.is_env_param
@@ -754,9 +802,7 @@ fn invalidate_block_locals(body: *BodyIr, graph: *DependencyGraph, id: ExprId) -
             let st_idx = statement.index();
             if ops[st_idx].* == RawOp.let_op {
                 let local =
-                    LocalIdx
-                        .new(datas[st_idx].*'bitvec[0..32].as(u32))
-                        .ok_or(VerifyErr.CfgMalformed)!;
+                    LocalIdx.new(datas[st_idx].*'bitvec[0..32].as(u32)).ok_or(VerifyErr.CfgMalformed)!;
                 return error VerifyErr.CfgMalformed while local.index() >= body.locals_slice().len();
                 graph.invalidate(Place { root: .stack, ordinal: local.raw_u32() }, id);
                 graph.reset(.local(local));
@@ -775,8 +821,8 @@ fn eval_const_bool_arg(pool: *SemanticPool, body: *BodyIr, id: ExprId, depth: u3
             pool.data_of(tr.core) != 0u32
         },
         .control_flow(.scope { op: _, child }) => eval_const_bool_arg(pool, body, child, depth + 1u32),
-        .control_flow(.block { statements, result: child?, ... }) if statements.is_empty() =>
-            eval_const_bool_arg(pool, body, child, depth + 1u32),
+        .control_flow(.block { statements, result: child?, ... })
+            if statements.is_empty() => eval_const_bool_arg(pool, body, child, depth + 1u32),
         .arithmetic(.unary { op: .not_op, value }) => {
             let inner = eval_const_bool_arg(pool, body, value, depth + 1u32)?;
             not inner
@@ -825,21 +871,20 @@ fn try_specialize_private_comptime_call(
     return null while not spec_cfg.pruned_branch;
 
     var callee_sig = Signature.read(fc, callee)!;
-    let spec_mem =
-        analyze(
-            fc,
-            callee_body,
-            spec_cfg.ref,
-            oracle,
-            Slice<CleanupSite>.empty(),
-            Slice<u32>.empty(),
-            callee_sig.ref,
-            .clone_trait = clone_trait,
-            .drop_trait = drop_trait,
-            .specialize_depth = specialize_depth + 1u32,
-        )! {
-            _ => return null,
-        }
+    let spec_mem = analyze(
+        fc,
+        callee_body,
+        spec_cfg.ref,
+        oracle,
+        Slice<CleanupSite>.empty(),
+        Slice<u32>.empty(),
+        callee_sig.ref,
+        .clone_trait = clone_trait,
+        .drop_trait = drop_trait,
+        .specialize_depth = specialize_depth + 1u32,
+    )! {
+        _ => return null,
+    }
     var behavior = spec_mem.calls;
     let spec_res = spec_mem.resources;
     let spec_facts = spec_res.facts;
@@ -876,6 +921,37 @@ impl Analysis {
         let pos = slots.start_usize() + 4usize * index.as(usize);
         return error VerifyErr.CfgMalformed while pos >= slots.end_usize();
         LocalIdx.new(self.body.*.extra_slice()[pos].*).ok_or(VerifyErr.CfgMalformed)
+    }
+
+    -- A closure's reach includes the addresses of its pointer captures.
+    -- Forward the descriptor proof only for a literal closure which
+    -- directly retains this same immutable pointer, with no synthesized
+    -- initializer, field projection, or indirect origin.
+    fn forwards_capture(*self, actual: ExprId, direct: Place) -> bool {
+        return false while direct.root != .env_param
+            or direct.indirect != 0u32
+            or direct.depth != 0u32
+            or direct.projection.is_some()
+            or direct.carried;
+        let body = self.body.*;
+        let view = BodyExprView<.body = body> { id: actual }
+        let .closure(c) = view else { return false; }
+        let outer = self.capture(direct.ordinal)! {
+            _ => return false,
+        }
+        let words = body.extra_slice();
+        let packet = c.captures;
+        return false while packet.len_usize() % 4usize != 0usize or packet.end_usize() > words.len();
+        var found = false;
+        for i in 0usize..packet.len_usize() / 4usize {
+            let pos = packet.start_usize() + 4usize * i;
+            return false while ExprId.new(words[pos + 3usize].*).is_some();
+            let slot? = LocalIdx.new(words[pos].*) else { return false; }
+            let local? = body.locals_slice().get(slot.index()) else { return false; }
+            return false while local.is_mutable or self.fc.*.pool.tag_of(local.ty.core) != .pointer;
+            found = found or outer == slot;
+        }
+        found
     }
 
     fn closure(*self, graph: *DependencyGraph, id: ExprId, packet: ExtraSlice) -> !VerifyErr void {
@@ -976,6 +1052,33 @@ impl Analysis {
         Place { root: .stack, ordinal: local.raw_u32() }
     }
 
+    -- A pointer's reach is the addressed region. The dependencies of a
+    -- value loaded from that region belong to a further dereference. Only
+    -- transparent optional injections of a direct address preserve this
+    -- identity. A captured address or a mutable alias still loses isolation.
+    fn isolated_pointer_input(
+        *self,
+        graph: *DependencyGraph,
+        actual: ExprId,
+        direct: Place,
+        other: Place,
+    ) -> bool {
+        return false while direct.root != .stack
+            or direct.depth != 0u32
+            or direct.projection.is_some()
+            or not isolated_direct_disjoint(other, direct.ordinal);
+        let body = self.body.*;
+        var ptr = actual;
+        for _ in 0u32..Place.MAX_DEPTH {
+            let operand = BodyExprView<.body = body> { id: ptr }
+            let .constant(.present(inner)) = operand else {
+                return self.packed_address(graph, ptr) == direct and graph.is_isolated_direct(direct);
+            }
+            ptr = inner;
+        }
+        false
+    }
+
     fn aggregate(
         *self,
         graph: *DependencyGraph,
@@ -990,10 +1093,15 @@ impl Analysis {
         for i in 0usize..items.len_usize() / stride {
             let x = extra_expr(body, items, (i + 1usize) * stride - 1usize)!;
             let address = self.packed_address(graph, x);
-            graph.transfer(
-                .register(x), .register(id), id, .pack = true, .whole_address = address,
-                .record_field = if record { i.as(u32) } else { null },
-            )!;
+            graph
+                .transfer(
+                    .register(x),
+                    .register(id),
+                    id,
+                    .pack = true,
+                    .whole_address = address,
+                    .record_field = if record { i.as(u32) } else { null },
+                )!;
             if
                 all_isolated
                     and (not self.isolated_exprs.get(x.index()).unwrap_or(false)
@@ -1190,6 +1298,7 @@ impl Analysis {
             },
             .capture(.store { capture, value }) => {
                 let slot = self.capture(capture.raw_u32())!;
+                self.check_mutation(id, Place { root: .stack, ordinal: slot.raw_u32() })!;
                 let cell = Slot.local(slot);
                 let origins = graph.origins(.register(value), id)!;
 
@@ -1261,7 +1370,13 @@ impl Analysis {
                 }
                 self.check_mutation(id, storage)!;
                 graph.invalidate(storage, id, .layout_only = true);
-                graph.transfer(.register(value), .local(local), id, .indirect_store = storage.indirect != 0u32)!;
+                graph
+                    .transfer(
+                        .register(value),
+                        .local(local),
+                        id,
+                        .indirect_store = storage.indirect != 0u32,
+                    )!;
             },
 
             .arithmetic(.convert { value, ... }) => {
@@ -1474,9 +1589,11 @@ impl Analysis {
             .call(.dyn_cast { value, env_args, by_pointer, ... }) => {
                 graph.transfer(.register(value), reg, id)!;
 
-                if not by_pointer {
-                    -- The erased value has an additional address dependency
-                    -- on its in-place storage, including for scalar values.
+                if not by_pointer or not env_args.is_empty() {
+                    -- Erasure needs local storage for an owned subject or for
+                    -- a captured environment. A borrowed subject can outlive
+                    -- the view's environment frame, even if all captures are
+                    -- scalar values or pointers supplied by the caller.
                     graph.depend(reg, Place { root: .temporary, ordinal: id.raw_u32() });
                 }
 
@@ -1517,7 +1634,10 @@ impl Analysis {
     -- tag and field in the formal path before reaching the actual operand.
     -- Inactive variants have no source, even if their field numbers agree.
     fn projected_input(
-        *self, graph: *DependencyGraph, actual: ExprId, path: Place,
+        *self,
+        graph: *DependencyGraph,
+        actual: ExprId,
+        path: Place,
     ) -> !VerifyErr ?Tuple<ExprId, u32> {
         let body = self.body.*;
         var value = actual;
@@ -1535,7 +1655,9 @@ impl Analysis {
                 .local_read(local) => {
                     let meta? = body.locals_slice().get(local.index()) else { break; }
                     break while meta.is_param or meta.is_env_param or meta.is_mutable;
-                    if self.bindings.is_empty() { self.bindings.* = index_bindings(body); }
+                    if self.bindings.is_empty() {
+                        self.bindings.* = index_bindings(body);
+                    }
                     let binding? = self.bindings.get(local.index()) else { break; }
                     break while binding.exposed;
                     let init? = binding.value else { break; }
@@ -1589,7 +1711,12 @@ impl Analysis {
     -- Taking the address of an array preserves its inline storage. A
     -- constraint on carried views also depends on each packed element.
     -- Keep both, including after the array is bound to a named local.
-    fn include_array_elements(*self, graph: *DependencyGraph, id: ExprId, paths: *Vec<Place>) -> !VerifyErr void {
+    fn include_array_elements(
+        *self,
+        graph: *DependencyGraph,
+        id: ExprId,
+        paths: *Vec<Place>,
+    ) -> !VerifyErr void {
         let body = self.body.*;
         var next = 0usize;
         while next < paths.len() {
@@ -1792,12 +1919,13 @@ impl Analysis {
                     -- Resolving the address stored in a field does not
                     -- load an element through that address. Element reads
                     -- and the owner's full view retain those dependencies.
-                    graph.origins(
-                        .local(local),
-                        id,
-                        .component = field,
-                        .address_field = not elements and self.buffer_address(id, path),
-                    )!
+                    graph
+                        .origins(
+                            .local(local),
+                            id,
+                            .component = field,
+                            .address_field = not elements and self.buffer_address(id, path),
+                        )!
                 } else {
                     let tmp = ExprId.new(path.ordinal).ok_or(VerifyErr.CfgMalformed)!;
                     return error VerifyErr.CfgMalformed while tmp.index() >= body.expr_count();
@@ -1868,10 +1996,34 @@ impl Analysis {
         graph.depend(.register(id), path, .projected_result = result_view, .transported_element = elements);
     }
 
+    -- The generic result bound restricts borrowed payloads. The
+    -- instantiated representation decides whether a payload can carry
+    -- anything at all. Keep the runtime environment, error payloads
+    -- and user-defined storage views in this check.
+    fn empty_instance(*self, id: ExprId, signature: TermId) -> !VerifyErr bool {
+        let fc = self.fc.*;
+        let result = signatures.term(fc.pool, signature, 0usize)!;
+        return false while not element_origins.is_generic_return(fc.pool, result);
+        let ty? = self.body.*.ty_of(id) else { return false; }
+        let core = alias_domain.peel_type(fc.pool, ty.core);
+        element_origins.dependency_free(fc, TypeRef.with_env(core, ty.env))
+            and not alias_domain
+                .nominal_has_memory_view_spec(
+                    fc,
+                    core,
+                    Slice<TermId>.empty(),
+                    0u32,
+                    .ignore_trait = self.output.resources.clone_trait.*,
+                )
+    }
+
     fn empty_carried(*self, site: Call, path: Place) -> !VerifyErr bool {
         return false while not path.carried or path.root != .param or path.depth != 0u32;
         let body = self.body.*;
         let actual = site.argument(body, path.ordinal.as(usize))!;
+        -- A missing optional value has no payload to carry. This is
+        -- independent of the open or pointer-bearing payload type.
+        return true while body.op_of(actual) == RawOp.optional_absent;
         let view = BodyExprView<.body = body> { id: actual }
         if view is .closure(c) do {
             let scope = graphs.ClosureScope { parameters: c.parameters, captures: c.captures }
@@ -1892,6 +2044,30 @@ impl Analysis {
             }
             return true;
         }
+        -- Relocation already drops an empty generic result. Apply the
+        -- same proof at a nested call before requiring an origin for
+        -- that argument. A concrete declared view remains authoritative.
+        if view matches .call(_) or .call_witness(_) {
+            if (Call.read(body, actual)!) is producer? do {
+                if not producer.dynamic {
+                    if producer.callee is decl? do {
+                        if producer.witness.is_none() {
+                            let sig = Signature.read(self.fc.*, decl)!;
+                            return true while sig.proved_empty
+                                and sig.views.is_empty()
+                                and sig.returns.is_empty();
+                        }
+                        let ty = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+                        if self.fc.*.pool.tag_of(ty.core) == .refinement {
+                            let sig = Signature.declared_shape(self.fc.*, decl)!.info;
+                            if sig.function is signature? do {
+                                return true while self.empty_instance(actual, signature)!;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let ty = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
 
         -- An empty graph alone cannot discharge an abstract or
@@ -1899,25 +2075,81 @@ impl Analysis {
         element_origins.dependency_free(self.fc.*, ty)
     }
 
+    -- An unmodified incoming value cannot already contain the address of
+    -- a private local in this frame. This proves separation of the local
+    -- slot only, never a pointer or an allocation stored in that slot.
+    fn incoming_disjoint_from_local(
+        *self,
+        graph: *DependencyGraph,
+        site: Call,
+        source: Place,
+        target: Place,
+        paths: Slice<Place>,
+    ) -> !VerifyErr bool {
+        return false while not source.carried
+            or source.root != .param
+            or source.depth != 0u32
+            or source.projection.is_some()
+            or target.carried
+            or target.root != .param
+            or target.depth != 0u32
+            or target.projection.is_some()
+            or paths.is_empty();
+        let body = self.body.*;
+        let input = site.argument(body, source.ordinal.as(usize))!;
+        let v = BodyExprView<.body = body> { id: input }
+        let .local_read(local) = v else { return false; }
+        let meta? = body.locals_slice().get(local.index()) else { return false; }
+        return false while not meta.is_param or meta.is_comptime or meta.is_mutable or meta.is_env_param;
+        if self.bindings.is_empty() {
+            self.bindings.* = index_bindings(body);
+        }
+        let binding? = self.bindings.get(local.index()) else { return false; }
+        return false while binding.exposed;
+        for i in 0usize..paths.len() {
+            let p = paths.get(i).unwrap();
+            return false while p.root != .stack
+                or p.depth != 0u32
+                or p.carried
+                or p.projection.is_some()
+                or not graph.is_isolated_direct(p);
+            let owner? = body.locals_slice().get(p.ordinal.as(usize)) else { return false; }
+            return false while owner.is_param or owner.is_env_param;
+        }
+        true
+    }
+
     -- A global address carried by a closed value remains a dependency.
     -- It cannot designate a separate owned allocation. Do not apply
     -- this proof to a pointer loaded from a global, a projected borrow,
     -- an open element or a local allocator.
     fn global_carrier_separate(*self, site: Call, path: Place, other: Slice<Place>) -> !VerifyErr bool {
-        return false while not path.carried or path.root != .param or path.depth != 0u32
-            or path.projection.is_some() or other.is_empty();
+        return false while not path.carried
+            or path.root != .param
+            or path.depth != 0u32
+            or path.projection.is_some()
+            or other.is_empty();
         let body = self.body.*;
         let actual = site.argument(body, path.ordinal.as(usize))!;
         let ty = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
         let fc = self.fc.*;
-        return false while not element_origins.dependency_free(fc, ty, .transported = true, .addresses = true);
+        return false while not element_origins
+            .dependency_free(fc, ty, .transported = true, .addresses = true);
         let dt? = self.output.resources.drop_trait.* else { return false; }
         for i in 0usize..other.len() {
             let p = other.get(i).unwrap();
             var storage = alias_domain.PlaceStorage {}
-            return false while not alias_domain.resolve_place_storage(
-                fc, body, p, storage.ref, .allow_stack = true, .drop_trait = dt, .scope = self.output.resources.scope.*,
-            ) or not alias_domain.direct_owned_buffer(fc, body, p, storage.ref, dt);
+            return false while not alias_domain
+                .resolve_place_storage(
+                    fc,
+                    body,
+                    p,
+                    storage.ref,
+                    .allow_stack = true,
+                    .drop_trait = dt,
+                    .scope = self.output.resources.scope.*,
+                )
+                or not alias_domain.direct_owned_buffer(fc, body, p, storage.ref, dt);
         }
         true
     }
@@ -2047,10 +2279,38 @@ impl Analysis {
         }
         var to = self.origins(graph, site, id, f.target, .widen_budget = f.action != .sub_view)!;
         if f.action == .separated {
-            if f.place.carried { self.include_array_elements(graph, id, from.ref)!; }
-            if f.target.carried { self.include_array_elements(graph, id, to.ref)!; }
+            if f.place.carried {
+                self.include_array_elements(graph, id, from.ref)!;
+            }
+            if f.target.carried {
+                self.include_array_elements(graph, id, to.ref)!;
+            }
+            return while from.is_empty()
+                and self.incoming_disjoint_from_local(graph, site, f.place, f.target, to.as_slice())!;
+            return while to.is_empty()
+                and self.incoming_disjoint_from_local(graph, site, f.target, f.place, from.as_slice())!;
             return while from.is_empty() and self.global_carrier_separate(site, f.place, to.as_slice())!;
             return while to.is_empty() and self.global_carrier_separate(site, f.target, from.as_slice())!;
+        }
+
+        -- A closed carrier may have only static quote addresses and no
+        -- other storage origins. Check every transported element as well
+        -- as the descriptor. Keep nonempty paths for normal relocation.
+        if
+            f.action == .sub_view
+                and f.target.root == .immortal
+                and f.target.depth == 0u32
+                and f.place.root == .param
+                and f.place.carried
+                and f.place.depth == 0u32
+                and f.place.projection.is_none()
+                and from.is_empty()
+        {
+            let ir = self.body.*;
+            let actual = site.argument(ir, f.place.ordinal.as(usize))!;
+            let ty = ir.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+            return while element_origins
+                .dependency_free(self.fc.*, ty, .transported = true, .addresses = true);
         }
 
         -- A recursive return may still lack its draft origins. Once the
@@ -2067,6 +2327,12 @@ impl Analysis {
         for i in 0usize..from.len() {
             let p = from.get(i).unwrap();
 
+            -- Specializing a hidden environment can reveal an immutable
+            -- singleton. Its implicit bound has no mutable state to cover.
+            continue while f.action == .write
+                and f.target == Place.DEFAULT_ENV_WRITE
+                and graphs.stateless_global_singleton(self.fc.*, p);
+
             -- A private wrapper may forward an aggregate with both literal
             -- strings and mutable fields. Apply the same default bound as
             -- at the original call once its actual origins are available.
@@ -2082,7 +2348,11 @@ impl Analysis {
                 continue while self.fc.*.pool.tag_of(carrier) != RawTermTag.pointer;
             }
             if f.action == .returned {
-                self.return_path(graph, id, p, 4u32, .elements = elements, .result_view = result_view)!;
+                var path = p;
+                if quoted_pointer_target(self.fc.*, self.body.*, id, f.place, p) {
+                    path.distinct_payload = true;
+                }
+                self.return_path(graph, id, path, 4u32, .elements = elements, .result_view = result_view)!;
                 continue;
             }
 
@@ -2093,12 +2363,23 @@ impl Analysis {
                     continue;
                 }
                 if f.action == .separated {
+                    let formal = if p.indirect == 0u32 { f.place } else { f.target }
+                    let direct_capture =
+                        formal.root == .param and formal.depth == 0u32 and formal.projection.is_none()
+                            and (not formal.carried
+                                or self
+                                    .forwards_capture(
+                                        site.argument(self.body.*, formal.ordinal.as(usize))!,
+                                        if p.indirect == 0u32 { p } else { t },
+                                    ));
                     let isolated_sep =
                         not p.overlaps(t)
                             and ((graph.is_isolated_indirect(p) and isolated_disjoint(t, p.ordinal))
                                 or (graph.is_isolated_indirect(t) and isolated_disjoint(p, t.ordinal))
-                                or (graph.is_isolated_direct(p) and isolated_direct_disjoint(t, p.ordinal))
-                                or (graph.is_isolated_direct(t) and isolated_direct_disjoint(p, t.ordinal))
+                                or (graph.is_isolated_direct(p, .carried = f.place.carried)
+                                    and isolated_direct_disjoint(t, p.ordinal))
+                                or (graph.is_isolated_direct(t, .carried = f.target.carried)
+                                    and isolated_direct_disjoint(p, t.ordinal))
                                 or alias_domain
                                     .typed_buffer_disjoint_from_direct_local(
                                         self.fc.*,
@@ -2107,6 +2388,7 @@ impl Analysis {
                                         t,
                                         .drop_trait = self.output.resources.drop_trait.*,
                                         .scope = self.output.resources.scope.*,
+                                        .direct_capture = direct_capture,
                                     )
                                 or alias_domain
                                     .distinct_stack_owning_buffers(
@@ -2118,10 +2400,10 @@ impl Analysis {
                                         .scope = self.output.resources.scope.*,
                                     ));
                     continue while isolated_sep;
-                    let formal = if p.indirect == 0u32 { f.place } else { f.target }
                     if formal.carried and formal.root == .param and formal.depth == 0u32 {
                         let actual = site.argument(self.body.*, formal.ordinal.as(usize))!;
                         let (direct, other) = if p.indirect == 0u32 { (p, t) } else { (t, p) }
+                        continue while self.isolated_pointer_input(graph, actual, direct, other);
                         continue while private_carried_disjoint(
                             self.fc.*,
                             self.body.*,
@@ -2143,9 +2425,7 @@ impl Analysis {
                 }
 
                 let direct =
-                    f.action == .read
-                        and p.root == .param
-                        and f.place.root == .param
+                    f.action == .read and p.root == .param and f.place.root == .param
                         and direct_receiver(
                             self.body.*,
                             site.argument(self.body.*, f.place.ordinal.as(usize))!,
@@ -2176,7 +2456,13 @@ impl Analysis {
                     self
                         .output
                         .resources
-                        .record(relocated, id, .receiver_read = direct, .fc = self.fc.*, .body = self.body.*)!;
+                        .record(
+                            relocated,
+                            id,
+                            .receiver_read = direct,
+                            .fc = self.fc.*,
+                            .body = self.body.*,
+                        )!;
                 }
                 if relocated.action matches .write or .move or .kill or .connect {
                     pending.push(relocated);
@@ -2189,6 +2475,12 @@ impl Analysis {
         let body = self.body.*;
         let fc = self.fc.*;
         let d = if calls.ground_impl_callee(fc, body, site) is concrete? do {
+            if self.output.resources.projected_bound.* {
+                if (conformance.delegated_member(fc, body, site, concrete)!) is projected? do {
+                    let origins = self.origins(graph, site, id, projected.place)!;
+                    self.output.resources.remember_delegation(id, projected.target, origins.ref)!;
+                }
+            }
             self.oracle.*.resolve(fc, body.owner.*, concrete)!
         } else if site.callee is decl? do {
             if
@@ -2201,12 +2493,8 @@ impl Analysis {
                     self.output.resources.drop_trait.*,
                     self.output.resources.clone_trait.*,
                     self.specialize_depth.*,
-                )!) is specialized?
-            do {
-                specialized
-            } else {
-                self.oracle.*.resolve(fc, body.owner.*, decl)!
-            }
+                )!) is specialized? do
+            { specialized } else { self.oracle.*.resolve(fc, body.owner.*, decl)! }
         } else if site.function is value? do {
             let t = body.ty_of(value).ok_or(VerifyErr.CfgMalformed)!;
             Draft.from_signature(fc, Signature.decode(fc.pool, t.core)!, null)!
@@ -2222,7 +2510,15 @@ impl Analysis {
         -- refine that draft. An opaque default is never evidence.
         if not d.default_bound and cfg.reachable(id) {
             let forwarded =
-                outcome_cases.forwarding(fc, body, site, self.guard_facts.as_slice(), at_entry, .actuals = self.instance.actuals.*)!;
+                outcome_cases
+                    .forwarding(
+                        fc,
+                        body,
+                        site,
+                        self.guard_facts.as_slice(),
+                        at_entry,
+                        .actuals = self.instance.actuals.*,
+                    )!;
             if forwarded is branches? do {
                 var other = graph.copy();
                 let alternate = self.oracle.*.resolve(fc, body.owner.*, site.callee.unwrap())!;
@@ -2367,6 +2663,9 @@ impl Analysis {
         let body = self.body.*;
         let fc = self.fc.*;
         var d = draft;
+        if self.empty_views.* is evidence? do {
+            evidence.apply_selected(id, d.ref)!;
+        }
         var had_projected_outcomes = false;
         if not d.default_bound {
             for i in 0usize..d.facts.len() {
@@ -2377,8 +2676,20 @@ impl Analysis {
             }
         }
         var expansions = Vec<call_projections.Expansion>.new();
+        var opaque_inputs = call_projections.OpaqueInputs { whole: d.default_bound }
         let (inst_no_sync, inst_no_free) = if site.callee.is_some() {
-            call_projections.instantiate(fc, self.oracle.*, self.output.scoped, body, id, site, d.ref, expansions.ref)!
+            call_projections
+                .instantiate(
+                    fc,
+                    self.oracle.*,
+                    self.output.scoped,
+                    body,
+                    id,
+                    site,
+                    d.ref,
+                    opaque_inputs.ref,
+                    expansions.ref,
+                )!
         } else {
             (true, true)
         }
@@ -2439,6 +2750,17 @@ impl Analysis {
         self.output.calls.absorb(behavior);
         self.output.callsite_behaviors.set(id.index(), flags.bits());
 
+        -- Preconditions belong to the call's entry state, after argument
+        -- evaluation. The opaque fallback invalidates address isolation
+        -- and may create result edges. Neither describes an input alias.
+        var pending = Vec<Fact>.new();
+        for i in 0usize..d.facts.len() {
+            let fact = d.facts.get(i).unwrap();
+            if fact.action matches .separated or .sub_view or .capability {
+                self.relocate(graph, site, id, fact, pending.ref)!;
+            }
+        }
+
         if d.default_bound {
             let observe = d.behavior.flags.is_spec;
             let resources = self.output.resources;
@@ -2475,7 +2797,6 @@ impl Analysis {
             var confined = false;
             var through_result = false;
             var unsafe_ffi = false;
-            var scoped_generic_closure = false;
             if site.callee.is_none() {
                 if site.function is value? do {
                     let ty = body.ty_of(value).ok_or(VerifyErr.CfgMalformed)!;
@@ -2487,11 +2808,6 @@ impl Analysis {
                             or self.output.scoped.contains(body, value, .allow_result = true);
                     if in_unsafe_scope(body, cfg, id, self.is_unsafe.*) {
                         unsafe_ffi = is_unsafe_or_ffi_fn(fc.pool, ty.core);
-                    }
-                    if fc.pool.tag_of(ty.core) == RawTermTag.contextual_closure {
-                        if body.ty_of(id) is ret_ty? do {
-                            scoped_generic_closure = element_origins.is_generic_return(fc.pool, ret_ty.core);
-                        }
                     }
                 }
             }
@@ -2520,6 +2836,8 @@ impl Analysis {
 
             let drop_trait = resources.drop_trait.*;
             for i in 0usize..site.count() {
+                continue while not opaque_inputs.observes(i);
+                let passed = opaque_inputs.argument(i);
                 let actual = site.argument(self.body.*, i)!;
                 let input_fc = self.fc.*;
 
@@ -2528,7 +2846,9 @@ impl Analysis {
                 -- An erased callable can hide a specialized generic body.
                 -- Without a declaration, retain the same invalidation.
                 if
-                    (site.callee.is_none() and not observe and not projected)
+                    ((site.callee.is_none() or (opaque_inputs.limited() and passed))
+                        and not observe
+                        and not projected)
                         or alias_domain.abstract_pointer_input(input_fc.pool, d.default_signature, i)
                 {
                     let ty = self.body.*.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
@@ -2540,27 +2860,20 @@ impl Analysis {
                         d.facts.push(Fact { action: .kill, place: path, target: Place.ALLOC_ONLY_KILL });
                     }
                 }
-                let scoped_ptr_arg = if scoped_generic_closure {
-                    if self.body.*.ty_of(actual) is arg_ty? do {
-                        let carrier = memory_flow.argument_carrier(input_fc.pool, arg_ty.core)!;
-                        input_fc.pool.tag_of(carrier) == RawTermTag.pointer
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
+                -- A generic result can contain a view of any argument.
+                -- returns_only excludes external retention, but only
+                -- nonescaping_args also excludes a result dependency.
                 self
                     .opaque_operand(
                         graph,
                         id,
                         actual,
                         unknown_contract
+                            and passed
                             and not confined
                             and not through_result
-                            and not unsafe_ffi
-                            and not scoped_ptr_arg,
-                        infer_result and not confined and not scoped_ptr_arg,
+                            and not unsafe_ffi,
+                        infer_result and not confined,
                         .projected = projected,
                         .result_view = result_view,
                         .observe = observe,
@@ -2569,15 +2882,25 @@ impl Analysis {
                 }
             }
 
-            for i in 0usize..site.environments.len_usize() {
-                let actual = extra_expr(self.body.*, site.environments, i)!;
-                self.opaque_operand(graph, id, actual, unknown_contract, infer_result, .observe = observe)!;
+            if not opaque_inputs.limited() {
+                for i in 0usize..site.environments.len_usize() {
+                    let actual = extra_expr(self.body.*, site.environments, i)!;
+                    self
+                        .opaque_operand(
+                            graph,
+                            id,
+                            actual,
+                            unknown_contract,
+                            infer_result,
+                            .observe = observe,
+                            .environment = true,
+                        )!;
+                }
             }
         }
 
         -- Resolve every formal against the entry generation. Two kills
         -- in a single footprint may designate overlapping actuals.
-        var pending = Vec<Fact>.new();
         var previous = Vec<Fact>.new();
         var results = Vec<Place>.new();
         for i in 0usize..d.renewed_results.len() {
@@ -2644,22 +2967,7 @@ impl Analysis {
                 continue while d.facts.get(i).unwrap().action != .returned;
                 let fc = self.fc.*;
                 let signature? = callee_fn_signature(fc, self.body.*, site, d.ref)! else { break; }
-                let result = signatures.term(fc.pool, signature, 0usize)!;
-                break while not element_origins.is_generic_return(fc.pool, result);
-                let ty? = self.body.*.ty_of(id) else { break; }
-                -- The reach qualifier is the very obligation being checked.
-                -- Inspect the instantiated representation underneath, keeping
-                -- both runtime identities and every possible error payload.
-                let core = alias_domain.peel_type(fc.pool, ty.core);
-                scalar_instance =
-                    element_origins.dependency_free(fc, TypeRef.with_env(core, ty.env))
-                        and not alias_domain.nominal_has_memory_view_spec(
-                            fc,
-                            core,
-                            Slice<TermId>.empty(),
-                            0u32,
-                            .ignore_trait = self.output.resources.clone_trait.*,
-                        );
+                scalar_instance = self.empty_instance(id, signature)!;
                 break;
             }
         }
@@ -2676,6 +2984,7 @@ impl Analysis {
                 or scalar_instance;
         for i in 0usize..d.facts.len() {
             let fact = d.facts.get(i).unwrap();
+            continue while fact.action matches .separated or .sub_view or .capability;
             if fact.action == .drop_outcomes {
                 self.instantiate_drop(graph, id, site, fact.place)!;
                 continue;
@@ -2732,7 +3041,7 @@ impl Analysis {
             var inferred_connection = false;
             if fact.action == .connect and not d.declared_bound and not had_projected_outcomes {
                 if site.callee is target? do {
-                    let contract = Draft.from_declaration(fc, target)!;
+                    let contract = Draft.from_declaration(self.fc.*, target)!;
                     inferred_connection = contract.default_bound;
                 }
             }
@@ -2829,7 +3138,9 @@ impl Analysis {
     -- Parametric container-write provenance (dual of parametric element
     -- provenance for generic container mutators such as `Vec.push`,
     -- `HashMap.insert`, `VecDeque.push_back`, `builtin.mem.write`):
-    -- when a call writes/kills any pointer parameter `dst_slot` whose pointee
+    -- A kill ends a storage generation without storing any new value.
+    -- Explicit connections are handled independently, including on kills.
+    -- When a call writes any pointer parameter `dst_slot` whose pointee
     -- can hold pointers/views and shares an element type parameter with
     -- another argument `other_idx` (even when `dst_slot != 0` or `other_idx`
     -- is also written), propagate `other_idx`'s dependency origins into ALL
@@ -2851,9 +3162,7 @@ impl Analysis {
         var written_slots = Vec<usize>.new();
         for i in 0usize..d.facts.len() {
             let f = d.facts.get(i).unwrap();
-            continue while not (f.action matches .write or .kill)
-                or f.place.root != .param
-                or f.place.carried;
+            continue while f.action != .write or f.place.root != .param or f.place.carried;
             let slot = f.place.ordinal.as(usize);
             continue while slot >= count or written_slots.as_slice().contains(slot.ref);
             written_slots.push(slot);
@@ -2912,8 +3221,7 @@ impl Analysis {
                     if av is .local_read(local) do {
                         if body.locals_slice().get(local.index()) is meta? do {
                             if
-                                not meta.is_comptime
-                                    and (meta.is_param or meta.is_env_param)
+                                not meta.is_comptime and (meta.is_param or meta.is_env_param)
                                     and (type_can_hold_views(
                                         fc,
                                         meta.ty,
@@ -3022,8 +3330,13 @@ fn index_bindings(body: *BodyIr) -> Vec<PointerBinding> {
     }
     for i in 0usize..body.expr_count() {
         let op = body.ops_slice()[i].*;
-        continue while not (op matches .let_op or .assign_local or .assign_place
-            or .assign_field or .assign_index or .address_of);
+        continue while not (op
+            matches .let_op
+            or .assign_local
+            or .assign_place
+            or .assign_field
+            or .assign_index
+            or .address_of);
         let id = ExprId.new(i.as(u32)).unwrap();
         let node = BodyExprView<.body = body> { id: id }
         node match {
@@ -3035,8 +3348,10 @@ fn index_bindings(body: *BodyIr) -> Vec<PointerBinding> {
                 }
                 slot.value.* = value;
             },
-            .local_write(.assign { local, ... }) or .local_write(.place { local, ... })
-            or .memory(.store_field { local, ... }) or .memory(.store_index { local, ... }) => {
+            .local_write(.assign { local, ... })
+            or .local_write(.place { local, ... })
+            or .memory(.store_field { local, ... })
+            or .memory(.store_index { local, ... }) => {
                 if local.index() < slots.len() {
                     slots[local.index()].exposed.* = true;
                 }
@@ -3172,6 +3487,8 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
 -- Only join points retain a copy between visits. Build a dispatch chain
 -- per site once to avoid rescanning the cleanup plan at every expression.
 struct FlowTable {
+    sites: Vec<CleanupSite> = Vec<CleanupSite>.new(),
+    projections: Vec<Fact> = Vec<Fact>.new(),
     incoming: Vec<?DependencyGraph> = Vec<?DependencyGraph>.new(),
     degree: Vec<u8> = Vec<u8>.new(),
     first: Vec<?usize> = Vec<?usize>.new(),
@@ -3187,6 +3504,7 @@ impl FlowTable {
             first: Vec<?usize>.with_capacity(count),
             next: Vec<?usize>.with_capacity(sites.len()),
         }
+        table.sites.extend_from_slice(sites);
         for _ in 0usize..count {
             table.incoming.push(null);
             table.degree.push(0u8);
@@ -3259,19 +3577,16 @@ fn cleanup_chain(
     id: ExprId,
     first: ?usize,
     unwind: bool,
-    sites: Slice<CleanupSite>,
-    paths: Slice<u32>,
-    projected_drops: Slice<Fact>,
 ) -> !VerifyErr void {
     var cleanup = first;
     while cleanup is j? do {
-        let site = sites[j].*;
+        let site = table.sites[j].*;
         cleanup = table.next.get(j).unwrap();
         continue while site.runs_on_unwind != unwind;
         state.entry_preserved.* = false;
 
         var projected = false;
-        if projected_drops.get(j) is permission? do {
+        if table.projections.get(j) is permission? do {
             if permission.action == .drop_outcomes {
                 projected = true;
                 ctx.output.resources.record(permission, id, .verified_drop = true)!;
@@ -3308,7 +3623,7 @@ fn cleanup_chain(
             ctx.output.calls,
             site,
             wi,
-            paths,
+            ctx.cleanup_paths.as_slice(),
             .projected = projected,
             .empty_views = ctx.empty_views.*,
         )!;
@@ -3318,12 +3633,13 @@ fn cleanup_chain(
 fn run_region(
     ctx: *Analysis,
     cfg: *Cfg,
-    sites: Slice<CleanupSite>,
     region: Region,
     table: *FlowTable,
     work: *Worklist,
-    .projected_drops: ?*Vec<Fact> = null,
-) -> !VerifyErr void {
+) -> !VerifyErr void
+where
+    requires separated(table.incoming'reach, ctx.fc.*.pool.intern_view()),
+{
     let count = ctx.body.*.expr_count();
     ctx.bounds.* = outcome_cases.Bounds {}
     ctx.output.resources.aliases.reset_active();
@@ -3348,7 +3664,7 @@ fn run_region(
     table.incoming.set(entry, start);
 
     let has_bounds = ctx.bounds.active.*;
-    let has_sites = not sites.is_empty();
+    let has_sites = not table.sites.is_empty();
     if not has_bounds {
         ctx.guard_facts.clear();
     }
@@ -3363,17 +3679,14 @@ fn run_region(
 
             if has_bounds {
                 ctx.bounds.install(ctx.body.*, cfg, id, ctx.output.resources, ctx.guard_facts)!;
-                ctx.instance.append(ctx.fc.*.pool, ctx.body.*, ctx.output.resources.obligations, id, 0usize)!;
+                ctx
+                    .instance
+                    .append(ctx.fc.*.pool, ctx.body.*, ctx.output.resources.obligations, id, 0usize)!;
                 state.entry_preserved = state.entry_preserved and preserves_entry(ctx.body.*, id);
             }
             ctx.step(state.ref, id, cfg)!;
 
             if has_sites {
-                let projections = if projected_drops is facts? do {
-                    facts.as_slice()
-                } else {
-                    Slice<Fact>.empty()
-                }
                 let first = table.first.get(cur).unwrap();
                 if first.is_some() {
                     -- A failed propagation or abandoned effect leaves this
@@ -3381,14 +3694,28 @@ fn run_region(
                     -- each other, never with the successful continuation.
                     var scan = first;
                     while scan is j? do {
-                        if sites[j].runs_on_unwind.* {
+                        if table.sites[j].runs_on_unwind.* {
                             var exiting = state.copy();
-                            cleanup_chain(ctx, table, exiting.ref, id, scan, true, sites, ctx.cleanup_paths.as_slice(), projections)!;
+                            cleanup_chain(
+                                ctx,
+                                table,
+                                exiting.ref,
+                                id,
+                                scan,
+                                true,
+                            )!;
                             break;
                         }
                         scan = table.next.get(j).unwrap();
                     }
-                    cleanup_chain(ctx, table, state.ref, id, first, false, sites, ctx.cleanup_paths.as_slice(), projections)!;
+                    cleanup_chain(
+                        ctx,
+                        table,
+                        state.ref,
+                        id,
+                        first,
+                        false,
+                    )!;
                 }
             }
             if ctx.root.* != id {
@@ -3438,7 +3765,8 @@ impl InstanceBindings {
             if atom.is_global() {
                 return p.rebase(Place { root: .global, ordinal: atom.payload_a }, id);
             }
-            return p while atom.kind != .rigid_param or atom.payload_a != body.owner.*.raw_u32()
+            return p while atom.kind != .rigid_param
+                or atom.payload_a != body.owner.*.raw_u32()
                 or atom.payload_b.as(usize) >= body.env_params_slice().len();
             return p.rebase(Place { root: .env_param, ordinal: atom.payload_b }, id);
         }
@@ -3495,9 +3823,6 @@ fn analyze(
     .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
     .specialize_depth: u32 = 0u32,
 ) -> !VerifyErr MemoryEffects {
-    let bounds = declared(body, .pool = fc.pool, .fc = fc)!;
-    let id = body.owner.*;
-    let requirement = conformance.requirement(fc, id)!;
     -- Every region shares these frozen cleanup coordinates. Snapshot
     -- them once before any analysis can grow the effect tables.
     var frozen_copy = Vec<bool>.with_capacity(copy_locals.len());
@@ -3506,6 +3831,9 @@ fn analyze(
     frozen_paths.extend_from_slice(paths);
     var frozen_drops = Vec<Fact>.with_capacity(projected_drops.len());
     frozen_drops.extend_from_slice(projected_drops);
+    let bounds = declared(body, .pool = fc.pool, .fc = fc)!;
+    let id = body.owner.*;
+    let requirement = conformance.requirement(fc, id)!;
     sig.missing.clear();
 
     let is_interface = if fc.decls.metadata(id).is_some() {
@@ -3551,7 +3879,10 @@ fn analyze(
             let carrier = memory_flow.argument_carrier(fc.pool, envs[i].ty.*)!;
             continue while fc.pool.tag_of(carrier) != RawTermTag.pointer;
             let inner? = TermId.from_raw(fc.pool.data_of(carrier)) else { continue; }
-            if element_origins.open_parameter(fc.pool, inner) or fc.pool.tag_of(inner) == RawTermTag.rigid_type {
+            if
+                element_origins.open_parameter(fc.pool, inner)
+                    or fc.pool.tag_of(inner) == RawTermTag.rigid_type
+            {
                 let env_place = Place { root: .env_param, ordinal: i.as(u32) }
                 let pointee = env_place.pointee(cfg.entry.*)!;
                 resources.obligations.push(Fact { action: .returned, place: pointee });
@@ -3588,6 +3919,7 @@ fn analyze(
                         has_system = true;
                     }
                 }
+                resources.projected_bound = has_trait_effect;
                 let open_trait_effect =
                     has_system and (conformance.has_trait_effect_contract(fc, required)!);
                 if not has_trait_effect and not open_trait_effect {
@@ -3686,7 +4018,7 @@ fn analyze(
         ctx.escaping_exit = false;
         ctx.output.resources.drop_trait = drop_trait;
         let region = cfg.regions[i].*;
-        run_region(ctx.ref, cfg, sites, region, table.ref, work.ref)!;
+        run_region(ctx.ref, cfg, region, table.ref, work.ref)!;
         let literal = region.closure.ok_or(VerifyErr.CfgMalformed)!;
         ctx.output.scoped.save_closure(literal, ctx.output.resources.facts.as_slice(), ctx.output.calls);
         if not callbacks.retains(ctx.output.resources.facts.as_slice(), .allow_result = true) {
@@ -3722,28 +4054,24 @@ fn analyze(
             ctx.scalar_signature = signature;
         }
     }
-    run_region(
-        ctx.ref,
-        cfg,
-        sites,
-        cfg.regions[0usize].*,
-        table.ref,
-        work.ref,
-        .projected_drops = frozen_drops.ref,
-    )!;
+    -- Closure regions have independent drop plans. Install the frozen
+    -- projections only when processing the outer function.
+    table.projections = frozen_drops;
+    run_region(ctx.ref, cfg, cfg.regions[0usize].*, table.ref, work.ref)!;
     if ctx.output.resources.missing_return is issue? do {
         sig.missing.extend_from_slice(ctx.output.resources.missing.as_slice());
 
         return error VerifyErr.UndeclaredReachability(issue);
     }
-    conformance.check_method(
-        fc,
-        id,
-        body.root.*.ok_or(VerifyErr.CfgMalformed)!,
-        ctx.ref.output.resources,
-        .body = body,
-        .sig = sig,
-    )!;
+    conformance
+        .check_method(
+            fc,
+            id,
+            body.root.*.ok_or(VerifyErr.CfgMalformed)!,
+            ctx.ref.output.resources,
+            .body = body,
+            .sig = sig,
+        )!;
     ctx.output
 }
 
@@ -3772,7 +4100,7 @@ impl MemoryEffects {
 fn async_boundary(body: *BodyIr, cfg: *Cfg, id: ExprId) -> !VerifyErr ?ExprId {
     var child = id;
     let words = body.extra_slice();
-    while cfg.parent(child) is parent? do {
+    while cfg.lexical_parent(child) is parent? do {
         let v = BodyExprView<.body = body> { id: parent }
         if v is .effect_op(.handle { handlers, ... }) do {
             var at = handlers.start_usize();

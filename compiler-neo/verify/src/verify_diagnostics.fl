@@ -804,7 +804,8 @@ fn add_dependency(ctx: Context, missing: *String, p: Place) -> bool {
         return false;
     }
     if not missing.is_empty() { missing.push_str(" "); }
-    std.fmt.format_into(missing, "&{}", path.name.as_str());
+    missing.push_str("&");
+    missing.push_str(path.name.as_str());
     true
 }
 
@@ -832,7 +833,8 @@ fn reach(ctx: Context, issue: MemoryIssue, d: *CompilerDiag) {
                     break;
                 }
                 if i > 0usize { declared.push_str(" "); }
-                std.fmt.format_into(declared.ref, "&{}", path.name.as_str());
+                declared.push_str("&");
+                declared.push_str(path.name.as_str());
             }
         }
         if not declared.is_empty() {

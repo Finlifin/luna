@@ -28,10 +28,18 @@ fn read(r: Record<u32>) -> u32 {
 }
 
 pub fn main() -> i32 {
-    if Type.size_of(?Slot<u32>) != 4usize { return 1; }
-    if Type.size_of(Record<u32>) != 8usize { return 2; }
-    if Type.size_of(?Slot<u64>) != 16usize { return 3; }
-    if Type.size_of(??Slot<u32>) != 8usize { return 4; }
+    if Type.size_of(?Slot<u32>) != 4usize {
+        return 1;
+    }
+    if Type.size_of(Record<u32>) != 8usize {
+        return 2;
+    }
+    if Type.size_of(?Slot<u64>) != 16usize {
+        return 3;
+    }
+    if Type.size_of(??Slot<u32>) != 8usize {
+        return 4;
+    }
     let a = read(Record<u32> { slot: null, other: 8u32 });
     let b = read(Record<u32> { slot: Slot<u32> { value: 29u32 }, other: 3u32 });
     (a + b).as(i32)

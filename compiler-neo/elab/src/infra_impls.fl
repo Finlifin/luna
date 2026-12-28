@@ -1,3 +1,4 @@
+use input.NameColumn;
 {-
     Translate trait syntax into the common frozen candidate index. The
     overlay is the sole selector. Constraint facts are local to a trial.
@@ -12,7 +13,7 @@ use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef, data_is_term}
 use luna_resolution.structural_precision;
 use sigs.{Binder, reference}
 use std.prelude.*;
-use unit_elab.{ElabErr, fcu_elab_outcomes}
+use unit_elab.{ElabErr, fcu_elab_outcomes, fcu_elab_view}
 
 -- Resolve just the declaration when checking which bounds could
 -- introduce a member. Actual arguments may themselves project that name.
@@ -27,23 +28,31 @@ fn trait_target(fc: *Fcu, input: UnitInput, id: HirNodeId) -> !ElabErr Tuple<Dec
     (decl, call)
 }
 
-fn trait_head(b: *Binder, id: HirNodeId, args: *Vec<TermId>, .subject: ?TermId = null) -> !ElabErr DeclId {
-    let input = b.input.*;
-    let (decl, call) = trait_target(b.fc.*, input, id)!;
+fn trait_head(b: *Binder, id: HirNodeId, args: *Vec<TermId>, .subject: ?TermId = null) -> !ElabErr DeclId
+where
+    requires separated(args, unit_elab.fcu_elab_view(b.fc.*)),
+{
+    let (decl, actuals) = trait_arguments(b, id, subject)!;
+    args.append(actuals.ref);
+    decl
+}
+
+fn trait_arguments(b: *Binder, id: HirNodeId, subject: ?TermId) -> !ElabErr Tuple<DeclId, Vec<TermId>> {
+    var args = Vec<TermId>.new();
+    let (decl, call) = trait_target(b.fc.*, b.input.*, id)!;
     var positional = Vec<TermId>.new();
     var names = Vec<SymId>.new();
     var named = Vec<TermId>.new();
 
     if call {
-        b.actuals(id, positional.ref, names.ref, named.ref)!;
+        let _ = b.actuals(id, positional.ref, names.ref, named.ref)!;
     }
 
     -- The formal list belongs to the declaration, independent of the
     -- source argument order. Resolve defaults in its lexical scope.
-    if input.for_decl(decl) is scope? do {
-        var binder = b.nested(decl)!;
-
+    if b.input.*.for_decl(decl) is scope? do {
         let owner = scope.owner(decl).unwrap();
+        var binder = b.nested(decl)!;
         return error ElabErr.InvalidType while not (owner.item_tag matches .trait_def or .deriver_def);
         var values = Vec<TypeRef>.new();
         var subst = Vec<TypeRef>.new();
@@ -66,7 +75,7 @@ fn trait_head(b: *Binder, id: HirNodeId, args: *Vec<TermId>, .subject: ?TermId =
         return error ElabErr.InvalidCall while not names.is_empty();
         args.extend_from_slice(positional.as_slice());
     }
-    decl
+    (decl, args)
 }
 
 fn trait_requirements(
@@ -74,7 +83,7 @@ fn trait_requirements(
     x: TermId,
     request: HirNodeId,
     obligations: *Vec<ImplRequirement>,
-) -> !ElabErr void {
+) -> !ElabErr void where requires separated(obligations, unit_elab.fcu_elab_view(b.fc.*)) {
     let fc = b.fc.*;
     let bounds = infra_contracts.conjuncts<fc>(b.input.*, request, .join = "+")!;
     for i in 0usize..bounds.len() {
@@ -103,7 +112,8 @@ fn predicate_call(
     obligations: *Vec<ImplRequirement>,
     depth: u32,
     negated: bool,
-) -> !ElabErr void {
+    budget: usize,
+) -> !ElabErr void where requires separated(obligations, fcu_elab_view(b.fc.*)) {
     let input = b.input.*;
     let head = b.child(id, 0usize)!;
     let .expr(expr) = input.hir.element(head).unwrap() else { return error ElabErr.InvalidCall; }
@@ -114,13 +124,16 @@ fn predicate_call(
     }
 
     return error ElabErr.Unsupported while not (kind
-        matches .path or .resolved_def or .projection or .nf_call);
-    let pool = b.fc.*.pool;
+        matches .path
+        or .resolved_def
+        or .projection
+        or .nf_call);
     let call = b.recipe(id, false, .deferred = true)!;
-    return error ElabErr.Unsupported while pool.tag_of(call) != RawTermTag.comptime_call;
-    return error ElabErr.TypeMismatch while pool.extra_word(call, 1usize) != TermId.ty_bool.raw_u32();
+    return error ElabErr.Unsupported while b.fc.*.pool.tag_of(call) != RawTermTag.comptime_call;
+    return error ElabErr.TypeMismatch while b.fc.*.pool.extra_word(call, 1usize)
+        != TermId.ty_bool.raw_u32();
 
-    let decl = DeclId.new(pool.extra_word(call, 0usize).unwrap()).ok_or(ElabErr.InvalidCall)!;
+    let decl = DeclId.new(b.fc.*.pool.extra_word(call, 0usize).unwrap()).ok_or(ElabErr.InvalidCall)!;
     var callee = b.nested(decl)!;
     return error ElabErr.Unsupported while callee.owner.item_tag != .fn_def
         or not callee.owner.modifiers.is_comptime
@@ -129,31 +142,47 @@ fn predicate_call(
     var args = Vec<TypeRef>.new();
     var reducible = true;
 
-    for i in 4usize..pool.extra_slice(call).len_usize() {
-        let term = TermId.from_raw(pool.extra_word(call, i).unwrap()).ok_or(ElabErr.InvalidCall)!;
-        return error ElabErr.InvalidType while pool.sort(term) == .runtime_val;
-        if pool.tag_of(term) == RawTermTag.comptime_call {
+    for i in 4usize..b.fc.*.pool.extra_slice(call).len_usize() {
+        let term = TermId.from_raw(b.fc.*.pool.extra_word(call, i).unwrap()).ok_or(ElabErr.InvalidCall)!;
+        return error ElabErr.InvalidType while b.fc.*.pool.sort(term) == .runtime_val;
+        if b.fc.*.pool.tag_of(term) == RawTermTag.comptime_call {
             reducible = false;
         }
         args.push(TypeRef.pure_core(term));
     }
 
     if reducible {
-        let n = pool.extra_word(call, 2usize).unwrap().as(usize);
-        let mark = obligations.len();
+        let n = b.fc.*.pool.extra_word(call, 2usize).unwrap().as(usize);
+        -- Keep a candidate's relative branch lengths local until the
+        -- whole predicate is accepted. Charge it to the parent's budget.
+        let remaining = budget - obligations.len();
+        var nested = Vec<ImplRequirement>.new();
         let saved_failure: ?sigs.TypeFailure = if b.failure.* is slot? do { slot.* } else { null }
-        let reduced: !ElabErr void = pure_expression(callee.ref, args.as_slice(), n) match {
+        let reduced: !ElabErr void = pure_expression(
+            callee.ref,
+            argument_sorts(b.fc.*.pool, args.as_slice()),
+            n,
+        ) match {
             body! => {
                 callee.alias_args = args.as_slice();
-                requirements(callee.ref, body, obligations, .depth = depth + 1u32, .negated = negated)
+                requirements(
+                    callee.ref,
+                    body,
+                    nested.ref,
+                    .depth = depth + 1u32,
+                    .negated = negated,
+                    .budget = remaining,
+                )
             },
             error err => error err,
         }
         reduced match {
-            _! => return,
+            _! => {
+                obligations.append(nested.ref);
+                return;
+            },
             error ElabErr.BudgetExhausted => return error ElabErr.BudgetExhausted,
             error _ => {
-                obligations.truncate(mark);
                 if b.failure.* is slot? do {
                     slot.* = saved_failure;
                 }
@@ -164,10 +193,20 @@ fn predicate_call(
     obligations.push(.equal(call, if negated { TermId.val_false } else { TermId.val_true }));
 }
 
+fn argument_sorts(pool: *luna_pool.SemanticPool, args: Slice<TypeRef>) -> Vec<bool> {
+    -- Resolving the formals may grow the scopes that supplied the
+    -- arguments. Only their sorts participate in this shape check.
+    var type_args = Vec<bool>.new();
+    for i in 0usize..args.len() {
+        type_args.push(pool.sort(args.get(i).unwrap().core) == .ty);
+    }
+    type_args
+}
+
 -- Predicates and type-valued associated functions use the same
 -- restricted symbolic reduction. Never unfold a normal-form head,
 -- execute arbitrary statements or silently drop a precondition.
-fn pure_expression(callee: *Binder, args: Slice<TypeRef>, n: usize) -> !ElabErr HirNodeId {
+fn pure_expression(callee: *Binder, type_args: Vec<bool>, n: usize) -> !ElabErr HirNodeId {
     let pool = callee.fc.*.pool;
     let owner = callee.owner.*;
     return error ElabErr.Unsupported while owner.item_tag != .fn_def
@@ -193,8 +232,9 @@ fn pure_expression(callee: *Binder, args: Slice<TypeRef>, n: usize) -> !ElabErr 
     var where_at = 0usize;
     var pos = n;
     for i in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
-        let edge = hir.child(owner.node, i).unwrap();
-        let node = hir.node(edge).unwrap();
+        let input = callee.input.hir.*;
+        let edge = input.child(owner.node, i).unwrap();
+        let node = input.node(edge).unwrap();
         let at = node.element match {
             .clause(.clause_parameter) => {
                 return error ElabErr.Unsupported while has(node.flags, 1024u16) or has(node.flags, 1u16);
@@ -211,19 +251,23 @@ fn pure_expression(callee: *Binder, args: Slice<TypeRef>, n: usize) -> !ElabErr 
             _ => continue,
         }
 
-        let actual = args.get(at).ok_or(ElabErr.InvalidCall)!;
+        let is_type = type_args.get(at).ok_or(ElabErr.InvalidCall)!;
         let sort = callee.domain_sort(edge, node);
-        return error ElabErr.TypeMismatch while sort == 0u32 != (pool.sort(actual.core) == .ty);
+        return error ElabErr.TypeMismatch while sort == 0u32 != is_type;
     }
 
-    return error ElabErr.InvalidCall while where_at != n or pos != args.len();
+    return error ElabErr.InvalidCall while where_at != n or pos != type_args.len();
     body
 }
 
 -- An associated expression can supply an ordinary pure lambda. Its
 -- parameters introduce a new frame. Resolve a single tail expression
 -- symbolically before substituting the family arguments under that frame.
-fn lambda_result(b: *Binder, captures: Slice<TypeRef>, args: Slice<TypeRef>) -> ?TermId {
+fn lambda_result(b: *Binder, inputs: Vec<TypeRef>, capture_count: usize) -> ?TypeRef {
+    -- The associated declaration owns one argument row. It spans both
+    -- binders and must remain stable across recursive type resolution.
+    let values = inputs;
+    let args = values.as_slice().slice(capture_count, values.len()).unwrap();
     let file = b.input.*;
     let h = file.hir;
     let annotation = b.expression(b.owner.node.*, 0usize)?;
@@ -244,38 +288,40 @@ fn lambda_result(b: *Binder, captures: Slice<TypeRef>, args: Slice<TypeRef>) -> 
         b.frames.* += 1u32;
     }
     for i in 0usize..args.len() {
-        let param = h.child(closure, i)?;
-        let p = h.node(param)?;
+        let param = b.input.*.hir.child(closure, i)?;
+        let p = b.input.*.hir.node(param)?;
         return null while not (p.element matches .clause(.parameter));
         let sort = if pool.sort(args[i].core.*) == .ty { 0u32 } else { 1u32 }
         b
             .params
             .push(sigs.CallableParam { name: p.name?, frame: b.frames.*, index: i.as(u32), sort: sort });
     }
-    var tail = h.child(closure, n - 1usize)?;
-    let .expr(body) = h.element(tail)? else { return null; }
-    if h.expr_tag(body) == .block_expr {
-        let block = h.node(tail)?;
+    var tail = b.input.*.hir.child(closure, n - 1usize)?;
+    let .expr(body) = b.input.*.hir.element(tail)? else { return null; }
+    if b.input.*.hir.expr_tag(body) == .block_expr {
+        let block = b.input.*.hir.node(tail)?;
         return null while block.children.len() != 1u32 or block.flags != 0u16;
-        tail = h.child(tail, 0usize)?;
+        tail = b.input.*.hir.child(tail, 0usize)?;
     }
 
     -- Resolve the type expression symbolically. Nested calls must stay
     -- as recipes and NF applications retain their original heads.
     b.invocations.* = null;
     let raw = b.resolve(tail).ok()?;
+    let pool = b.fc.*.pool;
     return null while pool.sort(raw) != .ty;
-    return pool.subst_term(raw, args).core while captures.is_empty();
+    return pool.subst_term(raw, args) while capture_count == 0usize;
 
     -- Eliminate the lambda binder first. Keep its arguments outside
     -- the impl binder so a caller's S cannot alias a captured T.
     var lifted = Vec<TypeRef>.new();
     for i in 0usize..args.len() {
         let t = pool.try_lift_under_binders(args[i].core.*, 1u32).ok()?;
-        lifted.push(TypeRef.pure_core(t));
+        lifted.push(TypeRef.with_env(t, args[i].env.*));
     }
     let body_type = pool.subst_term(raw, lifted.as_slice());
-    pool.subst_term(body_type.core, captures).core
+    let captures = values.as_slice().slice(0usize, capture_count).unwrap();
+    pool.try_instantiate(body_type, captures).ok()?
 }
 
 -- Resolve the implementing function declaration and sole family argument
@@ -295,12 +341,14 @@ fn family_callee(b: *Binder, call: TermId) -> !ElabErr ?Tuple<DeclId, TermId> {
         md.name
     }
     let source? = b.self_projection(name)! else { return null; }
+    let pool = b.fc.*.pool;
     return null while pool.tag_of(source) != RawTermTag.associated_value;
     for i in 0usize..pool.extra_slice(source).len_usize() {
         let j = if i < 4usize { i } else { i + 1usize }
         return null while pool.extra_word(source, i) != pool.extra_word(call, j);
     }
     let value? = implementation_value(b, name)! else { return null; }
+    let pool = b.fc.*.pool;
     let tag = pool.tag_of(value);
     return null while tag != RawTermTag.val_fn and tag != RawTermTag.val_fn_nullary;
     return null while tag == RawTermTag.val_fn and pool.extra_slice(value).len_usize() != 2usize;
@@ -336,6 +384,7 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
     let pool = fc.pool;
     let member = DeclId.new(pool.extra_word(call, 1usize).unwrap()).ok_or(ElabErr.InvalidType)!;
     let local_file = b.input.*.for_decl(member);
+    let local = local_file.is_some();
     let name = if local_file is file? do {
         file.owner(member).ok_or(ElabErr.InvalidDeclaration)!.name
     } else {
@@ -345,6 +394,7 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
         md.name
     }
     let source? = b.self_projection(name)! else { return null; }
+    let pool = b.fc.*.pool;
     return null while pool.tag_of(source) != RawTermTag.associated_value;
 
     -- The family arguments are appended after a separate arity field.
@@ -354,7 +404,7 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
         return null while pool.extra_word(source, i) != pool.extra_word(call, j);
     }
 
-    if local_file.is_some() {
+    if local {
         var signature = b.nested(member)!;
         let annotation = signature.expression(signature.owner.node, 0usize).ok_or(ElabErr.InvalidType)!;
         let .expr(kind) = signature.input.hir.element(annotation).unwrap() else { return null; }
@@ -369,6 +419,7 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
     }
 
     let value? = implementation_value(b, name)! else { return null; }
+    let pool = b.fc.*.pool;
     let tag = pool.tag_of(value);
     return null while tag != RawTermTag.val_fn and tag != RawTermTag.val_fn_nullary;
 
@@ -401,18 +452,15 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
     return null while not (callee.owner.item_tag matches .fn_def or .assoc_decl);
 
     if callee.owner.item_tag == .assoc_decl {
-        let values = args.as_slice();
-        return lambda_result(
-            callee.ref,
-            values.slice(0usize, n).unwrap(),
-            values.slice(n, values.len()).unwrap(),
-        );
+        let value? = lambda_result(callee.ref, args, n) else { return null; }
+        return null while value.has_runtime_env();
+        return value.core;
     }
     let is_pure_comptime_fn =
         callee.owner.item_tag == .fn_def
             and callee.owner.modifiers.is_pure
             and callee.owner.modifiers.is_comptime;
-    let body = pure_expression(callee.ref, args.as_slice(), n)! {
+    let body = pure_expression(callee.ref, argument_sorts(pool, args.as_slice()), n)! {
         .Unsupported => {
             return pure_family_call(pool, decl, n, args.as_slice()) while is_pure_comptime_fn;
             return null;
@@ -442,8 +490,9 @@ fn requirements(
     obligations: *Vec<ImplRequirement>,
     .depth: u32 = 0u32,
     .negated: bool = false,
-) -> !ElabErr void {
-    return error ElabErr.BudgetExhausted while depth >= 256u32 or obligations.len() >= 65536usize;
+    .budget: usize = 65536usize,
+) -> !ElabErr void where requires separated(obligations, fcu_elab_view(b.fc.*)) {
+    return error ElabErr.BudgetExhausted while depth >= 256u32 or obligations.len() >= budget;
     let fc = b.fc.*;
     let input = b.input.*;
     let .expr(expr) = input.hir.element(id).unwrap() else { return error ElabErr.InvalidType; }
@@ -464,16 +513,17 @@ fn requirements(
             obligations,
             .depth = depth + 1u32,
             .negated = not negated,
+            .budget = budget,
         );
     }
 
     if tag == .call {
         let head = b.child(id, 0usize)!;
         let .test_type(axis)? = type_members.resolve(b, head)! else {
-            return predicate_call(b, id, obligations, depth, negated);
+            return predicate_call(b, id, obligations, depth, negated, budget);
         }
 
-        return error ElabErr.InvalidCall while input.hir.node(id).unwrap().children.len() != 2u32;
+        return error ElabErr.InvalidCall while b.input.hir.*.node(id).unwrap().children.len() != 2u32;
         let x = b.resolve(b.child(id, 1usize)!)!;
         return error ElabErr.InvalidType while fc.pool.sort(x) != .ty;
         obligations.push(.test_type(x, axis + negated.select(0x80000000u32, 0u32)));
@@ -492,9 +542,9 @@ fn requirements(
             obligations.push(.either(0u32, 0u32));
         }
 
-        requirements(b, left, obligations, .depth = depth + 1u32, .negated = negated)!;
+        requirements(b, left, obligations, .depth = depth + 1u32, .negated = negated, .budget = budget)!;
         let mid = obligations.len();
-        requirements(b, right, obligations, .depth = depth + 1u32, .negated = negated)!;
+        requirements(b, right, obligations, .depth = depth + 1u32, .negated = negated, .budget = budget)!;
 
         if either {
             let n = obligations.len();
@@ -505,23 +555,14 @@ fn requirements(
         return;
     }
     return error ElabErr.Unsupported while op != "==" and op != "!=" and (op != ":-" or negated);
+    let trait_bound = op == ":-";
+    let equal = (op == "==") != negated;
     let x = b.resolve(left)!;
-    op match {
-        "==" or "!=" => {
-            let y = b.resolve(right)!;
-            obligations
-                .push(
-                    if op == "==" != negated {
-                        ImplRequirement.equal(x, y)
-                    } else {
-                        ImplRequirement.unequal(x, y)
-                    },
-                );
-        },
-
-        ":-" => trait_requirements(b, x, right, obligations)!,
-        _ => return error ElabErr.Unsupported,
+    if trait_bound {
+        return trait_requirements(b, x, right, obligations);
     }
+    let y = b.resolve(right)!;
+    obligations.push(if equal { ImplRequirement.equal(x, y) } else { ImplRequirement.unequal(x, y) });
 }
 
 -- A function declaration used as a value keeps its declaration identity
@@ -609,7 +650,7 @@ fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId, .publish: bool = 
     let expected = nested.resolve(annotation)!;
     let sig = sigs.function_core(fc, expected).ok_or(ElabErr.InvalidType)!;
     let arity = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
-    let count = h.node(body).unwrap().children.len_usize();
+    let count = b.input.hir.*.node(body).unwrap().children.len_usize();
     return error ElabErr.TypeMismatch while count < arity + 1usize or count > arity + 2usize;
     if arity > 0usize {
         nested.frames += 1u32;
@@ -617,7 +658,7 @@ fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId, .publish: bool = 
 
     for i in 0usize..arity {
         let child = nested.child(body, i)!;
-        let param = h.node(child).unwrap();
+        let param = b.input.hir.*.node(child).unwrap();
         return error ElabErr.TypeMismatch while not (param.element matches .clause(.parameter));
 
         let ty = TermId.from_raw(fc.pool.extra_word(sig, i + 2usize).unwrap()).unwrap();
@@ -641,15 +682,16 @@ fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId, .publish: bool = 
     -- `associated_type_call` without re-reading HIR or mutating `DenseDeclTable`
     -- on lazy read paths.
     if publish and fc.pool.extra_word(sig, 0usize) == TermId.ty_type.raw_u32() {
-        if h.child(body, count - 1usize) is body_node? do {
+        let file = b.input.hir.*;
+        if file.child(body, count - 1usize) is body_node? do {
             var tail = body_node;
             var ok = true;
-            if h.element(tail) is elem? do {
+            if file.element(tail) is elem? do {
                 if elem is .expr(body_expr) do {
-                    if h.expr_tag(body_expr) == .block_expr {
-                        let block = h.node(tail).unwrap();
+                    if file.expr_tag(body_expr) == .block_expr {
+                        let block = file.node(tail).unwrap();
                         if block.children.len() == 1u32 and block.flags == 0u16 {
-                            tail = h.child(tail, 0usize).unwrap();
+                            tail = file.child(tail, 0usize).unwrap();
                         } else {
                             ok = false;
                         }
@@ -675,8 +717,8 @@ fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId, .publish: bool = 
 
     var captures = Vec<TermId>.new();
     let owner = b.owner.node.*;
-    for i in 0usize..h.node(owner).unwrap().children.len_usize() {
-        let clause = h.node(b.child(owner, i)!).unwrap();
+    for i in 0usize..b.input.hir.*.node(owner).unwrap().children.len_usize() {
+        let clause = b.input.hir.*.node(b.child(owner, i)!).unwrap();
         continue while not (clause.element matches .clause(.clause_parameter));
 
         -- Quote parameters live in the receiver runtime substitution. They
@@ -741,11 +783,30 @@ fn associated_slots(
     subject: TermId,
     args: Slice<TermId>,
     out: *Vec<TermId>,
-    pending: ?*Vec<infra_methods.SignatureObligation>,
     .publish: bool = false,
-) -> !ElabErr usize {
+) -> !ElabErr usize
+where
+    requires separated(out, unit_elab.fcu_elab_view(b.fc.*)),
+{
     var owned_args = Vec<TermId>.new();
     owned_args.extend_from_slice(args);
+    if publish and b.obligations.*.is_none() {
+        if b.input.*.for_decl(iface) is source? do {
+            infra_headers.members(b.fc.*, source, iface)!;
+        }
+        return collect_slots(b, iface, subject, owned_args, out, publish);
+    }
+    collect_slots(b, iface, subject, owned_args, out, publish)
+}
+
+fn collect_slots(
+    b: *Binder,
+    iface: DeclId,
+    subject: TermId,
+    owned_args: Vec<TermId>,
+    out: *Vec<TermId>,
+    publish: bool,
+) -> !ElabErr usize where requires separated(out, unit_elab.fcu_elab_view(b.fc.*)) {
     let fc = b.fc.*;
     var filled = 0usize;
     var skipped = Vec<DeclId>.new();
@@ -780,11 +841,8 @@ fn associated_slots(
 
         return filled;
     }
-    if publish and pending.is_none() {
-        infra_headers.members(fc, file, iface)!;
-    }
-    var scope = b.nested(iface)!;
-    scope.trait_subject = subject;
+    let parent = file.owner(iface).unwrap();
+    let count = file.hir.node(parent.node).unwrap().children.len_usize();
 
     var actuals = Vec<TypeRef>.new();
     for i in 0usize..owned_args.len() {
@@ -793,15 +851,15 @@ fn associated_slots(
         actuals.push(TypeRef.pure_core(term));
     }
 
-    scope.alias_args = actuals.as_slice();
-    let parent = file.owner(iface).unwrap();
-    let hir = file.hir;
-
-    for i in 0usize..hir.node(parent.node).unwrap().children.len_usize() {
+    for i in 0usize..count {
+        var scope = b.nested(iface)!;
+        scope.trait_subject = subject;
+        scope.alias_args = actuals.as_slice();
+        let hir = scope.input.hir;
         let node = hir.child(parent.node, i).unwrap();
         let .item(item) = hir.element(node).unwrap() else { continue; }
         let declaration = hir.owner(item).unwrap();
-        let member = file.decl(item.index()).unwrap();
+        let member = scope.input.decl(item.index()).unwrap();
         var child = scope.nested(member)!;
         let phase = parent.modifiers.is_comptime or infra_attrs.read(child.ref)!.phase;
 
@@ -844,13 +902,16 @@ fn associated_slots(
 
                 return error ElabErr.InvalidDeclaration;
             }
-            out.push(associated_value(scope.ref, member, body, .publish = publish)!);
+            var fallback = b.nested(iface)!;
+            fallback.trait_subject = subject;
+            fallback.alias_args = actuals.as_slice();
+            out.push(associated_value(fallback.ref, member, body, .publish = publish)!);
         }
     }
 
     for i in 0usize..methods.len() {
         let pair = methods.get(i).unwrap();
-        if pending is queue? do {
+        if b.obligations.* is queue? do {
             queue.push(infra_methods.SignatureObligation { owner: b.decl.*, goal: .method(pair) });
         } else {
             infra_methods.check(b, iface, subject, actuals.as_slice(), out.as_slice(), pair, null)!;
@@ -910,8 +971,7 @@ fn is_builtin_target_type(b: *Binder, subject: TermId) -> bool {
         return ingest.trusted(b.input.*, src.pkg);
     }
     if fc.upstream(head) is img? do {
-        return b.input.*.sysroot_count != 0usize
-            and img.image_idx.*.as(usize) < b.input.*.sysroot_count;
+        return b.input.*.sysroot_count != 0usize and img.image_idx.*.as(usize) < b.input.*.sysroot_count;
     }
     false
 }
@@ -937,7 +997,11 @@ fn local_identity(b: *Binder, ty: TermId, binders: u32, depth: u32, budget: *u32
         return null;
     }
     return false while tag
-        matches .rigid_type or .rigid_value or .comptime_call or .associated_type or .associated_type_call;
+        matches .rigid_type
+        or .rigid_value
+        or .comptime_call
+        or .associated_type
+        or .associated_type_call;
     if luna_resolution.nominal_head(b.fc.*, ty) is head? do {
         return true while local_at_mount(b, head);
     }
@@ -1040,12 +1104,9 @@ fn is_structural_marker_trait(input: UnitInput, trait_id: DeclId) -> bool where 
 fn entry_for(
     b: *Binder,
     builder: *ImplIndexBuilder,
-    .pending: ?*Vec<infra_methods.SignatureObligation> = null,
-    .args_out: ?*Vec<TermId> = null,
     .publish: bool = false,
 ) -> !ElabErr ImplEntry {
     let row = b.owner.*;
-    let hir = b.input.hir.*;
     let inherent = row.item_tag == .impl_def;
     let negative = row.modifiers.is_negative;
     return error ElabErr.InvalidDeclaration while negative
@@ -1073,7 +1134,7 @@ fn entry_for(
         if fc.decls.source(trait_id) is iface? do {
             if iface.owner.modifiers.is_unsafe {
                 let structural =
-                    has_structural_marker_guard(hir, row.node)
+                    has_structural_marker_guard(b.input.hir.*, row.node)
                         and is_structural_marker_trait<fc>(b.input.*, trait_id);
                 return error ElabErr.InvalidDeclaration while not structural;
             }
@@ -1085,9 +1146,9 @@ fn entry_for(
     var types = Vec<TermId>.new();
     var obligations = Vec<ImplRequirement>.new();
 
-    for i in 0usize..hir.node(row.node).unwrap().children.len_usize() {
+    for i in 0usize..b.input.hir.*.node(row.node).unwrap().children.len_usize() {
         let id = b.child(row.node, i)!;
-        let node = hir.node(id).unwrap();
+        let node = b.input.hir.*.node(id).unwrap();
         node.element match {
             .clause(.clause_parameter) => {
                 if has(node.flags, 1024u16) {
@@ -1101,7 +1162,7 @@ fn entry_for(
             },
 
             .clause(.derivation_guard) => {
-                let queue = pending.ok_or(ElabErr.UnresolvedMandatoryObligation)!;
+                let queue = b.obligations.*.ok_or(ElabErr.UnresolvedMandatoryObligation)!;
                 queue.push(infra_methods.SignatureObligation { owner: b.decl.*, goal: .derivation(id) });
             },
 
@@ -1113,7 +1174,7 @@ fn entry_for(
 
             .item(item) => {
                 return error ElabErr.InvalidDeclaration while negative;
-                let nested = hir.owner(item).unwrap();
+                let nested = b.input.hir.*.owner(item).unwrap();
                 continue while nested.item_tag != .typealias_def and nested.item_tag != .assoc_decl;
 
                 if not inherent {
@@ -1137,7 +1198,6 @@ fn entry_for(
             subject,
             arguments.as_slice(),
             types.ref,
-            pending,
             .publish = publish,
         )! {
             err => {
@@ -1153,11 +1213,9 @@ fn entry_for(
 
         return error ElabErr.InvalidDeclaration while consumed != supplied;
     }
-    let depth = structural_precision(b.fc.*.pool, subject, .arguments = arguments.as_slice())
-        .ok_or(ElabErr.InvalidType)!;
-    if args_out is out? do {
-        out.extend_from_slice(arguments.as_slice());
-    }
+    let depth =
+        structural_precision(b.fc.*.pool, subject, .arguments = arguments.as_slice())
+            .ok_or(ElabErr.InvalidType)!;
     ImplEntry {
         impl_decl: b.decl.*,
         trait_decl: trait_id,
@@ -1174,9 +1232,15 @@ fn entry_for(
     }
 }
 
-struct CoherenceHead {
-    entry: ImplEntry,
-    args: Vec<TermId>,
+-- No inverse evaluator is available for open values or projections.
+-- Their distinct syntax is not proof that they can never coincide.
+fn may_reduce(tag: RawTermTag) -> bool {
+    tag
+        matches .associated_type
+        or .associated_type_call
+        or .associated_value
+        or .comptime_call
+        or .val_list_concat
 }
 
 struct SidedTerm {
@@ -1201,6 +1265,7 @@ struct HeadUnifier {
     subst_a: Vec<?SidedTerm>,
     subst_b: Vec<?SidedTerm>,
     frozen: bool = false,
+    exhausted: bool = false,
 }
 
 impl HeadUnifier {
@@ -1214,6 +1279,20 @@ impl HeadUnifier {
             sb.push(null);
         }
         Self { pool: pool, params_a: params_a, params_b: params_b, subst_a: sa, subst_b: sb }
+    }
+
+    fn fork(*self) -> Self {
+        var a = Vec<?SidedTerm>.new();
+        var b = Vec<?SidedTerm>.new();
+        a.extend_from_slice(self.subst_a.as_slice());
+        b.extend_from_slice(self.subst_b.as_slice());
+        Self {
+            pool: self.pool.*,
+            params_a: self.params_a.*,
+            params_b: self.params_b.*,
+            subst_a: a,
+            subst_b: b,
+        }
     }
 
     fn var_of(*self, st: SidedTerm) -> ?usize {
@@ -1246,16 +1325,22 @@ impl HeadUnifier {
 
     fn deref(*self, start: SidedTerm) -> SidedTerm {
         var cur = start;
-        for _ in 0usize..64usize {
+        -- Acyclic substitution chains are bounded by the number of
+        -- variables, not an arbitrary constant.
+        for _ in 0usize..self.subst_a.len() + self.subst_b.len() + 1usize {
             let idx? = self.var_of(cur) else { return cur; }
             let next? = self.lookup(cur.side, idx) else { return cur; }
             cur = next;
         }
+        self.exhausted.* = true;
         cur
     }
 
     fn occurs(*self, side: u8, idx: usize, target: SidedTerm, depth: u32) -> bool {
-        return true while depth >= 64u32;
+        if depth >= 64u32 {
+            self.exhausted.* = true;
+            return true;
+        }
         let cur = self.deref(target);
         if self.var_of(cur) is cur_idx? do {
             return cur.side == side and cur_idx == idx;
@@ -1266,7 +1351,12 @@ impl HeadUnifier {
         if data_is_term(tag) {
             if TermId.from_raw(pool.data_of(cur.term)) is child? do {
                 return true while self
-                    .occurs(side, idx, SidedTerm { term: child, side: cur.side, binders: inner }, depth + 1u32);
+                    .occurs(
+                        side,
+                        idx,
+                        SidedTerm { term: child, side: cur.side, binders: inner },
+                        depth + 1u32,
+                    );
             }
         }
         let count = pool.extra_slice(cur.term).len_usize();
@@ -1274,17 +1364,27 @@ impl HeadUnifier {
             continue while not pool.extra_is_term(cur.term, j);
             if TermId.from_raw(pool.extra_word(cur.term, j).unwrap()) is child? do {
                 return true while self
-                    .occurs(side, idx, SidedTerm { term: child, side: cur.side, binders: inner }, depth + 1u32);
+                    .occurs(
+                        side,
+                        idx,
+                        SidedTerm { term: child, side: cur.side, binders: inner },
+                        depth + 1u32,
+                    );
             }
         }
         false
     }
 
     fn unify(*self, lhs: SidedTerm, rhs: SidedTerm, depth: u32) -> bool {
-        return false while depth >= 64u32;
+        if depth >= 64u32 {
+            self.exhausted.* = true;
+            return false;
+        }
         let a = self.deref(lhs);
         let b = self.deref(rhs);
         return false while self.pool.*.sort(a.term) != self.pool.*.sort(b.term);
+        return true while not self.frozen.*
+            and (may_reduce(self.pool.*.tag_of(a.term)) or may_reduce(self.pool.*.tag_of(b.term)));
         if self.var_of(a) is ia? do {
             if self.var_of(b) is ib? do {
                 return true while a.side == b.side and ia == ib;
@@ -1336,6 +1436,144 @@ impl HeadUnifier {
     }
 }
 
+-- Local headers use the builder's unfinished slabs. Mounted headers
+-- carry their relocated source lane and must never index those slabs.
+fn coherence_term(fc: *Fcu, builder: *ImplIndexBuilder, e: ImplEntry, index: usize) -> !ElabErr TermId {
+    if e.lane == 0u32 {
+        return builder.term(index).ok_or(ElabErr.InvalidDeclaration);
+    }
+    fc.impl_term(e.lane, index)! {
+        _ => return error ElabErr.InvalidDeclaration,
+    }
+}
+
+struct Guard {
+    clause: ImplRequirement,
+    side: u8,
+}
+
+derive Clone, Copy for Guard;
+
+fn push_guards(
+    fc: *Fcu,
+    builder: *ImplIndexBuilder,
+    e: ImplEntry,
+    side: u8,
+    guards: *Vec<Guard>,
+) -> !ElabErr void {
+    for i in e.constraints.start_usize()..e.constraints.end_usize() {
+        let clause = if e.lane == 0u32 {
+            builder.requirement(i).ok_or(ElabErr.InvalidDeclaration)!
+        } else {
+            fc.impl_requirement(e.lane, i)! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+        }
+        guards.push(Guard { clause: clause, side: side });
+    }
+}
+
+-- Intersect a conjunction in two passes. First solve all identities in
+-- the same two binder spaces as the heads. Then freeze the substitution
+-- and disprove inequalities and type tests without adding new bindings.
+-- In particular T != u32 is compatible with an unconstrained variable,
+-- whereas T == u32, T != u32 is impossible in either clause order.
+fn contradictory(fc: *Fcu, u: *HeadUnifier, guards: *Vec<Guard>) -> bool {
+    for i in 0usize..guards.len() {
+        let guard = guards.get(i).unwrap();
+        let .equal(a, b) = guard.clause else { continue; }
+        return true while not u
+            .unify(
+                SidedTerm { term: a, side: guard.side },
+                SidedTerm { term: b, side: guard.side },
+                0u32,
+            );
+    }
+    u.frozen.* = true;
+    for i in 0usize..guards.len() {
+        let guard = guards.get(i).unwrap();
+        if guard.clause is .unequal(a, b) do {
+            return true while u
+                .unify(
+                    SidedTerm { term: a, side: guard.side },
+                    SidedTerm { term: b, side: guard.side },
+                    0u32,
+                );
+            continue;
+        }
+        -- Open-world trait requirements may acquire witnesses upstream
+        -- or downstream. Absence of a witness is not a disjointness proof.
+        let .test_type(t, code) = guard.clause else { continue; }
+        let st = u.deref(SidedTerm { term: t, side: guard.side });
+        if luna_resolution.type_test(fc, st.term, code) is yes? do {
+            return true while not yes;
+            continue;
+        }
+        for j in 0usize..i {
+            let previous = guards.get(j).unwrap();
+            let .test_type(other, previous_code) = previous.clause else { continue; }
+            continue while not luna_resolution.type_tests_disjoint(code, previous_code);
+            return true while u.unify(st, SidedTerm { term: other, side: previous.side }, 0u32);
+        }
+    }
+    false
+}
+
+-- Expand one disjunction at a time and share the header equations. The
+-- left branch receives its own substitution. A failed branch cannot make
+-- its sibling appear disjoint or affect a sealed associated type.
+fn conflicting_branch(
+    fc: *Fcu,
+    builder: *ImplIndexBuilder,
+    u: *HeadUnifier,
+    pe: ImplEntry,
+    e: ImplEntry,
+    guards: *Vec<Guard>,
+    depth: u32,
+    fuel: *u32,
+) -> !ElabErr bool {
+    return error ElabErr.BudgetExhausted while depth >= 64u32 or fuel.* == 0u32;
+    fuel.* -= 1u32;
+    for i in 0usize..guards.len() {
+        let .either(left, right) = guards.get(i).unwrap().clause else { continue; }
+        let begin = i + 1usize;
+        return error ElabErr.InvalidDeclaration while left == 0u32 or left.as(usize) > guards.len() - begin;
+        let mid = begin + left.as(usize);
+        return error ElabErr.InvalidDeclaration while right == 0u32 or right.as(usize) > guards.len() - mid;
+        let end = mid + right.as(usize);
+        let mut_head = u.fork();
+        var arm = Vec<Guard>.new();
+        arm.extend_from_slice(guards.as_slice().slice(0usize, i).unwrap());
+        arm.extend_from_slice(guards.as_slice().slice(begin, mid).unwrap());
+        arm.extend_from_slice(guards.as_slice().slice(end, guards.len()).unwrap());
+        return true while conflicting_branch(
+            fc,
+            builder,
+            mut_head.ref,
+            pe,
+            e,
+            arm.ref,
+            depth + 1u32,
+            fuel,
+        )!;
+        arm.clear();
+        arm.extend_from_slice(guards.as_slice().slice(0usize, i).unwrap());
+        arm.extend_from_slice(guards.as_slice().slice(mid, end).unwrap());
+        arm.extend_from_slice(guards.as_slice().slice(end, guards.len()).unwrap());
+        return conflicting_branch(fc, builder, u, pe, e, arm.ref, depth + 1u32, fuel);
+    }
+    let empty = contradictory(fc, u, guards);
+    return error ElabErr.BudgetExhausted while u.exhausted.*;
+    return false while empty;
+    return true while pe.negative != e.negative;
+    return true while pe.precision == e.precision and pe.priority == e.priority;
+    if pe.precision < e.precision or (pe.precision == e.precision and pe.priority < e.priority) {
+        overrides_final(fc, builder, u, pe, e, 0u8)!
+    } else {
+        overrides_final(fc, builder, u, e, pe, 1u8)!
+    }
+}
+
 -- A specialization can supply other methods and slots but cannot
 -- change a sealed member. Compare both RHSs in the intersection of
 -- their headers. Never add equations while checking the consequences
@@ -1347,7 +1585,7 @@ fn overrides_final(
     lower: ImplEntry,
     higher: ImplEntry,
     lower_side: u8,
-) -> bool {
+) -> !ElabErr bool {
     let sealed = fc.final_impl(lower)! {
         _ => return true,
     }
@@ -1359,84 +1597,97 @@ fn overrides_final(
         }
         continue while not fixed;
         return true while i >= higher.assoc_types.len_usize();
-        let base? = builder.term(lower.assoc_types.start_usize() + i) else { return true; }
-        let value? = builder.term(higher.assoc_types.start_usize() + i) else { return true; }
-        return true while not overlap.unify(
-            SidedTerm { term: base, side: lower_side },
-            SidedTerm { term: value, side: 1u8 - lower_side },
-            0u32,
-        );
+        let base = coherence_term(fc, builder, lower, lower.assoc_types.start_usize() + i)!;
+        let value = coherence_term(fc, builder, higher, higher.assoc_types.start_usize() + i)!;
+        return true while not overlap
+            .unify(
+                SidedTerm { term: base, side: lower_side },
+                SidedTerm { term: value, side: 1u8 - lower_side },
+                0u32,
+            );
     }
     false
 }
 
-fn overlapping_impl(
+fn conflicting_heads(
     fc: *Fcu,
     builder: *ImplIndexBuilder,
-    groups: *std.collections.HashMap<DeclId, Vec<CoherenceHead>>,
+    pe: ImplEntry,
     e: ImplEntry,
-    args: Slice<TermId>,
-) -> ?DeclId {
-    return null while e.inherent or e.name.is_some();
+) -> !ElabErr bool {
+    return false while pe.impl_decl == e.impl_decl
+        or pe.trait_decl != e.trait_decl
+        or pe.args.len() != e.args.len()
+        or pe.inherent
+        or pe.name.is_some();
+    return false while pe.phase != e.phase and pe.phase != .two_phase and e.phase != .two_phase;
     let pool = fc.pool;
-    let accepted? = groups.get_ptr(e.trait_decl.ref) else { return null; }
     let tag = pool.dispatch_tag(e.subject);
-    let rigid = free_impl_var(pool, e.subject, e.params).is_none();
-    let count = accepted.len();
-    for i in 0usize..count {
-        let group = groups.get_ptr(e.trait_decl.ref).unwrap();
-        let prior = group.get_ref(i).unwrap();
-        let pe = prior.entry.*;
-        continue while pe.trait_decl != e.trait_decl or prior.args.len() != args.len();
-        continue while pe.phase != e.phase and pe.phase != .two_phase and e.phase != .two_phase;
-
-        -- Reject only heads that unify() itself would reject before
-        -- descending. A free variable on either side remains a candidate.
-        if rigid and free_impl_var(pool, pe.subject, pe.params).is_none() {
-            continue while tag != pool.dispatch_tag(pe.subject);
-            continue while not data_is_term(tag)
-                and pool.extra_slice(e.subject).is_empty()
-                and pool.extra_slice(pe.subject).is_empty()
-                and pool.data_of(pe.subject) != pool.data_of(e.subject);
-        }
-        var u = HeadUnifier.new(pool, pe.params, e.params);
-        var unified =
+    if
+        free_impl_var(pool, e.subject, e.params).is_none()
+            and free_impl_var(pool, pe.subject, pe.params).is_none()
+            and not may_reduce(pool.tag_of(e.subject))
+            and not may_reduce(pool.tag_of(pe.subject))
+    {
+        return false while tag != pool.dispatch_tag(pe.subject);
+        return false while not data_is_term(tag)
+            and pool.extra_slice(e.subject).is_empty()
+            and pool.extra_slice(pe.subject).is_empty()
+            and pool.data_of(pe.subject) != pool.data_of(e.subject);
+    }
+    var u = HeadUnifier.new(pool, pe.params, e.params);
+    let matched =
+        u
+            .unify(
+                SidedTerm { term: pe.subject, side: 0u8 },
+                SidedTerm { term: e.subject, side: 1u8 },
+                0u32,
+            );
+    return error ElabErr.BudgetExhausted while u.exhausted;
+    return false while not matched;
+    for j in 0usize..e.args.len_usize() {
+        let a = coherence_term(fc, builder, pe, pe.args.start_usize() + j)!;
+        let b = coherence_term(fc, builder, e, e.args.start_usize() + j)!;
+        let matches_args =
             u
-                .ref
                 .unify(
-                    SidedTerm { term: pe.subject, side: 0u8 },
-                    SidedTerm { term: e.subject, side: 1u8 },
+                    SidedTerm { term: a, side: 0u8 },
+                    SidedTerm { term: b, side: 1u8 },
                     0u32,
                 );
-        if unified {
-            for j in 0usize..args.len() {
-                unified =
-                    unified
-                        and u
-                            .ref
-                            .unify(
-                                SidedTerm { term: prior.args.get(j).unwrap(), side: 0u8 },
-                                SidedTerm { term: args[j].*, side: 1u8 },
-                                0u32,
-                            );
-                break while not unified;
-            }
-        }
-        continue while not unified;
-        return pe.impl_decl while pe.negative != e.negative;
-        continue while pe.priority != e.priority;
-        continue while pe.constraints.len() != 0u32 or e.constraints.len() != 0u32;
+        return error ElabErr.BudgetExhausted while u.exhausted;
+        return false while not matches_args;
+    }
+    var conditions = Vec<Guard>.new();
+    push_guards(fc, builder, pe, 0u8, conditions.ref)!;
+    push_guards(fc, builder, e, 1u8, conditions.ref)!;
+    var fuel = 4096u32;
+    conflicting_branch(fc, builder, u.ref, pe, e, conditions.ref, 0u32, fuel.ref)!
+}
 
-        -- Search orders complete heads by uniform precision. A
-        -- stricter subset at the same frontier still ties on every
-        -- member of that subset.
-        return pe.impl_decl while pe.precision == e.precision;
-        let invalid = if pe.precision < e.precision {
-            overrides_final(fc, builder, u.ref, pe, e, 0u8)
-        } else {
-            overrides_final(fc, builder, u.ref, e, pe, 1u8)
+fn overlapping_impl(fc: *Fcu, builder: *ImplIndexBuilder, e: ImplEntry) -> !ElabErr ?DeclId {
+    return null while e.inherent or e.name.is_some();
+    var ordinal = 0usize;
+    while builder.anonymous_entry(e.trait_decl, ordinal) is prior? do {
+        return prior.impl_decl while conflicting_heads(fc, builder, prior, e)!;
+        ordinal += 1usize;
+    }
+    for lane_idx in 0usize..fc.mounted_image_count() {
+        let lane = luna_fcu.impl_source_lane(lane_idx + 1usize);
+        let count = fc.impl_count(lane)! {
+            _ => return error ElabErr.InvalidDeclaration,
         }
-        return pe.impl_decl while invalid;
+        let index = fc.mapped_candidates(lane)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        var pos = index.first_anonymous(e.trait_decl);
+        while pos < count {
+            let prior = fc.impl_entry(lane, pos)! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+            return prior.impl_decl while conflicting_heads(fc, builder, prior, e)!;
+            pos = index.after_anonymous(pos);
+        }
     }
     null
 }
@@ -1454,9 +1705,18 @@ where
             and modify(pending)
             and kill(fc.pool.bindings_view()),
 {
+    index_impls(fc, input.ref, builder, pending)#
+}
+
+fn index_impls(
+    fc: *Fcu,
+    source: *UnitInput,
+    builder: *ImplIndexBuilder,
+    pending: ?*Vec<infra_methods.SignatureObligation>,
+) -> #emit_diag !ElabErr void {
     var first: ?ElabErr = null;
-    var accepted = std.collections.HashMap<DeclId, Vec<CoherenceHead>>.new();
-    for i in 0usize..input.range.len_usize() {
+    for i in 0usize..source.range.*.len_usize() {
+        let input = source.*;
         let owner = input.hir.owners_slice()[i].*;
         continue while not (owner.item_tag matches .impl_def or .impl_trait_def);
 
@@ -1468,24 +1728,17 @@ where
             }
         }
 
-        var binder = Binder.open(fc, input, input.decl(i).unwrap())!;
+        let decl = input.decl(i).unwrap();
+        infra_headers.members(fc, input, decl)!;
+        var binder = Binder.open(fc, source.*, decl)!;
         var failure: ?sigs.TypeFailure = null;
         binder.failure = failure.ref;
         binder.obligations = pending;
 
-        infra_headers.members(fc, input, binder.decl)!;
-
-        var candidate_args = Vec<TermId>.new();
-        let candidate = entry_for(
-            binder.ref,
-            builder,
-            .pending = pending,
-            .args_out = candidate_args.ref,
-            .publish = true,
-        )! {
+        let candidate = entry_for(binder.ref, builder, .publish = true)! {
             err => {
                 if failure is at? do {
-                    let file = input.for_decl(at.decl).unwrap();
+                    let file = source.*.for_decl(at.decl).unwrap();
 
                     if err == ElabErr.UnknownName {
                         emit_diag(diagnostics.unknown(fc, file, at.node, Slice<SymId>.empty(), true))#;
@@ -1512,7 +1765,7 @@ where
                     }
                 } else {
                     diagnostic(
-                        input,
+                        source.*,
                         owner.node,
                         luna_base.diag_codes.E2902,
                         "invalid implementation head or constraint",
@@ -1528,10 +1781,20 @@ where
 
         var conflict = builder.duplicate_header(candidate);
         if conflict.is_none() {
-            conflict = overlapping_impl(fc, builder, accepted.ref, candidate, candidate_args.as_slice());
+            conflict = overlapping_impl(fc, builder, candidate)! {
+                err => {
+                    diagnostic(
+                        source.*,
+                        owner.node,
+                        luna_base.diag_codes.E2902,
+                        "could not establish implementation coherence",
+                    )#;
+                    return error err;
+                },
+            }
         }
         if conflict is earlier? do {
-            let printer = type_display.TypePrinter { fc: fc, input: input, owner: candidate.impl_decl }
+            let printer = type_display.TypePrinter { fc: fc, input: source.*, owner: candidate.impl_decl }
             let msg =
                 std
                     .fmt
@@ -1543,8 +1806,8 @@ where
             var d =
                 luna_base
                     .CompilerDiag
-                    .new(luna_base.diag_codes.E2601, .error_sev, input.span(owner.node), msg.as_str());
-            if input.for_decl(earlier) is file? do {
+                    .new(luna_base.diag_codes.E2601, .error_sev, source.*.span(owner.node), msg.as_str());
+            if source.*.for_decl(earlier) is file? do {
                 diagnostics
                     .label(
                         d.ref,
@@ -1567,25 +1830,21 @@ where
             continue;
         }
 
+        let span = source.*.span(owner.node);
         if not builder.add_for(fc.pool, candidate) {
-            diagnostic(
-                input,
-                owner.node,
-                luna_base.diag_codes.E2902,
-                "implementation cannot be indexed by this subject",
+            emit_diag(
+                luna_base
+                    .CompilerDiag
+                    .new(
+                        luna_base.diag_codes.E2902,
+                        .error_sev,
+                        span,
+                        "implementation cannot be indexed by this subject",
+                    )
             )#;
 
             if first.is_none() {
                 first = ElabErr.InvalidDeclaration;
-            }
-        } else if not candidate.inherent and candidate.name.is_none() {
-            let head = CoherenceHead { entry: candidate, args: candidate_args }
-            if accepted.get_mut(candidate.trait_decl.ref) is rows? do {
-                rows.push(head);
-            } else {
-                var rows = Vec<CoherenceHead>.new();
-                rows.push(head);
-                let _ = accepted.insert(candidate.trait_decl, rows);
             }
         }
     }
@@ -1827,15 +2086,14 @@ test lazy_associated_lambda_lookup_never_deadlocks_under_live_body_read {
     --    while invoking lazy `implementation_value` and `family_result` lookups.
     std.panic.assert(fc.ref.decls.set_body(impl_method, luna_body_ir.BodyIr.new(impl_method)));
     let tmp_name = fc.ref.strings.lookup("Tmp").unwrap();
-    let call_words =
-        [
-            trait_decl.raw_u32(),
-            trait_assoc.raw_u32(),
-            row.subject.raw_u32(),
-            0u32,
-            1u32,
-            TermId.ty_u32.raw_u32(),
-        ];
+    let call_words = [
+        trait_decl.raw_u32(),
+        trait_assoc.raw_u32(),
+        row.subject.raw_u32(),
+        0u32,
+        1u32,
+        TermId.ty_u32.raw_u32(),
+    ];
     let call_term = fc.ref.pool.intern(RawTermTag.associated_type_call, 0u32, call_words.as_slice());
 
     let guard = fc.ref.decls.body(impl_method).unwrap();
@@ -1883,7 +2141,9 @@ test orphan_rule_checks_unmounted_impls_and_6builtin_exemption_symmetry {
     let s_std = fc.ref.strings.intern("std").unwrap();
     let s_user_a = fc.ref.strings.intern("user_a").unwrap();
     let s_user_b = fc.ref.strings.intern("user_b").unwrap();
-    let pkg_names = [s_builtin, s_std, s_user_a, s_user_b];
+    var pkg_names = Vec<luna_base.SymId>.new();
+    pkg_names.extend_from_slice([s_builtin, s_std, s_user_a, s_user_b].as_slice());
+    let pkg_names_column = NameColumn { values: pkg_names }
 
     let hir_b = expr_tests.frontend("pub trait CoreEq {} pub struct BuiltinBox {}", fc.ref.strings);
     var hir_b_mut = hir_b;
@@ -1907,13 +2167,16 @@ test orphan_rule_checks_unmounted_impls_and_6builtin_exemption_symmetry {
     let _ = core_eq_ty;
 
     -- Helper file in package 1 (`std`, trusted builtin package) with an unmounted impl block.
-    let hir_std = expr_tests.frontend("pub struct LocalStd {} impl LocalStd {} impl CoreEq for u32 {}", fc.ref.strings);
+    let hir_std =
+        expr_tests
+            .frontend("pub struct LocalStd {} impl LocalStd {} impl CoreEq for u32 {}", fc.ref.strings);
     var hir_std_mut = hir_std;
     hir_std_mut.pkg = luna_base.PackageId.new(1u16).unwrap();
     let rstd = ingest.ingest_file(fc.ref, hir_std_mut.ref);
 
     -- Helper file in package 3 (`user_b`, non-trusted user package) with unmounted impl blocks.
-    let hir_ub = expr_tests.frontend("pub struct LocalB {} impl LocalB {} impl CoreEq for u32 {}", fc.ref.strings);
+    let hir_ub =
+        expr_tests.frontend("pub struct LocalB {} impl LocalB {} impl CoreEq for u32 {}", fc.ref.strings);
     var hir_ub_mut = hir_ub;
     hir_ub_mut.pkg = luna_base.PackageId.new(3u16).unwrap();
     let rub = ingest.ingest_file(fc.ref, hir_ub_mut.ref);
@@ -1923,11 +2186,11 @@ test orphan_rule_checks_unmounted_impls_and_6builtin_exemption_symmetry {
 
     var std_in = UnitInput.new(hir_std_mut.ref, rstd).unwrap();
     std_in.sysroot_count = 2usize;
-    std_in.package_names = pkg_names.as_slice();
+    std_in.package_names = pkg_names_column.ref;
 
     var ub_in = UnitInput.new(hir_ub_mut.ref, rub).unwrap();
     ub_in.sysroot_count = 2usize;
-    ub_in.package_names = pkg_names.as_slice();
+    ub_in.package_names = pkg_names_column.ref;
 
     let std_inh_decl = std_in.decl(1usize).unwrap();
     let std_trait_decl = std_in.decl(2usize).unwrap();
@@ -1963,17 +2226,16 @@ test orphan_rule_checks_unmounted_impls_and_6builtin_exemption_symmetry {
 }
 
 test final_implementation_and_associated_slots_reject_overrides_in_either_order {
-    let conflicting =
-        [
-            "trait Flag {} final impl Flag for T where T {} impl Flag for bool {} ",
-            "trait Flag {} impl Flag for bool {} final impl Flag for T where T {} ",
-            "trait Family { assoc Item: Type; } "
-            "impl Family for T where T { final assoc Item: Type = T; } "
-            "impl Family for u32 { assoc Item: Type = bool; } ",
-            "trait Family { final assoc Item: Type; } "
-            "impl Family for u32 { assoc Item: Type = bool; } "
-            "impl Family for T where T { assoc Item: Type = T; } ",
-        ];
+    let conflicting = [
+        "trait Flag {} final impl Flag for T where T {} impl Flag for bool {} ",
+        "trait Flag {} impl Flag for bool {} final impl Flag for T where T {} ",
+        "trait Family { assoc Item: Type; } "
+        "impl Family for T where T { final assoc Item: Type = T; } "
+        "impl Family for u32 { assoc Item: Type = bool; } ",
+        "trait Family { final assoc Item: Type; } "
+        "impl Family for u32 { assoc Item: Type = bool; } "
+        "impl Family for T where T { assoc Item: Type = T; } ",
+    ];
     for text in conflicting {
         var code = 0u16;
         let src = std.fmt.format("{}fn main() {{}}", text);
@@ -1988,12 +2250,14 @@ test final_associated_equation_survives_mount_and_other_slots_can_specialize {
     let path = std.fmt.format("/tmp/luna-final-slot-{}.flimg", std.process.id());
     let (key, iface) = do {
         var provider = Fcu.new(target);
-        let file = expr_tests.frontend(
-            "pub trait Family { assoc Fixed: Type; assoc Open: Type; } "
-            "impl Family for T where T { assoc Open: Type = bool; final assoc Fixed: Type = T; } "
-            "impl Family for u32 { assoc Fixed: Type = u32; assoc Open: Type = u64; }",
-            provider.ref.strings,
-        );
+        let file =
+            expr_tests
+                .frontend(
+                    "pub trait Family { assoc Fixed: Type; assoc Open: Type; } "
+                    "impl Family for T where T { assoc Open: Type = bool; final assoc Fixed: Type = T; } "
+                    "impl Family for u32 { assoc Fixed: Type = u32; assoc Open: Type = u64; }",
+                    provider.ref.strings,
+                );
         let input = UnitInput.new(file.ref, ingest.ingest_file(provider.ref, file.ref)).unwrap();
         do {
             var thread = luna_fcu.PerThread<provider.ref>.new(0u16);
@@ -2016,10 +2280,18 @@ test final_associated_equation_survives_mount_and_other_slots_can_specialize {
     var pt = luna_fcu.PerThread<reader.ref>.new(0u16);
     for i in 0usize..4usize {
         let subject = if i < 2usize { abstract } else { TermId.ty_u32 }
-        let outcome = luna_resolution.normalize_assoc_type(
-            pt.ref, TypeRef.pure_core(subject), iface, (i % 2usize).as(u16), .runtime_phase,
-            unit.ref.overlay, unit.ref.inf, unit.ref.ptc,
-        );
+        let outcome =
+            luna_resolution
+                .normalize_assoc_type(
+                    pt.ref,
+                    TypeRef.pure_core(subject),
+                    iface,
+                    (i % 2usize).as(u16),
+                    .runtime_phase,
+                    unit.ref.overlay,
+                    unit.ref.inf,
+                    unit.ref.ptc,
+                );
         if i == 1usize {
             std.panic.assert(outcome matches .rigid_projection(_));
         } else {
@@ -2039,4 +2311,84 @@ test one_shallow_interface_argument_caps_the_whole_head_precision {
     let result = expr_tests.program(src, code.ref);
     std.panic.assert(result matches error ElabErr.Ambiguous);
     std.panic.assert_eq(code, luna_base.diag_codes.E2601.number);
+}
+
+test constrained_coherence_compares_the_full_header_intersection {
+    var code = 0u16;
+    let ok =
+        "trait Tag {} "
+        "impl Tag for T where T, requires T == u32 or T == bool {} "
+        "impl Tag for T where T, requires T != bool and T != u32 {} "
+        "trait Kind {} "
+        "impl Kind for T where T, requires Type.predicates.is_signed(T) {} "
+        "impl Kind for T where T, requires Type.predicates.is_unsigned(T) {} "
+        "trait Project {} "
+        "impl not Project for T where T, requires T != u32 {} "
+        "impl Project for T where T, requires T == u32 {} "
+        "fn run() {}";
+    let _ = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("disjoint implementations rejected {} {}", code, err'tag_name),
+    }
+    let cases = [
+        "trait Tag {} impl Tag for T where T, requires T == u32 or T == bool {} impl Tag for U where U, requires U != u32 {} fn run() {}",
+        "trait Tag {} impl Tag for T where T, requires T != u16 {} impl Tag for U where U, requires U != u32 {} fn run() {}",
+        "trait Tag {} impl Tag for T where T, requires Type.predicates.is_signed(T) {} impl Tag for U where U, requires Type.predicates.is_integer(U) {} fn run() {}",
+        "trait Tag {} trait A {} trait B {} impl Tag for T where T :- A {} impl Tag for U where U :- B {} fn run() {}",
+        "trait Tag {} impl not Tag for T where T, requires T != u32 {} impl Tag for u16 {} fn run() {}",
+    ];
+    for text in cases {
+        code = 0u16;
+        let result = expr_tests.program(text, code.ref);
+        if not result.is_err() or code != luna_base.diag_codes.E2601.number {
+            std.panic.panic("missed overlap {} code {}", text, code);
+        }
+    }
+}
+
+fn mounted_overlap(path: str, key: luna_base.Digest256, text: str, conflict: bool) {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(path, key).unwrap();
+    let hir = expr_tests.frontend(text, fc.ref.strings);
+    let input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
+        infra_tests.register(input, pt.ref);
+    }
+    var code = 0u16;
+    var builder = ImplIndexBuilder.new();
+    let result = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(d) => code = d.code.number,
+    }
+    if result.is_err() != conflict or (conflict and code != luna_base.diag_codes.E2601.number) {
+        std.panic.panic("mounted coherence {} expected conflict {} got code {}", text, conflict, code);
+    }
+}
+
+test constrained_mounted_implementations_cannot_be_shadowed_in_either_polarity {
+    let path = std.fmt.format("/tmp/luna-mounted-coherence-{}.flimg", std.process.id());
+    let key = do {
+        var up = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+        let text =
+            "pub trait Block {} impl not Block for *T where T, requires T != u32 {} "
+            "pub trait Expose {} impl Expose for *T where T, requires T != bool {} "
+            "pub trait OnlyInt {} impl not OnlyInt for *T where T, requires T == u32 {}";
+        let hir = expr_tests.frontend(text, up.ref.strings);
+        let input = UnitInput.new(hir.ref, ingest.ingest_file(up.ref, hir.ref)).unwrap();
+        do {
+            var pt = luna_fcu.PerThread<up.ref>.new(0u16);
+            infra_tests.register(input, pt.ref);
+        }
+        var builder = ImplIndexBuilder.new();
+        let collected = collect_impls(up.ref, input, builder.ref)# {
+            emit_diag(d) => std.panic.panic("provider failed {} {}", d.code.number, d.message.as_str()),
+        }
+        collected.unwrap();
+        up.ref.impl_index.* = builder.freeze();
+        up.export_flimg(hir.pkg, path.as_str()).unwrap()
+    }
+    mounted_overlap(path.as_str(), key, "struct Local {} impl Block for *Local {}", true);
+    mounted_overlap(path.as_str(), key, "struct Local {} impl not Expose for *Local {}", true);
+    mounted_overlap(path.as_str(), key, "struct Local {} impl OnlyInt for *Local {}", false);
+    mounted_overlap(path.as_str(), key, "struct Local {} impl Expose for *Local {}", false);
+    std.fs.remove_file(path.as_str()).unwrap();
 }

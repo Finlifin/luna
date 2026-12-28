@@ -223,7 +223,8 @@ where
                 root.known.* = false;
                 for j in 0usize..session.documents.len() {
                     let doc = session.documents[j];
-                    continue while project_root(doc.file.as_str(), .vfs = engine.fs) != path or doc.file.as_str() == primary;
+                    continue while project_root(doc.file.as_str(), .vfs = engine.fs) != path
+                        or doc.file.as_str() == primary;
                     let digest = luna_base.Digest128.hash_str(FAILED);
                     continue while doc.last.* == digest;
                     doc.last.* = digest;
@@ -243,12 +244,17 @@ where
             root.includes.* = includes;
         }
         -- Resolution failures can leave gaps in the source graph.
-        root.known.* = checked.exit_code == 0i32 and not root.inputs.is_empty() and not engine.options.no_cache.*;
+        root.known.* =
+            checked.exit_code == 0i32 and not root.inputs.is_empty() and not engine.options.no_cache.*;
         if path == direct {
-            let items = diagnostics(
-                checked.ref, primary, usize.MAX, .documents = lsp.linked(session),
-                .ignore_resolve_errors = session.ignore_resolve_errors.*,
-            );
+            let items =
+                diagnostics(
+                    checked.ref,
+                    primary,
+                    usize.MAX,
+                    .documents = lsp.linked(session),
+                    .ignore_resolve_errors = session.ignore_resolve_errors.*,
+                );
             if lsp.find(session, primary) is index? do {
                 session.documents[index].last.* = luna_base.Digest128.hash_str(items.as_str());
             }
@@ -272,7 +278,10 @@ where
     if began.is_some() {
         eprintln(
             "[lsp] roots={} checks={} superseded={} publications={} flush_us={}",
-            state.roots.len(), checks, state.pending.*, session.notifications.len() - batch.before,
+            state.roots.len(),
+            checks,
+            state.pending.*,
+            session.notifications.len() - batch.before,
             timings.PhaseTimings.elapsed_us(began),
         );
     }
@@ -303,19 +312,23 @@ test deferred_open_and_edits_publish_only_the_final_document {
         initialized: true,
         workspace: Workspace { deferred: true },
     }
-    let opened = session.handle(
-        engine.ref,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\","
-        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-edit-batch.fl\","
-        "\"version\":1,\"languageId\":\"flurry\",\"text\":\"pub fn f(\"}}}",
-    );
-    let updated = session.handle(
-        engine.ref,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\","
-        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-edit-batch.fl\","
-        "\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":9},"
-        "\"end\":{\"line\":0,\"character\":9}},\"text\":\") -> u32 { 42u32 }\"}]}}",
-    );
+    let opened =
+        session
+            .handle(
+                engine.ref,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\","
+                "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-edit-batch.fl\","
+                "\"version\":1,\"languageId\":\"flurry\",\"text\":\"pub fn f(\"}}}",
+            );
+    let updated =
+        session
+            .handle(
+                engine.ref,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\","
+                "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-edit-batch.fl\","
+                "\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":9},"
+                "\"end\":{\"line\":0,\"character\":9}},\"text\":\") -> u32 { 42u32 }\"}]}}",
+            );
     std.panic.assert(opened.is_empty() and updated.is_empty() and session.notifications.is_empty());
     std.panic.assert(session.workspace.pending);
     let _ = flush(session.ref, engine.ref, .latest = latest.ref, .applied = 1u64);
@@ -334,12 +347,14 @@ test editor_interrupted_batch_preserves_queued_events_and_resends_unpublished_di
         initialized: true,
         workspace: Workspace { deferred: true },
     }
-    let _ = session.handle(
-        engine.ref,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\","
-        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-editor-batch-retry.fl\","
-        "\"version\":1,\"languageId\":\"flurry\",\"text\":\"pub fn f() -> u32 { 7u32 }\"}}}",
-    );
+    let _ =
+        session
+            .handle(
+                engine.ref,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\","
+                "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-editor-batch-retry.fl\","
+                "\"version\":1,\"languageId\":\"flurry\",\"text\":\"pub fn f() -> u32 { 7u32 }\"}}}",
+            );
     session.notifications.push(String.from_str("prior"));
     let batch = Publications.begin(session.ref);
     let _ = flush(session.ref, engine.ref);

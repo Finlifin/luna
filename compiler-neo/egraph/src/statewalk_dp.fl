@@ -177,7 +177,8 @@ impl MicroarchCostModel {
             .x86_64 => {
                 let s = imm'bitvec.as(i64);
                 when {
-                    imm == 0u64 =>
+                    imm
+                        == 0u64 =>
                         MicroArchCost {
                             latency_x10: 2u32,
                             uops_x10: 5u32,
@@ -185,7 +186,8 @@ impl MicroarchCostModel {
                             code_bytes: 2u16,
                             frame_delta_bytes: 0u16,
                         },
-                    imm <= 0xFFFF_FFFFu64 or (s >= -2147483648i64 and s <= 2147483647i64) =>
+                    imm <= 0xFFFF_FFFFu64
+                        or (s >= -2147483648i64 and s <= 2147483647i64) =>
                         MicroArchCost {
                             latency_x10: 5u32,
                             uops_x10: 5u32,
@@ -260,7 +262,8 @@ pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
         }
     }
     row.sub_op match {
-        .int_sdiv or .int_udiv =>
+        .int_sdiv
+        or .int_udiv =>
             MicroArchCost {
                 latency_x10: 120u32,
                 uops_x10: 20u32,
@@ -269,7 +272,8 @@ pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
                 frame_delta_bytes: 0u16,
             },
         -- AArch64 computes remainder via `sdiv/udiv` + `msub` (2 fixed 4B instructions = 8B).
-        .int_srem or .int_urem =>
+        .int_srem
+        or .int_urem =>
             MicroArchCost {
                 latency_x10: 150u32,
                 uops_x10: 30u32,
@@ -286,7 +290,8 @@ pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
                 frame_delta_bytes: 0u16,
             },
         -- Fused `madd`/`msub`: same 3-cycle latency & 4B size as `mul`, beating separate `mul` + `add`.
-        .int_madd or .int_msub =>
+        .int_madd
+        or .int_msub =>
             MicroArchCost {
                 latency_x10: 30u32,
                 uops_x10: 10u32,
@@ -294,7 +299,10 @@ pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
                 code_bytes: 4u16,
                 frame_delta_bytes: 0u16,
             },
-        .int_mulhi_u or .int_mulhi_s or .int_mulhi_u32 or .int_mulhi_s32 =>
+        .int_mulhi_u
+        or .int_mulhi_s
+        or .int_mulhi_u32
+        or .int_mulhi_s32 =>
             MicroArchCost {
                 latency_x10: 35u32,
                 uops_x10: 10u32,
@@ -337,7 +345,9 @@ pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
                 frame_delta_bytes: 0u16,
             },
         -- `tzcnt` = `rbit` + `clz` (2 insts = 8B); `blsr`/`blsi` = `sub/neg` + `and` (2 insts = 8B).
-        .bit_tzcnt or .bit_blsr or .bit_blsi =>
+        .bit_tzcnt
+        or .bit_blsr
+        or .bit_blsi =>
             MicroArchCost {
                 latency_x10: 20u32,
                 uops_x10: 20u32,
@@ -355,7 +365,8 @@ pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
                 frame_delta_bytes: 0u16,
             },
         -- `pext`/`pdep` have no baseline AArch64 scalar instruction (emulated sequence).
-        .bit_pext or .bit_pdep =>
+        .bit_pext
+        or .bit_pdep =>
             MicroArchCost {
                 latency_x10: 120u32,
                 uops_x10: 80u32,
@@ -364,7 +375,10 @@ pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
                 frame_delta_bytes: 0u16,
             },
         -- NEON `tbl` 16B byte lookup / SIMD ops / scaled address.
-        .simd_byte_lut or .simd_prefix_xor or .simd_op or .ptr_elem =>
+        .simd_byte_lut
+        or .simd_prefix_xor
+        or .simd_op
+        or .ptr_elem =>
             MicroArchCost {
                 latency_x10: 20u32,
                 uops_x10: 10u32,
@@ -372,7 +386,8 @@ pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
                 code_bytes: 4u16,
                 frame_delta_bytes: 0u16,
             },
-        .float_unary or .float_binary =>
+        .float_unary
+        or .float_binary =>
             MicroArchCost {
                 latency_x10: 30u32,
                 uops_x10: 10u32,
@@ -548,7 +563,41 @@ pub pure fn default_microarch_cost(row: ENodeRow) -> MicroArchCost {
     }
 }
 
--- 多根联合检测提取集合是否构成状态-数据依赖环或线性状态令牌分叉（Soundness Gate）
+pure fn consumes_state(user: ENodeRow, producer: ENodeRow) -> bool {
+    (user.is_effectful or user.is_barrier)
+        and (producer.state_mask != 0u32 or producer.is_barrier or producer.is_effectful)
+}
+
+-- Parent projection can shrink after a union. Such a class can
+-- retain an older, no longer instantiable enode for congruence closure.
+fn can_materialize(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    row: ENodeRow,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let cls? = eg.class_row(row.parent_class) else { return false; }
+    return false while row.parent_slots.len_usize() != cls.canonical_slots.len_usize();
+    return row.parent_slots.len_usize() == 1usize while row.sub_op == .slot_var;
+    let maps = [row.lhs_slots, row.rhs_slots, row.third_slots];
+    for i in 0usize..3usize {
+        let map = maps[i].*;
+        for j in 0usize..map.len_usize() {
+            let value? = eg.slot_at(map, j) else { return false; }
+            if value == slotted.SLOT_BOUND_U16 {
+                return false while row.bound_slot.is_none();
+            } else {
+                return false while eg.position(row.parent_slots, value).is_none();
+            }
+        }
+    }
+    true
+}
+
+-- Validate the whole multi-root DAG, including cross-root token use.
 pub fn verify_effectful_extraction_multi(
     eg: *SlottedEGraph<.A = A, .allocator = alloc>,
     chosen: Slice<?ENodeId>,
@@ -597,36 +646,23 @@ where
         let chosen_nid? = chosen.get(idx).unwrap_or(null) else { return error EGraphErr.InvalidNodeId; }
         let nrow? = eg.node_row(chosen_nid) else { return error EGraphErr.InvalidNodeId; }
 
-        -- 2. 线性状态令牌唯一消费检查：带写副作用/屏障节点绝不允许分叉消费同一前驱状态类！
-        if nrow.lhs_class is lc? do {
-            let l_root = eg.find(lc);
-            let l_row = eg.class_row(l_root).ok_or(EGraphErr.InvalidClassId)!;
-            if nrow.is_effectful and l_row.state_footprint != 0u32 {
-                let prev_uses = state_consumers.get(l_root.index()).unwrap_or(0u32);
-                return error EGraphErr.InvalidStateInterleaving while prev_uses >= 1u32;
-                state_consumers.set(l_root.index(), prev_uses + 1u32);
+        return error EGraphErr.InvalidNodeId while eg.find(nrow.parent_class) != rc;
+        return error EGraphErr.InvalidSlotId while not can_materialize(eg, nrow);
+
+        -- Barriers consume protected state just like writes, even when
+        -- the effect or predecessor is represented without a state bit.
+        let children = [nrow.lhs_class, nrow.rhs_class, nrow.extra_class];
+        for ci in 0usize..3usize {
+            let child? = children[ci].* else { continue; }
+            let producer = eg.find(child);
+            let origin = eg.class_row(producer).ok_or(EGraphErr.InvalidClassId)!;
+            let ref_row = eg.node_row(origin.ref_node).ok_or(EGraphErr.InvalidNodeId)!;
+            if consumes_state(nrow, ref_row) {
+                let prior = state_consumers.get(producer.index()).unwrap_or(0u32);
+                return error EGraphErr.InvalidStateInterleaving while prior != 0u32;
+                state_consumers.set(producer.index(), 1u32);
             }
-            stack.try_push((l_root, false))!;
-        }
-        if nrow.rhs_class is rchild? do {
-            let r_root = eg.find(rchild);
-            let r_row = eg.class_row(r_root).ok_or(EGraphErr.InvalidClassId)!;
-            if nrow.is_effectful and r_row.state_footprint != 0u32 {
-                let prev_uses = state_consumers.get(r_root.index()).unwrap_or(0u32);
-                return error EGraphErr.InvalidStateInterleaving while prev_uses >= 1u32;
-                state_consumers.set(r_root.index(), prev_uses + 1u32);
-            }
-            stack.try_push((r_root, false))!;
-        }
-        if nrow.extra_class is xchild? do {
-            let x_root = eg.find(xchild);
-            let x_row = eg.class_row(x_root).ok_or(EGraphErr.InvalidClassId)!;
-            if nrow.is_effectful and x_row.state_footprint != 0u32 {
-                let prev_uses = state_consumers.get(x_root.index()).unwrap_or(0u32);
-                return error EGraphErr.InvalidStateInterleaving while prev_uses >= 1u32;
-                state_consumers.set(x_root.index(), prev_uses + 1u32);
-            }
-            stack.try_push((x_root, false))!;
+            stack.try_push((producer, false))!;
         }
     }
 }
@@ -647,185 +683,81 @@ where
     verify_effectful_extraction_multi(eg, chosen, single.as_slice())
 }
 
--- 零每候选堆分配的 DAG 评估复用缓冲区（O(visited) 精准重置，杜绝 Stage-2 每候选 O(N) 分配）
-struct DagEvalScratch
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
-{
-    color: Vec<u8, .A = A, .allocator = allocator>,
-    touched: Vec<u32, .A = A, .allocator = allocator>,
-    stack: Vec<Tuple<EClassId, bool>, .A = A, .allocator = allocator>,
-}
-
-impl DagEvalScratch<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    spec fn color_view(*self) -> MemoryView = self.color.live_view();
-
-    spec fn touched_view(*self) -> MemoryView = self.touched.storage_view();
-
-    spec fn stack_view(*self) -> MemoryView = self.stack.storage_view();
-
-    spec fn all_views(*self) -> MemoryView =
-        union_view(self.color.live_view(), self.touched.storage_view(), self.stack.storage_view());
-
-    fn try_with_classes(n: usize) -> !AllocErr Self {
-        var color = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(n)!;
-        for _ in 0usize..n {
-            color.try_push(0u8)!;
-        }
-        Self {
-            color: color,
-            touched: Vec<u32, .A = A, .allocator = alloc>.new(),
-            stack: Vec<Tuple<EClassId, bool>, .A = A, .allocator = alloc>.new(),
-        }
-    }
-
-    fn reset(*self)
-    where
-        outcomes modify(self) and kill(self.all_views()) and heap_effect(),
-    {
-        for ti in 0usize..self.touched.len() {
-            let idx = self.touched[ti].*.as(usize);
-            if idx < self.color.len() {
-                self.color.set(idx, 0u8);
-            }
-        }
-        self.touched.clear();
-        self.stack.clear();
-    }
-}
-
--- 精确计算多根提取 DAG 的去重真实总代价、总帧字节与访问节点数（复用 scratch，零每候选堆分配）
-fn eval_multi_root_dag_cost(
+-- Reference lowering is a real reachable graph, not a sum of unrelated
+-- e-classes. Check it with the same state, cycle and stack contracts.
+fn try_reference_multi(
     eg: *SlottedEGraph<.A = A, .allocator = alloc>,
-    chosen: *Vec<?ENodeId, .A = A, .allocator = alloc>,
-    roots: *Vec<EClassId, .A = A, .allocator = alloc>,
-    arch: TargetArch,
-    prefer_code_size: bool,
-    scratch: *DagEvalScratch<.A = A, .allocator = alloc>,
-    populate_counts: bool,
-    use_counts_out: *Vec<u32, .A = A, .allocator = alloc>,
-    reachable_order_out: *Vec<EClassId, .A = A, .allocator = alloc>,
-) -> !AllocErr ?Tuple<u64, u32, u32>
+    roots: Slice<EClassId>,
+    cfg: StatewalkExtractorConfig,
+    observed: usize,
+    explored: u32,
+) -> ![AllocErr, EGraphErr] ExtractionPlan<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, scratch, use_counts_out, reachable_order_out)
-            and alloc_effect(alloc)
-            and read(chosen, chosen.buffer(), roots, roots.buffer())
-            and kill(
-                scratch.all_views(),
-                use_counts_out.storage_view(),
-                reachable_order_out.storage_view(),
-            ),
+    outcomes modify(eg) and alloc_effect(alloc) and read(roots),
 {
     let n = eg.class_count();
-    scratch.reset();
-    if populate_counts {
-        use_counts_out.truncate(0usize);
-        reachable_order_out.truncate(0usize);
-        use_counts_out.try_reserve(n)!;
-        for _ in 0usize..n {
-            use_counts_out.try_push(0u32)!;
+    var chosen = Vec<?ENodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        chosen.try_push(null)!;
+    }
+    var todo = Vec<EClassId, .A = A, .allocator = alloc>.new();
+    for i in 0usize..roots.len() {
+        todo.try_push(roots[i].*)!;
+    }
+    var cost = 0u64;
+    var frame = 0u32;
+    while todo.pop() is cid? do {
+        let root = eg.find(cid);
+        return error EGraphErr.InvalidClassId while root.index() >= n;
+        continue while chosen.get(root.index()).unwrap().is_some();
+        let cls = eg.class_row(root).unwrap();
+        var id = cls.ref_node;
+        if not can_materialize(eg, eg.node_row(id).unwrap()) {
+            var first: ?ENodeId = null;
+            var cur = cls.node_head;
+            while cur is candidate? do {
+                let row = eg.node_row(candidate).unwrap();
+                cur = row.next_in_class;
+                continue while not can_materialize(eg, row);
+                if first is prior? do {
+                    continue while prior.index() < candidate.index();
+                }
+                first = candidate;
+            }
+            id = first.ok_or(EGraphErr.InvalidSlotId)!;
+        }
+        chosen.set(root.index(), id);
+        let row = eg.node_row(id).ok_or(EGraphErr.InvalidNodeId)!;
+        let mc = microarch_cost_for_arch(cfg.arch, row);
+        cost = cost.saturating_add(mc.scalarize(cfg.prefer_code_size));
+        frame = frame.saturating_add(mc.frame_delta_bytes.as(u32));
+        if cfg.certified_frame_headroom is limit? do {
+            return error EGraphErr.FrameBoundExceeded while frame > limit;
+        }
+        if row.lhs_class is c? do {
+            todo.try_push(c)!;
+        }
+        if row.rhs_class is c? do {
+            todo.try_push(c)!;
+        }
+        if row.extra_class is c? do {
+            todo.try_push(c)!;
         }
     }
-
-    var total_cost: u64 = 0u64;
-    var total_frame: u32 = 0u32;
-    var visited_nodes: u32 = 0u32;
-
-    for ri in 0usize..roots.len() {
-        let rc = roots.get(ri).unwrap();
-        return null while rc.index() >= n;
-        if populate_counts {
-            let prev = use_counts_out.get(rc.index()).unwrap_or(0u32);
-            use_counts_out.set(rc.index(), prev.saturating_add(1u32));
-        }
-        if scratch.color.get(rc.index()).unwrap_or(0u8) == 0u8 {
-            scratch.stack.try_push((rc, false))!;
-        }
-        while not scratch.stack.is_empty() {
-            let (cid, exiting) = scratch.stack.pop().unwrap();
-            let root_c = eg.find(cid);
-            let idx = root_c.index();
-            return null while idx >= n;
-            if exiting {
-                scratch.color.set(idx, 2u8);
-                if populate_counts {
-                    reachable_order_out.try_push(root_c)!;
-                }
-                continue;
-            }
-            let c = scratch.color.get(idx).unwrap_or(0u8);
-            return null while c == 1u8;
-            continue while c == 2u8;
-
-            scratch.color.set(idx, 1u8);
-            scratch.touched.try_push(idx.as(u32))!;
-            visited_nodes = visited_nodes.saturating_add(1u32);
-            scratch.stack.try_push((root_c, true))!;
-
-            let nid? = chosen.get(idx).unwrap_or(null) else { return null; }
-            let row? = eg.node_row(nid) else { return null; }
-            let mc = microarch_cost_for_arch(arch, row);
-            total_cost = total_cost.saturating_add(mc.scalarize(prefer_code_size));
-            total_frame = total_frame.saturating_add(mc.frame_delta_bytes.as(u32));
-
-            if row.lhs_class is lc? do {
-                let l_root = eg.find(lc);
-                return null while l_root.index() >= n;
-                if populate_counts {
-                    let lu = use_counts_out.get(l_root.index()).unwrap_or(0u32);
-                    use_counts_out.set(l_root.index(), lu.saturating_add(1u32));
-                }
-                let lcol = scratch.color.get(l_root.index()).unwrap_or(0u8);
-                return null while lcol == 1u8;
-                if lcol == 0u8 {
-                    scratch.stack.try_push((l_root, false))!;
-                }
-            }
-            if row.rhs_class is rc2? do {
-                let r_root = eg.find(rc2);
-                return null while r_root.index() >= n;
-                if populate_counts {
-                    let ru = use_counts_out.get(r_root.index()).unwrap_or(0u32);
-                    use_counts_out.set(r_root.index(), ru.saturating_add(1u32));
-                }
-                let rcol = scratch.color.get(r_root.index()).unwrap_or(0u8);
-                return null while rcol == 1u8;
-                if rcol == 0u8 {
-                    scratch.stack.try_push((r_root, false))!;
-                }
-            }
-            if row.extra_class is xc? do {
-                let x_root = eg.find(xc);
-                return null while x_root.index() >= n;
-                if populate_counts {
-                    let xu = use_counts_out.get(x_root.index()).unwrap_or(0u32);
-                    use_counts_out.set(x_root.index(), xu.saturating_add(1u32));
-                }
-                let xcol = scratch.color.get(x_root.index()).unwrap_or(0u8);
-                return null while xcol == 1u8;
-                if xcol == 0u8 {
-                    scratch.stack.try_push((x_root, false))!;
-                }
-            }
-        }
+    verify_effectful_extraction_multi(eg, chosen.as_slice(), roots)!;
+    ExtractionPlan<.A = A, .allocator = alloc> {
+        chosen_nodes: chosen,
+        total_cost: cost,
+        total_frame_bytes: frame,
+        max_width_observed: observed,
+        explored_states: explored,
+        used_reference_fallback: true,
     }
-
-    (total_cost, total_frame, visited_nodes)
 }
 
--- 基准降码兜底（Reference Lowering）：每个 E-Class 恒取创建时保留的 ref_node，100% 语义等价无环
--- 同时严格尊重 CertifiedBound 帧上界（绝不绕过 certified_frame_headroom！）
 pub fn try_extract_reference_fallback(
     eg: *SlottedEGraph<.A = A, .allocator = alloc>,
     root: EClassId,
@@ -837,38 +769,349 @@ where
     quote alloc: lift *A,
     outcomes modify(eg) and alloc_effect(alloc),
 {
-    let n = eg.class_count();
-    var chosen = Vec<?ENodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
-    var total_cost: u64 = 0u64;
-    var total_frame: u32 = 0u32;
-    for i in 0usize..n {
-        let cid = EClassId.from_index(i).unwrap();
-        let crow = eg.class_row(cid).unwrap();
-        chosen.try_push(crow.ref_node)!;
-        if eg.find(cid).raw_u32() == cid.raw_u32() {
-            let rnode = eg.node_row(crow.ref_node).unwrap();
-            let mc = microarch_cost_for_arch(cfg.arch, rnode);
-            total_cost += mc.scalarize(cfg.prefer_code_size);
-            total_frame = total_frame.saturating_add(mc.frame_delta_bytes.as(u32));
+    let single = [root];
+    try_reference_multi(eg, single.as_slice(), cfg, 0usize, 0u32)
+}
+
+-- Consumers precede producers in reverse postorder, except for back
+-- edges. Keep the endpoints of those edges and the intervening ranks
+-- together until every reachable choice in the cyclic band is known.
+struct WalkOrder
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    classes: Vec<EClassId, .A = A, .allocator = allocator>,
+    ranks: Vec<usize, .A = A, .allocator = allocator>,
+    required: Vec<bool, .A = A, .allocator = allocator>,
+    ends: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl WalkOrder<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn at(*self, rank: usize) -> EClassId = self.classes.get(self.classes.len() - 1usize - rank).unwrap();
+
+    fn try_build(
+        eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+        roots: Slice<EClassId>,
+    ) -> ![AllocErr, EGraphErr] Self
+    where
+        outcomes modify(eg) and alloc_effect(alloc) and read(roots),
+    {
+        let n = eg.class_count();
+        var classes = Vec<EClassId, .A = A, .allocator = alloc>.new();
+        var ranks = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        var required = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        var ends = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            ranks.try_push(usize.MAX)!;
+            required.try_push(false)!;
+            ends.try_push(i)!;
         }
-    }
-    if cfg.certified_frame_headroom is headroom? do {
-        return error EGraphErr.FrameBoundExceeded while total_frame > headroom;
-    }
-    let _ = root;
-    ExtractionPlan<.A = A, .allocator = alloc> {
-        chosen_nodes: chosen,
-        total_cost: total_cost,
-        total_frame_bytes: total_frame,
-        max_width_observed: 0usize,
-        explored_states: 0u32,
-        used_reference_fallback: true,
+        var stack = Vec<Tuple<EClassId, bool>, .A = A, .allocator = alloc>.new();
+        for i in 0usize..roots.len() {
+            let cid = eg.find(roots[i].*);
+            return error EGraphErr.InvalidClassId while cid.index() >= n;
+            required.set(cid.index(), true);
+            stack.try_push((cid, false))!;
+        }
+        while stack.pop() is (cid, exiting)? do {
+            if exiting {
+                classes.try_push(cid)!;
+                continue;
+            }
+            continue while ranks.get(cid.index()).unwrap() != usize.MAX;
+            ranks.set(cid.index(), 0usize);
+            stack.try_push((cid, true))!;
+            var cur = eg.class_row(cid).unwrap().node_head;
+            while cur is id? do {
+                let row = eg.node_row(id).ok_or(EGraphErr.InvalidNodeId)!;
+                cur = row.next_in_class;
+                let children = [row.lhs_class, row.rhs_class, row.extra_class];
+                for ci in 0usize..3usize {
+                    let c? = children[ci].* else { continue; }
+                    let child = eg.find(c);
+                    return error EGraphErr.InvalidClassId while child.index() >= n;
+                    if ranks.get(child.index()).unwrap() == usize.MAX {
+                        stack.try_push((child, false))!;
+                    }
+                }
+            }
+        }
+        for i in 0usize..classes.len() {
+            ranks.set(classes.get(i).unwrap().index(), classes.len() - 1usize - i);
+        }
+        for i in 0usize..classes.len() {
+            let cid = classes.get(i).unwrap();
+            let rank = ranks.get(cid.index()).unwrap();
+            var cur = eg.class_row(cid).unwrap().node_head;
+            while cur is id? do {
+                let row = eg.node_row(id).unwrap();
+                cur = row.next_in_class;
+                let children = [row.lhs_class, row.rhs_class, row.extra_class];
+                for ci in 0usize..3usize {
+                    let c? = children[ci].* else { continue; }
+                    let child = ranks.get(eg.find(c).index()).unwrap();
+                    if child < rank and rank > ends.get(child).unwrap() {
+                        ends.set(child, rank);
+                    }
+                }
+            }
+        }
+        Self { classes: classes, ranks: ranks, required: required, ends: ends }
     }
 }
 
-const MAX_DAG_REFINE_ROUNDS: usize = 4usize;
+struct Point {
+    rank: usize,
+    mask: u32,
+    consumed: bool,
+    choice: ?ENodeId,
+}
 
--- 多根 DAG 感知 Statewalk DP 提取主入口（联合所有候选根共享代价精炼 + CertifiedBound + 效应硬门禁）
+derive Clone, Copy, Eq for Point;
+
+struct FrontierState {
+    cost: u64,
+    frame: u32,
+    trace: usize,
+    start: usize,
+    len: usize,
+    bucket: usize,
+    prev: usize,
+}
+
+derive Clone, Copy for FrontierState;
+
+impl FrontierState {
+    const EMPTY: Self = Self {
+        cost: 0u64,
+        frame: 0u32,
+        trace: 0usize,
+        start: 0usize,
+        len: 0usize,
+        bucket: 0usize,
+        prev: 0usize,
+    }
+}
+
+-- Every edge of the chosen DAG must meet its producer once. Points are
+-- kept sorted by rank; a shared input costs once and a token has exactly
+-- one consuming edge. The objective and the decision trail are not part
+-- of the frontier key.
+struct Pending
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    items: Vec<Point, .A = A, .allocator = allocator>,
+}
+
+impl Pending<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new() -> Self = Self { items: Vec<Point, .A = A, .allocator = alloc>.new() }
+
+    fn position(*self, rank: usize) -> usize {
+        var lo = 0usize;
+        var hi = self.items.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            if self.items.get(mid).unwrap().rank < rank {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn try_require(*self, rank: usize, mask: u32, consume: bool) -> !AllocErr bool {
+        let at = self.position(rank);
+        if self.items.get(at) is prior? do {
+            if prior.rank == rank {
+                return false while prior.consumed and consume;
+                if consume {
+                    var p = prior;
+                    p.consumed = true;
+                    self.items.set(at, p);
+                }
+                return true;
+            }
+        }
+        self.items.try_insert(at, Point { rank: rank, mask: mask, consumed: consume, choice: null })
+    }
+
+    fn active_mask(*self) -> u32 {
+        var mask = 0u32;
+        for i in 0usize..self.items.len() {
+            let item = self.items.get(i).unwrap();
+            if item.choice.is_none() {
+                mask = bit_or(mask, item.mask);
+            }
+        }
+        mask
+    }
+
+    -- Inside a cyclic band, reject selected cycles before projecting
+    -- completed points out of the key. Leaf removal only mutates the
+    -- scratch copy of the completed band.
+    fn acyclic(
+        *self,
+        eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+        order: *WalkOrder<.A = A, .allocator = alloc>,
+        count: usize,
+    ) -> bool {
+        var remaining = count;
+        while remaining > 0usize {
+            let before = remaining;
+            for i in 0usize..count {
+                var point = self.items.get(i).unwrap();
+                let id? = point.choice else { continue; }
+                let row = eg.node_row(id).unwrap();
+                let children = [row.lhs_class, row.rhs_class, row.extra_class];
+                var ready = true;
+                for ci in 0usize..3usize {
+                    let c? = children[ci].* else { continue; }
+                    let rank = order.ranks.get(eg.find(c).index()).unwrap();
+                    let pos = self.position(rank);
+                    if pos < count and self.items.get(pos).unwrap().choice.is_some() {
+                        ready = false;
+                        break;
+                    }
+                }
+                if ready {
+                    point.choice = null;
+                    self.items.set(i, point);
+                    remaining -= 1usize;
+                }
+            }
+            return false while remaining == before;
+        }
+        true
+    }
+}
+
+-- Two reusable layers keep only the live cut in memory. Trail entries
+-- are compact backpointers into the previous feasible prefix.
+struct Frontier
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    states: Vec<FrontierState, .A = A, .allocator = allocator>,
+    points: Vec<Point, .A = A, .allocator = allocator>,
+    buckets: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl Frontier<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn try_new() -> !AllocErr Self {
+        var buckets = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(1024usize)!;
+        for _ in 0usize..1024usize {
+            buckets.try_push(0usize)!;
+        }
+        Self {
+            states: Vec<FrontierState, .A = A, .allocator = alloc>.new(),
+            points: Vec<Point, .A = A, .allocator = alloc>.new(),
+            buckets: buckets,
+        }
+    }
+
+    fn reset(*self) {
+        for i in 0usize..self.states.len() {
+            self.buckets.set(self.states.get(i).unwrap().bucket, 0usize);
+        }
+        self.states.truncate(0usize);
+        self.points.truncate(0usize);
+    }
+
+    fn same_key(*self, state: FrontierState, key: Slice<Point>) -> bool {
+        return false while state.len != key.len();
+        for i in 0usize..key.len() {
+            return false while self.points.get(state.start + i).unwrap() != key[i].*;
+        }
+        true
+    }
+
+    -- Without a frame limit the cheapest prefix wins. Under a limit,
+    -- accumulated stack use is part of the resource state, so a
+    -- cheaper but larger prefix must not eliminate a feasible one.
+    fn try_relax(
+        *self,
+        key: Slice<Point>,
+        incoming: FrontierState,
+        decision: ?ENodeId,
+        trace: *Vec<Tuple<ENodeId, usize>, .A = A, .allocator = alloc>,
+        cfg: StatewalkExtractorConfig,
+    ) -> !AllocErr bool {
+        var state = incoming;
+        var hash = key.len();
+        if cfg.certified_frame_headroom.is_some() {
+            hash = state.frame.as(usize);
+        }
+        for i in 0usize..key.len() {
+            let p = key[i].*;
+            hash = hash.wrapping_mul(31usize).wrapping_add(p.rank);
+            if p.consumed {
+                hash = hash.wrapping_add(11usize);
+            }
+            if p.choice is nid? do {
+                hash = hash.wrapping_mul(13usize).wrapping_add(nid.index());
+            }
+        }
+        let bucket = hash % self.buckets.len();
+        let head = self.buckets.get(bucket).unwrap();
+        var prev = head;
+        while prev != 0usize {
+            let pos = prev - 1usize;
+            let old = self.states.get(pos).unwrap();
+            prev = old.prev;
+            continue while cfg.certified_frame_headroom.is_some() and state.frame != old.frame;
+            continue while not self.same_key(old, key);
+            return true while old.cost < state.cost
+                or (old.cost == state.cost and old.frame <= state.frame);
+            if decision is id? do {
+                trace.try_push((id, state.trace))!;
+                state.trace = trace.len();
+            }
+            state.start = old.start;
+            state.len = old.len;
+            state.bucket = bucket;
+            state.prev = old.prev;
+            self.states.set(pos, state);
+            return true;
+        }
+        return false while self.states.len() >= cfg.max_frontier_states.as(usize);
+        if decision is id? do {
+            trace.try_push((id, state.trace))!;
+            state.trace = trace.len();
+        }
+        state.start = self.points.len();
+        state.len = key.len();
+        state.bucket = bucket;
+        state.prev = head;
+        self.points.try_extend_from_slice(key)!;
+        self.states.try_push(state)!;
+        self.buckets.set(bucket, self.states.len());
+        true
+    }
+}
+
 pub fn try_extract_statewalk_dp_multi(
     eg: *SlottedEGraph<.A = A, .allocator = alloc>,
     roots: Slice<EClassId>,
@@ -880,320 +1123,153 @@ where
     quote alloc: lift *A,
     outcomes modify(eg) and alloc_effect(alloc) and read(roots),
 {
-    let n = eg.class_count();
     return error EGraphErr.InvalidClassId while roots.is_empty();
-    let first_root = eg.find(roots[0usize].*);
-    for ri in 0usize..roots.len() {
-        let rc = eg.find(roots[ri].*);
-        return error EGraphErr.InvalidClassId while rc.index() >= n;
+    let order = WalkOrder<.A = A, .allocator = alloc>.try_build(eg, roots)!;
+    var current = Frontier<.A = A, .allocator = alloc>.try_new()!;
+    var next = Frontier<.A = A, .allocator = alloc>.try_new()!;
+    var input = Pending<.A = A, .allocator = alloc>.new();
+    var work = Pending<.A = A, .allocator = alloc>.new();
+    var trace = Vec<Tuple<ENodeId, usize>, .A = A, .allocator = alloc>.new();
+    current.states.try_push(FrontierState.EMPTY)!;
+    var explored = 0u32;
+    var observed = 0usize;
+    var start = 0usize;
+    while start < order.classes.len() {
+        var end = start;
+        var cursor = start;
+        while cursor <= end {
+            let extent = order.ends.get(cursor).unwrap();
+            if extent > end {
+                end = extent;
+            }
+            cursor += 1usize;
+        }
+        let cyclic = end > start;
+        var first = true;
+        while true {
+            var advanced = false;
+            next.reset();
+            for si in 0usize..current.states.len() {
+                let state = current.states.get(si).unwrap();
+                input.items.truncate(0usize);
+                for i in 0usize..state.len {
+                    input.items.try_push(current.points.get(state.start + i).unwrap())!;
+                }
+                if first {
+                    for r in start..(end + 1usize) {
+                        let cid = order.at(r);
+                        continue while not order.required.get(cid.index()).unwrap();
+                        let mask = eg.class_row(cid).unwrap().state_footprint;
+                        let _ = input.try_require(r, mask, false)!;
+                    }
+                }
+                let width = input.active_mask().count_ones().as(usize);
+                if width > observed {
+                    observed = width;
+                }
+                if width > cfg.max_width {
+                    return try_reference_multi(eg, roots, cfg, observed, explored)!;
+                }
+                var pos = 0usize;
+                while pos < input.items.len() {
+                    let point = input.items.get(pos).unwrap();
+                    break while point.rank > end or point.choice.is_none();
+                    pos += 1usize;
+                }
+                if pos == input.items.len() or input.items.get(pos).unwrap().rank > end {
+                    continue while cyclic and not input.acyclic(eg, order.ref, pos);
+                    let key = input.items.as_slice().subslice_from(pos).unwrap();
+                    let fits = next.try_relax(key, state, null, trace.ref, cfg)!;
+                    if not fits {
+                        return try_reference_multi(eg, roots, cfg, observed, explored)!;
+                    }
+                    continue;
+                }
+
+                advanced = true;
+                let point = input.items.get(pos).unwrap();
+                let cid = order.at(point.rank);
+                var cur = eg.class_row(cid).unwrap().node_head;
+                while cur is nid? do {
+                    let row = eg.node_row(nid).ok_or(EGraphErr.InvalidNodeId)!;
+                    cur = row.next_in_class;
+                    explored = explored.saturating_add(1u32);
+                    continue while not can_materialize(eg, row);
+                    let mc = microarch_cost_for_arch(cfg.arch, row);
+                    var trial = state;
+                    trial.cost = trial.cost.saturating_add(mc.scalarize(cfg.prefer_code_size));
+                    trial.frame = trial.frame.saturating_add(mc.frame_delta_bytes.as(u32));
+                    if cfg.certified_frame_headroom is limit? do {
+                        continue while trial.frame > limit;
+                    }
+                    work.items.truncate(0usize);
+                    for i in 0usize..input.items.len() {
+                        var item = input.items.get(i).unwrap();
+                        if i == pos {
+                            continue while not cyclic;
+                            item.choice = nid;
+                        }
+                        work.items.try_push(item)!;
+                    }
+                    var valid = true;
+                    let children = [row.lhs_class, row.rhs_class, row.extra_class];
+                    for ci in 0usize..3usize {
+                        let c? = children[ci].* else { continue; }
+                        let child = eg.find(c);
+                        if child == cid {
+                            valid = false;
+                            break;
+                        }
+                        let rank = order.ranks.get(child.index()).unwrap();
+                        let cls = eg.class_row(child).unwrap();
+                        let ref_row = eg.node_row(cls.ref_node).unwrap();
+                        let consume = consumes_state(row, ref_row);
+                        valid = work.try_require(rank, cls.state_footprint, consume)!;
+                        break while not valid;
+                    }
+                    continue while not valid;
+                    let fits = next.try_relax(work.items.as_slice(), trial, nid, trace.ref, cfg)!;
+                    if not fits {
+                        return try_reference_multi(eg, roots, cfg, observed, explored)!;
+                    }
+                }
+            }
+            if next.states.len() == 0usize {
+                return try_reference_multi(eg, roots, cfg, observed, explored)!;
+            }
+            let previous = current;
+            current = next;
+            next = previous;
+            first = false;
+            break while not cyclic or not advanced;
+        }
+        start = end + 1usize;
     }
 
-    -- 1. 估算活跃状态链数量与 statewalk width（跨状态边界依赖宽度）；超阈值直接切 Reference Fallback
-    var state_mask_union: u32 = 0u32;
-    for i in 0usize..n {
-        let cid = EClassId.from_index(i).unwrap();
-        continue while eg.find(cid).raw_u32() != cid.raw_u32();
-        let crow = eg.class_row(cid).unwrap();
-        if crow.state_footprint != 0u32 {
-            state_mask_union = bit_or(state_mask_union, crow.state_footprint);
+    var best = current.states.get(0usize).unwrap();
+    for i in 1usize..current.states.len() {
+        let state = current.states.get(i).unwrap();
+        if state.cost < best.cost or (state.cost == best.cost and state.frame < best.frame) {
+            best = state;
         }
     }
-    let observed_width = state_mask_union.count_ones().as(usize);
-    if observed_width > cfg.max_width {
-        return try_extract_reference_fallback(eg, first_root, cfg)!;
-    }
-
-    -- 2. Stage 1：自底向上最小树代价松弛（纯子图 + 状态链保序前沿），强制过滤自环与超 CertifiedBound 候选
-    var best_cost = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
-    var best_frame = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
-    var chosen = Vec<?ENodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
-    for _ in 0usize..n {
-        best_cost.try_push(EXTRACT_INF)!;
-        best_frame.try_push(0u32)!;
+    var chosen = Vec<?ENodeId, .A = A, .allocator = alloc>.try_with_capacity(eg.class_count())!;
+    for _ in 0usize..eg.class_count() {
         chosen.try_push(null)!;
     }
-
-    var explored: u32 = 0u32;
-    var changed = true;
-    var round: usize = 0usize;
-    let max_rounds = n + 2usize;
-
-    while changed and round < max_rounds {
-        changed = false;
-        round += 1usize;
-        for i in 0usize..eg.node_count() {
-            explored += 1u32;
-            if explored > cfg.max_frontier_states {
-                return try_extract_reference_fallback(eg, first_root, cfg)!;
-            }
-            let nid = ENodeId.from_index(i).unwrap();
-            let row = eg.node_row(nid).unwrap();
-            let pc = eg.find(row.parent_class);
-
-            -- 阻止直接自环
-            if row.lhs_class is lc? do {
-                continue while eg.find(lc).raw_u32() == pc.raw_u32();
-            }
-            if row.rhs_class is rc? do {
-                continue while eg.find(rc).raw_u32() == pc.raw_u32();
-            }
-            if row.extra_class is xc? do {
-                continue while eg.find(xc).raw_u32() == pc.raw_u32();
-            }
-
-            let mc = microarch_cost_for_arch(cfg.arch, row);
-            var c_total = mc.scalarize(cfg.prefer_code_size);
-            var f_total = mc.frame_delta_bytes.as(u32);
-
-            if row.lhs_class is lc? do {
-                let l_root = eg.find(lc);
-                let lc_cost = best_cost.get(l_root.index()).unwrap_or(EXTRACT_INF);
-                continue while lc_cost >= EXTRACT_INF;
-                c_total = c_total.saturating_add(lc_cost);
-                f_total = f_total.saturating_add(best_frame.get(l_root.index()).unwrap_or(0u32));
-            }
-            if row.rhs_class is rc? do {
-                let r_root = eg.find(rc);
-                let rc_cost = best_cost.get(r_root.index()).unwrap_or(EXTRACT_INF);
-                continue while rc_cost >= EXTRACT_INF;
-                c_total = c_total.saturating_add(rc_cost);
-                f_total = f_total.saturating_add(best_frame.get(r_root.index()).unwrap_or(0u32));
-            }
-            if row.extra_class is xc? do {
-                let x_root = eg.find(xc);
-                let xc_cost = best_cost.get(x_root.index()).unwrap_or(EXTRACT_INF);
-                continue while xc_cost >= EXTRACT_INF;
-                c_total = c_total.saturating_add(xc_cost);
-                f_total = f_total.saturating_add(best_frame.get(x_root.index()).unwrap_or(0u32));
-            }
-
-            -- CertifiedBound 硬过滤：突破帧余量上限的候选直接丢弃！
-            if cfg.certified_frame_headroom is headroom? do {
-                continue while f_total > headroom;
-            }
-
-            if c_total < best_cost.get(pc.index()).unwrap_or(EXTRACT_INF) {
-                best_cost.set(pc.index(), c_total);
-                best_frame.set(pc.index(), f_total);
-                chosen.set(pc.index(), nid);
-                changed = true;
-            }
-        }
+    var step = best.trace;
+    while step != 0usize {
+        let (nid, previous) = trace.get(step - 1usize).unwrap();
+        let cid = eg.find(eg.node_row(nid).unwrap().parent_class);
+        chosen.set(cid.index(), nid);
+        step = previous;
     }
-
-    for ri in 0usize..roots.len() {
-        let rc = eg.find(roots[ri].*);
-        if best_cost.get(rc.index()).unwrap_or(EXTRACT_INF) >= EXTRACT_INF {
-            if cfg.certified_frame_headroom.is_some() {
-                return error EGraphErr.FrameBoundExceeded;
-            }
-            return try_extract_reference_fallback(eg, first_root, cfg)!;
-        }
-    }
-
-    -- 3. 初始提取效应合法性硬门禁
-    verify_effectful_extraction_multi(eg, chosen.as_slice(), roots)! {
-        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
-        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
-        _ => return try_extract_reference_fallback(eg, first_root, cfg)!,
-    }
-
-    -- 4. Stage 2：有界多根 DAG 共享代价精炼（复用 DagEvalScratch 零堆分配 + use_counts 共享过滤 + 按真实 DAG 访问量计费，杜绝 O(N^2)！）
-    -- Refinement only changes the chosen nodes. Canonical root IDs
-    -- remain stable and need to be resolved only once for all trials.
-    var canonical = Vec<EClassId, .A = A, .allocator = alloc>.try_with_capacity(roots.len())!;
-    for i in 0usize..roots.len() {
-        canonical.try_push(eg.find(roots[i].*))!;
-    }
-    var scratch = DagEvalScratch<.A = A, .allocator = alloc>.try_with_classes(n)!;
-    var use_counts = Vec<u32, .A = A, .allocator = alloc>.new();
-    var reach_order = Vec<EClassId, .A = A, .allocator = alloc>.new();
-    var dag_cost: u64 = best_cost.get(first_root.index()).unwrap_or(0u64);
-    var dag_frame: u32 = best_frame.get(first_root.index()).unwrap_or(0u32);
-    if
-        eval_multi_root_dag_cost(
-            eg,
-            chosen.ref,
-            canonical.ref,
-            cfg.arch,
-            cfg.prefer_code_size,
-            scratch.ref,
-            true,
-            use_counts.ref,
-            reach_order.ref,
-        )! is (init_cost, init_frame, init_vis)? do
-    {
-        dag_cost = init_cost;
-        dag_frame = init_frame;
-        if cfg.certified_frame_headroom is headroom? do {
-            if dag_frame > headroom {
-                return error EGraphErr.FrameBoundExceeded;
-            }
-        }
-
-        -- Stage 2 严格受 stage2_budget（含真实 DAG 遍历节点数计费）限制，恒为有界线性时间
-        var stage2_work: u32 = init_vis;
-        let stage2_budget: u32 = cfg.max_frontier_states;
-        for _refine in 0usize..MAX_DAG_REFINE_ROUNDS {
-            break while stage2_work >= stage2_budget;
-            var improved_any = false;
-            for oi in 0usize..reach_order.len() {
-                break while stage2_work >= stage2_budget;
-                let pc = reach_order[oi].*;
-                let crow? = eg.class_row(pc) else { continue; }
-                let orig_choice = chosen.get(pc.index()).unwrap_or(null);
-                let orig_local_cost: u64 = if orig_choice is oc? do {
-                    if eg.node_row(oc) is orow? do {
-                        microarch_cost_for_arch(cfg.arch, orow).scalarize(cfg.prefer_code_size)
-                    } else {
-                        EXTRACT_INF
-                    }
-                } else {
-                    EXTRACT_INF
-                }
-
-                var cur_nid = crow.node_head;
-                var best_local_nid = orig_choice;
-                var best_local_dag_cost = dag_cost;
-                var best_local_dag_frame = dag_frame;
-
-                while cur_nid is cand_nid? do {
-                    break while stage2_work >= stage2_budget;
-                    let row = eg.node_row(cand_nid).unwrap();
-                    cur_nid = row.next_in_class;
-                    if orig_choice is oc? do {
-                        continue while oc.raw_u32() == cand_nid.raw_u32();
-                    }
-
-                    -- 仅尝试所有子等价类已有有效提取节点且非自环的候选，同时检测是否命中已共享子表达式
-                    var children_ok = true;
-                    var has_shared_child = false;
-                    if row.lhs_class is lc? do {
-                        let lr = eg.find(lc);
-                        if
-                            lr.raw_u32() == pc.raw_u32() or chosen.get(lr.index()).unwrap_or(null).is_none()
-                        {
-                            children_ok = false;
-                        } else if use_counts.get(lr.index()).unwrap_or(0u32) > 0u32 {
-                            has_shared_child = true;
-                        }
-                    }
-                    if children_ok {
-                        if row.rhs_class is rc? do {
-                            let rr = eg.find(rc);
-                            if
-                                rr.raw_u32() == pc.raw_u32()
-                                    or chosen.get(rr.index()).unwrap_or(null).is_none()
-                            {
-                                children_ok = false;
-                            } else if use_counts.get(rr.index()).unwrap_or(0u32) > 0u32 {
-                                has_shared_child = true;
-                            }
-                        }
-                    }
-                    if children_ok {
-                        if row.extra_class is xc? do {
-                            let xr = eg.find(xc);
-                            if
-                                xr.raw_u32() == pc.raw_u32()
-                                    or chosen.get(xr.index()).unwrap_or(null).is_none()
-                            {
-                                children_ok = false;
-                            } else if use_counts.get(xr.index()).unwrap_or(0u32) > 0u32 {
-                                has_shared_child = true;
-                            }
-                        }
-                    }
-                    continue while not children_ok;
-
-                    -- 剪枝：若候选无任何已在活跃 DAG 中共享的子式且局部指令代价不优于 Stage-1 最优解，必不可能降低总 DAG 代价！
-                    let cand_local_cost =
-                        microarch_cost_for_arch(cfg.arch, row).scalarize(cfg.prefer_code_size);
-                    continue while not has_shared_child and cand_local_cost >= orig_local_cost;
-
-                    -- 试探切换并评估精确多根 DAG 代价（零分配复用 scratch + 按真实访问节点数计费！）
-                    chosen.set(pc.index(), cand_nid);
-                    let eval_opt =
-                        eval_multi_root_dag_cost(
-                            eg,
-                            chosen.ref,
-                            canonical.ref,
-                            cfg.arch,
-                            cfg.prefer_code_size,
-                            scratch.ref,
-                            false,
-                            use_counts.ref,
-                            reach_order.ref,
-                        )!;
-                    var accept = false;
-                    if eval_opt is (cand_cost, cand_frame, vis_n)? do {
-                        let work_step = if vis_n > 0u32 { vis_n } else { 1u32 }
-                        stage2_work = stage2_work.saturating_add(work_step);
-                        explored = explored.saturating_add(work_step);
-                        let frame_ok = if cfg.certified_frame_headroom is headroom? do {
-                            cand_frame <= headroom
-                        } else {
-                            true
-                        }
-                        if frame_ok and cand_cost < best_local_dag_cost {
-                            let v_ok = verify_effectful_extraction_multi(
-                                eg,
-                                chosen.as_slice(),
-                                roots,
-                            ) match {
-                                _! => true,
-                                error AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
-                                error AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
-                                error _ => false,
-                            }
-                            if v_ok {
-                                best_local_nid = cand_nid;
-                                best_local_dag_cost = cand_cost;
-                                best_local_dag_frame = cand_frame;
-                                accept = true;
-                            }
-                        }
-                    } else {
-                        stage2_work = stage2_work.saturating_add(1u32);
-                        explored = explored.saturating_add(1u32);
-                    }
-                    if not accept {
-                        chosen.set(pc.index(), best_local_nid);
-                    } else {
-                        improved_any = true;
-                    }
-                }
-
-                chosen.set(pc.index(), best_local_nid);
-                if best_local_dag_cost < dag_cost {
-                    dag_cost = best_local_dag_cost;
-                    dag_frame = best_local_dag_frame;
-                }
-            }
-            break while not improved_any;
-            if
-                eval_multi_root_dag_cost(
-                    eg,
-                    chosen.ref,
-                    canonical.ref,
-                    cfg.arch,
-                    cfg.prefer_code_size,
-                    scratch.ref,
-                    true,
-                    use_counts.ref,
-                    reach_order.ref,
-                )! is (_, _, vis_n)? do
-            {
-                stage2_work = stage2_work.saturating_add(vis_n);
-            }
-        }
-    }
-
+    verify_effectful_extraction_multi(eg, chosen.as_slice(), roots)!;
     ExtractionPlan<.A = A, .allocator = alloc> {
         chosen_nodes: chosen,
-        total_cost: dag_cost,
-        total_frame_bytes: dag_frame,
-        max_width_observed: observed_width,
+        total_cost: best.cost,
+        total_frame_bytes: best.frame,
+        max_width_observed: observed,
         explored_states: explored,
         used_reference_fallback: false,
     }
@@ -1236,77 +1312,112 @@ test aarch64_microarch_cost_model_and_statewalk_extraction {
     let u64_ty = luna_pool.TypeId.from_term(sem_pool.ref, luna_pool.TermId.ty_u64).unwrap();
     var eg = SlottedEGraph.new();
     let zero_cert = luna_base.Digest128.ZERO;
-    let a =
-        eg
-            .try_add_node(.const_term, .none, u64_ty, null, null, null, 1u64, 0u32, .p5, false, false, zero_cert)! {
-            _ => std.panic.panic("leaf a"),
-        }
-    let b =
-        eg
-            .try_add_node(.const_term, .none, u64_ty, null, null, null, 2u64, 0u32, .p5, false, false, zero_cert)! {
-            _ => std.panic.panic("leaf b"),
-        }
-    let c =
-        eg
-            .try_add_node(.const_term, .none, u64_ty, null, null, null, 3u64, 0u32, .p5, false, false, zero_cert)! {
-            _ => std.panic.panic("leaf c"),
-        }
+    let a = eg
+        .try_add_node(
+            .const_term,
+            .none,
+            u64_ty,
+            null,
+            null,
+            null,
+            1u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("leaf a"),
+    }
+    let b = eg
+        .try_add_node(
+            .const_term,
+            .none,
+            u64_ty,
+            null,
+            null,
+            null,
+            2u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("leaf b"),
+    }
+    let c = eg
+        .try_add_node(
+            .const_term,
+            .none,
+            u64_ty,
+            null,
+            null,
+            null,
+            3u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("leaf c"),
+    }
 
-    let mul_ab =
-        eg
-            .try_add_node(
-                .int_binary,
-                .int_mul,
-                u64_ty,
-                a,
-                b,
-                null,
-                0u64,
-                0u32,
-                .p5,
-                false,
-                false,
-                zero_cert,
-            )! {
-            _ => std.panic.panic("mul_ab"),
-        }
-    let add_c =
-        eg
-            .try_add_node(
-                .int_binary,
-                .int_add,
-                u64_ty,
-                mul_ab,
-                c,
-                null,
-                0u64,
-                0u32,
-                .p5,
-                false,
-                false,
-                zero_cert,
-            )! {
-            _ => std.panic.panic("add_c"),
-        }
-    let madd_abc =
-        eg
-            .try_add_ternary_node(
-                .int_binary,
-                .int_madd,
-                u64_ty,
-                a,
-                b,
-                c,
-                0u64,
-                0u32,
-                .p5,
-                false,
-                false,
-                zero_cert,
-            )! {
-            _ => std.panic.panic("madd_abc"),
-        }
-    let _ = eg.try_union_applied(add_c, madd_abc)! { _ => std.panic.panic("union madd") }
+    let mul_ab = eg
+        .try_add_node(
+            .int_binary,
+            .int_mul,
+            u64_ty,
+            a,
+            b,
+            null,
+            0u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("mul_ab"),
+    }
+    let add_c = eg
+        .try_add_node(
+            .int_binary,
+            .int_add,
+            u64_ty,
+            mul_ab,
+            c,
+            null,
+            0u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("add_c"),
+    }
+    let madd_abc = eg
+        .try_add_ternary_node(
+            .int_binary,
+            .int_madd,
+            u64_ty,
+            a,
+            b,
+            c,
+            0u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("madd_abc"),
+    }
+    let _ = eg.try_union_applied(add_c, madd_abc)! {
+        _ => std.panic.panic("union madd")
+    }
 
     let arm_cfg = StatewalkExtractorConfig.for_target(TargetSpec.aarch64_linux_gnu());
     std.panic.assert_eq(arm_cfg.arch, TargetArch.aarch64);
@@ -1322,26 +1433,66 @@ test aarch64_microarch_cost_model_and_statewalk_extraction {
     std.panic.assert_eq(madd_cost.latency_x10, 30u32);
 
     -- Verify `bic` (`bit_andn`) beats `~b & a` under ARM64 Statewalk DP extraction.
-    let not_b =
-        eg
-            .try_add_node(.int_unary, .bit_not, u64_ty, b, null, null, 0u64, 0u32, .p5, false, false, zero_cert)! {
-            _ => std.panic.panic("not_b"),
-        }
-    let and_not =
-        eg
-            .try_add_node(.int_binary, .bit_and, u64_ty, a, not_b, null, 0u64, 0u32, .p5, false, false, zero_cert)! {
-            _ => std.panic.panic("and_not"),
-        }
-    let bic =
-        eg
-            .try_add_node(.int_binary, .bit_andn, u64_ty, b, a, null, 0u64, 0u32, .p5, false, false, zero_cert)! {
-            _ => std.panic.panic("bic"),
-        }
-    let _ = eg.try_union_applied(and_not, bic)! { _ => std.panic.panic("union bic") }
+    let not_b = eg
+        .try_add_node(
+            .int_unary,
+            .bit_not,
+            u64_ty,
+            b,
+            null,
+            null,
+            0u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("not_b"),
+    }
+    let and_not = eg
+        .try_add_node(
+            .int_binary,
+            .bit_and,
+            u64_ty,
+            a,
+            not_b,
+            null,
+            0u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("and_not"),
+    }
+    let bic = eg
+        .try_add_node(
+            .int_binary,
+            .bit_andn,
+            u64_ty,
+            b,
+            a,
+            null,
+            0u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("bic"),
+    }
+    let _ = eg.try_union_applied(and_not, bic)! {
+        _ => std.panic.panic("union bic")
+    }
     let bic_plan = try_extract_statewalk_dp(eg.ref, and_not.class_id, arm_cfg)! {
         _ => std.panic.panic("extract bic"),
     }
     let bic_choice = bic_plan.chosen_nodes.get(eg.find(and_not.class_id).index()).unwrap().unwrap();
     std.panic.assert_eq(eg.node_row(bic_choice).unwrap().sub_op, AeSubOp.bit_andn);
-    std.panic.assert_eq(microarch_cost_for_arch(.aarch64, eg.node_row(bic_choice).unwrap()).code_bytes, 4u16);
+    std
+        .panic
+        .assert_eq(microarch_cost_for_arch(.aarch64, eg.node_row(bic_choice).unwrap()).code_bytes, 4u16);
 }

@@ -54,8 +54,8 @@ pub enum CandidateOutcome where T: Type {
 }
 
 pub fn probe_candidate(
-    lambda trial: %c fn() -> #[emit_diag, comptime_side_effect] ?T,
-) -> CandidateOutcome<T> where T: Type, c: Type.vars.Closure {
+    lambda trial: %c fn() -> #[emit_diag, comptime_side_effect] &empty_view() ?T,
+) -> &trial()'call_view CandidateOutcome<T> where T: Type, c: Type.vars.Closure {
     var diag_count: usize = 0usize;
     var blocked_op: ?ComptimeSideEffect = null;
     let res = trial()# {

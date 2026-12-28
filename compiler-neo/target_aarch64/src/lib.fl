@@ -3,11 +3,11 @@
 -}
 pub use abi.{
     ARM64_GP_ALLOCATABLE_MASK,
-    ARM64_GP_CALLER_SAVED_MASK,
     ARM64_GP_CALLEE_SAVED_MASK,
+    ARM64_GP_CALLER_SAVED_MASK,
     ARM64_VEC_ALLOCATABLE_MASK,
-    ARM64_VEC_CALLER_SAVED_MASK,
     ARM64_VEC_CALLEE_SAVED_MASK,
+    ARM64_VEC_CALLER_SAVED_MASK,
     Aarch64AssignedLoc,
     Aarch64CallAssigner,
     Aarch64ParamAbi,
@@ -71,6 +71,7 @@ pub use isel.{
     mark_immediate_remats,
     try_lower_flow_to_mach_aarch64,
 }
+pub use luna_flow_ir.FLOW_INTRINSIC_AARCH64_MAGIC;
 pub use regs.{
     CondCode,
     EvenRegPair,
@@ -110,7 +111,6 @@ pub use tpde.{
     compute_canonical_section_digest,
     try_compile_flow_tpde_aarch64,
 }
-pub use luna_flow_ir.FLOW_INTRINSIC_AARCH64_MAGIC;
 
 use enum_ordinal_tests;
 use tests;

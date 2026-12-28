@@ -37,7 +37,9 @@ pub struct MacroProvider {
     pub input: MacroInput = .tokens,
 
     -- The invocation text is borrowed only until the handler returns.
-    pub handler: refines { nonescaping_args(itself) } (fn(MacroCallSite, str) -> !MacroErr String),
+    pub handler: refines {
+        nonescaping_args(itself)
+    } (fn(MacroCallSite, str) -> !MacroErr String),
 }
 
 struct Prepared {
@@ -136,8 +138,7 @@ impl MacroRegistry {
         module: ModuleId,
         physical: FileId,
         tree: *ModuleTree,
-    ) where quote map: *SourceMap, quote file: FileId
-    {
+    ) where quote map: *SourceMap, quote file: FileId {
         for i in 0usize..self.entries.len() {
             let entry = self.entries[i];
             continue while entry.provider.visibility.* != .private_vis

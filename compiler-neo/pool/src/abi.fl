@@ -125,6 +125,19 @@ pub fn canonical_symbol_digest(text: str) -> Digest128 {
     non_zero_digest(h.finish_128())
 }
 
+-- A nullary nominal depends only on its canonical declaration identity.
+-- A staged declaration can therefore be queried before publication.
+fn nominal_digest(identity: Digest128) -> Digest128 {
+    var h = Blake3Hasher.new();
+    h.write_str("luna.abi.term.v4");
+    h.write_u32(RawTermTag.nominal_nullary.code().as(u32));
+    h.write_u32(0u32);
+    feed(h.ref, identity);
+    h.finish_128()
+}
+
+pub fn nominal_type_id(identity: Digest128) -> Digest128 = non_zero_digest(nominal_digest(identity));
+
 fn runtime_field_digest(base: Digest128, field_index: u32) -> Digest128 {
     var h = Blake3Hasher.new();
     h.write_str(TYPE_ID_DOMAIN);
@@ -145,6 +158,7 @@ fn is_incomplete_term(tag: RawTermTag) -> bool {
         or .associated_value
         or .associated_type_call
         or .comptime_call
+        or .normal_argument
         or .field_type
         or .variant_field_type => true,
         _ => false,
@@ -330,6 +344,10 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             return env_digests[hole_idx].*;
         }
 
+        if tag == RawTermTag.nominal_nullary and info.len == 0u32 {
+            return nominal_digest(self.identity(0u32, d));
+        }
+
         var h = Blake3Hasher.new();
         h.write_str("luna.abi.term.v4");
         h.write_u32(tag.code().as(u32));
@@ -450,11 +468,7 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 -- type elements (e.g. `Tuple<Type>` still rejects `Type`).
                 let child_check = if
                     i == 0usize and (r.tag matches .val_nominal or .val_list_concat or .val_closure)
-                {
-                    false
-                } else {
-                    visit.check_comptime
-                }
+                { false } else { visit.check_comptime }
                 todo.try_push(Visit { id: inner, check_comptime: child_check })!;
             }
         }

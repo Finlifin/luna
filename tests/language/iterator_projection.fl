@@ -1,0 +1,11 @@
+use std.prelude.*;
+
+test normalize_projected_iterator_callback_signatures {
+    var forward = builtin.once(41u32).map(|x: u32| -> u32 { x + 1u32 });
+    std.panic.assert_eq(forward.next().unwrap(), 42u32);
+    std.panic.assert(forward.next().is_none());
+    var reverse = builtin.once(40u32).map(|x: u32| -> u32 { x + 2u32 });
+    std.panic.assert_eq(reverse.next_back().unwrap(), 42u32);
+    var selected = builtin.once(42u32).filter_map(|x: u32| -> ?u32 { x });
+    std.panic.assert_eq(selected.next().unwrap(), 42u32);
+}

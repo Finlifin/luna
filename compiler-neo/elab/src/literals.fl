@@ -8,6 +8,7 @@ use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode, HirNodeId}
 use luna_lex.decode_string_literal;
 use luna_pool.{RawTermTag, TermId, TypeRef}
+use requirements.prove_case;
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -34,11 +35,7 @@ where
                         and text.len() >= 2usize
                         and text.ends_with("=")
                         and not (text matches "==" or "!=" or "<=" or ">=")
-                {
-                    text.slice(0u64, (text.len() - 1usize).as(u64)).unwrap()
-                } else {
-                    text
-                }
+                { text.slice(0u64, (text.len() - 1usize).as(u64)).unwrap() } else { text }
                 if expr_overloads.binary_operation(op_text) is op? do {
                     if op.suffix is suffix? do {
                         -- Interning can grow the source string pool. Own the
@@ -253,6 +250,29 @@ fn fits_integer(magnitude: u128, negative: bool, width: u32, signed: bool) -> bo
 
 fn is_float(t: TermId) -> bool = t == TermId.ty_float or (t.raw_u32() >= 26u32 and t.raw_u32() <= 29u32);
 
+fn decimal_term(
+    fc: *Fcu,
+    raw: str,
+    negative: bool,
+    .local: ?*luna_pool.PoolLocal = null,
+) -> !ElabErr TermId {
+    let decimal = luna_comptime.DecimalValue.parse(raw)! {
+        .InvalidValue => return error ElabErr.InvalidExpression,
+        _ => return error ElabErr.BudgetExhausted,
+    }
+    if negative {
+        let signed = decimal.negate()! {
+            _ => return error ElabErr.BudgetExhausted,
+        }
+        return signed.intern(fc.pool, fc.strings, .local = local)! {
+            _ => return error ElabErr.BudgetExhausted,
+        }
+    }
+    return decimal.intern(fc.pool, fc.strings, .local = local)! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+}
+
 fn float_bits(raw: str, t: TermId) -> !ElabErr Tuple<RawOp, u64> {
     var cleaned = String.new();
     for i in 0u64..raw.len().as(u64) {
@@ -286,7 +306,7 @@ fn float_bits(raw: str, t: TermId) -> !ElabErr Tuple<RawOp, u64> {
 
             return (RawOp.lit_f32, f.to_bits().as(u64));
         },
-        29u32 or 7u32 => {
+        29u32 => {
             let f = parse_f64(text)! {
                 _ => return error ElabErr.InvalidExpression,
             }
@@ -345,6 +365,19 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if float_spelling(text) { TermId.ty_f64 } else { TermId.ty_i32 }
     }
 
+    -- Runtime products require a representable type for each component.
+    -- Give an explicit domain first priority. Without one, use the same
+    -- numeric fallback as ordinary arguments before freezing the product.
+    -- Comptime products retain arbitrary-precision Integer and Float.
+    fn product_item(*self, id: HirNodeId, hint: ?TypeRef) -> !ElabErr ExprId {
+        if hint.is_none() and self.phase() == .runtime_phase and not self.in_spec_context() {
+            if self.numeric_default(id) is fallback? do {
+                return self.check(id, ty(fallback));
+            }
+        }
+        self.check(id, hint)
+    }
+
     -- A contextual literal has to fit every admissible representation.
     -- Branch proofs are temporary. Keep the formal type in BodyIr so each
     -- instance gets its own integer width and signedness.
@@ -363,15 +396,19 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             return sign while fits_integer(magnitude, negative, bits, sign);
             rejected = known;
         } else if fc.pool.tag_of(target) matches .bound or .bound_large or .rigid_type or .associated_type {
-            let all = requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
-                let t? = unit.ptc.proven_constructor(fc.pool, target) else { return false; }
-                let (bits, sign)? = int_info(fc, t) else { return false; }
-                if not fits_integer(magnitude, negative, bits, sign) {
-                    rejected = t;
-                    return false;
-                }
-                signed = signed and sign;
-                true
+            let cases = requirements.by_cases<fc>(self.input.*, unit, 0u32)!;
+            let all = cases.ref.prove_all()# {
+                prove_case(fact) =>
+                    fact.begin<fc>(unit, self.input.*).check(unit) do || -> !ElabErr bool {
+                        let t? = unit.ptc.proven_constructor(fc.pool, target) else { return false; }
+                        let (bits, sign)? = int_info(fc, t) else { return false; }
+                        if not fits_integer(magnitude, negative, bits, sign) {
+                            rejected = t;
+                            return false;
+                        }
+                        signed = signed and sign;
+                        true
+                    },
             }
             return signed while all!;
         }
@@ -391,17 +428,7 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
     fn comptime_number_term(*self, raw: str, float: bool, negative: bool) -> !ElabErr TermId {
         if float {
-            let (_, raw_bits) = float_bits(raw, TermId.ty_f64)!;
-            let sign = 0x8000_0000_0000_0000u64;
-            let bits = if not negative {
-                raw_bits
-            } else if raw_bits >= sign {
-                raw_bits - sign
-            } else {
-                raw_bits + sign
-            }
-            let words = [bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32)];
-            return fc.pool.intern(RawTermTag.val_f64, 0u32, words.as_slice());
+            return decimal_term(fc, raw, negative);
         }
         if integer(raw) is magnitude! do {
             if not negative and magnitude <= i32.MAX.as(u128) {
@@ -539,6 +566,12 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             }
         }
 
+        -- Preserve the canonical decimal through comptime evaluation. Only
+        -- an explicit machine format rounds a Float literal to binary.
+        if target == TermId.ty_float {
+            let term = self.comptime_number_term(raw, true, negative)!;
+            return self.emit(n, RawOp.lit_term, term.raw_u32().as(u64), ty(target));
+        }
         if float or is_float(target) {
             let (op, bits) = float_bits(raw, target)!;
             let e = self.emit(n, op, bits, ty(target));
@@ -881,6 +914,16 @@ test custom_numeric_literal_suffix_dispatches_through_literal_into {
                 .is_err(),
         );
     std.panic.assert_eq(code, luna_base.diag_codes.E2239.number);
+}
+
+test float_literals_keep_decimal_precision_until_machine_conversion {
+    var code = 0u16;
+    let body =
+        expr_tests.program("pure comptime fn n() -> Float { -9007199254740993.99 }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.lit_term));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.lit_f64));
+    let machine = expr_tests.program("fn n() -> f64 { 1.25f64 }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(machine.ref, RawOp.lit_f64));
 }
 
 test unbounded_comptime_integer_literals_exceeding_128_bits_encode_as_val_int_big {

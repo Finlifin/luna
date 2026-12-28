@@ -172,6 +172,22 @@ test inc_bundle_body_edit_reuses_unchanged_instances_and_handles_new_out_and_com
     -- 2. Same source, brand-new `-o` output path: exact `.flinc` hydrate hit!
     let bin2 = join_paths(out_dir.as_str(), "bin2");
     let req2 = SemanticRequest { path: app.as_str(), cache_dir: cache_dir.as_str(), output: bin2.as_str() }
+    -- An LLVM build at the same optimization level cannot hydrate TPDE
+    -- products, even when the project and the output request are identical.
+    var llvm_opts = opts;
+    llvm_opts.backend = BackendKind.llvm;
+    var llvm_fc = Fcu.new(llvm_opts.target);
+    let hydrated =
+        codegen_cache
+            .try_exact_bundle_hydrate(
+                proj1.ref,
+                .build_cmd(.native_object),
+                req2,
+                llvm_opts,
+                llvm_fc.ref,
+                null,
+            );
+    std.panic.assert(not hydrated);
     let r2 = semantic.process(.build_cmd(.native_object), req2, opts).unwrap();
     std.panic.assert_eq(r2.exit_code, 0i32);
     std.panic.assert_eq(run_bin_exit_code(bin2.as_str()), 30i32);
@@ -246,8 +262,15 @@ test inc_bundle_body_edit_reuses_unchanged_instances_and_handles_new_out_and_com
         let b? = inc_ctx.bundle else { std.panic.panic("missing incremental bundle"); }
         let compiled =
             native_pipeline_lower
-                .compile_incremental_dirty_units<
-                    fc.ref>(proj_edit.primary, null, .tpde, opts, bindings.ref, b.ref, plan.ref)
+                .compile_incremental_dirty_units<fc.ref>(
+                    proj_edit.primary,
+                    null,
+                    .tpde,
+                    opts,
+                    bindings.ref,
+                    b.ref,
+                    plan.ref,
+                )
                 .unwrap()
                 .unwrap();
         std.panic.assert_eq(compiled.dirty_units.len(), 1usize);
@@ -652,7 +675,14 @@ test inc_bundle_for_loop_direct_effect_main_hits_splice {
     let bpath = codegen_cache.inc_bundle_path(cache_dir.as_str(), proj1.ref, .tpde, opts, req1).unwrap();
     let b1 = codegen_cache.load_inc_bundle(bpath.as_str()).unwrap();
     std.panic.assert(b1.uses_effect_rt);
-    std.panic.assert(b1.next_synth_serial > 0u32);
+    var saw_helper = false;
+    for i in 0usize..b1.extras.len() {
+        if b1.extras[i].kind.* == codegen_cache.INC_EXTRA_SYNTH {
+            saw_helper = true;
+            break;
+        }
+    }
+    std.panic.assert(saw_helper);
 
     -- Build 2: edit 1 line in `main()` containing `for` loop -> MUST hit `.flinc` (`units <= 3`)!
     std.fs.write_str(main_path.as_str(), src_v2).unwrap();
@@ -707,8 +737,15 @@ test inc_bundle_for_loop_direct_effect_main_hits_splice {
         let b? = inc_ctx.bundle else { std.panic.panic("missing incremental bundle"); }
         let compiled =
             native_pipeline_lower
-                .compile_incremental_dirty_units<
-                    fc.ref>(proj2.primary, null, .tpde, opts, bindings.ref, b.ref, plan.ref)
+                .compile_incremental_dirty_units<fc.ref>(
+                    proj2.primary,
+                    null,
+                    .tpde,
+                    opts,
+                    bindings.ref,
+                    b.ref,
+                    plan.ref,
+                )
                 .unwrap()
                 .unwrap();
         std.panic.assert(compiled.dirty_units.len() <= 3usize);
@@ -727,6 +764,21 @@ test inc_bundle_for_loop_direct_effect_main_hits_splice {
     let r2 = semantic.process(.build_cmd(.native_object), req2, opts).unwrap();
     std.panic.assert_eq(r2.exit_code, 0i32);
     std.panic.assert_eq(run_bin_exit_code(bin2.as_str()), 40i32);
+
+    -- A splice must preserve the cold build's helper symbols and layout.
+    let cold_dir = join_paths(root.as_str(), "fresh-cache");
+    let cold_bin = join_paths(out_dir.as_str(), "fresh-bin");
+    let fresh = SemanticRequest {
+        path: app.as_str(),
+        sysroot: "library",
+        cache_dir: cold_dir.as_str(),
+        output: cold_bin.as_str(),
+    }
+    let cold = semantic.process(.build_cmd(.native_object), fresh, opts).unwrap();
+    std.panic.assert_eq(cold.exit_code, 0i32);
+    let edited_bytes = std.fs.read_str(bin2.as_str()).unwrap();
+    let cold_bytes = std.fs.read_str(cold_bin.as_str()).unwrap();
+    std.panic.assert_eq(edited_bytes.as_slice(), cold_bytes.as_slice());
 
     remove_tree_flat(root.as_str());
 }
@@ -1037,21 +1089,28 @@ test tpde_cached_and_no_cache_produce_identical_elf_text {
         for di in 0usize..cap {
             let d = r1.diagnostics[di];
             let fname = r1.sources.name(d.primary.*.file).unwrap_or("<none>");
-            std.fmt.format_into(
-                diag_dump.ref,
-                "[{} {}@{}: {}] ",
-                d.code.*.format_code().as_str(),
-                fname,
-                d.primary.*.start,
-                d.message.as_str(),
-            );
+            diag_dump
+                .push_str(
+                    std
+                        .fmt
+                        .format(
+                            "[{} {}@{}: {}] ",
+                            d.code.*.format_code().as_str(),
+                            fname,
+                            d.primary.*.start,
+                            d.message.as_str(),
+                        )
+                        .as_str()
+                );
         }
-        std.panic.panic(
-            "tpde det cold build failed exit={} diags={} detail={}",
-            r1.exit_code,
-            r1.diagnostics.len(),
-            diag_dump.as_str(),
-        );
+        std
+            .panic
+            .panic(
+                "tpde det cold build failed exit={} diags={} detail={}",
+                r1.exit_code,
+                r1.diagnostics.len(),
+                diag_dump.as_str(),
+            );
     }
     let r2 = semantic.process(.build_cmd(.native_object), req_warm, opts_cached).unwrap();
     if r2.exit_code != 0i32 {
@@ -1060,7 +1119,14 @@ test tpde_cached_and_no_cache_produce_identical_elf_text {
         } else {
             r2.payload.as_str()
         }
-        std.panic.panic("tpde det warm build failed exit={} diags={} msg={}", r2.exit_code, r2.diagnostics.len(), msg);
+        std
+            .panic
+            .panic(
+                "tpde det warm build failed exit={} diags={} msg={}",
+                r2.exit_code,
+                r2.diagnostics.len(),
+                msg,
+            );
     }
     let r3 = semantic.process(.build_cmd(.native_object), req_nc, opts_nocache).unwrap();
     if r3.exit_code != 0i32 {
@@ -1069,7 +1135,14 @@ test tpde_cached_and_no_cache_produce_identical_elf_text {
         } else {
             r3.payload.as_str()
         }
-        std.panic.panic("tpde det nocache build failed exit={} diags={} msg={}", r3.exit_code, r3.diagnostics.len(), msg);
+        std
+            .panic
+            .panic(
+                "tpde det nocache build failed exit={} diags={} msg={}",
+                r3.exit_code,
+                r3.diagnostics.len(),
+                msg,
+            );
     }
 
     -- a.step()=5, b.step()=7, up=(5+6)+5=16, sys_magic()=11, tag.len=3 => 42
@@ -1086,17 +1159,24 @@ test tpde_cached_and_no_cache_produce_identical_elf_text {
     let h_cold = Digest256.blake3_bytes(bytes_cold.as_slice());
     let h_warm = Digest256.blake3_bytes(bytes_warm.as_slice());
     let h_nc = Digest256.blake3_bytes(bytes_nc.as_slice());
-    if bytes_cold.len() != bytes_nc.len() or bytes_warm.len() != bytes_nc.len() or h_cold != h_nc or h_warm != h_nc {
-        std.panic.panic(
-            "tpde det mismatch dir={} lens=({},{},{}) eq_cold_nc={} eq_warm_nc={} eq_cold_warm={}",
-            out_dir.as_str(),
-            bytes_cold.len(),
-            bytes_warm.len(),
-            bytes_nc.len(),
-            h_cold == h_nc,
-            h_warm == h_nc,
-            h_cold == h_warm,
-        );
+    if
+        bytes_cold.len() != bytes_nc.len()
+            or bytes_warm.len() != bytes_nc.len()
+            or h_cold != h_nc
+            or h_warm != h_nc
+    {
+        std
+            .panic
+            .panic(
+                "tpde det mismatch dir={} lens=({},{},{}) eq_cold_nc={} eq_warm_nc={} eq_cold_warm={}",
+                out_dir.as_str(),
+                bytes_cold.len(),
+                bytes_warm.len(),
+                bytes_nc.len(),
+                h_cold == h_nc,
+                h_warm == h_nc,
+                h_cold == h_warm,
+            );
     }
 
     remove_tree_flat(root.as_str());
@@ -1200,8 +1280,7 @@ test fallback_full_build_reuses_unchanged_cgu_products_bit_exact {
         var atom_set = luna_pipeline.AtomicCguSet.new();
         let sess =
             native_pipeline_lower
-                .lower_all_units<
-                    fc.ref>(
+                .lower_all_units<fc.ref>(
                     p2.primary,
                     null,
                     null,
@@ -1229,7 +1308,11 @@ test fallback_full_build_reuses_unchanged_cgu_products_bit_exact {
     -- Verify SND-CACHE-02 bit-exactness: cached fallback build == `--no-cache` build!
     let bin_cached = join_paths(out_dir.as_str(), "bin_cached");
     let bin_nocache = join_paths(out_dir.as_str(), "bin_nocache");
-    let req_c = SemanticRequest { path: app.as_str(), cache_dir: cache_dir.as_str(), output: bin_cached.as_str() }
+    let req_c = SemanticRequest {
+        path: app.as_str(),
+        cache_dir: cache_dir.as_str(),
+        output: bin_cached.as_str(),
+    }
     var opts_nc = opts;
     opts_nc.no_cache = true;
     let req_nc = SemanticRequest { path: app.as_str(), cache_dir: "", output: bin_nocache.as_str() }

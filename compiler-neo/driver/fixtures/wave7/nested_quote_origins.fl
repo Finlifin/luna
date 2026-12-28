@@ -1,26 +1,18 @@
 use std.prelude.*;
 
-struct Source
-where quote one: *i32, quote two: *i32
-{
+struct Source where quote one: *i32, quote two: *i32 {
     offset: i32,
 }
 
-impl Source<one, two>
-where quote one: *i32, quote two: *i32
-{
+impl Source<one, two> where quote one: *i32, quote two: *i32 {
     fn value(*self) -> i32 = one.* + two.* + self.offset.*;
 }
 
-struct Read
-where quote one: *i32, quote two: *i32, quote src: *Source<one, two>
-{
+struct Read where quote one: *i32, quote two: *i32, quote src: *Source<one, two> {
     index: i32,
 }
 
-impl Read<one, two, src>
-where quote one: *i32, quote two: *i32, quote src: *Source<one, two>
-{
+impl Read<one, two, src> where quote one: *i32, quote two: *i32, quote src: *Source<one, two> {
     fn value(*self, comptime add: bool) -> i32 {
         let x = src.value();
         inline if add { x + self.index.* } else { x }

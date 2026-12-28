@@ -212,15 +212,11 @@ fn normalize_int_binary_aux0(code: u32, ty: TypeId) -> u32 {
         code == RawOp.int_sub.code().as(u32) => FlowIntBinOp.int_sub.code(),
         code == RawOp.int_mul.code().as(u32) => FlowIntBinOp.int_mul.code(),
         code
-            == RawOp
-                .int_div_trunc
-                .code()
-                .as(u32) => if is_u { FlowIntBinOp.int_udiv.code() } else { FlowIntBinOp.int_sdiv.code() },
+            == RawOp.int_div_trunc.code().as(u32) =>
+            if is_u { FlowIntBinOp.int_udiv.code() } else { FlowIntBinOp.int_sdiv.code() },
         code
-            == RawOp
-                .int_rem_trunc
-                .code()
-                .as(u32) => if is_u { FlowIntBinOp.int_urem.code() } else { FlowIntBinOp.int_srem.code() },
+            == RawOp.int_rem_trunc.code().as(u32) =>
+            if is_u { FlowIntBinOp.int_urem.code() } else { FlowIntBinOp.int_srem.code() },
         else => code,
     }
 }
@@ -913,6 +909,14 @@ where
     let flow_op = map_raw_iir_op(raw_op);
     var val_in = Vec<FlowValId, .A = A, .allocator = alloc>.new();
     var aux_words = Vec<u32, .A = A, .allocator = alloc>.new();
+    -- Preserve label metadata after the control header.
+    raw_op match {
+        .return_op => aux_words.try_extend_from_slice(EarlyExitKind.ret_val.control_header().as_slice())!,
+        .break_op => aux_words.try_extend_from_slice(EarlyExitKind.break_loop.control_header().as_slice())!,
+        .continue_op =>
+            aux_words.try_extend_from_slice(EarlyExitKind.continue_loop.control_header().as_slice())!,
+        _ => {},
+    }
     var ptr_param_hint: ?u32 = null;
 
     if unit.operands(inst_id) is ops? do {
@@ -984,9 +988,6 @@ where
     }
 
     raw_op match {
-        .return_op => aux_words.try_push(EarlyExitKind.ret_val.code())!,
-        .break_op => aux_words.try_push(EarlyExitKind.break_loop.code())!,
-        .continue_op => aux_words.try_push(EarlyExitKind.continue_loop.code())!,
         .int_binary => aux_words.try_push(OverflowMode.checked_trap.code())!,
         _ => {},
     }
@@ -1199,8 +1200,7 @@ where
     requires A :- Allocator,
     quote .alloc: lift *A = DefaultAllocator.default,
 {
-    deliver_domain_alloc<
-        alloc>(
+    deliver_domain_alloc<alloc>(
         FlowErr,
         try_lower_iir_to_flow_structured<.A = A, .alloc = alloc>(
             unit,

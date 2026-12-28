@@ -292,7 +292,9 @@ unsafe fn decode_b64_tail_raw(src: *u8, rem: usize, dst: *u8, dec_lut: *u8, stri
     2usize
 }
 
-pub fn encode_base64_into(input: Slice<u8>, out: *W, .config: Base64Config = Base64Config.new()) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+pub fn encode_base64_into(input: Slice<u8>, out: *W, .config: Base64Config = Base64Config.new()) -> ![CodecErr, W.Err] void
+where W :- ByteWriter, requires separated(input, out)
+{
     let len = input.len();
     return while len == 0usize;
 
@@ -440,7 +442,9 @@ impl Base64StdCodec {
 }
 
 impl WireEncode<.base64_std> for Base64StdCodec {
-    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void
+    where W :- ByteWriter, requires separated(input, out)
+    {
         encode_base64_into(input, out, .config = self.config.*)
     }
 
@@ -462,7 +466,9 @@ impl Base64UrlCodec {
 }
 
 impl WireEncode<.base64_url> for Base64UrlCodec {
-    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void
+    where W :- ByteWriter, requires separated(input, out)
+    {
         encode_base64_into(input, out, .config = self.config.*)
     }
 

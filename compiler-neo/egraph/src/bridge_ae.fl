@@ -19,8 +19,8 @@ use bridge_materialize.{
     ScopedU32ToU32Map,
     ScopedU32ToU64Map,
     ae_subop_to_flow_aux,
-    flow_subop_from_aux,
     comparable_operands,
+    flow_subop_from_aux,
     is_safe_pure_materialize_aux,
     is_safe_to_ingest_binary,
     pack_simd_aux_u64,
@@ -34,7 +34,6 @@ use bridge_materialize.{
 use builtin.math.bit_or;
 use errors.EGraphErr;
 use ids.AeNodeId;
-use superopt_rules.try_build_phase1_certified_rule_pool;
 use luna_base.deliver_domain_alloc;
 use luna_flow_ir.{
     FlowGraph,
@@ -51,6 +50,7 @@ use luna_pipeline.IsaFeatureMask;
 use luna_pool.TypeId;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect}
 use std.prelude.*;
+use superopt_rules.try_build_phase1_certified_rule_pool;
 
 struct OwnerChildIndex
 where
@@ -178,10 +178,10 @@ where
     requires separated(pre_nodes, graph.node_views()),
     outcomes
         graph
-            .mutate_view_outcomes(
-                alloc,
-                union_view(graph.node_views(), pre_nodes.buffer(), mat_memo.data_views()),
-            )
+        .mutate_view_outcomes(
+            alloc,
+            union_view(graph.node_views(), pre_nodes.buffer(), mat_memo.data_views()),
+        )
             and modify(pre_nodes, mat_memo, ae, ae_to_live_val)
             and read(ae_to_live_val.vals_view()),
 {
@@ -197,7 +197,14 @@ where
         return FlowValId.new(row.data.as(u32));
     }
     if row.op.code() == FlowOpKind.const_int.code() {
-        let cv = try_materialize_const_node(graph, region, row.ty, row.data, pre_nodes)!;
+        let cv =
+            try_materialize_const_node(
+                graph,
+                region,
+                row.ty,
+                ae.integers.*.canonical(row.ty, row.data),
+                pre_nodes,
+            )!;
         mat_memo.try_insert(rep.raw_u32(), cv.raw_u32())!;
         return cv;
     }
@@ -326,8 +333,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(graph, ae, ae_to_live_val, val_to_const, val_remap, stats)
-            and alloc_effect(alloc)
+        modify(graph, ae, ae_to_live_val, val_to_const, val_remap, stats) and alloc_effect(alloc)
             and kill(
                 graph.hot_view(),
                 graph.undo_view(),
@@ -346,7 +352,7 @@ where
             flags: FlowNodeFlags.PURE_INLINE,
             region: hot.region,
             result_ty: hot.result_ty,
-            data: aegraph.canonical_integer(hot.result_ty, best_row.data),
+            data: ae.integers.*.canonical(hot.result_ty, best_row.data),
         }
         graph.try_update_hot_row(nid, folded_hot)! {
             AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
@@ -627,7 +633,7 @@ where
                 let raw_r = graph.packet_val_in(pkt, 1usize).unwrap();
                 let l_res = FlowValId.new(val_remap.resolve_transitive(raw_l.raw_u32())).unwrap_or(raw_l);
                 let r_res = FlowValId.new(val_remap.resolve_transitive(raw_r.raw_u32())).unwrap_or(raw_r);
-                if comparable_operands(graph, l_res, r_res) {
+                if comparable_operands(graph, l_res, r_res, .integers = ae.integers.*) {
                     let (_, lhs_ae) =
                         try_get_or_add_ae_val(
                             graph,
@@ -1169,7 +1175,9 @@ where
                     let rhs_v_res =
                         FlowValId.new(val_remap.resolve_transitive(raw_r.raw_u32())).unwrap_or(raw_r);
                     let rhs_const = val_to_const.get(rhs_v_res.raw_u32());
-                    if is_safe_to_ingest_binary(graph, hot, pkt, sub, rhs_const) {
+                    if
+                        is_safe_to_ingest_binary(graph, hot, pkt, sub, rhs_const, .integers = ae.integers.*)
+                    {
                         let (orig_lhs, lhs_ae) =
                             try_get_or_add_ae_val(
                                 graph,
@@ -1251,16 +1259,12 @@ where
                                                 let comm_swapped_only =
                                                     best_row.sub_op.is_commutative()
                                                         and new_aux0 == aux0
-                                                        and (if l_peek is lv? do {
-                                                            lv.raw_u32() == orig_rhs.raw_u32()
-                                                        } else {
-                                                            false
-                                                        })
-                                                        and (if r_peek is rv? do {
-                                                            rv.raw_u32() == orig_lhs.raw_u32()
-                                                        } else {
-                                                            false
-                                                        });
+                                                        and (if
+                                                        l_peek is lv? do
+                                                    { lv.raw_u32() == orig_rhs.raw_u32() } else { false })
+                                                        and (if
+                                                        r_peek is rv? do
+                                                    { rv.raw_u32() == orig_lhs.raw_u32() } else { false });
                                                 let will_change =
                                                     (new_aux0 != aux0 or not l_same or not r_same)
                                                         and not comm_swapped_only;
@@ -1357,23 +1361,23 @@ fn try_apply_aegraph_body(
     max_nodes: u32,
     active_features: IsaFeatureMask,
     rule_mask: ?CertifiedRuleMask,
+    integers: aegraph.IntegerContext,
 ) -> ![AllocErr, EGraphErr] FlowRewriteStats
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes graph.mutate_outcomes(alloc),
+    outcomes graph.mutate_outcomes(alloc) and read(integers'reach),
 {
     var stats = FlowRewriteStats.ZERO;
     let eff_rule_mask = if rule_mask is m? do {
         m
     } else {
-        let pool =
-            try_build_phase1_certified_rule_pool<.A = A, .alloc = alloc>(active_features)! {
-                AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
-                AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
-                _ => return error EGraphErr.InvalidNodeId,
-            }
+        let pool = try_build_phase1_certified_rule_pool<.A = A, .alloc = alloc>(active_features)! {
+            AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+            AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+            _ => return error EGraphErr.InvalidNodeId,
+        }
         pool.activation_mask()
     }
     let n_regs = graph.region_count();
@@ -1384,7 +1388,12 @@ where
     let children = try_build_owner_child_index(graph)!;
     var ae =
         AeGraph<.A = A, .allocator = alloc>
-            .new(.max_nodes = max_nodes, .active_features = active_features, .rule_mask = eff_rule_mask);
+            .new(
+                .max_nodes = max_nodes,
+                .active_features = active_features,
+                .rule_mask = eff_rule_mask,
+                .integers = integers,
+            );
     var val_to_ae = ScopedU32ToAeMap<.A = A, .allocator = alloc>.new();
     var ae_to_live_val = ScopedDenseU32Map<.A = A, .allocator = alloc>.new();
     var val_to_const = ScopedU32ToU64Map<.A = A, .allocator = alloc>.new();
@@ -1455,15 +1464,16 @@ pub fn try_apply_aegraph_to_flow(
     .max_nodes: u32 = DEFAULT_AE_MAX_NODES,
     .active_features: IsaFeatureMask = IsaFeatureMask.X86_64_BASELINE,
     .rule_mask: ?CertifiedRuleMask = null,
+    .integers: aegraph.IntegerContext = aegraph.IntegerContext {},
 ) -> ![AllocErr, EGraphErr] FlowRewriteStats
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes graph.mutate_outcomes(alloc),
+    outcomes graph.mutate_outcomes(alloc) and read(integers'reach),
 {
     let tx = graph.begin_tx();
-    let res = try_apply_aegraph_body(graph, max_nodes, active_features, rule_mask);
+    let res = try_apply_aegraph_body(graph, max_nodes, active_features, rule_mask, integers);
     res match {
         stats! => {
             tx.commit(graph);
@@ -1481,21 +1491,22 @@ pub fn apply_aegraph_to_flow(
     .max_nodes: u32 = DEFAULT_AE_MAX_NODES,
     .active_features: IsaFeatureMask = IsaFeatureMask.X86_64_BASELINE,
     .rule_mask: ?CertifiedRuleMask = null,
+    .integers: aegraph.IntegerContext = aegraph.IntegerContext {},
 ) -> !DecideAllocErr(alloc) !EGraphErr FlowRewriteStats
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes graph.mutate_outcomes(alloc),
+    outcomes graph.mutate_outcomes(alloc) and read(integers'reach),
 {
-    deliver_domain_alloc<
-        alloc>(
+    deliver_domain_alloc<alloc>(
         EGraphErr,
         try_apply_aegraph_to_flow(
             graph,
             .max_nodes = max_nodes,
             .active_features = active_features,
             .rule_mask = rule_mask,
+            .integers = integers,
         ),
     )
 }

@@ -80,6 +80,7 @@ pub enum AeSubOp {
     csinc_select,
     csinv_select,
     csneg_select,
+    slot_var,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for AeSubOp;
@@ -88,11 +89,11 @@ unsafe impl Send for AeSubOp {}
 
 unsafe impl Sync for AeSubOp {}
 
--- Compact bitmask of Tier-0 `ProofCert`-admitted rewrite families extracted
--- from a live `RulePool`. Zero-allocation `Copy` value shared by `AeGraph`,
--- `egglog`, `bridge_ae`, and `bridge_statewalk`.
+-- Eight private byte lanes. Zero disables a family. A nonzero lane
+-- bounds the actual word width for which the RulePool holds evidence.
 pub struct CertifiedRuleMask {
-    pub bits: u32,
+    widths: u64,
+    target: IsaFeatureMask,
 }
 
 derive Clone, Copy, Eq, Debug for CertifiedRuleMask;
@@ -102,85 +103,27 @@ unsafe impl Send for CertifiedRuleMask {}
 unsafe impl Sync for CertifiedRuleMask {}
 
 impl CertifiedRuleMask {
-    pub const EMPTY: Self = Self { bits: 0u32 }
+    pub const EMPTY: Self = Self { widths: 0u64, target: IsaFeatureMask.EMPTY }
 
-    pub const BIT_POW2_REM_MASK: u32 = 0x0001u32;
-    pub const BIT_REDUNDANT_MASK: u32 = 0x0002u32;
-    pub const BIT_BLSR: u32 = 0x0004u32;
-    pub const BIT_ANDN: u32 = 0x0008u32;
-    pub const BIT_BEXTR: u32 = 0x0010u32;
-    pub const BIT_SBFX: u32 = 0x0020u32;
-    pub const BIT_EXTR: u32 = 0x0040u32;
-    pub const BIT_INT_MADD: u32 = 0x0080u32;
-    pub const BIT_JSON_STOP_LUT: u32 = 0x0100u32;
-    pub const BIT_UTF8_ASCII_MSB: u32 = 0x0200u32;
-    pub const BIT_UTF8_CONT_CMP: u32 = 0x0400u32;
-    pub const BIT_RBIT: u32 = 0x0800u32;
-    pub const BIT_CLZ: u32 = 0x1000u32;
-    pub const BIT_CSEL: u32 = 0x2000u32;
-    pub const BIT_CSINC: u32 = 0x4000u32;
-
-    pub pure fn bit_for_pair(match_op: AeSubOp, replace_op: AeSubOp) -> u32 {
-        (match_op, replace_op) match {
-            (.int_urem, .bit_and) => Self.BIT_POW2_REM_MASK,
-            (.bit_and, .none) => Self.BIT_REDUNDANT_MASK,
-            (.bit_and, .bit_blsr) => Self.BIT_BLSR,
-            (.bit_and, .bit_andn) => Self.BIT_ANDN,
-            (.bit_and, .bit_bextr) => Self.BIT_BEXTR,
-            (.bit_sar, .bit_sbfx) => Self.BIT_SBFX,
-            (.bit_or, .bit_extr) => Self.BIT_EXTR,
-            (.int_add, .int_madd) => Self.BIT_INT_MADD,
-            (.bit_or, .simd_byte_lut) => Self.BIT_JSON_STOP_LUT,
-            (.bit_and, .cmov_select) => Self.BIT_UTF8_ASCII_MSB,
-            (.bit_and, .simd_byte_lut) => Self.BIT_UTF8_CONT_CMP,
-            (.bit_or, .bit_rbit) => Self.BIT_RBIT,
-            (.scalar_cmp, .bit_lzcnt) => Self.BIT_CLZ,
-            (.scalar_cmp, .cmov_select) => Self.BIT_CSEL,
-            (.int_add, .csinc_select) => Self.BIT_CSINC,
-            _ => 0u32,
-        }
+    pure fn limit(self, family: rule_ir.RuleFamily) -> u32 {
+        bit_and(self.widths.wrapping_shr(family.lane()), 255u64).as(u32)
     }
 
-    pub pure fn for_features(f: IsaFeatureMask) -> Self {
-        var b = bit_or(Self.BIT_POW2_REM_MASK, Self.BIT_REDUNDANT_MASK);
-        if f.bmi1 {
-            b = bit_or(b, bit_or(Self.BIT_BLSR, bit_or(Self.BIT_ANDN, Self.BIT_BEXTR)));
-        }
-        if f.avx2 and f.ssse3 {
-            b = bit_or(b, Self.BIT_JSON_STOP_LUT);
-        }
-        if f.sse2 {
-            b = bit_or(b, bit_or(Self.BIT_UTF8_ASCII_MSB, Self.BIT_UTF8_CONT_CMP));
-        }
-        if f.neon {
-            b =
-                bit_or(
-                    b,
-                    bit_or(
-                        bit_or(Self.BIT_ANDN, Self.BIT_BEXTR),
-                        bit_or(
-                            bit_or(Self.BIT_SBFX, Self.BIT_EXTR),
-                            bit_or(
-                                bit_or(Self.BIT_INT_MADD, Self.BIT_JSON_STOP_LUT),
-                                bit_or(bit_or(Self.BIT_RBIT, Self.BIT_CLZ), bit_or(Self.BIT_CSEL, Self.BIT_CSINC)),
-                            ),
-                        ),
-                    ),
-                );
-        }
-        Self { bits: b }
+    pure fn include(self, family: rule_ir.RuleFamily, width: u16, target: IsaFeatureMask) -> Self {
+        let shift = family.lane();
+        return self while self.limit(family) >= width.as(u32);
+        let other = bit_and(self.widths, bit_xor(u64.MAX, 255u64.wrapping_shl(shift)));
+        Self { widths: bit_or(other, width.as(u64).wrapping_shl(shift)), target: target }
     }
 
-    pub pure fn has_pow2_rem_mask(self) -> bool = bit_and(self.bits, Self.BIT_POW2_REM_MASK) != 0u32;
-    pub pure fn has_redundant_mask(self) -> bool = bit_and(self.bits, Self.BIT_REDUNDANT_MASK) != 0u32;
-    pub pure fn has_bit_blsr(self) -> bool = bit_and(self.bits, Self.BIT_BLSR) != 0u32;
-    pub pure fn has_bit_andn(self) -> bool = bit_and(self.bits, Self.BIT_ANDN) != 0u32;
-    pub pure fn has_bit_bextr(self) -> bool = bit_and(self.bits, Self.BIT_BEXTR) != 0u32;
-    pub pure fn has_bit_sbfx(self) -> bool = bit_and(self.bits, Self.BIT_SBFX) != 0u32;
-    pub pure fn has_bit_extr(self) -> bool = bit_and(self.bits, Self.BIT_EXTR) != 0u32;
-    pub pure fn has_int_madd(self) -> bool = bit_and(self.bits, Self.BIT_INT_MADD) != 0u32;
-    pub pure fn union_with(self, other: Self) -> Self = Self { bits: bit_or(self.bits, other.bits) };
-    pub pure fn active_count(self) -> u32 = self.bits.count_ones();
+    pure fn for_target(self, target: IsaFeatureMask) -> Self {
+        if rule_loader.features_supported(self.target, target) { self } else { Self.EMPTY }
+    }
+
+    pub pure fn allows(self, family: rule_ir.RuleFamily, width: ?u32) -> bool {
+        let w? = width else { return false; }
+        w > 0u32 and w <= self.limit(family)
+    }
 }
 
 pub pure fn pow2_shift_u64(v: u64) -> ?u32 {
@@ -215,6 +158,7 @@ pub pure fn bit_width_of_ty(ty: TypeId) -> ?u32 {
         raw == TermId.ty_u16.raw_u32() or raw == TermId.ty_i16.raw_u32() => 16u32,
         raw == TermId.ty_u32.raw_u32() or raw == TermId.ty_i32.raw_u32() => 32u32,
         raw == TermId.ty_u64.raw_u32() or raw == TermId.ty_i64.raw_u32() => 64u32,
+        raw == TermId.ty_u128.raw_u32() or raw == TermId.ty_i128.raw_u32() => 128u32,
         else => null,
     }
 }
@@ -225,61 +169,171 @@ pub pure fn is_signed_int_ty(ty: TypeId) -> bool {
         or raw == TermId.ty_i16.raw_u32()
         or raw == TermId.ty_i32.raw_u32()
         or raw == TermId.ty_i64.raw_u32()
+        or raw == TermId.ty_i128.raw_u32()
+        or raw == TermId.ty_isize.raw_u32()
+}
+
+-- Type identities are local to the semantic pool. Only preinterned
+-- integers have target-independent widths encoded by their identity.
+-- The immediate and range representations hold at most one machine word.
+pure fn low_mask(width: u32) -> ?u64 {
+    return null while width == 0u32 or width > 64u32;
+    u64.MAX.wrapping_shr(64u32 - width)
 }
 
 pub pure fn type_all_ones_mask(ty: TypeId) -> ?u64 {
-    let w? = bit_width_of_ty(ty) else { return null; }
-    w match {
-        8u32 => 0xFFu64,
-        16u32 => 0xFFFFu64,
-        32u32 => 0xFFFF_FFFFu64,
-        64u32 => u64.MAX,
-        _ => null,
+    let width? = bit_width_of_ty(ty) else { return null; }
+    low_mask(width)
+}
+
+-- Snapshot only the extended scalar domains used by this graph. Interner
+-- access can synchronize or touch mounted images, so rewriting keeps no
+-- pool pointer. Ordinary native widths require no side-table allocation.
+pub struct IntegerSnapshot {
+    shapes: bridge_materialize.ScopedU32ToU64Map,
+}
+
+impl IntegerSnapshot {
+    fn new() -> Self {
+        Self { shapes: bridge_materialize.ScopedU32ToU64Map.new() }
+    }
+
+    fn try_observe(*self, pool: *luna_pool.SemanticPool, term: TermId) -> !AllocErr void {
+        return while term.is_preinterned() or self.shapes.get(term.raw_u32()).is_some();
+        return while not pool.contains(term);
+        var width = 0u32;
+        var signed = false;
+        if pool.tag_of(term) == .primitive_bitvec {
+            width = pool.data_of(term);
+        } else if pool.integer_shape(term) is shape? do {
+            width = shape.width.as(u32);
+            signed = shape.signed;
+        }
+        if width != 0u32 {
+            let sign = if signed { 1u64.wrapping_shl(32u32) } else { 0u64 }
+            self.shapes.try_insert(term.raw_u32(), bit_or(sign, width.as(u64)))!;
+        }
+    }
+
+    pub fn try_capture(graph: *luna_flow_ir.FlowGraph, pool: ?*luna_pool.SemanticPool) -> !AllocErr Self {
+        var out = Self.new();
+        let source? = pool else { return out; }
+        for i in 0usize..graph.node_count() {
+            let id? = luna_flow_ir.FlowNodeId.from_index(i) else { continue; }
+            let ty? = graph.result_ty_of(id) else { continue; }
+            out.try_observe(source, ty.term())!;
+        }
+        for i in 0usize..graph.region_count() {
+            let id? = luna_flow_ir.FlowRegionId.from_index(i) else { continue; }
+            let region? = graph.region_row(id) else { continue; }
+            for j in 0usize..region.args.len_usize() {
+                let raw? = graph.extra_word(region.args.start_usize() + j) else { continue; }
+                let arg? = luna_flow_ir.FlowValId.new(raw) else { continue; }
+                let ty? = graph.value_type(arg) else { continue; }
+                out.try_observe(source, ty.term())!;
+            }
+        }
+        out
     }
 }
 
--- FlowIR stores scalars in a 64-bit register. Reconstruct its canonical
--- representation after doing modular arithmetic in the operand width.
-pub pure fn canonical_integer(ty: TypeId, value: u64) -> u64 {
-    let mask? = type_all_ones_mask(ty) else { return value; }
-    let low = bit_and(value, mask);
-    return low while not is_signed_int_ty(ty) or low <= mask.wrapping_shr(1u32);
-    bit_or(low, bit_xor(mask, u64.MAX))
+pub struct IntegerContext {
+    pub snapshot: ?*IntegerSnapshot = null,
+    pub pointer_bits: u32 = 0u32,
 }
 
-pub pure fn bit_extract_control(ty: TypeId, start: u64, len: u32) -> ?u64 {
-    let w? = bit_width_of_ty(ty) else { return null; }
-    return null while w < 16u32 or len == 0u32 or start >= w.as(u64);
-    return null while len > w - start.as(u32);
-    bit_or(start, len.as(u64).wrapping_shl(8u32))
-}
+derive Clone, Copy for IntegerContext;
 
-pub pure fn fold_integer_binary(sub: AeSubOp, ty: TypeId, raw_a: u64, raw_b: u64) -> ?u64 {
-    if sub matches .bit_shr or .int_udiv or .int_urem {
-        return null while is_signed_int_ty(ty);
+impl IntegerContext {
+    pub fn width(self, ty: TypeId) -> ?u32
+    where
+        outcomes read(self'reach),
+    {
+        if bit_width_of_ty(ty) is bits? do {
+            return bits;
+        }
+        let term = ty.term();
+        if term == TermId.ty_usize or term == TermId.ty_isize {
+            return null while self.pointer_bits == 0u32;
+            return self.pointer_bits;
+        }
+        let snapshot = self.snapshot?;
+        snapshot.shapes.get(term.raw_u32())?.as(u32)
     }
-    let ty_mask? = type_all_ones_mask(ty) else { return null; }
-    let bw? = bit_width_of_ty(ty) else { return null; }
-    let a = bit_and(raw_a, ty_mask);
-    let b = bit_and(raw_b, ty_mask);
-    let folded: ?u64 = sub match {
-        .int_add => bit_and(a.wrapping_add(b), ty_mask),
-        .int_sub => bit_and(a.wrapping_sub(b), ty_mask),
-        .int_mul => bit_and(a.wrapping_mul(b), ty_mask),
-        .bit_and => bit_and(a, b),
-        .bit_or => bit_or(a, b),
-        .bit_xor => bit_xor(a, b),
-        .bit_shl => if b < bw.as(u64) { bit_and(a.wrapping_shl(b.as(u32)), ty_mask) } else { null },
-        .bit_shr => if b < bw.as(u64) { a.wrapping_shr(b.as(u32)) } else { null },
-        .int_udiv => if b != 0u64 { a / b } else { null },
-        .int_urem => if b != 0u64 { a % b } else { null },
-        _ => null,
+
+    -- A nominal type can wrap an IEEE float. A comparison on a type
+    -- outside the known domains must retain its original semantics.
+    fn ordered(self, ty: TypeId) -> bool {
+        ty.term() == TermId.ty_bool or self.width(ty).is_some()
     }
-    let result? = folded else { return null; }
-    canonical_integer(ty, result)
+
+    pub fn signed(self, ty: TypeId) -> bool
+    where
+        outcomes read(self'reach),
+    {
+        let term = ty.term();
+        return is_signed_int_ty(ty) while term.is_preinterned();
+        let snapshot? = self.snapshot else { return false; }
+        let packed? = snapshot.shapes.get(term.raw_u32()) else { return false; }
+        packed.wrapping_shr(32u32) != 0u64
+    }
+
+    pub fn mask(self, ty: TypeId) -> ?u64
+    where
+        outcomes read(self'reach),
+    {
+        low_mask(self.width(ty)?)
+    }
+
+    -- Reconstruct the sign extension used by the FlowIR register ABI.
+    fn canonical(self, ty: TypeId, value: u64) -> u64 {
+        let mask? = self.mask(ty) else { return value; }
+        let low = bit_and(value, mask);
+        return low while not self.signed(ty) or low <= mask.wrapping_shr(1u32);
+        bit_or(low, bit_xor(mask, u64.MAX))
+    }
+
+    fn extract_control(self, ty: TypeId, start: u64, len: u32) -> ?u64 {
+        let w = self.width(ty)?;
+        return null while w < 16u32 or w > 64u32 or len == 0u32 or start >= w.as(u64);
+        return null while len > w - start.as(u32);
+        bit_or(start, len.as(u64).wrapping_shl(8u32))
+    }
+
+    fn fold(self, sub: AeSubOp, ty: TypeId, raw_a: u64, raw_b: u64) -> ?u64 {
+        if sub matches .bit_shr or .int_udiv or .int_urem {
+            return null while self.signed(ty);
+        }
+        let ty_mask? = self.mask(ty) else { return null; }
+        let bw? = self.width(ty) else { return null; }
+        return null while (sub matches .bit_shl or .bit_shr or .bit_sar) and raw_b >= bw.as(u64);
+        let a = bit_and(raw_a, ty_mask);
+        let b = bit_and(raw_b, ty_mask);
+        let folded: ?u64 = sub match {
+            .int_add => bit_and(a.wrapping_add(b), ty_mask),
+            .int_sub => bit_and(a.wrapping_sub(b), ty_mask),
+            .int_mul => bit_and(a.wrapping_mul(b), ty_mask),
+            .bit_and => bit_and(a, b),
+            .bit_or => bit_or(a, b),
+            .bit_xor => bit_xor(a, b),
+            .bit_shl => if b < bw.as(u64) { bit_and(a.wrapping_shl(b.as(u32)), ty_mask) } else { null },
+            .bit_shr => if b < bw.as(u64) { a.wrapping_shr(b.as(u32)) } else { null },
+            .int_udiv => if b != 0u64 { a / b } else { null },
+            .int_urem => if b != 0u64 { a % b } else { null },
+            _ => null,
+        }
+        let result? = folded else { return null; }
+        self.canonical(ty, result)
+    }
 }
 
+fn fold_integer_binary(sub: AeSubOp, ty: TypeId, raw_a: u64, raw_b: u64) -> ?u64 {
+    IntegerContext {}.fold(sub, ty, raw_a, raw_b)
+}
 
+fn bit_extract_control(ty: TypeId, start: u64, len: u32) -> ?u64 {
+    IntegerContext {}.extract_control(ty, start, len)
+}
 
 impl AeSubOp {
     pub pure fn code(self) -> u16 {
@@ -336,6 +390,7 @@ impl AeSubOp {
             .csinc_select => 49u16,
             .csinv_select => 50u16,
             .csneg_select => 51u16,
+            .slot_var => 52u16,
         }
     }
 
@@ -348,7 +403,7 @@ impl AeSubOp {
 
     pub pure fn op_cost(self) -> u16 {
         self match {
-            .none or .union_node => 0u16,
+            .none or .union_node or .slot_var => 0u16,
             .int_add
             or .int_sub
             or .int_neg
@@ -411,29 +466,14 @@ pub pure fn eval_reflexive_cmp(cc_raw: u32) -> ?u64 {
 
 pub pure fn eval_const_scalar_cmp(cc_raw: u32, bw: u32, a_raw: u64, b_raw: u64) -> ?u64 {
     let cc? = FlowCmpKind.from_code(cc_raw) else { return null; }
-    let mask = bw match {
-        8u32 => 0xFFu64,
-        16u32 => 0xFFFFu64,
-        32u32 => 0xFFFF_FFFFu64,
-        64u32 => u64.MAX,
-        _ => return null,
-    }
+    let mask? = low_mask(bw) else { return null; }
     let ua = bit_and(a_raw, mask);
     let ub = bit_and(b_raw, mask);
-    let sa: i64 = bw match {
-        8u32 => ua.as(u8)'bitvec.as(i8).as(i64),
-        16u32 => ua.as(u16)'bitvec.as(i16).as(i64),
-        32u32 => ua.as(u32)'bitvec.as(i32).as(i64),
-        64u32 => ua'bitvec.as(i64),
-        _ => return null,
-    }
-    let sb: i64 = bw match {
-        8u32 => ub.as(u8)'bitvec.as(i8).as(i64),
-        16u32 => ub.as(u16)'bitvec.as(i16).as(i64),
-        32u32 => ub.as(u32)'bitvec.as(i32).as(i64),
-        64u32 => ub'bitvec.as(i64),
-        _ => return null,
-    }
+
+    -- Bias by the sign bit to compare signed values at any bit width.
+    let sign = 1u64.wrapping_shl(bw - 1u32);
+    let sa = bit_xor(ua, sign);
+    let sb = bit_xor(ub, sign);
     let res: ?bool = cc match {
         .eq => ua == ub,
         .ne => ua != ub,
@@ -520,9 +560,10 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    integers: IntegerContext,
     pub max_nodes: u32,
     pub active_features: IsaFeatureMask,
-    pub certified_rules: CertifiedRuleMask,
+    certified_rules: CertifiedRuleMask,
     pub rewrites_applied: u32,
     pub pool_rules_fired: u32,
     pub hit_node_budget: bool,
@@ -567,11 +608,16 @@ where
         .max_nodes: u32 = DEFAULT_AE_MAX_NODES,
         .active_features: IsaFeatureMask = IsaFeatureMask.X86_64_BASELINE,
         .rule_mask: ?CertifiedRuleMask = null,
-    ) -> Self {
+        .integers: IntegerContext = IntegerContext {},
+    ) -> &integers'reach Self
+    where
+        outcomes read(integers'reach),
+    {
         Self {
+            integers: integers,
             max_nodes: max_nodes,
             active_features: active_features,
-            certified_rules: rule_mask.unwrap_or(CertifiedRuleMask.for_features(active_features)),
+            certified_rules: rule_mask.unwrap_or(CertifiedRuleMask.EMPTY).for_target(active_features),
             rewrites_applied: 0u32,
             pool_rules_fired: 0u32,
             hit_node_budget: false,
@@ -868,8 +914,8 @@ where
 
         if sub.code() == AeSubOp.bit_not.code() {
             if self.const_val_of(src) is raw_a? do {
-                if type_all_ones_mask(ty) is ty_mask? do {
-                    let fv = bit_xor(bit_and(raw_a, ty_mask), ty_mask);
+                if self.integers.*.mask(ty) is ty_mask? do {
+                    let fv = self.integers.*.canonical(ty, bit_xor(bit_and(raw_a, ty_mask), ty_mask));
                     if self.try_add_const(ty, fv) is cnode! do {
                         if
                             self
@@ -919,8 +965,8 @@ where
 
         if sub.code() == AeSubOp.int_neg.code() {
             if self.const_val_of(src) is raw_a? do {
-                if type_all_ones_mask(ty) is ty_mask? do {
-                    let fv = bit_and(0u64.wrapping_sub(bit_and(raw_a, ty_mask)), ty_mask);
+                if self.integers.*.mask(ty) is ty_mask? do {
+                    let fv = self.integers.*.canonical(ty, 0u64.wrapping_sub(raw_a));
                     if self.try_add_const(ty, fv) is cnode! do {
                         if
                             self
@@ -970,7 +1016,7 @@ where
 
         -- scalar_conv: 幂等同型转换消去 `conv(T, k, conv(T, k, x)) => conv(T, k, x)` + 常量 movsxd 折叠
         if sub.code() == AeSubOp.scalar_conv.code() {
-            if data == 1u64 and bit_width_of_ty(ty) == 64u32 {
+            if data == 1u64 and self.integers.*.width(ty) == 64u32 {
                 if self.const_val_of(src) is raw_a? do {
                     let sext_v = raw_a.as(u32)'bitvec.as(i32).as(i64)'bitvec.as(u64);
                     if self.try_add_const(ty, sext_v) is cnode! do {
@@ -1163,7 +1209,7 @@ where
     {
         let raw_a? = c_lhs else { return null; }
         let raw_b? = c_rhs else { return null; }
-        let folded = fold_integer_binary(sub, ty, raw_a, raw_b);
+        let folded = self.integers.*.fold(sub, ty, raw_a, raw_b);
         let fv? = folded else { return null; }
         self.try_add_const_opt(ty, fv)
     }
@@ -1173,13 +1219,13 @@ where
         outcomes self.mutate_outcomes(alloc),
     {
         if pow2_shift_u64(c_val) is sh_amt? do {
-            let width? = bit_width_of_ty(ty) else { return null; }
+            let width? = self.integers.*.width(ty) else { return null; }
             return null while sh_amt >= width;
             let sh_c? = self.try_add_const_opt(ty, sh_amt.as(u64)) else { return null; }
             return self.try_append_pure_opt(.bit_shl, ty, x, sh_c);
         }
         let (sh_k, is_add)? = small_const_mul_decomp(c_val) else { return null; }
-        let bw? = bit_width_of_ty(ty) else { return null; }
+        let bw? = self.integers.*.width(ty) else { return null; }
         return null while sh_k >= bw;
         let sh_c? = self.try_add_const_opt(ty, sh_k.as(u64)) else { return null; }
         let sh? = self.try_append_pure_opt(.bit_shl, ty, x, sh_c) else { return null; }
@@ -1212,13 +1258,22 @@ where
                 else => {},
             }
             -- Live RulePool AArch64 `madd` fusion: `a * b + c` or `c + a * b` -> `int_madd(a, b, c)`
-            if self.certified_rules.*.has_int_madd() {
+            if self.certified_rules.*.allows(.madd, self.integers.*.width(ty)) {
                 let l_rep = self.best_of(lhs).unwrap_or(lhs);
                 if self.row(l_rep) is lr? do {
                     if lr.sub_op.code() == AeSubOp.int_mul.code() {
                         if lr.lhs is ma? do {
                             if lr.rhs is mb? do {
-                                if self.try_append_ternary_pure_opt(.int_madd, ty, ma, mb, rhs) is fused? do {
+                                if
+                                    self
+                                        .try_append_ternary_pure_opt(
+                                            .int_madd,
+                                            ty,
+                                            ma,
+                                            mb,
+                                            rhs,
+                                        ) is fused? do
+                                {
                                     self.pool_rules_fired.* += 1u32;
                                     return fused;
                                 }
@@ -1231,7 +1286,16 @@ where
                     if rr.sub_op.code() == AeSubOp.int_mul.code() {
                         if rr.lhs is ma? do {
                             if rr.rhs is mb? do {
-                                if self.try_append_ternary_pure_opt(.int_madd, ty, ma, mb, lhs) is fused? do {
+                                if
+                                    self
+                                        .try_append_ternary_pure_opt(
+                                            .int_madd,
+                                            ty,
+                                            ma,
+                                            mb,
+                                            lhs,
+                                        ) is fused? do
+                                {
                                     self.pool_rules_fired.* += 1u32;
                                     return fused;
                                 }
@@ -1241,7 +1305,7 @@ where
                 }
             }
         }
-        let ty_mask? = type_all_ones_mask(ty) else { return null; }
+        let ty_mask? = self.integers.*.mask(ty) else { return null; }
         var has_c2 = false;
         var side_id = lhs;
         var c2_raw = 0u64;
@@ -1288,24 +1352,30 @@ where
         if is_sub == inner_is_sub {
             let sum = bit_and(c1.wrapping_add(c2), ty_mask);
             return base_x while sum == 0u64;
-            let sc? = self.try_add_const_opt(ty, sum) else { return null; }
+            let sc? = self.try_add_const_opt(ty, self.integers.*.canonical(ty, sum)) else { return null; }
             let op = if is_sub { AeSubOp.int_sub } else { AeSubOp.int_add }
             return self.try_append_pure_opt(op, ty, base_x, sc);
         }
         return base_x while c1 == c2;
         if inner_is_add {
             if c1 > c2 {
-                let dc? = self.try_add_const_opt(ty, c1 - c2) else { return null; }
+                let dc? = self.try_add_const_opt(ty, self.integers.*.canonical(ty, c1 - c2)) else {
+                    return null;
+                }
                 self.try_append_pure_opt(.int_add, ty, base_x, dc)
             } else {
-                let dc? = self.try_add_const_opt(ty, c2 - c1) else { return null; }
+                let dc? = self.try_add_const_opt(ty, self.integers.*.canonical(ty, c2 - c1)) else {
+                    return null;
+                }
                 self.try_append_pure_opt(.int_sub, ty, base_x, dc)
             }
         } else if c2 > c1 {
-            let dc? = self.try_add_const_opt(ty, c2 - c1) else { return null; }
+            let dc? = self
+                .try_add_const_opt(ty, self.integers.*.canonical(ty, c2 - c1)) else { return null; }
             self.try_append_pure_opt(.int_add, ty, base_x, dc)
         } else {
-            let dc? = self.try_add_const_opt(ty, c1 - c2) else { return null; }
+            let dc? = self
+                .try_add_const_opt(ty, self.integers.*.canonical(ty, c1 - c2)) else { return null; }
             self.try_append_pure_opt(.int_sub, ty, base_x, dc)
         }
     }
@@ -1314,7 +1384,7 @@ where
     where
         outcomes self.mutate_outcomes(alloc),
     {
-        let ty_mask? = type_all_ones_mask(ty) else { return null; }
+        let ty_mask? = self.integers.*.mask(ty) else { return null; }
         let c2 = bit_and(c2_raw, ty_mask);
         return null while c2 <= 1u64;
 
@@ -1354,7 +1424,13 @@ where
                                         if self.try_rewrite_mul_const(ty, base_x, prod) is sr? do {
                                             return sr;
                                         }
-                                        let pc? = self.try_add_const_opt(ty, prod) else { return null; }
+                                        let pc? = self
+                                            .try_add_const_opt(
+                                                ty,
+                                                self.integers.*.canonical(ty, prod),
+                                            ) else {
+                                            return null;
+                                        }
                                         return self.try_append_pure_opt(.int_mul, ty, base_x, pc);
                                     },
                                 }
@@ -1404,20 +1480,20 @@ where
     where
         outcomes self.mutate_outcomes(alloc),
     {
-        return null while is_signed_int_ty(ty);
+        return null while self.integers.*.signed(ty);
         let is_udiv = sub.code() == AeSubOp.int_udiv.code();
         if c_rhs == 1u64 {
             return if is_udiv { lhs } else { self.try_add_const_opt(ty, 0u64) }
         }
         let rv? = c_rhs else { return null; }
         let sh_amt? = pow2_shift_u64(rv) else { return null; }
-        let bw? = bit_width_of_ty(ty) else { return null; }
+        let bw? = self.integers.*.width(ty) else { return null; }
         return null while sh_amt >= bw;
         if is_udiv {
             let sh_c? = self.try_add_const_opt(ty, sh_amt.as(u64)) else { return null; }
             return self.try_append_pure_opt(.bit_shr, ty, lhs, sh_c);
         }
-        return null while not self.certified_rules.*.has_pow2_rem_mask();
+        return null while not self.certified_rules.*.allows(.pow2_rem_mask, self.integers.*.width(ty));
         let mask_c? = self.try_add_const_opt(ty, rv - 1u64) else { return null; }
         let res? = self.try_append_pure_opt(.bit_and, ty, lhs, mask_c) else { return null; }
         self.pool_rules_fired.* += 1u32;
@@ -1480,11 +1556,11 @@ where
             let cm? = self.try_add_const_opt(ty, combined) else { return null; }
             return self.try_append_pure_opt(.bit_and, ty, inner_x, cm);
         }
-        let has_bfx = self.certified_rules.*.has_bit_bextr();
+        let has_bfx = self.certified_rules.*.allows(.bextr, self.integers.*.width(ty));
         return null while not has_bfx or lr.sub_op.code() != AeSubOp.bit_shr.code();
         let bit_len? = cont_low_mask_len(mask_c) else { return null; }
         let start_b? = self.const_val_of(inner_r) else { return null; }
-        let ctrl? = bit_extract_control(ty, start_b, bit_len) else { return null; }
+        let ctrl? = self.integers.*.extract_control(ty, start_b, bit_len) else { return null; }
         let ctrl_c? = self.try_add_const_opt(ty, ctrl) else { return null; }
         let res? = self.try_append_pure_opt(.bit_bextr, ty, inner_x, ctrl_c) else { return null; }
         self.pool_rules_fired.* += 1u32;
@@ -1502,7 +1578,7 @@ where
     where
         outcomes self.mutate_outcomes(alloc),
     {
-        let all_ones = type_all_ones_mask(ty);
+        let all_ones = self.integers.*.mask(ty);
         let rhs_all_ones = if c_rhs is rv? do { all_ones == rv } else { false }
         let lhs_all_ones = if c_lhs is lv? do { all_ones == lv } else { false }
         when {
@@ -1516,8 +1592,8 @@ where
         let r_rep = self.best_of(rhs).unwrap_or(rhs);
         let l_row = self.row(l_rep);
         let r_row = self.row(r_rep);
-        let has_andn = self.certified_rules.*.has_bit_andn();
-        let has_blsr = self.certified_rules.*.has_bit_blsr();
+        let has_andn = self.certified_rules.*.allows(.andn, self.integers.*.width(ty));
+        let has_blsr = self.certified_rules.*.allows(.blsr, self.integers.*.width(ty));
         if has_andn or has_blsr {
             if r_row is rr? do {
                 if self.try_rewrite_bmi1_and_pair(ty, l_rep, rr, all_ones, has_andn, has_blsr) is hit? do {
@@ -1554,7 +1630,7 @@ where
     where
         outcomes self.mutate_outcomes(alloc),
     {
-        let all_ones = type_all_ones_mask(ty);
+        let all_ones = self.integers.*.mask(ty);
         let hit_all_ones = if all_ones is ao? do { c_rhs == ao or c_lhs == ao } else { false }
         when {
             c_rhs == 0u64 => return lhs,
@@ -1614,7 +1690,7 @@ where
                 }
             }
         }
-        let bw? = bit_width_of_ty(ty) else { return null; }
+        let bw? = self.integers.*.width(ty) else { return null; }
         let w64 = bw.as(u64);
         let lr? = l_row else { return null; }
         let rr? = r_row else { return null; }
@@ -1626,12 +1702,14 @@ where
             let rk? = rr.rhs else { return null; }
             let kv? = self.const_val_of(lk) else { return null; }
             let rv? = self.const_val_of(rk) else { return null; }
-            return null while kv == 0u64 or kv >= w64 or kv + rv != w64;
+            return null while kv == 0u64 or kv >= w64 or rv != w64 - kv;
             return self.try_append_pure_opt(.bit_rotl, ty, lx, lk);
         }
-        if self.certified_rules.*.has_bit_extr()
-            and lr.sub_op.code() == AeSubOp.bit_shr.code()
-            and rr.sub_op.code() == AeSubOp.bit_shl.code() {
+        if
+            self.certified_rules.*.allows(.extr, self.integers.*.width(ty))
+                and lr.sub_op.code() == AeSubOp.bit_shr.code()
+                and rr.sub_op.code() == AeSubOp.bit_shl.code()
+        {
             let lx? = lr.lhs else { return null; }
             let rx? = rr.lhs else { return null; }
             return null while lx.raw_u32() != rx.raw_u32();
@@ -1639,7 +1717,7 @@ where
             let rk? = rr.rhs else { return null; }
             let kv? = self.const_val_of(lk) else { return null; }
             let rv? = self.const_val_of(rk) else { return null; }
-            return null while kv == 0u64 or kv >= w64 or kv + rv != w64;
+            return null while kv == 0u64 or kv >= w64 or rv != w64 - kv;
             let res? = self.try_append_pure_opt(.bit_extr, ty, lx, lk) else { return null; }
             self.pool_rules_fired.* += 1u32;
             return res;
@@ -1652,9 +1730,9 @@ where
     where
         outcomes self.mutate_outcomes(alloc),
     {
-        return null while not self.certified_rules.*.has_bit_sbfx();
+        return null while not self.certified_rules.*.allows(.sbfx, self.integers.*.width(ty));
         let r_amt? = c_rhs else { return null; }
-        let bw? = bit_width_of_ty(ty) else { return null; }
+        let bw? = self.integers.*.width(ty) else { return null; }
         let w64 = bw.as(u64);
         return null while r_amt == 0u64 or r_amt >= w64;
         let l_rep = self.best_of(lhs).unwrap_or(lhs);
@@ -1666,7 +1744,7 @@ where
         return null while l_amt == 0u64 or l_amt > r_amt;
         let lsb = r_amt - l_amt;
         let width = w64 - r_amt;
-        let ctrl = bit_or(lsb, width.wrapping_shl(8u32));
+        let ctrl? = self.integers.*.extract_control(ty, lsb, width.as(u32)) else { return null; }
         let ctrl_c? = self.try_add_const_opt(ty, ctrl) else { return null; }
         let res? = self.try_append_pure_opt(.bit_sbfx, ty, inner_x, ctrl_c) else { return null; }
         self.pool_rules_fired.* += 1u32;
@@ -1690,7 +1768,7 @@ where
             c_lhs == 0u64 => return rhs,
             else => {},
         }
-        let ty_mask? = type_all_ones_mask(ty) else { return null; }
+        let ty_mask? = self.integers.*.mask(ty) else { return null; }
         let (side_id, c2_raw) = if c_rhs is rv? do {
             (lhs, rv)
         } else if c_lhs is lv? do {
@@ -1760,6 +1838,13 @@ where
         var l = lhs;
         var r = rhs;
         var eff_data = data;
+        let ordered_domain = if sub == .scalar_cmp {
+            let left = self.row(lhs).ok_or(EGraphErr.InvalidNodeId)!;
+            let right = self.row(rhs).ok_or(EGraphErr.InvalidNodeId)!;
+            left.ty == right.ty and self.integers.*.ordered(left.ty)
+        } else {
+            false
+        }
         if sub.is_commutative() {
             let l_is_c = self.const_val_of(l).is_some();
             let r_is_c = self.const_val_of(r).is_some();
@@ -1767,7 +1852,7 @@ where
                 l = rhs;
                 r = lhs;
             }
-        } else if sub.code() == AeSubOp.scalar_cmp.code() {
+        } else if ordered_domain {
             if FlowCmpKind.from_code(eff_data.as(u32)) is cc? do {
                 let is_eq_ne = cc == .eq or cc == .ne;
                 let is_ord =
@@ -1804,6 +1889,7 @@ where
 
         -- 1B. scalar_cmp 规则：自反恒等式 (`x == x -> 1`, `x != x -> 0`, `x < x -> 0`) + 同宽常量折叠
         if sub.code() == AeSubOp.scalar_cmp.code() {
+            return cur while not ordered_domain;
             let l_rep = self.best_of(l).unwrap_or(l);
             let r_rep = self.best_of(r).unwrap_or(r);
             if l_rep.raw_u32() == r_rep.raw_u32() {
@@ -1835,7 +1921,7 @@ where
                             and rr.op.code() == FlowOpKind.const_int.code()
                             and lr.ty.term().raw_u32() == rr.ty.term().raw_u32()
                     {
-                        if bit_width_of_ty(lr.ty) is bw? do {
+                        if self.integers.*.width(lr.ty) is bw? do {
                             if eval_const_scalar_cmp(eff_data.as(u32), bw, lr.data, rr.data) is fv? do {
                                 if self.try_add_const(ty, fv) is cnode! do {
                                     if

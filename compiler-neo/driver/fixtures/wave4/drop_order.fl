@@ -1,17 +1,15 @@
-struct Pair where quote first: lift *i32, quote second: lift *i32 { amount: i32, }
+struct Pair where quote first: lift *i32, quote second: lift *i32 {
+    amount: i32,
+}
 
-impl Drop for Pair<second, first>
-where quote first: lift *i32, quote second: lift *i32
-{
+impl Drop for Pair<second, first> where quote first: lift *i32, quote second: lift *i32 {
     fn drop(*self) {
         first.* += self.amount.*;
         second.* += 1i32;
     }
 }
 
-fn retire(value: T)
-where T
-{
+fn retire(value: T) where T {
     let item = value;
 }
 

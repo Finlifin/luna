@@ -1,9 +1,17 @@
 -- Keep code generation diagnostics anchored to their defining declaration,
 -- including macro expansion provenance and declarations from mounted images.
 use luna_base.diag_codes;
-use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ItemRelSpan}
 use fcu.Fcu;
+use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ItemRelSpan}
 use std.prelude.*;
+
+fn failure_message(stage: str, name: str, reason: str) -> String {
+    if name.is_empty() {
+        std.fmt.format("{} failed ({})", stage, reason)
+    } else {
+        std.fmt.format("{} failed for `{}` ({})", stage, name, reason)
+    }
+}
 
 pub fn report_codegen_failure(
     fc: *Fcu,
@@ -19,13 +27,7 @@ where
 {
     if fc.decls.source(id) is source? do {
         let name = fc.strings.get(source.owner.name).unwrap_or("");
-        var message = std.fmt.format("{} failed", stage);
-
-        if not name.is_empty() {
-            std.fmt.format_into(message.ref, " for `{}`", name);
-        }
-
-        std.fmt.format_into(message.ref, " ({})", reason);
+        let message = failure_message(stage, name, reason);
         let declaration = source.declaration.unwrap_or(DiagSpan.new(source.file, source.byte_origin, 0u32));
         let span = declaration.resolve_item(source.byte_origin, at);
         var d = CompilerDiag.new(code, .error_sev, span, message.as_str());
@@ -37,17 +39,11 @@ where
         d.try_add_help(help).unwrap();
         fc.report(d);
     } else {
-        var message = std.fmt.format("{} failed", stage);
-        fc.metadata(id) match {
-            row! => {
-                let name = fc.strings.get(row.name).unwrap_or("");
-                if not name.is_empty() {
-                    std.fmt.format_into(message.ref, " for `{}`", name);
-                }
-            },
-            error _ => {},
+        let name = fc.metadata(id) match {
+            row! => fc.strings.get(row.name).unwrap_or(""),
+            error _ => "",
         }
-        std.fmt.format_into(message.ref, " ({})", reason);
+        let message = failure_message(stage, name, reason);
         var d = CompilerDiag.new(code, .error_sev, DiagSpan.unlocated(), message.as_str());
         if fc.upstream(id).is_some() {
             d.pending_decl = id;

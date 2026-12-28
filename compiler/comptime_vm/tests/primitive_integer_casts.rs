@@ -146,3 +146,74 @@ fn target_width_and_checked_conversion_are_independent() {
         TermData::ValOptional { value: None, .. }
     ));
 }
+
+#[test]
+fn decimal_integer_casts_truncate_before_saturation_without_binary_rounding() {
+    let pool = SemanticPool::new();
+    let mut arena = ComptimeArena::new(1 << 20);
+    let tid = ThreadId::MAIN;
+    let mut budget = VmBudget::default();
+    for (digits, negative, exp_negative, exponent, dst, expected) in [
+        ("19", true, true, 1, TermId::I8, -1i128),
+        ("19", true, true, 1, TermId::U64, 0),
+        ("999", true, true, 3, TermId::I32, 0),
+        (
+            "900719925474099399",
+            false,
+            true,
+            2,
+            TermId::I64,
+            9007199254740993,
+        ),
+        (
+            "184467440737095516149",
+            false,
+            true,
+            1,
+            TermId::U64,
+            18446744073709551614,
+        ),
+        ("42", false, false, 2, TermId::U32, 4200),
+        ("1", true, false, 2000000, TermId::I128, i128::MIN),
+        ("1", false, false, 2000000, TermId::I128, i128::MAX),
+        ("1", false, true, 2000000, TermId::U8, 0),
+    ] {
+        let input = pool.intern_term(
+            tid,
+            &TermKey::ValDecimal {
+                digits: pool.intern_sym(tid, digits),
+                negative,
+                exp_negative,
+                exp_limbs: &[exponent],
+            },
+        );
+        let mut sensitive = false;
+        let target = TargetData::x86_64();
+        let op = UnaryConvOp::PrimitiveConvert;
+        let frozen = eval_unary_conv(
+            &pool,
+            tid,
+            target,
+            &mut budget,
+            &mut sensitive,
+            op,
+            input,
+            dst,
+        )
+        .unwrap();
+        let live = eval_unary_conv_val(
+            &mut arena,
+            &pool,
+            tid,
+            target,
+            &mut budget,
+            &mut sensitive,
+            op,
+            Val::term(input),
+            dst,
+        )
+        .unwrap();
+        assert_eq!(arena.read_i128(&pool, Val::term(frozen)), Some(expected));
+        assert_eq!(arena.read_i128(&pool, live), Some(expected));
+    }
+}

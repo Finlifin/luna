@@ -389,17 +389,9 @@ fn flatten_physical_type_for_target(
             }
         }
         PhysicalLlvmType::Vector { elem, len } => {
-            let (elem_sz, elem_al) = physical_type_size_align_for_target(elem, target);
-            let total = elem_sz.saturating_mul(*len as u64);
-            let align = if total == 0 {
-                elem_al.max(1)
-            } else {
-                total
-                    .checked_next_power_of_two()
-                    .unwrap_or(64)
-                    .clamp(elem_al.max(1), 64)
-            };
-            let size = align_up(total, align);
+            let (size, align) = physical_type_size_align_for_target(ty, target);
+            let (elem_sz, _) = physical_type_size_align_for_target(elem, target);
+            let total = elem_sz.saturating_mul(u64::from(*len));
             let truncated = if total == 0 {
                 false
             } else if total <= 16 {

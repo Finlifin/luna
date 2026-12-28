@@ -60,9 +60,15 @@ impl Relocation {
 }
 
 impl Relocations {
-    pub fn len(self) -> usize = self.rows.count;
+    pub fn len(self) -> usize
+    where
+        outcomes read(self) =
+        self.rows.count;
 
-    pub fn get(self, index: usize) -> !ObjectErr Relocation {
+    pub fn get(self, index: usize) -> !ObjectErr Relocation
+    where
+        outcomes read(self) and system(),
+    {
         let row = self.rows.row(index)!;
         var symbol: ?usize = null;
         var section: ?usize = null;

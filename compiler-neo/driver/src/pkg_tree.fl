@@ -43,19 +43,25 @@ fn duplicates(p: *Project) -> String {
         }
 
         let reason = if many { "multiple instances" } else { "shared dependency" }
-        std
-            .fmt
-            .format_into(
-                out.ref,
-                "{} ({}) ({}) (*)\n",
-                label(p, i).as_str(),
-                pkg.root_dir.as_str(),
-                reason,
+        out
+            .push_str(
+                std
+                    .fmt
+                    .format(
+                        "{} ({}) ({}) (*)\n",
+                        label(p, i).as_str(),
+                        pkg.root_dir.as_str(),
+                        reason,
+                    )
+                    .as_str()
             );
         for k in 0usize..parents.len() {
             let last = k + 1usize == parents.len();
             continue while not last and parents[k].as_str() == parents[k + 1usize].as_str();
-            std.fmt.format_into(out.ref, "{}required by {}\n", connector(last), parents[k].as_str());
+            out
+                .push_str(
+                    std.fmt.format("{}required by {}\n", connector(last), parents[k].as_str()).as_str(),
+                );
         }
     }
 
@@ -75,9 +81,14 @@ impl Display {
     fn node(*self, p: *Project, i: usize, dev: bool) -> bool {
         let visited = self.seen[i].*;
         self.seen[i].* = true;
-        std
-            .fmt
-            .format_into(self.text, "{} ({})", label(p, i).as_str(), p.graph.packages[i].root_dir.as_str());
+        self
+            .text
+            .push_str(
+                std
+                    .fmt
+                    .format("{} ({})", label(p, i).as_str(), p.graph.packages[i].root_dir.as_str())
+                    .as_str(),
+            );
         if dev {
             self.text.push_str(" [dev]");
         }

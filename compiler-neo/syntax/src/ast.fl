@@ -659,10 +659,13 @@ impl RetainedTree {
     -- every column, so callers must release all outstanding slices first.
     pub fn try_compact(*self) -> !AllocErr void
     where
-        outcomes realloc_effect(self, self.hot.buffer(), DefaultAllocator.default)
-            and kill(self.cold.buffer()) and kill(self.extra.buffer())
-            and kill(self.atoms.buffer()) and kill(self.modifiers.buffer())
-            and kill(self.top_levels.buffer()),
+        outcomes
+            realloc_effect(self, self.hot.buffer(), DefaultAllocator.default)
+                and kill(self.cold.buffer())
+                and kill(self.extra.buffer())
+                and kill(self.atoms.buffer())
+                and kill(self.modifiers.buffer())
+                and kill(self.top_levels.buffer()),
     {
         self.hot.try_shrink_to_fit()!;
         self.cold.try_shrink_to_fit()!;

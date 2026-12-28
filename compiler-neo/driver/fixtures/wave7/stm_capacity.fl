@@ -28,9 +28,9 @@ pub fn main() -> i32 {
                                 flag.* = true;
                                 1i64
                             },
-                            |
-                                alt: *Tx<.A = FixedBufferAllocator, .allocator = alloc>,
-                            | -> !StmErr i64 { 0i64 },
+                            |alt: *Tx<.A = FixedBufferAllocator, .allocator = alloc>,| -> !StmErr i64 {
+                                0i64
+                            },
                         )
                 },
             );

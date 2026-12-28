@@ -14,12 +14,22 @@
 -}
 use abi.{AbiRegSpec, CallingConv}
 use errors.X86CodegenErr;
-use isa.IsaFeatureMask;
 use frame_values.{fold_redundant_extensions, try_forward_frame_values}
+use isa.IsaFeatureMask;
 use isel_state.IselState;
 use luna_base.deliver_domain_alloc;
 use luna_flow_ir.{FlowGraph, FlowNodeId, FlowValId}
-use luna_mach_ir.{FrameBudget, MachBlockId, MachCallConv, MachFunc, MachInstId, MachOperand, PhysLoc, SpillSlotId, VReg}
+use luna_mach_ir.{
+    FrameBudget,
+    MachBlockId,
+    MachCallConv,
+    MachFunc,
+    MachInstId,
+    MachOperand,
+    PhysLoc,
+    SpillSlotId,
+    VReg,
+}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 
@@ -327,8 +337,15 @@ impl X86MachOp {
     }
 
     pure fn is_integer_cmp(self) -> bool =
-        self matches .cmp_rr8 or .cmp_rr16 or .cmp_rr32 or .cmp_rr64
-            or .cmp_ri8 or .cmp_ri16 or .cmp_ri32_w32 or .cmp_ri32;
+        self
+            matches .cmp_rr8
+            or .cmp_rr16
+            or .cmp_rr32
+            or .cmp_rr64
+            or .cmp_ri8
+            or .cmp_ri16
+            or .cmp_ri32_w32
+            or .cmp_ri32;
 
     pub pure fn mnemonic(self) -> str {
         self match {
@@ -631,7 +648,10 @@ pure fn to_mach_cc(cc: CallingConv) -> MachCallConv {
 -- Keep frame references symbolic through scheduling and allocation.
 -- A slot address is immutable in strict SSA. Fold each use independently:
 -- calls and value operands still require the actual address register.
-fn try_fold_frame_bases(func: *MachFunc<.A = A, .allocator = alloc>, .forward: bool = false) -> !AllocErr void
+fn try_fold_frame_bases(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    .forward: bool = false,
+) -> !AllocErr void
 where
     A :- Allocator,
     quote alloc: lift *A,
@@ -658,12 +678,28 @@ where
             }
         }
         let pos = op match {
-            .mov_rm64 or .mov_rm32 or .movzx_r64_m8 or .movzx_r64_m16
-            or .vmovdqu_ym or .vmovdqa_ym or .vmovdqu_xm or .vmovdqa_xm
-            or .lea_disp or .lea_disp32 => 1usize,
-            .mov_mr64 or .mov_mr32 or .mov_mr16 or .mov_mr8
-            or .mov_mi64 or .mov_mi32 or .mov_mi16 or .mov_mi8
-            or .vmovdqu_my or .vmovdqa_my or .vmovdqu_mx or .vmovdqa_mx => 0usize,
+            .mov_rm64
+            or .mov_rm32
+            or .movzx_r64_m8
+            or .movzx_r64_m16
+            or .vmovdqu_ym
+            or .vmovdqa_ym
+            or .vmovdqu_xm
+            or .vmovdqa_xm
+            or .lea_disp
+            or .lea_disp32 => 1usize,
+            .mov_mr64
+            or .mov_mr32
+            or .mov_mr16
+            or .mov_mr8
+            or .mov_mi64
+            or .mov_mi32
+            or .mov_mi16
+            or .mov_mi8
+            or .vmovdqu_my
+            or .vmovdqa_my
+            or .vmovdqu_mx
+            or .vmovdqa_mx => 0usize,
             _ => continue,
         }
         -- Negative offsets may not fit a signed disp32 once the final
@@ -692,7 +728,9 @@ where
         }
         func.operands.set(start + pos, MachOperand.slot_ref(slot, base.reg_class));
     }
-    if forward { try_forward_frame_values(func, homes.as_slice())!; }
+    if forward {
+        try_forward_frame_values(func, homes.as_slice())!;
+    }
 }
 
 {- Track 2 entry point: lower `FlowGraph` into strict-SSA `MachFunc` + `SplKind` tree. -}
@@ -797,8 +835,7 @@ where
     requires A :- Allocator,
     quote .alloc: lift *A = DefaultAllocator.default,
 {
-    deliver_domain_alloc<
-        alloc>(
+    deliver_domain_alloc<alloc>(
         X86CodegenErr,
         try_lower_flow_to_mach_x86<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(graph, config),
     )
@@ -813,14 +850,24 @@ enum RematRecipe {
 }
 
 fn remat_recipe(func: *MachFunc<.A = A, .allocator = alloc>, id: MachInstId) -> ?RematRecipe
-where A :- Allocator, quote alloc: lift *A
+where
+    A :- Allocator,
+    quote alloc: lift *A,
 {
     let row = func.inst_row(id)?;
     let flags = row.flags;
-    return null while row.mem_chain != 0u16 or flags.is_call or flags.is_terminator or flags.has_mem_read
-        or flags.has_mem_write or flags.has_side_effect or flags.defs_flags or flags.uses_flags;
+    return null while row.mem_chain != 0u16
+        or flags.is_call
+        or flags.is_terminator
+        or flags.has_mem_read
+        or flags.has_mem_write
+        or flags.has_side_effect
+        or flags.defs_flags
+        or flags.uses_flags;
     let ops = func.inst_operands(id);
-    return null while ops.len() < 2usize or ops[0usize].*.role != .def_vreg or ops[0usize].*.reg_class != .gpr64;
+    return null while ops.len() < 2usize
+        or ops[0usize].*.role != .def_vreg
+        or ops[0usize].*.reg_class != .gpr64;
     let source = ops[1usize].*;
     if row.opcode == X86MachOp.lea_disp.code() {
         return null while source.role != .mem_slot or source.payload.as(usize) >= func.spill_slot_count();
@@ -853,7 +900,8 @@ where
         for i in 0usize..func.block_inst_slice(block).len() {
             let id = func.block_inst_slice(block)[i].*;
             let row = func.inst_row(id).unwrap();
-            continue while not row.flags.is_remat and not (recipes and row.opcode == X86MachOp.lea_disp.code());
+            continue while not row.flags.is_remat
+                and not (recipes and row.opcode == X86MachOp.lea_disp.code());
             let recipe? = remat_recipe(func, id) else { continue; }
             let v? = func.inst_operands(id)[0usize].*.as_vreg() else { continue; }
             if recipe is .imm32(value) do {

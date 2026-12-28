@@ -295,11 +295,16 @@ where
     pub diagnostics: Vec<CompilerDiag, .A = A, .allocator = allocator>,
     -- An unsuccessful expansion can still identify the file whose
     -- creation or repair should schedule a new check.
-    pub external_paths: Vec<String, .A = A, .allocator = allocator> = Vec<String, .A = A, .allocator = allocator>.new(),
-    pub artifacts: Vec<
+    pub external_paths: Vec<String, .A = A, .allocator = allocator> = Vec<
+        String,
+        .A = A,
+        .allocator = allocator>
+        .new(),
+    pub artifacts: Vec<ProjectionArtifact, .A = A, .allocator = allocator> = Vec<
         ProjectionArtifact,
         .A = A,
-        .allocator = allocator> = Vec<ProjectionArtifact, .A = A, .allocator = allocator>.new(),
+        .allocator = allocator>
+        .new(),
 }
 
 -- Editor projections of a single navigation or typed snapshot.

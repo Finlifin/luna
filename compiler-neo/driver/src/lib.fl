@@ -18,6 +18,7 @@ pub use requests.{
     DriverErr,
     DriverResponse,
     DumpStage,
+    EditorQuery,
     EvalMode,
     HydrateMode,
     InspectKind,
@@ -25,7 +26,6 @@ pub use requests.{
     PkgOpKind,
     ProjectionArtifact,
     QueryKind,
-    EditorQuery,
     SemanticRequest,
     SessionOptions,
     TargetCpuProfile,
@@ -76,16 +76,16 @@ use native_attrs;
 use native_finite;
 use native_hotpatch;
 use native_inline;
+use native_lower_calls_tests;
+use native_lower_intrinsics_tests;
+use native_lower_loops_tests;
+use native_lower_tests;
 use native_pipeline;
 use native_pipeline_codegen;
 use native_pipeline_hydrate;
 use native_pipeline_lower;
 use native_pipeline_tests;
 use native_rodata;
-use native_lower_calls_tests;
-use native_lower_intrinsics_tests;
-use native_lower_loops_tests;
-use native_lower_tests;
 use native_rt;
 use native_rt_compile;
 use native_tests;

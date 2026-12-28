@@ -2,7 +2,7 @@
     `luna_iir` — 高阶具体 IIR、独立优化管线与后端无关 `CodegenBackend` 显式导出入口。
 -}
 pub use debug.{DebugLocal, DebugPosition, DebugRange, DebugTable}
-pub use dynamic.{interface_methods, runtime_signature}
+pub use dynamic.{DESTRUCTOR_SLOT, interface_methods, method_slot, runtime_signature}
 pub use keys.{EnvAbiKind, MethodReceiver, MonoKey, PhysicalCodegenKey, RuntimeEnvShapeId}
 pub use pipeline.{
     ArtifactKind,
@@ -11,9 +11,11 @@ pub use pipeline.{
     CodegenBackend,
     CodegenConfig,
     CodegenDecl,
+    CodegenDropStep,
     CodegenInfo,
     CodegenIntrinsic,
     CodegenMethod,
+    CodegenMethodBody,
     CodegenOptionCase,
     DebugLevel,
     IirVerifyErr,
@@ -24,6 +26,7 @@ pub use pipeline.{
     run_iir_opt_passes_tracked,
     verify_iir_callees,
 }
+pub use reach.CodegenReach;
 pub use unit.{
     BehaviorAttributes,
     CallConv,
@@ -82,10 +85,10 @@ pub use verify_iir.verify_iir_unit;
 pub use views.{IirInstView, IirInstViewPayload, IirInstViewTag}
 use opt_tests;
 pub use discovery.Discovered;
-pub use projection.field_type;
 pub use lower.lower_body;
 pub use lower_env.{append_carrier, install_witness_frame}
 pub use mono.{Instance, MAX_MONO_TYPE_DEPTH, MonoErr, MonoQueue, term_nesting_depth}
+pub use projection.field_type;
 use lower_tests;
 pub use cgu.{CguPlan, compare_units, compute_cgu_digest}
 pub use dispatch.{BranchDecision, IirDecision, TagTarget}

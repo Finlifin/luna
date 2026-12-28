@@ -386,27 +386,26 @@ test abi_struct_sizes_match_proposal_0004 {
 
 test start_linux_auxv_and_stack_probe {
     -- Simulated initial stack: argc=2, argv[0], argv[1], NULL, envp[0], NULL, auxv...
-    let words =
-        [
-            2u64,
-            0x1000u64,
-            0x1010u64,
-            0u64,
-            0x2000u64,
-            0u64,
-            AT_PAGESZ,
-            16384u64,
-            AT_PHDR,
-            0x400040u64,
-            AT_PHNUM,
-            5u64,
-            AT_BASE,
-            0x7f00_0000u64,
-            AT_RANDOM,
-            0xdead_beefu64,
-            AT_NULL,
-            0u64,
-        ];
+    let words = [
+        2u64,
+        0x1000u64,
+        0x1010u64,
+        0u64,
+        0x2000u64,
+        0u64,
+        AT_PAGESZ,
+        16384u64,
+        AT_PHDR,
+        0x400040u64,
+        AT_PHNUM,
+        5u64,
+        AT_BASE,
+        0x7f00_0000u64,
+        AT_RANDOM,
+        0xdead_beefu64,
+        AT_NULL,
+        0u64,
+    ];
     let env = parse_initial_stack_words(words.as_slice(), 0x7fff_0000usize).unwrap();
     std.panic.assert_eq(env.argc, 2usize);
     std.panic.assert_eq(env.argv_addr, 0x7fff_0008usize);
@@ -520,42 +519,71 @@ test osdc_unwind_barriers_evidence_and_lifecycle {
     -- Cleanup chain unwind with boundary + idempotent live_mask clearing
     var boundary = DropNode.new_boundary(null);
     var d1 =
-        DropNode.new_drop(
-            NonNull<DropNode>.from_addr(unsafe { builtin.mem.ptr_addr(boundary.ref) }),
-            0xAAusize,
-            0x10usize,
-            0b101u32,
-        );
+        DropNode
+            .new_drop(
+                NonNull<DropNode>.from_addr(unsafe { builtin.mem.ptr_addr(boundary.ref) }),
+                0xAAusize,
+                0x10usize,
+                0b101u32,
+            );
     var d2 =
-        DropNode.new_drop(
-            NonNull<DropNode>.from_addr(unsafe { builtin.mem.ptr_addr(d1.ref) }),
-            0xBBusize,
-            0x20usize,
-            0b010u32,
-        );
+        DropNode
+            .new_drop(
+                NonNull<DropNode>.from_addr(unsafe { builtin.mem.ptr_addr(d1.ref) }),
+                0xBBusize,
+                0x20usize,
+                0b010u32,
+            );
+    let first = d2.prev;
+    let stop = d1.prev;
     var log_sum: usize = 0usize;
+    let log = log_sum.ref;
     let count =
         unsafe {
             flurry_osdc_unwind_with(
                 ctx.ref,
                 NonNull<DropNode>.from_addr(builtin.mem.ptr_addr(d2.ref)),
                 null,
-                |thunk, frame, mask, _ctx| {
-                    log_sum += thunk + frame + mask.as(usize);
+                |thunk, frame, mask, current| {
+                    let expected = if log.* == 0usize { first } else { stop }
+                    std.panic.assert_eq(current.cleanup_head.*, expected);
+                    log.* += thunk + frame + mask.as(usize);
                 },
             )
         }
-            .unwrap();
+        .unwrap();
     std.panic.assert_eq(count, 2usize);
     std.panic.assert_eq(d1.live_mask, 0u32);
     std.panic.assert_eq(d2.live_mask, 0u32);
     std.panic.assert_eq(log_sum, 0xAAusize + 0x10usize + 5usize + 0xBBusize + 0x20usize + 2usize);
 
+    std.panic.assert_eq(ctx.cleanup_head, stop);
+    -- Already-cleared entries also retire without touching the stop node.
+    let skipped =
+        unsafe {
+            flurry_osdc_unwind_with(
+                ctx.ref,
+                NonNull<DropNode>.from_addr(builtin.mem.ptr_addr(d2.ref)),
+                first,
+                |_a, _b, _c, _d| {
+                    std.panic.assert(false);
+                }
+            )
+        }.unwrap();
+    std.panic.assert_eq(skipped, 0usize);
+    std.panic.assert_eq(ctx.cleanup_head, first);
+    ctx.cleanup_head = null;
+
     -- C-barrier push/pop & unwind rejection
     var barrier = DropNode.zeroed();
     flurry_c_barrier_push(ctx.ref, barrier.ref);
     let bad_unwind = unsafe {
-        flurry_osdc_unwind_with(ctx.ref, ctx.cleanup_head, null, |_a, _b, _c, _d| {})
+        flurry_osdc_unwind_with(
+            ctx.ref,
+            ctx.cleanup_head,
+            null,
+            |_a, _b, _c, _d| {}
+        )
     }
     std.panic.assert(bad_unwind matches error RtErr.UnwindCrossedCBarrier);
     flurry_c_barrier_pop(ctx.ref, barrier.ref).unwrap();
@@ -602,10 +630,51 @@ test osdc_unwind_barriers_evidence_and_lifecycle {
         unsafe {
             flurry_cont_yield_save(k.inner, 0x5555usize, builtin.mem.ptr_addr(answer_slot.ref), 8u64, 99u64)
         }
-            .unwrap();
+        .unwrap();
     std.panic.assert_eq(flurry_cont_args(k), 0x5555usize);
     std.panic.assert_eq(flurry_cont_operation(k), 99u64);
     std.panic.assert_eq(k.load_state(), ContState.suspended);
+
+    -- Failed cancellation must leave both the claim and all links intact.
+    var blocker = DropNode.new_barrier(null);
+    let blocked = NonNull<DropNode>.from_addr(unsafe { builtin.mem.ptr_addr(blocker.ref) });
+    k.inner.cleanup_head.* = blocked;
+    let failed = unsafe {
+        flurry_cont_abort(
+            k,
+            ctx.ref,
+            tid,
+            |_a, _b, _c, _d| {
+                std.panic.assert(false);
+            },
+            |_k| {
+                std.panic.assert(false);
+            }
+        )
+    }
+    std.panic.assert(failed matches error RtErr.UnwindCrossedCBarrier);
+    std.panic.assert_eq(k.load_state(), ContState.suspended);
+    std.panic.assert_eq(k.inner.cleanup_head.*, blocked);
+    k.inner.cleanup_head.* = null;
+    let back_edge = NonNull<ContFrame>.from_addr(unsafe { builtin.mem.ptr_addr(k) });
+    k.child.* = back_edge;
+    let cyclic = unsafe {
+        flurry_cont_abort(
+            k,
+            ctx.ref,
+            tid,
+            |_a, _b, _c, _d| {
+                std.panic.assert(false);
+            },
+            |_k| {
+                std.panic.assert(false);
+            }
+        )
+    }
+    std.panic.assert(cyclic matches error RtErr.InvalidContinuationState);
+    std.panic.assert_eq(k.child.*, back_edge);
+    std.panic.assert_eq(k.load_state(), ContState.suspended);
+    k.child.* = null;
 
     -- Wrong thread must be rejected
     std.panic.assert(flurry_cont_check_owner(k, tid + 1u64) matches error RtErr.WrongOriginThread);
@@ -685,7 +754,7 @@ test soft_arith_128_f16_bf16_and_wide_bitvec {
     std.panic.assert_eq(flurry_f16_to_f32(0x3C00u16)'bitvec.as(u32), 1.0f32'bitvec.as(u32));
     std.panic.assert_eq(flurry_f16_to_f32(0xC100u16)'bitvec.as(u32), (-2.5f32)'bitvec.as(u32));
     std.panic.assert_eq(flurry_f32_to_f16(100000.0f32), 0x7C00u16); -- overflow -> +Inf
-    let tiny_sub = flurry_f16_to_f32(0x0001u16); -- 2^-24
+    let tiny_sub = flurry_f16_to_f32(0x0001u16);                    -- 2^-24
     std.panic.assert_eq(flurry_f32_to_f16(tiny_sub), 0x0001u16);
     std
         .panic
@@ -743,32 +812,145 @@ test soft_arith_128_f16_bf16_and_wide_bitvec {
     std.panic.assert_eq(back[0usize].*, 0xFu64);
 }
 
+test certified_stack_reserves_aligned_output_and_executable_bytes {
+    let receipt = StackReceipt.zeroed();
+    for (arch, limit) in [(RtTargetArch.x86_64, 696usize), (RtTargetArch.aarch64, 704usize)] {
+        let exact =
+            compute_cont_stack_layout_for_arch(
+                arch,
+                0x1400usize,
+                1024usize,
+                limit,
+                64usize,
+                false,
+                receipt,
+                .is_certified = true,
+            )
+                .unwrap();
+        std.panic.assert_eq(exact.output_addr, 0x16C0usize);
+        for (need, output) in [
+            (limit + 1usize, 64usize),
+            (896usize, 64usize),
+            (limit, 65usize),
+            (usize.MAX, 0usize),
+            (0usize, usize.MAX),
+        ] {
+            let short =
+                compute_cont_stack_layout_for_arch(
+                    arch,
+                    0x1400usize,
+                    1024usize,
+                    need,
+                    output,
+                    false,
+                    receipt,
+                    .is_certified = true,
+                );
+            std.panic.assert(short matches error RtErr.StackTooSmall);
+        }
+        let unaligned =
+            compute_cont_stack_layout_for_arch(
+                arch,
+                0x1401usize,
+                1024usize,
+                limit,
+                64usize,
+                false,
+                receipt,
+                .is_certified = true,
+            );
+        std.panic.assert(unaligned matches error RtErr.StackTooSmall);
+        let wrapped =
+            compute_cont_stack_layout_for_arch(
+                arch,
+                usize.MAX,
+                1024usize,
+                0usize,
+                0usize,
+                false,
+                receipt,
+                .is_certified = true,
+            );
+        std.panic.assert(wrapped matches error RtErr.StackTooSmall);
+        let system =
+            compute_cont_stack_layout_for_arch(
+                arch,
+                0x1400usize,
+                1024usize,
+                limit,
+                64usize,
+                false,
+                receipt,
+            );
+        std.panic.assert(system matches error RtErr.StackTooSmall);
+    }
+    std.panic.assert_eq(min_certified_slot_bytes(usize.MAX), usize.MAX);
+    var pool = unsafe { CertifiedSlabPool.new(512usize, .slab_bytes = 65536usize) }.unwrap();
+    std.panic.assert(pool.acquire_for_frame(512usize, 0usize) matches error RtErr.StackTooSmall);
+    std.panic.assert_eq(pool.active_slots(), 0usize);
+    let slot = pool.acquire_for_frame(128usize, 64usize).unwrap();
+    unsafe {
+        pool.release(slot);
+    }
+}
+
+test wide_shifts_preserve_overlapping_sources {
+    for bits in [0usize, 1usize, 63usize, 64usize, 65usize, 127usize, 192usize, 256usize, usize.MAX] {
+        let original = [0xF000_0000_0000_0001u64, 0x12u64, 0xABCDEFu64, 0x82u64];
+        var reference = [0u64, 0u64, 0u64, 0u64];
+        for offset in 0usize..3usize {
+            var buf = [
+                0u64,
+                original[0usize].*,
+                original[1usize].*,
+                original[2usize].*,
+                original[3usize].*,
+                0u64,
+            ];
+            let src = buf.as_slice().slice(1usize, 5usize).unwrap();
+            let dst = buf.as_slice().slice(offset, offset + 4usize).unwrap();
+            flurry_wide_shl(reference.as_slice(), original.as_slice(), bits);
+            flurry_wide_shl(dst, src, bits);
+            for i in 0usize..4usize {
+                std.panic.assert_eq(dst[i].*, reference[i].*);
+            }
+            for i in 0usize..4usize {
+                src[i].* = original[i].*;
+            }
+            flurry_wide_shr(reference.as_slice(), original.as_slice(), bits);
+            flurry_wide_shr(dst, src, bits);
+            for i in 0usize..4usize {
+                std.panic.assert_eq(dst[i].*, reference[i].*);
+            }
+        }
+    }
+}
+
 test mem_ops_simd_swar_overlap_and_unaligned_edge_cases {
     -- Test every length across 0..=128 plus 300B for memcpy, memset, memcmp at unaligned offsets
-    let test_lens =
-        [
-            0usize,
-            1usize,
-            2usize,
-            3usize,
-            4usize,
-            7usize,
-            8usize,
-            9usize,
-            15usize,
-            16usize,
-            17usize,
-            31usize,
-            32usize,
-            33usize,
-            48usize,
-            63usize,
-            64usize,
-            65usize,
-            127usize,
-            128usize,
-            300usize,
-        ];
+    let test_lens = [
+        0usize,
+        1usize,
+        2usize,
+        3usize,
+        4usize,
+        7usize,
+        8usize,
+        9usize,
+        15usize,
+        16usize,
+        17usize,
+        31usize,
+        32usize,
+        33usize,
+        48usize,
+        63usize,
+        64usize,
+        65usize,
+        127usize,
+        128usize,
+        300usize,
+    ];
     var src_buf = Vec<u8>.with_capacity(320usize);
     var dst_buf = Vec<u8>.with_capacity(320usize);
     for i in 0usize..320usize {
@@ -900,8 +1082,15 @@ test linux_x86_64_syscall_stubs_and_avx2_memops_boundaries {
     std.panic.assert_eq(st[1usize].*, 0xBAu8); -- SYS_gettid
 
     let probe = flurry_stack_probe_x86_64_bytes();
-    std.panic.assert_eq(probe.len(), 42usize);
-    std.panic.assert_eq(probe[41usize].*, 0xC3u8); -- ret
+    std.panic.assert_eq(probe.len(), 47usize);
+    -- lea rax, [rsp+8] reconstructs the caller's stack pointer.
+    std.panic.assert_eq(read_u32_le(probe.as_slice(), 5usize), 0x2444_8D48u32);
+    std.panic.assert_eq(probe[9usize].*, 8u8);
+    std.panic.assert_eq(read_u32_le(probe.as_slice(), 10usize) % 0x100_0000u32, 0xFB_8949u32);
+    std.panic.assert_eq(5usize + probe[4usize].*.as(usize), probe.len() - 1usize);
+    std.panic.assert_eq(22usize + probe[21usize].*.as(usize), 40usize);
+    std.panic.assert_eq(40usize + probe[39usize].*.as(usize) - 256usize, 13usize);
+    std.panic.assert_eq(probe[46usize].*, 0xC3u8); -- ret
 
     -- 2. Live zero-libc Linux anon mmap/munmap round-trip using AVX2 memcpy/memset/memcmp
     let mapped = unsafe { flurry_rt_mmap_anon(8192usize) }
@@ -1088,7 +1277,7 @@ test wave8_osdc_unwind_and_certified_slab_fast_stubs_verified {
     -- 2. Verify `flurry_osdc_unwind_x86_64_bytes` (107B, 5 callee-saved pushes = 48B aligned frame, ud2 barrier trap)
     let unw = flurry_osdc_unwind_x86_64_bytes();
     std.panic.assert_eq(unw.len(), 107usize);
-    std.panic.assert_eq(unw[0usize].*, 0x53u8); -- push rbx
+    std.panic.assert_eq(unw[0usize].*, 0x53u8);  -- push rbx
     std.panic.assert_eq(unw[92usize].*, 0x0Fu8); -- ud2 (barrier trap)
     std.panic.assert_eq(unw[93usize].*, 0x0Bu8);
     std.panic.assert_eq(unw[106usize].*, 0xC3u8); -- ret
@@ -1116,7 +1305,7 @@ test wave8_osdc_unwind_and_certified_slab_fast_stubs_verified {
 
     let rel = flurry_certified_slab_release_x86_64_bytes();
     std.panic.assert_eq(rel.len(), 38usize);
-    std.panic.assert_eq(rel[0usize].*, 0x48u8); -- test rsi, rsi
+    std.panic.assert_eq(rel[0usize].*, 0x48u8);  -- test rsi, rsi
     std.panic.assert_eq(rel[37usize].*, 0xC3u8); -- ret
 }
 
@@ -1345,7 +1534,7 @@ test fast_f32_pow_x86_64_accuracy_and_ieee_edges {
         .assert_eq(
             call_bits(0x0008_0000u32, 0.5f32'bitvec.as(u32)),
             0x1F00_0000u32,
-        ); -- (2^-130)^0.5 = 2^-65
+        );                                                            -- (2^-130)^0.5 = 2^-65
     std.panic.assert_eq(call_pow(2.0f32, -140.0f32), 0x0000_0200u32); -- exact subnormal 2^-140
     std.panic.assert_eq(call_pow(2.0f32, 200.0f32), pos_inf);
     std.panic.assert_eq(call_pow(2.0f32, -200.0f32), pos_zero);
@@ -1398,8 +1587,12 @@ test sse2_x86_64_exp_cbrt_atan2_pow64_accuracy_and_ieee_edges {
     let fn_exp64 = unsafe { builtin.mem.raw_ptr(fn(u64) -> u64, builtin.mem.ptr_addr(p_exp64.ref)).* }
     let fn_cbrt32 = unsafe { builtin.mem.raw_ptr(fn(u32) -> u32, builtin.mem.ptr_addr(p_cbrt32.ref)).* }
     let fn_cbrt64 = unsafe { builtin.mem.raw_ptr(fn(u64) -> u64, builtin.mem.ptr_addr(p_cbrt64.ref)).* }
-    let fn_atan32 = unsafe { builtin.mem.raw_ptr(fn(u32, u32) -> u32, builtin.mem.ptr_addr(p_atan32.ref)).* }
-    let fn_atan64 = unsafe { builtin.mem.raw_ptr(fn(u64, u64) -> u64, builtin.mem.ptr_addr(p_atan64.ref)).* }
+    let fn_atan32 = unsafe {
+        builtin.mem.raw_ptr(fn(u32, u32) -> u32, builtin.mem.ptr_addr(p_atan32.ref)).*
+    }
+    let fn_atan64 = unsafe {
+        builtin.mem.raw_ptr(fn(u64, u64) -> u64, builtin.mem.ptr_addr(p_atan64.ref)).*
+    }
     let fn_pow64 = unsafe { builtin.mem.raw_ptr(fn(u64, u64) -> u64, builtin.mem.ptr_addr(p_pow64.ref)).* }
 
     -- 1. SSE2 f32_exp & f64_exp (normal, subnormal, overflow, underflow, +-Inf, NaN)
@@ -1438,14 +1631,36 @@ test sse2_x86_64_exp_cbrt_atan2_pow64_accuracy_and_ieee_edges {
     std.panic.assert(f32_ulp_diff(fn_atan32(0u32, 0x8000_0000u32), 3.1415927f32'bitvec.as(u32)) <= 1u32);
     std
         .panic
-        .assert(f32_ulp_diff(fn_atan32(1.0f32'bitvec.as(u32), 1.0f32'bitvec.as(u32)), 0.7853982f32'bitvec.as(u32)) <= 1u32);
+        .assert(
+            f32_ulp_diff(
+                fn_atan32(1.0f32'bitvec.as(u32), 1.0f32'bitvec.as(u32)),
+                0.7853982f32'bitvec.as(u32),
+            )
+                <= 1u32,
+        );
     std.panic.assert(f32_is_nan_bits(fn_atan32(0x7FC0_0000u32, 0x3F80_0000u32)'bitvec.as(f32)));
 
-    assert_f64_near(fn_atan64(1.0f64'bitvec.as(u64), 1.0f64'bitvec.as(u64))'bitvec.as(f64), pi64 * 0.25f64, 1.0e-15f64);
-    assert_f64_near(fn_atan64((-1.0f64)'bitvec.as(u64), (-1.0f64)'bitvec.as(u64))'bitvec.as(f64), -0.75f64 * pi64, 1.0e-15f64);
-    assert_f64_near(fn_atan64(1.0e300f64'bitvec.as(u64), 1.0e-300f64'bitvec.as(u64))'bitvec.as(f64), pi64 * 0.5f64, 1.0e-15f64);
+    assert_f64_near(
+        fn_atan64(1.0f64'bitvec.as(u64), 1.0f64'bitvec.as(u64))'bitvec.as(f64),
+        pi64 * 0.25f64,
+        1.0e-15f64,
+    );
+    assert_f64_near(
+        fn_atan64((-1.0f64)'bitvec.as(u64), (-1.0f64)'bitvec.as(u64))'bitvec.as(f64),
+        -0.75f64 * pi64,
+        1.0e-15f64,
+    );
+    assert_f64_near(
+        fn_atan64(1.0e300f64'bitvec.as(u64), 1.0e-300f64'bitvec.as(u64))'bitvec.as(f64),
+        pi64 * 0.5f64,
+        1.0e-15f64,
+    );
     std.panic.assert_eq(fn_atan64(0x8000_0000_0000_0000u64, 0u64), 0x8000_0000_0000_0000u64);
-    assert_f64_near(fn_atan64(0x7FF0_0000_0000_0000u64, 0xFFF0_0000_0000_0000u64)'bitvec.as(f64), 0.75f64 * pi64, 1.0e-15f64);
+    assert_f64_near(
+        fn_atan64(0x7FF0_0000_0000_0000u64, 0xFFF0_0000_0000_0000u64)'bitvec.as(f64),
+        0.75f64 * pi64,
+        1.0e-15f64,
+    );
 
     -- 4. SSE2 f64_pow (accuracy <= 1 ULP, gamma, negative base parity up to 2^52+1 & 2^53, subnormals, +-Inf/NaN)
     let pos_inf64 = 0x7FF0_0000_0000_0000u64;
@@ -1464,15 +1679,31 @@ test sse2_x86_64_exp_cbrt_atan2_pow64_accuracy_and_ieee_edges {
     std.panic.assert_eq(fn_pow64(0.5f64'bitvec.as(u64), neg_inf64), pos_inf64);
     std.panic.assert_eq(fn_pow64(neg_one64, 4503599627370497.0f64'bitvec.as(u64)), neg_one64); -- (-1)^(2^52+1) == -1
     std.panic.assert_eq(fn_pow64(neg_one64, 9007199254740992.0f64'bitvec.as(u64)), one64);     -- (-1)^(2^53) == +1
-    std.panic.assert(f64_is_nan_bits(fn_pow64((-2.0f64)'bitvec.as(u64), 2.2f64'bitvec.as(u64))'bitvec.as(f64)));
+    std
+        .panic
+        .assert(f64_is_nan_bits(fn_pow64((-2.0f64)'bitvec.as(u64), 2.2f64'bitvec.as(u64))'bitvec.as(f64)));
     std.panic.assert_eq(fn_pow64(1u64, one64), 1u64); -- min subnormal^1 == min subnormal
     std
         .panic
-        .assert(f64_ulp_diff(fn_pow64(0.5f64'bitvec.as(u64), 2.2f64'bitvec.as(u64)), 0.21763764082403103f64'bitvec.as(u64)) <= 1u64);
+        .assert(
+            f64_ulp_diff(
+                fn_pow64(0.5f64'bitvec.as(u64), 2.2f64'bitvec.as(u64)),
+                0.21763764082403103f64'bitvec.as(u64),
+            )
+                <= 1u64,
+        );
     std
         .panic
-        .assert(f64_ulp_diff(fn_pow64(1.0233533708291145f64'bitvec.as(u64), 919.650390625f64'bitvec.as(u64)), 0x41D8_BBD5_6C3B_E013u64) <= 1u64);
-    std.panic.assert_eq(fn_pow64(2.0f64'bitvec.as(u64), (-1050.0f64)'bitvec.as(u64)), 0x0000_0000_0100_0000u64); -- exact subnormal 2^-1050
+        .assert(
+            f64_ulp_diff(
+                fn_pow64(1.0233533708291145f64'bitvec.as(u64), 919.650390625f64'bitvec.as(u64)),
+                0x41D8_BBD5_6C3B_E013u64,
+            )
+                <= 1u64,
+        );
+    std
+        .panic
+        .assert_eq(fn_pow64(2.0f64'bitvec.as(u64), (-1050.0f64)'bitvec.as(u64)), 0x0000_0000_0100_0000u64); -- exact subnormal 2^-1050
 
     std.panic.assert_eq(unsafe { flurry_rt_munmap_anon(base, 12288usize) }, 0i64);
 }
@@ -1542,7 +1773,15 @@ test aarch64_switch_frame_osdc_contracts_and_slab_budget {
     std
         .panic
         .assert(
-            validate_stack_capacity_for_arch(.x86_64, base_addr, 900usize, 0usize, 0usize, false, StackReceipt.zeroed())
+            validate_stack_capacity_for_arch(
+                .x86_64,
+                base_addr,
+                900usize,
+                0usize,
+                0usize,
+                false,
+                StackReceipt.zeroed(),
+            )
                 .is_ok(),
         );
     std
@@ -1556,7 +1795,8 @@ test aarch64_switch_frame_osdc_contracts_and_slab_budget {
                 0usize,
                 false,
                 StackReceipt.zeroed(),
-            ) matches error RtErr.StackTooSmall,
+            )
+                matches error RtErr.StackTooSmall,
         );
 
     let layout =
@@ -1616,7 +1856,7 @@ test aarch64_switch_frame_osdc_contracts_and_slab_budget {
         );
     var arm_pool =
         unsafe { CertifiedSlabPool.new(512usize, .slab_bytes = 65536usize, .switch_frame_bytes = 176usize) }
-            .unwrap();
+        .unwrap();
     std.panic.assert_eq(arm_pool.slot_size_bytes(), 512usize);
 
     -- 4. Verify arch-parameterized `RT_PRIMITIVE_SPECS` & `AT_HWCAP`/`AT_HWCAP2` auxv parsing
@@ -1628,7 +1868,8 @@ test aarch64_switch_frame_osdc_contracts_and_slab_budget {
     std.panic.assert_eq(arm_specs[16usize].*.min_frame_bytes, 176u32);
     std.panic.assert_eq(arm_specs[20usize].*.min_frame_bytes, 64u32);
 
-    let aux_words = [AT_PAGESZ, 65536u64, AT_HWCAP, 0x1234_5678u64, AT_HWCAP2, 0x9ABC_DEF0u64, AT_NULL, 0u64];
+    let aux_words =
+        [AT_PAGESZ, 65536u64, AT_HWCAP, 0x1234_5678u64, AT_HWCAP2, 0x9ABC_DEF0u64, AT_NULL, 0u64];
     let parsed_aux = parse_auxv_words(aux_words.as_slice());
     std.panic.assert_eq(parsed_aux.page_size, 65536usize);
     std.panic.assert_eq(parsed_aux.hwcap, 0x1234_5678u64);
@@ -1813,11 +2054,32 @@ test soft_math_pow_f64_f32 {
     let ig22 = 1.0f32 / 2.2f32;
     let g24 = 2.4f32;
     let ig24 = 1.0f32 / 2.4f32;
-    std.panic.assert(f32_ulp_diff(flurry_f32_pow(0.5f32, g22)'bitvec.as(u32), 0.21763764f32'bitvec.as(u32)) <= 1u32);
-    std.panic.assert(f32_ulp_diff(flurry_f32_pow(0.5f32, ig22)'bitvec.as(u32), 0.72974005f32'bitvec.as(u32)) <= 1u32);
-    std.panic.assert(f32_ulp_diff(flurry_f32_pow(0.5f32, g24)'bitvec.as(u32), 0.18946457f32'bitvec.as(u32)) <= 1u32);
-    std.panic.assert(f32_ulp_diff(flurry_f32_pow(0.5f32, ig24)'bitvec.as(u32), 0.74915354f32'bitvec.as(u32)) <= 1u32);
-    std.panic.assert(f32_ulp_diff(flurry_f32_pow(2.0f32, 0.5f32)'bitvec.as(u32), 1.41421356f32'bitvec.as(u32)) <= 1u32);
+    std
+        .panic
+        .assert(
+            f32_ulp_diff(flurry_f32_pow(0.5f32, g22)'bitvec.as(u32), 0.21763764f32'bitvec.as(u32)) <= 1u32,
+        );
+    std
+        .panic
+        .assert(
+            f32_ulp_diff(flurry_f32_pow(0.5f32, ig22)'bitvec.as(u32), 0.72974005f32'bitvec.as(u32)) <= 1u32,
+        );
+    std
+        .panic
+        .assert(
+            f32_ulp_diff(flurry_f32_pow(0.5f32, g24)'bitvec.as(u32), 0.18946457f32'bitvec.as(u32)) <= 1u32,
+        );
+    std
+        .panic
+        .assert(
+            f32_ulp_diff(flurry_f32_pow(0.5f32, ig24)'bitvec.as(u32), 0.74915354f32'bitvec.as(u32)) <= 1u32,
+        );
+    std
+        .panic
+        .assert(
+            f32_ulp_diff(flurry_f32_pow(2.0f32, 0.5f32)'bitvec.as(u32), 1.41421356f32'bitvec.as(u32))
+                <= 1u32,
+        );
     for i in 1u32..256u32 {
         let s = i.as(f32) / 255.0f32;
         let lin22 = flurry_f32_pow(s, g22);
@@ -1882,13 +2144,16 @@ test pure_flurry_int128_eval_matches_rt_contract {
     std
         .panic
         .assert(
-            flurry_int128_eval(umax, one, builtin.math.bit_or(INT128_OP_ADD, INT128_FLAG_CHECKED)) matches error RtErr.SignedDivisionOverflow,
+            flurry_int128_eval(umax, one, builtin.math.bit_or(INT128_OP_ADD, INT128_FLAG_CHECKED))
+                matches error RtErr.SignedDivisionOverflow,
         );
     let pred_ovf =
         flurry_int128_eval(
             umax,
             one,
-            builtin.math.bit_or(INT128_OP_ADD, builtin.math.bit_or(INT128_FLAG_CHECKED, INT128_FLAG_OVF_PRED)),
+            builtin
+                .math
+                .bit_or(INT128_OP_ADD, builtin.math.bit_or(INT128_FLAG_CHECKED, INT128_FLAG_OVF_PRED)),
         )
             .unwrap();
     std.panic.assert_eq(pred_ovf.lo, 1u64);
@@ -1896,7 +2161,9 @@ test pure_flurry_int128_eval_matches_rt_contract {
         flurry_int128_eval(
             a,
             b,
-            builtin.math.bit_or(INT128_OP_ADD, builtin.math.bit_or(INT128_FLAG_CHECKED, INT128_FLAG_OVF_PRED)),
+            builtin
+                .math
+                .bit_or(INT128_OP_ADD, builtin.math.bit_or(INT128_FLAG_CHECKED, INT128_FLAG_OVF_PRED)),
         )
             .unwrap();
     std.panic.assert_eq(pred_ok.lo, 0u64);
@@ -1911,7 +2178,8 @@ test pure_flurry_int128_eval_matches_rt_contract {
     std
         .panic
         .assert(
-            flurry_int128_eval(imin, neg1, builtin.math.bit_or(INT128_OP_DIV, INT128_FLAG_SIGNED)) matches error RtErr.SignedDivisionOverflow,
+            flurry_int128_eval(imin, neg1, builtin.math.bit_or(INT128_OP_DIV, INT128_FLAG_SIGNED))
+                matches error RtErr.SignedDivisionOverflow,
         );
 }
 
@@ -1923,7 +2191,12 @@ test aarch64_minimal_runtime_stubs_encoding_and_arch_dispatch {
     std.panic.assert_eq(start_stub_call_reloc_off_for_arch(.x86_64), START_STUB_CALL_RELOC_OFF);
     std.panic.assert_eq(start_stub_call_reloc_off_for_arch(.aarch64), START_STUB_AARCH64_CALL_RELOC_OFF);
     -- Verify `bl #0` at +96, `mov x8, #94` at +100, `svc #0` at +104, `brk #1` at +108
-    std.panic.assert_eq(read_u32_le(start.as_slice(), START_STUB_AARCH64_CALL_RELOC_OFF.as(usize)), 0x9400_0000u32);
+    std
+        .panic
+        .assert_eq(
+            read_u32_le(start.as_slice(), START_STUB_AARCH64_CALL_RELOC_OFF.as(usize)),
+            0x9400_0000u32,
+        );
     std.panic.assert_eq(read_u32_le(start.as_slice(), 100usize), 0xD280_0BC8u32);
     std.panic.assert_eq(read_u32_le(start.as_slice(), 104usize), 0xD400_0001u32);
     std.panic.assert_eq(read_u32_le(start.as_slice(), 108usize), 0xD420_0020u32);
@@ -1999,7 +2272,7 @@ test aarch64_minimal_runtime_stubs_encoding_and_arch_dispatch {
     -- 3. Verify arch-dispatched constructors select x86-64 vs AArch64 cleanly
     std.panic.assert_eq(flurry_start_stub_bytes_for_arch(.x86_64).len(), 36usize);
     std.panic.assert_eq(flurry_start_stub_bytes_for_arch(.aarch64).len(), 112usize);
-    std.panic.assert_eq(flurry_stack_probe_bytes_for_arch(.x86_64).len(), 42usize);
+    std.panic.assert_eq(flurry_stack_probe_bytes_for_arch(.x86_64).len(), 47usize);
     std.panic.assert_eq(flurry_stack_probe_bytes_for_arch(.aarch64).len(), 56usize);
     std.panic.assert_eq(flurry_runtime_abort_bytes_for_arch(.x86_64).len(), 14usize);
     std.panic.assert_eq(flurry_runtime_abort_bytes_for_arch(.aarch64).len(), 16usize);
@@ -2056,8 +2329,8 @@ test darwin_arm64_and_x86_64_startup_and_syscall_stubs {
 
     let arm_abort = start_darwin.flurry_runtime_abort_darwin_aarch64_bytes();
     std.panic.assert_eq(arm_abort.len(), 16usize);
-    std.panic.assert_eq(read_u32_le(arm_abort.as_slice(), 4usize), 0xD280_0030u32);  -- mov x16, #1
-    std.panic.assert_eq(read_u32_le(arm_abort.as_slice(), 8usize), 0xD400_1001u32);  -- svc #0x80
+    std.panic.assert_eq(read_u32_le(arm_abort.as_slice(), 4usize), 0xD280_0030u32); -- mov x16, #1
+    std.panic.assert_eq(read_u32_le(arm_abort.as_slice(), 8usize), 0xD400_1001u32); -- svc #0x80
 
     let arm_write = start_darwin.flurry_sys_write_darwin_aarch64_bytes();
     std.panic.assert_eq(arm_write.len(), 20usize);
@@ -2069,7 +2342,7 @@ test darwin_arm64_and_x86_64_startup_and_syscall_stubs {
     let x64_start = start_darwin.flurry_start_stub_darwin_x86_64_bytes();
     std.panic.assert_eq(x64_start.len(), 11usize);
     std.panic.assert_eq(start_darwin.start_stub_call_reloc_off_for_target(.x86_64, .macos), 5u32);
-    std.panic.assert_eq(x64_start[4usize].*, 0xE8u8); -- call rel32
+    std.panic.assert_eq(x64_start[4usize].*, 0xE8u8);  -- call rel32
     std.panic.assert_eq(x64_start[10usize].*, 0xC3u8); -- ret
 
     let x64_write = start_darwin.flurry_sys_write_darwin_x86_64_bytes();

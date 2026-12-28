@@ -1,6 +1,6 @@
 use builtin.{Type, bool, str, usize, void}
 use std.collections.Vec;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, Id, realloc_effect}
 use std.string.String;
 
 {-
@@ -30,8 +30,8 @@ where
 
     pub fn from_strs(name: str, value: str) -> !DecideAllocErr(alloc) Self {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
-            let owned_name = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(name));
-            let owned_value = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(value));
+            let owned_name = String<.A = A, .allocator = alloc>.from_str(name);
+            let owned_value = String<.A = A, .allocator = alloc>.from_str(value);
             HeaderEntry<.A = A, .allocator = alloc> { name: owned_name, value: owned_value }
         } else {
             let owned_name = String<.A = A, .allocator = alloc>.from_str(name)!;
@@ -70,7 +70,7 @@ where
 
     pub fn with_capacity(capacity: usize) -> !DecideAllocErr(alloc) Self {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
-            let entries = deliver_alloc<alloc>(Vec<HeaderEntry<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.with_capacity(capacity));
+            let entries = Vec<HeaderEntry<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.with_capacity(capacity);
             Headers<.A = A, .allocator = alloc> { entries: entries }
         } else {
             let entries = Vec<HeaderEntry<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.with_capacity(capacity)!;
@@ -99,7 +99,7 @@ where
     {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             let entry = HeaderEntry<.A = A, .allocator = alloc>.from_strs(name, value);
-            deliver_alloc<alloc>(self.entries.push(entry));
+            self.entries.push(entry);
         } else {
             let entry = HeaderEntry<.A = A, .allocator = alloc>.from_strs(name, value)!;
             self.entries.push(entry)!;
@@ -108,7 +108,7 @@ where
 
     pub fn clear(*self)
     where
-        outcomes realloc_effect(self, self.entries.buffer(), alloc),
+        outcomes modify(self) and read(.heap) and kill(self.entries.live_view()) and system(),
     {
         self.entries.clear();
     }

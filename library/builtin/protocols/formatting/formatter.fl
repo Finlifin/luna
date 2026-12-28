@@ -188,6 +188,10 @@ where
 {
     assoc Err: Type = FormatErr;
 
+    spec fn sink_effect(*self) -> MemoryEffect {
+        read(self) and system() and W.as(ByteWriter).sink_effect(self.output.*)
+    }
+
     fn write_byte(*self, byte: u8) -> !FormatErr void {
         self.output.as(ByteWriter).write_byte(byte) match {
             _! => {},
@@ -545,9 +549,9 @@ where
                     f.indent.* = f.indent.* - 1;
                 }
                 f.write_indent()!;
-                f.write_str("}")
+                f.write_str("}")!;
             } else {
-                f.write_str(" }")
+                f.write_str(" }")!;
             }
         }
     }

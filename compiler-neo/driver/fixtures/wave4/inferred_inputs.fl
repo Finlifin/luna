@@ -1,0 +1,17 @@
+pure comptime fn total(...items: meta.List<i32>) -> i32 {
+    var sum = 0i32;
+    for item in items {
+        sum += item;
+    }
+    sum
+}
+
+pure comptime fn Row(...items: meta.List<Type>) -> Type {
+    items[1]
+}
+
+const VALUE = total { 10i32, 11i32, 21i32 }
+const DOMAIN = Row(u8, i32);
+pub fn main() -> i32 {
+    inline if DOMAIN == i32 { VALUE } else { 0i32 }
+}

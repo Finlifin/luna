@@ -159,21 +159,19 @@ where
     ) -> ![AllocErr, X86CodegenErr] void {
         let vcls = self.simd_vec_class();
         if self.features.avx2.* {
-            let id_bl =
-                self
-                    .func
-                    .try_push_inst(
-                        X86MachOp.vpblendvb_yyyy.code(),
-                        [
-                            MachOperand.def_reg(dst, vcls),
-                            MachOperand.use_reg(false_v, vcls),
-                            MachOperand.use_reg(true_v, vcls),
-                            MachOperand.use_reg(full_mask, vcls),
-                        ]
-                            .as_slice(),
-                    )! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
+            let id_bl = self
+                .func
+                .try_push_inst(
+                    X86MachOp.vpblendvb_yyyy.code(),
+                    [
+                        MachOperand.def_reg(dst, vcls),
+                        MachOperand.use_reg(false_v, vcls),
+                        MachOperand.use_reg(true_v, vcls),
+                        MachOperand.use_reg(full_mask, vcls),
+                    ].as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
             insts.try_push(id_bl)!;
         } else {
             let t_m = self.try_mask_temp()!;
@@ -232,18 +230,17 @@ where
         if not self.features.avx2.* {
             let tbl_ptr = self.try_get_val_as_gpr64_or_vec_slot(insts, v0)!;
             let idx_ptr = self.try_get_val_as_gpr64_or_vec_slot(insts, v1)!;
-            let slot_id =
-                self
-                    .func
-                    .try_add_spill_slot(
-                        SpillSlotDesc {
-                            size_bytes: 16u32,
-                            align_bytes: 16u32,
-                            kind: SpillSlotKind.local_var,
-                        },
-                    )! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
+            let slot_id = self
+                .func
+                .try_add_spill_slot(
+                    SpillSlotDesc {
+                        size_bytes: 16u32,
+                        align_bytes: 16u32,
+                        kind: SpillSlotKind.local_var,
+                    },
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
             let out_ptr = self.func.try_new_vreg(RegClass.gpr64)! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
@@ -251,8 +248,10 @@ where
                 .func
                 .try_push_inst(
                     X86MachOp.lea_disp.code(),
-                    [MachOperand.def_reg(out_ptr, RegClass.gpr64), MachOperand.slot_ref(slot_id, RegClass.gpr64)]
-                        .as_slice(),
+                    [
+                        MachOperand.def_reg(out_ptr, RegClass.gpr64),
+                        MachOperand.slot_ref(slot_id, RegClass.gpr64),
+                    ].as_slice(),
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
@@ -277,8 +276,7 @@ where
                         MachOperand.clobber(PReg.gp(0u8).unwrap(), RegClass.gpr64),
                         MachOperand.clobber(PReg.gp(1u8).unwrap(), RegClass.gpr64),
                         MachOperand.clobber(PReg.gp(8u8).unwrap(), RegClass.gpr64),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                     .flags = mf,
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
@@ -294,8 +292,7 @@ where
                         MachOperand.def_reg(dst, vcls),
                         MachOperand.use_reg(out_ptr, RegClass.gpr64),
                         MachOperand.imm_i32(0i32),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                     .flags = rf,
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
@@ -329,8 +326,7 @@ where
                             MachOperand.def_reg(g_tmp, RegClass.gpr64),
                             MachOperand.use_reg(existing, RegClass.gpr64),
                             MachOperand.imm_i32(0i32),
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                         .flags = rf,
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
@@ -349,10 +345,19 @@ where
                 insts.try_push(mv_id)!;
                 v_tmp
             } else {
-                self.try_get_cached_vec256(insts, v1, .width_bytes = if lanes <= 16u32 { 16u32 } else { 32u32 })!
+                self.try_get_cached_vec256(insts, v1, .width_bytes = if lanes <= 16u32 {
+                    16u32
+                } else {
+                    32u32
+                })!
             }
         } else {
-            self.try_get_cached_vec256(insts, v1, .width_bytes = if lanes <= 16u32 { 16u32 } else { 32u32 })!
+            self
+                .try_get_cached_vec256(
+                    insts,
+                    v1,
+                    .width_bytes = if lanes <= 16u32 { 16u32 } else { 32u32 },
+                )!
         }
 
         let byte_limit = lanes * lb;
@@ -472,8 +477,7 @@ where
                         MachOperand.use_reg(a_v, vcls),
                         MachOperand.use_reg(a_v, vcls),
                         MachOperand.imm_i32(0x00i32),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
@@ -486,8 +490,7 @@ where
                         MachOperand.use_reg(a_v, vcls),
                         MachOperand.use_reg(a_v, vcls),
                         MachOperand.imm_i32(0x11i32),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
@@ -565,8 +568,7 @@ where
                         MachOperand.def_reg(v, RegClass.vec256),
                         MachOperand.use_reg(l_r, RegClass.gpr64),
                         MachOperand.imm_i32(0i32),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                     .flags = lf,
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
@@ -588,8 +590,7 @@ where
                         MachOperand.def_reg(v, RegClass.vec256),
                         MachOperand.use_reg(r_r, RegClass.gpr64),
                         MachOperand.imm_i32(0i32),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                     .flags = lf,
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
@@ -611,8 +612,7 @@ where
                     MachOperand.def_reg(v_shuf, RegClass.vec256),
                     MachOperand.use_reg(v_lut, RegClass.vec256),
                     MachOperand.use_reg(v_chunk, RegClass.vec256),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             )! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
@@ -624,8 +624,7 @@ where
                     MachOperand.def_reg(v_max, RegClass.vec256),
                     MachOperand.use_reg(v_shuf, RegClass.vec256),
                     MachOperand.use_reg(v_chunk, RegClass.vec256),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             )! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
@@ -727,8 +726,7 @@ where
                         [
                             MachOperand.def_reg(dst, vcls),
                             MachOperand.use_reg(s_r, RegClass.gpr64),
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
@@ -753,8 +751,7 @@ where
                                         32i32
                                     },
                                 ),
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
@@ -777,8 +774,7 @@ where
                             MachOperand.def_reg(dst, RegClass.gpr64),
                             MachOperand.use_reg(s_v, vcls),
                             MachOperand.imm_i32(lane_clamped.as(i32)),
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
@@ -793,16 +789,15 @@ where
                 let ones = self.try_mask_temp()!;
                 var of = MachInstFlags.empty();
                 of.is_remat = true;
-                let id0 =
-                    self
-                        .func
-                        .try_push_inst(
-                            X86MachOp.vpcmpeqd_ones_y.code(),
-                            [MachOperand.def_reg(ones, vcls)].as_slice(),
-                            .flags = of,
-                        )! {
-                        _ => return error X86CodegenErr.MachIrFailure,
-                    }
+                let id0 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.vpcmpeqd_ones_y.code(),
+                        [MachOperand.def_reg(ones, vcls)].as_slice(),
+                        .flags = of,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
                 insts.try_push(id0)!;
                 self.try_emit_vec_yyy(insts, X86MachOp.vpxor_yyy, dst, s_v, ones)!;
             },
@@ -821,14 +816,16 @@ where
                 }
                 let cmp_v = self.try_mask_temp()!;
                 sub match {
-                    18u32 or 19u32 => self.try_emit_vec_yyy(insts, X86MachOp.vpcmpeqb_yyy, cmp_v, a_v, b_v)!,
+                    18u32
+                    or 19u32 => self.try_emit_vec_yyy(insts, X86MachOp.vpcmpeqb_yyy, cmp_v, a_v, b_v)!,
                     20u32 or 23u32 or 21u32 or 22u32 => {
                         let mn = self.try_mask_temp()!;
                         self.try_emit_vec_yyy(insts, X86MachOp.vpminub_yyy, mn, a_v, b_v)!;
                         let cmp_rhs = if sub == 20u32 or sub == 23u32 { b_v } else { a_v }
                         self.try_emit_vec_yyy(insts, X86MachOp.vpcmpeqb_yyy, cmp_v, mn, cmp_rhs)!;
                     },
-                    24u32 or 27u32 => self.try_emit_vec_yyy(insts, X86MachOp.vpcmpgtb_yyy, cmp_v, b_v, a_v)!,
+                    24u32
+                    or 27u32 => self.try_emit_vec_yyy(insts, X86MachOp.vpcmpgtb_yyy, cmp_v, b_v, a_v)!,
                     _ => self.try_emit_vec_yyy(insts, X86MachOp.vpcmpgtb_yyy, cmp_v, a_v, b_v)!,
                 }
                 -- 128-bit `(v)pmovmskb` already zeroes bits 63:16, so `lanes == 16` needs no `and 0xFFFF`.
@@ -848,9 +845,9 @@ where
                         [
                             MachOperand.def_reg(raw_m, RegClass.gpr64),
                             MachOperand.use_reg(cmp_v, vcls),
-                            MachOperand.imm_i32(if not feats.avx2 or lanes <= 16u32 { 16i32 } else { 32i32 }),
-                        ]
-                            .as_slice(),
+                            MachOperand
+                                .imm_i32(if not feats.avx2 or lanes <= 16u32 { 16i32 } else { 32i32 }),
+                        ].as_slice(),
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
@@ -878,8 +875,7 @@ where
                                     MachOperand.def_reg(a_out, RegClass.gpr64),
                                     MachOperand.tied_use(a_in, RegClass.gpr64, 0u8),
                                     MachOperand.imm_i32(mask_i32),
-                                ]
-                                    .as_slice(),
+                                ].as_slice(),
                                 .flags = bf,
                             )! {
                             _ => return error X86CodegenErr.MachIrFailure,
@@ -902,8 +898,7 @@ where
                                     MachOperand.def_reg(dst, RegClass.gpr64),
                                     MachOperand.tied_use(x_in, RegClass.gpr64, 0u8),
                                     MachOperand.imm_i32(xor_imm),
-                                ]
-                                    .as_slice(),
+                                ].as_slice(),
                                 .flags = bf,
                             )! {
                             _ => return error X86CodegenErr.MachIrFailure,
@@ -918,9 +913,12 @@ where
                 let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
                 let lb = isel_simd_lane_bytes(lane_bits);
                 let lanes = isel_simd_effective_lanes(lanes_aux, lb);
-                let can_reg_reduce = feats.avx2
-                    and ((lb == 8u32 and (lanes == 2u32 or lanes == 4u32) and (sub == 28u32 or sub == 29u32))
-                        or (lb == 4u32 and (lanes == 4u32 or lanes == 8u32)));
+                let can_reg_reduce =
+                    feats.avx2
+                        and ((lb == 8u32
+                            and (lanes == 2u32 or lanes == 4u32)
+                            and (sub == 28u32 or sub == 29u32))
+                            or (lb == 4u32 and (lanes == 4u32 or lanes == 8u32)));
                 if can_reg_reduce {
                     -- Pure register-only AVX2 tree reduction: zero stack spill, zero store-forwarding stall,
                     -- zero fixed-register (`rax`/`rcx`/`rdx`/`rsi`) clobbers.
@@ -948,8 +946,7 @@ where
                                     MachOperand.use_reg(cur, vcls),
                                     MachOperand.use_reg(cur, vcls),
                                     MachOperand.imm_i32(0x01i32),
-                                ]
-                                    .as_slice(),
+                                ].as_slice(),
                             )! {
                             _ => return error X86CodegenErr.MachIrFailure,
                         }
@@ -981,8 +978,10 @@ where
                             .func
                             .try_push_inst(
                                 X86MachOp.vmovd_ry.code(),
-                                [MachOperand.def_reg(raw_dst, RegClass.gpr64), MachOperand.use_reg(cur, vcls)]
-                                    .as_slice(),
+                                [
+                                    MachOperand.def_reg(raw_dst, RegClass.gpr64),
+                                    MachOperand.use_reg(cur, vcls),
+                                ].as_slice(),
                             )! {
                             _ => return error X86CodegenErr.MachIrFailure,
                         }
@@ -995,8 +994,7 @@ where
                                     [
                                         MachOperand.def_reg(dst, RegClass.gpr64),
                                         MachOperand.use_reg(raw_dst, RegClass.gpr64),
-                                    ]
-                                        .as_slice(),
+                                    ].as_slice(),
                                 )! {
                                 _ => return error X86CodegenErr.MachIrFailure,
                             }
@@ -1046,8 +1044,7 @@ where
                                 MachOperand.imm_i32(lanes.as(i32)),
                                 MachOperand.clobber(PReg.gp(1u8).unwrap(), RegClass.gpr64),
                                 MachOperand.clobber(PReg.gp(2u8).unwrap(), RegClass.gpr64),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                             .flags = rf,
                         )! {
                         _ => return error X86CodegenErr.MachIrFailure,
@@ -1062,8 +1059,7 @@ where
                             [
                                 MachOperand.def_reg(dst, RegClass.gpr64),
                                 MachOperand.use_reg(res_tmp, RegClass.gpr64),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                             .flags = cf,
                         )! {
                         _ => return error X86CodegenErr.MachIrFailure,
@@ -1116,8 +1112,7 @@ where
                                 MachOperand.use_reg(f_v, vcls),
                                 MachOperand.use_reg(t_v, vcls),
                                 MachOperand.use_reg(m_v, vcls),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                         )! {
                         _ => return error X86CodegenErr.MachIrFailure,
                     }
@@ -1191,16 +1186,15 @@ where
                     self.try_emit_vec_yyy(insts, eq_op, ge, mn, b_v)!;
                     var of = MachInstFlags.empty();
                     of.is_remat = true;
-                    let oid =
-                        self
-                            .func
-                            .try_push_inst(
-                                X86MachOp.vpcmpeqd_ones_y.code(),
-                                [MachOperand.def_reg(ones, vcls)].as_slice(),
-                                .flags = of,
-                            )! {
-                            _ => return error X86CodegenErr.MachIrFailure,
-                        }
+                    let oid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.vpcmpeqd_ones_y.code(),
+                            [MachOperand.def_reg(ones, vcls)].as_slice(),
+                            .flags = of,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
                     insts.try_push(oid)!;
                     self.try_emit_vec_yyy(insts, X86MachOp.vpandn_yyy, dst, ge, ones)!;
                 }
@@ -1540,8 +1534,7 @@ where
                                     MachOperand.def_reg(m_v, vcls),
                                     MachOperand.use_reg(lo_g, RegClass.gpr64),
                                     MachOperand.use_reg(hi_g, RegClass.gpr64),
-                                ]
-                                    .as_slice(),
+                                ].as_slice(),
                             )! {
                             _ => return error X86CodegenErr.MachIrFailure,
                         }
@@ -1602,8 +1595,7 @@ where
                                 MachOperand.use_reg(t0, vcls),
                                 MachOperand.use_reg(t1, vcls),
                                 MachOperand.imm_i32(perm_imm),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                         )! {
                         _ => return error X86CodegenErr.MachIrFailure,
                     }
@@ -1639,8 +1631,7 @@ where
                         [
                             MachOperand.def_reg(cnt_v, vcls),
                             MachOperand.use_reg(cnt_g, RegClass.gpr64),
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
@@ -1669,8 +1660,7 @@ where
             .func
             .try_push_inst(
                 op.code(),
-                [MachOperand.def_reg(dst, vcls), MachOperand.use_reg(src, RegClass.gpr64)]
-                    .as_slice(),
+                [MachOperand.def_reg(dst, vcls), MachOperand.use_reg(src, RegClass.gpr64)].as_slice(),
             )! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
@@ -1695,8 +1685,7 @@ where
                     MachOperand.use_reg(lo, vcls),
                     MachOperand.use_reg(hi, vcls),
                     MachOperand.imm_i32(0x20i32),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             )! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
@@ -1769,8 +1758,7 @@ where
                         MachOperand.def_reg(dst, self.simd_vec_class()),
                         MachOperand.use_reg(lo, RegClass.gpr64),
                         MachOperand.use_reg(hi, RegClass.gpr64),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
@@ -1807,8 +1795,7 @@ where
                     MachOperand.def_reg(dst, vcls),
                     MachOperand.use_reg(s1, vcls),
                     MachOperand.use_reg(s2, vcls),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             )! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
@@ -1832,8 +1819,7 @@ where
                     MachOperand.def_reg(dst, vcls),
                     MachOperand.use_reg(src, vcls),
                     MachOperand.imm_i32(imm),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             )! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
@@ -1873,8 +1859,7 @@ where
                             MachOperand.use_reg(si, RegClass.gpr64),
                             MachOperand.imm_i32(sc.as(i32)),
                             MachOperand.imm_i32(sdisp),
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                         .flags = rf,
                         .mem_chain = mem_chain,
                     )! {
@@ -1906,8 +1891,7 @@ where
                     MachOperand.def_reg(dst, vcls),
                     MachOperand.use_reg(base_r, RegClass.gpr64),
                     MachOperand.imm_i32(total_disp),
-                ]
-                    .as_slice(),
+                ].as_slice(),
                 .flags = rf,
                 .mem_chain = mem_chain,
             )! {
@@ -1949,8 +1933,7 @@ where
                             MachOperand.use_reg(vec_r, vcls),
                             MachOperand.imm_i32(sc.as(i32)),
                             MachOperand.imm_i32(sdisp),
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                         .flags = wf,
                         .mem_chain = mem_chain,
                     )! {
@@ -1982,8 +1965,7 @@ where
                     MachOperand.use_reg(base_r, RegClass.gpr64),
                     MachOperand.use_reg(vec_r, vcls),
                     MachOperand.imm_i32(total_disp),
-                ]
-                    .as_slice(),
+                ].as_slice(),
                 .flags = wf,
                 .mem_chain = mem_chain,
             )! {
@@ -2007,9 +1989,8 @@ where
     {
         -- `#212` §2: `aux = [mode(0=loadu,1=loada,2=storeu,3=storea), width_bytes(16|32), disp_i32_bits]`.
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
-        let ptr_v? = graph.packet_val_in(pkt, 0usize) else {
-            return error X86CodegenErr.MalformedFlowGraph;
-        }
+        let ptr_v? = graph
+            .packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
         let mode = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         let width_b = graph.packet_aux(pkt, 1usize).unwrap_or(32u32);
         if not self.features.avx2.* and width_b > 16u32 {
@@ -2056,8 +2037,7 @@ where
                             MachOperand.def_reg(adj, RegClass.gpr64),
                             MachOperand.use_reg(raw_ptr, RegClass.gpr64),
                             MachOperand.imm_i32(disp),
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
@@ -2091,8 +2071,7 @@ where
                         [
                             MachOperand.def_reg(out_ptr, RegClass.gpr64),
                             MachOperand.slot_ref(slot_id, RegClass.gpr64),
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
@@ -2108,8 +2087,7 @@ where
                             MachOperand.use_reg(out_ptr, RegClass.gpr64),
                             MachOperand.use_reg(pass_v, vcls),
                             MachOperand.imm_i32(0i32),
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                         .flags = wf,
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
@@ -2135,8 +2113,7 @@ where
                             MachOperand.clobber(PReg.gp(0u8).unwrap(), RegClass.gpr64),
                             MachOperand.clobber(PReg.gp(1u8).unwrap(), RegClass.gpr64),
                             MachOperand.clobber(PReg.gp(2u8).unwrap(), RegClass.gpr64),
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                         .flags = mf,
                         .mem_chain = mem_chain,
                     )! {
@@ -2154,8 +2131,7 @@ where
                             MachOperand.def_reg(dst, vcls),
                             MachOperand.use_reg(out_ptr, RegClass.gpr64),
                             MachOperand.imm_i32(0i32),
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                         .flags = rf,
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
@@ -2184,8 +2160,7 @@ where
                             MachOperand.clobber(PReg.gp(0u8).unwrap(), RegClass.gpr64),
                             MachOperand.clobber(PReg.gp(1u8).unwrap(), RegClass.gpr64),
                             MachOperand.clobber(PReg.gp(2u8).unwrap(), RegClass.gpr64),
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                         .flags = mf,
                         .mem_chain = mem_chain,
                     )! {
@@ -2215,9 +2190,8 @@ where
         -- mode 1: `vmovdqu chunk, [addr]; vmovdqu lut, [lut_addr]; vpshufb; vpmaxub; vpmovmskb` (UTF-8/JSON LUT)
         -- mode 2: `vmovdqu chunk, [src_addr]; vmovdqu [dst_addr], chunk` (32B bulk SIMD memcopy)
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
-        let ptr_v? = graph.packet_val_in(pkt, 0usize) else {
-            return error X86CodegenErr.MalformedFlowGraph;
-        }
+        let ptr_v? = graph
+            .packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
         let arg1_v? = graph.packet_val_in(pkt, 1usize) else {
             return error X86CodegenErr.MalformedFlowGraph;
         }
@@ -2260,8 +2234,7 @@ where
                         MachOperand.def_reg(v_shuf, RegClass.vec256),
                         MachOperand.use_reg(v_lut, RegClass.vec256),
                         MachOperand.use_reg(v_chunk, RegClass.vec256),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
@@ -2273,8 +2246,7 @@ where
                         MachOperand.def_reg(v_max, RegClass.vec256),
                         MachOperand.use_reg(v_shuf, RegClass.vec256),
                         MachOperand.use_reg(v_chunk, RegClass.vec256),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
@@ -2303,20 +2275,18 @@ where
                 _ => return error X86CodegenErr.MachIrFailure,
             }
             self.try_emit_simd_load_addr(insts, v_chunk, ptr_v, 0i32, 32u32, false, 0u16)!;
-            let bc_ops =
-                [
-                    MachOperand.def_reg(v_needle, RegClass.vec256),
-                    MachOperand.use_reg(arg1_r, RegClass.gpr64),
-                ];
+            let bc_ops = [
+                MachOperand.def_reg(v_needle, RegClass.vec256),
+                MachOperand.use_reg(arg1_r, RegClass.gpr64),
+            ];
             let id1 = self.func.try_push_inst(X86MachOp.vpbroadcastb_yr.code(), bc_ops.as_slice())! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
-            let cmp_ops =
-                [
-                    MachOperand.def_reg(v_cmp, RegClass.vec256),
-                    MachOperand.use_reg(v_chunk, RegClass.vec256),
-                    MachOperand.use_reg(v_needle, RegClass.vec256),
-                ];
+            let cmp_ops = [
+                MachOperand.def_reg(v_cmp, RegClass.vec256),
+                MachOperand.use_reg(v_chunk, RegClass.vec256),
+                MachOperand.use_reg(v_needle, RegClass.vec256),
+            ];
             let id2 = self.func.try_push_inst(X86MachOp.vpcmpeqb_yyy.code(), cmp_ops.as_slice())! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
@@ -2333,12 +2303,11 @@ where
             let ptr_r = self.try_get_val_vreg(ptr_v, RegClass.gpr64)!;
             var ld_flags = MachInstFlags.empty();
             ld_flags.has_mem_read = true;
-            let ld_ops =
-                [
-                    MachOperand.def_reg(dst, RegClass.gpr64),
-                    MachOperand.use_reg(ptr_r, RegClass.gpr64),
-                    MachOperand.imm_i32(0i32),
-                ];
+            let ld_ops = [
+                MachOperand.def_reg(dst, RegClass.gpr64),
+                MachOperand.use_reg(ptr_r, RegClass.gpr64),
+                MachOperand.imm_i32(0i32),
+            ];
             let id = self
                 .func
                 .try_push_inst(X86MachOp.mov_rm64.code(), ld_ops.as_slice(), .flags = ld_flags)! {

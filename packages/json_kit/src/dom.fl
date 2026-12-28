@@ -1922,7 +1922,7 @@ where
     fn emit_node_impl(*self, id: JsonNodeId, out: *W, pretty: bool, indent: usize, depth: usize) -> ![SerializeErr, W.Err] void
     where
         W :- ByteWriter,
-        outcomes read(self) and modify(out) and heap_effect(),
+        outcomes read(self) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
     {
         return error SerializeErr.DepthLimitExceeded while depth > 256usize;
         let cn? = self.nodes.get(id.index()) else { return error SerializeErr.InvalidValue; }
@@ -2019,7 +2019,7 @@ where
     pub fn emit_into(*self, out: *W, .pretty: bool = false, .indent: usize = 2usize) -> ![SerializeErr, W.Err] void
     where
         W :- ByteWriter,
-        outcomes read(self) and modify(out) and heap_effect(),
+        outcomes read(self) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
     {
         if not pretty and self.trusted_padded.* and sink_is_raw(W) {
             let est =

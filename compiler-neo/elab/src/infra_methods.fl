@@ -313,13 +313,15 @@ where
     let nested = declared.ref.has_method_frame();
     return error ElabErr.InvalidDeclaration while nested != provided.ref.has_method_frame();
 
-    let instantiated =
-        specialize(fc, signature(declared.ref)!, iface, TypeRef.pure_core(subject), args, nested)!;
+    let contract = signature(declared.ref)!;
+    let implementation = signature(provided.ref)!;
+    let instantiated = specialize(fc, contract, iface, TypeRef.pure_core(subject), args, nested)!;
     let expected = sigs.function_core(fc, instantiated).ok_or(ElabErr.InvalidDeclaration)!;
-    let given = sigs.function_core(fc, signature(provided.ref)!).ok_or(ElabErr.InvalidDeclaration)!;
+    let given = sigs.function_core(fc, implementation).ok_or(ElabErr.InvalidDeclaration)!;
 
     -- Replay abstract receiver patterns against the specialized trait
     -- signature even when the implementation repeats its result verbatim.
+    declared = b.nested(pair.contract)!;
     declared.reach_signature = expected;
     declared.ref.check_applied_views()!;
     return while expected == given;
@@ -445,7 +447,7 @@ fn resolve_projection_ref(b: *Binder, facts: *UnitElab, projection: TypeRef) -> 
 -- normalizing its associated function via trait resolution and lowering a
 -- concrete `fn_def` family to `RawTermTag.comptime_call`, preserving any
 -- runtime environments carried by captures or call arguments. Rigid
--- projections and inline `assoc_decl` lambdas remain `associated_type_call`.
+-- projections and unreduced family applications keep their symbolic heads.
 fn resolve_projection_call_ref(b: *Binder, facts: *UnitElab, projection: TypeRef) -> !ElabErr TypeRef {
     let term = projection.core;
     let fc = b.fc.*;
@@ -502,9 +504,11 @@ fn resolve_projection_call_ref(b: *Binder, facts: *UnitElab, projection: TypeRef
     }
 
     let fn_decl = DeclId.new(fn_decl_raw).ok_or(ElabErr.InvalidType)!;
+    var is_lambda = false;
     if b.input.*.for_decl(fn_decl) is fn_file? do {
         let fn_owner = fn_file.owner(fn_decl).ok_or(ElabErr.InvalidDeclaration)!;
-        return projection while fn_owner.item_tag != .fn_def;
+        is_lambda = fn_owner.item_tag == .assoc_decl;
+        return projection while not is_lambda and fn_owner.item_tag != .fn_def;
     } else {
         return projection while not sigs.is_pure_comptime_decl(fc, fn_decl);
     }
@@ -528,6 +532,13 @@ fn resolve_projection_call_ref(b: *Binder, facts: *UnitElab, projection: TypeRef
         let arg_ref = projection_input(fc, projection, call_start + ai)!;
         any_env = any_env or arg_ref.has_runtime_env();
         inputs.push(arg_ref);
+    }
+
+    -- The witness selected the family declaration. Instantiate its
+    -- lambda binder and implementation captures in their own frames.
+    if is_lambda {
+        var callee = b.nested(fn_decl)!;
+        return infra_impls.lambda_result(callee.ref, inputs, cap_count).unwrap_or(projection);
     }
 
     var words = Vec<u32>.new();
@@ -606,7 +617,14 @@ pub fn validate_methods(
     fc: *Fcu,
     inputs: Slice<UnitInput>,
     pending: Slice<SignatureObligation>,
-) -> #emit_diag !ElabErr void {
+) -> #emit_diag !ElabErr void
+where
+    outcomes
+        read(inputs, pending)
+            and modify(fc)
+            and kill(fc.pool.intern_view(), fc.body_cache_view())
+            and io_effect(),
+{
     var failed = false;
     var rows = HashMap<DeclId, usize>.new();
     for i in 0usize..fc.impl_index.len() {
@@ -628,15 +646,19 @@ pub fn validate_methods(
 
             let file = origin.ok_or(ElabErr.InvalidDeclaration)!;
             if entry.goal.* is .derivation(node) do {
+                let span = file.span(node);
                 derivation.check(fc, file, owner, node)! {
                     _ => {
-                        infra_headers
-                            .diagnostic(
-                                file,
-                                node,
-                                luna_base.diag_codes.E2902,
-                                "derivation strategy requirement is not satisfied",
-                            )#;
+                        emit_diag(
+                            luna_base
+                                .CompilerDiag
+                                .new(
+                                    luna_base.diag_codes.E2902,
+                                    .error_sev,
+                                    span,
+                                    "derivation strategy requirement is not satisfied",
+                                )
+                        )#;
                         failed = true;
                     },
                 }
@@ -650,15 +672,19 @@ pub fn validate_methods(
             var caller = Binder.open(fc, file, owner)!;
             caller.frames = frames;
             var target = caller.nested(callee)!;
+            let span = file.span(caller.owner.node);
             requirements.application(caller.ref, target.ref, formal, entry.inputs.as_slice())! {
                 _ => {
-                    infra_headers
-                        .diagnostic(
-                            file,
-                            caller.owner.node,
-                            luna_base.diag_codes.E2902,
-                            "implementation does not satisfy the applied type's constraints",
-                        )#;
+                    emit_diag(
+                        luna_base
+                            .CompilerDiag
+                            .new(
+                                luna_base.diag_codes.E2902,
+                                .error_sev,
+                                span,
+                                "implementation does not satisfy the applied type's constraints",
+                            )
+                    )#;
                     failed = true;
                 },
             }
@@ -673,15 +699,19 @@ pub fn validate_methods(
             let file = inputs[j].*;
             let method? = file.owner(pair.implementation) else { continue; }
             found = true;
+            let span = file.span(method.node);
             validate_pair(fc, file, row, pair)! {
                 _ => {
-                    infra_headers
-                        .diagnostic(
-                            file,
-                            method.node,
-                            luna_base.diag_codes.E2202,
-                            "method signature does not implement the selected interface",
-                        )#;
+                    emit_diag(
+                        luna_base
+                            .CompilerDiag
+                            .new(
+                                luna_base.diag_codes.E2202,
+                                .error_sev,
+                                span,
+                                "method signature does not implement the selected interface",
+                            )
+                    )#;
                     failed = true;
                 },
             }
@@ -729,14 +759,15 @@ test trait_receiver_projections_keep_symbolic_self_in_the_contract {
     var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let iface = infra_tests.find(fc.ref, input, "Apply");
-    var unit = UnitElab.new(fc.associated(iface, 0usize).unwrap());
-    let checked = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+    let checked = exprs.elaborate_contract(pt.ref, input, fc.associated(iface, 0usize).unwrap())# {
         emit_diag(_) => {},
     }
-    checked.unwrap();
-    std.panic.assert(expr_tests.contains(unit.ref.body.body, luna_body_ir.RawOp.match_op));
-    std.panic.assert(expr_tests.contains(unit.ref.body.body, luna_body_ir.RawOp.mem_effect_atomic));
-    let receiver = unit.ref.body.body.locals_slice()[0usize].ty.core.*;
+    var unit = checked! {
+        err => std.panic.panic("contract error {}", err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(unit.ref.body, luna_body_ir.RawOp.match_op));
+    std.panic.assert(expr_tests.contains(unit.ref.body, luna_body_ir.RawOp.mem_effect_atomic));
+    let receiver = unit.ref.body.locals_slice()[0usize].ty.core.*;
     std.panic.assert_eq(fc.ref.pool.tag_of(receiver), RawTermTag.rigid_type);
 }
 

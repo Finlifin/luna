@@ -45,11 +45,18 @@ struct OccurrenceFact {
 
 derive Clone, Copy for OccurrenceFact;
 
+enum DefaultInput {
+    frozen(TypeRef),
+    supplied(ExprId),
+}
+
+derive Clone, Copy for DefaultInput;
+
 struct DefaultParamBinding {
     owner: DeclId,
     name: SymId,
     domain: TypeRef,
-    value: TypeRef,
+    value: DefaultInput,
     is_clause: bool,
 }
 
@@ -58,6 +65,7 @@ derive Clone, Copy for DefaultParamBinding;
 struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     pt: *PerThread<fc>,
     input: UnitInput,
+    lexical_input: ?UnitInput = null,
     unit: *UnitElab,
     returns: ?TypeRef,
     ambient: ?TypeRef = null,
@@ -122,6 +130,29 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     null_checks: Vec<NullCheck> = Vec<NullCheck>.new(),
     occurrence_facts: Vec<OccurrenceFact> = Vec<OccurrenceFact>.new(),
 
+    impl use reflection_products.product_definition_ops;
+    impl use reflection_products.concat_definition_ops;
+    impl use reflection_construction.construct_definition_ops;
+    impl use reflection_projections.project_definition_ops;
+    impl use spec_views.expand_view_body_ops;
+    impl use spec_views.replay_ops;
+    impl use spec_views.mounted_body_ops;
+    impl use spec_bindings.lower_spec_binding_ops;
+    impl use postconditions.old_value_ops;
+    impl use postconditions.lower_postcondition_ops;
+    impl use receiver_cases.probe_receiver_cases_ops;
+    impl use expr_ranges.range_interval_ops;
+    impl use infra_attrs.attribute_folding;
+    impl use infra_contracts.predicate_view_ops;
+    impl use infra_contracts.predicate_view_inner_ops;
+    impl use infra_contracts.effect_word_ops;
+    impl use infra_contracts.atomic_effect_call_ops;
+    impl use infra_contracts.check_branch_ops;
+    impl use infra_contracts.lower_param_refinements_ops;
+    impl use infra_contracts.lower_contract_ops;
+    impl use outcome_cases.lower_outcome_cases_ops;
+    impl use expr_stage.copy_fragment_ops;
+    impl use expr_stage.expand_composition_ops;
     impl use cmtt.code;
     impl use expr_stage.staged;
     impl use expr_inline.inline_controls;
@@ -164,7 +195,36 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.input.hir.*.expr_tag(e).unwrap()
     }
 
+    -- Save the lexical root once. Nested defaults and quote bodies
+    -- can change files before an error unwinds to a checkpoint.
+    -- Carry only an owner ID across recursive elaboration.
+    fn select_input(*self, file: UnitInput) {
+        if self.lexical_input.*.is_none() {
+            self.lexical_input.* = self.input.*;
+        }
+        self.input.* = file;
+    }
+
+    fn restore_input(*self, owner: ?DeclId) {
+        if self.lexical_input.* is base? do {
+            self.input.* = if owner == base.default_owner { base } else { base.for_call(owner) }
+        }
+    }
+
     fn source_owner(*self) -> DeclId = self.input.default_owner.*.unwrap_or(self.unit.*.owner.*);
+
+    fn initializer_projection(*self, base: HirNodeId, name: SymId) -> ?DeclId {
+        -- This walk precedes argument evaluation. A failed probe leaves the
+        -- diagnostic to the expression checker with the complete context.
+        let core = self.type_at(base)! {
+            _ => return null,
+        }
+
+        let member = self.inherent_member(ty(core), name, true)! {
+            _ => return null,
+        }
+        member?.id
+    }
 
     fn type_at(*self, id: HirNodeId) -> !ElabErr TermId {
         let unit = self.unit.*;
@@ -192,29 +252,11 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- The lexical and item-header binders share the same invocation path.
     -- Retry just the term walk and reuse earlier answers by occurrence.
     fn resolve_collectors(*self, scope: sigs.Binder, id: HirNodeId) -> !ElabErr TermId {
-        var binder = scope;
         var calls = infra_invocations.Invocations.new();
-        let pt = self.pt.*;
-        let unit = self.unit.*;
+        var binder = scope;
         binder.collectors = calls.ref;
-        while true {
-            return binder.resolve(id)! {
-                .UnresolvedMandatoryObligation if calls.pending.is_some() => {
-                    let site = calls.pending.unwrap();
-                    let scope = self.input.*.for_decl(site.caller).ok_or(ElabErr.InvalidDeclaration)!;
-                    let mark = unit.body.checkpoint();
-                    let answer = calls.collect(pt, scope, site, unit) match {
-                        root! => self.fold_term(root, .failure = luna_base.diag_codes.E2502),
-                        error err => error err,
-                    }
-                    unit.body.rollback(mark);
-                    calls.ref.complete(site, answer!);
-                    continue;
-                },
-                err => return error err,
-            }
-        }
-        error ElabErr.UnresolvedMandatoryObligation
+        var frame = CollectorFrame<fc, OwnerPhase> { state: self, binder: binder.ref, calls: calls.ref }
+        frame.ref.resolve(id)
     }
 
     -- Resolve the formal in the lexical frame before substituting the
@@ -617,6 +659,16 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             }
 
+            if
+                not self.frames.is_empty()
+                    and self.unit.*.body.body.locals_slice()[slot.index()].is_env_param.*
+            {
+                let atom = self.quote_local(slot, true)!;
+                let read = self.unit.*.body.local_read(slot, .span = n.span)! {
+                    _ => return error ElabErr.UnknownName,
+                }
+                return self.capture_delivery(n, slot, atom, read);
+            }
             if self.capture(slot) is index? do {
                 let t = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
                 return self.emit(n, RawOp.capture_read, index.as(u64), t);
@@ -655,17 +707,20 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     continue while bound.owner != default_owner
                         or bound.name != name
                         or bound.is_clause != want_clause;
-                    if fc.pool.sort(bound.value.core) == .ty {
+                    let value = bound.value match {
+                        .supplied(expr) => return expr,
+                        .frozen(term) => term,
+                    }
+                    if fc.pool.sort(value.core) == .ty {
                         return self
                             .emit(
                                 n,
                                 RawOp.type_value,
-                                pack2(bound.value.core.raw_u32(), bound.value.env.raw_u32()),
+                                pack2(value.core.raw_u32(), value.env.raw_u32()),
                                 ty(TermId.ty_type),
                             );
                     }
-                    return self
-                        .emit(n, RawOp.comptime_value, bound.value.core.raw_u32().as(u64), bound.domain);
+                    return self.emit(n, RawOp.comptime_value, value.core.raw_u32().as(u64), bound.domain);
                 }
             }
         }
@@ -694,6 +749,41 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     var formal = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
                     let binding = formal.ref.resolve(id)!;
                     let unit = self.unit.*;
+                    -- Replaying a receiver spec replaces the lexical impl
+                    -- frame, but the hidden quote locals still belong to
+                    -- the enclosing body. A substituted runtime hole must
+                    -- read the caller's delivery instead of freezing the
+                    -- callee's bound slot in an unrelated scope.
+                    if self.spec_call.* is active? do {
+                        if active.binds_impl and (fc.pool.tag_of(binding) matches .bound or .bound_large) {
+                            let frame = unit.body.body.impl_frame.*.ok_or(ElabErr.InvalidCall)!;
+                            let (depth, index, sort) = fc.pool.bound_parts(binding);
+                            if sort == 2u32 and frame.owns_quote(depth, index) {
+                                let actual = unit.subst.get(index.as(usize)).ok_or(ElabErr.InvalidCall)!;
+                                let atom = self.runtime_origin(actual).ok_or(ElabErr.InvalidCall)!;
+                                let ir = unit.body.body;
+                                return error ElabErr.InvalidCall while atom.kind != .rigid_param
+                                    or atom.payload_a != ir.owner.*.raw_u32();
+                                let entry =
+                                    ir
+                                        .env_params_slice()
+                                        .get(atom.payload_b.as(usize))
+                                        .ok_or(ElabErr.InvalidCall)!;
+                                let local =
+                                    ir.locals_slice().get(entry.local.index()).ok_or(ElabErr.InvalidCall)!;
+                                let domain = binder.ref.clause_domain(name)!;
+                                return error ElabErr.InvalidCall while entry.hole_index.as(u32)
+                                    != atom.payload_b
+                                    or not local.is_env_param
+                                    or local.ty.core != entry.ty
+                                    or entry.ty != domain;
+                                let read = unit.body.local_read(entry.local, .span = n.span)! {
+                                    _ => return error ElabErr.InvalidExpression,
+                                }
+                                return self.capture_delivery(n, entry.local, atom, read);
+                            }
+                        }
+                    }
                     if
                         unit.type_carriers.* > 0usize
                             and not unit.subst.is_empty()
@@ -729,8 +819,13 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                                 .ok_or(ElabErr.InvalidType)!;
                         let expected =
                             sigs
-                                .normalize_instance_type<
-                                    fc>(self.input.*, unit, resolved, 0u32, .local = self.pt.*.pool_local)!;
+                                .normalize_instance_type<fc>(
+                                    self.input.*,
+                                    unit,
+                                    resolved,
+                                    0u32,
+                                    .local = self.pt.*.pool_local,
+                                )!;
                         let local =
                             unit
                                 .body
@@ -740,9 +835,10 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                                 .ok_or(ElabErr.InvalidType)!;
                         return error ElabErr.InvalidType while slot.ty != expected.core
                             or local.ty != expected;
-                        return unit.body.local_read(slot.local, .span = n.span)! {
+                        let read = unit.body.local_read(slot.local, .span = n.span)! {
                             _ => return error ElabErr.InvalidExpression,
                         }
+                        return self.capture_delivery(n, slot.local, atom, read);
                     }
                     binding
                 } else {
@@ -762,7 +858,11 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     raw
                 }
                 let domain = binder.ref.clause_domain(name)!;
-                return self.emit(n, RawOp.lit_term, origin.raw_u32().as(u64), ty(domain));
+                let read = self.emit(n, RawOp.lit_term, origin.raw_u32().as(u64), ty(domain));
+                if self.runtime_origin(ty(origin)) is atom? do {
+                    return self.capture_delivery(n, null, atom, read);
+                }
+                return read;
             }
             let domain = binder.ref.clause_domain(name)!;
             return self.emit(n, RawOp.comptime_value, value.raw_u32().as(u64), ty(domain));
@@ -773,7 +873,11 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 let row = source.owner(d).unwrap();
                 if
                     row.item_tag
-                        matches .struct_def or .enum_def or .union_def or .newtype_def or .typealias_def
+                        matches .struct_def
+                        or .enum_def
+                        or .union_def
+                        or .newtype_def
+                        or .typealias_def
                 {
                     let term = self.type_at(id)!;
 
@@ -826,6 +930,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         expected: ?TypeRef,
         .deliver_value: bool = false,
         .argument: ?diagnostics.ArgumentOrigin = null,
+        .stage_selector: bool = false,
     ) -> !ElabErr ExprId {
         -- Any supplies no concrete context for a comptime literal or call.
         -- Keep the synthesized carrier and its evidence. A later use still
@@ -844,7 +949,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let prior_reads = self.failed_reads.*;
         self.depth.* += 1usize;
         let first = self.issues.len();
-        let file = self.input.*;
+        let file = self.input.default_owner.*;
         var context = want;
         if want is t? do {
             context = TypeRef.with_env(fc.pool.callback_base(t.core), t.env);
@@ -853,7 +958,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if self.observes_operand(id) {
             self.place_site.* = id;
         }
-        let result = self.synth(id, context);
+        let result = self.synth(id, context, .stage_selector = stage_selector);
         self.place_site.* = previous_place;
         self.depth.* -= 1usize;
 
@@ -861,7 +966,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             err => {
                 if self.issues.len() == first and self.failed_reads.* == prior_reads {
                     self.site.* = id;
-                    self.input.* = file;
+                    self.restore_input(file);
                     self.failure(err, .expected = expected);
                 }
 
@@ -918,9 +1023,39 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
     }
 
+    fn owner_failure(*self, err: ElabErr) -> #emit_diag !ElabErr ExprId {
+        if self.issues.is_empty() {
+            self.failure(err);
+        }
+        drain(self.issues)#;
+        error err
+    }
+
+    fn check_phase(*self, owner: HirOwnerRecord, id: HirNodeId) -> #emit_diag !ElabErr ExprId {
+        -- Specialization can reduce a type family or comptime call in the
+        -- return type. Publish the concrete result before checking the body.
+        if self.unit.*.normalized_instance.* {
+            if self.returns.* is ret_ty? do {
+                let reduced = self.reduced_result_type(ret_ty)! {
+                    err => return self.owner_failure(err)#,
+                }
+                if reduced != ret_ty {
+                    self.unit.*.result.* = reduced;
+                    self.returns.* = reduced;
+                }
+            }
+        }
+        self.result_context.* = true;
+        let checked = self.check_owner(owner, id, self.returns.*);
+        drain(self.unreachable)#;
+        checked! {
+            err => return self.owner_failure(err)#,
+        }
+    }
+
     fn check_owner(*self, owner: HirOwnerRecord, id: HirNodeId, result: ?TypeRef) -> !ElabErr ExprId {
         self.checking_contract.* = true;
-        infra_contracts.lower(self, owner)!;
+        self.lower_contract(owner)!;
         self.unit.*.contract_end.* = self.unit.*.body.body.expr_count();
         self.checking_contract.* = false;
         let is_bool_spec = if owner.modifiers.is_spec {
@@ -928,11 +1063,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         } else {
             false
         }
-        let body = if is_bool_spec {
-            infra_contracts.predicate_view(self, id, 0u32)!
-        } else {
-            self.body_result(id, result)!
-        }
+        let body = if is_bool_spec { self.predicate_view(id, 0u32)! } else { self.body_result(id, result)! }
         if self.phase() == .runtime_phase and not owner.modifiers.is_spec {
             let value = self.value_type(body);
             let core = self.operand_type(value).unwrap_or(value).core;
@@ -955,7 +1086,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         body
     }
 
-    fn synth(*self, id: HirNodeId, want: ?TypeRef) -> !ElabErr ExprId {
+    fn synth(*self, id: HirNodeId, want: ?TypeRef, .stage_selector: bool = false) -> !ElabErr ExprId {
         let n = self.node(id);
         if n.element is .item(item) do {
             if self.input.hir.*.owner(item) is owner? do {
@@ -1001,8 +1132,8 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             or .invariant_stmt
             or .decreases_stmt => self.predicate_stmt(n, tag)!,
             .assign or .assign_op => self.assign(n, tag)!,
-            .if_expr => self.conditional(n, want)!,
-            .when_expr => self.when_node(n, want)!,
+            .if_expr => self.conditional(n, want, stage_selector)!,
+            .when_expr => self.when_node(n, want, stage_selector)!,
             .loop_expr => self.loop_node(n, want)!,
             .for_expr if self.phase() == .comptime_phase => self.checked_iteration(n)!,
             .for_expr => self.runtime_iteration(n)!,
@@ -1076,6 +1207,13 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .nf_call => self.type_application(id, n)!,
             .itself_expr => self.itself_value.*.ok_or(ElabErr.InvalidExpression)!,
             .ty_self => self.named_type_value(id, n, self.type_at(id)!)!,
+            .ty_ptr or .ty_opt if self.phase() == .comptime_phase and (self.computed_input(id, 0u32)!) => {
+                -- A field, list element or invocation supplies its Type
+                -- only when this expression runs in the comptime VM.
+                let inner = self.check(self.child(n, 0usize)!, ty(TermId.ty_type))!;
+                let kind = (self.kind(id) == .ty_ptr).select(1u32, 0u32);
+                self.emit(n, RawOp.type_unary, pack2(kind, inner.raw_u32()), ty(TermId.ty_type))
+            },
             .ctx_expr_ty
             or .ctx_pat_ty
             or .ty_ptr
@@ -1109,9 +1247,13 @@ fn elaborate_body(
 ) -> #emit_diag !ElabErr ExprId where quote fc: *Fcu {
     let owner? = input.owner(unit.owner.*) else { return error ElabErr.InvalidDeclaration; }
     if owner.modifiers.is_comptime or owner.item_tag == .const_def {
-        return check_in_phase<
-            fc,
-            ComptimeOwner>(pt, input, unit, owner, .const_eval_depth = const_eval_depth)#;
+        return check_in_phase<fc, ComptimeOwner>(
+            pt,
+            input,
+            unit,
+            owner,
+            .const_eval_depth = const_eval_depth,
+        )#;
     }
     check_in_phase<fc, RuntimeOwner>(pt, input, unit, owner, .const_eval_depth = const_eval_depth)#
 }
@@ -1124,7 +1266,11 @@ pub fn initializer_dependencies(
     input: UnitInput,
     root: HirNodeId,
     .owner: ?DeclId = null,
-) -> Vec<DeclId> where quote fc: *Fcu {
+) -> Vec<DeclId>
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
     var nodes = Vec<HirNodeId>.new();
     var refs = Vec<DeclId>.new();
     nodes.push(root);
@@ -1182,16 +1328,7 @@ fn initializer_member(
         frames: Vec<Frame>.new(),
     }
 
-    -- This walk precedes argument evaluation. A failed probe leaves the
-    -- diagnostic to the expression checker with the complete context.
-    let core = state.ref.type_at(base)! {
-        _ => return null,
-    }
-
-    let member = state.ref.inherent_member(ty(core), name, true)! {
-        _ => return null,
-    }
-    member?.id
+    state.ref.initializer_projection(base, name)
 }
 
 fn check_in_phase(
@@ -1202,7 +1339,7 @@ fn check_in_phase(
     .const_eval_depth: u32 = 0u32,
 ) -> #emit_diag !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let id? = owner.body else { return error ElabErr.InvalidDeclaration; }
-    var result: ?TypeRef = unit.result.* match {
+    let result: ?TypeRef = unit.result.* match {
         t? => t,
         null =>
             unit.expected.* match {
@@ -1221,53 +1358,46 @@ fn check_in_phase(
         const_eval_depth: const_eval_depth,
     }
 
-    -- Specialized instances receive concrete comptime arguments, so any
-    -- associated-type family or comptime type call in the return type
-    -- (such as `VariantPatternView.View(.lit)`) reduces to its concrete
-    -- result type before checking the selected inline branch.
-    if unit.normalized_instance.* {
-        if result is ret_ty? do {
-            let reduced = state.ref.reduced_result_type(ret_ty)! {
-                err => {
-                    if state.issues.is_empty() {
-                        state.failure(err);
-                    }
-                    drain(state.ref.issues)#;
-                    return error err;
-                },
-            }
-            if reduced != ret_ty {
-                result = reduced;
-                unit.result.* = reduced;
-                state.returns = reduced;
-            }
-        }
-    }
-
-    state.result_context = true;
-    let checked = state.check_owner(owner, id, result);
-    drain(state.ref.unreachable)#;
-    checked! {
-        err => {
-            if state.issues.is_empty() {
-                state.failure(err);
-            }
-
-            drain(state.ref.issues)#;
-            return error err;
-        },
-    }
+    state.check_phase(owner, id)
 }
 
 -- The declaration barrier must be usable for abstract methods too.
 -- Never visit an implementation just to answer a caller's footprint query.
+-- The contract and its solver belong to one fresh elaboration. Publish
+-- both together only after all parameter and clause checks succeed.
 pub fn elaborate_contract(
     pt: *PerThread<fc>,
     input: UnitInput,
-    unit: *UnitElab,
+    decl: DeclId,
+    .spec_instance: ?Tuple<DeclId, DeclId> = null,
     .scalar_specs: ?*Vec<DeclId> = null,
     .abstract_scalars: bool = false,
-) -> #emit_diag !ElabErr void where quote fc: *Fcu {
+) -> #emit_diag !ElabErr unit_elab.CheckedContract
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell) and modify(scalar_specs'cell),
+{
+    var scratch = UnitElab.new(decl);
+    scratch.spec_instance = spec_instance;
+    build_contract<fc>(pt, input, scratch.ref, scalar_specs, abstract_scalars)#!;
+    let UnitElab { body, ptc, used_spec_override, ... } = scratch;
+    unit_elab.CheckedContract { body: body.body, ptc: ptc, used_spec_override: used_spec_override }
+}
+
+fn build_contract(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    unit: *UnitElab,
+    scalar_specs: ?*Vec<DeclId>,
+    abstract_scalars: bool,
+) -> #emit_diag !ElabErr void
+where
+    quote fc: *Fcu,
+    requires separated(unit'reach, pt'reach),
+    requires separated(unit'reach, scalar_specs'reach),
+    requires separated(unit'reach, input'reach),
+    requires separated(unit'reach, fc'reach),
+{
     let owner = input.owner(unit.owner.*).ok_or(ElabErr.InvalidDeclaration)!;
     sigs.bind_parameters<fc>(input, unit, .local = pt.pool_local)!;
     var state = Expressions<fc, RuntimeOwner> {
@@ -1280,14 +1410,54 @@ pub fn elaborate_contract(
         scalar_specs: scalar_specs,
         abstract_scalars: abstract_scalars,
     }
-    state.checking_contract = true;
-    infra_contracts.lower(state.ref, owner)! {
+    check_contract(state.ref, owner)#
+}
+
+fn check_contract(
+    state: *Expressions<fc, RuntimeOwner>,
+    owner: luna_hir.HirOwnerRecord,
+) -> #emit_diag !ElabErr void where quote fc: *Fcu {
+    state.checking_contract.* = true;
+    state.lower_contract(owner)! {
         err => {
             if state.issues.is_empty() {
                 state.failure(err);
             }
-            drain(state.ref.issues)#;
+            drain(state.issues)#;
             return error err;
         },
+    }
+}
+
+struct CollectorFrame where quote fc: *Fcu, OwnerPhase: Type {
+    state: *Expressions<fc, OwnerPhase>,
+    binder: *sigs.Binder,
+    calls: *infra_invocations.Invocations,
+}
+
+impl CollectorFrame<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn resolve(*self, id: HirNodeId) -> !ElabErr TermId {
+        while true {
+            return self.binder.*.resolve(id)! {
+                .UnresolvedMandatoryObligation if self.calls.*.pending.*.is_some() => {
+                    let site = self.calls.*.pending.*.unwrap();
+                    let scope =
+                        self.state.*.input.*.for_decl(site.caller).ok_or(ElabErr.InvalidDeclaration)!;
+                    let mark = self.state.*.unit.*.body.checkpoint();
+                    let answer = self
+                        .calls
+                        .*
+                        .collect(self.state.*.pt.*, scope, site, self.state.*.unit.*) match {
+                        root! => self.state.*.fold_term(root, .failure = luna_base.diag_codes.E2502),
+                        error err => error err,
+                    }
+                    self.state.*.unit.*.body.rollback(mark);
+                    self.calls.*.complete(site, answer!);
+                    continue;
+                },
+                err => return error err,
+            }
+        }
+        error ElabErr.UnresolvedMandatoryObligation
     }
 }

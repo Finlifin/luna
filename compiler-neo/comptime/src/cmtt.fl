@@ -358,7 +358,8 @@ impl:code Vm {
     -- The expansion budget belongs to the traversal. Charging it must
     -- never overwrite an arena length or another field of the VM.
     fn read_witness(*self, v: ComptimeVal, depth: usize, remaining: *usize) -> !ComptimeErr CodeWitness
-    where requires separated(self, remaining)
+    where
+        requires separated(self, remaining),
     {
         return error ComptimeErr.InvalidQuote while depth >= 128usize;
         let index? = v.as_code() else { return error ComptimeErr.InvalidQuote; }
@@ -467,7 +468,12 @@ impl:code Vm {
         }
     }
 
-    fn syntax(*self, f: Frame, i: Inst, tail: *Vec<u32>) -> !ComptimeErr ComptimeVal {
+    fn syntax(
+        *self,
+        f: Frame,
+        i: Inst,
+        tail: *Vec<u32>,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         return error ComptimeErr.InvalidQuote while tail.len() < QUOTE_HEADER
             or (tail.len() - QUOTE_HEADER) % 4usize != 0usize;
         let count = (tail.len() - QUOTE_HEADER) / 4usize;
@@ -476,6 +482,26 @@ impl:code Vm {
         var ty = i.ty;
         var root = i.x;
         var owner = tail[0usize].*;
+
+        -- The instruction type has already been instantiated by apply.
+        -- Its packet comes from the frozen body. Interpret the declared
+        -- port and result types under the same instance before comparing
+        -- them, keeping each port's name, local and runtime environment.
+        if f.instance.is_some() {
+            let ports = if quoted { pool.code_port_count(ty) } else { count }
+            return error ComptimeErr.InvalidQuote while ports > count;
+            for j in 0usize..ports {
+                let at = QUOTE_HEADER + j * 4usize + 2usize;
+                let raw = TermId.from_raw(tail[at].*).ok_or(ComptimeErr.InvalidQuote)!;
+                let closed = self.specialize(f, raw)!;
+                tail[at].* = closed.raw_u32();
+            }
+            if quoted and pool.tag_of(ty) == RawTermTag.contextual_code {
+                let raw = TermId.from_raw(tail[4usize].*).ok_or(ComptimeErr.InvalidQuote)!;
+                let closed = self.specialize(f, raw)!;
+                tail[4usize].* = closed.raw_u32();
+            }
+        }
 
         if not quoted {
             let code = self.witness(self.get(f, i.x)!)!;
@@ -529,13 +555,41 @@ impl:code Vm {
             for k in 0usize..j {
                 return error ComptimeErr.InvalidQuote while j < exposed
                     and name == tail[QUOTE_HEADER + k * 4usize].*;
-                return error ComptimeErr.InvalidQuote while quoted and slot == tail[QUOTE_HEADER + 1usize + k * 4usize].*;
+                return error ComptimeErr.InvalidQuote while quoted
+                    and slot == tail[QUOTE_HEADER + 1usize + k * 4usize].*;
             }
         }
 
         -- The source fragment owns the slot identities. A splice checks
         -- its substitution above, then forwards the same sealed witness.
         return self.get(f, i.x) while not quoted;
+
+        -- Validate the source signature before replacing a dependent
+        -- result with its closed representation. Keep the exact port
+        -- order, safety bit and Any interface of the original quote.
+        if not pattern {
+            let source = TermId.from_raw(tail[4usize].*).ok_or(ComptimeErr.InvalidQuote)!;
+            let result = self.resolve_operand(f, source, 0u32, .quoted_result = true)#!;
+            return error ComptimeErr.InvalidQuote while pool.sort(result) != .ty;
+            if result != source {
+                tail[4usize].* = result.raw_u32();
+                if pool.extra_word(ty, 0usize) != TermId.ty_any.raw_u32() {
+                    var words = Vec<u32>.new();
+                    words.push(result.raw_u32());
+                    for j in 1usize..pool.extra_slice(ty).len_usize() {
+                        words.push(pool.extra_word(ty, j).ok_or(ComptimeErr.InvalidQuote)!);
+                    }
+                    ty =
+                        pool
+                            .intern(
+                                RawTermTag.contextual_code,
+                                0u32,
+                                words.as_slice(),
+                                .local = self.pool_local.*,
+                            );
+                }
+            }
+        }
 
         let v =
             self
@@ -572,7 +626,8 @@ impl:code Vm {
                 return error ComptimeErr.InvalidQuote while child == 0u32
                     or child >= v.arena_index().unwrap();
                 let sealed = self.arena.rows.get(child.as(usize) - 1usize).ok_or(ComptimeErr.InvalidQuote)!;
-                return error ComptimeErr.InvalidQuote while not pool.code_capture_accepts(sealed.ty, actual);
+                return error ComptimeErr.InvalidQuote while not pool
+                    .code_capture_accepts(sealed.ty, actual);
                 child
             } else {
                 self.arena.freeze_to_term(pool, value, actual)!.raw_u32()
@@ -601,7 +656,15 @@ pub fn eval_code(
     .local: ?*luna_pool.PoolLocal = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr CodeWitness {
     let result =
-        eval_generator(pool, body, args, budget, .root = root, .implicit_site = implicit_site, .local = local)#!;
+        eval_generator(
+            pool,
+            body,
+            args,
+            budget,
+            .root = root,
+            .implicit_site = implicit_site,
+            .local = local,
+        )#!;
     let .fragment(code) = result else { return error ComptimeErr.InvalidQuote; }
     code
 }
@@ -625,17 +688,19 @@ pub fn eval_generator(
     let flags = body.flags.*;
     var bc = bytecode.create(body.owner.*);
     let value = if root.is_some() {
-        tier0.run(vm.ref, body, bc.ref, argv.as_slice(), .expression = root)#
+        tier0.run(vm.ref, body, bc.ref, argv, .expression = root)#
     } else if flags.has_loops or body.expr_count() > 64usize {
         bc = compile_body_to_bc(body)!;
         tier1.run(vm.ref, bc.ref, argv.as_slice())#
     } else {
-        tier0.run(vm.ref, body, bc.ref, argv.as_slice())#
+        tier0.run(vm.ref, body, bc.ref, argv)#
     }
     budget.max_steps.* -= vm.spent;
     let actual = value!;
     if allow_data and actual.as_code().is_none() {
-        let entry? = (if root.is_some() { root } else { body.root.* }) else { return error ComptimeErr.InvalidBody; }
+        let entry? = (if root.is_some() { root } else { body.root.* }) else {
+            return error ComptimeErr.InvalidBody;
+        }
         let ty = body.ty_of(entry).ok_or(ComptimeErr.InvalidBody)!;
         return GeneratorValue.data(vm.finish(actual, ty.core, null)!);
     }
@@ -821,24 +886,57 @@ test loop_captured_tags_compose_branch_and_survive_arena_gc {
         let one = b.push_expr(luna_body_ir.RawOp.lit_i64, 1u64, i_ty);
         let four = b.push_expr(luna_body_ir.RawOp.lit_i64, 4u64, i_ty);
         let t_lit = b.push_expr(luna_body_ir.RawOp.lit_bool, 1u64, b_ty);
-        let init_tag = b.push_expr(luna_body_ir.RawOp.let_op, luna_body_ir.pack2(tag_loc.raw_u32(), zero.raw_u32()), u_ty);
+        let init_tag =
+            b
+                .push_expr(
+                    luna_body_ir.RawOp.let_op,
+                    luna_body_ir.pack2(tag_loc.raw_u32(), zero.raw_u32()),
+                    u_ty,
+                );
         let empty_bind = [luna_body_ir.BodyOperand.word(0u32)];
-        let base_q = b.packet_expr(luna_body_ir.RawOp.quote_expr, .expr(t_lit), empty_bind.as_slice(), code_ty).unwrap();
-        let init_acc = b.push_expr(luna_body_ir.RawOp.let_op, luna_body_ir.pack2(acc_loc.raw_u32(), base_q.raw_u32()), u_ty);
+        let base_q =
+            b
+                .packet_expr(luna_body_ir.RawOp.quote_expr, .expr(t_lit), empty_bind.as_slice(), code_ty)
+                .unwrap();
+        let init_acc =
+            b
+                .push_expr(
+                    luna_body_ir.RawOp.let_op,
+                    luna_body_ir.pack2(acc_loc.raw_u32(), base_q.raw_u32()),
+                    u_ty,
+                );
 
         -- Loop: for tag in 0..4, quote capturing `tag` and compose_branch(q, q, acc).
         let rt = b.local_read(tag_loc).unwrap();
         let cond = b.binary(luna_body_ir.RawOp.int_lt, rt, four, b_ty).unwrap();
         let brk = b.push_expr(luna_body_ir.RawOp.break_op, luna_body_ir.pack2(0u32, zero.raw_u32()), u_ty);
         let cap_bind = [luna_body_ir.BodyOperand.word(1u32), .symbol(SymId.empty), .local(tag_loc)];
-        let q_tag = b.packet_expr(luna_body_ir.RawOp.quote_expr, .expr(t_lit), cap_bind.as_slice(), code_ty).unwrap();
+        let q_tag =
+            b
+                .packet_expr(luna_body_ir.RawOp.quote_expr, .expr(t_lit), cap_bind.as_slice(), code_ty)
+                .unwrap();
         let r_acc = b.local_read(acc_loc).unwrap();
         let br_arms = [luna_body_ir.BodyOperand.expr(q_tag), .expr(r_acc)];
         let any_ty = TypeRef.pure_core(TermId.ty_any);
-        let composed = b.packet_expr(luna_body_ir.RawOp.code_branch, .expr(q_tag), br_arms.as_slice(), any_ty).unwrap();
-        let set_acc = b.push_expr(luna_body_ir.RawOp.assign_local, luna_body_ir.pack2(acc_loc.raw_u32(), composed.raw_u32()), u_ty);
+        let composed =
+            b
+                .packet_expr(luna_body_ir.RawOp.code_branch, .expr(q_tag), br_arms.as_slice(), any_ty)
+                .unwrap();
+        let set_acc =
+            b
+                .push_expr(
+                    luna_body_ir.RawOp.assign_local,
+                    luna_body_ir.pack2(acc_loc.raw_u32(), composed.raw_u32()),
+                    u_ty,
+                );
         let next_t = b.binary(luna_body_ir.RawOp.int_add, rt, one, i_ty).unwrap();
-        let set_t = b.push_expr(luna_body_ir.RawOp.assign_local, luna_body_ir.pack2(tag_loc.raw_u32(), next_t.raw_u32()), u_ty);
+        let set_t =
+            b
+                .push_expr(
+                    luna_body_ir.RawOp.assign_local,
+                    luna_body_ir.pack2(tag_loc.raw_u32(), next_t.raw_u32()),
+                    u_ty,
+                );
         let step_stmts = [set_acc, set_t];
         let step_blk = b.block(step_stmts.as_slice(), zero, i_ty).unwrap();
         let if_ops = [luna_body_ir.BodyOperand.expr(step_blk), .expr(brk)];
@@ -865,6 +963,80 @@ test loop_captured_tags_compose_branch_and_survive_arena_gc {
             std.panic.assert_eq(pool.data_of(snap), expected);
             if rev < 3usize {
                 cur = cur.nested[2usize];
+            }
+        }
+    }
+}
+
+fn run_generic_quote(
+    pool: *SemanticPool,
+    ir: *BodyIr,
+    instance: TermId,
+    compiled: bool,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr CodeWitness {
+    var machine = Vm.new(pool, VmBudget.default_budget());
+    let args = values(Slice<TermId>.empty());
+    let value = if compiled {
+        let bc = compile_body_to_bc(ir)!;
+        tier1.run(machine.ref, bc.ref, args.as_slice(), .instance = instance)#
+    } else {
+        var scratch = bytecode.create(ir.owner.*);
+        tier0.run(machine.ref, ir, scratch.ref, args, .instance = instance)#
+    }
+    machine.ref.witness(value!)
+}
+
+fn check_generic_quote(pool: *SemanticPool, ir: *BodyIr, instance: TermId, compiled: bool) -> !ComptimeErr CodeWitness {
+    run_generic_quote(pool, ir, instance, compiled)# {
+        comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+}
+
+test quote_packet_instantiates_port_and_result_in_both_tiers {
+    var pool = SemanticPool.new();
+    let name = SymId.new(19u32).unwrap();
+    let formal = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    for k in 0usize..3usize {
+        let input = if k == 1usize { TermId.ty_u8 } else { formal }
+        let output = if k == 2usize { TermId.ty_bool } else { formal }
+        let layout = [output.raw_u32(), 1u32, name.raw_u32(), input.raw_u32()];
+        let code = pool.intern(RawTermTag.contextual_code, 0u32, layout.as_slice());
+        var b = execution_tests.builder();
+        let data = luna_body_ir.LocalMeta {
+            name: name,
+            ty: TypeRef.pure_core(formal),
+            is_mutable: false,
+            is_comptime: false,
+            is_param: false,
+            is_env_param: false,
+        }
+        let port = b.push_local(data).unwrap();
+        let body = b.local_read(port).unwrap();
+        let words = [luna_body_ir.BodyOperand.word(1u32), .symbol(name), .local(port)];
+        let quoted =
+            b
+                .packet_expr(
+                    luna_body_ir.RawOp.quote_expr,
+                    .expr(body),
+                    words.as_slice(),
+                    TypeRef.pure_core(code),
+                )
+                .unwrap();
+        let ir = b.finish(quoted).unwrap();
+        for j in 0usize..2usize {
+            let actual = if j == 0usize { TermId.ty_u32 } else { TermId.ty_u64 }
+            let params = [ir.owner.raw_u32(), 1u32, actual.raw_u32()];
+            let instance = pool.intern(.val_fn, 0u32, params.as_slice());
+            for tier in 0usize..2usize {
+                let fragment = check_generic_quote(pool.ref, ir.ref, instance, tier == 1usize);
+                if k == 0usize {
+                    let captured = fragment.unwrap();
+                    std.panic.assert_eq(captured.result, actual);
+                    std.panic.assert_eq(captured.ports.get(0usize).unwrap().ty.core, actual);
+                } else {
+                    std.panic.assert(fragment matches error ComptimeErr.InvalidQuote);
+                }
             }
         }
     }

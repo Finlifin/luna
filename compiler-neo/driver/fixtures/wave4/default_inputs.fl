@@ -1,0 +1,37 @@
+struct Counters {
+    current: i32,
+}
+
+impl Counters {
+    comptime fn take(self) -> i32 {
+        self.current += 1i32;
+        self.current
+    }
+}
+
+comptime fn total(a: i32, b: i32, .sum: i32 = a + b, .copy: i32 = sum) -> i32 {
+    if a == 10i32 and b == 11i32 { sum + copy } else { 1i32 }
+}
+
+comptime fn verify() -> i32 {
+    var counters = Counters { current: 9i32 }
+    let n = total(counters.take(), counters.take());
+    if counters.current == 11i32 { n } else { 2i32 }
+}
+
+comptime fn label(row: Type, name: str, .alias: str = name) -> str {
+    alias
+}
+
+struct Row { id: i32 }
+struct Table { name: str }
+
+comptime fn heading(t: Table) -> str {
+    label(Row, t.name)
+}
+
+const NAME = heading(Table { name: "item" });
+const NUMBER = verify();
+pub fn main() -> i32 {
+    if NAME == "item" { NUMBER } else { 3i32 }
+}

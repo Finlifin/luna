@@ -1,0 +1,338 @@
+{-
+    Float lowering keeps the internal scalar register as a bit pattern.
+    Arithmetic and comparisons execute at their declared IEEE precision.
+-}
+use encode.WasmFuncBody;
+use errors.WasmErr;
+use lower_flow.WasmLowerCtx;
+use luna_flow_ir.{FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowGraph, FlowNodeId, FlowScalarConvKind}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use types.{BlockType, ValType, WasmLocalId, WasmNullaryOp}
+
+pure fn float_op(wide: bool, narrow: WasmNullaryOp, full: WasmNullaryOp) -> WasmNullaryOp =
+    if wide { full } else { narrow }
+
+pure fn float_compare(kind: FlowCmpKind, wide: bool) -> ?WasmNullaryOp {
+    kind match {
+        .eq => float_op(wide, .f32_eq, .f64_eq),
+        .ne => float_op(wide, .f32_ne, .f64_ne),
+        .ult or .slt => float_op(wide, .f32_lt, .f64_lt),
+        .ugt or .sgt => float_op(wide, .f32_gt, .f64_gt),
+        .ule or .sle => float_op(wide, .f32_le, .f64_le),
+        .uge or .sge => float_op(wide, .f32_ge, .f64_ge),
+        _ => null,
+    }
+}
+
+pure fn float_val(wide: bool) -> ValType = if wide { .f64 } else { .f32 }
+
+impl:floats WasmLowerCtx<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn try_push_float(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        local: WasmLocalId,
+        wide: bool,
+    ) -> !AllocErr void {
+        body.try_local_get(local)!;
+        Self.try_export_scalar(body, float_val(wide))
+    }
+
+    -- Round halfway cases away from zero, including signed zero for
+    -- |x| < 1/2. Adding 1/2 before truncation would double-round.
+    fn try_round(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        wide: bool,
+    ) -> ![AllocErr, WasmErr] void {
+        let x = body.try_alloc_local(float_val(wide))!;
+        let t = body.try_alloc_local(float_val(wide))!;
+        body.try_local_tee(x)!;
+        body.try_op(float_op(wide, .f32_trunc, .f64_trunc))!;
+        body.try_local_tee(t)!;
+        if wide {
+            body.try_f64_const(0x3FF0_0000_0000_0000u64)!;
+        } else {
+            body.try_f32_const(0x3F80_0000u32)!;
+        }
+        body.try_local_get(x)!;
+        body.try_op(float_op(wide, .f32_copysign, .f64_copysign))!;
+        body.try_op(float_op(wide, .f32_add, .f64_add))!;
+        body.try_local_get(t)!;
+        body.try_local_get(x)!;
+        body.try_local_get(t)!;
+        body.try_op(float_op(wide, .f32_sub, .f64_sub))!;
+        body.try_op(float_op(wide, .f32_abs, .f64_abs))!;
+        if wide {
+            body.try_f64_const(0x3FE0_0000_0000_0000u64)!;
+        } else {
+            body.try_f32_const(0x3F00_0000u32)!;
+        }
+        body.try_op(float_op(wide, .f32_ge, .f64_ge))!;
+        body.try_op(WasmNullaryOp.select)!;
+    }
+
+    -- Scale the positive divisor by powers of two. Each subtraction
+    -- has operands within a factor of two, so it is exact, even for
+    -- subnormals. This avoids rounding a floating-point quotient first.
+    fn try_remainder_step(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        wide: bool,
+        grow: bool,
+        rem: WasmLocalId,
+        divisor: WasmLocalId,
+        step: WasmLocalId,
+    ) -> ![AllocErr, WasmErr] void {
+        if grow {
+            body.try_local_get(step)!;
+            body.try_local_get(step)!;
+            body.try_op(float_op(wide, .f32_add, .f64_add))!;
+            body.try_local_get(rem)!;
+            body.try_op(float_op(wide, .f32_gt, .f64_gt))!;
+            body.try_br_if(1u32)!;
+            body.try_local_get(step)!;
+            body.try_local_get(step)!;
+            body.try_op(float_op(wide, .f32_add, .f64_add))!;
+            body.try_local_set(step)!;
+            body.try_br(0u32)!;
+        } else {
+            body.try_local_get(rem)!;
+            body.try_local_get(step)!;
+            body.try_op(float_op(wide, .f32_sub, .f64_sub))!;
+            body.try_local_get(rem)!;
+            body.try_local_get(rem)!;
+            body.try_local_get(step)!;
+            body.try_op(float_op(wide, .f32_ge, .f64_ge))!;
+            body.try_op(WasmNullaryOp.select)!;
+            body.try_local_set(rem)!;
+            body.try_local_get(step)!;
+            body.try_local_get(divisor)!;
+            body.try_op(float_op(wide, .f32_gt, .f64_gt))!;
+            body.try_local_get(step)!;
+            if wide {
+                body.try_f64_const(0x3FE0_0000_0000_0000u64)!;
+            } else {
+                body.try_f32_const(0x3F00_0000u32)!;
+            }
+            body.try_op(float_op(wide, .f32_mul, .f64_mul))!;
+            body.try_local_set(step)!;
+            body.try_br_if(0u32)!;
+        }
+    }
+
+    fn try_remainder_loops(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        wide: bool,
+        original: WasmLocalId,
+        rem: WasmLocalId,
+        divisor: WasmLocalId,
+        step: WasmLocalId,
+    ) -> ![AllocErr, WasmErr] void {
+        body.try_local_get(original)!;
+        body.try_op(float_op(wide, .f32_abs, .f64_abs))!;
+        if wide {
+            body.try_f64_const(0x7FF0_0000_0000_0000u64)!;
+        } else {
+            body.try_f32_const(0x7F80_0000u32)!;
+        }
+        body.try_op(float_op(wide, .f32_lt, .f64_lt))!;
+        body.try_local_get(divisor)!;
+        if wide {
+            body.try_f64_const(0u64)!;
+        } else {
+            body.try_f32_const(0u32)!;
+        }
+        body.try_op(float_op(wide, .f32_gt, .f64_gt))!;
+        body.try_op(WasmNullaryOp.i32_and)!;
+        body.try_op(WasmNullaryOp.i32_eqz)!;
+        body.try_br_if(0u32)!;
+        body.try_local_get(original)!;
+        body.try_op(float_op(wide, .f32_abs, .f64_abs))!;
+        body.try_local_tee(rem)!;
+        body.try_local_get(divisor)!;
+        body.try_op(float_op(wide, .f32_lt, .f64_lt))!;
+        body.try_br_if(0u32)!;
+        let scale = body.try_block(BlockType.empty)!;
+        let grow = body.try_loop(BlockType.empty)! {
+            e => {
+                scale.abort();
+                return error e;
+            },
+        }
+        if Self.try_remainder_step(body, wide, true, rem, divisor, step) is error e do {
+            grow.abort();
+            scale.abort();
+            return error e;
+        }
+        body.try_end_loop(grow)! {
+            e => {
+                scale.abort();
+                return error e;
+            },
+        }
+        body.try_end_block(scale)!;
+        let reduce = body.try_loop(BlockType.empty)!;
+        if Self.try_remainder_step(body, wide, false, rem, divisor, step) is error e do {
+            reduce.abort();
+            return error e;
+        }
+        body.try_end_loop(reduce)!;
+    }
+
+    fn try_remainder(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        wide: bool,
+    ) -> ![AllocErr, WasmErr] void {
+        let ty = float_val(wide);
+        let original = body.try_alloc_local(ty)!;
+        let divisor = body.try_alloc_local(ty)!;
+        let rem = body.try_alloc_local(ty)!;
+        let step = body.try_alloc_local(ty)!;
+        body.try_op(float_op(wide, .f32_abs, .f64_abs))!;
+        body.try_local_tee(divisor)!;
+        body.try_local_set(step)!;
+        body.try_local_set(original)!;
+        if wide {
+            body.try_f64_const(0x7FF8_0000_0000_0000u64)!;
+        } else {
+            body.try_f32_const(0x7FC0_0000u32)!;
+        }
+        body.try_local_set(rem)!;
+        let guard = body.try_block(BlockType.empty)!;
+        if Self.try_remainder_loops(body, wide, original, rem, divisor, step) is error e do {
+            guard.abort();
+            return error e;
+        }
+        body.try_end_block(guard)!;
+        body.try_local_get(rem)!;
+        body.try_local_get(original)!;
+        body.try_op(float_op(wide, .f32_copysign, .f64_copysign))!;
+    }
+
+    fn try_lower_float(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        binary: bool,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let pkt = graph.decode_packet(nid).ok_or(WasmErr.MalformedFlowGraph)!;
+        let raw = graph.packet_aux(pkt, 0usize).ok_or(WasmErr.MalformedFlowGraph)!;
+        let left = graph.packet_val_in(pkt, 0usize).ok_or(WasmErr.MalformedFlowGraph)!;
+        let bits = graph.packet_aux(pkt, 1usize).ok_or(WasmErr.MalformedFlowGraph)!;
+        return error WasmErr.UnsupportedFlowOp while bits != 32u32 and bits != 64u32;
+        let wide = bits == 64u32;
+        let dst = self.try_ensure_node_out(body, nid)!;
+        Self.try_push_float(body, self.try_ensure_val(body, left)!, wide)!;
+        if binary {
+            let right = graph.packet_val_in(pkt, 1usize).ok_or(WasmErr.MalformedFlowGraph)!;
+            Self.try_push_float(body, self.try_ensure_val(body, right)!, wide)!;
+            let op = FlowFloatBinOp.from_code(raw).ok_or(WasmErr.UnsupportedFlowOp)!;
+            op match {
+                .add => body.try_op(float_op(wide, .f32_add, .f64_add))!,
+                .sub => body.try_op(float_op(wide, .f32_sub, .f64_sub))!,
+                .mul => body.try_op(float_op(wide, .f32_mul, .f64_mul))!,
+                .div => body.try_op(float_op(wide, .f32_div, .f64_div))!,
+                .min => body.try_op(float_op(wide, .f32_min, .f64_min))!,
+                .max => body.try_op(float_op(wide, .f32_max, .f64_max))!,
+                .rem => Self.try_remainder(body, wide)!,
+            }
+        } else {
+            let op = FlowFloatUnOp.from_code(raw).ok_or(WasmErr.UnsupportedFlowOp)!;
+            op match {
+                .neg => body.try_op(float_op(wide, .f32_neg, .f64_neg))!,
+                .sqrt => body.try_op(float_op(wide, .f32_sqrt, .f64_sqrt))!,
+                .floor => body.try_op(float_op(wide, .f32_floor, .f64_floor))!,
+                .ceil => body.try_op(float_op(wide, .f32_ceil, .f64_ceil))!,
+                .trunc => body.try_op(float_op(wide, .f32_trunc, .f64_trunc))!,
+                .round => Self.try_round(body, wide)!,
+            }
+        }
+        Self.try_import_scalar(body, float_val(wide), false)!;
+        body.try_local_set(dst)!;
+    }
+
+    fn try_lower_scalar_conv(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let pkt = graph.decode_packet(nid).ok_or(WasmErr.MalformedFlowGraph)!;
+        let src = graph.packet_val_in(pkt, 0usize).ok_or(WasmErr.MalformedFlowGraph)!;
+        let raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let kind = FlowScalarConvKind.from_code(raw).ok_or(WasmErr.UnsupportedFlowOp)!;
+        let source = self.try_ensure_val(body, src)!;
+        let dst = self.try_ensure_node_out(body, nid)!;
+        body.try_local_get(source)!;
+        kind match {
+            .identity => {},
+            .sext32 => {
+                body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+                body.try_op(WasmNullaryOp.i64_extend_i32_s)!;
+            },
+            .f32_to_f64 => {
+                Self.try_export_scalar(body, .f32)!;
+                body.try_op(WasmNullaryOp.f64_promote_f32)!;
+                Self.try_import_scalar(body, .f64, false)!;
+            },
+            .f64_to_f32 => {
+                Self.try_export_scalar(body, .f64)!;
+                body.try_op(WasmNullaryOp.f32_demote_f64)!;
+                Self.try_import_scalar(body, .f32, false)!;
+            },
+            .i64_to_f32 or .u64_to_f32 => {
+                let op = if kind == .i64_to_f32 {
+                    WasmNullaryOp.f32_convert_i64_s
+                } else {
+                    WasmNullaryOp.f32_convert_i64_u
+                }
+                body.try_op(op)!;
+                Self.try_import_scalar(body, .f32, false)!;
+            },
+            .i64_to_f64 or .u64_to_f64 => {
+                let op = if kind == .i64_to_f64 {
+                    WasmNullaryOp.f64_convert_i64_s
+                } else {
+                    WasmNullaryOp.f64_convert_i64_u
+                }
+                body.try_op(op)!;
+                Self.try_import_scalar(body, .f64, false)!;
+            },
+            _ => {
+                let bits = kind.float_to_int_source_bits().ok_or(WasmErr.UnsupportedFlowOp)!;
+                let signed = kind == .f32_to_i64 or kind == .f64_to_i64;
+                Self.try_export_scalar(body, float_val(bits == 64u32))!;
+                body.try_trunc_sat_i64(bits == 64u32, signed)!;
+                let max = kind match {
+                    .f32_to_u8_sat or .f64_to_u8_sat => 255i64,
+                    .f32_to_u16_sat or .f64_to_u16_sat => 65535i64,
+                    .f32_to_u32_sat or .f64_to_u32_sat => 4294967295i64,
+                    _ => 0i64,
+                }
+                if max != 0i64 {
+                    body.try_local_tee(dst)!;
+                    body.try_i64_const(max)!;
+                    body.try_local_get(dst)!;
+                    body.try_i64_const(max)!;
+                    body.try_op(WasmNullaryOp.i64_le_u)!;
+                    body.try_op(WasmNullaryOp.select)!;
+                }
+            },
+        }
+        body.try_local_set(dst)!;
+    }
+}

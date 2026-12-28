@@ -41,7 +41,10 @@ fn packet_width(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     value: FlowValId,
 ) -> ?u32
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     return null while not value.is_node_out();
     let nid = FlowNodeId.from_index(value.slot_index())?;
@@ -58,7 +61,8 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     return null while op.result_is_gpr();
     let bits = graph.packet_aux(pkt, 1usize)?;
     let lanes = graph.packet_aux(pkt, 2usize)?;
-    return null while lanes > 32u32 or not (bits == 8u32 or bits == 16u32 or bits == 32u32 or bits == 64u32);
+    return null while lanes > 32u32
+        or not (bits == 8u32 or bits == 16u32 or bits == 32u32 or bits == 64u32);
     lanes * (bits / 8u32)
 }
 
@@ -68,13 +72,20 @@ fn same_address(
     pkt: FlowPacket,
     size: u32,
 ) -> bool
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
-    return false while pkt.val_in.len_usize() != 1usize or pkt.val_out_tys.len_usize() != 1usize
-        or not pkt.state_in.is_empty() or not pkt.state_out.is_empty();
+    return false while pkt.val_in.len_usize() != 1usize
+        or pkt.val_out_tys.len_usize() != 1usize
+        or not pkt.state_in.is_empty()
+        or not pkt.state_out.is_empty();
     if op == .field_get {
-        return pkt.aux.len_usize() == 4usize and graph.packet_aux(pkt, 0usize) == 0u32
-            and graph.packet_aux(pkt, 1usize) == 0u32 and graph.packet_aux(pkt, 2usize) == size
+        return pkt.aux.len_usize() == 4usize
+            and graph.packet_aux(pkt, 0usize) == 0u32
+            and graph.packet_aux(pkt, 1usize) == 0u32
+            and graph.packet_aux(pkt, 2usize) == size
             and graph.packet_aux(pkt, 3usize) == 0u32;
     }
     op == .record_make and pkt.aux.len_usize() <= 1usize
@@ -84,7 +95,10 @@ fn try_promote_simd_slots(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     root: FlowRegionId,
 ) -> ![AllocErr, FlowErr] Mem2RegReport
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     let ops = graph.ops_slice();
     var objects = Vec<Backing, .A = A, .allocator = alloc>.new();
@@ -107,8 +121,12 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         continue while not owners.is_empty() and owners[idx].*.is_some();
         let slot = FlowNodeId.from_index(idx).unwrap();
         let row = graph.hot_row(slot).unwrap();
-        continue while row.op != .stack_slot or row.region != root or row.flags.is_dead
-            or row.flags.is_packet or row.flags.is_volatile or not graph.env_of(slot).unwrap().is_empty();
+        continue while row.op != .stack_slot
+            or row.region != root
+            or row.flags.is_dead
+            or row.flags.is_packet
+            or row.flags.is_volatile
+            or not graph.env_of(slot).unwrap().is_empty();
         let width? = graph.packet_aux(pkt, 1usize) else { continue; }
         continue while (width != 16u32 and width != 32u32) or row.data < width.as(u64) or row.data > 512u64;
         let (simple, state) = single_state_chain_exact(graph, id);
@@ -116,13 +134,24 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         continue while not simple;
         if owners.is_empty() {
             owners.try_reserve(n)!;
-            for _ in 0usize..n { owners.try_push(null)!; }
+            for _ in 0usize..n {
+                owners.try_push(null)!;
+            }
         }
         owners.set(idx, objects.len());
-        objects.try_push(Backing {
-            size: row.data.as(u32), width: width, chain: chain, region: hot.region, first: definitions.len(),
-        })!;
-        for _ in 0usize..(row.data.as(usize) / width.as(usize)) { definitions.try_push(null)!; }
+        objects
+            .try_push(
+                Backing {
+                    size: row.data.as(u32),
+                    width: width,
+                    chain: chain,
+                    region: hot.region,
+                    first: definitions.len(),
+                }
+            )!;
+        for _ in 0usize..(row.data.as(usize) / width.as(usize)) {
+            definitions.try_push(null)!;
+        }
     }
     return Mem2RegReport.EMPTY while objects.is_empty();
 
@@ -133,13 +162,18 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         continue while op != .record_make and op != .field_get;
         let id = FlowNodeId.from_index(i).unwrap();
         let hot = graph.hot_row(id).unwrap();
-        continue while hot.flags.is_dead or not hot.flags.is_packet or hot.flags.is_volatile
-            or hot.flags.has_state_edge or not hot.flags.no_trap;
+        continue while hot.flags.is_dead
+            or not hot.flags.is_packet
+            or hot.flags.is_volatile
+            or hot.flags.has_state_edge
+            or not hot.flags.no_trap;
         let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
         let addr? = graph.packet_val_in(pkt, 0usize) else { continue; }
         continue while not addr.is_node_out();
         let owner? = owners[addr.slot_index()].* else { continue; }
-        if same_address(graph, hot.op, pkt, objects[owner].size.*) and graph.env_of(id).unwrap().is_empty() {
+        if
+            same_address(graph, hot.op, pkt, objects[owner].size.*) and graph.env_of(id).unwrap().is_empty()
+        {
             owners.set(id.index(), owner);
         }
     }
@@ -166,8 +200,13 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
                 let obj = objects[index].*;
                 continue while not obj.valid;
                 continue while owners[id.index()].* == index;
-                if rid != obj.region or k != 0usize or hot.op != .simd_mem or hot.flags.is_volatile
-                    or not graph.env_of(id).unwrap().is_empty() {
+                if
+                    rid != obj.region
+                        or k != 0usize
+                        or hot.op != .simd_mem
+                        or hot.flags.is_volatile
+                        or not graph.env_of(id).unwrap().is_empty()
+                {
                     objects[index].valid.* = false;
                     continue;
                 }
@@ -176,10 +215,21 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
                 let (simple, chain) = single_state_chain_exact(graph, id);
                 let width = graph.packet_aux(pkt, 1usize).unwrap();
                 let off = graph.packet_aux(pkt, 2usize).unwrap();
-                if not simple or chain != obj.chain or width != obj.width or off > obj.size - obj.width
-                    or off % obj.width != 0u32 or (not store and mode != SimdMemMode.loadu.code())
-                    or pkt.val_in.len_usize() != (if store { 2usize } else { 1usize })
-                    or pkt.val_out_tys.len_usize() != (if store { 0usize } else { 1usize }) {
+                if
+                    not simple
+                        or chain != obj.chain
+                        or width != obj.width
+                        or off > obj.size - obj.width
+                        or off % obj.width != 0u32
+                        or (not store and mode != SimdMemMode.loadu.code())
+                        or pkt.val_in.len_usize() != (if
+                        store
+                    { 2usize } else { 1usize }) or pkt.val_out_tys.len_usize() != (if store {
+                        0usize
+                    } else {
+                        1usize
+                    })
+                {
                     objects[index].valid.* = false;
                     continue;
                 }
@@ -216,7 +266,9 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     report.slots_scanned = report.slots_promoted;
 
     var remap = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
-    for _ in 0usize..n { remap.try_push(null)!; }
+    for _ in 0usize..n {
+        remap.try_push(null)!;
+    }
     for i in 0usize..uses.len() {
         let access = uses[i].*;
         continue while not objects[access.owner].valid.*;
@@ -253,19 +305,25 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             nodes.try_push(raw)!;
         }
         var changed = nodes.len() != row.nodes.len_usize();
-        if changed { row.nodes = graph.try_push_extra_words(nodes.as_slice())!; }
+        if changed {
+            row.nodes = graph.try_push_extra_words(nodes.as_slice())!;
+        }
         var result_changed = false;
         for pos in row.results.start_usize()..row.results.end_usize() {
             let value = FlowValId.new(graph.extra_word(pos).unwrap()).ok_or(FlowErr.MalformedPacket)!;
             let resolved = resolve_val(remap.as_slice(), value);
-            if resolved != value { result_changed = true; }
+            if resolved != value {
+                result_changed = true;
+            }
             results.try_push(resolved.raw_u32())!;
         }
         if result_changed {
             row.results = graph.try_push_extra_words(results.as_slice())!;
             changed = true;
         }
-        if changed { graph.try_update_region_row(rid, row)!; }
+        if changed {
+            graph.try_update_region_row(rid, row)!;
+        }
     }
     report
 }

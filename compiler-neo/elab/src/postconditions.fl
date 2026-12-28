@@ -29,26 +29,28 @@ fn result_name(
     null
 }
 
-fn lower(
-    state: *Expressions<fc, Phase>,
-    owner: HirOwnerRecord,
-    id: HirNodeId,
-) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
-    let unit = state.unit.*;
-    let saved = unit.slots.len();
-    if unit.body.body.contracts.result_local.* is local? do {
-        unit.slots.push(local);
-    } else if result_name(state, owner) is name? do {
-        let t = state.returns.*.ok_or(ElabErr.InvalidDeclaration)!;
-        let slot = state.declare(name, t, false, owner.modifiers.is_comptime)!;
-        unit.body.body.contracts.result_local.* = slot;
-    }
+impl:lower_postcondition_ops Expressions<fc, Phase> where quote fc: *Fcu, Phase: Type {
+    fn lower_postcondition(
+        *self,
+        owner: HirOwnerRecord,
+        id: HirNodeId,
+    ) -> !ElabErr ExprId {
+        let unit = self.unit.*;
+        let saved = unit.slots.len();
+        if unit.body.body.contracts.result_local.* is local? do {
+            unit.slots.push(local);
+        } else if result_name(self, owner) is name? do {
+            let t = self.returns.*.ok_or(ElabErr.InvalidDeclaration)!;
+            let slot = self.declare(name, t, false, owner.modifiers.is_comptime)!;
+            unit.body.body.contracts.result_local.* = slot;
+        }
 
-    state.in_ensures.* = true;
-    let checked = infra_contracts.predicate_view(state, id, 0u32);
-    state.in_ensures.* = false;
-    unit.slots.truncate(saved);
-    checked
+        self.in_ensures.* = true;
+        let checked = self.predicate_view(id, 0u32);
+        self.in_ensures.* = false;
+        self.unit.*.slots.truncate(saved);
+        checked
+    }
 }
 
 fn snapshot(
@@ -109,12 +111,14 @@ fn entry(
     }
 }
 
-fn old(state: *Expressions<fc, Phase>, n: HirNode) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
-    return error ElabErr.InvalidExpression while not state.in_ensures.*
-        or state.quote_scope.*.is_some()
-        or not state.frames.is_empty();
-    let value = state.check(state.child(n, 0usize)!, null)!;
-    entry(state, n, value)
+impl:old_value_ops Expressions<fc, Phase> where quote fc: *Fcu, Phase: Type {
+    fn old_value(*self, n: HirNode) -> !ElabErr ExprId {
+        return error ElabErr.InvalidExpression while not self.in_ensures.*
+            or self.quote_scope.*.is_some()
+            or not self.frames.is_empty();
+        let value = self.check(self.child(n, 0usize)!, null)!;
+        entry(self, n, value)
+    }
 }
 
 test postcondition_slots_distinguish_exit_and_entry {

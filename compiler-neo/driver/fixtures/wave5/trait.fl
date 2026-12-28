@@ -17,40 +17,52 @@ trait Seed {}
 
 trait Code {
     fn forward() -> i32;
-    fn number() -> i32 { 91i32 }
+    fn number() -> i32 {
+        91i32
+    }
 }
 
-impl Code for T
-where T :- Seed
-{
-    fn forward() -> i32 { Self.number() }
-    fn number() -> i32 { 17i32 }
+impl Code for T where T :- Seed {
+    fn forward() -> i32 {
+        Self.number()
+    }
+
+    fn number() -> i32 {
+        17i32
+    }
 }
 
 struct Data {}
+
 impl Seed for Data {}
 
 struct Specific {}
+
 impl Seed for Specific {}
+
 impl Code for Specific {
-    fn forward() -> i32 { 25i32 }
-    fn number() -> i32 { 26i32 }
+    fn forward() -> i32 {
+        25i32
+    }
+
+    fn number() -> i32 {
+        26i32
+    }
 }
 
 struct Inherited {}
+
 impl Code for Inherited {
-    fn forward() -> i32 { Self.number() }
+    fn forward() -> i32 {
+        Self.number()
+    }
 }
 
-fn read_code(comptime S: Type) -> i32
-where requires S :- Seed
-{
+fn read_code(comptime S: Type) -> i32 where requires S :- Seed {
     S.number()
 }
 
-fn forward_code(comptime S: Type) -> i32
-where requires S :- Code
-{
+fn forward_code(comptime S: Type) -> i32 where requires S :- Code {
     S.forward()
 }
 

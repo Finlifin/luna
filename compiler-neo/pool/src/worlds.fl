@@ -37,9 +37,18 @@ derive Clone, Copy, Eq, Debug for DiscreteNiche;
 pub struct TypeLayout {
     pub size: u64,
     pub align: u32,
-    pub niche: NicheKind,
     pub fields: ExtraSlice,
+    pub niche: NicheKind,
     pub is_zst: bool,
+    -- Raising a tagged aggregate's outer alignment does not move its payload.
+    -- Retain the natural power-of-two offset in the 24-byte row's padding.
+    pub payload_log2: ?u8 = null,
+}
+
+impl TypeLayout {
+    pub fn tagged_payload_offset(self) -> u32 {
+        if self.payload_log2 is shift? do { 1u32.wrapping_shl(shift.as(u32)) } else { self.align }
+    }
 }
 
 derive Clone, Copy, Eq, Debug for TypeLayout;

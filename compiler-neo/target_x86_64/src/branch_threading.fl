@@ -516,8 +516,7 @@ fn append_inversion(f: *MachFunc, ids: *Vec<MachInstId>, src: VReg, dst: VReg) {
                         MachOperand.def_reg(dst, .gpr64),
                         MachOperand.tied_use(tmp, .gpr64, 0u8),
                         MachOperand.imm_i32(1i32),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                     .flags = flags,
                 )
                 .unwrap(),
@@ -651,8 +650,7 @@ test short_circuit_joins_preserve_extra_uses_and_branch_polarity {
                             [
                                 MachOperand.def_reg(f.new_vreg(.gpr64).unwrap(), .gpr64),
                                 MachOperand.imm_i32(CondCode.e.raw_u8().as(i32)),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                             .flags = read_flags,
                         )
                         .unwrap(),
@@ -831,8 +829,7 @@ test multiway_literal_joins_keep_effects_polarity_and_unrelated_predecessors {
                             [
                                 MachOperand.def_reg(f.new_vreg(.gpr64).unwrap(), .gpr64),
                                 MachOperand.imm_i32(CondCode.e.raw_u8().as(i32)),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                             .flags = flags,
                         )
                         .unwrap(),
@@ -913,8 +910,7 @@ test multiway_predicates_branch_on_private_comparisons_or_retain_the_join {
                     [
                         MachOperand.branch_target(arms[0usize].*),
                         MachOperand.imm_i32(CondCode.b.raw_u8().as(i32)),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                     .flags = cond,
                 )
                 .unwrap();
@@ -979,8 +975,7 @@ test multiway_predicates_branch_on_private_comparisons_or_retain_the_join {
                                 [
                                     MachOperand.def_reg(result, .gpr64),
                                     MachOperand.imm_i32(CondCode.b.raw_u8().as(i32)),
-                                ]
-                                    .as_slice(),
+                                ].as_slice(),
                                 .flags = read,
                             )
                             .unwrap(),

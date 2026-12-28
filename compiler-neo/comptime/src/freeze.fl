@@ -6,6 +6,17 @@ use std.prelude.*;
 use val.ComptimeVal;
 
 impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn audited_descriptor(
+        *self,
+        pool: *SemanticPool,
+        term: TermId,
+        predecessors: reflection.Predecessors,
+    ) -> !ComptimeErr TermId {
+        var boundary = audit.Boundary<A, alloc>.new(pool, self);
+        boundary.term(term, 0usize, .predecessors = predecessors)!;
+        term
+    }
+
     fn freeze_result(
         *self,
         pool: *SemanticPool,

@@ -124,7 +124,6 @@ fn vec_insert_unique(v: *Vec<usize>, item: usize) {
 }
 
 -- ── 1. Directional Subtyping (`Subtype`) ─────────────────────────────────────
-
 enum SubEval {
     yes,
     no,
@@ -375,12 +374,10 @@ fn check_subtypes(
             _ => {},
         }
     }
-
     .consistent
 }
 
 -- ── 2. Partial-Information Compatibility (`Compatible`, Non-Transitive) ──────
-
 fn class_is_any_type(g: *TheoryGraph, root: usize) -> bool {
     for i in 0usize..g.nodes.len() {
         continue while g.find(i) != root;
@@ -424,7 +421,11 @@ fn check_compatibles(
         let hi = if ra <= rb { rb } else { ra }
         var matched = false;
         for j in 0usize..seen_a.len() {
-            if seen_dom.get(j).unwrap() == item.domain and seen_a.get(j).unwrap() == lo and seen_b.get(j).unwrap() == hi {
+            if
+                seen_dom.get(j).unwrap() == item.domain
+                    and seen_a.get(j).unwrap() == lo
+                    and seen_b.get(j).unwrap() == hi
+            {
                 return .conflict while seen_truth.get(j).unwrap() != item.truth;
                 matched = true;
                 break;
@@ -437,12 +438,10 @@ fn check_compatibles(
             seen_truth.push(item.truth);
         }
     }
-
     .consistent
 }
 
 -- ── 3. Trait Implication & Supertrait Closure (`HasTrait`) ───────────────────
-
 struct BoundEntry {
     subject: usize,
     trait_decl: DeclId,
@@ -528,12 +527,10 @@ fn check_traits(
             return .conflict while same_trait_entry(g, arg_pool, pos.get(pi).unwrap(), n_entry);
         }
     }
-
     .consistent
 }
 
 -- ── 4. `HasKind` Classification Lattice ──────────────────────────────────────
-
 fn check_kinds(pool: *SemanticPool, g: *TheoryGraph, kinds: *Vec<KindItem>) -> RelTheoryStatus {
     return .consistent while kinds.is_empty();
 
@@ -563,12 +560,10 @@ fn check_kinds(pool: *SemanticPool, g: *TheoryGraph, kinds: *Vec<KindItem>) -> R
             }
         }
     }
-
     .consistent
 }
 
 -- ── 5. `HasField` Structural Inspection & Field-Type Unification ─────────────
-
 enum FieldEval {
     present(usize),
     absent,
@@ -586,8 +581,10 @@ fn eval_has_field(pool: *SemanticPool, g: *TheoryGraph, tr: TypeRef, field: SymI
         for i in 0usize..count {
             let sym_raw = pool.extra_word(tr.core, 1usize + i * 2usize).unwrap_or(u32.MAX);
             if sym_raw == field.raw_u32() {
-                let fty_t = TermId.from_raw(pool.extra_word(tr.core, 2usize + i * 2usize).unwrap()).unwrap();
-                let node? = g.intern_type_ref(pool, TypeRef.with_env(fty_t, tr.env)) else { return .budget; }
+                let fty_t =
+                    TermId.from_raw(pool.extra_word(tr.core, 2usize + i * 2usize).unwrap()).unwrap();
+                let node? = g
+                    .intern_type_ref(pool, TypeRef.with_env(fty_t, tr.env)) else { return .budget; }
                 return .present(node);
             }
         }
@@ -661,7 +658,8 @@ fn check_fields(
                 }
             }
             for pi in 0usize..pos_roots.len() {
-                continue while pos_roots.get(pi).unwrap() != root or pos_syms.get(pi).unwrap() != item.field;
+                continue while pos_roots.get(pi).unwrap() != root
+                    or pos_syms.get(pi).unwrap() != item.field;
                 if pos_tys.get(pi).unwrap() is prev_ty? do {
                     if item.field_ty is expected? do {
                         return .conflict while g.are_provably_distinct(pool, prev_ty, expected);
@@ -714,12 +712,10 @@ fn check_fields(
             }
         }
     }
-
     .consistent
 }
 
 -- ── 6. `NotSized` (Rejects Comptime-Only Types as Unknown) ───────────────────
-
 enum NotSizedEval {
     known(bool),
     comptime_only,
@@ -786,7 +782,6 @@ fn check_not_sized(pool: *SemanticPool, g: *TheoryGraph, items: *Vec<NotSizedIte
 }
 
 -- ── 7. `Matches` Structural Pattern Checking ─────────────────────────────────
-
 fn eval_matches(
     pool: *SemanticPool,
     g: *TheoryGraph,
@@ -795,9 +790,7 @@ fn eval_matches(
     subj: usize,
     pat_id: u32,
     depth: usize,
-) -> SubEval
-where A :- Allocator, quote alloc: lift *A
-{
+) -> SubEval where A :- Allocator, quote alloc: lift *A {
     return .budget while not g.tick();
     return .unknown while depth >= 32usize or pat_id.as(usize) >= solver.patterns.len();
     let pat = solver.patterns[pat_id.as(usize)].*;
@@ -844,7 +837,11 @@ where A :- Allocator, quote alloc: lift *A
                 let tag = pool.tag_of(tr.core);
                 var elements: ?TermId = null;
 
-                if domain == .ty and tag == RawTermTag.normal_form_type and pool.extra_slice(tr.core).len_usize() == 3usize {
+                if
+                    domain == .ty
+                        and tag == RawTermTag.normal_form_type
+                        and pool.extra_slice(tr.core).len_usize() == 3usize
+                {
                     let arg0 = TermId.from_raw(pool.extra_word(tr.core, 2usize).unwrap()).unwrap();
                     if pool.contains(arg0) and pool.tag_of(arg0) == RawTermTag.val_nominal {
                         elements = arg0;
@@ -875,10 +872,11 @@ where A :- Allocator, quote alloc: lift *A
                     var all_yes = true;
                     for k in 0usize..expected_len {
                         let item = TermId.from_raw(pool.extra_word(payload, 3usize + k).unwrap()).unwrap();
-                        let item_idx? = g.node_ids.get(TypeRef.with_env(item, tr.env)) else { return .unknown; }
+                        let item_idx? = g.node_ids.get(TypeRef.with_env(item, tr.env)) else {
+                            return .unknown;
+                        }
                         let sub_pat = solver.pattern_children[slice.start_usize() + k].*;
-                        eval_matches(pool, g, solver, domain, item_idx, sub_pat, depth + 1usize)
-                            match {
+                        eval_matches(pool, g, solver, domain, item_idx, sub_pat, depth + 1usize) match {
                             .budget => return .budget,
                             .no => return .no,
                             .yes => {},
@@ -913,9 +911,7 @@ fn check_matches(
     solver: *PtcSolver<.A = A, .allocator = alloc>,
     items: *Vec<MatchItem>,
     implied_unions: *Vec<Tuple<usize, usize>>,
-) -> RelTheoryStatus
-where A :- Allocator, quote alloc: lift *A
-{
+) -> RelTheoryStatus where A :- Allocator, quote alloc: lift *A {
     return .consistent while items.is_empty();
     var head_subjs = Vec<usize>.new();
     var head_decls = Vec<DeclId>.new();
@@ -962,14 +958,18 @@ fn check_relations_and_classification(
     constraints: *RelationConstraints,
     solver: *PtcSolver<.A = A, .allocator = alloc>,
     implied_unions: *Vec<Tuple<usize, usize>>,
-) -> RelTheoryStatus
-where A :- Allocator, quote alloc: lift *A
-{
+) -> RelTheoryStatus where A :- Allocator, quote alloc: lift *A {
     let s1 = check_subtypes(pool, g, err_sub, constraints.subtypes);
     return s1 while s1 != .consistent;
     let s2 = check_compatibles(pool, g, constraints.compatibles);
     return s2 while s2 != .consistent;
-    let s3 = check_traits(g, constraints.traits, constraints.trait_arg_nodes.as_slice(), solver.super_traits.as_slice());
+    let s3 =
+        check_traits(
+            g,
+            constraints.traits,
+            constraints.trait_arg_nodes.as_slice(),
+            solver.super_traits.as_slice(),
+        );
     return s3 while s3 != .consistent;
     let s4 = check_kinds(pool, g, constraints.kinds);
     return s4 while s4 != .consistent;

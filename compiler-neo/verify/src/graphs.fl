@@ -155,6 +155,8 @@ struct ResourceGraph {
     facts: Vec<Fact> = Vec<Fact>.new(),
     sites: Vec<ExprId> = Vec<ExprId>.new(),
     obligations: Vec<Fact> = Vec<Fact>.new(),
+    projected_bound: bool = false,
+    delegations: Vec<Tuple<ExprId, Fact>> = Vec<Tuple<ExprId, Fact>>.new(),
     explicit: bool = false,
     interface: bool = false,
     explicit_return: bool = false,
@@ -174,19 +176,54 @@ struct ResourceGraph {
     immortal_facts: Vec<usize> = Vec<usize>.new(),
 }
 
-fn immutable_scalar_or_array(fc: *luna_fcu.Fcu, raw_ty: luna_pool.TermId, depth: u32) -> bool {
-    return false while depth >= 16u32;
-    let ty = alias_domain.peel_type(fc.pool, raw_ty);
-    return true while element_origins.scalar(fc.pool, ty);
-    return false while not (fc.pool.tag_of(ty) matches .nominal or .normal_form_type);
-    let decl? = luna_resolution.nominal_head(fc, ty) else { return false; }
-    let meta = fc.metadata(decl)! {
-        _ => return false,
+-- DR-0016. Only structural data with no interior mutability may be
+-- treated as stable by P4. A nominal object can contain a synchronized
+-- cell even if its current representation consists of scalar fields.
+fn immutable_data(fc: *luna_fcu.Fcu, root: luna_pool.TermId) -> bool {
+    let pool = fc.pool;
+    return true while element_origins.scalar(pool, root);
+    var seen = HashMap<u32, bool>.new();
+    var pending = Vec<luna_pool.TermId>.new();
+    pending.push(root);
+    while pending.pop() is ty? do {
+        continue while element_origins.scalar(pool, ty)
+            or ty == luna_pool.TermId.ty_str
+            or pool.function_core(ty).is_some();
+        continue while seen.insert(ty.raw_u32(), true).is_some();
+        let tag = pool.tag_of(ty);
+        if tag matches .nominal or .normal_form_type {
+            let decl? = luna_resolution.nominal_head(fc, ty) else { return false; }
+            let meta = fc.metadata(decl)! {
+                _ => return false,
+            }
+            let raw? = pool.extra_word(ty, 2usize) else { return false; }
+            let arg? = luna_pool.TermId.from_raw(raw) else { return false; }
+            if meta.kind matches .array or .vector {
+                pending.push(arg);
+            } else if meta.kind == .product {
+                let parts = pool.product_items(arg)! {
+                    _ => return false,
+                }
+                pending.extend_from_slice(parts.as_slice());
+            } else {
+                return false;
+            }
+            continue;
+        }
+        return false while not (tag
+            matches .record
+            or .optional
+            or .lift_op
+            or .refinement
+            or .effect_qualified
+            or .error_qualified
+            or .error_row);
+        let fields = element_origins.fields(fc, ty)! {
+            _ => return false,
+        }
+        pending.extend_from_slice(fields.as_slice());
     }
-    return false while not (meta.kind matches .array or .vector);
-    let raw? = fc.pool.extra_word(ty, 2usize) else { return false; }
-    let elem? = luna_pool.TermId.from_raw(raw) else { return false; }
-    immutable_scalar_or_array(fc, elem, depth + 1u32)
+    true
 }
 
 -- The global root preserves the nominal address for call and quote
@@ -199,6 +236,7 @@ fn immutable_storage(
     .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
 ) -> bool {
     return true while p.root == .constant;
+    return false while distinct_singleton_payload(fc, p);
     return false while p.root != .global
         or (p.indirect != 0u32 and not (allow_array and p.depth == 1u32 and p.indirect == 1u32));
     let unit? = fc else { return false; }
@@ -229,11 +267,17 @@ fn immutable_storage(
         _ => return false,
     }
     let ty? = saved else { return false; }
-    if allow_array {
-        immutable_scalar_or_array(unit, ty.term(), 0u32)
-    } else {
-        element_origins.scalar(unit.pool, ty.term())
+    if p.indirect != 0u32 {
+        -- An array view has one synthetic pointee step. Do not transfer
+        -- constness to an arbitrary pointer stored in a global.
+        let core = alias_domain.peel_type(unit.pool, ty.term());
+        let head? = luna_resolution.nominal_head(unit, core) else { return false; }
+        let meta = unit.metadata(head)! {
+            _ => return false,
+        }
+        return false while not (meta.kind matches .array or .vector);
     }
+    immutable_data(unit, ty.term())
 }
 
 -- An immutable zero-sized nominal struct singleton (e.g. `DefaultAllocator.default`
@@ -288,6 +332,23 @@ fn stateless_global_singleton(fc: ?*luna_fcu.Fcu, p: Place) -> bool {
     lay.size == 0u64
 }
 
+-- A dependency on an immutable empty owner still supplies the
+-- lifetime of separate storage. Do not confuse that storage with
+-- bytes of the owner, or a global pointer stored in the owner.
+fn distinct_singleton_payload(fc: ?*luna_fcu.Fcu, p: Place) -> bool {
+    return false while not p.distinct_payload or p.root != .global;
+    let root = Place { root: .global, ordinal: p.ordinal }
+    return false while not stateless_global_singleton(fc, root);
+    let unit? = fc else { return false; }
+    let decl? = luna_base.DeclId.new(p.ordinal) else { return false; }
+    let saved = unit.signature(decl)! {
+        _ => return false,
+    }
+    let ty? = saved else { return false; }
+    let core = alias_domain.peel_type(unit.pool, ty.term());
+    unit.pool.tag_of(core) matches .nominal or .nominal_nullary
+}
+
 fn indirect_return_allowed(
     obs: Slice<Fact>,
     explicit_return: bool,
@@ -321,8 +382,7 @@ fn indirect_return_allowed(
             }
             let prefix = ob.place.prefix(ob.place.depth - 1u32, id)!;
             continue while not p.reached_through(prefix) or p.reached_through(ob.place);
-            return true while explicit_return
-                or alias_domain.raw_storage_handle_step(fc, body, prefix, p);
+            return true while explicit_return or alias_domain.raw_storage_handle_step(fc, body, prefix, p);
         }
     }
     false
@@ -366,6 +426,56 @@ impl ResourceGraph {
     -- An empty origin set supplies no receiver coordinate in the caller.
     -- Preserve the member without exporting a callee ordinal. For known
     -- origins, record applies the ordinary frame-local storage rules.
+    -- Ground witnesses still execute their concrete effects. For trait
+    -- conformance only, retain which projection each call instantiated.
+    fn remember_delegation(*self, id: ExprId, target: Place, origins: *Vec<Place>) -> !VerifyErr void {
+        for i in 0usize..origins.len().max(1usize) {
+            let receiver = if origins.is_empty() { Place.EXTERNAL } else { origins[i].* }
+            let fact = Fact { action: .trait_effect, place: receiver, target: target }
+            var known = false;
+            for j in 0usize..self.delegations.len() {
+                let (site, prior) = self.delegations.get(j).unwrap();
+                if site == id and prior == fact {
+                    known = true;
+                    break;
+                }
+            }
+            continue while known;
+            return error VerifyErr.MemoryBudgetExceeded(id) while self.delegations.len() >= 65536usize;
+            self.delegations.push((id, fact));
+        }
+    }
+
+    fn has_delegation(*self, id: ExprId) -> bool {
+        for i in 0usize..self.delegations.len() {
+            let (site, _) = self.delegations.get(i).unwrap();
+            return true while site == id;
+        }
+        false
+    }
+
+    fn permitted_delegation(*self, id: ExprId, access: Fact, required: Slice<Fact>) -> bool {
+        return false while not (access.action matches .system_event or .read or .write);
+        var owned = false;
+        for i in 0usize..self.delegations.len() {
+            let (site, projection) = self.delegations.get(i).unwrap();
+            continue while site != id;
+            -- An imprecise origin or a single uncovered alternative
+            -- makes the entire call ineligible for symbolic coverage.
+            return false while projection.place.root != .param;
+            var found = false;
+            for j in 0usize..required.len() {
+                if required[j].* == projection {
+                    found = true;
+                    break;
+                }
+            }
+            return false while not found;
+            owned = owned or access.action == .system_event or projection.place.covers(access.place);
+        }
+        owned
+    }
+
     fn record_trait_origins(
         *self,
         member: Place,
@@ -441,8 +551,10 @@ impl ResourceGraph {
                     if st.region is .direct_slot { ty, owner_ty: _ } do {
                         let pool = unit.pool;
                         let resolved = alias_domain.resolve_in_env(pool, ty, st.env.as_slice());
-                        let field_ptr = pool.alloc_term(luna_pool.RawTermTag.pointer, resolved.core.raw_u32());
-                        let field_paths = alias_domain.default_allocations(unit, self.drop_trait.*, field_ptr)!;
+                        let field_ptr =
+                            pool.alloc_term(luna_pool.RawTermTag.pointer, resolved.core.raw_u32());
+                        let field_paths =
+                            alias_domain.default_allocations(unit, self.drop_trait.*, field_ptr)!;
                         let suffix = p.tail(2u32, Place { root: .param, ordinal: 0u32 }, id)!;
                         return true while field_paths.as_slice().contains(suffix.ref);
                     }
@@ -466,7 +578,7 @@ impl ResourceGraph {
         .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
     ) -> !VerifyErr void {
         let p = fact.place;
-        let immutable = immutable_storage(fc, p, .hir = hir);
+        let immutable = immutable_storage(fc, p, .allow_array = true, .hir = hir);
         let restricted = immutable or view_relations.read_only(self.obligations.as_slice(), p);
         let issue = MemoryIssue {
             id: id,
@@ -494,9 +606,7 @@ impl ResourceGraph {
             and p.root == fact.target.root
             and p.ordinal == fact.target.ordinal
             and fact.target.indirect == 0u32;
-        return while p.private_storage()
-            or (fact.action == .read
-                and (immutable or immutable_storage(fc, p, .allow_array = true, .hir = hir)));
+        return while p.private_storage() or (fact.action == .read and immutable);
 
         if fact.action == .read and (not receiver_read or p.root != .param or p.ordinal != 0u32) {
             self.indirect_read.* = true;
@@ -546,8 +656,8 @@ impl ResourceGraph {
                         if self.default_signature.* is fn_sig? do {
                             if unit.pool.tag_of(fn_sig) == luna_pool.RawTermTag.function {
                                 if signatures.term(unit.pool, fn_sig, 0usize) is ret_ty! do {
-                                    let rcore = alias_domain
-                                        .peel_type(unit.pool, ret_ty, .unwrap_optional = true);
+                                    let rcore =
+                                        alias_domain.peel_type(unit.pool, ret_ty, .unwrap_optional = true);
                                     if unit.pool.tag_of(rcore) != luna_pool.RawTermTag.pointer {
                                         if element_origins.transport(unit, ret_ty, fn_sig) is roots! do {
                                             for i in 0usize..roots.len() {
@@ -600,14 +710,24 @@ impl ResourceGraph {
             return error VerifyErr
                 .FootprintExceeded(
                     issue,
-                ) while fact.action == .kill and (p.root matches .param or .env_param)
-                    and not (self.permits_default_allocation_kill(fact, id, fc, body)!);
-            if p.root == .global or p.root == .tls {
+                ) while fact.action == .kill
+                and (p.root matches .param or .env_param)
+                and not (self.permits_default_allocation_kill(fact, id, fc, body)!);
+            if p.root == .tls or (p.root == .global and not distinct_singleton_payload(fc, p)) {
                 return error VerifyErr.FootprintExceeded(issue) while fact.action != .returned;
             }
         }
 
-        return while self.has_covering_fact(fact);
+        if self.has_covering_fact(fact) {
+            return while self.delegations.is_empty()
+                or not (fact.action matches .system_event or .read or .write);
+            -- A delegated effect must never mask an unrelated occurrence.
+            for i in 0usize..self.facts.len() {
+                continue while not self.facts.get(i).unwrap().covers(fact);
+                let prior = self.sites.get(i).unwrap();
+                return while prior == id or not self.has_delegation(prior);
+            }
+        }
         return error VerifyErr.MemoryBudgetExceeded(id) while self.facts.len() >= 65536usize;
         let idx = self.facts.len();
         self.facts.push(fact);
@@ -658,13 +778,19 @@ impl ResourceGraph {
     }
 
     fn separated(*self, a: Place, b: Place, .fc: ?*luna_fcu.Fcu = null) -> bool {
+        -- An explicit bound cannot separate a global from itself.
+        return false while a.direct_global() and b.direct_global() and a.overlaps(b);
         return true while a.disjoint(b);
         -- Direct fields of proven distinct addresses remain disjoint.
         -- Following a stored pointer invalidates that proof.
         if
-            a.root == .env_param and b.root == .env_param and a.ordinal != b.ordinal
-                and a.indirect == 0u32 and b.indirect == 0u32
-                and a.projection.is_none() and b.projection.is_none()
+            a.root == .env_param
+                and b.root == .env_param
+                and a.ordinal != b.ordinal
+                and a.indirect == 0u32
+                and b.indirect == 0u32
+                and a.projection.is_none()
+                and b.projection.is_none()
         {
             if self.capture_origins.get(a.ordinal.as(usize)).unwrap_or(null) is first? do {
                 if self.capture_origins.get(b.ordinal.as(usize)).unwrap_or(null) is second? do {
@@ -687,8 +813,14 @@ impl ResourceGraph {
     ) -> !VerifyErr void {
         let cap = luna_body_ir.AccessRequirement.decode(encoded.ordinal).ok_or(VerifyErr.CfgMalformed)!;
         let bounds = self.obligations.as_slice();
+        if immutable_storage(fc, source, .allow_array = true) {
+            return while cap == .read_only;
+            if cap is .writable do {
+                let denied = Fact { action: .capability, place: source, target: encoded }
+                return error VerifyErr.ReadOnlyWrite(MemoryIssue { id: id, fact: denied });
+            }
+        }
         return while view_relations.entails(bounds, source, cap);
-        return while cap == .read_only and immutable_storage(fc, source);
         if source.root == .stack and source.indirect == 0u32 {
             let local = body.locals_slice().get(source.ordinal.as(usize)).ok_or(VerifyErr.CfgMalformed)!;
             return while cap == .read_only;
@@ -745,7 +877,12 @@ impl ResourceGraph {
         for i in 0usize..self.obligations.len() {
             let action = self.obligations.get(i).unwrap().action;
             continue while action
-                matches .sub_view or .separated or .capability or .returned or .read or .empty;
+                matches .sub_view
+                or .separated
+                or .capability
+                or .returned
+                or .read
+                or .empty;
             if action == .trait_effect {
                 found = true;
                 continue;
@@ -900,21 +1037,93 @@ struct SlotChain {
     last: usize = usize.MAX,
 }
 
+-- Local facts use one inline word for small functions. Both sets have
+-- zero-filled tails: we store escaped addresses (may) rather than
+-- unescaped addresses (must) so a missing word needs no allocation.
+struct LocalBits {
+    first: u64 = 0u64,
+    tail: Vec<u64> = Vec<u64>.new(),
+}
+
+impl LocalBits {
+    fn copy(*self) -> Self {
+        var bits = Self { first: self.first.* }
+        bits.tail.extend_from_slice(self.tail.as_slice());
+        bits
+    }
+
+    ^attrs.compilation.inline_always
+    fn word(*self, index: usize) -> u64 {
+        return self.first.* while index == 0usize;
+        self.tail.get(index - 1usize).unwrap_or(0u64)
+    }
+
+    ^attrs.compilation.inline_always
+    fn has(*self, ordinal: u32) -> bool {
+        let mask = 1u64.wrapping_shl(ordinal % 64u32);
+        builtin.math.bit_and(self.word((ordinal / 64u32).as(usize)), mask) != 0u64
+    }
+
+    fn set(*self, ordinal: u32, value: bool) {
+        let index = (ordinal / 64u32).as(usize);
+        let prior = self.word(index);
+        let mask = 1u64.wrapping_shl(ordinal % 64u32);
+        let next = if value {
+            builtin.math.bit_or(prior, mask)
+        } else {
+            builtin.math.bit_and(prior, u64.MAX - mask)
+        }
+        return while next == prior;
+        self.store(index, next);
+    }
+
+    fn store(*self, index: usize, value: u64) {
+        if index == 0usize {
+            self.first.* = value;
+        } else {
+            while self.tail.len() < index {
+                self.tail.push(0u64);
+            }
+            self.tail.set(index - 1usize, value);
+        }
+    }
+
+    fn intersect(*self, incoming: *Self) -> bool {
+        var changed = false;
+        for i in 0usize..(self.tail.len() + 1usize) {
+            let prior = self.word(i);
+            let next = builtin.math.bit_and(prior, incoming.word(i));
+            continue while next == prior;
+            self.store(i, next);
+            changed = true;
+        }
+        changed
+    }
+
+    fn include(*self, incoming: *Self) -> bool {
+        var changed = false;
+        for i in 0usize..(incoming.tail.len() + 1usize) {
+            let prior = self.word(i);
+            let next = builtin.math.bit_or(prior, incoming.word(i));
+            continue while next == prior;
+            self.store(i, next);
+            changed = true;
+        }
+        changed
+    }
+}
+
 struct DependencyGraph {
     -- True only when every incoming path preserves the entry memory
     -- snapshot used by conditional outcomes. Joins can only lose it.
     entry_preserved: bool = false,
 
-    -- Bitmask of local slots (< 64) known to hold freshly initialized
-    -- isolated values with zero external origins (e.g. `Vec.new()`).
-    -- Cleared on any mutation or connect, and intersected at joins.
-    isolated_mask: u64 = 0u64,
+    -- Isolation must hold on every path. Mutation or connection revokes it.
+    isolated: LocalBits = LocalBits {},
 
-    -- Bitmask of local slots (< 64) whose stack-slot address (`&local`) has
-    -- never escaped via connect, pointer-write, capture, copy, ptr-to-int, or
-    -- opaque call. Unlike `isolated_mask`, mutating a local's value without
-    -- connecting its address preserves `unescaped_addr_mask`.
-    unescaped_addr_mask: u64 = u64.MAX,
+    -- A stack address can escape via a connect, pointer write, capture,
+    -- copy, ptr-to-int, or opaque call. Mutation alone does not escape it.
+    escaped: LocalBits = LocalBits {},
     edges: Vec<Link> = Vec<Link>.new(),
     -- Links are ordered by row, even after swap removal. Place projection
     -- and invalidation never change a slot. Copies build this lazily.
@@ -934,66 +1143,54 @@ impl DependencyGraph {
         Self {
             edges: edges,
             entry_preserved: self.entry_preserved.*,
-            isolated_mask: self.isolated_mask.*,
-            unescaped_addr_mask: self.unescaped_addr_mask.*,
+            isolated: self.isolated.copy(),
+            escaped: self.escaped.copy(),
         }
     }
 
     ^attrs.compilation.inline_always
     fn set_isolated(*self, local: LocalIdx, isolated: bool) {
-        let ord = local.raw_u32();
-        return while ord >= 64u32;
-        let bit = 1u64.wrapping_shl(ord);
-        if isolated {
-            self.isolated_mask.* = builtin.math.bit_or(self.isolated_mask.*, bit);
-        } else {
-            self.isolated_mask.* = builtin.math.bit_and(self.isolated_mask.*, u64.MAX - bit);
-        }
+        self.isolated.set(local.raw_u32(), isolated);
     }
 
     ^attrs.compilation.inline_always
     fn clear_isolated_place(*self, p: Place) {
-        return while p.root != .stack or p.ordinal >= 64u32;
-        let bit = 1u64.wrapping_shl(p.ordinal);
-        self.isolated_mask.* = builtin.math.bit_and(self.isolated_mask.*, u64.MAX - bit);
-    }
-
-    ^attrs.compilation.inline_always
-    fn set_unescaped_addr(*self, local: LocalIdx, unescaped: bool) {
-        let ord = local.raw_u32();
-        return while ord >= 64u32;
-        let bit = 1u64.wrapping_shl(ord);
-        if unescaped {
-            self.unescaped_addr_mask.* = builtin.math.bit_or(self.unescaped_addr_mask.*, bit);
-        } else {
-            self.unescaped_addr_mask.* = builtin.math.bit_and(self.unescaped_addr_mask.*, u64.MAX - bit);
+        if p.root == .stack {
+            self.isolated.set(p.ordinal, false);
         }
     }
 
     ^attrs.compilation.inline_always
+    fn set_unescaped_addr(*self, local: LocalIdx, unescaped: bool) {
+        self.escaped.set(local.raw_u32(), not unescaped);
+    }
+
+    ^attrs.compilation.inline_always
     fn clear_unescaped_addr(*self, p: Place) {
-        return while p.root != .stack or p.ordinal >= 64u32;
-        let bit = 1u64.wrapping_shl(p.ordinal);
-        self.unescaped_addr_mask.* = builtin.math.bit_and(self.unescaped_addr_mask.*, u64.MAX - bit);
+        if p.root == .stack {
+            self.escaped.set(p.ordinal, true);
+        }
     }
 
     ^attrs.compilation.inline_always
     fn is_isolated_local(*self, local: LocalIdx) -> bool {
-        let ord = local.raw_u32();
-        return false while ord >= 64u32;
-        builtin.math.bit_and(self.isolated_mask.*, 1u64.wrapping_shl(ord)) != 0u64
+        self.isolated.has(local.raw_u32())
     }
 
     ^attrs.compilation.inline_always
     fn is_isolated_indirect(*self, p: Place) -> bool {
-        return false while p.root != .stack or p.indirect == 0u32 or p.ordinal >= 64u32;
-        builtin.math.bit_and(self.isolated_mask.*, 1u64.wrapping_shl(p.ordinal)) != 0u64
+        p.root == .stack and p.indirect != 0u32 and self.isolated.has(p.ordinal)
     }
 
-    fn is_isolated_direct(*self, p: Place) -> bool {
-        return false while p.root != .stack or p.indirect != 0u32 or p.ordinal >= 64u32;
-        return false while builtin.math.bit_and(self.unescaped_addr_mask.*, 1u64.wrapping_shl(p.ordinal))
-            == 0u64;
+    fn is_isolated_direct(*self, p: Place, .carried: bool = false) -> bool {
+        return false while p.root != .stack or p.indirect != 0u32 or self.escaped.has(p.ordinal);
+        -- An incoming pointer belongs to the value's reach, not to the
+        -- address of the descriptor itself. The latter is private until
+        -- it escapes, including when the descriptor stores other views.
+        if carried {
+            let slot? = LocalIdx.new(p.ordinal) else { return false; }
+            return false while self.has_origin(.local(slot));
+        }
         for i in 0usize..self.edges.len() {
             let link = self.edges[i].*;
             continue while link.place.root != .stack or link.place.ordinal != p.ordinal;
@@ -1194,16 +1391,10 @@ impl DependencyGraph {
     }
 
     fn join(*self, incoming: *Self, .scratch: ?*JoinScratch = null) -> bool {
-        let next_isolated = builtin.math.bit_and(self.isolated_mask.*, incoming.isolated_mask.*);
-        let next_unescaped =
-            builtin.math.bit_and(self.unescaped_addr_mask.*, incoming.unescaped_addr_mask.*);
-        var changed =
-            (self.entry_preserved.* and not incoming.entry_preserved.*)
-                or next_isolated != self.isolated_mask.*
-                or next_unescaped != self.unescaped_addr_mask.*;
+        var changed = self.entry_preserved.* and not incoming.entry_preserved.*;
         self.entry_preserved.* = self.entry_preserved.* and incoming.entry_preserved.*;
-        self.isolated_mask.* = next_isolated;
-        self.unescaped_addr_mask.* = next_unescaped;
+        changed = self.isolated.intersect(incoming.isolated) or changed;
+        changed = self.escaped.include(incoming.escaped) or changed;
         let n = incoming.edges.len();
         if n < 12usize {
             for i in 0usize..n {
@@ -1357,8 +1548,10 @@ impl DependencyGraph {
             let edge = self.edges.get(i).unwrap();
             continue while edge.place != place;
             if whole_element {
-                return false while not edge.transported_element or not edge.whole_element
-                    or edge.layout_owner.is_some() or edge.repacked;
+                return false while not edge.transported_element
+                    or not edge.whole_element
+                    or edge.layout_owner.is_some()
+                    or edge.repacked;
             } else {
                 return false while not edge.projected_result;
             }
@@ -1408,11 +1601,18 @@ impl DependencyGraph {
             link.validate(id)!;
             var p = link.place;
 
-            -- Projecting a field address always descends into storage.
-            -- Extracting a value from a repacked record instead retains
-            -- every possible source. Appending the new field ordinal to
-            -- those sources invents subobjects on every loop iteration.
-            if not (value_field and link.repacked) {
+            -- A freshly built record records the supplying field on each
+            -- edge. Filter only a known sibling on a value extraction.
+            -- Conflicting selectors, indirect stores and nested repacking
+            -- have no unique field and must retain all possible sources.
+            -- Address projections still descend into the original storage.
+            if value_field and link.repacked {
+                if project is idx? do {
+                    if link.record_field is field? do {
+                        continue while field != u32.MAX and field != idx;
+                    }
+                }
+            } else {
                 if project is idx? do {
                     p = p.project(idx, id)! {
                         .MemoryBudgetExceeded(_) => p,
@@ -1433,8 +1633,12 @@ impl DependencyGraph {
                 region = link.place;
             }
             let fresh = layout or (source matches .payload(_));
-            let preserves_record = (preserve or forward_record) and not fresh and not indirect_store
-                and component.is_none() and project.is_none();
+            let preserves_record =
+                (preserve or forward_record)
+                    and not fresh
+                    and not indirect_store
+                    and component.is_none()
+                    and project.is_none();
             self
                 .depend(
                     target,
@@ -1449,8 +1653,11 @@ impl DependencyGraph {
                         and (component.is_none() or (sum_payload and component.unwrap().depth == 2u32)),
                     .structural = preserve and link.structural,
                     .repacked = pack or (link.repacked and (project.is_none() or value_field)),
-                    .packed_address = not fresh and not indirect_store and component.is_none()
-                        and project.is_none() and link.layout_owner.is_none()
+                    .packed_address = not fresh
+                        and not indirect_store
+                        and component.is_none()
+                        and project.is_none()
+                        and link.layout_owner.is_none()
                         and ((pack and whole_address == p) or (preserves_record and link.packed_address)),
                     .record_field = if pack {
                         if record_field.is_some() and link.repacked { u32.MAX } else { record_field }
@@ -1624,12 +1831,25 @@ impl DependencyGraph {
                     and not link.structural
                     and link.place.covers(p)
                     and link.place.depth < p.depth
-                    and alias_domain.slot_is_direct_pointer_to_place(fc, body, link.slot, link.place, p, .scope = scope);
+                    and alias_domain
+                        .slot_is_direct_pointer_to_place(
+                            fc,
+                            body,
+                            link.slot,
+                            link.place,
+                            p,
+                            .scope = scope,
+                        );
             continue while not layout_only
-                and (link.structural or ptr_slot
-                    or (link.packed_address and link.repacked and not link.indirect_storage
-                        and link.place.depth == 0u32 and p.indirect == 0u32
-                        and p.projection.is_none() and not p.carried))
+                and (link.structural
+                    or ptr_slot
+                    or (link.packed_address
+                        and link.repacked
+                        and not link.indirect_storage
+                        and link.place.depth == 0u32
+                        and p.indirect == 0u32
+                        and p.projection.is_none()
+                        and not p.carried))
                 and link.place.covers(p)
                 and link.place.depth < p.depth;
             if not p.overlaps(link.place) and not indirect_dual {
@@ -1663,7 +1883,8 @@ impl DependencyGraph {
                     if body is ir? do {
                         continue while alias_domain.param_is_open_by_value(unit, ir, p, .scope = scope)
                             or alias_domain.param_is_open_by_value(unit, ir, link.place, .scope = scope);
-                        continue while not proof.aliases
+                        continue while not proof
+                            .aliases
                             .check(
                                 unit,
                                 ir,
@@ -1674,14 +1895,29 @@ impl DependencyGraph {
                                 .alloc_only = alloc_only,
                                 .scope = scope,
                             );
-                        if link.structural and link.capture_entry and link.place.root == .env_param
-                            and link.place.depth == 0u32 and p.indirect != 0u32
+                        if
+                            link.structural
+                                and link.capture_entry
+                                and link.place.root == .env_param
+                                and link.place.depth == 0u32
+                                and p.indirect != 0u32
                         {
-                            if proof.capture_origins.get(link.place.ordinal.as(usize)).unwrap_or(null) is origin? do {
-                                continue while alias_domain.typed_buffer_disjoint_from_direct_local_ordered(
-                                    unit, ir, p, origin,
-                                    .scope = scope, .drop_trait = proof.drop_trait.*, .whole_stack = true,
-                                );
+                            if
+                                proof
+                                    .capture_origins
+                                    .get(link.place.ordinal.as(usize))
+                                    .unwrap_or(null) is origin? do
+                            {
+                                continue while alias_domain
+                                    .typed_buffer_disjoint_from_direct_local_ordered(
+                                        unit,
+                                        ir,
+                                        p,
+                                        origin,
+                                        .scope = scope,
+                                        .drop_trait = proof.drop_trait.*,
+                                        .whole_stack = true,
+                                    );
                             }
                         }
                     }
@@ -1741,13 +1977,14 @@ impl DependencyGraph {
 
                     -- A callee connects an origin to the destination, but
                     -- gives no correspondence between their field numbers.
-                    self.depend(
-                        .local(slot),
-                        fact.place,
-                        .repacked = true,
-                        .indirect_storage = fact.target.indirect != 0u32,
-                        .created = at,
-                    );
+                    self
+                        .depend(
+                            .local(slot),
+                            fact.place,
+                            .repacked = true,
+                            .indirect_storage = fact.target.indirect != 0u32,
+                            .created = at,
+                        );
                 }
             },
             _ => {},
@@ -2017,7 +2254,6 @@ test indexed_join_agrees_with_ordered_insertion {
     }
 }
 
-
 test slot_chains_follow_order_through_growth_projection_and_swap_removal {
     var graph = DependencyGraph {}
     let site = ExprId.new(12u32).unwrap();
@@ -2176,6 +2412,51 @@ test packed_addresses_keep_only_whole_pointer_evidence {
     std.panic.assert(flow.origins(saved, site) matches error VerifyErr.UseAfterKill(_));
 }
 
+test record_value_field_extraction_filters_only_known_siblings {
+    let site = ExprId.new(9u32).unwrap();
+    let input = Slot.register(ExprId.new(1u32).unwrap());
+    let value = Slot.register(ExprId.new(2u32).unwrap());
+    let stored = Slot.local(LocalIdx.new(3u32).unwrap());
+    let read = Slot.register(ExprId.new(4u32).unwrap());
+    let field = Slot.register(ExprId.new(5u32).unwrap());
+    let sibling = Slot.register(ExprId.new(6u32).unwrap());
+    let source = Place { root: .param, ordinal: 1u32 }
+    var g = DependencyGraph {}
+    g.depend(input, source);
+    g.transfer(input, value, site, .pack = true, .record_field = 1u32).unwrap();
+    g.transfer(value, stored, site, .preserve = true).unwrap();
+    g.transfer(stored, read, site, .preserve = true).unwrap();
+    g.transfer(read, field, site, .project = 1u32, .value_field = true).unwrap();
+    g.transfer(read, sibling, site, .project = 2u32, .value_field = true).unwrap();
+    std.panic.assert_eq(g.origins(field, site).unwrap().get(0usize).unwrap(), source);
+    std.panic.assert(not g.has_origin(sibling));
+
+    -- If another path puts the same origin into a different field, its
+    -- correspondence is lost. Every value extraction must keep it.
+    var other = DependencyGraph {}
+    other.depend(input, source);
+    other.transfer(input, stored, site, .pack = true, .record_field = 2u32).unwrap();
+    var joined = g.copy();
+    std.panic.assert(joined.join(other.ref));
+    joined.transfer(stored, sibling, site, .project = 2u32, .value_field = true).unwrap();
+    std.panic.assert_eq(joined.origins(sibling, site).unwrap().get(0usize).unwrap(), source);
+
+    -- An indirect update can introduce another dependency in any field.
+    var changed = g.copy();
+    let pointer = Slot.register(ExprId.new(7u32).unwrap());
+    let updated = Place { root: .param, ordinal: 2u32 }
+    changed.depend(pointer, updated);
+    changed.transfer(pointer, stored, site, .indirect_store = true).unwrap();
+    changed.transfer(stored, sibling, site, .project = 2u32, .value_field = true).unwrap();
+    std.panic.assert_eq(changed.origins(sibling, site).unwrap().len(), 1usize);
+
+    -- Repacking an aggregate must not reuse its inner field number.
+    let nested = Slot.register(ExprId.new(8u32).unwrap());
+    g.transfer(value, nested, site, .pack = true, .record_field = 2u32).unwrap();
+    g.transfer(nested, sibling, site, .project = 2u32, .value_field = true).unwrap();
+    std.panic.assert_eq(g.origins(sibling, site).unwrap().get(0usize).unwrap(), source);
+}
+
 test record_selectors_survive_merges_without_inventing_field_indices {
     let site = ExprId.new(10u32).unwrap();
     let input = Slot.register(ExprId.new(1u32).unwrap());
@@ -2193,4 +2474,51 @@ test record_selectors_survive_merges_without_inventing_field_indices {
     std.panic.assert(first.join(second.ref));
     std.panic.assert(not first.join(second.ref));
     std.panic.assert(first.record_selector(result, source) == u32.MAX);
+}
+
+test direct_stack_isolation_distinguishes_address_and_borrowed_contents {
+    var graph = DependencyGraph {}
+    let local = LocalIdx.new(0u32).unwrap();
+    let direct = Place { root: .stack, ordinal: local.raw_u32() }
+    let param = Place { root: .param, ordinal: 1u32 }
+    graph.depend(.local(local), param);
+    std.panic.assert(graph.is_isolated_direct(direct));
+    std.panic.assert(not graph.is_isolated_direct(direct, .carried = true));
+    graph.depend(.local(LocalIdx.new(1u32).unwrap()), direct);
+    std.panic.assert(not graph.is_isolated_direct(direct));
+}
+
+test local_bits_intersect_isolation_and_preserve_address_escape_across_words {
+    var graph = DependencyGraph {}
+    let low = LocalIdx.new(0u32).unwrap();
+    let boundary = LocalIdx.new(64u32).unwrap();
+    let high = LocalIdx.new(191u32).unwrap();
+    graph.set_isolated(low, true);
+    graph.set_isolated(boundary, true);
+    graph.set_isolated(high, true);
+    let ptr = Place { root: .stack, ordinal: 191u32, depth: 1u32, indirect: 1u32 }
+    let slot = Place { root: .stack, ordinal: 64u32 }
+    std.panic.assert(graph.is_isolated_indirect(ptr));
+    std.panic.assert(graph.is_isolated_direct(slot));
+
+    var path = graph.copy();
+    path.clear_isolated_place(ptr);
+    path.clear_unescaped_addr(slot);
+    std.panic.assert(graph.is_isolated_indirect(ptr));
+    std.panic.assert(graph.is_isolated_direct(slot));
+    std.panic.assert(graph.join(path.ref));
+    std.panic.assert(not graph.join(path.ref));
+    std.panic.assert(not graph.is_isolated_local(high));
+    std.panic.assert(graph.is_isolated_local(boundary));
+    std.panic.assert(not graph.is_isolated_direct(slot));
+    std.panic.assert(graph.is_isolated_local(low));
+
+    var short_path = DependencyGraph {}
+    short_path.set_isolated(low, true);
+    std.panic.assert(graph.join(short_path.ref));
+    std.panic.assert(not graph.is_isolated_local(boundary));
+    std.panic.assert(not graph.is_isolated_direct(slot));
+    std.panic.assert(graph.is_isolated_local(low));
+    graph.set_unescaped_addr(boundary, true);
+    std.panic.assert(graph.is_isolated_direct(slot));
 }

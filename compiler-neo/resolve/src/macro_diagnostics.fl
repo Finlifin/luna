@@ -151,8 +151,7 @@ fn forward(diag: CompilerDiag, trace: Slice<ExpansionRecord>) -> #emit_diag void
         let stage = stage_for_code(mapped.code);
         if stage == "lex" or stage == "parse" {
             mapped.code = diag_codes.E3016;
-            deliver_alloc<
-                DefaultAllocator.default>(
+            deliver_alloc<DefaultAllocator.default>(
                 mapped.try_add_help("Expand to valid syntax for this position in the caller."),
             );
         }
@@ -175,8 +174,7 @@ fn failure(
         label(diag.ref, definition, "macro defined here");
 
         if err == MacroErr.InvalidMacroArgument {
-            deliver_alloc<
-                DefaultAllocator.default>(
+            deliver_alloc<DefaultAllocator.default>(
                 diag
                     .try_add_note(
                         "The arguments are captured at this call and substituted into the macro body.",
@@ -188,8 +186,7 @@ fn failure(
     if suggestion is (site, spelling)? do {
         let hint = std.fmt.format("did you mean `{}`?", spelling);
         deliver_alloc<DefaultAllocator.default>(diag.try_add_help(hint.as_str()));
-        deliver_alloc<
-            DefaultAllocator.default>(
+        deliver_alloc<DefaultAllocator.default>(
             diag.try_add_suggestion(site, spelling, hint.as_str(), .applicability = "maybe-incorrect"),
         );
     }

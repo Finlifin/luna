@@ -85,7 +85,9 @@ fn same_head(a: *FileHir, x: HirNodeId, b: *FileHir, y: HirNodeId, depth: u32) -
                 let my? = b.expr_raw_data(ey) else { return false; }
                 return mx == my;
             }
-            return false while u.name != v.name or u.token != v.token or u.children.len() != v.children.len();
+            return false while u.name != v.name
+                or u.token != v.token
+                or u.children.len() != v.children.len();
             if u.children.len() == 0u32 {
                 let leaf = kx match {
                     .lit or .symbol or .null_val or .unit_val or .ty_self or .wildcard => true,
@@ -289,7 +291,9 @@ impl Replay {
         var remaining = budget;
         var n = 0usize;
         while count + n < files.len() {
-            files[count + n].try_compact()! { _ => {}, }
+            files[count + n].try_compact()! {
+                _ => {},
+            }
             let amount = files[count + n].storage_bytes() + Type.size_of(Saved);
             break while amount > remaining;
             remaining -= amount;
@@ -299,7 +303,10 @@ impl Replay {
         (files, budget - remaining)
     }
 
-    fn retain(*self, files: Vec<FileHir>, count: usize, budget: usize) -> Tuple<Vec<FileHir>, Vec<Saved>, usize> {
+    fn retain(*self, files: Vec<FileHir>, count: usize, budget: usize) -> Tuple<
+        Vec<FileHir>,
+        Vec<Saved>,
+        usize> {
         return (files, Vec<Saved>.new(), 0usize) while self.origins.len() + count != files.len();
         let (saved_files, size) = Self.compact(files, count, budget);
         var n = saved_files.len() - count;
@@ -317,15 +324,21 @@ fn expand(
     fc: *Fcu,
     files: Slice<FileHir>,
     diags: *Vec<CompilerDiag>,
-    .structural_markers: Vec<DeclId> = Vec<DeclId>.new(),
+    .structural_markers: Slice<DeclId> = Slice<DeclId>.empty(),
     .only_file: ?source_map.FileId = null,
     .first_application_file: usize = 0usize,
     .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr Vec<FileHir> {
-    let (files_out, _) = expand_cached(
-        fc, files, diags, .structural_markers = structural_markers, .only_file = only_file,
-        .first_application_file = first_application_file, .cancel = cancel,
-    )!;
+    let (files_out, _) =
+        expand_cached(
+            fc,
+            files,
+            diags,
+            .structural_markers = structural_markers,
+            .only_file = only_file,
+            .first_application_file = first_application_file,
+            .cancel = cancel,
+        )!;
     files_out
 }
 
@@ -333,13 +346,15 @@ fn expand_cached(
     fc: *Fcu,
     files: Slice<FileHir>,
     diags: *Vec<CompilerDiag>,
-    .structural_markers: Vec<DeclId> = Vec<DeclId>.new(),
+    .structural_markers: Slice<DeclId> = Slice<DeclId>.empty(),
     .only_file: ?source_map.FileId = null,
     .first_application_file: usize = 0usize,
     .saved: ?Vec<Saved> = null,
     .unchanged: ?Slice<bool> = null,
     .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr Tuple<Vec<FileHir>, Replay> {
+    var markers = Vec<DeclId>.new();
+    markers.extend_from_slice(structural_markers);
     var prior = saved.unwrap_or(Vec<Saved>.new());
     var replay = Replay {}
     var strategies = Vec<Strategy>.new();
@@ -445,7 +460,7 @@ fn expand_cached(
                     continue;
                 }
 
-                if not explicit and is_structural_marker(fc, files, structural_markers.as_slice(), file, head) {
+                if not explicit and is_structural_marker(fc, files, markers.as_slice(), file, head) {
                     if unchanged is source_hits? do {
                         let key = Origin {
                             site: i,
@@ -518,22 +533,21 @@ test symbol_and_type_parameterized_trait_head_derivation_selection {
     drv.set_overlay(req.path, named_and_prim).unwrap();
     std.panic.assert_eq(drv.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
 
-    let invalid_cases =
-        [
-            "trait Format where fmt: Symbol { fn tag(self) -> u32; } "
-            "const choose = { __flurry_derivation_default: true } "
-            "^choose derive fn json_fmt for Format<.json> { fn tag(self) -> u32 { 1u32 } } "
-            "struct Payload {} derive Format<.xml> for Payload;",
-            "trait Format where fmt: Symbol { fn tag(self) -> u32; } "
-            "derive fn json_fmt for Format<.json> { fn tag(self) -> u32 { 1u32 } } "
-            "struct Payload {} derive Format<.yaml>.use(json_fmt) for Payload;",
-            "trait Format where fmt: Symbol { fn tag(self) -> u32; } "
-            "derive fn json_fmt for Format<.json> { fn tag(self) -> u32 { 1u32 } } "
-            "struct Payload {} derive Format<.json>.use(json_fmt()) for Payload;",
-            "trait Convert where T: Type { fn into_val(self) -> T; } "
-            "derive fn to_u32 for Convert<u32> { fn into_val(self) -> u32 { 7u32 } } "
-            "struct Payload {} derive Convert<u64>.use(to_u32) for Payload;",
-        ];
+    let invalid_cases = [
+        "trait Format where fmt: Symbol { fn tag(self) -> u32; } "
+        "const choose = { __flurry_derivation_default: true } "
+        "^choose derive fn json_fmt for Format<.json> { fn tag(self) -> u32 { 1u32 } } "
+        "struct Payload {} derive Format<.xml> for Payload;",
+        "trait Format where fmt: Symbol { fn tag(self) -> u32; } "
+        "derive fn json_fmt for Format<.json> { fn tag(self) -> u32 { 1u32 } } "
+        "struct Payload {} derive Format<.yaml>.use(json_fmt) for Payload;",
+        "trait Format where fmt: Symbol { fn tag(self) -> u32; } "
+        "derive fn json_fmt for Format<.json> { fn tag(self) -> u32 { 1u32 } } "
+        "struct Payload {} derive Format<.json>.use(json_fmt()) for Payload;",
+        "trait Convert where T: Type { fn into_val(self) -> T; } "
+        "derive fn to_u32 for Convert<u32> { fn into_val(self) -> u32 { 7u32 } } "
+        "struct Payload {} derive Convert<u64>.use(to_u32) for Payload;",
+    ];
     for i in 0usize..invalid_cases.len() {
         drv.set_overlay(req.path, invalid_cases[i].*).unwrap();
         let bad = drv.execute_semantic(.check_cmd, req).unwrap();
@@ -586,27 +600,26 @@ test parameterized_derive_strategies_bind_explicit_named_positional_and_default_
     drv.set_overlay(req.path, valid_default_param).unwrap();
     std.panic.assert_eq(drv.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
 
-    let invalid_cases =
-        [
-            "trait Format { fn v(*self) -> usize; } "
-            "derive fn cfg(.step: usize = 2usize) for Format { fn v(*self) -> usize { step } } "
-            "struct S {} derive Format.use(cfg(.bogus = 1usize)) for S;",
-            "trait Format { fn v(*self) -> usize; } "
-            "derive fn cfg(.step: usize = 2usize) for Format { fn v(*self) -> usize { step } } "
-            "struct S {} derive Format.use(cfg(.step = 1usize, .step = 2usize)) for S;",
-            "trait Format { fn v(*self) -> usize; } "
-            "derive fn req(step: usize) for Format { fn v(*self) -> usize { step } } "
-            "struct S {} derive Format.use(req()) for S;",
-            "trait Format { fn v(*self) -> usize; } "
-            "derive fn req(step: usize) for Format { fn v(*self) -> usize { step } } "
-            "struct S {} derive Format.use(req) for S;",
-            "trait Format { fn v(*self) -> usize; } "
-            "derive fn cfg(base: usize = 1usize, .strict: bool = false) for Format { fn v(*self) -> usize { base } } "
-            "struct S {} derive Format.use(cfg(1usize, true)) for S;",
-            "trait Format { fn v(*self) -> usize; } "
-            "derive fn cfg(base: usize = 1usize, .strict: bool = false) for Format { fn v(*self) -> usize { base } } "
-            "struct S {} derive Format.use(cfg(.strict = true, 1usize)) for S;",
-        ];
+    let invalid_cases = [
+        "trait Format { fn v(*self) -> usize; } "
+        "derive fn cfg(.step: usize = 2usize) for Format { fn v(*self) -> usize { step } } "
+        "struct S {} derive Format.use(cfg(.bogus = 1usize)) for S;",
+        "trait Format { fn v(*self) -> usize; } "
+        "derive fn cfg(.step: usize = 2usize) for Format { fn v(*self) -> usize { step } } "
+        "struct S {} derive Format.use(cfg(.step = 1usize, .step = 2usize)) for S;",
+        "trait Format { fn v(*self) -> usize; } "
+        "derive fn req(step: usize) for Format { fn v(*self) -> usize { step } } "
+        "struct S {} derive Format.use(req()) for S;",
+        "trait Format { fn v(*self) -> usize; } "
+        "derive fn req(step: usize) for Format { fn v(*self) -> usize { step } } "
+        "struct S {} derive Format.use(req) for S;",
+        "trait Format { fn v(*self) -> usize; } "
+        "derive fn cfg(base: usize = 1usize, .strict: bool = false) for Format { fn v(*self) -> usize { base } } "
+        "struct S {} derive Format.use(cfg(1usize, true)) for S;",
+        "trait Format { fn v(*self) -> usize; } "
+        "derive fn cfg(base: usize = 1usize, .strict: bool = false) for Format { fn v(*self) -> usize { base } } "
+        "struct S {} derive Format.use(cfg(.strict = true, 1usize)) for S;",
+    ];
     for i in 0usize..invalid_cases.len() {
         drv.set_overlay(req.path, invalid_cases[i].*).unwrap();
         let bad = drv.execute_semantic(.check_cmd, req).unwrap();
@@ -662,12 +675,10 @@ test structural_marker_derivation_expands_send_sync_and_rejects_spoofed_or_expli
     }
 
     -- 1. Canonical marker list expands `Send` and `Sync` into safe `impl_trait_def`s with `flags == 1u16` guards.
-    var markers = Vec<DeclId>.new();
-    markers.push(send_decl.unwrap());
-    markers.push(sync_decl.unwrap());
+    let markers = [send_decl.unwrap(), sync_decl.unwrap()];
     var problems = Vec<CompilerDiag>.new();
     var generated =
-        expand(fc.ref, files.as_slice(), problems.ref, .structural_markers = markers).unwrap();
+        expand(fc.ref, files.as_slice(), problems.ref, .structural_markers = markers.as_slice()).unwrap();
     std.panic.assert(problems.is_empty());
     std.panic.assert_eq(generated.len(), 2usize);
     for i in 0usize..generated.len() {
@@ -691,11 +702,10 @@ test structural_marker_derivation_expands_send_sync_and_rejects_spoofed_or_expli
     }
 
     -- 2. When canonical markers are supplied, non-listed `unsafe trait Send {}` is rejected (no spoofing).
-    var only_fake = Vec<DeclId>.new();
-    only_fake.push(fake_decl.unwrap());
+    let only_fake = [fake_decl.unwrap()];
     var spoof_problems = Vec<CompilerDiag>.new();
     let spoof_gen =
-        expand(fc.ref, files.as_slice(), spoof_problems.ref, .structural_markers = only_fake)
+        expand(fc.ref, files.as_slice(), spoof_problems.ref, .structural_markers = only_fake.as_slice())
             .unwrap();
     std.panic.assert(spoof_gen.is_empty());
     std.panic.assert_eq(spoof_problems.len(), 2usize);

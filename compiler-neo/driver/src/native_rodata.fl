@@ -2,8 +2,6 @@
 use luna_base.{DeclId, Digest128, DiskHandle, SymId, TargetSpec}
 use luna_fcu.Fcu;
 use luna_flow_ir.native_rodata.RodataTable;
-use requests.DriverErr;
-use std.prelude.*;
 use luna_hydrate.{compute_canonical_section_hash, make_compact_reloc}
 use luna_iir.{CodegenInfo, EnvAbiKind, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey, RawIirOp}
 use luna_pipeline.{
@@ -28,6 +26,8 @@ use luna_pipeline.{
     SectionToc,
     SymbolVisibility,
 }
+use requests.DriverErr;
+use std.prelude.*;
 
 fn is_all_zero_bytes(bytes: Slice<u8>) -> bool {
     for i in 0usize..bytes.len() {
@@ -40,7 +40,7 @@ fn align_bytes_log2(align_bytes: u32) -> u8 {
     let a = align_bytes.max(1u32);
     var p = 0u8;
     var v = 1u32;
-    while v < a and p < 12u8 {
+    while v < a and p < 31u8 {
         v = v * 2u32;
         p += 1u8;
     }
@@ -51,6 +51,7 @@ fn emit_products(
     table: *RodataTable,
     fc: *Fcu,
     domain: DomainId,
+    build: Digest128,
     .target: TargetSpec = TargetSpec.host_x86_64_linux(),
 ) -> !DriverErr Vec<CguProduct>
 where
@@ -165,7 +166,14 @@ where
             domain: domain,
             role: EntryRole.data_blob,
             kind: AtomKind.data_unit,
-            augment_hash: Digest128.ZERO,
+            augment_hash: luna_pipeline
+                .AtomBuild
+                .bind(
+                    build,
+                    Digest128.ZERO,
+                    Digest128.from_blake3_256(icf_digest.bytes),
+                    fc.strings.get(sym).unwrap_or("__flurry_data"),
+                ),
             physical: PhysicalCodegenKey {
                 decl: data_decl,
                 erased_abi_args: Digest128.ZERO,
@@ -188,8 +196,7 @@ where
             canonical_content_hash: icf_digest,
         }
 
-        var header =
-            CguProductHeader.new(key, HydrateGroupId.primary, ProductPayloadKind.native_sections);
+        var header = CguProductHeader.new(key, HydrateGroupId.primary, ProductPayloadKind.native_sections);
         var wire = header.wire;
         wire.region1_offset = FLPROD_PAGE_ALIGN;
         wire.region1_bytes = if all_zero { 0u64 } else { byte_len.as(u64) }

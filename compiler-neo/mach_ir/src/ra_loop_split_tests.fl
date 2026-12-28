@@ -64,8 +64,7 @@ test loop_boundary_split_keeps_hot_loop_params_in_registers {
                     MachOperand.def_reg(tmp, .gpr64),
                     MachOperand.use_reg(acc, .gpr64),
                     MachOperand.use_reg(idx, .gpr64),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             )
             .unwrap();
     let h1 =
@@ -76,8 +75,7 @@ test loop_boundary_split_keeps_hot_loop_params_in_registers {
                     MachOperand.def_reg(next_acc, .gpr64),
                     MachOperand.use_reg(acc, .gpr64),
                     MachOperand.use_reg(tmp, .gpr64),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             )
             .unwrap();
     let h2 =
@@ -88,8 +86,7 @@ test loop_boundary_split_keeps_hot_loop_params_in_registers {
                     MachOperand.def_reg(next_idx, .gpr64),
                     MachOperand.use_reg(idx, .gpr64),
                     MachOperand.use_reg(tmp, .gpr64),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             )
             .unwrap();
     let h_br = f.push_inst(98u16, [MachOperand.branch_target(header)].as_slice(), .flags = term).unwrap();
@@ -105,8 +102,7 @@ test loop_boundary_split_keeps_hot_loop_params_in_registers {
                     MachOperand.use_reg(outer0, .gpr64),
                     MachOperand.use_reg(outer1, .gpr64),
                     MachOperand.use_reg(next_acc, .gpr64),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             )
             .unwrap();
     let x_ret =
@@ -193,8 +189,7 @@ test fixed_reg_conflict_rematerializes_instead_of_spilling {
                     MachOperand.def_reg(out, .gpr64),
                     MachOperand.use_reg(fixed_v, .gpr64),
                     MachOperand.use_reg(c, .gpr64),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             )
             .unwrap();
     f
@@ -259,8 +254,7 @@ test weighted_remat_evicts_cold_before_hot_loop_remat {
                     MachOperand.def_reg(exit_v, .gpr64),
                     MachOperand.use_reg(cold_c, .gpr64),
                     MachOperand.use_reg(loop_v, .gpr64),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             )
             .unwrap();
 
@@ -326,8 +320,7 @@ test tiered_hybrid_fast_path_verify_gate_and_sparse_liveness {
                         MachOperand.def_reg(c, .gpr64),
                         MachOperand.use_reg(a, .gpr64),
                         MachOperand.use_reg(b, .gpr64),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                 )
                 .unwrap();
         f
@@ -404,8 +397,7 @@ test tiered_hybrid_fast_path_verify_gate_and_sparse_liveness {
                                 MachOperand.def_reg(cur, .gpr64),
                                 MachOperand.use_reg(prev, .gpr64),
                                 MachOperand.use_reg(root, .gpr64),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                         )
                         .unwrap(),
                 );
@@ -516,7 +508,7 @@ test vec256_spill_edit_forwarding_eliminates_stack_reload {
                 reg_class: RegClass.vec256,
             },
         );
-    let _ = elide_redundant_post_ra_moves(f.ref);
+    let _ = elide_redundant_post_ra_moves(f.ref, RegTargetConfig.x86_64_sysv());
 
     -- The dead spill store is retired and the reload becomes a direct `ymm0 -> ymm1` reg move!
     std.panic.assert_eq(f.edits.len(), 1usize);
@@ -564,8 +556,7 @@ test loop_split_forbids_escaping_def_from_reusing_split_preg {
                     MachOperand.def_reg(tmp1, .gpr64),
                     MachOperand.use_reg(acc, .gpr64),
                     MachOperand.use_reg(tmp0, .gpr64),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             )
             .unwrap();
     let h2 =
@@ -576,8 +567,7 @@ test loop_split_forbids_escaping_def_from_reusing_split_preg {
                     MachOperand.def_reg(esc0, .gpr64),
                     MachOperand.use_reg(tmp0, .gpr64),
                     MachOperand.use_reg(tmp1, .gpr64),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             )
             .unwrap();
     let h3 =
@@ -588,8 +578,7 @@ test loop_split_forbids_escaping_def_from_reusing_split_preg {
                     MachOperand.def_reg(esc1, .gpr64),
                     MachOperand.use_reg(acc, .gpr64),
                     MachOperand.use_reg(esc0, .gpr64),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             )
             .unwrap();
     let h_br = f.push_inst(98u16, [MachOperand.branch_target(header)].as_slice(), .flags = term).unwrap();
@@ -605,8 +594,7 @@ test loop_split_forbids_escaping_def_from_reusing_split_preg {
                     MachOperand.use_reg(outer1, .gpr64),
                     MachOperand.use_reg(esc0, .gpr64),
                     MachOperand.use_reg(esc1, .gpr64),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             )
             .unwrap();
     let x_ret =

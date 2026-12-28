@@ -129,7 +129,7 @@ impl Cursor {
                                     "f"
                                 }
 
-                                std.fmt.format_into(out, "{}{}", prefix, n);
+                                out.push_str(std.fmt.format("{}{}", prefix, n).as_str());
                             },
                             98u8 => out.push_str("bool"),
                             118u8 => out.push_str("void"),
@@ -240,9 +240,9 @@ fn demangle(name: str, verbose: bool, format: OutputFormat) -> String {
         out.push_str(symbol.display.as_str());
 
         if verbose {
-            std.fmt.format_into(out.ref, " [{}", symbol.kind);
+            out.push_str(std.fmt.format(" [{}", symbol.kind).as_str());
             if not symbol.digest.is_empty() {
-                std.fmt.format_into(out.ref, ", {}", symbol.digest.as_str());
+                out.push_str(std.fmt.format(", {}", symbol.digest.as_str()).as_str());
             }
 
             out.push_str("]");

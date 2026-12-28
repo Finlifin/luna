@@ -15,8 +15,12 @@ struct Token {
 
 impl Token {
     fn active(*self) -> &self ?*Self {
-        if self.request is _? do { return self; }
-        if self.latest is _? do { return self; }
+        if self.request is _? do {
+            return self;
+        }
+        if self.latest is _? do {
+            return self;
+        }
         null
     }
 
@@ -65,7 +69,9 @@ test editor_cancelled_dependency_trace_keeps_the_previous_edges {
     let interrupted = Token { request: Arc<AtomicBool>.new(AtomicBool.new(true)) }
     var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let no_files = Slice<luna_elab.UnitInput>.empty();
-    std.panic.assert(revision.ref.trace(fc.ref, no_files, interrupted.ref) matches error DriverErr.Cancelled);
+    std
+        .panic
+        .assert(revision.ref.trace(fc.ref, no_files, interrupted.ref) matches error DriverErr.Cancelled);
     std.panic.assert_eq(revision.traced_files, 0usize);
     std.panic.assert_eq(revision.references[0usize].get(0usize).unwrap(), 1usize);
 }

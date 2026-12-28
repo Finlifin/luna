@@ -3,7 +3,7 @@ use runtime_abi.RuntimeTypes;
 use std.prelude.*;
 
 -- Keep the aligned frame and switch trampoline above usable stack space.
-const FRAME_RESERVE: u64 = 256u64;
+const FRAME_RESERVE: u64 = 320u64;
 const STACK_MARGIN: u64 = 512u64;
 const ALIGN_DOWN_16: u64 = 0xfffffffffffffff0u64;
 
@@ -12,6 +12,7 @@ fn build_flurry_cap_start(
     f: Function,
     fn_stack_acquire: Function,
     g_switch_frame_bytes: llvm_kit.Global,
+    amd: bool,
     fn_stack_release: Function,
     fill_bytes: Function,
     fn_ctx_seed: Function,
@@ -44,18 +45,52 @@ fn build_flurry_cap_start(
     let v_receipt = f.stack_slot(t.receipt)!.address();
     b_entry.store(unsafe { b_entry.indirect(v_receipt, t.receipt) }!, f.zero(t.receipt)!)!;
 
-    let args_base = [v_pool, v_need, v_capacity, v_receipt];
-    let v_base = b_entry.call(fn_stack_acquire, args_base.as_slice())!;
-    let v_null = b_entry.compare(.eq, v_base, f.zero(t.ptr)!)!;
-    b_entry.cond_branch(v_null, bb_oom, bb_check)!;
+    -- A running entry reuses the initial switch frame. An x86 call
+    -- additionally pushes a return address below the output slot.
+    let v_frame =
+        b_entry.load(unsafe { b_entry.indirect(f.global_address(g_switch_frame_bytes)!, t.i64) }!)!;
+    let v_custom = b_entry.compare(.ne, v_pool, f.zero(t.ptr)!)!;
+    let v_call = f.constant_of(t.i64, if amd { 8u64 } else { 0u64 })!;
+    let v_running = b_entry.arithmetic(.add, v_need, v_call)!;
+    let v_short = b_entry.compare(.ult, v_running, v_frame)!;
+    let v_used = b_entry.select(v_short, v_frame, v_running)!;
+    let v_padded = b_entry.arithmetic(.add, v_bn, f.constant_of(t.i64, 15u64)!)!;
+    let v_output = b_entry.arithmetic(.bit_and, v_padded, f.constant_of(t.i64, ALIGN_DOWN_16)!)!;
+    let v_header = b_entry.arithmetic(.add, v_output, f.constant_of(t.i64, FRAME_RESERVE + STACK_MARGIN)!)!;
+    let v_total = b_entry.arithmetic(.add, v_header, v_used)!;
+    let overflow_a =
+        b_entry
+            .arithmetic(
+                .bit_or,
+                b_entry.compare(.ult, v_running, v_need)!,
+                b_entry.compare(.ult, v_padded, v_bn)!,
+            )!;
+    let overflow_b =
+        b_entry
+            .arithmetic(
+                .bit_or,
+                b_entry.compare(.ult, v_header, v_output)!,
+                b_entry.compare(.ult, v_total, v_header)!,
+            )!;
+    let bb_acquire = f.block();
+    b_entry.cond_branch(b_entry.arithmetic(.bit_or, overflow_a, overflow_b)!, bb_oom, bb_acquire)!;
+
+    -- Pool callbacks receive the execution budget. System mappings are
+    -- page aligned and must include the frame, margin and padded output.
+    let b_acquire = bb_acquire.builder();
+    let v_default = b_acquire.compare(.eq, v_need, f.constant_of(t.i64, 0u64)!)!;
+    let v_fits = b_acquire.compare(.ule, v_total, f.constant_of(t.i64, rt_stack.DEFAULT_BYTES)!)!;
+    let v_implicit = b_acquire.arithmetic(.bit_and, v_default, v_fits)!;
+    let v_request =
+        b_acquire.select(b_acquire.arithmetic(.bit_or, v_custom, v_implicit)!, v_need, v_total)!;
+    let args_base = [v_pool, v_request, v_capacity, v_receipt];
+    let v_base = b_acquire.call(fn_stack_acquire, args_base.as_slice())!;
+    let v_null = b_acquire.compare(.eq, v_base, f.zero(t.ptr)!)!;
+    b_acquire.cond_branch(v_null, bb_oom, bb_check)!;
 
     let b_check = bb_check.builder();
     let v_len = b_check.load(unsafe { b_check.indirect(v_capacity, t.i64) }!)!;
-    let v_frame =
-        b_check.load(unsafe { b_check.indirect(f.global_address(g_switch_frame_bytes)!, t.i64) }!)!;
-    let v_custom = b_check.compare(.ne, v_pool, f.zero(t.ptr)!)!;
-    let (v_bad, v_high) =
-        check_capacity(t, f, b_check.ref, v_len, v_need, v_frame, v_base, v_bn, v_custom, v_receipt)!;
+    let (v_bad, v_high) = check_capacity(t, f, b_check.ref, v_len, v_total, v_base, v_custom, v_receipt)!;
     b_check.cond_branch(v_bad, bb_release, bb_build)!;
 
     let b_release = bb_release.builder();
@@ -131,7 +166,12 @@ fn inherit_context(
     let inner = t.exec_ctx(b, addr)!;
     b.store(inner.active_cont()!, frame)!;
     b.store(inner.task_id()!, b.load(outer.task_id()!)!)!;
-    b.store(inner.evidence_head()!, b.load(outer.evidence_head()!)!)!;
+    -- Keep a stable link between this stack's lexical bindings and
+    -- the caller chain. A resumption only replaces the link's successor.
+    let inherited = t.cont_frame(b, frame)!.inherited()!.address();
+    b.store(t.evidence(b, inherited)!.next()!, b.load(outer.evidence_head()!)!)!;
+    b.store(inner.evidence_head()!, inherited)!;
+    b.store(inner.ancestor()!, b.load(outer.ancestor()!)!)!;
 }
 
 -- Validate both the mapping and the pool receipt before computing any
@@ -141,25 +181,19 @@ fn check_capacity(
     f: Function,
     b: *llvm_kit.Builder,
     v_len: llvm_kit.Value,
-    v_need: llvm_kit.Value,
-    v_frame: llvm_kit.Value,
+    v_total: llvm_kit.Value,
     v_base: llvm_kit.Value,
-    v_bn: llvm_kit.Value,
     v_custom: llvm_kit.Value,
     v_receipt: llvm_kit.Value,
 ) -> &(f, v_len, v_base) !LlvmErr Tuple<llvm_kit.Value, llvm_kit.Value> {
-    let v_small = b.compare(.ult, v_len, v_need)!;
-
-    let v_header = b.arithmetic(.add, v_frame, f.constant_of(t.i64, FRAME_RESERVE + STACK_MARGIN)!)!;
-    let v_minimum = b.compare(.ult, v_len, v_header)!;
-    let v_end = b.arithmetic(.sub, v_len, v_header)!;
-    let v_outside = b.compare(.ugt, v_bn, v_end)!;
     let v_low = b.cast(.ptrtoint, v_base, t.i64)!;
     let v_high = b.arithmetic(.add, v_low, v_len)!;
     let v_wraps = b.compare(.ult, v_high, v_low)!;
-    let v_bad_a = b.arithmetic(.bit_or, v_small, v_minimum)!;
-    let v_bad_b = b.arithmetic(.bit_or, v_outside, v_wraps)!;
-    let v_bad_c = b.arithmetic(.bit_or, v_bad_a, v_bad_b)!;
+    let v_gap = b.arithmetic(.bit_and, v_high, f.constant_of(t.i64, 15u64)!)!;
+    let v_short = b.compare(.ult, v_len, v_gap)!;
+    let v_usable = b.arithmetic(.sub, v_len, v_gap)!;
+    let v_small = b.compare(.ult, v_usable, v_total)!;
+    let v_bad_c = b.arithmetic(.bit_or, v_wraps, b.arithmetic(.bit_or, v_short, v_small)!)!;
     let v_top_slot = b.load(t.receipt_at(b, v_receipt)!.top()!)!;
     let v_wrong = b.compare(.ne, v_top_slot, v_high)!;
     let v_wrong_top = b.arithmetic(.bit_and, v_custom, v_wrong)!;

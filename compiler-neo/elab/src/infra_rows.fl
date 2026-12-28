@@ -103,9 +103,14 @@ impl:rows Binder {
                     let n = bound.value;
                     if n >= i32.MIN.as(i128) and n <= i32.MAX.as(i128) {
                         return self
-                            .fc.*
+                            .fc
+                            .*
                             .pool
-                            .alloc_term(RawTermTag.val_int, n.as(i32)'bitvec.as(u32), .local = self.pool_local.*);
+                            .alloc_term(
+                                RawTermTag.val_int,
+                                n.as(i32)'bitvec.as(u32),
+                                .local = self.pool_local.*,
+                            );
                     }
                     return literals.wide_integer(self.fc.*, n.unsigned_abs(), n < 0i128);
                 }
@@ -124,7 +129,9 @@ impl:rows Binder {
                             return error ElabErr.InvalidType while local.ty.core != TermId.ty_type;
                             let scope = self.alias_scope.*.ok_or(ElabErr.InvalidType)!;
                             scope.import_type(pool, unit, v)!
-                        } else { v.core }
+                        } else {
+                            v.core
+                        }
                         return pool.try_lift_under_binders(core, self.frames.*)! {
                             _ => return error ElabErr.BudgetExhausted,
                         }
@@ -241,6 +248,7 @@ impl:rows Binder {
         var types = Vec<TermId>.new();
         var decl = input.resolved(head);
         var receiver_type: ?TermId = null;
+        var projected: ?TermId = null;
         let call = hir.node(id).unwrap();
 
         if callee.element is .expr(e) do {
@@ -291,7 +299,7 @@ impl:rows Binder {
                                             .ok_or(ElabErr.InvalidType)!;
                                 }
 
-                                let projection = self.associated(subject, name, .spec_method = true)!;
+                                let projection = self.associated(subject, name, .lookup = .spec_view)!;
                                 decl = DeclId.new(fc.pool.extra_word(projection, 1usize).unwrap());
                                 types.push(subject);
 
@@ -325,15 +333,28 @@ impl:rows Binder {
                         }
                         return literals
                             .wide_integer(fc, result.as(u128), false) while result > i32.MAX.as(u64);
-                        return fc.pool.alloc_term(
-                            RawTermTag.val_int,
-                            result.as(u32),
-                            .local = self.pool_local.*,
-                        );
+                        return fc
+                            .pool
+                            .alloc_term(
+                                RawTermTag.val_int,
+                                result.as(u32),
+                                .local = self.pool_local.*,
+                            );
                     }
                 }
 
-                if not is_view and recv_tag != .resolved_module {
+                if not is_view and recv_tag == .cast_expr {
+                    let subject = self.resolve(self.child(base, 0usize)!)!;
+                    projected =
+                        self
+                            .constraint_member(
+                                self.child(base, 1usize)!,
+                                subject,
+                                name,
+                                .lookup = .callable,
+                            )!;
+                    return error ElabErr.UnknownName while projected.is_none();
+                } else if not is_view and recv_tag != .resolved_module {
                     let resolved_receiver = self.resolve(base)!;
                     if fc.pool.sort(resolved_receiver) == .comptime_val {
                         let dom = self.value_domain(base, resolved_receiver)!.ok_or(ElabErr.UnknownName)!;
@@ -349,7 +370,7 @@ impl:rows Binder {
                                     resolved_receiver,
                                     name,
                                     false,
-                                    .symbol = hir.node(base).unwrap().name,
+                                    .symbol = self.input.hir.*.node(base).unwrap().name,
                                 );
                         direct match {
                             found! => {
@@ -358,10 +379,16 @@ impl:rows Binder {
                                 types.push(resolved_receiver);
                             },
                             error .UnknownName => {
-                                decl = infra_inherent.lookup(self, TermId.ty_type, name, false)!;
-                                receiver_type = TermId.ty_type;
-                                types.push(TermId.ty_type);
-                                args.push(resolved_receiver);
+                                let candidate =
+                                    self.associated(resolved_receiver, name, .lookup = .callable);
+                                if candidate matches error ElabErr.UnknownName {
+                                    decl = infra_inherent.lookup(self, TermId.ty_type, name, false)!;
+                                    receiver_type = TermId.ty_type;
+                                    types.push(TermId.ty_type);
+                                    args.push(resolved_receiver);
+                                } else {
+                                    projected = candidate!;
+                                }
                             },
                             error err => return error err,
                         }
@@ -381,13 +408,15 @@ impl:rows Binder {
         }
 
         if not is_view {
-            if self.family_call(head, args.as_slice(), false)! is family? do {
+            return error ElabErr.InvalidCall while projected.is_some() and applied;
+            if self.family_call(head, args.as_slice(), false, .projected = projected)! is family? do {
                 return family;
             }
+            return error ElabErr.InvalidCall while projected.is_some();
         }
 
         if decl.is_none() {
-            decl = reference(fc, input, head, name);
+            decl = reference(fc, self.input.*, head, name);
         }
 
         let d? = decl else { return error ElabErr.UnknownName; }
@@ -410,7 +439,8 @@ impl:rows Binder {
             var values = Vec<TypeRef>.new();
 
             if applied {
-                self.actuals(raw_head, positional.ref, names.ref, named.ref)!;
+                let _ = self.actuals(raw_head, positional.ref, names.ref, named.ref)!;
+                binder = self.nested(d)!;
             }
 
             self
@@ -441,6 +471,7 @@ impl:rows Binder {
                 luna_pool.all_closed(fc.pool, types.as_slice())
                     and luna_pool.all_closed(fc.pool, args.as_slice());
             if invoke and not bound {
+                binder = self.nested(d)!;
                 var values = Vec<TypeRef>.new();
                 self
                     .bind_arguments(
@@ -459,6 +490,7 @@ impl:rows Binder {
             }
         }
 
+        binder = self.nested(d)!;
         let scope = binder.input.hir;
         var count = 0usize;
         for j in 0usize..scope.node(row.node).unwrap().children.len_usize() {
@@ -525,7 +557,11 @@ impl:rows Binder {
             if level == 0u32 or method_subst.is_empty() {
                 outer.core
             } else {
-                fc.pool.try_instantiate(outer, method_subst.as_slice(), .local = self.pool_local.*).unwrap().core
+                fc
+                    .pool
+                    .try_instantiate(outer, method_subst.as_slice(), .local = self.pool_local.*)
+                    .unwrap()
+                    .core
             }
         } else if method_subst.is_empty() {
             raw_domain
@@ -538,14 +574,15 @@ impl:rows Binder {
         -- the recipe. The declaration retains its actual return type.
         if is_view and domain != TermId.ty_memory_view {
             return error ElabErr.InvalidType while fc.pool.tag_of(domain) != RawTermTag.pointer;
-            return error ElabErr.InvalidType while input.builtin_root.is_some()
-                and ingest.builtin_trait(fc, input, "AsCell").is_none();
+            return error ElabErr.InvalidType while self.input.*.builtin_root.is_some()
+                and ingest.builtin_trait(fc, self.input.*, "AsCell").is_none();
         }
         if invoke {
+            var callee = self.nested(d)!;
             requirements
                 .application(
                     self,
-                    binder.ref,
+                    callee.ref,
                     row.node,
                     method_subst.as_slice(),
                     .receiver = impl_subject,
@@ -604,8 +641,11 @@ test rigid_error_computations_lift_known_members_into_the_outer_row {
     std.panic.assert_eq(pool.extra_word(result, 1usize), 2u32);
     let first = TermId.from_raw(pool.extra_word(result, 2usize).unwrap()).unwrap();
     let second = TermId.from_raw(pool.extra_word(result, 3usize).unwrap()).unwrap();
-    let (call, error_member) =
-        if pool.tag_of(first) == .comptime_call { (first, second) } else { (second, first) }
+    let (call, error_member) = if pool.tag_of(first) == .comptime_call {
+        (first, second)
+    } else {
+        (second, first)
+    }
     std.panic.assert(pool.bound_parts(error_member) matches (0u32, 1u32, 0u32));
     std.panic.assert_eq(pool.tag_of(call), RawTermTag.comptime_call);
     std
@@ -673,14 +713,13 @@ test signature_views_follow_generic_bounds_and_supertraits {
 }
 
 test signature_views_reject_unrelated_and_ambiguous_providers {
-    let fixtures =
-        [
-            "trait Store { fn region(*self) -> MemoryView; } fn read(x:*T) -> &x.region() ?*u32 where "
-            "T :- Store;",
-            "trait First { spec fn region(*self) -> MemoryView; } trait Second { spec fn "
-            "region(*self) -> MemoryView; } fn read(x:*T) -> &x.region() ?*u32 where T :- First, "
-            "requires T :- Second;",
-        ];
+    let fixtures = [
+        "trait Store { fn region(*self) -> MemoryView; } fn read(x:*T) -> &x.region() ?*u32 where "
+        "T :- Store;",
+        "trait First { spec fn region(*self) -> MemoryView; } trait Second { spec fn "
+        "region(*self) -> MemoryView; } fn read(x:*T) -> &x.region() ?*u32 where T :- First, "
+        "requires T :- Second;",
+    ];
     for i in 0usize..fixtures.len() {
         var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
         let file = expr_tests.frontend(fixtures[i].*, fc.ref.strings);

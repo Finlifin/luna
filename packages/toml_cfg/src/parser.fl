@@ -234,6 +234,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(keys, doc.storage_view()),
 {
     var cur = start_table;
     var i: usize = 0usize;

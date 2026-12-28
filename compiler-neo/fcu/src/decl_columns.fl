@@ -11,7 +11,7 @@ use luna_hir.{FileHir, HirOwnerRecord}
 use luna_pool.{NominalKind, TermId, TypeLayout}
 use std.mem.{AllocErr, Allocator, Box}
 use std.prelude.*;
-use std.sync.{Arc, AtomicUsize, Send, Sync}
+use std.sync.{AtomicUsize, FrozenArc, Send, Sync}
 use synth.SynthDefinition;
 use verify_summary.FnVerificationSummary;
 
@@ -126,6 +126,8 @@ struct DeclColumns {
     budget: BodyIrBudget,
     fields: Vec<TermId>,
     field_names: Vec<SymId>,
+    field_public: Vec<bool>,
+    field_alignments: Vec<u32>,
     associated: Vec<DeclId>,
     summary_extra: Vec<u32>,
 }
@@ -158,6 +160,8 @@ impl DeclColumns {
             budget: BodyIrBudget.new(.cap_bytes = body_store.configured_limit()),
             fields: Vec<TermId>.new(),
             field_names: Vec<SymId>.new(),
+            field_public: Vec<bool>.new(),
+            field_alignments: Vec<u32>.new(),
             associated: Vec<DeclId>.new(),
             summary_extra: Vec<u32>.new(),
         }
@@ -202,8 +206,24 @@ impl DeclColumns {
         )
     }
 
+    -- Publication appends a new owner or retires the previous one.
+    -- The pointed-to immutable headers and existing pages stay live.
+    spec fn publication_buffers(*self) -> MemoryView =
+        union_view(self.headers.buffer(), self.retired.buffer(), self.header_pages.buffer());
+
+    spec fn field_buffers(*self) -> MemoryView =
+        union_view(
+            self.fields.buffer(),
+            self.field_names.buffer(),
+            self.field_public.buffer(),
+            self.field_alignments.buffer(),
+        );
+
     spec fn body_buffers(*self) -> MemoryView =
         union_view(self.bodies.buffer(), self.reusable_body_slots.buffer());
+
+    spec fn mounted_body_buffers(*self) -> MemoryView =
+        union_view(self.body_buffers(), self.upstream_body_indices.buffer(), self.upstream_epoch.buffer());
 
     spec fn mutate_heap(*self, killed: MemoryView) -> MemoryEffect =
         modify(self) and kill(killed) and heap_effect();
@@ -405,14 +425,28 @@ impl DeclColumns {
         id: DeclId,
         fields: Slice<TermId>,
         .names: Slice<SymId> = Slice<SymId>.empty(),
+        .public_fields: Slice<bool> = Slice<bool>.empty(),
+        .minimum_alignment: u32 = 1u32,
+        .field_alignments: Slice<u32> = Slice<u32>.empty(),
         .kind: NominalKind = .structure,
         .encoding: ?luna_pool.EnumRepr = null,
         .has_quote_params: bool = false,
     ) -> bool
     where
-        outcomes self.mutate_heap(union_view(self.fields.buffer(), self.field_names.buffer())),
+        outcomes
+            self.mutate_heap(self.field_buffers()) and read(fields, names, public_fields, field_alignments),
     {
         let i? = self.local_index(id) else { return false; }
+        return false while not public_fields.is_empty() and public_fields.len() != fields.len();
+        return false while not luna_pool.valid_minimum_alignment(minimum_alignment)
+            or (minimum_alignment != 1u32 and (kind matches .packed_bit or .packed_byte))
+            or (not field_alignments.is_empty()
+                and (kind != .structure or field_alignments.len() != fields.len()));
+        var requested = Vec<u32>.new();
+        requested.extend_from_slice(field_alignments);
+        for k in 0usize..requested.len() {
+            return false while not luna_pool.valid_minimum_alignment(requested[k].*);
+        }
         return false while not names.is_empty() and names.len() != fields.len();
         return false while encoding.is_some() and kind != .enumeration;
         return false while self.fields.len() > u32.MAX.as(usize)
@@ -435,6 +469,23 @@ impl DeclColumns {
         } else {
             self.field_names.extend_from_slice(names);
         }
+        if public_fields.is_empty() {
+            for _ in 0usize..r.len_usize() {
+                self.field_public.push(false);
+            }
+        } else {
+            self.field_public.extend_from_slice(public_fields);
+        }
+        let aligned_fields = not requested.is_empty();
+        if aligned_fields {
+            self.field_alignments.extend_from_slice(requested.as_slice());
+        } else {
+            for _ in 0usize..r.len_usize() {
+                self.field_alignments.push(1u32);
+            }
+        }
+        self.meta[i].minimum_alignment.* = minimum_alignment;
+        self.meta[i].has_field_alignment.* = aligned_fields;
         self.meta[i].fields.* = r;
         self.meta[i].encoding.* = encoding;
         self.meta[i].kind.* = kind;
@@ -517,13 +568,16 @@ impl DeclColumns {
         true
     }
 
-    fn body(*self, id: DeclId) -> ?Arc<BodyIr>
+    fn body(*self, id: DeclId) -> ?FrozenArc<BodyIr>
     where
-        outcomes read(self, self.body_indices.buffer(), self.bodies.buffer()) and io_effect(),
+        outcomes
+            read(self, self.body_indices.buffer(), self.bodies.buffer())
+                and modify(.external)
+                and heap_effect(),
     {
         let i? = self.local_index(id) else { return null; }
-        let stored? = self.local_body_at(i) else { return null; }
-        stored.acquire_reader()
+        let slot? = self.body_indices.get(i)? else { return null; }
+        self.body_arc(slot)
     }
 
     -- A borrowed slot is valid only under the declaration read guard.
@@ -535,7 +589,9 @@ impl DeclColumns {
         let slot_opt? = self.body_indices.get(i) else { return null; }
         let k? = slot_opt else { return null; }
         let cell? = self.bodies.get_ref(k.index()) else { return null; }
-        if cell is stored? do { return stored; }
+        if cell is stored? do {
+            return stored;
+        }
         null
     }
 
@@ -546,9 +602,20 @@ impl DeclColumns {
         self.upstream_body_slot(id)
     }
 
-    fn body_arc(*self, slot: BodySlotId) -> ?Arc<BodyIr>
+    fn body_snapshot(*self, slot: BodySlotId) -> ?StoredBody
     where
-        outcomes read(self, self.bodies.buffer()) and io_effect(),
+        outcomes read(self, self.bodies.buffer()) and modify(.external) and heap_effect(),
+    {
+        let cell? = self.bodies.get_ref(slot.index()) else { return null; }
+        if cell is present? do {
+            return present.snapshot();
+        }
+        null
+    }
+
+    fn body_arc(*self, slot: BodySlotId) -> ?FrozenArc<BodyIr>
+    where
+        outcomes read(self, self.bodies.buffer()) and modify(.external) and heap_effect(),
     {
         let cell? = self.bodies.get_ref(slot.index()) else { return null; }
         if cell is present? do {
@@ -570,7 +637,7 @@ impl DeclColumns {
     }
 
     -- Vacate a dirty body slot for in-place overwrite on incremental refresh.
-    -- Releases the table's `Arc<BodyIr>` immediately without invalidating live
+    -- Releases the table's `FrozenArc<BodyIr>` immediately without invalidating live
     -- `BodyRead` readers on other threads.
     fn vacate_body_for_reuse(*self, id: DeclId) -> bool
     where
@@ -611,10 +678,10 @@ impl DeclColumns {
         }
 
         -- Do not publish or withdraw the old charge before all fallible
-        -- work has completed. Readers already holding an Arc remain valid.
+        -- work has completed. Readers already holding a FrozenArc remain valid.
         let keep = size <= cap and self.budget.in_flight_bytes() - prior <= cap - size;
         let entry = if keep {
-            StoredBody.resident(Arc<BodyIr>.try_new(body)!)
+            StoredBody.resident(FrozenArc<BodyIr>.try_new(body)!)
         } else {
             let archived? = StoredBody.archive(body.ref) else { return false; }
             archived
@@ -649,7 +716,7 @@ impl DeclColumns {
 
     -- Evict only the current generation. The sparse table spans every
     -- mounted image, so walking its capacity on each spill would be costly.
-    -- A BodyRead already holds an independent Arc and can outlive eviction.
+    -- A BodyRead already holds an independent FrozenArc and can outlive eviction.
     fn evict_upstream_bodies(*self) -> !AllocErr usize
     where
         outcomes self.mutate_io(self.body_buffers()),
@@ -671,12 +738,10 @@ impl DeclColumns {
 
     -- Demand-decoded upstream bodies share the body arena without entering
     -- local body_indices, so local export_flimg never republishes them.
-    fn cache_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr Arc<BodyIr>
+    fn cache_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr FrozenArc<BodyIr>
     where
         outcomes
-            self.mutate_io(union_view(self.body_buffers(), self.upstream_body_indices.buffer(), self.upstream_epoch.buffer()))
-                and modify(body'cell)
-                and connect(body'cell, self),
+            self.mutate_io(self.mounted_body_buffers()) and modify(body'cell) and connect(body'cell, self),
     {
         return error AllocErr.OutOfMemory while id.raw_u32() >= self.base.* or body.owner != id;
         let i = id.index();
@@ -687,12 +752,12 @@ impl DeclColumns {
             return self.body_arc(existing).unwrap();
         }
 
-        -- Charge table-owned storage, including the Arc payload for empty
+        -- Charge table-owned storage, including the FrozenArc payload for empty
         -- bodies. All fallible growth precedes admission and publication.
         let bytes = body_store.footprint(body.ref);
-        let shared = Arc<BodyIr>.try_new(body)!;
+        let shared = FrozenArc<BodyIr>.try_new(body)!;
         -- An oversized mounted body already has persistent backing. Give
-        -- it directly to this reader without retaining an over-budget Arc.
+        -- it directly to this reader without retaining an over-budget FrozenArc.
         return shared while bytes > self.budget.capacity();
         if self.budget.should_spill(.incoming = bytes) {
             let _ = self.evict_upstream_bodies()!;
@@ -705,7 +770,7 @@ impl DeclColumns {
         }
         let admitted = self.budget.acquire(bytes);
         std.panic.assert(admitted);
-        let entry = StoredBody.resident(Arc<BodyIr>.as(Clone).clone(shared.ref));
+        let entry = StoredBody.resident(FrozenArc<BodyIr>.as(Clone).clone(shared.ref));
         let slot = if self.reusable_body_slots.pop() is free? do {
             self.bodies[free.index()].* = entry;
             free

@@ -98,14 +98,25 @@ fn compare(a: str, b: str) -> Order {
 }
 
 fn copy_text(slot: *?String) -> ?String {
-    let value? = slot.take() else { return null; }
-    let copied = String.from_str(value.as_str());
-    slot.* = value;
-    copied
+    slot match {
+        value? => String.from_str(value.as_str()),
+        null => null,
+    }
 }
 
 fn version(manifest: *PackageManifest) -> String {
     copy_text(manifest.version).unwrap_or(String.from_str("0.0.0"))
+}
+
+test optional_manifest_text_is_copied_without_detaching_the_source {
+    var name: ?String = String.from_str("sample");
+    let original? = name.ref else { std.panic.panic("missing name"); }
+    var copied = copy_text(name.ref).unwrap();
+    copied.push_str("-copy");
+    std.panic.assert_eq(original.as_str(), "sample");
+    std.panic.assert_eq(copied.as_str(), "sample-copy");
+    var absent: ?String = null;
+    std.panic.assert(copy_text(absent.ref).is_none());
 }
 
 struct Project {
@@ -220,10 +231,10 @@ impl Project {
                     if
                         child.is_none()
                             or self
-                                .graph
-                                .packages[id]
-                                .name
-                                .cmp_ref(self.graph.packages[child.unwrap()].name)
+                                    .graph
+                                    .packages[id]
+                                    .name
+                                    .cmp_ref(self.graph.packages[child.unwrap()].name)
                                 == .less
                     {
                         child = id;

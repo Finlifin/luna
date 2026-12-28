@@ -41,6 +41,11 @@ comptime 调用 `value.as(meta.ComptimeDisplay).fmt(.format = field_fmt)`。
 `print_value`/`println_value` 借用值调用 `Display.fmt(output.ref)`。
 `std.fmt` 再导出同一 `Display`、`Debug`、`FormatOptions` 与 `options`。
 
+调用 `write_fmt`、`write_fmt_tuple`、`try_format_into` 或 `format_into` 时，
+所有字段能访问的存储必须与输出目标分离。写入前缀就可能使目标缓冲区扩容，
+导致后面的字段持有失效的视图。若字段引用了目标，可先用 `format` 生成独立的
+`String`，再把结果追加到目标。
+
 当前支持：`bool`、全部 12 种机器整数（runtime 与 comptime 两相，支持
 `format: .dec`/`.hex`/`.HEX`/`.oct`/`.bin`、`alt`、`sign`、`align_to`、`len`、
 `placeholder`）、任意精度 `Integer`（comptime 相）、IEEE 浮点（runtime 相

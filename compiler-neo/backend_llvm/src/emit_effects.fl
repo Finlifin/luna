@@ -9,11 +9,98 @@ use emit_fn.{Destination, HandlerScope, Writer, pointer}
 use ir_helpers.{Operand, PtrRef, SlotRef, addr_of, kind_of}
 use luna_body_ir.{PatId, RawPatOp}
 use luna_iir.{EffectAbi, EffectRequest, EffectSlot, Handler, IirInstId}
-use luna_pool.TermId;
+use luna_pool.{SemanticPool, TermId}
+use std.collections.HashMap;
 use std.prelude.*;
 use types.LlvmTypeKind;
 
-fn key(operation: u32, args: u32) -> u64 = (operation'bitvec ++ args'bitvec).as(u64);
+-- The CGU digest records the declaration and the structural hash of
+-- its argument term. An interned TermId is local to this compilation
+-- and cannot appear in an object reused in a different session.
+fn key(pool: *SemanticPool, operation: u32, args: u32) -> !LlvmBackendErr u64 {
+    return (operation'bitvec ++ 0u32'bitvec).as(u64) while args == 0u32;
+    let term = TermId.from_raw(args).ok_or(LlvmBackendErr.VerificationFailed)!;
+    return error LlvmBackendErr.VerificationFailed while not pool.contains(term);
+    var h = luna_base.StableHasher.new();
+    h.write_str("luna.llvm.operation.v2");
+    h.write_u32(operation);
+    h.write_u64(pool.content_hash(term));
+    let tag = h.finish();
+    -- The low word of a parameterless operation is always zero.
+    if tag'bitvec[0..32].as(u32) == 0u32 { tag +% 1u64 } else { tag }
+}
+
+fn record_key(seen: *HashMap<u64, u64>, tag: u64, operation: u32, args: u32) -> !LlvmBackendErr void {
+    let identity = (operation'bitvec ++ args'bitvec).as(u64);
+    if seen.insert(tag, identity) is previous? do {
+        return error LlvmBackendErr.VerificationFailed while previous != identity;
+    }
+}
+
+-- The evidence ABI has one word for the operation. Check that the
+-- compact tags are injective over this program, including separate
+-- request and handler CGUs, before accepting any cached object.
+fn validate_effect_keys(units: Slice<luna_iir.IirUnit>, pool: *SemanticPool) -> !LlvmBackendErr void {
+    var seen = HashMap<u64, u64>.new();
+    for index in 0usize..units.len() {
+        let u = units[index];
+        for i in 0usize..u.inst_count() {
+            let id = IirInstId.new(i.as(u32)).unwrap();
+            let op = u.op_of(id).ok_or(LlvmBackendErr.VerificationFailed)!;
+            continue while not (op matches .effect_handle or .effect_request);
+            let view = luna_iir.IirInstView<.unit = u> { id: id }
+            if view is .effect_request(req) do {
+                let args = req.operation_arguments;
+                continue while args == 0u32;
+                let decl = req.operation.raw_u32();
+                record_key(seen.ref, key(pool, decl, args)!, decl, args)!;
+            } else if view is .effect_handle(handler) do {
+                let count =
+                    u
+                        .extra_slice()
+                        .get(handler.slots.start_usize())
+                        .ok_or(LlvmBackendErr.VerificationFailed)!;
+                for k in 0usize..count.as(usize) {
+                    let slot = u.handler_slot(handler, k).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let args = slot.operation_arguments;
+                    continue while args == 0u32;
+                    let decl = slot.operation.raw_u32();
+                    record_key(seen.ref, key(pool, decl, args)!, decl, args)!;
+                }
+            } else {
+                return error LlvmBackendErr.VerificationFailed;
+            }
+        }
+    }
+}
+
+fn operation_term(pool: *SemanticPool, arg: TermId) -> u32 {
+    let words = [TermId.ty_void.raw_u32(), 1u32, 7u32, 1u32, arg.raw_u32()];
+    pool.intern(luna_pool.RawTermTag.effect_qualified, 0u32, words.as_slice()).raw_u32()
+}
+
+test effect_tags_share_structural_identity_between_cold_and_warm_objects {
+    var cold = SemanticPool.new();
+    var warm = SemanticPool.new();
+    let a = operation_term(cold.ref, TermId.ty_u64);
+    let other = operation_term(warm.ref, TermId.ty_i64);
+    let b = operation_term(warm.ref, TermId.ty_u64);
+    std.panic.assert(a != b);
+    let tag = key(cold.ref, 7u32, a).unwrap();
+    std.panic.assert_eq(tag, key(warm.ref, 7u32, b).unwrap());
+    std.panic.assert(tag != key(warm.ref, 7u32, other).unwrap());
+    std.panic.assert(tag != key(warm.ref, 7u32, 0u32).unwrap());
+    std.panic.assert(key(warm.ref, 8u32, 0u32).unwrap() != key(cold.ref, 7u32, 0u32).unwrap());
+
+    -- Independent units may share a specialization. Distinct identities
+    -- presented with an equal compact tag must fail before dispatch.
+    var seen = HashMap<u64, u64>.new();
+    record_key(seen.ref, tag, 7u32, b).unwrap();
+    record_key(seen.ref, tag, 7u32, b).unwrap();
+    std
+        .panic
+        .assert(record_key(seen.ref, tag, 7u32, other) matches error LlvmBackendErr.VerificationFailed);
+}
 
 impl:effects Writer {
     fn effect_array(*self, n: usize) -> PtrRef {
@@ -110,7 +197,7 @@ impl:effects Writer {
         error LlvmBackendErr.VerificationFailed
     }
 
-    fn check_transfer(*self, ctx: PtrRef) -> !LlvmBackendErr void {
+    fn check_transfer(*self, ctx: PtrRef, .suspended: ?PtrRef = null) -> !LlvmBackendErr void {
         let field = self.transfer_field(ctx);
         let pending = self.ir.load(.pointer, field);
         let empty = self.ir.number(.pointer, 0u64);
@@ -121,6 +208,18 @@ impl:effects Writer {
         -- A destructor can itself use effects. Keep the transport clear
         -- until the next frame is ready to receive the pending transfer.
         self.ir.store(field, empty);
+        -- A lexical exit bypasses the dispatcher's normal abandon path.
+        -- Cancel an owned suspension before unwinding its enclosing frame.
+        if suspended is token? do {
+            let owned = self.ir.at_offset(token, 8u32);
+            let cancel = self.fresh();
+            let done = self.fresh();
+            self.branch(self.ir.load(.integer(1u32), owned), cancel, done);
+            self.mark(cancel);
+            self.abort_owned(ctx, self.ir.load(.pointer, token), owned)!;
+            self.jump(done);
+            self.mark(done);
+        }
         for i in self.rt.inherited.*..self.rt.destinations.len() {
             let row = self.rt.destinations.get(i).unwrap();
             continue while not row.used;
@@ -198,22 +297,21 @@ impl:effects Writer {
         return error LlvmBackendErr.VerificationFailed while self.rt.active.*.is_none();
         let result = self.frame.kind(id)!;
         let args = self.pack_args(req)!;
-        let tag = key(req.operation.raw_u32(), req.operation_arguments);
-        if req.abi == .capturing or req.abi == .async_request {
+        let tag = key(self.frame.module.*.pool.*, req.operation.raw_u32(), req.operation_arguments)!;
+        if req.abi.captures_continuation() {
             let answer = if result == .unit_type {
                 self.effect_array(1usize)
             } else {
                 self.ir.result_slot(result)
             }
             let size = result.byte_size(self.frame.module.*.bits());
-            let values =
-                [
-                    pointer(self.rt.active.*.unwrap()),
-                    pointer(args),
-                    pointer(answer),
-                    self.ir.number(.integer(64u32), size),
-                    self.ir.number(.integer(64u32), tag),
-                ];
+            let values = [
+                pointer(self.rt.active.*.unwrap()),
+                pointer(args),
+                pointer(answer),
+                self.ir.number(.integer(64u32), size),
+                self.ir.number(.integer(64u32), tag),
+            ];
             let _ = self.simple(.unit_type, "flurry_cont_yield", values.as_slice(), .c)!;
             return self.ir.load(result, answer);
         }
@@ -250,9 +348,13 @@ impl:effects Writer {
         args: Slice<Operand>,
         ctx: PtrRef,
         prev: Operand,
+        .suspended: ?PtrRef = null,
     ) -> !LlvmBackendErr Operand {
         let head = self.ir.struct_field_ptr(self.rt.context(self.ir, ctx).evidence_head().unwrap());
         let saved = self.ir.load(.pointer, head);
+        let caller = self.ir.struct_field_ptr(self.rt.context(self.ir, ctx).caller_head().unwrap());
+        let prior = self.ir.load(.pointer, caller);
+        self.ir.store(caller, saved);
         self.ir.store(head, prev);
         if result.is_bytes() {
             let out = self.ir.alloc_slot(result);
@@ -261,12 +363,14 @@ impl:effects Writer {
             full.push(pointer(out.ptr));
             let _ = self.call_ptr(.unit_type, entry, full.as_slice(), .c)!;
             self.ir.store(head, saved);
-            self.check_transfer(ctx)!;
+            self.ir.store(caller, prior);
+            self.check_transfer(ctx, .suspended = suspended)!;
             return self.ir.slot_value(out);
         }
         let v = self.call_ptr(result, entry, args, .c)!;
         self.ir.store(head, saved);
-        self.check_transfer(ctx)!;
+        self.ir.store(caller, prior);
+        self.check_transfer(ctx, .suspended = suspended)!;
         v
     }
 
@@ -285,11 +389,15 @@ impl:effects Writer {
         return error LlvmBackendErr.VerificationFailed while u.pattern_op(p) != RawPatOp.tuple;
         var ordinary = 0u32;
         for i in 0usize..count {
-            let field = u.pattern_word(start + i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let field = self.frame.unit.*.pattern_word(start + i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let arg = PatId.new(field).ok_or(LlvmBackendErr.VerificationFailed)!;
             let term = self.frame.module.*.child(slot.signature.core, 2usize + i)!;
             if term == TermId.ty_continuation and self.rt.continuation.*.is_some() {
-                let k_val = self.ir.load(.pointer, self.rt.continuation.*.unwrap());
+                let token = self.rt.continuation.*.unwrap();
+                let k_val = self.ir.load(.pointer, token);
+                if self.frame.unit.*.continuation_local(arg) is binding? do {
+                    self.continuation_binding(binding, self.ir.at_offset(token, 8u32))!;
+                }
                 self.pattern(arg, k_val, term, failed, 0u32, null)!;
                 continue;
             }
@@ -315,7 +423,7 @@ impl:effects Writer {
             params.push(.pointer);
         }
         let wire_ret = if indirect_ret { LlvmTypeKind.unit_type } else { ret }
-        let f = m.declare(label.as_str(), wire_ret, params.as_slice(), .c, .local = true)!;
+        let f = m.declare(label.as_str(), wire_ret, params.as_slice(), .c, .role = .internal)!;
 
         var arm = Writer.new(self.frame.unit.*, m, f, wire_ret);
         let frame = arm.ir.param(.pointer, 0u32);
@@ -326,21 +434,21 @@ impl:effects Writer {
         if indirect_ret {
             arm.frame.result_address = addr_of(arm.ir.param(.pointer, 4u32));
         }
-        if slot.abi == .capturing or slot.abi == .async_request {
+        if slot.abi.captures_continuation() {
             arm.rt.continuation = addr_of(arm.ir.param(.pointer, 3u32));
         }
 
         arm.recover_frame(addr_of(frame), self);
-        if slot.abi == .direct or slot.abi == .direct_passing {
-            arm.frame.error_return = self.frame.error_return.*;
-            let start = self.frame.locals.len() + 2usize * self.drops.cells.len();
-            arm.rt.inherited = self.rt.destinations.len();
-            for i in 0usize..arm.rt.inherited {
-                var row = self.rt.destinations.get(i).unwrap();
-                let offset = (start + i).as(u32) * 8u32;
-                row.slot.ptr = addr_of(arm.ir.load(.pointer, arm.ir.at_offset(addr_of(frame), offset)));
-                arm.rt.destinations.push(row);
-            }
+        -- Both kinds of arm retain the same lexical owner. A resumed
+        -- answer uses its own channel and never enters these destinations.
+        arm.frame.error_return = self.frame.error_return.*;
+        let start = self.frame.locals.len() + 2usize * self.drops.cells.len();
+        arm.rt.inherited = self.rt.destinations.len();
+        for i in 0usize..arm.rt.inherited {
+            var row = self.rt.destinations.get(i).unwrap();
+            let offset = (start + i).as(u32) * 8u32;
+            row.slot.ptr = addr_of(arm.ir.load(.pointer, arm.ir.at_offset(addr_of(frame), offset)));
+            arm.rt.destinations.push(row);
         }
         for j in 0usize..slot.arms.len_usize() / 3usize {
             let row = self.frame.unit.*.handler_arm(h, slot, j).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -354,12 +462,13 @@ impl:effects Writer {
             let result = arm.visit(row.body)!;
             if not arm.ir.terminated {
                 return error LlvmBackendErr.VerificationFailed while kind_of(result) != ret;
+                arm.consume_local(row.body);
                 arm.finish(result);
             }
             arm.mark(failed);
         }
-        if slot.fallback.is_some() and (slot.abi matches .direct or .direct_passing) {
-            let tag = key(slot.operation.raw_u32(), slot.operation_arguments);
+        if slot.fallback.is_some() and not slot.abi.captures_continuation() {
+            let tag = key(self.frame.module.*.pool.*, slot.operation.raw_u32(), slot.operation_arguments)!;
             let forwarded = arm.dispatch_direct(ret, tag, slot.abi, args)!;
             arm.finish(forwarded);
         } else if slot.fallback.is_some() {
@@ -417,7 +526,7 @@ impl:effects Writer {
         let m = self.frame.module.*;
         let label = std.fmt.format("flurry_body_{}", m.serial());
         let params = [LlvmTypeKind.pointer, LlvmTypeKind.pointer, LlvmTypeKind.pointer];
-        let f = m.declare(label.as_str(), .unit_type, params.as_slice(), .c, .local = true)!;
+        let f = m.declare(label.as_str(), .unit_type, params.as_slice(), .c, .role = .internal)!;
         var child = Writer.new(self.frame.unit.*, m, f, .unit_type);
         let frame = child.ir.param(.pointer, 0u32);
         let out = child.ir.param(.pointer, 1u32);
@@ -446,17 +555,20 @@ impl:effects Writer {
 
         let body = self.emit_computation(h, result)!;
         let slot = self.effect_slot(result);
-        let token = self.effect_slot(.pointer);
+        -- Keep the resume channel independent from ownership. A parked
+        -- continuation still has a non-null pointer, but after moving it
+        -- into a result the dispatcher no longer owns its cancellation.
+        let token = self.effect_array(2usize);
+        let owned = self.ir.at_offset(token, 8u32);
         let n = result.byte_size(m.bits());
-        let start =
-            [
-                pointer(body),
-                pointer(frame),
-                pointer(slot),
-                pointer(ctx),
-                self.ir.number(.integer(64u32), 0u64),
-                self.ir.number(.integer(64u32), n),
-            ];
+        let start = [
+            pointer(body),
+            pointer(frame),
+            pointer(slot),
+            pointer(ctx),
+            self.ir.number(.integer(64u32), 0u64),
+            self.ir.number(.integer(64u32), n),
+        ];
         let initial = self.simple(.pointer, "flurry_cap_start", start.as_slice(), .c)!;
         self.emit_cond_trap(self.ir.cmp(.ne, initial, self.ir.number(.pointer, 1u64)));
         self.ir.store(token, initial);
@@ -497,8 +609,9 @@ impl:effects Writer {
         let env = self.ir.read_pointer(record.env().unwrap());
         let prev = self.ir.read_pointer(record.prev().unwrap());
         let args = self.simple(.pointer, "flurry_cont_args", single.as_slice(), .c)!;
+        self.ir.store(owned, self.ir.number(.integer(1u32), 1u64));
         let request = [env, pointer(ctx), args, pointer(token)];
-        let val = self.call_arm(result, entry, request.as_slice(), ctx, prev)!;
+        let val = self.call_arm(result, entry, request.as_slice(), ctx, prev, .suspended = token)!;
         let retained = self.ir.load(.pointer, token);
         let resumed = self.ir.cmp(.eq, retained, self.ir.number(.pointer, 0u64));
         self.branch(resumed, again, abandon);
@@ -510,12 +623,20 @@ impl:effects Writer {
         self.jump(check);
         self.mark(abandon);
         self.ir.store(slot, val);
-        let cancel = [k, pointer(ctx)];
-        let _ = self.simple(.unit_type, "flurry_cont_abort", cancel.as_slice(), .c)!;
+        let unconsumed = self.fresh();
+        self.branch(self.ir.load(.integer(1u32), owned), unconsumed, complete);
+        self.mark(unconsumed);
+        self.abort_owned(ctx, k, owned)!;
         self.jump(complete);
         self.mark(complete);
         self.check_transfer(ctx)!;
         self.ir.load(result, slot)
+    }
+
+    fn abort_owned(*self, ctx: PtrRef, k: Operand, owned: PtrRef) -> !LlvmBackendErr void {
+        self.ir.store(owned, self.ir.number(.integer(1u32), 0u64));
+        let cancel = [k, pointer(ctx)];
+        let _ = self.simple(.unit_type, "flurry_cont_abort", cancel.as_slice(), .c)!;
     }
 
     fn root_context(*self) -> PtrRef {
@@ -548,7 +669,7 @@ impl:effects Writer {
         let result = if acquire { ptr } else { LlvmTypeKind.unit_type }
         let params = [ptr, if acquire { word } else { ptr }, if acquire { ptr } else { word }, ptr];
         let name = std.fmt.format(".pool.callback{}", m.serial());
-        let bridge = m.declare(name.as_str(), result, params.as_slice(), .c, .local = true)!;
+        let bridge = m.declare(name.as_str(), result, params.as_slice(), .c, .role = .internal)!;
         var child = Writer.new(unit, m, bridge, result);
         let target = child.frame.reference(child.ir.ref, id, decl)!;
         var args = Vec<Operand>.new();
@@ -671,7 +792,7 @@ impl:effects Writer {
         let output = self.frame.kind(id)!;
         for i in 0usize..size {
             let slot = self.frame.unit.*.handler_slot(h, i).ok_or(LlvmBackendErr.VerificationFailed)!;
-            let result = if slot.abi == .capturing or slot.abi == .async_request {
+            let result = if slot.abi.captures_continuation() {
                 capturing = true;
                 output
             } else {
@@ -682,7 +803,7 @@ impl:effects Writer {
             let binding = self.ir.allocate_record(self.rt.types.binding.*);
             let record = self.rt.evidence(self.ir, binding);
             self.ir.write_field(record.next().unwrap(), installed);
-            let tag = key(slot.operation.raw_u32(), slot.operation_arguments);
+            let tag = key(self.frame.module.*.pool.*, slot.operation.raw_u32(), slot.operation_arguments)!;
             self.ir.write_field(record.key().unwrap(), self.ir.number(.integer(64u32), tag));
             self.ir.write_field(record.entry().unwrap(), emit_fn.pointer(code));
             self.ir.write_field(record.env().unwrap(), emit_fn.pointer(frame));

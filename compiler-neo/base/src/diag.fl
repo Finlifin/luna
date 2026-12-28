@@ -143,6 +143,35 @@ where
         deliver_alloc<alloc>(Self.try_new(code, severity, primary, message))
     }
 
+    -- Diagnostics reported by effects live in the handler arm. A queue
+    -- or resident cache must own every string it retains after the arm.
+    pub fn try_clone(*self) -> !AllocErr Self {
+        var item = Self.try_new(self.code.*, self.severity.*, self.primary.*, self.message.as_str())!;
+        item.pending_decl = self.pending_decl.*;
+        item.pending_at = self.pending_at.*;
+        for i in 0usize..self.labels.len() {
+            let label = self.labels[i];
+            item.try_add_label(label.span.*, label.message.as_str(), .is_primary = label.is_primary.*)!;
+        }
+        for i in 0usize..self.notes.len() {
+            item.try_add_note(self.notes[i].as_str())!;
+        }
+        for i in 0usize..self.helps.len() {
+            item.try_add_help(self.helps[i].as_str())!;
+        }
+        for i in 0usize..self.suggestions.len() {
+            let fix = self.suggestions[i];
+            item
+                .try_add_suggestion(
+                    fix.span.*,
+                    fix.replacement.as_str(),
+                    fix.message.as_str(),
+                    .applicability = fix.applicability.as_str(),
+                )!;
+        }
+        item
+    }
+
     pub fn try_add_label(*self, span: DiagSpan, message: str, .is_primary: bool = false) -> !AllocErr void
     where
         outcomes realloc_effect(self, self.labels.buffer(), alloc),
@@ -351,6 +380,53 @@ where
         );
 }
 
+-- The report borrows the renderer's scratch buffers and the diagnostic
+-- throughout streaming. Keep them alive until the writer returns.
+struct RenderScratch where A :- Allocator, quote alloc: lift *A {
+    labels: Vec<Label, .A = A, .allocator = alloc>,
+    notes: Vec<str, .A = A, .allocator = alloc>,
+    helps: Vec<str, .A = A, .allocator = alloc>,
+    code: String<.A = A, .allocator = alloc>,
+}
+
+impl RenderScratch<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn write(
+        self,
+        diag: *CompilerDiag<.A = D, .allocator = diag_alloc>,
+        sources: *SourceMap<.A = A, .allocator = alloc>,
+        out: *W,
+        color: ColorMode,
+    ) -> !DecideAllocErr(alloc) !W.Err void
+    where
+        W :- ByteWriter,
+        D :- Allocator,
+        quote diag_alloc: lift *D,
+        requires separated(self'reach, out),
+        requires separated(self.labels.buffer(), out),
+        requires separated(self.notes.buffer(), out),
+        requires separated(self.helps.buffer(), out),
+        requires separated(self.code.buffer(), out),
+        requires separated(diag.message.buffer(), out),
+        requires separated(.constant, out),
+        requires separated(diag, out),
+        requires out.ghost.mutability == .writable,
+    {
+        let severity = diag.severity.*;
+        let primary = diag.primary.*;
+        let report = Report {
+            kind: severity.report_kind(),
+            code: if diag.code.* == DiagCode.USER_MESSAGE { null } else { Code.text(self.code.as_str()) },
+            message: diag.message.as_str(),
+            primary: Location { file: primary.file, offset: primary.start.as(usize) },
+            labels: self.labels.as_slice(),
+            notes: self.notes.as_slice(),
+            help: self.helps.as_slice(),
+            config: default_byte_diagnostic_config(.color = color),
+        }
+        report.write(sources, out)
+    }
+}
+
 pub fn render_diag_to_writer(
     diag: *CompilerDiag<.A = D, .allocator = diag_alloc>,
     sources: *SourceMap<.A = A, .allocator = alloc>,
@@ -363,6 +439,16 @@ where
     quote alloc: lift *A,
     D :- Allocator,
     quote diag_alloc: lift *D,
+    requires separated(diag.labels.buffer(), out),
+    requires separated(diag.notes.buffer(), out),
+    requires separated(diag.helps.buffer(), out),
+    requires separated(diag.labels.elements().message.buffer(), out),
+    requires separated(diag.notes.elements().buffer(), out),
+    requires separated(diag.helps.elements().buffer(), out),
+    requires separated(diag.message.buffer(), out),
+    requires separated(.constant, out),
+    requires separated(diag, out),
+    requires out.ghost.mutability == .writable,
 {
     let severity = diag.severity.*;
     let primary = diag.primary.*;
@@ -415,17 +501,8 @@ where
         std
             .fmt
             .format<.A = A, .allocator = alloc>("{}{}", diag.code.prefix.*.letter(), diag.code.number.*)!;
-    let report = Report {
-        kind: severity.report_kind(),
-        code: if diag.code.* == DiagCode.USER_MESSAGE { null } else { Code.text(code.as_str()) },
-        message: diag.message.as_str(),
-        primary: Location { file: primary.file, offset: primary.start.as(usize) },
-        labels: labels.as_slice(),
-        notes: notes.as_slice(),
-        help: helps.as_slice(),
-        config: default_byte_diagnostic_config(.color = color),
-    }
-    report.write(sources, out)
+    let scratch = RenderScratch<A, alloc> { labels: labels, notes: notes, helps: helps, code: code }
+    scratch.write(diag, sources, out, color)
 }
 
 test render_multifile_byte_diagnostic {
@@ -587,4 +664,33 @@ test unavailable_codegen_location_does_not_label_the_first_source {
     std.panic.assert_eq(owner.resolve_item(4u32, span.ItemRelSpan.SYNTHETIC), owner);
     let point = span.ItemRelSpan.direct(3u32, 0u32).unwrap();
     std.panic.assert_eq(owner.resolve_item(4u32, point), DiagSpan.new(first, 7u32, 0u32));
+}
+
+test retained_diagnostics_own_all_text_and_pending_source_information {
+    use diag_codes;
+    var sources = SourceMap.new();
+    let site = DiagSpan.new(sources.add("site.fl", "old"), 0u32, 3u32);
+    let decl = ids.DeclId.from_index(1usize).unwrap();
+    let at = span.ItemRelSpan.direct(1u32, 2u32).unwrap();
+    var original = CompilerDiag.new(diag_codes.E2202, .error_sev, site, "mismatch");
+    original.pending_decl = decl;
+    original.pending_at = at;
+    original.try_add_label(site, "parameter", .is_primary = true).unwrap();
+    original.try_add_note("required").unwrap();
+    original.try_add_help("try this").unwrap();
+    original.try_add_suggestion(site, "new", "change", .applicability = "maybe").unwrap();
+    let kept = original.try_clone().unwrap();
+    std.mem.drop(original);
+    std.panic.assert_eq(kept.code, diag_codes.E2202);
+    std.panic.assert_eq(kept.primary, site);
+    std.panic.assert_eq(kept.pending_decl.unwrap(), decl);
+    std.panic.assert_eq(kept.pending_at, at);
+    std.panic.assert_eq(kept.message.as_str(), "mismatch");
+    std.panic.assert_eq(kept.labels[0usize].message.as_str(), "parameter");
+    std.panic.assert(kept.labels[0usize].is_primary.*);
+    std.panic.assert_eq(kept.notes[0usize].as_str(), "required");
+    std.panic.assert_eq(kept.helps[0usize].as_str(), "try this");
+    std.panic.assert_eq(kept.suggestions[0usize].replacement.as_str(), "new");
+    std.panic.assert_eq(kept.suggestions[0usize].message.as_str(), "change");
+    std.panic.assert_eq(kept.suggestions[0usize].applicability.as_str(), "maybe");
 }

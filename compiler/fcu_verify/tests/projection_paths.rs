@@ -114,3 +114,24 @@ fn projected_connections_bind_source_path_and_destination() {
     draft.footprint[0].field_or_target = other_dst;
     assert_ne!(hash, draft.compute_summary_hash());
 }
+
+#[test]
+fn summary_join_unions_unsorted_deep_paths_and_stabilizes() {
+    let mut dst = SummaryDraft::scc_bottom(ContractBoundary::Private, SafetyLevel::Safe);
+    let mut src = dst.clone();
+    let edge = |index| ReachabilityEdge {
+        source_kind: ReachSourceKind::Param,
+        strength: DepStrength::Alive,
+        param_slot: 0,
+        field_index: Projection::fields(&[3, 0, 4, index]),
+    };
+    dst.reachability.extend((0..96).step_by(2).rev().map(edge));
+    src.reachability.extend((0..96).rev().map(edge));
+    src.reachability.extend((0..96).map(edge));
+    assert!(dst.join_monotone(&src));
+    let mut expected: Vec<_> = (0..96).map(edge).collect();
+    expected.sort_unstable();
+    assert_eq!(dst.reachability, expected);
+    assert!(!dst.join_monotone(&src));
+    assert_eq!(dst.reachability, expected);
+}

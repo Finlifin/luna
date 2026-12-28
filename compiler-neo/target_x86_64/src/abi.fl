@@ -201,9 +201,9 @@ impl Display for AbiRegSpec {
 
 {- Proposal 0004 zero-TLS OSDC x86-64 continuation switch frame & Linux syscall constants. -}
 pub struct OsdcContextLayout {
-    pub frame_bytes: u32,      -- 64B saved context: rbp, rbx, r12..r15, mxcsr/x87cw, rsp/rip
-    pub drop_node_bytes: u32,  -- 32B OSDCU DropNode { prev, thunk, frame_ptr, live_mask, kind }
-    pub c_barrier_bytes: u32,  -- 32B CBarrierNode pushed around ^attrs.abi(.c) calls
+    pub frame_bytes: u32,     -- 64B saved context: rbp, rbx, r12..r15, mxcsr/x87cw, rsp/rip
+    pub drop_node_bytes: u32, -- 32B OSDCU DropNode { prev, thunk, frame_ptr, live_mask, kind }
+    pub c_barrier_bytes: u32, -- 32B CBarrierNode pushed around ^attrs.abi(.c) calls
     pub saved_gp_mask: BitVec<16>,
     pub syscall_clobber_mask: BitVec<16>,
 }

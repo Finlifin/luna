@@ -254,8 +254,9 @@ where
                 self.expr(0u8, .unrestricted)!;
                 self
                     .require(
-                        (op == TokenKind.punct_lbrace)
-                            .select(TokenKind.punct_rbrace, TokenKind.punct_rparen),
+                        (op
+                            == TokenKind.punct_lbrace)
+                                .select(TokenKind.punct_rbrace, TokenKind.punct_rparen),
                     )!;
             },
 

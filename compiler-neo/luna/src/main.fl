@@ -18,7 +18,10 @@ fn usage() -> i32 {
     EXIT_USAGE
 }
 
-pub fn main() -> i32 {
+pub fn main() -> i32
+where
+    outcomes io_effect() and std.sync.thread.thread_id_effect()
+{
     let args = std.env.args()! {
         _ => return usage(),
     }
@@ -105,12 +108,13 @@ fn execute(args: *Arguments, plan: *Request, engine: *DriverEngine) -> !DriverEr
     if cmd == .format_cmd {
         let count = args.parsed.count("path");
         if count <= 1usize {
-            return engine.execute_file(
-                cmd,
-                req.path,
-                plan.mode.*,
-                .stdin_filepath = args.value("stdin-filepath"),
-            );
+            return engine
+                .execute_file(
+                    cmd,
+                    req.path,
+                    plan.mode.*,
+                    .stdin_filepath = args.value("stdin-filepath"),
+                );
         }
         var combined = String.new();
         var exit_code = 0i32;

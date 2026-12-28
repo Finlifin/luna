@@ -235,9 +235,8 @@ impl Display for CguProductDisplay {
         output.write_str("\n  (exports")!;
         for i in 0usize..h.exports.len() {
             let ex = h.exports.get(i).unwrap();
-            let name = self.strings.*.get(ex.name).unwrap_or("");
             output.write_str("\n    (sym ")!;
-            write_sexpr_quoted(output, name)!;
+            write_sexpr_quoted(output, self.strings.*.get(ex.name).unwrap_or(""))!;
             output.write_str(" (sec ")!;
             write_u64_dec(output, ex.section_idx.as(u64))!;
             output.write_str(") (off ")!;
@@ -253,11 +252,10 @@ impl Display for CguProductDisplay {
         output.write_str("\n  (imports")!;
         for i in 0usize..h.imports.len() {
             let im = h.imports.get(i).unwrap();
-            let name = self.strings.*.get(im.symbol).unwrap_or("");
             output.write_str("\n    (ref ")!;
             write_u64_dec(output, i.as(u64))!;
             output.write_str(" ")!;
-            write_sexpr_quoted(output, name)!;
+            write_sexpr_quoted(output, self.strings.*.get(im.symbol).unwrap_or(""))!;
             output.write_str(")")!;
         }
         output.write_str("))")

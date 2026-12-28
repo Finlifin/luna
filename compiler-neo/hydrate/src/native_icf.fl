@@ -67,11 +67,16 @@ fn same_body_section(
     targets: Slice<GlobalSecId>,
     target_offsets: Slice<u32>,
     leaders: Slice<GlobalSecId>,
-) -> bool {
+) -> bool
+where
+    outcomes read(a, b, targets, target_offsets, leaders) and system(),
+{
     let at = a.header.section_tocs.get(sec_a).unwrap();
     let bt = b.header.section_tocs.get(sec_b).unwrap();
-    return false while at.kind != bt.kind or at.align_log2 != bt.align_log2
-        or at.icf_flags != bt.icf_flags or at.byte_len != bt.byte_len
+    return false while at.kind != bt.kind
+        or at.align_log2 != bt.align_log2
+        or at.icf_flags != bt.icf_flags
+        or at.byte_len != bt.byte_len
         or at.reloc_count != bt.reloc_count
         or a.header.wire.target_feature_mask.* != b.header.wire.target_feature_mask.*
         or exp_cnt_a != exp_cnt_b
@@ -85,8 +90,8 @@ fn same_body_section(
 
     let .native_sections { sections: sa, relocs: ra, ... } = a.payload else { return false; }
     let .native_sections { sections: sb, relocs: rb, ... } = b.payload else { return false; }
-    let left = sa[sec_a].bytes.as_slice();
-    let right = sb[sec_b].bytes.as_slice();
+    let left = sa.get_ref(sec_a).unwrap().bytes.as_slice();
+    let right = sb.get_ref(sec_b).unwrap().bytes.as_slice();
     return false while left.len() != right.len();
     for i in 0usize..left.len() {
         return false while left[i].* != right[i].*;
@@ -112,7 +117,14 @@ fn fold_native_functions(
     graph: *CollectedLinkGraph,
     products: Slice<*CguProduct>,
     order: Slice<usize>,
-) -> !AllocErr void {
+) -> !AllocErr void
+where
+    outcomes
+        modify(graph)
+            and kill(graph.icf_leaders.buffer())
+            and read(products, products'reach, order)
+            and heap_effect(),
+{
     let n = order.len();
     let total_secs = graph.total_secs.*;
     return while total_secs == 0usize or graph.cgu_sec_base.len() != n;
@@ -155,7 +167,8 @@ fn fold_native_functions(
         let p = products[order[cgu_i].*].*;
         let h = p.header;
         let wire = h.wire.*;
-        return while wire.payload_kind != .native_sections or wire.region2_bytes != 0u64
+        return while wire.payload_kind != .native_sections
+            or wire.region2_bytes != 0u64
             or builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_DEBUG) != 0u32
             or builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) != 0u32;
         let .native_sections { sections, relocs, debug_bytes } = p.payload else { return; }
@@ -175,7 +188,7 @@ fn fold_native_functions(
             let r_cnt = toc.reloc_count.as(usize);
             return while r_start > relocs.len() or r_cnt > relocs.len() - r_start;
             total_relocs += r_cnt;
-            let bytes = sections[s].bytes.as_slice();
+            let bytes = sections.get_ref(s).unwrap().bytes.as_slice();
             return while toc.kind != .bss_zero and bytes.len() != toc.byte_len.as(usize);
         }
         return while total_relocs != relocs.len();
@@ -206,9 +219,11 @@ fn fold_native_functions(
         let sec_base = graph.cgu_sec_base.get(cgu_i).unwrap();
         let n_local = h.section_tocs.len();
         let abi = h.ipra.abi_flags.*;
-        let fn_abi_ok = h.key.role.* == .normal_fn and h.key.kind.* == .fn_unit
-            and builtin.math.bit_and(abi, IPRA_FLAG_FLURRY_FAST) != 0u8
-            and builtin.math.bit_and(abi, IPRA_FLAG_EXTERN_C) == 0u8;
+        let fn_abi_ok =
+            h.key.role.* == .normal_fn
+                and h.key.kind.* == .fn_unit
+                and builtin.math.bit_and(abi, IPRA_FLAG_FLURRY_FAST) != 0u8
+                and builtin.math.bit_and(abi, IPRA_FLAG_EXTERN_C) == 0u8;
 
         var any_sec_live = false;
         for s in 0usize..n_local {
@@ -254,18 +269,22 @@ fn fold_native_functions(
         for s in 0usize..n_local {
             let gidx = sec_base + s;
             let toc = h.section_tocs.get(s).unwrap();
-            let bytes = sections[s].bytes.as_slice();
+            let bytes = sections.get_ref(s).unwrap().bytes.as_slice();
             let live = graph.sec_alive.get(gidx).unwrap();
-            let text = (toc.kind matches .text_hot or .text_normal or .text_cold)
-                and builtin.math.bit_and(toc.icf_flags, SECTION_FLAG_EXECUTABLE) != 0u8;
+            let text =
+                (toc.kind matches .text_hot or .text_normal or .text_cold)
+                    and builtin.math.bit_and(toc.icf_flags, SECTION_FLAG_EXECUTABLE) != 0u8;
             let exp_cnt = sec_export_count.get(gidx).unwrap();
             let is_primary_fn = s == 0usize and exp_cnt == 1u32;
             let is_cold_subsec = s > 0usize and toc.kind == SectionKind.text_cold and exp_cnt == 0u32;
-            let candidate = live and text and fn_abi_ok
-                and (is_primary_fn or is_cold_subsec)
-                and builtin.math.bit_and(toc.icf_flags, SECTION_FLAG_ICF_ELIGIBLE) != 0u8
-                and builtin.math.bit_and(toc.icf_flags, SECTION_FLAG_ADDRESS_TAKEN) == 0u8
-                and builtin.math.bit_and(toc.icf_flags, SECTION_FLAG_WRITABLE) == 0u8;
+            let candidate =
+                live
+                    and text
+                    and fn_abi_ok
+                    and (is_primary_fn or is_cold_subsec)
+                    and builtin.math.bit_and(toc.icf_flags, SECTION_FLAG_ICF_ELIGIBLE) != 0u8
+                    and builtin.math.bit_and(toc.icf_flags, SECTION_FLAG_ADDRESS_TAKEN) == 0u8
+                    and builtin.math.bit_and(toc.icf_flags, SECTION_FLAG_WRITABLE) == 0u8;
 
             let r_start = toc.reloc_start.as(usize);
             let r_cnt = toc.reloc_count.as(usize);
@@ -277,8 +296,11 @@ fn fold_native_functions(
                 for j in 0usize..r_cnt {
                     let rel = relocs.get(r_start + j).unwrap();
                     let off = rel.offset.as(usize);
-                    return while rel.section_idx != s.as(u32) or off < prev_end
-                        or (rel.kind != R_X86_64_PLT32 and rel.kind != R_X86_64_PC32 and rel.kind != R_X86_64_64);
+                    return while rel.section_idx != s.as(u32)
+                        or off < prev_end
+                        or (rel.kind != R_X86_64_PLT32
+                            and rel.kind != R_X86_64_PC32
+                            and rel.kind != R_X86_64_64);
                     let after_previous = off > prev_end;
                     let hole_end = off + if rel.kind == R_X86_64_64 { 8usize } else { 4usize }
                     return while hole_end > bytes.len();
@@ -301,9 +323,13 @@ fn fold_native_functions(
                             -- The x86 emitter uses PLT32/-4 exclusively for E8 and
                             -- E9 branches. LEA, data pointers and other uses pin the
                             -- referenced section even if its input flags omit that.
-                            let direct = text and rel.kind == R_X86_64_PLT32 and rel.addend == -4i32
-                                and after_previous
-                                and (bytes[off - 1usize].* == 0xE8u8 or bytes[off - 1usize].* == 0xE9u8);
+                            let direct =
+                                text
+                                    and rel.kind == R_X86_64_PLT32
+                                    and rel.addend == -4i32
+                                    and after_previous
+                                    and (bytes[off - 1usize].* == 0xE8u8
+                                        or bytes[off - 1usize].* == 0xE9u8);
                             if slot.winner_rank() == RANK_UNDEF {
                                 return while not direct or not pinned.get(gidx).unwrap();
                                 prev_end = hole_end;
@@ -311,7 +337,8 @@ fn fold_native_functions(
                             }
                             let dst? = slot.winner_cgu() else { return; }
                             let dst_gidx =
-                                graph.cgu_sec_base.get(dst.index()).unwrap() + slot.def_section_idx.*.as(usize);
+                                graph.cgu_sec_base.get(dst.index()).unwrap()
+                                    + slot.def_section_idx.*.as(usize);
                             return while dst_gidx >= total_secs;
                             if not direct {
                                 pinned.set(dst_gidx, true);

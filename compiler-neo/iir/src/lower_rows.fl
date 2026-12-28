@@ -18,7 +18,7 @@ use luna_pool.{
     TypeRef,
     data_is_term,
 }
-use luna_resolution.{ImplOverlay, PtcSolver, normalize_assoc_type, signature_phase}
+use luna_resolution.{ImplOverlay, PtcSolver, normalize_assoc_projection}
 use pipeline.IirVerifyErr;
 use std.prelude.*;
 
@@ -56,6 +56,32 @@ test runtime_carriers_discard_only_verified_reach_paths {
     let qualified = pool.intern(RawTermTag.refinement, 0u32, words.as_slice());
     std.panic.assert_eq(value_core(pool.ref, qualified).unwrap(), refined);
     std.panic.assert_eq(value_core(pool.ref, formal).unwrap(), formal);
+}
+
+test pointer_payload_and_loaded_callback_share_a_carrier {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+    let resolver = InstanceTypes { fc: fc.ref }
+    let words = [TermId.ty_u32.raw_u32(), 1u32, TermId.ty_u32.raw_u32(), 0u32];
+    let sig = pool.intern(RawTermTag.function, 0u32, words.as_slice());
+    let selector = luna_pool.CallbackPredicate.nonescaping_args.selector();
+    let guard = pool.alloc_term(RawTermTag.val_int, selector);
+    let args = [sig.raw_u32(), guard.raw_u32()];
+    let callback = pool.intern(RawTermTag.refinement, 0u32, args.as_slice());
+    let field = pool.alloc_term(RawTermTag.pointer, callback.raw_u32());
+    let optional = pool.alloc_term(RawTermTag.optional, field.raw_u32());
+    let expected = pool.alloc_term(RawTermTag.pointer, sig.raw_u32());
+    let owner = fc.decls.add();
+    let nominal = pool.application(RawTermTag.normal_form_type, owner, [field].as_slice());
+    let ordinary =
+        pool.intern(RawTermTag.refinement, 0u32, [sig.raw_u32(), TermId.val_true.raw_u32()].as_slice());
+    let other = pool.alloc_term(RawTermTag.pointer, ordinary.raw_u32());
+    std.panic.assert_eq(resolver.resolve(TypeRef.pure_core(callback)).unwrap().ty.core, sig);
+    std.panic.assert_eq(resolver.resolve(TypeRef.pure_core(field)).unwrap().ty.core, expected);
+    let nested = resolver.resolve(TypeRef.pure_core(optional)).unwrap().ty.core;
+    std.panic.assert_eq(fc.ref.pool.data_of(nested), expected.raw_u32());
+    std.panic.assert_eq(resolver.resolve(TypeRef.pure_core(nominal)).unwrap().ty.core, nominal);
+    std.panic.assert_eq(resolver.resolve(TypeRef.pure_core(other)).unwrap().ty.core, other);
 }
 
 fn publish_pure_signature(fc: *Fcu, id: DeclId, result: TermId, args: Slice<TermId>) {
@@ -180,15 +206,28 @@ test nested_effect_and_callable_carriers_use_frozen_declarations {
     let custom_env = pool.intern_env(custom_atoms.as_slice());
 
     let hole = pool.runtime_hole(0u16);
-    let recipe = [decider.raw_u32(), TermId.ty_error_row.raw_u32(), 0u32, 2u32, hole.raw_u32(), alloc_term.raw_u32()];
+    let recipe = [
+        decider.raw_u32(),
+        TermId.ty_error_row.raw_u32(),
+        0u32,
+        2u32,
+        hole.raw_u32(),
+        alloc_term.raw_u32(),
+    ];
     let delayed = pool.intern(RawTermTag.comptime_call, 0u32, recipe.as_slice());
     let formal = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let reach_words = [TermId.ty_u32.raw_u32(), TermId.ty_reachability.raw_u32(), formal.raw_u32()];
     let reached = pool.intern(RawTermTag.refinement, 0u32, reach_words.as_slice());
+    let direct = pool.effect_result(reached, op_decl, Slice<TermId>.empty());
+    let expected = pool.effect_result(TermId.ty_u32, op_decl, Slice<TermId>.empty());
     let deferred = pool.error_result(reached, [delayed].as_slice());
 
     -- Effect-qualified deferred result strips the verified reachability path.
     let eff_deferred = pool.effect_result(deferred, op_decl, Slice<TermId>.empty());
+    let direct_result = resolver.resolve(TypeRef.pure_core(direct)).unwrap();
+    std.panic.assert_eq(direct_result.ty, TypeRef.pure_core(expected));
+    std.panic.assert(not direct_result.row_emptied);
+
     let eff_default = resolver.resolve(TypeRef.with_env(eff_deferred, default_env)).unwrap();
     std.panic.assert(eff_default.row_emptied);
     std.panic.assert(eff_default.ty.env.is_empty());
@@ -198,7 +237,8 @@ test nested_effect_and_callable_carriers_use_frozen_declarations {
     let eff_custom = resolver.resolve(TypeRef.with_env(eff_deferred, custom_env)).unwrap();
     std.panic.assert(not eff_custom.row_emptied);
     std.panic.assert(eff_custom.ty.env.is_empty());
-    let eff_custom_inner = TermId.from_raw(fc.ref.pool.extra_word(eff_custom.ty.core, 0usize).unwrap()).unwrap();
+    let eff_custom_inner =
+        TermId.from_raw(fc.ref.pool.extra_word(eff_custom.ty.core, 0usize).unwrap()).unwrap();
     std.panic.assert_eq(fc.ref.pool.tag_of(eff_custom_inner), RawTermTag.error_qualified);
     std.panic.assert_eq(fc.ref.pool.extra_word(eff_custom_inner, 2usize), alloc_term.raw_u32());
 
@@ -227,7 +267,6 @@ test nested_effect_and_callable_carriers_use_frozen_declarations {
     std.panic.assert(opt_default.ty.env.is_empty());
     std.panic.assert_eq(fc.ref.pool.tag_of(opt_default.ty.core), RawTermTag.optional);
     std.panic.assert_eq(fc.ref.pool.data_of(opt_default.ty.core), TermId.ty_u32.raw_u32());
-
 }
 
 test closed_identity_decisions_preserve_distinct_carriers {
@@ -239,22 +278,24 @@ test closed_identity_decisions_preserve_distinct_carriers {
     let err_decl = fc.ref.decls.add();
     let err_ty = pool.alloc_term(RawTermTag.nominal_nullary, err_decl.raw_u32());
     let id_decl = publish_decision(fc.ref, decider_decl, default_global);
-    let id_default = pool.application(
-        RawTermTag.nominal, id_decl,
-        [pool.alloc_term(RawTermTag.runtime_global_addr, default_global.raw_u32())].as_slice(),
-    );
+    let id_default =
+        pool
+            .application(
+                RawTermTag.nominal,
+                id_decl,
+                [pool.alloc_term(RawTermTag.runtime_global_addr, default_global.raw_u32())].as_slice(),
+            );
 
     -- Recipe: DecideCustomErr(hole(0), err_ty) -> !recipe void
     let hole = pool.runtime_hole(0u16);
-    let recipe_words =
-        [
-            decider_decl.raw_u32(),
-            TermId.ty_error_row.raw_u32(),
-            0u32,
-            2u32,
-            hole.raw_u32(),
-            err_ty.raw_u32(),
-        ];
+    let recipe_words = [
+        decider_decl.raw_u32(),
+        TermId.ty_error_row.raw_u32(),
+        0u32,
+        2u32,
+        hole.raw_u32(),
+        err_ty.raw_u32(),
+    ];
     let recipe = pool.intern(RawTermTag.comptime_call, 0u32, recipe_words.as_slice());
     let deferred = pool.error_result(TermId.ty_void, [recipe].as_slice());
     let err_row = pool.intern(RawTermTag.error_row, 0u32, [1u32, recipe.raw_u32()].as_slice());
@@ -278,7 +319,10 @@ test closed_identity_decisions_preserve_distinct_carriers {
 
     -- Case 3: non-global runtime carrier (rigid_param) retains [err_ty].
     let runtime_env =
-        fc.ref.pool.intern_env([RuntimeAtom { kind: .rigid_param, payload_a: 99u32, payload_b: 0u32 }].as_slice());
+        fc
+            .ref
+            .pool
+            .intern_env([RuntimeAtom { kind: .rigid_param, payload_a: 99u32, payload_b: 0u32 }].as_slice());
     let res_rt = resolver.resolve(TypeRef.with_env(deferred, runtime_env)).unwrap();
     std.panic.assert(not res_rt.row_emptied);
     std.panic.assert_eq(fc.ref.pool.tag_of(res_rt.ty.core), RawTermTag.error_qualified);
@@ -290,7 +334,9 @@ test closed_identity_decisions_preserve_distinct_carriers {
     -- Case 4: uninstantiated type argument fails closed with PendingComptimeType.
     let open_e = fc.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let open_recipe =
-        fc.ref.pool
+        fc
+            .ref
+            .pool
             .intern(
                 RawTermTag.comptime_call,
                 0u32,
@@ -301,8 +347,7 @@ test closed_identity_decisions_preserve_distinct_carriers {
                     2u32,
                     hole.raw_u32(),
                     open_e.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let open_def = fc.ref.pool.error_result(TermId.ty_void, [open_recipe].as_slice());
     std
@@ -342,16 +387,15 @@ test closed_identity_decisions_preserve_distinct_carriers {
             )
             .unwrap();
     let np0_read = nb.push_expr(RawOp.local, np0.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_any));
-    let nom_words =
-        [
-            luna_body_ir.BodyOperand.word(0u32),
-            .word(0u32),
-            .word(0u32),
-            .word(0u32),
-            .word(1u32),
-            .word(0u32),
-            .expr(np0_read),
-        ];
+    let nom_words = [
+        luna_body_ir.BodyOperand.word(0u32),
+        .word(0u32),
+        .word(0u32),
+        .word(0u32),
+        .word(1u32),
+        .word(0u32),
+        .expr(np0_read),
+    ];
     let n_lhs =
         nb
             .packet_expr(
@@ -397,11 +441,18 @@ test closed_identity_decisions_preserve_distinct_carriers {
                 TypeRef.pure_core(TermId.ty_error_row),
             )
             .unwrap();
-    publish_pure_signature(fc.ref, nom_decl, TermId.ty_error_row, [TermId.ty_any, TermId.ty_type].as_slice());
+    publish_pure_signature(
+        fc.ref,
+        nom_decl,
+        TermId.ty_error_row,
+        [TermId.ty_any, TermId.ty_type].as_slice(),
+    );
     std.panic.assert(fc.ref.decls.set_body(nom_decl, nb.finish(n_branch).unwrap()));
 
     let nom_recipe =
-        fc.ref.pool
+        fc
+            .ref
+            .pool
             .intern(
                 RawTermTag.comptime_call,
                 0u32,
@@ -412,8 +463,7 @@ test closed_identity_decisions_preserve_distinct_carriers {
                     2u32,
                     hole.raw_u32(),
                     err_ty.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let nom_deferred = fc.ref.pool.error_result(TermId.ty_void, [nom_recipe].as_slice());
     let n_res_def = resolver.resolve(TypeRef.with_env(nom_deferred, def_env)).unwrap();
@@ -456,14 +506,13 @@ test instance_evaluates_recursive_comptime_arithmetic_width_div_two {
             .unwrap();
     let hw_read = hb.push_expr(RawOp.local, h_w.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_usize));
     let h_one = hb.push_expr(RawOp.lit_u64, 1u64, TypeRef.pure_core(TermId.ty_usize));
-    let shr_ops =
-        [
-            luna_body_ir.BodyOperand.word(TermId.ty_usize.raw_u32()),
-            .word(0u32),
-            .word(2u32),
-            .expr(hw_read),
-            .expr(h_one),
-        ];
+    let shr_ops = [
+        luna_body_ir.BodyOperand.word(TermId.ty_usize.raw_u32()),
+        .word(0u32),
+        .word(2u32),
+        .expr(hw_read),
+        .expr(h_one),
+    ];
     let h_shifted =
         hb
             .packet_expr(
@@ -574,7 +623,12 @@ test instance_evaluates_recursive_comptime_arithmetic_width_div_two {
                 TypeRef.pure_core(TermId.ty_error_row),
             )
             .unwrap();
-    publish_pure_signature(fc.ref, veb_decl, TermId.ty_error_row, [TermId.ty_usize, TermId.ty_type].as_slice());
+    publish_pure_signature(
+        fc.ref,
+        veb_decl,
+        TermId.ty_error_row,
+        [TermId.ty_usize, TermId.ty_type].as_slice(),
+    );
     std.panic.assert(fc.ref.decls.set_body(veb_decl, b.finish(outer_if).unwrap()));
 
     let resolver = InstanceTypes { fc: fc.ref }
@@ -592,8 +646,7 @@ test instance_evaluates_recursive_comptime_arithmetic_width_div_two {
                     2u32,
                     pool.alloc_term(RawTermTag.val_int, 1u32).raw_u32(),
                     err_ty.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let d1 = pool.error_result(TermId.ty_void, [r1].as_slice());
     let res1 = resolver.resolve(TypeRef.pure_core(d1)).unwrap();
@@ -602,7 +655,9 @@ test instance_evaluates_recursive_comptime_arithmetic_width_div_two {
 
     -- width = 16 -> 16 -> 8 -> 4 -> 2 -> [err_ty] via `next_width` helper + bitwise `and_op`
     let r16 =
-        fc.ref.pool
+        fc
+            .ref
+            .pool
             .intern(
                 RawTermTag.comptime_call,
                 0u32,
@@ -613,8 +668,7 @@ test instance_evaluates_recursive_comptime_arithmetic_width_div_two {
                     2u32,
                     fc.ref.pool.alloc_term(RawTermTag.val_int, 16u32).raw_u32(),
                     err_ty.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let d16 = fc.ref.pool.error_result(TermId.ty_void, [r16].as_slice());
     let res16 = resolver.resolve(TypeRef.pure_core(d16)).unwrap();
@@ -626,7 +680,7 @@ test instance_evaluates_recursive_comptime_arithmetic_width_div_two {
 fn contains_associated_type(pool: *SemanticPool, term: TermId, depth: usize) -> bool {
     return false while depth >= 64usize;
     let tag = pool.tag_of(term);
-    return true while tag == RawTermTag.associated_type;
+    return true while tag matches .associated_type or .associated_type_call;
     if data_is_term(tag) {
         let inner? = TermId.from_raw(pool.data_of(term)) else { return false; }
         return contains_associated_type(pool, inner, depth + 1usize);
@@ -685,22 +739,6 @@ fn canonical_error_row(pool: *SemanticPool, members: Slice<TermId>) -> TermId {
         words.push(pool.extra_word(qualified, i).unwrap());
     }
     pool.intern(RawTermTag.error_row, 0u32, words.as_slice())
-}
-
-fn assoc_member_index(fc: *Fcu, iface: DeclId, member: DeclId) -> ?u16 {
-    let row = fc.metadata(iface)! {
-        _ => return null,
-    }
-    for i in 0usize..row.associated.len_usize() {
-        let id = fc.associated(iface, i)! {
-            _ => return null,
-        }
-        if id == member {
-            return null while i > u16.MAX.as(usize);
-            return i.as(u16);
-        }
-    }
-    null
 }
 
 -- Resolve concrete associated-type projections exposed once `Self` or type
@@ -858,40 +896,14 @@ fn normalize_associated_type(
         }
     }
 
-    return current while tag != RawTermTag.associated_type;
+    return current while not (tag matches .associated_type or .associated_type_call);
 
-    let iface =
-        DeclId.new(pool.extra_word(current.core, 0usize).unwrap()).ok_or(IirVerifyErr.MalformedTypeRef)!;
-    let member =
-        DeclId.new(pool.extra_word(current.core, 1usize).unwrap()).ok_or(IirVerifyErr.MalformedTypeRef)!;
-    let index? = assoc_member_index(fc, iface, member) else { return current; }
-    let phase = signature_phase(fc, iface, member)! {
-        _ => .runtime_phase,
-    }
-    let receiver = component_ref(pool, current, item(pool, current.core, 2usize)!);
-    var trait_args = Vec<TypeRef>.new();
-    let count = pool.extra_slice(current.core).len_usize();
-    if count > 4usize {
-        for j in 4usize..count {
-            trait_args.push(component_ref(pool, current, item(pool, current.core, j)!));
-        }
-    }
-
+    -- Reuse the same declaration-phase and associated-function selection
+    -- as trait and resource resolution. An unresolved family remains opaque.
     var pt = PerThread<fc>.new(0u16);
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
-    let outcome =
-        normalize_assoc_type(
-            pt.ref,
-            receiver,
-            iface,
-            index,
-            phase,
-            world,
-            inf.ref,
-            ptc.ref,
-            .trait_args = trait_args.as_slice(),
-        );
+    let outcome = normalize_assoc_projection(pt.ref, current, world, inf.ref, ptc.ref);
     let resolved = outcome match {
         .normalized(t) => t,
         _ => return current,
@@ -938,4 +950,142 @@ impl:rows Lower {
         }
         resolved
     }
+}
+
+test associated_family_lowering_preserves_argument_and_rejects_unresolved_members {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let decls = fc.ref.decls;
+    let pool = fc.ref.pool;
+    let iface = decls.add();
+    let member = decls.add();
+    let implementation = decls.add();
+    let family = decls.add();
+    let receiver = pool.alloc_term(RawTermTag.nominal_nullary, decls.add().raw_u32());
+    std.panic.assert(decls.set_associated(iface, [member].as_slice()));
+
+    -- Identity family with one explicit type argument. A pointer to its
+    -- result occurs in the signature of the consuming method.
+    let value = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let body = luna_pool.FrozenConstant.from_term(pool, value).unwrap();
+    std.panic.assert(decls.set_const_value(family, body));
+    let params = [TermId.ty_type.raw_u32(), 1u32, TermId.ty_type.raw_u32(), 0u32];
+    let sig = pool.intern(RawTermTag.function, 0u32, params.as_slice());
+    std.panic.assert(decls.set_signature(family, TypeId.from_term(pool, sig).unwrap()));
+    let function = pool.alloc_term(RawTermTag.val_fn_nullary, family.raw_u32());
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let slots = builder.ref.terms([function].as_slice());
+    let entry = luna_fcu.ImplEntry {
+        trait_decl: iface,
+        impl_decl: implementation,
+        subject: receiver,
+        phase: .runtime,
+        assoc_types: slots,
+    }
+    std.panic.assert(builder.ref.add_for(pool, entry));
+    fc.ref.impl_index.* = builder.freeze();
+
+    var world = ImplOverlay.new();
+    let words =
+        [iface.raw_u32(), member.raw_u32(), receiver.raw_u32(), 0u32, 1u32, TermId.ty_u16.raw_u32()];
+    let call = pool.intern(RawTermTag.associated_type_call, 0u32, words.as_slice());
+    let ptr = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, call.raw_u32()));
+    let resolved = normalize_associated_type<fc.ref>(world.ref, ptr, 0usize).unwrap();
+    let expected = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, TermId.ty_u16.raw_u32()));
+    std.panic.assert_eq(resolved, expected);
+
+    -- The constructor declaration keeps the generic projection. Its
+    -- callback accepts and returns the associated family application.
+    let carrier = decls.add();
+    -- A function signature opens its own binder.
+    let formal = pool.try_bound(1u32, 0u32, 0u32).unwrap();
+    let arg = [iface.raw_u32(), member.raw_u32(), formal.raw_u32(), 0u32, 1u32, TermId.ty_u16.raw_u32()];
+    let projected = pool.intern(.associated_type_call, 0u32, arg.as_slice());
+    let signature = [projected.raw_u32(), 1u32, projected.raw_u32(), 0u32];
+    var info = pipeline.CodegenInfo {
+        strings: fc.ref.strings,
+        declarations: Vec<pipeline.CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: luna_base.Digest256.ZERO,
+    }
+    info.selected.push(carrier);
+    let _ = info.positions.insert(carrier, 0usize);
+    info.fields.push(pool.intern(.function, 0u32, signature.as_slice()));
+    info
+        .declarations
+        .push(
+            pipeline.CodegenDecl {
+                name: luna_base.SymId.empty,
+                kind: .structure,
+                fields: luna_base.ExtraSlice.new(0u32, 1u32).unwrap(),
+                value: null,
+                signature: null,
+            }
+        );
+    let product = pool.application(.nominal, carrier, [receiver].as_slice());
+    let mutator = [TermId.ty_u16.raw_u32(), 1u32, TermId.ty_u16.raw_u32(), 0u32];
+    let concrete = pool.intern(.function, 0u32, mutator.as_slice());
+    let wrong = [TermId.ty_u16.raw_u32(), 1u32, TermId.ty_u32.raw_u32(), 0u32];
+    let other = pool.intern(.function, 0u32, wrong.as_slice());
+    var ir = tests.empty(TypeId.from_term(pool, product).unwrap());
+    let good =
+        ir
+            .append(
+                .fn_ref,
+                1u64,
+                TypeId.from_term(pool, concrete).unwrap(),
+                RuntimeEnvId.empty,
+                tests.origin(),
+            );
+    let bad =
+        ir
+            .append(
+                .fn_ref,
+                2u64,
+                TypeId.from_term(pool, other).unwrap(),
+                RuntimeEnvId.empty,
+                tests.origin(),
+            );
+    let ctor = ir.encode([good].as_slice(), [carrier.raw_u32()].as_slice());
+    ir.root =
+        ir
+            .append(
+                .record,
+                ctor,
+                TypeId.from_term(pool, product).unwrap(),
+                RuntimeEnvId.empty,
+                tests.origin(),
+            );
+    var units = Vec<unit.IirUnit>.new();
+    units.push(ir);
+    info.freeze_projections<fc.ref>(world.ref, units.as_slice()).unwrap();
+    let u = units[0usize];
+    verify_iir.verify_iir_unit(u, fc.ref.pool, .info = info.ref).unwrap();
+    let invalid = u.encode([bad].as_slice(), [carrier.raw_u32()].as_slice());
+    u.root.* =
+        u
+            .append(
+                .record,
+                invalid,
+                TypeId.from_term(fc.ref.pool, product).unwrap(),
+                RuntimeEnvId.empty,
+                tests.origin(),
+            );
+    std
+        .panic
+        .assert(
+            verify_iir.verify_iir_unit(u, fc.ref.pool, .info = info.ref)
+                matches error IirVerifyErr.MalformedTypeRef,
+        );
+
+    let missing = [
+        iface.raw_u32(),
+        fc.ref.decls.add().raw_u32(),
+        receiver.raw_u32(),
+        0u32,
+        1u32,
+        TermId.ty_u16.raw_u32(),
+    ];
+    let unknown =
+        TypeRef.pure_core(fc.ref.pool.intern(RawTermTag.associated_type_call, 0u32, missing.as_slice()));
+    std.panic.assert_eq(normalize_associated_type<fc.ref>(world.ref, unknown, 0usize).unwrap(), unknown);
 }

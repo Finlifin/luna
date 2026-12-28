@@ -144,12 +144,9 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
                 let x = when {
                     a.pending()
                         and a.payload_a.as(usize)
-                            < tr
-                                .len_usize() =>
+                            < tr.len_usize() =>
                         self.environments.values.get(tr.start_usize() + a.payload_a.as(usize)).unwrap(),
-                    a
-                        .inherited_slot()
-                        .is_some() =>
+                    a.inherited_slot().is_some() =>
                         RuntimeAtom {
                             kind: .bound_var,
                             payload_a: a.payload_a,

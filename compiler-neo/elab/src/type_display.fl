@@ -236,10 +236,8 @@ impl TypePrinter {
                 out.push_str(self.decl_name(data));
             },
 
-            (tag
-                matches .runtime_global_val
-                or .nominal_nullary
-                or .val_fn_nullary) => out.push_str(self.decl_name(data)),
+            (tag matches .runtime_global_val or .nominal_nullary or .val_fn_nullary) =>
+                out.push_str(self.decl_name(data)),
             tag == RawTermTag.runtime_global_addr => {
                 out.push_str(self.decl_name(data));
                 out.push_str(".ref");
@@ -263,10 +261,8 @@ impl TypePrinter {
             },
 
             (tag matches .record or .val_record) => self.record(out, children),
-            (tag
-                matches .associated_type
-                or .associated_value
-                or .associated_type_call) => self.associated(out, children),
+            (tag matches .associated_type or .associated_value or .associated_type_call) =>
+                self.associated(out, children),
             tag == RawTermTag.contextual_code
                 or tag
                     == RawTermTag.code_pattern =>
@@ -313,46 +309,45 @@ impl TypePrinter {
 
     fn primitive(self, out: *TypeOutput, term: TermId) {
         let pool = self.fc.pool;
-        let names =
-            [
-                "Type",
-                "Object",
-                "bool",
-                "char",
-                "str",
-                "Symbol",
-                "Integer",
-                "Float",
-                "unit",
-                "void",
-                "NoReturn",
-                "Continuation",
-                "MemoryView",
-                "MemoryEffect",
+        let names = [
+            "Type",
+            "Object",
+            "bool",
+            "char",
+            "str",
+            "Symbol",
+            "Integer",
+            "Float",
+            "unit",
+            "void",
+            "NoReturn",
+            "Continuation",
+            "MemoryView",
+            "MemoryEffect",
 
-                "i8",
-                "i16",
-                "i32",
-                "i64",
-                "i128",
-                "u8",
-                "u16",
-                "u32",
-                "u64",
-                "u128",
-                "isize",
-                "usize",
-                "f16",
-                "bf16",
-                "f32",
-                "f64",
+            "i8",
+            "i16",
+            "i32",
+            "i64",
+            "i128",
+            "u8",
+            "u16",
+            "u32",
+            "u64",
+            "u128",
+            "isize",
+            "usize",
+            "f16",
+            "bf16",
+            "f32",
+            "f64",
 
-                "Type.vars.Closure",
-                "Type.vars.EffectRow",
-                "Type.vars.ErrorRow",
-                "Type.vars.ReachSet",
-                "Type.vars.Any",
-            ];
+            "Type.vars.Closure",
+            "Type.vars.EffectRow",
+            "Type.vars.ErrorRow",
+            "Type.vars.ReachSet",
+            "Type.vars.Any",
+        ];
         if term.raw_u32().as(usize) < names.len() {
             return out.push_str(names[term.raw_u32().as(usize)].*);
         }
@@ -687,16 +682,15 @@ impl TypePrinter {
 test object_display_separates_positional_values_from_type_metadata {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let key = fc.ref.strings.intern("flag").unwrap();
-    let words =
-        [
-            2u32,
-            key.raw_u32(),
-            TermId.val_true.raw_u32(),
-            u32.MAX,
-            TermId.val_int_0.raw_u32(),
-            TermId.ty_bool.raw_u32(),
-            TermId.ty_i32.raw_u32(),
-        ];
+    let words = [
+        2u32,
+        key.raw_u32(),
+        TermId.val_true.raw_u32(),
+        u32.MAX,
+        TermId.val_int_0.raw_u32(),
+        TermId.ty_bool.raw_u32(),
+        TermId.ty_i32.raw_u32(),
+    ];
     let value = fc.ref.pool.intern(RawTermTag.val_record, 0u32, words.as_slice());
     let printer = TypePrinter { fc: fc.ref }
     let text = printer.format(TypeRef.pure_core(value));
@@ -709,5 +703,7 @@ test signature_display_marks_the_collected_parameter {
     let words = [ty, 3u32, ty, ty, ty, 0u32, luna_base.SymId.empty.raw_u32(), 6u32, luna_pool.COLLECTORS];
     let sig = fc.ref.pool.intern_checked(.function, 0u32, words.as_slice()).unwrap();
     let printer = TypePrinter { fc: fc.ref }
-    std.panic.assert(printer.format(TypeRef.pure_core(sig)).as_str() == "fn(Type, ...Type, ...Type) -> Type");
+    std
+        .panic
+        .assert(printer.format(TypeRef.pure_core(sig)).as_str() == "fn(Type, ...Type, ...Type) -> Type");
 }

@@ -1,0 +1,19 @@
+struct Entry { item: Type }
+pure comptime fn Maybe(e: Entry) -> Type { ?e.item }
+pure comptime fn Ref(e: Entry) -> Type { *e.item }
+impl Entry {
+    pure comptime fn Maybe(self) -> Type { ?self.item }
+    pure comptime fn Ref(self) -> Type { *self.item }
+}
+
+const MAYBE = Maybe(Entry { item: i32 });
+const REF = Ref(Entry { item: bool });
+const MAYBE_SELF = (Entry { item: i32 }).Maybe();
+const REF_SELF = (Entry { item: bool }).Ref();
+pub fn main() -> i32 {
+    inline if MAYBE == ?i32 and REF == *bool and MAYBE == MAYBE_SELF and REF == REF_SELF {
+        42i32
+    } else {
+        0i32
+    }
+}

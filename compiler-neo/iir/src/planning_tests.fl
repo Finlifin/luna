@@ -66,6 +66,50 @@ fn plan(reverse: bool, level: u8, .entry: ?DeclId = null, .size: u8 = 0u8) -> St
     dump_cgu_plan(result.ref)
 }
 
+test single_unit_planning_preserves_runtime_groups_and_keys {
+    var pool = luna_pool.SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, luna_pool.TermId.ty_u32).unwrap();
+    for i in 0usize..3usize {
+        var cfg = configured(2u8);
+        cfg.include_runtime = i == 2usize;
+        var direct = tests.empty(ty);
+        var sorted = tests.empty(ty);
+        direct.behavior.has_capturing_effect = i != 0usize;
+        sorted.behavior.has_capturing_effect = i != 0usize;
+        direct.refresh_hash(pool.ref);
+        sorted.refresh_hash(pool.ref);
+        var units = Vec<IirUnit>.new();
+        units.push(sorted);
+        let expected = CguPlan.build(units, cfg, pool.ref);
+        let actual = CguPlan.single(direct, cfg, pool.ref);
+        std.panic.assert_eq(actual.groups.len(), if i == 1usize { 2usize } else { 1usize });
+        std.panic.assert_eq(dump_cgu_plan(actual.ref).as_str(), dump_cgu_plan(expected.ref).as_str());
+    }
+}
+
+fn wrapper_key(wrapper: bool, is_test: bool, main: bool) -> Digest256 {
+    var pool = luna_pool.SemanticPool.new();
+    var unit = tests.empty(TypeId.from_term(pool.ref, luna_pool.TermId.ty_u32).unwrap());
+    unit.link_attrs.is_test = is_test;
+    unit.refresh_hash(pool.ref);
+    var config = configured(2u8);
+    config.test_wrappers = wrapper;
+    if main {
+        config.entry = unit.key.decl;
+    }
+    var units = Vec<IirUnit>.new();
+    units.push(unit);
+    let result = CguPlan.build(units, config, pool.ref);
+    result.groups[0usize].cache_key.*
+}
+
+test test_dispatch_changes_only_wrapped_test_objects {
+    let batch = wrapper_key(true, true, false);
+    std.panic.assert(batch != wrapper_key(false, true, false));
+    std.panic.assert(batch != wrapper_key(false, true, true));
+    std.panic.assert_eq(wrapper_key(false, false, false), wrapper_key(true, false, false));
+}
+
 test cgu_keys_ignore_discovery_order_and_preserve_target_configuration {
     let first = plan(true, 2u8);
     let second = plan(false, 2u8);
@@ -124,11 +168,9 @@ fn method_key(reverse: bool, child: TermId) -> Digest256 {
                 impl_decl: u.physical_key.decl,
                 interface_type: pool.alloc_term(RawTermTag.trait_object_nullary, iface.raw_u32()),
                 iface: iface,
-                member: null,
-                slot: 0u32,
+                slot: 1u32,
                 subject: subject,
-                signature: sig,
-                target: u.physical_key,
+                body: .invoke { member: DeclId.new(9u32).unwrap(), signature: sig, target: u.physical_key },
             },
         );
     var config = configured(2u8);
@@ -286,7 +328,10 @@ test iir_verify_err_sexpr_display_and_snd06_tables {
     u.statics.push(DeclId.new(0u32).unwrap());
     std
         .panic
-        .assert(verify_iir.verify_iir_unit(u.ref, pool.ref, .info = info.ref) matches error pipeline.IirVerifyErr.InvalidTableIndex);
+        .assert(
+            verify_iir.verify_iir_unit(u.ref, pool.ref, .info = info.ref)
+                matches error pipeline.IirVerifyErr.InvalidTableIndex,
+        );
 
     -- Concrete static entry passes.
     info
@@ -307,5 +352,217 @@ test iir_verify_err_sexpr_display_and_snd06_tables {
     info.declarations[0usize].signature.* = rigid;
     std
         .panic
-        .assert(verify_iir.verify_iir_unit(u.ref, pool.ref, .info = info.ref) matches error pipeline.IirVerifyErr.UnsubstitutedRigid);
+        .assert(
+            verify_iir.verify_iir_unit(u.ref, pool.ref, .info = info.ref)
+                matches error pipeline.IirVerifyErr.UnsubstitutedRigid,
+        );
+}
+
+use luna_base.{ExtraSlice, SymId}
+use luna_pool.RuntimeEnvId;
+use pipeline.{CguUnit, CodegenIntrinsic, CodegenOptionCase, DebugLevel, IntrinsicOperation}
+
+fn one_group(pool: *SemanticPool, u: IirUnit) -> CguUnit {
+    var plan = CguPlan.single(u, configured(2u8), pool);
+    plan.groups.pop().unwrap()
+}
+
+fn local_key(
+    pool: *SemanticPool,
+    group: *CguUnit,
+    info: *CodegenInfo,
+    .detail: DebugLevel = .none,
+) -> Digest256 {
+    var cfg = configured(2u8);
+    cfg.info = info;
+    cfg.debug = detail;
+    cgu.compute_cgu_digest(group, cfg, pool, Digest128.ZERO)
+}
+
+test cgu_follows_recursive_fields_and_only_its_own_debug_range {
+    var pool = SemanticPool.new();
+    let first = pool.alloc_term(RawTermTag.nominal_nullary, 1u32);
+    let second = pool.alloc_term(RawTermTag.nominal_nullary, 2u32);
+    let pointer = pool.alloc_term(RawTermTag.pointer, first.raw_u32());
+    var u = tests.empty(TypeId.from_term(pool.ref, first).unwrap());
+    let owner = u.physical_key;
+    u.refresh_hash(pool.ref);
+    let group = one_group(pool.ref, u);
+    var strings = StringPool.new();
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    for i in 0u32..4u32 {
+        info
+            .declarations
+            .push(
+                CodegenDecl {
+                    name: SymId.empty,
+                    kind: .structure,
+                    fields: ExtraSlice.new(i, 1u32).unwrap(),
+                    value: null,
+                    signature: null,
+                },
+            );
+    }
+    info.fields.push(TermId.ty_u32);
+    info.fields.push(second);
+    info.fields.push(pointer);
+    info.fields.push(TermId.ty_u8);
+    let baseline = local_key(pool.ref, group.ref, info.ref);
+    info.digest = Digest256.blake3_str("leaf");
+    info.fields.set(3usize, TermId.ty_u16);
+    std.panic.assert_eq(baseline, local_key(pool.ref, group.ref, info.ref));
+    info.fields.set(2usize, TermId.ty_u16);
+    std.panic.assert(baseline != local_key(pool.ref, group.ref, info.ref));
+    info.fields.set(2usize, pointer);
+    var other = owner;
+    other.decl = DeclId.new(3u32).unwrap();
+    for key in [owner, other] {
+        let at = info.debug.positions.len().as(u32);
+        info.debug.positions.push(debug.DebugPosition { line: 1u32, column: 3u32 });
+        let _ =
+            info
+                .debug
+                .ranges
+                .insert(
+                    key,
+                    debug.DebugRange {
+                        positions: ExtraSlice.new(at, 1u32).unwrap(),
+                        locals: ExtraSlice.EMPTY,
+                    },
+                );
+    }
+    let lines = local_key(pool.ref, group.ref, info.ref, .detail = .lines);
+    info.debug.positions[1usize].line.* = 9u32;
+    std.panic.assert_eq(lines, local_key(pool.ref, group.ref, info.ref, .detail = .lines));
+    info.debug.positions[0usize].line.* = 5u32;
+    std.panic.assert(lines != local_key(pool.ref, group.ref, info.ref, .detail = .lines));
+    std.panic.assert_eq(baseline, local_key(pool.ref, group.ref, info.ref));
+}
+
+test cgu_indexes_intrinsics_by_variant_and_option_cases_by_caller {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    var u = tests.empty(ty);
+    let owner = u.physical_key;
+    let family = DeclId.new(7u32).unwrap();
+    let x = u.append(.lit_u64, 3u64, ty, RuntimeEnvId.empty, tests.origin());
+    let args = [x];
+    let aux = [family.raw_u32(), 2u32, IntrinsicOperation.count_ones.code(), 0u32];
+    let data = u.encode(args.as_slice(), aux.as_slice());
+    u.root = u.append(.intrinsic_op, data, ty, RuntimeEnvId.empty, tests.origin());
+    u.refresh_hash(pool.ref);
+    let group = one_group(pool.ref, u);
+    var strings = StringPool.new();
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    info.intrinsics.push(CodegenIntrinsic { family: family, variant: 2u32, operation: .count_ones });
+    let row = CodegenOptionCase { subject: TermId.ty_u32, is_some: owner, make_null: owner }
+    info.option_cases.push(row);
+    let baseline = local_key(pool.ref, group.ref, info.ref);
+    var other = owner;
+    other.decl = family;
+    var remote = row;
+    remote.caller = other;
+    info.option_cases.push(remote);
+    remote.caller = null;
+    remote.subject = TermId.ty_u64;
+    info.option_cases.push(remote);
+    info.intrinsics.push(CodegenIntrinsic { family: family, variant: 3u32, operation: .leading_zeros });
+    std.panic.assert_eq(baseline, local_key(pool.ref, group.ref, info.ref));
+    info.intrinsics[0usize].operation.* = .leading_zeros;
+    std.panic.assert(baseline != local_key(pool.ref, group.ref, info.ref));
+    info.intrinsics[0usize].operation.* = .count_ones;
+    info.option_cases[0usize].make_null.* = other;
+    std.panic.assert(baseline != local_key(pool.ref, group.ref, info.ref));
+}
+
+test cgu_hashes_only_the_witness_selected_by_a_cast {
+    var pool = SemanticPool.new();
+    let iface = DeclId.new(11u32).unwrap();
+    let selected = DeclId.new(17u32).unwrap();
+    let erased = pool.alloc_term(RawTermTag.trait_object_nullary, iface.raw_u32());
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let result = TypeId.from_term(pool.ref, erased).unwrap();
+    var u = tests.empty(result);
+    let value = u.append(.lit_u64, 42u64, ty, RuntimeEnvId.empty, tests.origin());
+    let inputs = [value];
+    let aux = [iface.raw_u32(), ty.term().raw_u32(), 0u32, 0u32, selected.raw_u32(), 0u32];
+    let data = u.encode(inputs.as_slice(), aux.as_slice());
+    u.root = u.append(.dyn_cast, data, result, RuntimeEnvId.empty, tests.origin());
+    let target = u.physical_key;
+    u.refresh_hash(pool.ref);
+    let group = one_group(pool.ref, u);
+    var strings = StringPool.new();
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    let words = [ty.term().raw_u32(), 1u32, ty.term().raw_u32(), 2u32];
+    let sig = pool.intern(RawTermTag.function, 0u32, words.as_slice());
+    let member = DeclId.new(12u32).unwrap();
+    let body = pipeline.CodegenMethodBody.invoke { member: member, target: target, signature: sig }
+    let owner = group.units[0usize];
+    let missing = verify_iir.verify_iir_unit(owner, pool.ref, .info = info.ref);
+    std.panic.assert(missing matches error .InvalidTableIndex);
+    info.methods.push(CodegenMethod.destructor(iface, erased, selected, ty.term()));
+    verify_iir.verify_iir_unit(owner, pool.ref, .info = info.ref).unwrap();
+    let trivial = local_key(pool.ref, group.ref, info.ref);
+    info
+        .methods[0usize]
+        .steps
+        .push(pipeline.CodegenDropStep { ty: ty.term(), path: ExtraSlice.EMPTY, target: target });
+    std.panic.assert(trivial != local_key(pool.ref, group.ref, info.ref));
+    info
+        .methods
+        .push(
+            CodegenMethod {
+                interface_type: erased,
+                iface: iface,
+                impl_decl: selected,
+                slot: 1u32,
+                subject: ty.term(),
+                body: body,
+            },
+        );
+    let before = local_key(pool.ref, group.ref, info.ref);
+    info
+        .methods
+        .push(
+            CodegenMethod {
+                interface_type: erased,
+                iface: iface,
+                impl_decl: DeclId.new(23u32).unwrap(),
+                slot: 1u32,
+                subject: ty.term(),
+                body: body,
+            },
+        );
+    info
+        .methods
+        .push(
+            CodegenMethod {
+                interface_type: erased,
+                iface: iface,
+                impl_decl: selected,
+                slot: 1u32,
+                subject: TermId.ty_u64,
+                body: body,
+            },
+        );
+    std.panic.assert_eq(before, local_key(pool.ref, group.ref, info.ref));
+    var other = target;
+    other.dispatch_hash = Digest128.hash_str("different instance");
+    info.methods[1usize].body.* = .invoke { member: member, target: other, signature: sig }
+    std.panic.assert(before != local_key(pool.ref, group.ref, info.ref));
 }

@@ -46,15 +46,16 @@ impl TpdeRegFile {
         let callee = abi.gp_callee_saved.as(u16).as(u32);
         let target = RegTargetConfig.x86_64_sysv();
         Self {
-            core: TpdeRegCache.from_custom_masks(
-                allocatable,
-                caller,
-                callee,
-                target.vec_allocable_mask,
-                target.vec_caller_saved_mask,
-                target.vec_callee_saved_mask,
-                target,
-            ),
+            core: TpdeRegCache
+                .from_custom_masks(
+                    allocatable,
+                    caller,
+                    callee,
+                    target.vec_allocable_mask,
+                    target.vec_caller_saved_mask,
+                    target.vec_callee_saved_mask,
+                    target,
+                ),
         }
     }
 
@@ -316,15 +317,16 @@ where
         let maybe_slot = guard.val_slot;
         self.regs.unlock_reg(guard);
         if maybe_slot is sid? do {
-            let _ = self
-                .vals
-                .dec_ref_and_release(
-                    sid.index(),
-                    reg.raw_u8(),
-                    TPDE_BANK_GPR,
-                    self.loop_depth.*,
-                    self.regs.core,
-                );
+            let _ =
+                self
+                    .vals
+                    .dec_ref_and_release(
+                        sid.index(),
+                        reg.raw_u8(),
+                        TPDE_BANK_GPR,
+                        self.loop_depth.*,
+                        self.regs.core,
+                    );
         }
     }
 
@@ -519,15 +521,16 @@ where
 
         let bb_end = map_tpde_enc_err(self.code.cur_offset_u32())!;
         let plan_kind: TpdePlanKind = if row.kind == .theta { .theta_body } else { .seq }
-        let _ = self
-            .plan
-            .try_push_region(
-                region_id.raw_u32(),
-                plan_kind,
-                self.loop_depth.*.as(u16),
-                .start_offset = bb_start,
-                .byte_len = bb_end - bb_start,
-            )!;
+        let _ =
+            self
+                .plan
+                .try_push_region(
+                    region_id.raw_u32(),
+                    plan_kind,
+                    self.loop_depth.*.as(u16),
+                    .start_offset = bb_start,
+                    .byte_len = bb_end - bb_start,
+                )!;
         var bb_flags = BB_FLAG_CAN_FALLTHROUGH;
         if row.kind == .theta {
             bb_flags = (bb_flags'bitvec or BB_FLAG_LOOP_HEADER'bitvec).as(u16);

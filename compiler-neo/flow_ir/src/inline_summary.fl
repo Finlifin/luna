@@ -284,8 +284,9 @@ pure fn is_zero_hot_cost_op(hot: FlowNodeHotRow) -> bool {
     return true while hot.flags.is_cold;
     hot.op match {
         .const_unit or .opt_none or .region_out or .stack_slot or .ptr_field or .runtime_trap => true,
-        .apply_direct or .apply_indirect or .apply_dyn =>
-            hot.result_ty.term().raw_u32() == luna_pool.TermId.ty_noreturn.raw_u32(),
+        .apply_direct
+        or .apply_indirect
+        or .apply_dyn => hot.result_ty.term().raw_u32() == luna_pool.TermId.ty_noreturn.raw_u32(),
         _ => false,
     }
 }
@@ -647,7 +648,8 @@ where
     }
 
     return error FlowErr.InvalidSummary while actuals.len() != slice_ref.arg_vals.len();
-    let chains = inline_chains.map_call(caller, target_region, slice_ref.origins.as_slice(), actuals.as_slice())!;
+    let chains =
+        inline_chains.map_call(caller, target_region, slice_ref.origins.as_slice(), actuals.as_slice())!;
     var spliced: u32 = 0u32;
     -- The presence of a caller drop alone cannot prove equivalence.
     let merged_drops = 0u32;
@@ -736,7 +738,9 @@ where
             }
         }
         spliced_ids.try_push(pushed.raw_u32())!;
-        if not fnode.is_drop_node { last_node = pushed; }
+        if not fnode.is_drop_node {
+            last_node = pushed;
+        }
         spliced += 1u32;
     }
 
@@ -1067,9 +1071,19 @@ test tiny_hot_accessor_classification_and_gates {
             );
     var lrow3 = leaf.region_row(lr).unwrap();
     lrow3.nodes =
-        leaf.push_extra_words([add_nid.raw_u32(), trap_nid.raw_u32(), slot_nid.raw_u32(), fld_nid.raw_u32(), st_nid.raw_u32()].as_slice());
+        leaf
+            .push_extra_words(
+                [
+                    add_nid.raw_u32(),
+                    trap_nid.raw_u32(),
+                    slot_nid.raw_u32(),
+                    fld_nid.raw_u32(),
+                    st_nid.raw_u32(),
+                ].as_slice(),
+            );
     let _ = leaf.try_update_region_row(lr, lrow3);
-    let local_store_sum = build_inline_summary(leaf.ref, .normal, IsaFeatureMask.BASELINE, 16u32, false, 48u32);
+    let local_store_sum =
+        build_inline_summary(leaf.ref, .normal, IsaFeatureMask.BASELINE, 16u32, false, 48u32);
     std.panic.assert(not local_store_sum.has_mem_write);
     std.panic.assert_eq(local_store_sum.inst_cost, 2u32);
 
@@ -1095,7 +1109,12 @@ test tiny_hot_accessor_classification_and_gates {
     std.panic.assert(not is_hot_inline_profitable(tiered.ref, mid_cfg, true));
 }
 
-fn binary_leaf(key: PhysicalCodegenKey, ty_u64: TypeId, opcode: u32, env: luna_pool.RuntimeEnvId) -> FlowGraph {
+fn binary_leaf(
+    key: PhysicalCodegenKey,
+    ty_u64: TypeId,
+    opcode: u32,
+    env: luna_pool.RuntimeEnvId,
+) -> FlowGraph {
     var leaf = FlowGraph.new(key, luna_base.SymId.empty);
     let a0 = leaf.alloc_region_arg_val().unwrap();
     let lr =

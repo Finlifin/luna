@@ -36,7 +36,6 @@ use builtin.math.{bit_and, bit_or}
 use luna_base.{
     CompilerDiag,
     DeclId,
-    diag_codes,
     DiagSpan,
     Digest128,
     Digest256,
@@ -45,6 +44,7 @@ use luna_base.{
     PackageId,
     StringPool,
     SymId,
+    diag_codes,
     emit_diag,
     str_as_bytes,
 }
@@ -413,14 +413,16 @@ fn compute_config_digest(
     abi_hash: Digest128,
 ) -> Digest128 {
     var h = FastHasher128.new();
-    h.write_str("flhp-config/v2");
+    h.write_str("flhp-config/v3");
     let cfg = proj.configuration.*.bytes;
     h.write_bytes(cfg.as_slice());
     let abi = abi_hash.bytes;
     h.write_bytes(abi.as_slice());
-    h.write_str(opts.backend'tag_name);
-    h.write_u32(opts.opt_level.as(u32));
-    h.write_str(opts.target_cpu'tag_name);
+    let build =
+        target_backend
+            .atom_build(opts, native_pipeline.active_backend(.build_cmd(.native_object), opts))
+            .bytes;
+    h.write_bytes(build.as_slice());
     h.write_str(opts.hydrate_mode'tag_name);
     h.write_u64(req.entry.len().as(u64));
     h.write_str(req.entry);
@@ -450,12 +452,14 @@ fn snapshot_path(
     abi_hash: Digest128,
 ) -> String {
     var h = FastHasher128.new();
-    h.write_str("flhp-snap-path/v2");
+    h.write_str("flhp-snap-path/v3");
     let abi = abi_hash.bytes;
     h.write_bytes(abi.as_slice());
-    h.write_str(opts.backend'tag_name);
-    h.write_u32(opts.opt_level.as(u32));
-    h.write_str(opts.target_cpu'tag_name);
+    let build =
+        target_backend
+            .atom_build(opts, native_pipeline.active_backend(.build_cmd(.native_object), opts))
+            .bytes;
+    h.write_bytes(build.as_slice());
     h.write_u64(req.entry.len().as(u64));
     h.write_str(req.entry);
     h.write_u64(output_path.len().as(u64));
@@ -480,13 +484,12 @@ fn compute_req_env_digest(
         _ => return null,
     }
     var h = FastHasher128.new();
-    h.write_str("flhp-req-env/v2");
+    h.write_str("flhp-req-env/v3");
     let abi = abi_hash.bytes;
     h.write_bytes(abi.as_slice());
     h.write_str(cmd'tag_name);
-    h.write_str(opts.backend'tag_name);
-    h.write_u32(opts.opt_level.as(u32));
-    h.write_str(opts.target_cpu'tag_name);
+    let build = target_backend.atom_build(opts, native_pipeline.active_backend(cmd, opts)).bytes;
+    h.write_bytes(build.as_slice());
     h.write_str(opts.hydrate_mode'tag_name);
     h.write_str(opts.build_mode'tag_name);
     h.write_u32(opts.no_sysroot.select(1u32, 0u32));
@@ -1005,17 +1008,14 @@ fn pwrite_slice_range(fd: i32, buf: Slice<u8>, off: usize, len: usize) -> bool {
     true
 }
 
-fn fill_int3_padded_slot(dst: *Vec<u8>, code: *Vec<u8>, slot_cap: usize) -> bool
-where
-    requires separated(dst.buffer(), code.buffer()),
-{
+fn fill_int3_padded_slot(dst: *Vec<u8>, code: *Vec<u8>, slot_cap: usize) -> bool {
     dst.clear();
     let code_len = code.len();
     return false while slot_cap == 0usize or code_len > slot_cap or slot_cap > dst.capacity();
     unsafe {
         let base = dst.as_addr();
         if code_len > 0usize {
-            builtin.mem.copy_bytes_nonoverlapping(base, code.as_addr(), code_len);
+            builtin.mem.copy_bytes_nonoverlapping(base, code.as_slice().as_addr(), code_len);
         }
         let pad = slot_cap - code_len;
         if pad > 0usize {
@@ -1306,10 +1306,7 @@ fn restore_calls(
     original: Digest128,
     entry: FlpatchEntryView,
     image: *Vec<u8>,
-) -> bool
-where
-    requires separated(compiled.code_bytes.buffer(), image.buffer()),
-{
+) -> bool {
     return false while compiled.calls.* != original;
     return compiled.call_offsets.is_empty() while original == Digest128.ZERO;
     return false while compiled.call_offsets.is_empty() or entry.file_off > image.len().as(u64);
@@ -1758,7 +1755,15 @@ fn persist_hotpatch_snapshot(
         image_digest = Digest128.fast_hash_bytes(image.as_slice());
         publish_project_receipt(proj, opts, req, output_path, abi_hash, flpatch_digest, image_digest);
         return while fc.decls.first_local() == 0u32;
-        let leaf_key? = mounted_leaf_key(fc, proj, sources, opts, req, output_path, abi_hash) else {
+        let leaf_key? = mounted_leaf_key(
+            fc,
+            proj,
+            sources,
+            opts,
+            req,
+            output_path,
+            abi_hash,
+        ) else {
             return;
         }
         config = leaf_key;
@@ -2127,11 +2132,12 @@ fn surgical_elaborate_leaf_subset(
     scope: *luna_resolve.ResolvedPackageSet,
     lowered: Vec<luna_hir.FileHir>,
     target_file_idx: usize,
-    changed_ords: *Vec<usize>,
+    changed_ords: Vec<usize>,
     fuel: u64,
 ) -> ?SurgicalElabResult
 where
-    requires separated(fc, changed_ords),
+    requires separated(proj, fc.pool),
+    requires separated(proj'reach, fc.pool),
 {
     var files = Vec<luna_hir.FileHir>.new();
     files.append(lowered.ref);
@@ -2171,8 +2177,11 @@ where
 
     var changed_decls = Vec<DeclId>.with_capacity(changed_ords.len());
     var bindings = codegen.Bindings {}
+    let packages = luna_elab.NameColumn { values: names }
+    let modules = luna_elab.NameColumn { values: paths }
     var ok = true;
     do {
+        var target: ?UnitInput = null;
         var inputs = Vec<UnitInput>.with_capacity(files.len());
         for i in 0usize..files.len() {
             var input = UnitInput.new(files[i], ranges[i].*).unwrap();
@@ -2185,18 +2194,21 @@ where
             input.sysroot_count = 0usize;
             input.builtin_root = null;
             input.attrs_root = null;
-            input.package_names = names.as_slice();
-            input.module_names = paths.as_slice();
-            input.package_name = names.get(files[i].pkg.*.index());
-            input.module_name = paths.get(files[i].module.*.index());
+            input.package_names = packages.ref;
+            input.module_names = modules.ref;
+            input.package_name = packages.values.get(files[i].pkg.*.index());
+            input.module_name = modules.values.get(files[i].module.*.index());
             if i == 0usize {
                 items = LanguageItems.collect(fc, input);
             }
             input.language_items = items.ref;
+            if i == target_file_idx {
+                target = input;
+            }
             inputs.push(input);
         }
 
-        let target_input = inputs[target_file_idx].*;
+        let target_input = target?;
         let target_mod = target_input.hir.module.*.index();
         var pt = PerThread<fc>.new(0u16);
         var checks = luna_verify.CallbackChecks.new();
@@ -2308,8 +2320,8 @@ where
                 files,
                 ranges,
                 links,
-                names,
-                paths,
+                packages.values,
+                modules.values,
                 source_names,
                 items,
                 snapshot,
@@ -2462,7 +2474,7 @@ fn compile_dirty_file_patches(
             scope.ref,
             lowered,
             target_file_idx,
-            changed_ords.ref,
+            changed_ords,
             req.fuel,
         ) else {
             return false;
@@ -2509,8 +2521,12 @@ fn compile_dirty_file_patches(
         let mdecl = changed_decls.get(ci).unwrap();
 
         let compiled_opt = native_pipeline_lower
-            .compile_single_leaf_for_hotpatch<
-                mini_fc.ref>(mini_proj.primary, mdecl, mini_opts, mini_bindings.ref)! {
+            .compile_single_leaf_for_hotpatch<mini_fc.ref>(
+                mini_proj.primary,
+                mdecl,
+                mini_opts,
+                mini_bindings.ref,
+            )! {
             _ => return false,
         }
         let compiled? = compiled_opt else { return false; }
@@ -2641,7 +2657,7 @@ fn try_verified_leaf_patch(
 ) -> bool
 where
     quote fc: *Fcu,
-    requires separated(fc, bindings),
+    requires separated(fc, union_view(bindings, req'reach)),
 {
     return false while not is_eligible_hotpatch_build(cmd, req, opts, proj)
         or isolated_project(proj)
@@ -2752,8 +2768,7 @@ where
                 or entry.file_off == 0u64
                 or entry.alloc_cap == 0u64;
             let result = native_pipeline_lower
-                .compile_single_leaf_for_hotpatch<
-                    fc>(
+                .compile_single_leaf_for_hotpatch<fc>(
                     proj.primary.*,
                     id,
                     opts,
@@ -3193,7 +3208,13 @@ fn try_pre_read_fast_hotpatch(cmd: DriverCommand, req: SemanticRequest, opts: Se
     var snap? = deserialize_snapshot(snap_bytes.as_slice()) else { return false; }
     return false while not snap.single_no_sysroot or snap.files.is_empty();
 
-    let cur_env? = compute_req_env_digest(cmd, req, opts, output_path.as_str(), abi_hash) else {
+    let cur_env? = compute_req_env_digest(
+        cmd,
+        req,
+        opts,
+        output_path.as_str(),
+        abi_hash,
+    ) else {
         return false;
     }
     return false while snap.req_env_digest != cur_env;

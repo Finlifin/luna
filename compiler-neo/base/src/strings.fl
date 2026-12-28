@@ -44,7 +44,18 @@ derive Clone, Copy, Eq, Debug for SymEntry;
 -- Only the interner can append. No session ordinal enters the digest.
 struct SymbolRows where A :- Allocator, quote alloc: lift *A {
     lock: RwLock<u8>,
-    entries: Vec<Digest128, .A = A, .allocator = alloc>,
+    pages: Vec<Vec<Digest128, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
+}
+
+-- Symbol ordinals fit in u32. The first page covers [0, 16), then
+-- page i holds [2^(i+3), 2^(i+4)). Thus even the full u32 domain fits
+-- in 29 descriptors. Neither a published page nor its directory moves.
+const KEY_PAGE_COUNT: usize = 29usize;
+
+fn key_page(index: usize) -> Tuple<usize, usize> {
+    return (0usize, 0usize) while index < 16usize;
+    let level = index.ilog2();
+    (level.as(usize) - 3usize, 1usize.wrapping_shl(level))
 }
 
 pub struct SymbolKeys
@@ -58,23 +69,41 @@ where
 
 impl SymbolKeys<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     fn create() -> !AllocErr Self {
-        var rows = Vec<Digest128, .A = A, .allocator = alloc>.new();
-        rows.try_push(Digest128.hash_str(""))!;
-        let shared = SymbolRows<A, alloc> { lock: RwLock<u8>.new(0u8), entries: rows }
+        var pages =
+            Vec<Vec<Digest128, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>
+                .try_with_capacity(KEY_PAGE_COUNT)!;
+        var first = Vec<Digest128, .A = A, .allocator = alloc>.try_with_capacity(16usize)!;
+        first.try_push(Digest128.hash_str(""))!;
+        pages.try_push(first)!;
+        let shared = SymbolRows<A, alloc> { lock: RwLock<u8>.new(0u8), pages: pages }
         Self { keys: Arc<SymbolRows<A, alloc>, .A = A, .allocator = alloc>.try_new(shared)! }
     }
 
-    fn append(*self, text: str) -> !AllocErr void {
+    fn append(*self, id: SymId, text: str) -> !AllocErr void {
+        let (page, start) = key_page(id.index());
         let key = Digest128.hash_str(text);
         let store = unsafe { self.keys.as_ptr() }
         let guard = store.lock.write();
-        store.entries.try_push(key)
+        if page == store.pages.len() {
+            -- Publish only after allocation and the first write succeed.
+            var fresh = Vec<Digest128, .A = A, .allocator = alloc>.try_with_capacity(start)!;
+            fresh.try_push(key)!;
+            if store.pages.push_within_capacity(fresh) is _? do {
+                std.panic.panic("symbol digest page index exceeds the u32 domain");
+            }
+        } else {
+            let active = store.pages.get_ref(page).unwrap();
+            if active.push_within_capacity(key).is_some() {
+                std.panic.panic("symbol digest page exceeded its ordinal range");
+            }
+        }
     }
 
     pub fn get(*self, id: SymId) -> ?Digest128 {
         let store = unsafe { self.keys.as_ptr() }
         let guard = store.lock.read();
-        store.entries.get(id.index())
+        let (page, start) = key_page(id.index());
+        store.pages.get_ref(page)?.get(id.index() - start)
     }
 }
 
@@ -117,16 +146,9 @@ where
     }
 
     pub spec fn meta_view(*self) -> MemoryView {
-        -- A keyed pool can also grow the directory of symbol digests.
-        -- No byte view into published source or generated text is retired.
-        union_view(self.entries.buffer(), self.buckets.storage_view(), self.generated.buffer(), self.directory_view())
-    }
-
-    spec fn directory_view(*self) -> MemoryView {
-        self.shared match {
-            dir? => dir.keys.payload().entries.buffer(),
-            null => empty_view(),
-        }
+        -- Appending a digest writes only fresh slots in fixed pages.
+        -- Existing digests and published text keep their addresses.
+        union_view(self.entries.buffer(), self.buckets.storage_view(), self.generated.buffer())
     }
 
     pub spec fn intern_view(*self) -> MemoryView {
@@ -325,7 +347,7 @@ where
         let saved = String<.A = A, .allocator = alloc>.try_from_str(text)!;
         self.generated.try_reserve(1usize)!;
         if self.shared is dir? do {
-            dir.append(text)!;
+            dir.append(id, text)!;
         }
         self.generated.try_push(saved).unwrap();
         self.generated_bytes.* += text.len();
@@ -359,7 +381,7 @@ where
         self.entries.try_reserve(1usize)!;
         self.bytes.try_reserve(raw.len())!;
         if self.shared is dir? do {
-            dir.append(text)!;
+            dir.append(sym, text)!;
         }
         for i in 0usize..raw.len() {
             self.bytes.try_push(raw[i].*).unwrap();
@@ -427,7 +449,7 @@ test symbol_keys_follow_source_and_generated_text_across_moves {
     std.panic.assert_eq(keys.get(a).unwrap(), Digest128.hash_str("α"));
     std.panic.assert_eq(keys.get(b).unwrap(), Digest128.hash_str("β"));
     std.panic.assert_eq(moved.intern_generated("α").unwrap(), a);
-    -- Keep both borrows live across several digest-directory reallocations.
+    -- Keep both borrows live across several digest page boundaries.
     let source = moved.get(a).unwrap();
     let generated = moved.get(b).unwrap();
     for i in 0usize..128usize {
@@ -435,10 +457,38 @@ test symbol_keys_follow_source_and_generated_text_across_moves {
         let id = moved.intern_generated(text.as_str()).unwrap();
         std.panic.assert_eq(keys.get(id).unwrap(), Digest128.hash_str(text.as_str()));
     }
+    std.panic.assert_eq(keys.get(a).unwrap(), Digest128.hash_str("α"));
+    std.panic.assert_eq(keys.get(b).unwrap(), Digest128.hash_str("β"));
+    std.panic.assert(keys.get(SymId.from_index(131usize).unwrap()).is_none());
+    std.panic.assert(keys.get(SymId.from_index(512usize).unwrap()).is_none());
     std.panic.assert_eq(source, "α");
     std.panic.assert_eq(generated, "β");
     var other = StringPool.with_keys();
     let other_b = other.intern("β").unwrap();
     std.panic.assert(other_b != b);
     std.panic.assert_eq(other.symbol_keys().unwrap().get(other_b), keys.get(b));
+}
+
+test failed_digest_page_allocation_preserves_the_reader_and_next_ordinal {
+    var buffer = Array<u8, 4096usize>.from_fn(|_i| 0u8);
+    var arena = std.mem.FixedBufferAllocator.from_array(buffer.ref);
+    var keys = SymbolKeys<.A = std.mem.FixedBufferAllocator, .allocator = arena.ref>.create().unwrap();
+    for i in 1usize..16usize {
+        keys.append(SymId.from_index(i).unwrap(), "first").unwrap();
+    }
+
+    let last = SymId.from_index(15usize).unwrap();
+    let next = SymId.from_index(16usize).unwrap();
+    let tail =
+        Vec<u8, .A = std.mem.FixedBufferAllocator, .allocator = arena.ref>
+            .try_with_capacity(arena.remaining())
+            .unwrap();
+    std.panic.assert(keys.append(next, "second") matches error AllocErr.OutOfMemory);
+    std.panic.assert_eq(keys.get(last).unwrap(), Digest128.hash_str("first"));
+    std.panic.assert(keys.get(next).is_none());
+    std.mem.drop(tail);
+
+    keys.append(next, "second").unwrap();
+    std.panic.assert_eq(keys.get(next).unwrap(), Digest128.hash_str("second"));
+    std.panic.assert_eq(keys.get(last).unwrap(), Digest128.hash_str("first"));
 }

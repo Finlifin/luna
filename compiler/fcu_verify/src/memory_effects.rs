@@ -594,10 +594,19 @@ fn callable_param_returns_any_tparam(
 /// (or produced via a higher-order callback parameter returning `T`, Issue 0103).
 pub(crate) fn append_parametric_reachability(
     fcu: &fcu::Fcu,
-    sig_term: TermId,
+    signature: &fcu::DeclSigData,
     reachability: &mut Vec<ReachabilityEdge>,
 ) {
     use semantic_pool::{Primitive, TermData};
+    // Only the exact, resolved empty-view contract excludes implicit sources.
+    // Keep all inferred edges: the boundary must reject an implementation
+    // that actually returns an input despite declaring an empty result.
+    if SignatureGuarantee::decode(fcu.pool.extra_slice(signature.result_guarantees))
+        .any(|g| g == SignatureGuarantee::ReachEmpty)
+    {
+        return;
+    }
+    let sig_term = signature.sig;
     let has_explicit_param_reach = reachability.iter().any(|e| e.source_kind.is_param());
     let mut cur = sig_term;
     let (params, result) = loop {
@@ -727,6 +736,73 @@ pub(crate) fn append_parametric_reachability(
     }
 }
 
+// A join may replay a whole branch's writes. Keep the first-occurrence
+// order for diagnostic tie breaking, and avoid a scan per replayed path
+// when a resource has accumulated many independent projections.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProjectionWrites<K: Eq + std::hash::Hash> {
+    entries: Vec<(K, u32, ExprId)>,
+    positions: Option<Box<FxHashMap<K, usize>>>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone> ProjectionWrites<K> {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            positions: None,
+        }
+    }
+
+    fn record(&mut self, key: K, epoch: u32, site: ExprId) {
+        if self.positions.is_none() && self.entries.len() >= 16 {
+            self.positions = Some(Box::new(
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (k, _, _))| (k.clone(), i))
+                    .collect(),
+            ));
+        }
+        let position = if let Some(map) = self.positions.as_mut() {
+            *map.entry(key.clone()).or_insert(self.entries.len())
+        } else {
+            self.entries
+                .iter()
+                .position(|(k, _, _)| *k == key)
+                .unwrap_or(self.entries.len())
+        };
+        if let Some((_, previous, cause)) = self.entries.get_mut(position) {
+            if epoch > *previous {
+                *previous = epoch;
+                *cause = site;
+            }
+        } else {
+            self.entries.push((key, epoch, site));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn projection_writes_preserve_first_site_at_equal_epochs_and_depth_ranges() {
+    let mut events = ProjectionWrites::new();
+    for i in 0..64 {
+        events.record((Projection::fields(&[0, i]), 1u8, 2u8), 5, ExprId::new(i));
+    }
+    let mut fork = events.clone();
+    let path = Projection::fields(&[0, 7]);
+    for epoch in [4, 5] {
+        fork.record((path.clone(), 1, 2), epoch, ExprId::new(100));
+    }
+    assert_eq!(fork, events);
+    fork.record((path.clone(), 1, 2), 6, ExprId::new(101));
+    fork.record((path, 2, 2), 5, ExprId::new(102));
+    assert_eq!(fork.entries.len(), 65);
+    assert_eq!(fork.entries[7].2, ExprId::new(101));
+    assert_eq!(fork.entries[64].2, ExprId::new(102));
+    assert_eq!(events.entries[7].2, ExprId::new(7));
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ResourceNode {
     origin: ResourceOrigin,
@@ -736,7 +812,7 @@ struct ResourceNode {
     interior_generation: u32,
     nested_generation: u32,
     interior_gen_bump_expr: ExprId,
-    interior_kills: Vec<(Projection, u32, u8, u8, ExprId)>,
+    interior_kills: ProjectionWrites<(Projection, u8, u8)>,
     /// Whole-value overwrite/rebind epoch (bumped on `AssignLocal`/`AssignPlace`/`WritePtr`
     /// overwriting a `Drop`-owning resource or whole-slot `kill`, NOT on interior buffer
     /// reallocations like `ArenaAllocator.allocate` during `String.push_str`; Issue 0089).
@@ -744,7 +820,7 @@ struct ResourceNode {
     rebind_bump_expr: ExprId,
     reallocated: bool,
     layout_epoch: u32,
-    layout_writes: Vec<(Projection, u32, ExprId)>,
+    layout_writes: ProjectionWrites<Projection>,
     decl_expr: ExprId,
     is_enum: bool,
     /// When `Some(depth)`, this node represents a lexical-block/loop-iteration-scoped stack
@@ -784,19 +860,8 @@ impl ResourceNode {
         }
         self.interior_gen_bump_expr = site;
         self.reallocated = true;
-        if let Some((_, previous, _, _, cause)) = self
-            .interior_kills
-            .iter_mut()
-            .find(|(f, _, lo, hi, _)| f == field && *lo == min_depth && *hi == max_depth)
-        {
-            if epoch > *previous {
-                *previous = epoch;
-                *cause = site;
-            }
-        } else {
-            self.interior_kills
-                .push((field.clone(), epoch, min_depth, max_depth, site));
-        }
+        self.interior_kills
+            .record((field.clone(), min_depth, max_depth), epoch, site);
     }
 
     fn interior_invalidation(&self, dep: &ViewDep) -> Option<ExprId> {
@@ -810,19 +875,20 @@ impl ResourceNode {
         let dep_depth = dep.effective_buffer_depth();
         let matched = self
             .interior_kills
+            .entries
             .iter()
-            .filter(|(field, epoch, min_depth, max_depth, _)| {
+            .filter(|((field, min_depth, max_depth), epoch, _)| {
                 *epoch > ig
                     && dep_depth >= *min_depth
                     && dep_depth <= *max_depth
                     && (!can_use_field || !field.disjoint(&dep.field))
             })
-            .max_by_key(|(_, epoch, _, _, _)| *epoch)
-            .map(|(_, _, _, _, site)| *site);
+            .max_by_key(|(_, epoch, _)| *epoch)
+            .map(|(_, _, site)| *site);
         if matched.is_some() {
             return matched;
         }
-        if self.interior_kills.is_empty() {
+        if self.interior_kills.entries.is_empty() {
             Some(self.interior_gen_bump_expr)
         } else {
             None
@@ -833,16 +899,7 @@ impl ResourceNode {
     // which sibling was replaced, especially after a branch join.
     fn record_layout_write(&mut self, field: &Projection, epoch: u32, site: ExprId) {
         self.layout_epoch = self.layout_epoch.max(epoch);
-        if let Some((_, previous, cause)) =
-            self.layout_writes.iter_mut().find(|(f, _, _)| f == field)
-        {
-            if epoch > *previous {
-                *previous = epoch;
-                *cause = site;
-            }
-        } else {
-            self.layout_writes.push((field.clone(), epoch, site));
-        }
+        self.layout_writes.record(field.clone(), epoch, site);
     }
 
     fn layout_invalidation(&self, dep: &ViewDep) -> Option<ExprId> {
@@ -850,6 +907,7 @@ impl ResourceNode {
             return None;
         }
         self.layout_writes
+            .entries
             .iter()
             .filter(|(field, epoch, _)| *epoch > dep.layout_epoch && !field.disjoint(&dep.field))
             .max_by_key(|(_, epoch, _)| *epoch)
@@ -887,6 +945,10 @@ struct ViewDep {
     /// direct sub-field address (`pt.x.ref` or `p.x` on `p: *Point`). Disjoint container fields
     /// do NOT imply disjoint target pointees in `verify_separated` (Issue 0178).
     loaded_ptr: bool,
+    /// An explicit allocation result with an exact owner path can back a
+    /// range even if addressing the buffer required a pointer load. This
+    /// is a must fact, independent of pointer permissions and alias flags.
+    projected_allocation: bool,
     /// `true` iff this dependency was loaded from a stored pointer/view field or opaque
     /// call whose provenance may alias a disjoint sibling inline field of `node`.
     /// Unlike `loaded_ptr` (which also guards `verify_separated` against same-container
@@ -947,12 +1009,26 @@ impl ViewDep {
             indirect_deref: false,
             from_connect: false,
             loaded_ptr: false,
+            projected_allocation: false,
             field_aliased: false,
             buffer_depth: 0,
             abstract_view: None,
             explicit_handle: false,
             env_witness: false,
             stored_at: Projection::Whole,
+        }
+    }
+
+    // A call that first observes the active variant creates its payload
+    // view at return. An older payload view passed through the call
+    // retains its original epoch, even when the call also returns it.
+    fn inherit_layout(&mut self, state: &TwoGraphState, strength: DepStrength, site: ExprId) {
+        if strength == DepStrength::LayoutStable && self.strength == DepStrength::Alive {
+            self.strength = strength;
+            if let Some(node) = state.nodes.get(self.node.0 as usize) {
+                self.layout_epoch = node.layout_epoch;
+                self.origin_expr = site;
+            }
         }
     }
 
@@ -968,6 +1044,40 @@ impl ViewDep {
 
 type DepSet = SmallVec<[ViewDep; 4]>;
 
+/// A call may write many paths on one object. Keep first-occurrence order
+/// for diagnostics and avoid quadratic projection comparisons on large calls.
+struct CallPaths<T> {
+    ordered: SmallVec<[T; 4]>,
+    index: FxHashSet<T>,
+}
+
+impl<T> Default for CallPaths<T> {
+    fn default() -> Self {
+        Self {
+            ordered: SmallVec::new(),
+            index: FxHashSet::default(),
+        }
+    }
+}
+
+impl<T: Clone + Eq + std::hash::Hash> CallPaths<T> {
+    fn insert(&mut self, path: T) {
+        if self.ordered.len() < 16 {
+            if self.ordered.contains(&path) {
+                return;
+            }
+        } else {
+            if self.index.is_empty() {
+                self.index.extend(self.ordered.iter().cloned());
+            }
+            if !self.index.insert(path.clone()) {
+                return;
+            }
+        }
+        self.ordered.push(path);
+    }
+}
+
 /// Collect writes before invalidating any actual argument. A single call
 /// may also read the same place. Interior buffers are tracked per owner,
 /// while a layout dependency belongs to a particular projected slot.
@@ -975,14 +1085,12 @@ type DepSet = SmallVec<[ViewDep; 4]>;
 struct CallWrites {
     owners: SmallVec<[ResourceNodeId; 8]>,
     opaque_paths: SmallVec<[(ResourceNodeId, Projection); 4]>,
-    layouts: SmallVec<[(ResourceNodeId, Projection); 4]>,
+    layouts: CallPaths<(ResourceNodeId, Projection)>,
 }
 
 impl CallWrites {
     fn layout(&mut self, node: ResourceNodeId, path: Projection) {
-        if !self.layouts.iter().any(|(n, p)| *n == node && *p == path) {
-            self.layouts.push((node, path));
-        }
+        self.layouts.insert((node, path));
     }
 
     fn write(&mut self, dep: &ViewDep, path: &Projection) {
@@ -1008,53 +1116,176 @@ impl CallWrites {
     }
 
     fn apply_layouts(&self, state: &mut TwoGraphState, site: ExprId) {
-        for (node, path) in &self.layouts {
+        for (node, path) in &self.layouts.ordered {
             state.invalidate_layout_at(*node, path, site);
         }
     }
 }
 
-fn insert_dep(set: &mut DepSet, dep: ViewDep) {
-    if let Some(existing) = set.iter_mut().find(|d| {
-        d.node == dep.node
-            && d.env_witness == dep.env_witness
-            && d.stored_at == dep.stored_at
-            && d.field == dep.field
-            && d.strength == dep.strength
-            && d.nested == dep.nested
-            && d.buffer_depth == dep.buffer_depth
-            && d.origin_expr == dep.origin_expr
-    }) {
-        // Keep the earliest (stalest) generation/epoch when merging across loop iterations
-        // so loop-carried invalidations are never masked, without accumulating duplicates.
-        existing.generation = existing.generation.min(dep.generation);
-        existing.interior_generation = match (existing.interior_generation, dep.interior_generation)
-        {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        existing.rebind_generation = match (existing.rebind_generation, dep.rebind_generation) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        existing.layout_epoch = existing.layout_epoch.min(dep.layout_epoch);
-        existing.indirect_deref |= dep.indirect_deref;
-        existing.from_connect &= dep.from_connect;
-        existing.loaded_ptr |= dep.loaded_ptr;
-        existing.field_aliased |= dep.field_aliased;
-        existing.explicit_handle |= dep.explicit_handle;
-        return;
+// Dependency identity excludes validity epochs and flags. The first path
+// fixes the position in the set, subsequent paths refine that entry.
+#[derive(PartialEq, Eq, Hash)]
+struct DepKey<'a> {
+    node: ResourceNodeId,
+    origin: ExprId,
+    env_witness: bool,
+    strength: DepStrength,
+    nested: bool,
+    buffer_depth: u8,
+    stored_at: &'a Projection,
+    field: &'a Projection,
+}
+
+impl ViewDep {
+    fn key(&self) -> DepKey<'_> {
+        DepKey {
+            node: self.node,
+            origin: self.origin_expr,
+            env_witness: self.env_witness,
+            strength: self.strength,
+            nested: self.nested,
+            buffer_depth: self.buffer_depth,
+            stored_at: &self.stored_at,
+            field: &self.field,
+        }
     }
-    set.push(dep);
+}
+
+fn merge_dep(existing: &mut ViewDep, dep: &ViewDep) {
+    // Keep the earliest (stalest) generation/epoch when merging across loop iterations
+    // so loop-carried invalidations are never masked, without accumulating duplicates.
+    existing.generation = existing.generation.min(dep.generation);
+    existing.interior_generation = match (existing.interior_generation, dep.interior_generation) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    existing.rebind_generation = match (existing.rebind_generation, dep.rebind_generation) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    existing.layout_epoch = existing.layout_epoch.min(dep.layout_epoch);
+    existing.indirect_deref |= dep.indirect_deref;
+    existing.from_connect &= dep.from_connect;
+    existing.loaded_ptr |= dep.loaded_ptr;
+    existing.projected_allocation &= dep.projected_allocation;
+    existing.field_aliased |= dep.field_aliased;
+    existing.explicit_handle |= dep.explicit_handle;
+}
+
+fn insert_dep(set: &mut DepSet, dep: ViewDep) {
+    if let Some(existing) = set.iter_mut().find(|d| d.key() == dep.key()) {
+        merge_dep(existing, &dep);
+    } else {
+        set.push(dep);
+    }
+}
+
+// A write to a known inline field supersedes that field's stored
+// pointers. Whole also represents unclassified connections, so only
+// discard dependencies with an explicit, covered storage path.
+fn store_inline_field(dst: &mut DepSet, target: &Projection, mut src: DepSet, definite: bool) {
+    if definite && let Some(prefix) = target.indices().filter(|p| !p.is_empty()) {
+        dst.retain(|d| !d.stored_at.indices().is_some_and(|p| p.starts_with(prefix)));
+    }
+    for d in &mut src {
+        d.stored_at = target.project(&d.stored_at);
+    }
+    union_deps(dst, &src);
 }
 
 fn union_deps(dst: &mut DepSet, src: &[ViewDep]) {
-    for d in src {
-        insert_dep(dst, d.clone());
+    if src.len() < 8 || dst.len() + src.len() < 32 {
+        for d in src {
+            insert_dep(dst, d.clone());
+        }
+        return;
+    }
+
+    // Build the merge plan before growing dst. The index borrows both
+    // inputs and records the first match even when a path occurs twice.
+    let mut slots = FxHashMap::default();
+    slots.reserve(dst.len() + src.len());
+    for (i, dep) in dst.iter().enumerate() {
+        slots.entry(dep.key()).or_insert(i);
+    }
+    let mut next = dst.len();
+    let mut plan = Vec::with_capacity(src.len());
+    for dep in src {
+        plan.push(*slots.entry(dep.key()).or_insert_with(|| {
+            let i = next;
+            next += 1;
+            i
+        }));
+    }
+    drop(slots);
+    dst.reserve(next - dst.len());
+    for (dep, i) in src.iter().zip(plan) {
+        if i == dst.len() {
+            dst.push(dep.clone());
+        } else {
+            merge_dep(&mut dst[i], dep);
+        }
+    }
+}
+
+#[cfg(test)]
+mod dep_join_tests {
+    use super::*;
+
+    #[test]
+    fn call_paths_preserve_owner_projection_and_depth_in_order() {
+        let mut paths = CallPaths::default();
+        let mut expected = Vec::new();
+        for i in (0..96u32).rev().cycle().take(384) {
+            let entry = (
+                ResourceNodeId(i % 2),
+                Projection::fields(&[1, (i / 2) % 12, 0]),
+                (i / 24) as u8,
+                4u8,
+            );
+            if !expected.contains(&entry) {
+                expected.push(entry.clone());
+            }
+            paths.insert(entry);
+        }
+        assert_eq!(paths.ordered.as_slice(), expected);
+    }
+
+    #[test]
+    fn indexed_join_matches_ordered_insertion_with_repeated_paths() {
+        let mut seed = DepSet::new();
+        let mut incoming = DepSet::new();
+        for i in 0..96u32 {
+            let mut dep = ViewDep::alive(ResourceNodeId(1), ExprId::new(2));
+            dep.field = Projection::fields(&[1, i % 7, 0]);
+            dep.stored_at = Projection::fields(&[0, i % 5, 1]);
+            dep.generation = 100 - i;
+            dep.interior_generation = Some(i);
+            dep.rebind_generation = (i >= 35).then_some(i);
+            dep.layout_epoch = 99 - i;
+            dep.from_connect = i < 35;
+            dep.explicit_handle = i >= 35;
+            if i < 16 {
+                seed.push(dep.clone());
+            }
+            incoming.push(dep);
+        }
+        seed.push(seed[0].clone());
+        let mut expected = seed.clone();
+        for dep in &incoming {
+            insert_dep(&mut expected, dep.clone());
+        }
+        union_deps(&mut seed, &incoming);
+        assert_eq!(seed, expected);
+        assert_eq!(seed.len(), 36);
+        assert_eq!(seed[0].generation, 30);
+        assert_eq!(seed[0].rebind_generation, Some(35));
+        assert!(seed[0].explicit_handle && !seed[0].from_connect);
+        assert_eq!(seed[16].generation, 100);
     }
 }
 
@@ -1224,12 +1455,12 @@ impl TwoGraphState {
                 interior_generation: 0,
                 nested_generation: 0,
                 interior_gen_bump_expr: ExprId::NONE,
-                interior_kills: Vec::new(),
+                interior_kills: ProjectionWrites::new(),
                 rebind_generation: 0,
                 rebind_bump_expr: ExprId::NONE,
                 reallocated: false,
                 layout_epoch: 0,
-                layout_writes: Vec::new(),
+                layout_writes: ProjectionWrites::new(),
                 decl_expr: ExprId::NONE,
                 is_enum,
                 scoped_stack_depth: None,
@@ -1348,6 +1579,7 @@ impl TwoGraphState {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
@@ -1374,6 +1606,7 @@ impl TwoGraphState {
                         indirect_deref: false,
                         from_connect: false,
                         loaded_ptr: false,
+                        projected_allocation: false,
                         field_aliased: false,
                         buffer_depth: 0,
                         abstract_view: None,
@@ -1453,12 +1686,12 @@ impl TwoGraphState {
             interior_generation: 0,
             nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
-            interior_kills: Vec::new(),
+            interior_kills: ProjectionWrites::new(),
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
-            layout_writes: Vec::new(),
+            layout_writes: ProjectionWrites::new(),
             decl_expr: expr,
             is_enum: false,
             scoped_stack_depth: None,
@@ -1482,12 +1715,12 @@ impl TwoGraphState {
             interior_generation: 0,
             nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
-            interior_kills: Vec::new(),
+            interior_kills: ProjectionWrites::new(),
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
-            layout_writes: Vec::new(),
+            layout_writes: ProjectionWrites::new(),
             decl_expr: expr,
             is_enum: false,
             scoped_stack_depth: Some(depth),
@@ -1511,12 +1744,12 @@ impl TwoGraphState {
             interior_generation: 0,
             nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
-            interior_kills: Vec::new(),
+            interior_kills: ProjectionWrites::new(),
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
-            layout_writes: Vec::new(),
+            layout_writes: ProjectionWrites::new(),
             decl_expr: expr,
             is_enum: false,
             scoped_stack_depth: None,
@@ -1542,12 +1775,12 @@ impl TwoGraphState {
             interior_generation: 0,
             nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
-            interior_kills: Vec::new(),
+            interior_kills: ProjectionWrites::new(),
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
-            layout_writes: Vec::new(),
+            layout_writes: ProjectionWrites::new(),
             decl_expr: expr,
             is_enum: false,
             scoped_stack_depth: None,
@@ -1569,12 +1802,12 @@ impl TwoGraphState {
             interior_generation: 0,
             nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
-            interior_kills: Vec::new(),
+            interior_kills: ProjectionWrites::new(),
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
-            layout_writes: Vec::new(),
+            layout_writes: ProjectionWrites::new(),
             decl_expr: ExprId::NONE,
             is_enum: false,
             scoped_stack_depth: None,
@@ -1764,10 +1997,12 @@ impl TwoGraphState {
                 self.nodes[i].rebind_bump_expr = other.nodes[i].rebind_bump_expr;
                 self.nodes[i].reallocated |= other.nodes[i].reallocated;
             }
-            for (field, epoch, min_depth, max_depth, site) in &other.nodes[i].interior_kills {
+            for ((field, min_depth, max_depth), epoch, site) in
+                &other.nodes[i].interior_kills.entries
+            {
                 self.nodes[i].record_interior_kill(field, *epoch, *min_depth, *max_depth, *site);
             }
-            for (field, epoch, site) in &other.nodes[i].layout_writes {
+            for (field, epoch, site) in &other.nodes[i].layout_writes.entries {
                 self.nodes[i].record_layout_write(field, *epoch, *site);
             }
             if self.nodes[i].decl_expr.is_none() && other.nodes[i].decl_expr.is_some() {
@@ -1862,6 +2097,118 @@ struct FootprintSite {
     drop_ty: Option<TermId>,
 }
 
+type GuardedFootprint = (FootprintEntry, SmallVec<[(PathFact, bool); 4]>);
+
+#[derive(Default)]
+struct FootprintRecord {
+    site: Option<FootprintSite>,
+    guards: SmallVec<[usize; 1]>,
+}
+
+// The vectors own emission and diagnostic order. Only compare path facts
+// for occurrences of the same projection. In particular, an unguarded
+// summary entry cannot displace the first concrete diagnostic site.
+#[derive(Default)]
+struct FootprintIndex(FxHashMap<FootprintEntry, FootprintRecord>);
+
+impl FootprintIndex {
+    fn record(
+        &mut self,
+        ordered: &mut Vec<FootprintEntry>,
+        entry: &FootprintEntry,
+    ) -> &mut FootprintRecord {
+        self.0.entry(entry.clone()).or_insert_with(|| {
+            ordered.push(entry.clone());
+            FootprintRecord::default()
+        })
+    }
+
+    fn site(&self, entry: &FootprintEntry) -> FootprintSite {
+        self.0
+            .get(entry)
+            .and_then(|record| record.site)
+            .unwrap_or_default()
+    }
+}
+
+impl FootprintRecord {
+    fn guard(
+        &mut self,
+        guarded: &mut Vec<GuardedFootprint>,
+        entry: FootprintEntry,
+        facts: &[(PathFact, bool)],
+        site: FootprintSite,
+    ) {
+        self.site.get_or_insert(site);
+        if !self
+            .guards
+            .iter()
+            .any(|&i| guarded[i].1.as_slice() == facts)
+        {
+            self.guards.push(guarded.len());
+            guarded.push((entry, SmallVec::from_slice(facts)));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn footprint_index_preserves_order_guards_and_first_concrete_site() {
+    let mut index = FootprintIndex::default();
+    let mut ordered = Vec::new();
+    let mut guarded = Vec::new();
+    let entry = FootprintEntry {
+        kind: FootprintKind::Read,
+        root_kind: FootprintRootKind::Param,
+        slot: 0,
+        field_or_target: Projection::fields(&[2, 5, 1]),
+    };
+    let other = FootprintEntry {
+        field_or_target: Projection::fields(&[2, 5, 2]),
+        ..entry.clone()
+    };
+    index.record(&mut ordered, &entry);
+    let guard = PathFact::Entry(ExprId::new(1));
+    for (i, current, value) in [
+        (2, &entry, false),
+        (3, &other, false),
+        (4, &entry, true),
+        (5, &entry, false),
+    ] {
+        let site = FootprintSite {
+            expr: ExprId::new(i),
+            ..Default::default()
+        };
+        index.record(&mut ordered, current).guard(
+            &mut guarded,
+            current.clone(),
+            &[(guard, value)],
+            site,
+        );
+    }
+    assert_eq!(ordered, [entry.clone(), other.clone()]);
+    assert_eq!(guarded.len(), 3);
+    assert_eq!(guarded[1].0, other);
+    assert_eq!(guarded[2].1.as_slice(), &[(guard, true)]);
+    assert_eq!(index.site(&entry).expr, ExprId::new(2));
+}
+
+// An incoming callback argument is not a fresh stack slot. It may
+// designate another argument or storage transported by a capture.
+// Keep each nested callback's pairs separate from its parent's.
+struct CallbackAliases {
+    inputs: SmallVec<[ResourceNodeId; 4]>,
+    captures: SmallVec<[ResourceNodeId; 4]>,
+}
+
+impl CallbackAliases {
+    fn may_alias(&self, left: ResourceNodeId, right: ResourceNodeId) -> bool {
+        let a = self.inputs.contains(&left);
+        let b = self.inputs.contains(&right);
+        (a && (b || self.captures.contains(&right))) || (b && self.captures.contains(&left))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SeparatedCallContext {
     callee: DeclId,
@@ -1871,6 +2218,14 @@ struct SeparatedCallContext {
     arg_b_expr: ExprId,
     carried_a: bool,
     carried_b: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SeparationOperand {
+    slot: u16,
+    carried: bool,
+    // Each path is relative to the pointer read by the preceding step.
+    loads: SmallVec<[Projection; 2]>,
 }
 
 #[derive(Default)]
@@ -1884,6 +2239,8 @@ struct ReachFacts {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 enum RangeTarget {
+    /// The descriptor itself, as opposed to a named region it owns.
+    Direct,
     Accessor(DeclId),
     ViewArgument,
 }
@@ -1893,6 +2250,25 @@ struct RangeView {
     slot: u32,
     path: Projection,
     target: RangeTarget,
+}
+
+// The same typed address expression must underlie both the declared
+// outer allocation and the unindexed element accessor. The two fields
+// may be siblings of identical type, so keep the address projection.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct ElementBase {
+    slot: u32,
+    owner: Projection,
+    address: Projection,
+    conversion: DeclId,
+    element: TermId,
+}
+
+#[derive(Clone, Copy)]
+enum RangeSource {
+    Direct,
+    ForwardedElement,
+    OwnedElement(TermId),
 }
 
 struct MemoryVerifier<'a, 'fcu> {
@@ -1910,6 +2286,11 @@ struct MemoryVerifier<'a, 'fcu> {
     assumed_buffer_separated: FxHashSet<SeparatedPair>,
     range_elements: FxHashMap<u32, TermId>,
     separate_ranges: FxHashSet<(RangeView, u32)>,
+    // The source is an allocation of an inline owner, not a Slice formal.
+    // Neither sibling buffers nor views loaded from a slot share this proof.
+    separate_allocations: FxHashSet<(RangeView, u32, Projection)>,
+    separate_bases: FxHashSet<(RangeView, ElementBase)>,
+    separate_elements: FxHashSet<(RangeView, ElementBase, Projection)>,
     // A range's own storage and the dependencies of its elements have
     // distinct proofs. Only an explicit reach precondition covers a load.
     separate_carried_ranges: FxHashSet<(RangeView, u32)>,
@@ -1946,10 +2327,9 @@ struct MemoryVerifier<'a, 'fcu> {
     view_protocol_traits: SmallVec<[DeclId; 4]>,
     /// Footprints paired with the active boolean `path_facts` at the point they occurred,
     /// used to verify conditional `outcomes case <cond> => ...` contracts path-sensitively.
-    guarded_footprints: Vec<(FootprintEntry, SmallVec<[(PathFact, bool); 4]>)>,
-    /// First source expression / drop / callee provenance for each recorded `FootprintEntry`.
+    guarded_footprints: Vec<GuardedFootprint>,
     matched_conditions: FxHashSet<ExprId>,
-    footprint_sites: FxHashMap<FootprintEntry, FootprintSite>,
+    footprint_index: FootprintIndex,
     /// First `(return_expr, dep_origin_expr)` recorded for each `ReachabilityEdge`.
     reach_sites: FxHashMap<ReachabilityEdge, (ExprId, ExprId)>,
     /// First impure call expression (for `E7501` pinpointing when purity drops below P4).
@@ -2014,6 +2394,7 @@ struct MemoryVerifier<'a, 'fcu> {
     closure_return_sink: Option<DepSet>,
     /// Resource nodes of pointer/view parameters of the currently evaluated closure body.
     active_closure_param_nodes: SmallVec<[ResourceNodeId; 8]>,
+    callback_aliases: Vec<CallbackAliases>,
     /// Parameter interior-kill entries produced by indirect `WritePtr` overwriting a `Drop`-owning
     /// or `enum` value (`pb.* = Box.new(...)`, `p.* = v`), enforced on unannotated `pub fn` (Issue 0126).
     write_ptr_param_kills: SmallVec<[FootprintEntry; 4]>,
@@ -2068,6 +2449,15 @@ struct SpecEffectAcc {
     has_system: bool,
 }
 
+fn trait_effect_slots(words: &[u32], ordinal: u32) -> Option<&[u32]> {
+    let mut slots = SignatureGuarantee::decode(words).filter_map(|g| match g {
+        SignatureGuarantee::TraitEffectArgs(ord, slots) if ord == ordinal => Some(slots),
+        _ => None,
+    });
+    let first = slots.next()?;
+    slots.next().is_none().then_some(first)
+}
+
 impl SpecEffectAcc {
     fn empty() -> Self {
         Self::default()
@@ -2079,6 +2469,37 @@ impl SpecEffectAcc {
             symbolic_effects: SmallVec::new(),
             has_system: true,
         }
+    }
+
+    // A method may pass only a subset of its parameters to a spec member.
+    // Preserve the unrelated effects declared alongside it.
+    fn bind_trait_effect(&mut self, words: &[u32], ordinal: u32) -> Option<()> {
+        if let Some(slots) = trait_effect_slots(words, ordinal) {
+            for fp in &mut self.footprints {
+                if fp.root_kind == FootprintRootKind::Param {
+                    fp.slot = *slots.get(fp.slot as usize)?;
+                }
+            }
+            for obligation in &mut self.symbolic_effects {
+                for origins in &mut obligation.arg_origins {
+                    for origin in origins {
+                        if let SpecViewOrigin::Param(i) = origin {
+                            *i = *slots.get(*i as usize)?;
+                        }
+                    }
+                }
+            }
+        }
+        for g in SignatureGuarantee::decode(words) {
+            if matches!(g, SignatureGuarantee::System) {
+                self.has_system = true;
+            } else if let Some(fp) = FootprintEntry::from_guarantee(g)
+                && !self.footprints.contains(&fp)
+            {
+                self.footprints.push(fp);
+            }
+        }
+        Some(())
     }
 
     fn push_origin(&mut self, kind: FootprintKind, origin: SpecViewOrigin) {
@@ -2523,6 +2944,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
@@ -2615,7 +3037,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
             }
             let mut param_edges = Vec::new();
-            append_parametric_reachability(self.pt.fcu, sig.sig, &mut param_edges);
+            append_parametric_reachability(self.pt.fcu, sig, &mut param_edges);
             for pe in param_edges {
                 if !edges.contains(&pe) {
                     edges.push(pe);
@@ -2847,6 +3269,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             indirect_deref: false,
             from_connect: false,
             loaded_ptr: false,
+            projected_allocation: false,
             field_aliased: false,
             buffer_depth: 0,
             abstract_view: None,
@@ -3209,6 +3632,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         indirect_deref: false,
                         from_connect: false,
                         loaded_ptr: false,
+                        projected_allocation: false,
                         field_aliased: false,
                         buffer_depth: 0,
                         abstract_view: None,
@@ -5559,16 +5983,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         facts: &[(PathFact, bool)],
         site: FootprintSite,
     ) {
-        self.record_footprint(entry.clone());
-        self.footprint_sites.entry(entry.clone()).or_insert(site);
-        let key = SmallVec::from_slice(facts);
-        if !self
-            .guarded_footprints
-            .iter()
-            .any(|(e, f)| *e == entry && *f == key)
-        {
-            self.guarded_footprints.push((entry, key));
-        }
+        self.footprint_index
+            .record(&mut self.output.footprint, &entry)
+            .guard(&mut self.guarded_footprints, entry.clone(), facts, site);
+        self.apply_footprint(entry);
     }
 
     // Keep the physical read in the footprint. An indirect load is separately
@@ -5585,9 +6003,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     }
 
     fn record_footprint(&mut self, entry: FootprintEntry) {
-        if !self.output.footprint.contains(&entry) {
-            self.output.footprint.push(entry.clone());
-        }
+        self.footprint_index
+            .record(&mut self.output.footprint, &entry);
+        self.apply_footprint(entry);
+    }
+
+    fn apply_footprint(&mut self, entry: FootprintEntry) {
         match (entry.kind, entry.root_kind) {
             (FootprintKind::System, _) => {
                 self.output.memory_effect = MemoryEffect::Unknown;
@@ -6421,9 +6842,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         self.boundary == ContractBoundary::Private
             && edge.source_kind == ReachSourceKind::Param
             && self.output.reachability.iter().any(|actual| {
-                actual.source_kind == ReachSourceKind::ParamSlot
-                    && actual.param_slot == edge.param_slot
+                actual.param_slot == edge.param_slot
                     && edge.field_index.covers(&actual.field_index)
+                    && (actual.source_kind == ReachSourceKind::ParamSlot
+                        // A variant projection already requires the slot
+                        // to stay live. A synthetic plain edge would let a
+                        // payload write look like an overwrite of its tag.
+                        || (actual.source_kind == ReachSourceKind::Param
+                            && actual.strength == DepStrength::LayoutStable))
             })
     }
 
@@ -6743,6 +7169,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 indirect_deref: false,
                 from_connect: false,
                 loaded_ptr: false,
+                projected_allocation: false,
                 field_aliased: false,
                 buffer_depth: 0,
                 abstract_view: None,
@@ -6819,6 +7246,87 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
     fn eval_expr(&mut self, state: &mut TwoGraphState, expr: ExprId) -> DepSet {
         self.eval_value(state, expr, false)
+    }
+
+    // Used both by ordinary pointer loads and by callee preconditions
+    // instantiated in the caller's memory state.
+    fn loaded_view_deps(&self, state: &TwoGraphState, ptr_deps: &[ViewDep]) -> DepSet {
+        let mut loaded_deps = DepSet::new();
+        for dep in ptr_deps {
+            let local_origin = state
+                .nodes
+                .get(dep.node.0 as usize)
+                .and_then(|n| match n.origin {
+                    ResourceOrigin::Local(loc) => Some(loc),
+                    _ => None,
+                });
+            if let Some(loc) = local_origin {
+                if let Some(slot_deps) = state
+                    .local_deps
+                    .get(loc.index())
+                    .filter(|sd| !sd.is_empty())
+                {
+                    for inner in slot_deps {
+                        let mut propagated = inner.clone();
+                        // The field that stores a pointer and the
+                        // address that pointer holds are distinct
+                        // paths. Only exact inline addressing can
+                        // exclude values in sibling fields.
+                        if !dep.loaded_ptr
+                            && !dep.indirect_deref
+                            && !dep.field_aliased
+                            && !dep.from_connect
+                            && dep.interior_generation.is_none()
+                            && !dep.field.is_deref_value()
+                            && let Some(path) = dep.field.indices()
+                            && let Some(storage) = inner.stored_at.indices()
+                        {
+                            if inner.stored_at.disjoint(&dep.field) {
+                                continue;
+                            }
+                            propagated.stored_at =
+                                Projection::fields(storage.strip_prefix(path).unwrap_or_default());
+                        } else {
+                            propagated.stored_at = Projection::Whole;
+                        }
+                        let inner_is_local =
+                            state.nodes.get(inner.node.0 as usize).is_some_and(|n| {
+                                matches!(
+                                    n.origin,
+                                    ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_)
+                                )
+                            });
+                        if dep.indirect_deref
+                            || !inner_is_local
+                            || self.active_closure_param_nodes.contains(&dep.node)
+                        {
+                            propagated.indirect_deref = true;
+                        }
+                        insert_dep(&mut loaded_deps, propagated);
+                    }
+                }
+                // Otherwise `loc` holds no stored view provenance (for a view-carrying
+                // parameter, `local_deps[loc]` already contains `Param(loc)`). Reading
+                // through a pointer derived from `loc` (e.g. `loc.ref.*` or
+                // `field_ptr(loc.ref, key).*`) cannot fabricate a pointer to `loc`'s
+                // own stack slot unless `loc` already holds one.
+            } else {
+                let mut propagated = dep.clone();
+                // Preserve the distinction from taking the address
+                // of this same field, including across branch joins.
+                if !dep.indirect_deref
+                    && !dep.loaded_ptr
+                    && let Some(path) = dep.field.indices()
+                {
+                    propagated.field = Projection::deref_fields(path);
+                }
+                propagated.indirect_deref = true;
+                propagated.loaded_ptr = true;
+                propagated.field_aliased = true;
+                insert_dep(&mut loaded_deps, propagated);
+            }
+        }
+        loaded_deps
     }
 
     /// Keep input product paths only for operations preserving the value's
@@ -6902,7 +7410,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 && SignatureGuarantee::decode(
                                     self.pt.fcu.pool.extra_slice(sig.result_guarantees),
                                 )
-                                .any(|g| matches!(g, SignatureGuarantee::Separated(..)))
+                                .any(|g| {
+                                    matches!(
+                                        g,
+                                        SignatureGuarantee::Separated(..)
+                                            | SignatureGuarantee::SeparatedCarried(..)
+                                    )
+                                })
                         });
                 if !has_sep
                     && decl != self.body.header.decl
@@ -6945,6 +7459,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         indirect_deref: false,
                         from_connect: false,
                         loaded_ptr: false,
+                        projected_allocation: false,
                         field_aliased: false,
                         buffer_depth: 0,
                         abstract_view: None,
@@ -7024,8 +7539,22 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             ExprView::Let { binding, value } => {
-                let val_deps = self.eval_product(state, value);
+                let mut val_deps = self.eval_product(state, value);
                 if !state.diverged {
+                    // A reflected initializer can still be open in a template, even
+                    // when the destination has a concrete scalar type. Validate the
+                    // load above, then track only the dependencies the stored value
+                    // can actually carry. Keep explicit handles and quote witnesses.
+                    if !val_deps.is_empty() {
+                        let ty = self.body.locals[binding.index()].ty.core;
+                        if matches!(
+                            self.pt.fcu.pool.view(ty),
+                            semantic_pool::TermData::Primitive(_)
+                        ) && !type_may_carry_view(self.pt.fcu, ty, &self.view_protocol_traits)
+                        {
+                            val_deps.retain(|d| d.explicit_handle || d.env_witness);
+                        }
+                    }
                     state.declare_at(
                         binding,
                         expr,
@@ -7322,7 +7851,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             ExprView::AssignPlace { place, value } => {
-                let mut val_deps = self.eval_product(state, value);
+                let val_deps = self.eval_product(state, value);
                 self.record_comp_local_node(state, place.root, expr);
                 if !state.diverged {
                     self.check_scheduled_drops_at_expr(state, expr);
@@ -7355,10 +7884,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     if let Some(slot) = state.local_deps.get_mut(place.root.index()) {
                         let path: SmallVec<[u32; 4]> = place.fields().map(|f| f.index).collect();
                         let target = Projection::fields(&path);
-                        for dep in &mut val_deps {
-                            dep.stored_at = target.project(&dep.stored_at);
-                        }
-                        union_deps(slot, &val_deps);
+                        store_inline_field(slot, &target, val_deps, true);
                     }
                     let cb_borrows = self.callable_borrows_of_expr(state, value);
                     if let Some(slot) = state.local_callable_borrows.get_mut(place.root.index()) {
@@ -7869,6 +8395,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
@@ -7907,6 +8434,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 indirect_deref: false,
                                 from_connect: false,
                                 loaded_ptr: false,
+                                projected_allocation: false,
                                 field_aliased: false,
                                 buffer_depth: 0,
                                 abstract_view: None,
@@ -7993,63 +8521,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 if type_may_carry_view(self.pt.fcu, res_ty, &self.view_protocol_traits)
                     || type_may_contain_closure(self.pt.fcu, res_ty, 0)
                 {
-                    let mut loaded_deps = DepSet::new();
-                    for dep in &ptr_deps {
-                        let local_origin =
-                            state
-                                .nodes
-                                .get(dep.node.0 as usize)
-                                .and_then(|n| match n.origin {
-                                    ResourceOrigin::Local(loc) => Some(loc),
-                                    _ => None,
-                                });
-                        if let Some(loc) = local_origin {
-                            if let Some(slot_deps) = state
-                                .local_deps
-                                .get(loc.index())
-                                .filter(|sd| !sd.is_empty())
-                            {
-                                for inner in slot_deps {
-                                    let mut propagated = inner.clone();
-                                    let inner_is_local =
-                                        state.nodes.get(inner.node.0 as usize).is_some_and(|n| {
-                                            matches!(
-                                                n.origin,
-                                                ResourceOrigin::Local(_)
-                                                    | ResourceOrigin::Temporary(_)
-                                            )
-                                        });
-                                    if dep.indirect_deref
-                                        || !inner_is_local
-                                        || self.active_closure_param_nodes.contains(&dep.node)
-                                    {
-                                        propagated.indirect_deref = true;
-                                    }
-                                    insert_dep(&mut loaded_deps, propagated);
-                                }
-                            }
-                            // Otherwise `loc` holds no stored view provenance (for a view-carrying
-                            // parameter, `local_deps[loc]` already contains `Param(loc)`). Reading
-                            // through a pointer derived from `loc` (e.g. `loc.ref.*` or
-                            // `field_ptr(loc.ref, key).*`) cannot fabricate a pointer to `loc`'s
-                            // own stack slot unless `loc` already holds one.
-                        } else {
-                            let mut propagated = dep.clone();
-                            // Preserve the distinction from taking the address
-                            // of this same field, including across branch joins.
-                            if !dep.indirect_deref
-                                && !dep.loaded_ptr
-                                && let Some(path) = dep.field.indices()
-                            {
-                                propagated.field = Projection::deref_fields(path);
-                            }
-                            propagated.indirect_deref = true;
-                            propagated.loaded_ptr = true;
-                            propagated.field_aliased = true;
-                            insert_dep(&mut loaded_deps, propagated);
-                        }
-                    }
-                    loaded_deps
+                    self.loaded_view_deps(state, &ptr_deps)
                 } else if ty_is_concrete_nominal(self.pt.fcu, res_ty) {
                     let mut loaded_deps = DepSet::new();
                     for dep in &ptr_deps {
@@ -8216,7 +8688,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 state, &val_deps, dst_depth, expr, &dst_desc,
                             );
                             if let Some(slot) = state.local_deps.get_mut(loc.index()) {
-                                union_deps(slot, &val_deps);
+                                if !dep.indirect_deref
+                                    && !dep.loaded_ptr
+                                    && !dep.from_connect
+                                    && !dep.field_aliased
+                                    && dep.interior_generation.is_none()
+                                    && !dep.field.is_deref_value()
+                                    && dep.field.indices().is_some_and(|p| !p.is_empty())
+                                {
+                                    store_inline_field(
+                                        slot,
+                                        &dep.field,
+                                        val_deps.clone(),
+                                        ptr_deps.len() == 1,
+                                    );
+                                } else {
+                                    union_deps(slot, &val_deps);
+                                }
                             }
                         }
                         if dep.strength != DepStrength::LayoutStable {
@@ -9514,6 +10002,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
@@ -9839,9 +10328,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             {
                                 for adep in actuals {
                                     let mut propagated = adep.clone();
-                                    if edge.strength == DepStrength::LayoutStable {
-                                        propagated.strength = DepStrength::LayoutStable;
-                                    }
+                                    propagated.inherit_layout(state, edge.strength, expr);
                                     insert_dep(&mut ret_deps, propagated);
                                 }
                             }
@@ -9987,6 +10474,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         indirect_deref: false,
                                         from_connect: false,
                                         loaded_ptr: false,
+                                        projected_allocation: false,
                                         field_aliased: false,
                                         buffer_depth: 0,
                                         abstract_view: None,
@@ -10305,6 +10793,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 }
                                 let cause = after
                                     .layout_writes
+                                    .entries
                                     .iter()
                                     .max_by_key(|(_, ep, _)| *ep)
                                     .map_or(arm.body, |(_, _, s)| *s);
@@ -10772,6 +11261,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 indirect_deref: false,
                                 from_connect: false,
                                 loaded_ptr: false,
+                                projected_allocation: false,
                                 field_aliased: false,
                                 buffer_depth: 0,
                                 abstract_view: None,
@@ -10791,6 +11281,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 let closure_pre_node_count = closure_state.nodes.len() as u32;
                 let prev_sink = self.closure_return_sink.replace(DepSet::new());
+                self.callback_aliases.push(CallbackAliases {
+                    inputs: closure_param_nodes.clone(),
+                    captures: cap_deps
+                        .iter()
+                        .filter(|d| !d.env_witness)
+                        .map(|d| d.node)
+                        .collect(),
+                });
                 let prev_param_nodes = std::mem::replace(
                     &mut self.active_closure_param_nodes,
                     closure_param_nodes.iter().copied().collect(),
@@ -10823,6 +11321,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 let closure_escaped = self.closure_escaped_arg.take().unwrap_or(false);
                 self.closure_escaped_arg = prev_closure_escaped;
+                self.callback_aliases.pop();
                 self.active_closure_param_nodes = prev_param_nodes;
                 self.active_closure_param_nodes_indexed = prev_param_nodes_indexed;
                 let mut clos_effects = self.active_closure_effects.take().unwrap_or_default();
@@ -11153,6 +11652,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
@@ -12160,12 +12660,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let delegated_trait_effect_call = ground_trait_effect.is_none()
             && private_comptime_contract.is_none()
             && !self.body.header.flags.contains(BodyFlags::PURE)
-            && self.matches_declared_symbolic_trait_effect(
-                state,
-                callee_expr,
-                callee_decl,
-                arg_deps,
-            );
+            && (self.forwards_bound_effect(state, callee_expr, callee_decl, arg_exprs, arg_deps)
+                || self.matches_declared_symbolic_trait_effect(
+                    state,
+                    callee_expr,
+                    callee_decl,
+                    arg_deps,
+                ));
         let mut contract = ground_trait_effect
             .or(private_comptime_contract)
             .unwrap_or(contract);
@@ -12400,20 +12901,25 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
 
-        // If inside a closure body, any non-nonescaping callee that connects a closure parameter
-        // to external/captured storage marks the closure as escaping its arguments.
-        if let Some(escaped) = self.closure_escaped_arg.as_mut() {
-            let has_param_connect = contract.footprint.iter().any(|fp| {
-                fp.kind == FootprintKind::Connect && fp.root_kind == FootprintRootKind::Param
-            });
-            if has_param_connect
-                && arg_deps.iter().any(|ds| {
-                    ds.iter()
-                        .any(|d| self.active_closure_param_nodes.contains(&d.node))
-                })
-            {
-                *escaped = true;
-            }
+        // A connect carries dependencies from its source slot only. A
+        // different argument used for a read does not escape with it.
+        // Follow intermediate locals, including pointer-to-pointer
+        // forwarding, before claiming the callback argument is confined.
+        if self.closure_escaped_arg == Some(false)
+            && !self.active_closure_param_nodes.is_empty()
+            && contract.footprint.iter().any(|fp| {
+                if fp.kind != FootprintKind::Connect || fp.root_kind != FootprintRootKind::Param {
+                    return false;
+                }
+                let Some(sources) = arg_deps.get(fp.slot as usize) else {
+                    return true;
+                };
+                self.expand_transitive_connect_targets(state, sources)
+                    .iter()
+                    .any(|id| self.active_closure_param_nodes.contains(id))
+            })
+        {
+            self.closure_escaped_arg = Some(true);
         }
 
         self.verify_reach_requirements(state, call_expr, callee_decl, arg_deps, arg_exprs, None);
@@ -12585,6 +13091,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 };
                 self.verify_separated(state, &la, &rb, call_expr, Some(ctx), None);
             }
+        }
+        // Two projections of the same formal have no distinct pair of
+        // parameter slots. Its declared preconditions still apply.
+        if !contract.separated_pairs.is_empty()
+            || SignatureGuarantee::decode(guarantees).any(|g| {
+                matches!(
+                    g,
+                    SignatureGuarantee::Separated(a, b)
+                        | SignatureGuarantee::SeparatedCarried(a, b, _) if a == b
+                )
+            })
+        {
+            self.verify_separation_loads(state, callee_decl, arg_deps, arg_exprs, call_expr);
         }
 
         // Relocate callee footprints from `Param(k)` to caller's actual argument `ViewDep`s!
@@ -12930,22 +13449,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
         let _ = ho_any_opaque_callback;
-        let mut nodes_to_bump_interior_gen: SmallVec<[(ResourceNodeId, Projection, u8, u8); 4]> =
-            SmallVec::new();
-        let push_interior_bump =
-            |list: &mut SmallVec<[(ResourceNodeId, Projection, u8, u8); 4]>,
-             nid: ResourceNodeId,
-             proj: Projection,
-             min_depth: u8,
-             max_depth: u8| {
-                if let Some(existing) = list.iter_mut().find(|(n, p, lo, hi)| {
-                    *n == nid && *p == proj && *lo == min_depth && *hi == max_depth
-                }) {
-                    let _ = existing;
-                } else {
-                    list.push((nid, proj, min_depth, max_depth));
-                }
-            };
+        let mut nodes_to_bump_interior_gen = CallPaths::default();
+        let push_interior_bump = |list: &mut CallPaths<(ResourceNodeId, Projection, u8, u8)>,
+                                  nid: ResourceNodeId,
+                                  proj: Projection,
+                                  min_depth: u8,
+                                  max_depth: u8| {
+            list.insert((nid, proj, min_depth, max_depth));
+        };
         let mut writes = CallWrites::default();
         // Issue 0163: `(view_local, backing_node, pre_bump_interior_gen)` records view-carrier
         // locals (like `var s = v.as_slice()`) that underwent an in-place interior kill
@@ -12978,7 +13489,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 entry.push(slot);
             }
         };
-        for fp in if ho_instantiated_effects || delegated_trait_effect_call {
+        if delegated_trait_effect_call && let Some(sig) = self.pt.fcu.decls.sigs.get(callee_decl.0)
+        {
+            contract.footprint.clear();
+            contract.footprint.extend(
+                SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig.result_guarantees))
+                    .filter_map(FootprintEntry::from_guarantee),
+            );
+        }
+        for fp in if ho_instantiated_effects {
             &[][..]
         } else {
             contract.footprint.as_slice()
@@ -13704,8 +14223,18 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     // compact list of physical holes, possibly shared or elided.
                     let mut relocated = fp.clone();
                     let pool = &self.pt.fcu.pool;
-                    if let ExprView::FunctionInstance { arguments, .. } =
-                        self.body.expr_view(callee_expr)
+                    // Trait members store the same canonical clause inputs as
+                    // function instances. The receiver is not a clause input.
+                    let arguments = match self.body.expr_view(callee_expr) {
+                        ExprView::FunctionInstance { arguments, .. } => Some(arguments),
+                        ExprView::TraitMethod {
+                            member,
+                            method_arguments,
+                            ..
+                        } if member == callee_decl => Some(method_arguments),
+                        _ => None,
+                    };
+                    if let Some(arguments) = arguments
                         && let Some(sig) = self.pt.fcu.decls.sigs.get(callee_decl.0)
                         && let Some((index, _)) =
                             fcu_tyres::decode_param_decls(pool, sig.type_params)
@@ -13995,7 +14524,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         for nid in nodes_to_bump_gen {
             state.bump_generation(nid, call_expr);
         }
-        for (nid, proj, min_depth, max_depth) in nodes_to_bump_interior_gen {
+        for (nid, proj, min_depth, max_depth) in nodes_to_bump_interior_gen.ordered {
             state.bump_interior_generation_at(nid, &proj, min_depth, max_depth, call_expr);
         }
         // Issue 0163: re-anchor only the view-carrier local (`s`) whose elements were overwritten
@@ -14605,9 +15134,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             {
                                 self.check_dep_valid(state, adep, call_expr);
                                 let mut propagated = adep.clone();
-                                if edge.strength == DepStrength::LayoutStable {
-                                    propagated.strength = DepStrength::LayoutStable;
-                                }
+                                propagated.inherit_layout(state, edge.strength, call_expr);
                                 if adep.abstract_view.is_none()
                                     && !adep.loaded_ptr
                                     && !adep.indirect_deref
@@ -14651,9 +15178,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 }
                                 self.check_dep_valid(state, adep, call_expr);
                                 let mut propagated = adep.clone();
-                                if edge.strength == DepStrength::LayoutStable {
-                                    propagated.strength = DepStrength::LayoutStable;
-                                }
+                                propagated.inherit_layout(state, edge.strength, call_expr);
                                 if adep.abstract_view.is_none()
                                     && !adep.loaded_ptr
                                     && !adep.indirect_deref
@@ -14707,9 +15232,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                         Some(cnode.interior_generation);
                                                     propagated.buffer_depth = 1;
                                                 }
-                                                if edge.strength == DepStrength::LayoutStable {
-                                                    propagated.strength = DepStrength::LayoutStable;
-                                                }
+                                                propagated.inherit_layout(
+                                                    state,
+                                                    edge.strength,
+                                                    call_expr,
+                                                );
                                                 // Issue #0414: preserve abstract symbolic trait views (`&Self.as(Trait).view(self)`)
                                                 // across generic trait bounds (`T :- Trait`) so distinct `spec fn` views remain
                                                 // distinct even when one has a default implementation.
@@ -14867,9 +15394,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             Some(cnode.interior_generation);
                                         c_prop.buffer_depth = 1;
                                     }
-                                    if edge.strength == DepStrength::LayoutStable {
-                                        c_prop.strength = DepStrength::LayoutStable;
-                                    }
+                                    c_prop.inherit_layout(state, edge.strength, call_expr);
                                     insert_dep(&mut ret_deps, c_prop);
                                 }
                             }
@@ -14998,9 +15523,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     Projection::deref_fields(path)
                                 };
                             }
-                            if edge.strength == DepStrength::LayoutStable {
-                                propagated.strength = DepStrength::LayoutStable;
-                            }
+                            propagated.inherit_layout(state, edge.strength, call_expr);
                             let by_val_is_carried_view = !arg_is_ptr
                                 && !adep.field_aliased
                                 && !adep.from_connect
@@ -15047,10 +15570,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             }
                             // An inline allocation view retains the owner's field
                             // path for invalidation, not the caller's permissions.
-                            let direct_allocation = arg_is_ptr
+                            let declared_allocation = arg_is_ptr
                                 && !is_parametric
                                 && !adep.loaded_ptr
-                                && !adep.indirect_deref
                                 && !adep.field_aliased
                                 && !adep.from_connect
                                 && (SignatureGuarantee::decode(guarantees).any(|g| {
@@ -15061,6 +15583,25 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 }) || refined_reach_allocations.iter().any(|(slot, proj)| {
                                     *slot == edge.param_slot && *proj == edge.field_index
                                 }));
+                            let direct_allocation = declared_allocation && !adep.indirect_deref;
+                            // A projected element's own allocation may also
+                            // be named, but crossing a loaded pointer cannot
+                            // recover this proof.
+                            let element_allocation = declared_allocation
+                                && adep.indirect_deref
+                                && adep.buffer_depth == 1
+                                && !adep.nested
+                                && adep.interior_generation.is_some();
+                            // A declared buffer of an inline field is not an opaque
+                            // pointer read. Preserve that fact through subranges
+                            // and value forwarding only at the same owner path.
+                            propagated.projected_allocation = (direct_allocation
+                                || element_allocation
+                                || (adep.projected_allocation && propagated.field == adep.field))
+                                && matches!(propagated.buffer_depth, 1 | 2)
+                                && !propagated.nested
+                                && !adep.field_aliased
+                                && !adep.from_connect;
                             if (is_parametric
                                 || edge.field_index != ReachabilityEdge::WHOLE_SLOT
                                 || !arg_is_ptr)
@@ -15134,6 +15675,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
@@ -15161,6 +15703,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
@@ -15187,6 +15730,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
@@ -15239,6 +15783,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 indirect_deref: false,
                                                 from_connect: false,
                                                 loaded_ptr: false,
+                                                projected_allocation: false,
                                                 field_aliased: false,
                                                 buffer_depth: 0,
                                                 abstract_view: None,
@@ -15266,6 +15811,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 indirect_deref: false,
                                                 from_connect: false,
                                                 loaded_ptr: false,
+                                                projected_allocation: false,
                                                 field_aliased: false,
                                                 buffer_depth: 0,
                                                 abstract_view: None,
@@ -15302,6 +15848,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             indirect_deref: false,
                                             from_connect: false,
                                             loaded_ptr: false,
+                                            projected_allocation: false,
                                             field_aliased: false,
                                             buffer_depth: 0,
                                             abstract_view: None,
@@ -15341,9 +15888,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                     for edep in &resolved_deps {
                         let mut propagated = edep.clone();
-                        if edge.strength == DepStrength::LayoutStable {
-                            propagated.strength = DepStrength::LayoutStable;
-                        }
+                        propagated.inherit_layout(state, edge.strength, call_expr);
                         // Reachability alone cannot prove that a returned pointer
                         // still lies within the input object's bounds.
                         if self.value_receiver
@@ -15367,8 +15912,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         // A private callee reports actual capture sources through its
         // reachability edges. Requesting an effect does not by itself make
         // every normal return value borrow the caller's handler.
-        if contract.from_interface_only
-            || contract.flags.contains(VerifyFlags::CONSERVATIVE_FALLBACK)
+        // Only a verified, explicitly empty result rules out a capture in
+        // an otherwise opaque payload. Inferred edges and fallback summaries
+        // remain authoritative even when the caller expects an owned value.
+        if contract.flags.contains(VerifyFlags::CONSERVATIVE_FALLBACK)
+            || (contract.from_interface_only
+                && !SignatureGuarantee::decode(guarantees)
+                    .any(|g| g == SignatureGuarantee::ReachEmpty))
         {
             self.add_opaque_capture_deps(state, call_expr, call_ret_ty, &mut ret_deps);
         }
@@ -16003,6 +16553,130 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         transported
     }
 
+    /// The primitive string also denotes a byte range for AsCell. Do not
+    /// present it as a nominal MemoryView implementation to other analyses.
+    fn separation_element(&mut self, ty: TermId) -> Option<TermId> {
+        if ty == TermId::STR {
+            Some(TermId::U8)
+        } else {
+            self.range_element(ty)
+        }
+    }
+
+    fn separation_source(&self, slot: u32) -> Option<TermId> {
+        if self
+            .body
+            .locals
+            .get(slot as usize)
+            .is_some_and(|l| l.ty.core == TermId::STR)
+        {
+            Some(TermId::U8)
+        } else {
+            self.range_elements.get(&slot).copied()
+        }
+    }
+
+    /// A declared pointer into the range is distinct from an arbitrary
+    /// pointer loaded from one of its elements. Only a direct source with
+    /// non-carrying elements can provide this evidence.
+    fn direct_range_borrow(&mut self, mut expr: ExprId, source: u32) -> bool {
+        let Some(element) = self.separation_source(source) else {
+            return false;
+        };
+        if element == TermId::ANY_TYPE
+            || type_may_carry_view(self.pt.fcu, element, &self.view_protocol_traits)
+        {
+            return false;
+        }
+        for _ in 0..16 {
+            if expr.is_none() || expr.index() >= self.body.node_count() {
+                return false;
+            }
+            match self.body.expr_view(expr) {
+                ExprView::CallPrep { result, .. } | ExprView::UnsafeScope(result) => expr = result,
+                ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
+                    let args = view_call_args(self.body, expr);
+                    let &[(0, arg)] = args.as_slice() else {
+                        return false;
+                    };
+                    if !matches!(self.body.expr_view(arg), ExprView::Local(slot) if slot.0 == source)
+                        || !matches!(self.pt.fcu.pool.view(self.body.ty(expr).core),
+                            semantic_pool::TermData::Pointer(t) if t == element)
+                    {
+                        return false;
+                    }
+                    let Some(decl) = extract_direct_callee_decl(self.body, callee) else {
+                        return false;
+                    };
+                    return self
+                        .provider
+                        .resolve_decl_sig(self.pt, decl)
+                        .is_some_and(|sig| {
+                            SignatureGuarantee::decode(
+                                self.pt.fcu.pool.extra_slice(sig.result_guarantees),
+                            )
+                            .any(|g| matches!(g, SignatureGuarantee::Reach(0, [])))
+                        });
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    // A by-value formal has local storage for its descriptor. Its
+    // inline fields' allocations can still be named by an explicit
+    // entry precondition until the descriptor changes.
+    fn by_value_allocation_slot(&self, state: &TwoGraphState, dep: &ViewDep) -> Option<u32> {
+        let node = state.nodes.get(dep.node.0 as usize)?;
+        let ResourceOrigin::Local(local) = node.origin else {
+            return None;
+        };
+        (local.index() < self.body.header.param_count as usize
+            && !type_is_pointer(self.pt.fcu, self.body.locals[local.index()].ty.core)
+            && dep.buffer_depth == 1
+            && dep.interior_generation == Some(0)
+            && dep.indirect_deref
+            && !dep.field_aliased
+            && !dep.from_connect
+            && (!dep.loaded_ptr || dep.projected_allocation)
+            && node.generation == 0
+            && node.interior_generation == 0
+            && node.rebind_generation == 0
+            && node.layout_epoch == 0)
+            .then_some(local.0)
+    }
+
+    // A reference to an element may inherit separation of its own
+    // backing allocation. A pointer loaded from that element may not.
+    fn allocation_element_pointer(&self, slot: u32, dep: &ViewDep, expr: ExprId) -> bool {
+        if dep.loaded_ptr || !dep.indirect_deref {
+            return false;
+        }
+        let fcu = self.pt.fcu;
+        let semantic_pool::TermData::Pointer(element) = fcu.pool.view(self.body.ty(expr).core)
+        else {
+            return false;
+        };
+        let Some(param) = self.body.locals.get(slot as usize) else {
+            return false;
+        };
+        let root = match fcu.pool.view(param.ty.core) {
+            semantic_pool::TermData::Pointer(inner) => inner,
+            _ => param.ty.core,
+        };
+        let Some(owner) = dep
+            .field
+            .indices()
+            .and_then(|path| inline_projection_type(self.pt, root, path))
+        else {
+            return false;
+        };
+        element != TermId::ANY_TYPE
+            && has_owned_storage(fcu, owner, 0)
+            && container_owns_buffer_of_elem(fcu, owner, element, &[], 0)
+    }
+
     /// A slot pair in the signature admits a lookup, not a proof. When a
     /// range parameter is forwarded, match each required region against
     /// the caller's exact declarations, including its actual receiver path.
@@ -16014,16 +16688,106 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         b: u32,
         right: &ViewDep,
     ) -> Option<bool> {
+        // A descriptor transferred via connect can refer to an allocation
+        // of an element. Match both declared allocation levels. Never infer
+        // inner separation just from the outer descriptor array.
+        let (source, dep, receiver, other) = if c.carried_a {
+            (a, left, b, right)
+        } else {
+            (b, right, a, left)
+        };
+        if dep.buffer_depth == 2 && dep.from_connect && (c.carried_a || c.carried_b) {
+            if dep.indirect_deref
+                && dep.projected_allocation
+                && !dep.field_aliased
+                && !dep.env_witness
+                && dep.abstract_view.is_none()
+                && dep.rebind_generation.is_none()
+                && !other.loaded_ptr
+                && !other.indirect_deref
+                && !other.from_connect
+                && !other.field_aliased
+                && other.interior_generation.is_none()
+                && other.rebind_generation.is_none()
+                && !other.env_witness
+                && other.abstract_view.is_none()
+                && self.carried_targets_direct_slot(c)
+            {
+                let target = RangeView {
+                    slot: receiver,
+                    path: other.field.clone(),
+                    target: RangeTarget::Direct,
+                };
+                return Some(self.separate_elements.iter().any(|(region, base, inner)| {
+                    region == &target
+                        && base.slot == source
+                        && base.owner.project(inner) == dep.field
+                        && self
+                            .separate_bases
+                            .contains(&(target.clone(), base.clone()))
+                }));
+            }
+            return Some(false);
+        }
+        // Quoted arguments need not have an actual expression in the body.
+        // Only the extra owned-range proof inspects those expression types.
+        let explicit = [c.arg_a_expr, c.arg_b_expr]
+            .iter()
+            .all(|e| e.is_some() && e.index() < self.body.node_count());
+        let owned = |dep: &ViewDep| {
+            dep.buffer_depth == 1
+                && dep.interior_generation.is_some()
+                && !dep.from_connect
+                && (!dep.loaded_ptr || dep.projected_allocation)
+                && !dep.field_aliased
+                && !dep.nested
+                && !dep.field.is_deref_value()
+        };
         let (source, range, view_formal, owner, receiver, owner_formal) = match (
-            self.range_elements.contains_key(&a),
-            self.range_elements.contains_key(&b),
+            self.separation_source(a).is_some(),
+            self.separation_source(b).is_some(),
         ) {
             (true, false) => (a, left, c.param_a, b, right, c.param_b),
             (false, true) => (b, right, c.param_b, a, left, c.param_a),
+            (false, false)
+                if explicit
+                    && owned(left)
+                    && !owned(right)
+                    && (c.carried_a
+                        || self.allocation_element_pointer(a, left, c.arg_a_expr)
+                        || self
+                            .separation_element(self.body.ty(c.arg_a_expr).core)
+                            .is_some()) =>
+            {
+                (a, left, c.param_a, b, right, c.param_b)
+            }
+            (false, false)
+                if explicit
+                    && owned(right)
+                    && !owned(left)
+                    && (c.carried_b
+                        || self.allocation_element_pointer(b, right, c.arg_b_expr)
+                        || self
+                            .separation_element(self.body.ty(c.arg_b_expr).core)
+                            .is_some()) =>
+            {
+                (b, right, c.param_b, a, left, c.param_a)
+            }
             _ => return None,
         };
-        if c.carried_a
-            || c.carried_b
+        // Carried aggregate views may refer to a buffer beneath the
+        // receiver. Check the precise allocation path of each dependency
+        // independently. A proof about the aggregate slot alone says
+        // nothing about the allocation or a pointer stored in it.
+        let allocation = self.separation_source(source).is_none();
+        let carried = if source == a {
+            c.carried_a
+        } else {
+            c.carried_b
+        };
+        let receiver_carried = if owner == a { c.carried_a } else { c.carried_b };
+        if receiver_carried
+            || (carried && (!allocation || !owned(range)))
             || !self.body.locals.get(owner as usize).is_some_and(|p| {
                 matches!(
                     self.pt.fcu.pool.view(p.ty.core),
@@ -16033,8 +16797,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         {
             return None;
         }
-        let loaded = range.loaded_ptr || range.field_aliased || range.indirect_deref;
-        if !matches!(range.field, Projection::Whole | Projection::DerefValue)
+        let loaded = (range.loaded_ptr || range.field_aliased || range.indirect_deref)
+            && !(explicit
+                && range.field == Projection::Whole
+                && !range.field_aliased
+                && self.direct_range_borrow(
+                    if source == a {
+                        c.arg_a_expr
+                    } else {
+                        c.arg_b_expr
+                    },
+                    source,
+                ));
+        if (!allocation && !matches!(range.field, Projection::Whole | Projection::DerefValue))
             || (range.field == Projection::DerefValue && !loaded)
             || range.abstract_view.is_some()
             || range.env_witness
@@ -16048,9 +16823,77 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         {
             return Some(false);
         }
-        let Ok(Some(arc)) = self.provider.body_for(self.pt, VerifyKey::Decl(c.callee)) else {
-            return Some(false);
+        Some(self.check_required_regions(
+            c.callee,
+            view_formal,
+            owner_formal,
+            carried,
+            if allocation
+                && !carried
+                && explicit
+                && self.allocation_element_pointer(
+                    source,
+                    range,
+                    if source == a {
+                        c.arg_a_expr
+                    } else {
+                        c.arg_b_expr
+                    },
+                )
+            {
+                RangeSource::ForwardedElement
+            } else {
+                RangeSource::Direct
+            },
+            |verifier, path, nested| {
+                let target = RangeView {
+                    slot: owner,
+                    path: receiver.field.project(&path.path),
+                    target: path.target,
+                };
+                if let Some(inner) = nested {
+                    return verifier
+                        .separate_elements
+                        .iter()
+                        .any(|(region, base, field)| {
+                            region == &target
+                                && base.slot == source
+                                && base.owner == range.field
+                                && field == inner
+                                && verifier
+                                    .separate_bases
+                                    .contains(&(target.clone(), base.clone()))
+                        });
+                }
+                if allocation {
+                    verifier
+                        .separate_allocations
+                        .contains(&(target, source, range.field.clone()))
+                } else if loaded {
+                    verifier.separate_carried_ranges.contains(&(target, source))
+                } else {
+                    verifier.separate_ranges.contains(&(target, source))
+                }
+            },
+        ))
+    }
+
+    // A summarized slot pair may describe multiple independent conditions.
+    // Require a positive proof for every matching receiver region, including
+    // every term of a union, with the original direction of 'reach.
+    fn check_required_regions(
+        &mut self,
+        decl: DeclId,
+        view_formal: u16,
+        owner_formal: u16,
+        carried: bool,
+        source: RangeSource,
+        mut prove: impl FnMut(&Self, RangeView, Option<&Projection>) -> bool,
+    ) -> bool {
+        let Ok(Some(arc)) = self.provider.body_for(self.pt, VerifyKey::Decl(decl)) else {
+            return false;
         };
+        let element = !matches!(source, RangeSource::Direct);
         let callee = arc.as_ref().as_ref();
         let mut found = false;
         for (idx, &op) in callee.ops.iter().enumerate() {
@@ -16069,34 +16912,101 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 continue;
             };
             for (view, region) in [(l, r), (r, l)] {
-                if Self::extract_direct_param_field_path(callee, view, &FxHashMap::default())
-                    != Some((view_formal as u32, Projection::Whole))
+                let inner = self.carried_view_operand_in(callee, view);
+                if carried != inner.is_some() {
+                    continue;
+                }
+                let view = inner.unwrap_or(view);
+                let mut inner_fields = SmallVec::new();
+                if let Some((slot, path)) =
+                    Self::extract_direct_param_field_path(callee, view, &FxHashMap::default())
                 {
+                    if slot != view_formal as u32 || (!element && path != Projection::Whole) {
+                        continue;
+                    }
+                } else if element
+                    && self.collect_spec_alloc_field_paths(
+                        callee,
+                        view,
+                        &mut FxHashMap::default(),
+                        &mut SmallVec::new(),
+                        &mut inner_fields,
+                        0,
+                    )
+                {
+                    inner_fields.retain(|(slot, _)| *slot == view_formal as u32);
+                    if inner_fields.is_empty() {
+                        continue;
+                    }
+                } else if let RangeSource::OwnedElement(root) = source
+                    && let Some((base, path)) = self.element_allocation(callee, view)
+                {
+                    if base.slot != view_formal as u32 {
+                        continue;
+                    }
+                    // This is a buffer inside an element of a nested container.
+                    // Every hop must be through inline owners. A loaded pointer
+                    // is not a proof of ownership of its referent.
+                    let Some(storage) = base
+                        .owner
+                        .indices()
+                        .and_then(|p| inline_projection_type(self.pt, root, p))
+                    else {
+                        return false;
+                    };
+                    if !has_owned_storage(self.pt.fcu, storage, 0)
+                        || !container_owns_buffer_of_elem(
+                            self.pt.fcu,
+                            storage,
+                            base.element,
+                            &[],
+                            0,
+                        )
+                        || !path
+                            .indices()
+                            .and_then(|p| inline_projection_type(self.pt, base.element, p))
+                            .is_some_and(|ty| has_owned_storage(self.pt.fcu, ty, 0))
+                    {
+                        return false;
+                    }
+                } else {
+                    if element
+                        && !(matches!(source, RangeSource::OwnedElement(_))
+                            && matches!(
+                                callee.expr_view(view),
+                                ExprView::MemoryViewRoot(body_ir::MemoryRootKind::Constant)
+                            ))
+                        && Self::extract_direct_param_field_path(
+                            callee,
+                            region,
+                            &FxHashMap::default(),
+                        )
+                        .is_some_and(|(slot, _)| slot == owner_formal as u32)
+                    {
+                        return false;
+                    }
                     continue;
                 }
                 let mut paths = Vec::new();
                 if !self.range_views(callee, region, false, 0, &mut paths) {
-                    return Some(false);
+                    return false;
                 }
                 for path in paths.into_iter().filter(|p| p.slot == owner_formal as u32) {
-                    let target = RangeView {
-                        slot: owner,
-                        path: receiver.field.project(&path.path),
-                        target: path.target,
-                    };
-                    let proofs = if loaded {
-                        &self.separate_carried_ranges
+                    let proved = if inner_fields.is_empty() {
+                        prove(self, path, None)
                     } else {
-                        &self.separate_ranges
+                        inner_fields
+                            .iter()
+                            .all(|(_, inner)| prove(self, path.clone(), Some(inner)))
                     };
-                    if !proofs.contains(&(target, source)) {
-                        return Some(false);
+                    if !proved {
+                        return false;
                     }
                     found = true;
                 }
             }
         }
-        Some(found)
+        found
     }
 
     /// A direct view of owned storage may be paired with another independent
@@ -16109,9 +17019,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         other: &ViewDep,
         destination: Option<ResourceOrigin>,
         owner_arg: ExprId,
-        carried: bool,
+        ctx: SeparatedCallContext,
         origins: &[ViewDep],
     ) -> bool {
+        // The opposite argument is checked as a direct owner by the caller.
+        let carried = ctx.carried_a || ctx.carried_b;
         // A temporary array contributes an additional projection. A
         // named array instead records each descriptor at its original
         // depth. For a recorded descriptor, distinguish its indirect
@@ -16119,14 +17031,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if range.interior_generation.is_none()
             || !(range.buffer_depth == 1 || (carried && range.buffer_depth == 2))
             || range.nested
-            || range.loaded_ptr
+            || (range.loaded_ptr && !range.projected_allocation)
             || range.field_aliased
             || (range.from_connect
                 && !(carried
                     && range.indirect_deref
                     && range.buffer_depth == 2
                     && matches!(source, Some(ResourceOrigin::Local(_)))
-                    && matches!(destination, Some(ResourceOrigin::Local(_)))))
+                    && matches!(
+                        destination,
+                        Some(ResourceOrigin::Local(_) | ResourceOrigin::Param(_))
+                    )))
             || range.abstract_view.is_some()
             || range.env_witness
             || range.rebind_generation.is_some()
@@ -16163,9 +17078,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         else {
             return false;
         };
-        if !has_owned_storage(self.pt.fcu, owner, 0) {
-            return false;
-        }
         let Some(local) = (match source {
             Some(ResourceOrigin::Local(l)) => Some(l),
             Some(ResourceOrigin::Param(slot)) => Some(LocalIdx(slot)),
@@ -16191,6 +17103,90 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         else {
             return false;
         };
+        // An address into an owned local allocation cannot point at another
+        // local's descriptor slot. Check every callee condition before using
+        // that fact. It says nothing about a pointer loaded from the element
+        // or a buffer reachable through the destination.
+        if !carried
+            && matches!(source, Some(ResourceOrigin::Local(_)))
+            && let Some(ResourceOrigin::Local(slot)) = destination
+            && slot != local
+            && self.inline_address_local(owner_arg) == Some(slot)
+            && self.inline_address_local(range.origin_expr) == Some(local)
+            && range.indirect_deref
+            && range.buffer_depth == 1
+            && meta.ty.is_closed()
+            && self
+                .body
+                .locals
+                .get(slot.index())
+                .is_some_and(|target| target.ty.core == owner && target.ty.is_closed())
+            && let semantic_pool::TermData::Pointer(element) =
+                self.pt.fcu.pool.view(self.body.ty(range_arg).core)
+            && element != TermId::ANY_TYPE
+            && has_owned_storage(self.pt.fcu, storage, 0)
+            && container_owns_buffer_of_elem(self.pt.fcu, storage, element, &[], 0)
+        {
+            let (src, dst) = if ctx.arg_a_expr == range_arg {
+                (ctx.param_a, ctx.param_b)
+            } else {
+                (ctx.param_b, ctx.param_a)
+            };
+            return self.check_required_regions(
+                ctx.callee,
+                src,
+                dst,
+                false,
+                RangeSource::OwnedElement(element),
+                |verifier, path, nested| {
+                    path.path == Projection::Whole
+                        && path.target == RangeTarget::Direct
+                        && nested.is_none_or(|inner| {
+                            inner
+                                .indices()
+                                .and_then(|p| inline_projection_type(verifier.pt, element, p))
+                                .is_some_and(|ty| has_owned_storage(verifier.pt.fcu, ty, 0))
+                        })
+                },
+            );
+        }
+        // A carried buffer may occur within a descriptor aggregate.
+        // Check the original owner and exact allocation, not the type
+        // of the aggregate. Pointer loads need an explicit allocation
+        // witness. Borrowed elements are separate obligations.
+        if carried
+            && range.buffer_depth == 1
+            && range.indirect_deref
+            && !range.from_connect
+            && matches!(source, Some(ResourceOrigin::Local(_)))
+            && let Some(ResourceOrigin::Local(slot)) = destination
+            && slot != local
+            && self.inline_address_local(owner_arg) == Some(slot)
+            && self.inline_address_local(range.origin_expr) == Some(local)
+            && let Some(target) = self.body.locals.get(slot.index())
+            && target.ty.core == owner
+            && target.ty.is_closed()
+            && meta.ty.is_closed()
+            && matches!(self.pt.fcu.pool.view(self.body.ty(range.origin_expr).core),
+                semantic_pool::TermData::Pointer(ty) if ty == root)
+            && has_owned_storage(self.pt.fcu, storage, 0)
+            && (range.projected_allocation
+                || (!range.loaded_ptr && range.field == Projection::Whole))
+            && (crate::provider::type_is_proven_noncarrying(
+                self.pt.fcu,
+                target.ty,
+                &self.view_protocol_traits,
+            ) || (range.projected_allocation && has_owned_storage(self.pt.fcu, owner, 0)))
+            && self.carried_targets_direct_slot(ctx)
+        {
+            return true;
+        }
+        if carried && range.loaded_ptr {
+            return false;
+        }
+        if !has_owned_storage(self.pt.fcu, owner, 0) {
+            return false;
+        }
         let Some(mut elem) = self.range_element(self.body.ty(range_arg).core) else {
             return false;
         };
@@ -16268,6 +17264,544 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         false
     }
 
+    // Writability applies to the direct receiver, not its stored
+    // pointers. Verify the callee asks about that very slot, as the
+    // slot-pair summary alone also represents named buffer views.
+    fn carried_vs_writable_slot(
+        &mut self,
+        ctx: SeparatedCallContext,
+        constant_left: bool,
+        slot: u32,
+    ) -> bool {
+        if !self.reach_facts.writable.contains(&slot)
+            || !self
+                .body
+                .locals
+                .get(slot as usize)
+                .is_some_and(|m| type_is_pointer(self.pt.fcu, m.ty.core))
+        {
+            return false;
+        }
+        constant_left == ctx.carried_a && self.carried_targets_direct_slot(ctx)
+    }
+
+    fn carried_targets_direct_slot(&mut self, ctx: SeparatedCallContext) -> bool {
+        let (src, dst) = match (ctx.carried_a, ctx.carried_b) {
+            (true, false) => (ctx.param_a, ctx.param_b),
+            (false, true) => (ctx.param_b, ctx.param_a),
+            _ => return false,
+        };
+        self.check_required_regions(
+            ctx.callee,
+            src,
+            dst,
+            true,
+            RangeSource::Direct,
+            |_, path, _| path.path == Projection::Whole && path.target == RangeTarget::Direct,
+        )
+    }
+
+    fn separation_loads(
+        &self,
+        body: BodyIrRef<'_>,
+    ) -> SmallVec<[(SeparationOperand, SeparationOperand); 2]> {
+        let mut result = SmallVec::new();
+        if !body.header.flags.contains(BodyFlags::HAS_SPEC_OPS) {
+            return result;
+        }
+        let mut work = SmallVec::<[ExprId; 4]>::new();
+        for (idx, &op) in body.ops.iter().enumerate() {
+            if op == body_ir::RawOp::PREDICATE
+                && let ExprView::Predicate {
+                    kind: body_ir::PredicateKind::Require,
+                    role: None,
+                    condition,
+                } = body.expr_view(ExprId(idx as u32))
+            {
+                work.push(condition);
+            }
+        }
+        while let Some(condition) = work.pop() {
+            if let ExprView::And(l, r) = body.expr_view(condition) {
+                work.extend([l, r]);
+                continue;
+            }
+            let Some((l, r)) = self.range_condition(body, condition) else {
+                continue;
+            };
+            let operand = |expr| {
+                let reach = self.carried_view_operand_in(body, expr);
+                let mut value = reach.unwrap_or(expr);
+                let mut loads = SmallVec::new();
+                loop {
+                    match body.expr_view(value) {
+                        ExprView::ReadPtr(mut ptr)
+                            if type_is_pointer(self.pt.fcu, body.ty(value).core) =>
+                        {
+                            let mut path = SmallVec::<[u32; 4]>::new();
+                            while let ExprView::PtrField { pointer, index, .. }
+                            | ExprView::PtrAnonField { pointer, index, .. } =
+                                body.expr_view(ptr)
+                            {
+                                path.push(index);
+                                ptr = pointer;
+                            }
+                            path.reverse();
+                            loads.push(Projection::fields(&path));
+                            value = ptr;
+                        }
+                        ExprView::Local(local)
+                            if local.index() < body.header.param_count as usize =>
+                        {
+                            loads.reverse();
+                            return Some(SeparationOperand {
+                                slot: local.0 as u16,
+                                carried: reach.is_some(),
+                                loads,
+                            });
+                        }
+                        _ => return None,
+                    }
+                }
+            };
+            if let (Some(a), Some(b)) = (operand(l), operand(r))
+                && (a.slot == b.slot || !a.loads.is_empty() || !b.loads.is_empty())
+            {
+                result.push((a, b));
+            }
+        }
+        result
+    }
+
+    // A write through a loaded pointer can change its pointee without
+    // replacing the pointer itself. Also consider a second path reaching
+    // that slot: for example, an output of type **T can store a new *T.
+    fn preserves_pointer_slot(
+        &self,
+        operand: &SeparationOperand,
+        writer: u32,
+        write: &Projection,
+    ) -> bool {
+        use semantic_pool::TermData;
+        let pool = &self.pt.fcu.pool;
+        let pointee = |slot: u32| {
+            let mut ty = self.body.locals.get(slot as usize)?.ty.core;
+            while let TermData::Optional(inner) = pool.view(ty) {
+                ty = inner;
+            }
+            match pool.view(ty) {
+                TermData::Pointer(inner) => Some(inner),
+                _ => None,
+            }
+        };
+        let Some(root) = pointee(operand.slot as u32) else {
+            return false;
+        };
+        // The actual argument is still the entry local. Through-pointer
+        // stores cannot rebind an unprojected, by-value pointer argument.
+        if operand.loads.is_empty() {
+            return true;
+        }
+        let [read] = operand.loads.as_slice() else {
+            return false;
+        };
+        let Some(slot_ty) = read
+            .indices()
+            .and_then(|path| projected_field_type(self.pt, root, path, false))
+        else {
+            return false;
+        };
+        if !matches!(pool.view(slot_ty), TermData::Pointer(_)) {
+            return false;
+        }
+        let Some(base) = pointee(writer) else {
+            return false;
+        };
+        let Some(path) = write.indices() else {
+            return false;
+        };
+        let inline = projected_field_type(self.pt, base, path, false);
+        if writer == operand.slot as u32 && inline.is_some() && !write.is_deref_value() {
+            return read.disjoint(write);
+        }
+        let Some(mut ty) = inline.or_else(|| projected_field_type(self.pt, base, path, true))
+        else {
+            return false;
+        };
+        if inline.is_some() && write.is_deref_value() {
+            while let TermData::Optional(inner) = pool.view(ty) {
+                ty = inner;
+            }
+            let TermData::Pointer(inner) = pool.view(ty) else {
+                return false;
+            };
+            ty = inner;
+        }
+        // The write destination is a typed value. Unknown storage must
+        // never prove disjointness. Include out-of-line element types.
+        crate::provider::term_is_ground_for_trait_dispatch(self.pt.fcu, ty, 0)
+            && crate::provider::term_is_ground_for_trait_dispatch(self.pt.fcu, slot_ty, 0)
+            && !self.range_storage_contains(ty, slot_ty, true, true, 0)
+    }
+
+    fn stable_separation_loads(
+        &self,
+        state: &TwoGraphState,
+        operands: [&SeparationOperand; 2],
+    ) -> bool {
+        for node in &state.nodes {
+            if node.layout_epoch == 0 && node.interior_generation == 0 {
+                continue;
+            }
+            let writer = match node.origin {
+                ResourceOrigin::Param(p) => p,
+                ResourceOrigin::EnvParam(_) => return false,
+                _ => continue,
+            };
+            if !operands.iter().any(|o| u32::from(o.slot) == writer) {
+                return false;
+            }
+            // An interior reallocation does not by itself replace a pointer
+            // in the enclosing descriptor. Require precise writes at each
+            // kill site, and check both the source and the other operand.
+            if node.layout_writes.entries.is_empty()
+                || !node.layout_writes.entries.iter().all(|(path, _, _)| {
+                    operands
+                        .iter()
+                        .all(|o| self.preserves_pointer_slot(o, writer, path))
+                })
+                || node.interior_kills.entries.iter().any(|(_, _, kill)| {
+                    !node
+                        .layout_writes
+                        .entries
+                        .iter()
+                        .any(|(_, _, site)| site == kill)
+                })
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Slot-level separation does not establish separation of addresses
+    // stored in those slots. Replay the pointer projections in the
+    // callee's precondition, before applying any call effects.
+    fn verify_separation_loads(
+        &mut self,
+        state: &TwoGraphState,
+        decl: DeclId,
+        args: &[DepSet],
+        exprs: &[ExprId],
+        site: ExprId,
+    ) {
+        let Ok(Some(arc)) = self.provider.body_for(self.pt, VerifyKey::Decl(decl)) else {
+            return;
+        };
+        let body = arc.as_ref().as_ref();
+        for (a, b) in self.separation_loads(body) {
+            // An unchanged caller precondition can be forwarded, but
+            // neither a root-only bound nor a different field suffices.
+            let entry = |operand: &SeparationOperand| {
+                let [dep] = args.get(operand.slot as usize)?.as_slice() else {
+                    return None;
+                };
+                let node = state.nodes.get(dep.node.0 as usize)?;
+                let ResourceOrigin::Param(slot) = node.origin else {
+                    return None;
+                };
+                let arg = *exprs.get(operand.slot as usize)?;
+                if arg.is_none()
+                    || !matches!(self.body.expr_view(arg),ExprView::Local(l) if l.0 == slot)
+                    || dep.origin_expr != self.body.root
+                    || dep.field != Projection::Whole
+                    || dep.indirect_deref
+                    || dep.loaded_ptr
+                    || dep.from_connect
+                    || node.generation != 0
+                {
+                    return None;
+                }
+                Some(SeparationOperand {
+                    slot: slot as u16,
+                    ..operand.clone()
+                })
+            };
+            if let (Some(pa), Some(pb)) = (entry(&a), entry(&b))
+                && self.stable_separation_loads(state, [&pa, &pb])
+                && self
+                    .separation_loads(self.body)
+                    .iter()
+                    .any(|(l, r)| (*l == pa && *r == pb) || (*l == pb && *r == pa))
+            {
+                continue;
+            }
+            let instantiate = |operand: &SeparationOperand| {
+                let slot = operand.slot as usize;
+                let deps = args.get(slot)?;
+                let actual = *exprs.get(slot)?;
+                if operand.loads.is_empty() {
+                    return Some((deps.clone(), actual));
+                }
+                let mut pointers = self.address_origins(state, deps, Some(actual));
+                for path in &operand.loads {
+                    pointers.retain(|d| !d.env_witness);
+                    for d in &mut pointers {
+                        d.field = d.field.project(path);
+                    }
+                    pointers = self.loaded_view_deps(state, &pointers);
+                }
+                Some((pointers, actual))
+            };
+            let (Some((left, arg_a_expr)), Some((right, arg_b_expr))) =
+                (instantiate(&a), instantiate(&b))
+            else {
+                continue;
+            };
+            let context = SeparatedCallContext {
+                callee: decl,
+                param_a: a.slot,
+                param_b: b.slot,
+                arg_a_expr,
+                arg_b_expr,
+                carried_a: a.carried,
+                carried_b: b.carried,
+            };
+            self.verify_separated(state, &left, &right, site, Some(context), None);
+        }
+    }
+
+    // Follow storage operands through the lexical parameters of a
+    // specification helper. An explicit allocation denotes a sequence
+    // of elements rather than the receiver's inline descriptor.
+    fn callback_storage(
+        &mut self,
+        mut frame: &SpecIrFrame<'_>,
+        mut expr: ExprId,
+        c: SeparatedCallContext,
+        captured: [Option<TermId>; 2],
+    ) -> Option<(u32, TermId)> {
+        let mut element = None;
+        let mut carried = false;
+        loop {
+            if let Some(v) = self.carried_view_operand_in(frame.body, expr) {
+                carried = true;
+                expr = v;
+            }
+            let slot = match frame.body.expr_view(expr) {
+                ExprView::Local(l) if l.index() < frame.body.header.param_count as usize => l.0,
+                ExprView::MemRefCellView { target, range } if range.is_none() => {
+                    expr = target;
+                    continue;
+                }
+                _ if element.is_none() => {
+                    let b = self.element_base(frame.body, expr, true)?;
+                    element = Some(b.element);
+                    b.slot
+                }
+                _ => return None,
+            };
+            if let Some(parent) = frame.parent {
+                expr = *frame.param_args.get(slot as usize)?;
+                frame = parent;
+                continue;
+            }
+            let ty = match slot {
+                _ if carried && slot == u32::from(c.param_a) => {
+                    captured[0].unwrap_or(TermId::ANY_TYPE)
+                }
+                _ if carried && slot == u32::from(c.param_b) => {
+                    captured[1].unwrap_or(TermId::ANY_TYPE)
+                }
+                // A different requirement can refer to a second callback.
+                // Retain its slot for pair filtering without assuming a type.
+                _ if carried => TermId::ANY_TYPE,
+                _ if slot != u32::from(c.param_a) && slot != u32::from(c.param_b) => {
+                    TermId::ANY_TYPE
+                }
+                _ => {
+                    if let Some(ty) = element {
+                        return Some((slot, ty));
+                    }
+                    let arg = if slot == u32::from(c.param_a) {
+                        c.arg_a_expr
+                    } else {
+                        c.arg_b_expr
+                    };
+                    if arg.is_none() {
+                        return None;
+                    }
+                    let semantic_pool::TermData::Pointer(ty) =
+                        self.pt.fcu.pool.view(self.body.ty(arg).core)
+                    else {
+                        return None;
+                    };
+                    ty
+                }
+            };
+            return Some((slot, ty));
+        }
+    }
+
+    fn check_callback_clause(
+        &mut self,
+        frame: &SpecIrFrame<'_>,
+        clause: ExprId,
+        c: SeparatedCallContext,
+        captured: [Option<TermId>; 2],
+        stack: &mut SmallVec<[DeclId; 8]>,
+        found: &mut bool,
+    ) -> bool {
+        use semantic_pool::TermData;
+        let mut work = SmallVec::<[ExprId; 4]>::from_slice(&[clause]);
+        while let Some(expr) = work.pop() {
+            if expr.is_none() {
+                return false;
+            }
+            if let Some((l, r)) = self.range_condition(frame.body, expr) {
+                let (Some((a, x)), Some((b, y))) = (
+                    self.callback_storage(frame, l, c, captured),
+                    self.callback_storage(frame, r, c, captured),
+                ) else {
+                    return false;
+                };
+                if (a, b) != (u32::from(c.param_a), u32::from(c.param_b))
+                    && (b, a) != (u32::from(c.param_a), u32::from(c.param_b))
+                {
+                    continue;
+                }
+                let (TermData::Nominal { decl: xd, .. }, TermData::Nominal { decl: yd, .. }) =
+                    (self.pt.fcu.pool.view(x), self.pt.fcu.pool.view(y))
+                else {
+                    return false;
+                };
+                if !crate::provider::excludes_inline_nominal(self.pt, x, yd)
+                    || !crate::provider::excludes_inline_nominal(self.pt, y, xd)
+                {
+                    return false;
+                }
+                *found = true;
+                continue;
+            }
+            match frame.body.expr_view(expr) {
+                ExprView::And(l, r) => work.extend([l, r]),
+                ExprView::Predicate { condition: v, .. }
+                | ExprView::Return(v)
+                | ExprView::Block { result: v, .. }
+                | ExprView::CallPrep { result: v, .. } => work.push(v),
+                ExprView::Call { callee, .. } | ExprView::CallSimple { callee, .. } => {
+                    let Some((decl, spec)) = self.load_spec_callee_body(frame.body, callee, stack)
+                    else {
+                        continue;
+                    };
+                    let mut args = SmallVec::<[ExprId; 4]>::new();
+                    args.resize(spec.header.param_count as usize, ExprId::NONE);
+                    for (i, arg) in view_call_args(frame.body, expr) {
+                        let Some(slot) = args.get_mut(i) else {
+                            return false;
+                        };
+                        *slot = arg;
+                    }
+                    if args.iter().any(|a| a.is_none()) {
+                        return false;
+                    }
+                    let child = frame.child(spec.as_ref().as_ref(), args);
+                    stack.push(decl);
+                    let ok =
+                        self.check_callback_clause(&child, spec.root, c, captured, stack, found);
+                    stack.pop();
+                    if !ok {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    // A closure's carried view can contain a pointer from an enclosing
+    // capture. Use the actual origin of each dependency, never the type
+    // of the closure descriptor or an arbitrary first capture.
+    fn callback_capture_target(
+        &self,
+        dep: &ViewDep,
+        origin: Option<ResourceOrigin>,
+    ) -> Option<TermId> {
+        if dep.field != Projection::Whole
+            || dep.loaded_ptr
+            || dep.indirect_deref
+            || dep.from_connect
+            || dep.env_witness
+            || dep.interior_generation.is_some()
+            || dep.abstract_view.is_some()
+        {
+            return None;
+        }
+        let local = match origin? {
+            ResourceOrigin::Param(slot) if dep.origin_expr == self.body.root => slot as usize,
+            ResourceOrigin::Local(l)
+                if dep.origin_expr.is_some()
+                    && dep.origin_expr.index() < self.body.node_count()
+                    && matches!(self.body.expr_view(dep.origin_expr), ExprView::AddressOf(inner)
+                        if matches!(self.body.expr_view(inner), ExprView::Local(src) if src == l)) =>
+            {
+                return Some(self.body.locals.get(l.index())?.ty.core);
+            }
+            ResourceOrigin::Local(l)
+                if self
+                    .callback_aliases
+                    .iter()
+                    .any(|frame| frame.inputs.contains(&dep.node)) =>
+            {
+                l.index()
+            }
+            _ => return None,
+        };
+        let semantic_pool::TermData::Pointer(target) =
+            self.pt.fcu.pool.view(self.body.locals.get(local)?.ty.core)
+        else {
+            return None;
+        };
+        Some(target)
+    }
+
+    fn callback_input_separated(
+        &mut self,
+        c: SeparatedCallContext,
+        captured: [Option<TermId>; 2],
+    ) -> bool {
+        let Ok(Some(arc)) = self.provider.body_for(self.pt, VerifyKey::Decl(c.callee)) else {
+            return false;
+        };
+        let frame = SpecIrFrame::root(arc.as_ref().as_ref());
+        let mut found = false;
+        let mut stack = SmallVec::new();
+        // Primitive memory predicates and ordinary boolean spec helpers
+        // occupy distinct ranges of the declaration's checked body.
+        let body = frame.body;
+        let primitive = body.ops.iter().enumerate().filter_map(|(i, op)| {
+            if *op == body_ir::RawOp::PREDICATE
+                && let ExprView::Predicate {
+                    kind: body_ir::PredicateKind::Require,
+                    role: None,
+                    condition,
+                } = body.expr_view(ExprId(i as u32))
+            {
+                Some(condition)
+            } else {
+                None
+            }
+        });
+        let helpers = body.contracts.preconditions_slice(body.extra);
+        for condition in primitive.chain(helpers.iter()) {
+            if !self.check_callback_clause(&frame, condition, c, captured, &mut stack, &mut found) {
+                return false;
+            }
+        }
+        found
+    }
+
     fn verify_separated(
         &mut self,
         state: &TwoGraphState,
@@ -16326,18 +17860,36 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
 
-        let origins = |deps: &[ViewDep], arg: Option<ExprId>, other: &[ViewDep], carried: bool| {
-            if !carried
-                && deps.len() > 1
-                && let Some(id) =
-                    arg.filter(|id| id.is_some() && id.index() < self.body.node_count())
-                && let ExprView::Local(local) = self.body.expr_view(id)
-                && let Some(origin) = self.closure_pointer_origin(state, id, local, deps, other)
-            {
-                return origin;
-            }
-            self.address_origins(state, deps, arg)
-        };
+        let mut origins =
+            |deps: &[ViewDep], arg: Option<ExprId>, other: &[ViewDep], carried: bool| {
+                if !carried
+                    && deps.len() > 1
+                    && let Some(id) =
+                        arg.filter(|id| id.is_some() && id.index() < self.body.node_count())
+                    && let ExprView::Local(local) = self.body.expr_view(id)
+                    && let Some(origin) = self.closure_pointer_origin(state, id, local, deps, other)
+                {
+                    return origin;
+                }
+                // A direct pointer designates its pointee. Its quote
+                // witnesses keep the pointer valid but are not alternative
+                // pointees. Keep them in carried views, and fail closed
+                // if a direct pointer has no physical origin.
+                let mut targets = self.address_origins(state, deps, arg);
+                if !carried
+                    && arg.is_some_and(|id| {
+                        id.is_some()
+                            && id.index() < self.body.node_count()
+                            && type_is_pointer(self.pt.fcu, self.body.ty(id).core)
+                    })
+                {
+                    for dep in deps.iter().filter(|dep| dep.env_witness) {
+                        self.check_dep_valid(state, dep, expr);
+                    }
+                    targets.retain(|dep| !dep.env_witness);
+                }
+                targets
+            };
         let lhs = origins(
             left,
             arg_pair.map(|(l, _)| l),
@@ -16384,6 +17936,37 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let r_orig = state.nodes.get(rd.node.0 as usize).map(|n| n.origin);
                 let both_direct =
                     !ld.indirect_deref && !rd.indirect_deref && !ld.loaded_ptr && !rd.loaded_ptr;
+                if ld.node != rd.node
+                    && self
+                        .callback_aliases
+                        .iter()
+                        .any(|frame| frame.may_alias(ld.node, rd.node))
+                    && let Some(c) = call_ctx
+                {
+                    let captured = [
+                        self.callback_capture_target(ld, l_orig),
+                        self.callback_capture_target(rd, r_orig),
+                    ];
+                    if !self.callback_input_separated(c, captured)
+                        && self.try_mark_reported(
+                            diag_code::SEPARATED_UNPROVEN,
+                            expr,
+                            ld.node.0.wrapping_mul(31) ^ rd.node.0,
+                        )
+                    {
+                        self.emit_error_with_notes(
+                            expr,
+                            None,
+                            diag_code::SEPARATED_UNPROVEN,
+                            format!(
+                                "cannot prove separation in call to `{}`: a callback input may overlap another argument",
+                                self.decl_short_name(c.callee)
+                            ),
+                            Vec::new(),
+                        );
+                    }
+                    continue;
+                }
                 if let Some(c) = call_ctx
                     && (!c.carried_b
                         && self.disjoint_owned_range(
@@ -16393,7 +17976,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             rd,
                             r_orig,
                             c.arg_b_expr,
-                            c.carried_a,
+                            c,
                             left,
                         )
                         || !c.carried_a
@@ -16404,11 +17987,28 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 ld,
                                 l_orig,
                                 c.arg_a_expr,
-                                c.carried_b,
+                                c,
                                 right,
                             ))
                 {
                     continue;
+                }
+                if let Some(c) = call_ctx {
+                    let slots = match (l_orig, r_orig) {
+                        (Some(ResourceOrigin::Local(_)), Some(ResourceOrigin::Param(b))) => {
+                            self.by_value_allocation_slot(state, ld).map(|a| (a, b))
+                        }
+                        (Some(ResourceOrigin::Param(a)), Some(ResourceOrigin::Local(_))) => {
+                            self.by_value_allocation_slot(state, rd).map(|b| (a, b))
+                        }
+                        _ => None,
+                    };
+                    if let Some((a, b)) = slots
+                        && a != b
+                        && self.forwarded_range_separated(c, a, ld, b, rd) == Some(true)
+                    {
+                        continue;
+                    }
                 }
                 match (l_orig, r_orig) {
                     (Some(ResourceOrigin::Local(a)), Some(ResourceOrigin::Local(b)))
@@ -16433,6 +18033,48 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         Some(ResourceOrigin::GlobalStatic(b)),
                     ) if a != b && both_direct => {
                         // Distinct static globals with direct addresses are provably disjoint.
+                    }
+                    (Some(ResourceOrigin::Constant), Some(ResourceOrigin::Param(slot)))
+                    | (Some(ResourceOrigin::Param(slot)), Some(ResourceOrigin::Constant))
+                        if both_direct
+                            && (!ld.from_connect || l_orig == Some(ResourceOrigin::Constant))
+                            && (!rd.from_connect || r_orig == Some(ResourceOrigin::Constant))
+                            && [ld, rd].iter().all(|dep| {
+                                dep.field == Projection::Whole
+                                    && !dep.field_aliased
+                                    && dep.interior_generation.is_none()
+                                    && dep.rebind_generation.is_none()
+                                    && dep.abstract_view.is_none()
+                                    && !dep.env_witness
+                            })
+                            && call_ctx.is_some_and(|c| {
+                                self.carried_vs_writable_slot(
+                                    c,
+                                    l_orig == Some(ResourceOrigin::Constant),
+                                    slot,
+                                )
+                            }) =>
+                    {
+                        // A constant cannot be the writable slot itself.
+                    }
+                    (Some(ResourceOrigin::Constant), Some(ResourceOrigin::Local(_)))
+                    | (Some(ResourceOrigin::Local(_)), Some(ResourceOrigin::Constant))
+                        if both_direct
+                            && (!ld.from_connect || l_orig == Some(ResourceOrigin::Constant))
+                            && (!rd.from_connect || r_orig == Some(ResourceOrigin::Constant))
+                            && !ld.nested
+                            && !rd.nested
+                            && (ld.interior_generation.is_none()
+                                || l_orig == Some(ResourceOrigin::Constant)
+                                    && ld.buffer_depth == 1)
+                            && (rd.interior_generation.is_none()
+                                || r_orig == Some(ResourceOrigin::Constant)
+                                    && rd.buffer_depth == 1) =>
+                    {
+                        // A direct immutable origin remains disjoint from a
+                        // fresh local even when transported as a container
+                        // element. A pointer loaded from either storage does
+                        // not inherit this fact.
                     }
                     (
                         Some(ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_)),
@@ -16839,6 +18481,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
@@ -17257,15 +18900,209 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         self.record_range_separation(right, left);
     }
 
+    // Resolve a full allocation or an unindexed element accessor.
+    // A subrange, indexed observation, pointer supplied by the caller,
+    // or arbitrary pointer-returning helper cannot stand in for it.
+    fn element_base(
+        &mut self,
+        body: BodyIrRef<'_>,
+        expr: ExprId,
+        allocation: bool,
+    ) -> Option<ElementBase> {
+        let (ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. }) =
+            body.expr_view(expr)
+        else {
+            return None;
+        };
+        let args = view_call_args(body, expr);
+        let &[(_, recv)] = args.as_slice() else {
+            return None;
+        };
+        let (slot, owner) =
+            Self::extract_direct_param_field_path(body, recv, &FxHashMap::default())?;
+        let (_, arc) = self.load_spec_callee_body(body, callee, &[])?;
+        let spec = arc.as_ref().as_ref();
+        let mut current = spec.root;
+        let mut cell = false;
+        for _ in 0..12 {
+            if current.is_none() || current.index() >= spec.node_count() {
+                return None;
+            }
+            match spec.expr_view(current) {
+                ExprView::Block { result, .. }
+                | ExprView::CallPrep { result, .. }
+                | ExprView::Return(result) => current = result,
+                ExprView::MemRefCellView { target, range }
+                    if allocation && !cell && range.is_none() =>
+                {
+                    current = target;
+                    cell = true;
+                }
+                ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. }
+                    if allocation == cell
+                        && type_is_pointer(self.pt.fcu, spec.ty(current).core) =>
+                {
+                    let conversion = extract_direct_callee_decl(spec, callee)?;
+                    let args = view_call_args(spec, current);
+                    let &[(_, addr)] = args.as_slice() else {
+                        return None;
+                    };
+                    let ExprView::ReadPtr(ptr) = spec.expr_view(addr) else {
+                        return None;
+                    };
+                    let (0, address) =
+                        Self::extract_direct_param_field_path(spec, ptr, &FxHashMap::default())?
+                    else {
+                        return None;
+                    };
+                    // Generic spec methods have distinct rigid parameter
+                    // identities. Rebase an element selected from a formal
+                    // onto the corresponding actual receiver argument.
+                    let pool = &self.pt.fcu.pool;
+                    let semantic_pool::TermData::Pointer(mut element) =
+                        pool.view(spec.ty(current).core)
+                    else {
+                        return None;
+                    };
+                    let pointee = |ty| match pool.view(ty) {
+                        semantic_pool::TermData::Pointer(inner) => inner,
+                        _ => ty,
+                    };
+                    if let semantic_pool::TermData::Nominal { decl, args } =
+                        pool.view(pointee(spec.locals.first()?.ty.core))
+                        && let Some(i) = args.iter().position(|&ty| ty == element)
+                    {
+                        let semantic_pool::TermData::Nominal {
+                            decl: actual,
+                            args: types,
+                        } = pool.view(pointee(body.ty(recv).core))
+                        else {
+                            return None;
+                        };
+                        if decl != actual || args.iter().filter(|&&ty| ty == element).count() != 1 {
+                            return None;
+                        }
+                        element = *types.get(i)?;
+                    }
+                    if element == TermId::ANY_TYPE {
+                        return None;
+                    }
+                    return Some(ElementBase {
+                        slot,
+                        owner,
+                        address,
+                        conversion,
+                        element,
+                    });
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn element_allocation(
+        &mut self,
+        body: BodyIrRef<'_>,
+        expr: ExprId,
+    ) -> Option<(ElementBase, Projection)> {
+        let (ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. }) =
+            body.expr_view(expr)
+        else {
+            return None;
+        };
+        let args = view_call_args(body, expr);
+        let &[(_, mut recv)] = args.as_slice() else {
+            return None;
+        };
+        let mut fields = SmallVec::<[u32; 4]>::new();
+        for _ in 0..16 {
+            match body.expr_view(recv) {
+                ExprView::PtrField { pointer, index, .. }
+                | ExprView::PtrAnonField { pointer, index, .. } => {
+                    fields.push(index);
+                    recv = pointer;
+                }
+                _ => break,
+            }
+        }
+        let base = self.element_base(body, recv, false)?;
+        let (_, arc) = self.load_spec_callee_body(body, callee, &[])?;
+        let spec = arc.as_ref().as_ref();
+        fields.reverse();
+        let path = Projection::fields(&fields);
+        if self.spec_body_is_direct_alloc_view(spec, spec.root, 0) {
+            return Some((base, path));
+        }
+        let mut inner = SmallVec::new();
+        if !self.collect_spec_alloc_field_paths(
+            spec,
+            spec.root,
+            &mut FxHashMap::default(),
+            &mut SmallVec::new(),
+            &mut inner,
+            0,
+        ) {
+            return None;
+        }
+        let [(0, tail)] = inner.as_slice() else {
+            return None;
+        };
+        Some((base, path.project(tail)))
+    }
+
     fn record_range_separation(&mut self, allocation: ExprId, view: ExprId) {
         let carried = self.carried_view_operand(view);
         let view = carried.unwrap_or(view);
         let Some((q, Projection::Whole)) =
             Self::extract_direct_param_field_path(self.body, view, &FxHashMap::default())
         else {
+            if carried.is_none() {
+                if let Some((other, Projection::Whole)) = Self::extract_direct_param_field_path(
+                    self.body,
+                    allocation,
+                    &FxHashMap::default(),
+                ) && type_is_pointer(self.pt.fcu, self.body.ty(allocation).core)
+                {
+                    let target = RangeView {
+                        slot: other,
+                        path: Projection::Whole,
+                        target: RangeTarget::Direct,
+                    };
+                    if let Some(base) = self.element_base(self.body, view, true) {
+                        self.separate_bases.insert((target, base));
+                    } else if let Some((base, field)) = self.element_allocation(self.body, view) {
+                        self.separate_elements.insert((target, base, field));
+                    }
+                }
+                let mut buffers = SmallVec::new();
+                if self.collect_spec_alloc_field_paths(
+                    self.body,
+                    view,
+                    &mut FxHashMap::default(),
+                    &mut SmallVec::new(),
+                    &mut buffers,
+                    0,
+                ) && !buffers.is_empty()
+                {
+                    let mut regions = Vec::new();
+                    self.range_views(self.body, allocation, true, 0, &mut regions);
+                    for (slot, field) in buffers {
+                        for region in &regions {
+                            if slot != region.slot {
+                                self.separate_allocations.insert((
+                                    region.clone(),
+                                    slot,
+                                    field.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             return;
         };
-        if !self.range_elements.contains_key(&q) {
+        if self.separation_source(q).is_none() {
             return;
         }
         let mut paths = Vec::new();
@@ -17306,6 +19143,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 return complete;
             }
             ExprView::MemoryViewRoot(_) | ExprView::LitSym(_) => return true,
+            ExprView::Local(_) | ExprView::PtrField { .. } | ExprView::PtrAnonField { .. }
+                if type_is_pointer(self.pt.fcu, body.ty(expr).core) =>
+            {
+                // Retain the complete inline projection. A fact about one
+                // field never implies separation of a sibling, and a load
+                // through a pointer field is not an inline projection.
+                let Some((slot, path)) =
+                    Self::extract_direct_param_field_path(body, expr, &FxHashMap::default())
+                else {
+                    return false;
+                };
+                out.push(RangeView {
+                    slot,
+                    path,
+                    target: RangeTarget::Direct,
+                });
+                return true;
+            }
             // A named effect helper can take the affected region as a
             // MemoryView value. Keep its formal until the call is rebased.
             ExprView::Local(local)
@@ -17342,6 +19197,38 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         else {
             return false;
         };
+        if let ExprView::TraitMethod {
+            member,
+            interface_arguments,
+            method_arguments,
+            subject,
+            ..
+        } = body.expr_view(callee)
+        {
+            // The single receiver determines the dispatch subject. Preserve
+            // the trait projection itself, not the default body's roots:
+            // a downstream implementation can override that body.
+            let fcu = self.pt.fcu;
+            if !interface_arguments.is_empty()
+                || !method_arguments.is_empty()
+                || subject.env != body.ty(recv).env
+                || body.ty(expr).core != TermId::MEMORY_VIEW
+                || !matches!(fcu.pool.view(body.ty(recv).core),
+                    semantic_pool::TermData::Pointer(inner) if inner == subject.core)
+                || !fcu
+                    .decls
+                    .meta(member)
+                    .is_some_and(|m| m.flags.contains(DeclFlags::IS_SPEC))
+            {
+                return false;
+            }
+            out.push(RangeView {
+                slot,
+                path,
+                target: RangeTarget::Accessor(member),
+            });
+            return true;
+        }
         let Some((_, arc)) = self.load_spec_callee_body(body, callee, &[]) else {
             return false;
         };
@@ -17374,6 +19261,41 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         });
         if !learn {
             return true;
+        }
+        // A concrete, uniquely dispatched override also denotes its
+        // interface's projection on this receiver. Do not identify
+        // parameterized interfaces or named implementations by spelling.
+        if let Some(implementation) = parent
+            && implementation.named_impl.is_none()
+            && implementation.phase != fcu::ImplPhase::Comptime
+            && fcu
+                .pool
+                .extra_slice(implementation.methods)
+                .contains(&decl.0)
+            && let Some(interface) = fcu.decls.traits.get(implementation.trait_decl.0)
+            && interface.type_params.is_empty()
+            && let Some(selected) = fcu.decls.meta(decl)
+        {
+            let mut matching = fcu
+                .pool
+                .extra_slice(interface.members)
+                .iter()
+                .copied()
+                .map(DeclId)
+                .filter(|&id| {
+                    fcu.decls.meta(id).is_some_and(|m| {
+                        m.flags.contains(DeclFlags::IS_SPEC) && m.name == selected.name
+                    })
+                });
+            if let Some(member) = matching.next()
+                && matching.next().is_none()
+            {
+                out.push(RangeView {
+                    slot,
+                    path: path.clone(),
+                    target: RangeTarget::Accessor(member),
+                });
+            }
         }
         // A different observation of the same receiver can name a
         // different allocation. Only learn declared accessor identities,
@@ -17705,9 +19627,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
     /// Extract precondition `separated(param_i, param_j)` assumptions before analyzing the body.
     fn collect_precondition_separations(&mut self, state: &TwoGraphState) {
-        if !self.range_elements.is_empty()
-            && self.body.header.flags.contains(BodyFlags::HAS_SPEC_OPS)
-        {
+        if self.body.header.flags.contains(BodyFlags::HAS_SPEC_OPS) {
             // Only declaration-level requirements can justify a body-wide
             // fact. Never infer this from a free call or statement assumption.
             for (idx, &op) in self.body.ops.iter().enumerate() {
@@ -19721,11 +21641,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         failing_case: Option<(Option<String>, body_ir::SourceRange)>,
     ) {
         let fp_text = self.format_footprint_entry(&actual);
-        let site = self
-            .footprint_sites
-            .get(&actual)
-            .copied()
-            .unwrap_or_default();
+        let site = self.footprint_index.site(&actual);
         let primary_expr = if site.expr.is_some() {
             site.expr
         } else {
@@ -20253,7 +22169,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             | ExprView::Return(result) => {
                 self.spec_body_is_direct_alloc_view(body, result, depth + 1)
             }
-            ExprView::MemRefCellView { .. } => true,
+            // A projected cell or subrange is not the full allocation.
+            // Widening it would allow a separation proof for the wrong bytes.
+            ExprView::MemRefCellView { range, .. } => range.is_none(),
             _ => false,
         }
     }
@@ -20421,6 +22339,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             return None;
         }
         let sig_data = self.provider.resolve_decl_sig(self.pt, callee_decl)?;
+        // Refining a Self hook must not discard an independent bound hook.
+        if SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig_data.result_guarantees))
+            .any(|g| matches!(g, SignatureGuarantee::BoundTraitEffect(..)))
+        {
+            return None;
+        }
         let trait_effect_ord =
             SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig_data.result_guarantees))
                 .find_map(|g| match g {
@@ -20432,7 +22356,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             self.resolve_trait_effect_spec_target(callee_expr, callee_decl, trait_effect_ord)?;
 
         let mut visiting = FxHashSet::default();
-        let acc = self.eval_ground_spec_effect_fn(spec_decl, &spec_type_args, &mut visiting, 0);
+        let mut acc = self.eval_ground_spec_effect_fn(spec_decl, &spec_type_args, &mut visiting, 0);
+        acc.bind_trait_effect(
+            self.pt.fcu.pool.extra_slice(sig_data.result_guarantees),
+            trait_effect_ord,
+        )?;
         if !acc.symbolic_effects.is_empty() {
             return None;
         }
@@ -21935,19 +23863,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     // Issue #0413: detect `carried_view(x)` expressions and check whether an actual value has a
     // provably non-carrying scalar type (empty carried external dependencies).
     fn carried_view_operand(&self, expr: ExprId) -> Option<ExprId> {
-        if expr.is_none() || expr.index() >= self.body.node_count() {
+        self.carried_view_operand_in(self.body, expr)
+    }
+
+    fn carried_view_operand_in(&self, body: BodyIrRef<'_>, expr: ExprId) -> Option<ExprId> {
+        if expr.is_none() || expr.index() >= body.node_count() {
             return None;
         }
-        match self.body.expr_view(expr) {
+        match body.expr_view(expr) {
             ExprView::MemSpecUnary {
                 op: MemSpecUnaryOp::ReachView,
                 operand,
             } => Some(operand),
             ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. }
-                if extract_direct_callee_decl(self.body, callee)
+                if extract_direct_callee_decl(body, callee)
                     .is_some_and(|d| Some(d) == self.pt.fcu.protocols.carried_view) =>
             {
-                let args = view_call_args(self.body, expr);
+                let args = view_call_args(body, expr);
                 let &[(_, arg)] = args.as_slice() else {
                     return None;
                 };
@@ -22375,7 +24307,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             && let Some(impl_sig) = self.pt.fcu.decls.sigs.get(self.body.header.decl.0)
         {
             let mut param_edges = Vec::new();
-            append_parametric_reachability(self.pt.fcu, impl_sig.sig, &mut param_edges);
+            append_parametric_reachability(self.pt.fcu, impl_sig, &mut param_edges);
             for pe in param_edges {
                 if pe.source_kind.is_param() && !parametric_slots.contains(&pe.param_slot) {
                     parametric_slots.push(pe.param_slot);
@@ -22471,14 +24403,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         acc.footprints.push(fp);
                     }
                 }
-                let param_count = self
-                    .body
-                    .locals
+                let Some(slots) = trait_effect_slots(words, ord) else {
+                    self.declared_trait_effect = Some(acc);
+                    return;
+                };
+                let arg_origins = slots
                     .iter()
-                    .filter(|l| l.flags.contains(body_ir::LocalFlags::PARAM))
-                    .count();
-                let arg_origins: SmallVec<[SmallVec<[SpecViewOrigin; 2]>; 3]> = (0..param_count)
-                    .map(|i| smallvec::smallvec![SpecViewOrigin::Param(i as u32)])
+                    .map(|&i| smallvec::smallvec![SpecViewOrigin::Param(i)])
                     .collect();
                 acc.symbolic_effects.push(SymbolicTraitEffectObligation {
                     trait_decl: parent,
@@ -22529,7 +24460,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     .find(|&m| fcu.decls.meta(m).is_some_and(|meta| meta.name == name))
                     .unwrap_or(tr_member);
                 let mut visiting = FxHashSet::default();
-                let acc = self.eval_ground_spec_effect_fn(spec_decl, &[], &mut visiting, 0);
+                let mut acc = self.eval_ground_spec_effect_fn(spec_decl, &[], &mut visiting, 0);
+                if acc.bind_trait_effect(words, ord).is_none() {
+                    acc = SpecEffectAcc::empty();
+                }
                 self.declared_trait_effect = Some(acc);
                 self.declared_trait_effect_spec_decl = Some(spec_decl);
             }
@@ -22741,6 +24675,122 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         true
     }
 
+    // Compare only a single, unguarded effect hook with a directly forwarded
+    // receiver. All non-hook effects remain visible through the signature.
+    fn forwards_bound_effect(
+        &self,
+        state: &TwoGraphState,
+        callee_expr: ExprId,
+        callee: DeclId,
+        args: &[ExprId],
+        deps: &[DepSet],
+    ) -> bool {
+        if callee_expr.is_none() || callee_expr.index() >= self.body.node_count() {
+            return false;
+        }
+        use SignatureGuarantee::*;
+        let fcu = self.pt.fcu;
+        let Some(sig) = fcu.decls.sigs.get(callee.0) else {
+            return false;
+        };
+        let words = fcu.pool.extra_slice(sig.result_guarantees);
+        let mut hooks = SignatureGuarantee::decode(words).filter(|g| {
+            matches!(
+                g,
+                TraitEffect(_)
+                    | BoundTraitEffect(..)
+                    | System
+                    | DropOutcomesParam(..)
+                    | CallOutcomesParam(..)
+            )
+        });
+        let bound_decl = |sig: &fcu::DeclSigData, cap: u32| match fcu_tyres::decode_clauses(
+            &fcu.pool,
+            sig.capabilities,
+        )
+        .get(cap as usize)?
+        {
+            fcu_tyres::ClauseItem::TraitBound {
+                trait_id,
+                trait_args,
+                ..
+            } if trait_args.is_empty() => Some(*trait_id),
+            _ => None,
+        };
+        let (trait_id, ordinal, slots) = match hooks.next() {
+            Some(BoundTraitEffect(cap, member, slots)) => {
+                let Some(id) = bound_decl(sig, cap) else {
+                    return false;
+                };
+                (id, member, slots)
+            }
+            Some(TraitEffect(member)) => {
+                let semantic_pool::TermData::Pointer(inner) = (match args.first() {
+                    Some(e) if e.is_some() => fcu.pool.view(self.body.ty(*e).core),
+                    _ => return false,
+                }) else {
+                    return false;
+                };
+                let ExprView::TraitMethod {
+                    interface, subject, ..
+                } = self.body.expr_view(callee_expr)
+                else {
+                    return false;
+                };
+                let Some(slots) = trait_effect_slots(words, member) else {
+                    return false;
+                };
+                if inner != subject.core || slots.first() != Some(&0) {
+                    return false;
+                }
+                (interface, member, slots)
+            }
+            _ => return false,
+        };
+        if hooks.next().is_some() {
+            return false;
+        }
+        let direct_argument = |(&actual, &formal): (&u32, &u32)| {
+            let i = actual as usize;
+            let Some(&expr) = args.get(i) else {
+                return false;
+            };
+            expr.is_some()
+                && matches!(self.body.expr_view(expr), ExprView::Local(l) if l.0 == formal)
+                && deps.get(i).is_some_and(|d| {
+                    self.dep_origins_covered_by_spec(state, d, &[SpecViewOrigin::Param(formal)], 0)
+                })
+        };
+        let allows = |decl: DeclId| {
+            let Some(sig) = fcu.decls.sigs.get(decl.0) else {
+                return false;
+            };
+            SignatureGuarantee::decode(fcu.pool.extra_slice(sig.result_guarantees)).any(|g| {
+                let BoundTraitEffect(cap, member, expected) = g else {
+                    return false;
+                };
+                member == ordinal
+                    && bound_decl(sig, cap) == Some(trait_id)
+                    && slots.len() == expected.len()
+                    && !expected.is_empty()
+                    && slots.iter().zip(expected).all(direct_argument)
+            })
+        };
+        let caller = self.body.header.decl;
+        // A trait implementation may narrow its own bound. Both interfaces
+        // must admit the forwarded hook whenever both are present.
+        if let Some(member) = crate::flow_behavior::resolve_impl_trait_member(fcu, caller)
+            && fcu
+                .decls
+                .contracts
+                .get(member.0)
+                .is_some_and(|c| !c.outcomes.is_empty())
+        {
+            return allows(member) && (self.body.contracts.outcomes.is_none() || allows(caller));
+        }
+        allows(caller)
+    }
+
     fn matches_declared_symbolic_trait_effect(
         &self,
         state: &TwoGraphState,
@@ -22772,16 +24822,38 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         else {
             return false;
         };
+        let words = self.pt.fcu.pool.extra_slice(sig.result_guarantees);
+        let Some(slots) = trait_effect_slots(words, callee_ord) else {
+            return false;
+        };
+        // Only the symbolic effect is delegated. An explicit system effect
+        // or an additional symbolic effect still requires normal checking.
+        if SignatureGuarantee::decode(words)
+            .filter(|g| {
+                matches!(
+                    g,
+                    SignatureGuarantee::TraitEffect(_)
+                        | SignatureGuarantee::BoundTraitEffect(..)
+                        | SignatureGuarantee::System
+                )
+            })
+            .count()
+            != 1
+        {
+            return false;
+        }
         te.symbolic_effects.iter().any(|ob| {
             ob.trait_decl == interface
                 && ob.effect_ord == callee_ord
                 && self.trait_effect_subjects_match(ob.subject, subject.core, 0)
-                && ob.arg_origins.len() == arg_deps.len()
-                && arg_deps
+                && ob.arg_origins.len() == slots.len()
+                && slots
                     .iter()
                     .zip(ob.arg_origins.iter())
-                    .all(|(deps, allowed)| {
-                        self.dep_origins_covered_by_spec(state, deps, allowed, 0)
+                    .all(|(&slot, allowed)| {
+                        arg_deps.get(slot as usize).is_some_and(|deps| {
+                            self.dep_origins_covered_by_spec(state, deps, allowed, 0)
+                        })
                     })
         })
     }
@@ -22915,7 +24987,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             {
                 let mut notes = Vec::new();
                 let (primary_expr, span_override, msg) = if let Some(sfp) = system_fp {
-                    let site = self.footprint_sites.get(&sfp).copied().unwrap_or_default();
+                    let site = self.footprint_index.site(&sfp);
                     let expr = if site.expr.is_some() {
                         site.expr
                     } else {
@@ -22946,7 +25018,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     };
                     (expr, sp, msg)
                 } else if let Some(efp) = external_fp {
-                    let site = self.footprint_sites.get(&efp).copied().unwrap_or_default();
+                    let site = self.footprint_index.site(&efp);
                     let expr = if site.expr.is_some() {
                         site.expr
                     } else {
@@ -23324,11 +25396,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 .collect();
             for actual in connects {
                 let fp_text = self.format_footprint_entry(&actual);
-                let site = self
-                    .footprint_sites
-                    .get(&actual)
-                    .copied()
-                    .unwrap_or_default();
+                let site = self.footprint_index.site(&actual);
                 let primary_expr = if site.expr.is_some() {
                     site.expr
                 } else {
@@ -23373,11 +25441,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
             for actual in param_kills {
                 let fp_text = self.format_footprint_entry(&actual);
-                let site = self
-                    .footprint_sites
-                    .get(&actual)
-                    .copied()
-                    .unwrap_or_default();
+                let site = self.footprint_index.site(&actual);
                 let primary_expr = if site.expr.is_some() {
                     site.expr
                 } else {
@@ -23417,6 +25481,28 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             let signature = self
                 .provider
                 .resolve_decl_sig(self.pt, self.body.header.decl);
+            // A parked continuation borrows the dynamic stack pool and
+            // enclosing handlers even if its payload refers to no parameter.
+            // Check the body before consumers can rely on `&empty_view()`.
+            if self.output.reachability.iter().any(|edge| {
+                matches!(
+                    edge.source_kind,
+                    ReachSourceKind::StackPool
+                        | ReachSourceKind::HandlerFrames
+                        | ReachSourceKind::PendingFrames
+                )
+            }) && signature.as_ref().is_some_and(|sig| {
+                SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig.result_guarantees))
+                    .any(|g| g == SignatureGuarantee::ReachEmpty)
+            }) {
+                self.emit_error_with_notes(
+                    self.tail_return_expr(self.body.root),
+                    None,
+                    diag_code::UNDECLARED_RETURN_REACHABILITY,
+                    "return value may borrow a continuation stack or handler frame despite declaring `&empty_view()`".to_string(),
+                    Vec::new(),
+                );
+            }
             let direct_allocation = signature.as_ref().is_some_and(|sig| {
                 SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig.result_guarantees)).any(
                     |g| {
@@ -23518,7 +25604,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         })
                         .collect();
                     let before_len = param_edges.len();
-                    append_parametric_reachability(self.pt.fcu, sig.sig, &mut param_edges);
+                    append_parametric_reachability(self.pt.fcu, sig, &mut param_edges);
                     for pe in param_edges.into_iter().skip(before_len) {
                         if pe.source_kind.is_param() {
                             declared.push((pe.param_slot, Projection::Whole));
@@ -23856,6 +25942,9 @@ pub fn verify_memory_effects(
         assumed_buffer_separated: FxHashSet::default(),
         range_elements: FxHashMap::default(),
         separate_ranges: FxHashSet::default(),
+        separate_allocations: FxHashSet::default(),
+        separate_bases: FxHashSet::default(),
+        separate_elements: FxHashSet::default(),
         separate_carried_ranges: FxHashSet::default(),
         param_read: vec![false; param_count],
         param_written: vec![false; param_count],
@@ -23878,7 +25967,7 @@ pub fn verify_memory_effects(
         view_protocol_traits,
         guarded_footprints: Vec::new(),
         matched_conditions: FxHashSet::default(),
-        footprint_sites: FxHashMap::default(),
+        footprint_index: FootprintIndex::default(),
         reach_sites: FxHashMap::default(),
         impure_call_site: None,
         impure_drop_site: affine.impure_drop_site,
@@ -23899,6 +25988,7 @@ pub fn verify_memory_effects(
         expr_closure_invalidations: FxHashMap::default(),
         closure_return_sink: None,
         active_closure_param_nodes: SmallVec::new(),
+        callback_aliases: Vec::new(),
         write_ptr_param_kills: SmallVec::new(),
         active_handler_frames: Vec::new(),
         sync_trait,
@@ -24101,7 +26191,7 @@ pub fn verify_memory_effects(
                 }
             }
             SignatureGuarantee::SeparatedCarried(a, b, mask)
-                if (a as usize) < total_slot_count && (b as usize) < total_slot_count =>
+                if a != b && (a as usize) < total_slot_count && (b as usize) < total_slot_count =>
             {
                 if (mask & 1) != 0
                     && let Some(flag) = verifier.param_carried_separated.get_mut(a as usize)
@@ -24289,7 +26379,7 @@ pub fn verify_memory_effects(
         }
     }
     if let Some(sig) = verifier.pt.fcu.decls.sigs.get(body.header.decl.0) {
-        append_parametric_reachability(verifier.pt.fcu, sig.sig, &mut verifier.output.reachability);
+        append_parametric_reachability(verifier.pt.fcu, sig, &mut verifier.output.reachability);
     }
 
     // 5. Certify `param_contracts` (`noalias`, `readonly`, `writeonly`, `nocapture`).
@@ -24918,7 +27008,9 @@ fn type_may_carry_view_inner(
     env_args: Option<&[TermId]>,
 ) -> bool {
     use semantic_pool::{Primitive, Sort, TermData};
-    if depth > 16 {
+    // A refinement over Any can specialize to a borrowed value. The
+    // pre-interned marker alone says nothing about the stored value.
+    if ty == TermId::ANY_TYPE || depth > 16 {
         return true;
     }
     if env_args.is_none() {
@@ -25376,6 +27468,16 @@ fn inline_projection_type(pt: &PerThread<'_>, ty: TermId, path: &[u32]) -> Optio
 /// type constrains the allocation's elements, never its inline identity.
 fn projection_type(
     pt: &PerThread<'_>,
+    ty: TermId,
+    path: &[u32],
+    follow_pointer: bool,
+) -> Option<TermId> {
+    projected_field_type(pt, ty, path, follow_pointer)
+        .filter(|&leaf| !matches!(pt.fcu.pool.view(leaf), semantic_pool::TermData::Pointer(_)))
+}
+
+fn projected_field_type(
+    pt: &PerThread<'_>,
     mut ty: TermId,
     path: &[u32],
     follow_pointer: bool,
@@ -25411,7 +27513,7 @@ fn projection_type(
             _ => return None,
         };
     }
-    (!matches!(pool.view(ty), TermData::Pointer(_))).then_some(ty)
+    Some(ty)
 }
 
 /// An interior kill of a direct field of a parameter does not invalidate

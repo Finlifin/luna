@@ -1,3 +1,4 @@
+use builtin.CloneValue;
 use random_values.{Sample, Seeded}
 use runner.{check, config}
 use std.prelude.*;
@@ -163,6 +164,10 @@ impl Clone for Owned {
     {
         Self { depth: self.depth.*, token: Rc<usize>.as(Clone).clone(self.token) }
     }
+}
+
+impl CloneValue for Owned {
+    fn clone_value(*self) -> Self = Self.as(Clone).clone(self);
 }
 
 impl Arbitrary<.owned> for Owned {

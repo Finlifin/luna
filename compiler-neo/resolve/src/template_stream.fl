@@ -126,9 +126,17 @@ fn expand_templates(
             let shape = templates.validate_definition(text, context.as_str())! {
                 err => return error failure(err, site, null, trace)#,
             }
-            let previous = definitions.insert(name, Definition {
-                site: site, named: shape.named, count: shape.count, repeated: shape.repeated,
-            });
+            let previous =
+                definitions
+                    .insert(
+                        name,
+                        Definition {
+                            site: site,
+                            named: shape.named,
+                            count: shape.count,
+                            repeated: shape.repeated,
+                        }
+                    );
             history.push(Binding { depth: level, name: name, prior: previous, offset: prefix });
             continue;
         }
@@ -151,13 +159,21 @@ fn expand_templates(
         let end = stream.span(token(i - 1usize)).unwrap().end_offset();
         let site = DiagSpan.new(file, start.as(u32), (end - start).as(u32));
         let call = MacroCallSite {
-            kind: .template_define, name: name, span: site, in_item_position: false,
+            kind: .template_define,
+            name: name,
+            span: site,
+            in_item_position: false,
         }
         let text = source.slice(def.site.start.as(u64), def.site.end().as(u64)).unwrap();
-        let result = expander.expand(
-            call, source.slice(start, end).unwrap(),
-            .definition = text, .context = context.as_str(), .depth = depth, .budget = budget,
-        )! {
+        let result = expander
+            .expand(
+                call,
+                source.slice(start, end).unwrap(),
+                .definition = text,
+                .context = context.as_str(),
+                .depth = depth,
+                .budget = budget,
+            )! {
             err => return error failure(err, site, def.site, trace)#,
         }
         let generated = result.ref.expanded_source.as_str();
@@ -172,17 +188,28 @@ fn expand_templates(
             }
         }
         output.push_str(source.slice(cursor, start).unwrap());
-        let target = expansion.append_output(
-            output.ref, file, result.expansion_id, generated,
-            source.slice(consumed, source.len().as(u64)).unwrap(),
-        );
-        replacements.push(Replacement {
-            record: ExpansionRecord {
-                id: result.expansion_id, call: DiagSpan.new(file, start.as(u32), (consumed - start).as(u32)),
-                output: target, included_path: null, definition: def.site,
-            },
-            path: null,
-        });
+        let target =
+            expansion
+                .append_output(
+                    output.ref,
+                    file,
+                    result.expansion_id,
+                    generated,
+                    source.slice(consumed, source.len().as(u64)).unwrap(),
+                );
+        replacements
+            .push(
+                Replacement {
+                    record: ExpansionRecord {
+                        id: result.expansion_id,
+                        call: DiagSpan.new(file, start.as(u32), (consumed - start).as(u32)),
+                        output: target,
+                        included_path: null,
+                        definition: def.site,
+                    },
+                    path: null,
+                }
+            );
         cursor = consumed;
     }
     return null while replacements.is_empty();

@@ -5,9 +5,11 @@
     is permitted here, even when the impl was local to the source block.
 -}
 use luna_base.{DeclId, SymId}
-use luna_fcu.Fcu;
+use luna_body_ir.{BodyIrBuilder, InstanceArgs}
+use luna_fcu.{Fcu, PerThread}
 use luna_iir.{CodegenMethod, IirInstId, IirInstView, IirUnit, MonoQueue, RawIirOp}
-use luna_pool.{RawTermTag, TermId, TypeRef}
+use luna_pool.{InferenceArena, RawTermTag, TermId, TypeRef}
+use luna_resolution.{PtcSolver, select_trait_impl}
 use requests.DriverErr;
 use std.prelude.*;
 
@@ -41,6 +43,68 @@ fn method(fc: *Fcu, selected: DeclId, name: SymId) -> !DriverErr DeclId {
     id
 }
 
+-- Drop is a separate resource obligation from the interface witness.
+-- Its receiver may be a nested field. Use exactly the verifier's shape
+-- traversal and the active implementation overlay before erasure.
+fn cleanup(
+    queue: *MonoQueue<fc>,
+    bindings: *codegen.Bindings,
+    owner: DeclId,
+    iface: DeclId,
+    erased: TermId,
+    selected: DeclId,
+    subject: TermId,
+) -> !DriverErr CodegenMethod where quote fc: *Fcu {
+    var pt = PerThread<fc>.new(0u16);
+    let shape = luna_verify.concrete_cleanup(pt.ref, bindings.world, TypeRef.pure_core(subject))! {
+        err => return error codegen.failure(fc, owner, "dynamic cleanup", err'tag_name),
+    }
+    var row = CodegenMethod.destructor(iface, erased, selected, subject);
+    row.paths = shape.paths;
+    for i in 0usize..shape.steps.len() {
+        let piece = shape.steps.get(i).unwrap();
+        var step = luna_iir.CodegenDropStep { ty: piece.ty.core, path: piece.path }
+        if piece.custom {
+            let resource = bindings.world.lookup(.resource(.drop)).ok_or(DriverErr.CompilationFailed)!;
+            var inference = InferenceArena.new();
+            var solver = PtcSolver.new();
+            var builder = BodyIrBuilder.new(owner);
+            let answer =
+                select_trait_impl(
+                    pt.ref,
+                    piece.ty,
+                    resource,
+                    Slice<TypeRef>.empty(),
+                    .runtime_phase,
+                    bindings.world,
+                    inference.ref,
+                    solver.ref,
+                    .builder = builder.ref,
+                );
+            let .selected(witness) = answer else {
+                return error codegen.failure(fc, owner, "dynamic cleanup", answer'tag_name);
+            }
+            let method_decl = luna_verify.drop_method(fc, witness)! {
+                err => return error codegen.failure(fc, owner, "dynamic cleanup", err'tag_name),
+            }
+            let id = method_decl.ok_or(DriverErr.CompilationFailed)!;
+            let args = InstanceArgs { types: witness.impl_subst, runtime: piece.ty.env }
+            var actual = Vec<TypeRef>.new();
+            for j in 0usize..args.len() {
+                actual.push(args.get(builder.body.extra_slice(), j).ok_or(DriverErr.CompilationFailed)!);
+            }
+            codegen.ensure_local_body_for_codegen(fc, id, bindings)!;
+            let target = queue.root(id, .arguments = actual.as_slice())! {
+                err => return error codegen.failure(fc, id, "dynamic cleanup", err'tag_name),
+            }
+            step.target = target.physical;
+            step.carriers = target.type_carriers;
+        }
+        row.steps.push(step);
+    }
+    row
+}
+
 struct Discovery {
     entries: Vec<CodegenMethod> = Vec<CodegenMethod>.new(),
 }
@@ -54,6 +118,9 @@ impl Discovery {
         erased: TermId,
         selected: DeclId,
         args: *Vec<TypeRef>,
+        bindings: *codegen.Bindings,
+        owner: DeclId,
+        borrowed: bool,
     ) -> !DriverErr void where quote fc: *Fcu {
         let tag = fc.pool.tag_of(erased);
         var params = Vec<TypeRef>.new();
@@ -67,6 +134,26 @@ impl Discovery {
         } else {
             return error DriverErr.CompilationFailed while tag != RawTermTag.trait_object_nullary
                 or fc.pool.data_of(erased) != iface.raw_u32();
+        }
+
+        if not borrowed {
+            var found = false;
+            for j in 0usize..self.entries.len() {
+                let row = self.entries[j];
+                if
+                    row.interface_type.* == erased
+                        and row.subject.* == subject
+                        and row.impl_decl.* == selected
+                        and row.slot.* == luna_iir.DESTRUCTOR_SLOT
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if not found {
+                let entry = cleanup(queue, bindings, owner, iface, erased, selected, subject)!;
+                self.entries.push(entry);
+            }
         }
 
         let methods = luna_iir.interface_methods(fc, iface)! {
@@ -121,31 +208,35 @@ impl Discovery {
                     ) while fc.pool.extra_word(signature.core, j) != expected;
             }
 
+            codegen.ensure_local_body_for_codegen(fc, id, bindings)!;
             let target = queue.root(id, .arguments = args.as_slice())! {
                 e => return error codegen.failure(fc, id, "dynamic dispatch", e'tag_name),
             }
 
-            let slot = i.as(u32) + 1u32;
+            let slot = luna_iir.method_slot(i);
             let row = CodegenMethod {
                 iface: iface,
                 impl_decl: selected,
                 interface_type: erased,
-                member: member,
                 slot: slot,
                 subject: subject,
-                target: target.physical,
-                signature: signature.core,
+                body: .invoke { member: member, target: target.physical, signature: signature.core },
             }
 
             var found = false;
             for j in 0usize..self.entries.len() {
-                let prev = self.entries.get(j).unwrap();
-                continue while prev.interface_type != erased
-                    or prev.subject != subject
-                    or prev.impl_decl != selected
-                    or prev.slot != slot;
+                let prev = self.entries[j];
+                continue while prev.interface_type.* != erased
+                    or prev.subject.* != subject
+                    or prev.impl_decl.* != selected
+                    or prev.slot.* != slot;
                 return error codegen
-                    .failure(fc, id, "dynamic dispatch", "inconsistent specialization") while prev != row;
+                    .failure(
+                        fc,
+                        id,
+                        "dynamic dispatch",
+                        "inconsistent specialization",
+                    ) while prev.body.* != row.body;
                 found = true;
                 break;
             }
@@ -156,7 +247,12 @@ impl Discovery {
         }
     }
 
-    fn discover(*self, queue: *MonoQueue<fc>, unit: *IirUnit) -> !DriverErr void where quote fc: *Fcu {
+    fn discover(
+        *self,
+        queue: *MonoQueue<fc>,
+        unit: *IirUnit,
+        bindings: *codegen.Bindings,
+    ) -> !DriverErr void where quote fc: *Fcu {
         for i in 0usize..unit.inst_count() {
             let id = IirInstId.new(i.as(u32)).unwrap();
             continue while unit.op_of(id) != RawIirOp.dyn_cast;
@@ -186,7 +282,18 @@ impl Discovery {
                 typed
             }
 
-            self.bind(queue, cast.iface, cast.subject.core, erased, cast.selected, args.ref)!;
+            self
+                .bind(
+                    queue,
+                    cast.iface,
+                    cast.subject.core,
+                    erased,
+                    cast.selected,
+                    args.ref,
+                    bindings,
+                    unit.key.decl.*,
+                    cast.by_pointer,
+                )!;
         }
     }
 }
@@ -216,4 +323,41 @@ test dynamic_in_place_storage_cannot_escape_its_stack_frame {
             "self.*; } fn good(x:u32) -> u32 = x.dyn(Reader).read();",
         );
     native_tests.native("dynamic_storage.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
+}
+
+test native_owned_marker_runs_the_selected_drop_plan_exactly_once {
+    let source =
+        "use std.prelude.*; "
+        "trait Marker {} "
+        "struct Probe { trace: *u32, digit: u32 } "
+        "impl Drop for Probe { fn drop(*self) { "
+        "self.trace.*.* = self.trace.*.* * 10u32 + self.digit.*; } } "
+        "struct Pair { first: Probe, second: Probe } "
+        "impl Marker for Pair {} impl Marker for Probe {} impl Marker for u32 {} "
+        "fn owned(trace: *u32) { "
+        "let probe = Probe { trace: trace, digit: 1u32 } "
+        "let value = probe.dyn(Marker); "
+        "let empty = 2u32.dyn(Marker); } "
+        "fn nested(trace: *u32) { "
+        "let pair = Pair { first: Probe { trace: trace, digit: 3u32 }, "
+        "second: Probe { trace: trace, digit: 2u32 } } "
+        "let value = pair.dyn(Marker); } "
+        "fn borrowed(probe: *Probe) { let view = probe.dyn(Marker); } "
+        "pub fn main() -> i32 { var trace = 0u32; "
+        "owned(trace.ref); return 1i32 while trace != 1u32; "
+        "nested(trace.ref); return 2i32 while trace != 123u32; "
+        "let last = Probe { trace: trace.ref, digit: 4u32 } "
+        "borrowed(last.ref); return 3i32 while trace != 123u32; 42i32 }";
+    let name = std.fmt.format("/tmp/luna-owned-marker-{}.fl", std.process.id());
+    let request = requests.SemanticRequest { path: name.as_str(), sysroot: "library" }
+    for level in [0u8, 2u8] {
+        var options = requests.SessionOptions.default_options();
+        options.no_cache = true;
+        options.opt_level = level;
+        var driver = engine.DriverEngine.new(options);
+        driver.set_overlay(request.path, source).unwrap();
+        let reply = driver.execute_semantic(.run_cmd, request).unwrap();
+        std.panic.assert(reply.diagnostics.is_empty());
+        std.panic.assert_eq(reply.exit_code, 42i32);
+    }
 }

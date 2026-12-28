@@ -146,7 +146,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let low = self.child(range, 0usize)!;
         let high = self.child(range, 1usize)!;
         let typed = if self.kind(low) == .lit { high } else { low }
-        let t = self.observe_type(typed, null)!;
+        let t = self.value_operand(self.observe_type(typed, null)!).ok_or(ElabErr.InvalidType)!;
         return error ElabErr.TypeMismatch while literals.int_info(fc, t.core).is_none();
         IndexRange {
             low: low,
@@ -301,11 +301,10 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let branch = self.check(self.child(n, 2usize)!, void)!;
         let scope = self.loops.pop().unwrap();
         let skip = self.emit(n, RawOp.unit, 0u64, void);
-        let arms =
-            [
-                MatchArm { pattern: element, guard: guard, body: branch },
-                MatchArm { pattern: wild, body: skip },
-            ];
+        let arms = [
+            MatchArm { pattern: element, guard: guard, body: branch },
+            MatchArm { pattern: wild, body: skip },
+        ];
         let decision =
             self
                 .finish_match(
@@ -332,8 +331,8 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if self.trial_method(iter_ty, iface, Slice<TypeRef>.empty(), false)!.is_none() {
             let conversion =
                 ingest.builtin_trait(fc, self.input.*, "IntoIterator").ok_or(ElabErr.InvalidCall)!;
-            let (converted, expected) =
-                self.iteration_member(n, iterator, conversion, "into_iter", "Iter")!;
+            let (converted, expected) = self
+                .iteration_member(n, iterator, conversion, "into_iter", "Iter")!;
             let actual_iter = self.value_operand(self.value_type(converted)).ok_or(ElabErr.InvalidType)!;
             let expected_iter = self.value_operand(expected).ok_or(ElabErr.InvalidType)!;
             return error ElabErr.TypeMismatch while actual_iter != expected_iter;
@@ -355,20 +354,19 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             or self.component(row, self.signature_term(op.sig, 2usize)!) != item;
         let label = self.declare(SymId.empty, void, false, false)!;
         let (tuple, body, scope) = self.delivery_arm(n, item, label)!;
-        let words =
-            [
-                BodyOperand.word(1u32),
-                BodyOperand.word(0u32),
-                BodyOperand.decl(op.id),
-                BodyOperand.word(op.key),
-                BodyOperand.word(op.abi),
-                BodyOperand.absent,
-                BodyOperand.ty(ty(op.sig)),
-                BodyOperand.word(1u32),
-                BodyOperand.pat(tuple),
-                BodyOperand.absent,
-                BodyOperand.expr(body),
-            ];
+        let words = [
+            BodyOperand.word(1u32),
+            BodyOperand.word(0u32),
+            BodyOperand.decl(op.id),
+            BodyOperand.word(op.key),
+            BodyOperand.word(op.abi),
+            BodyOperand.absent,
+            BodyOperand.ty(ty(op.sig)),
+            BodyOperand.word(1u32),
+            BodyOperand.pat(tuple),
+            BodyOperand.absent,
+            BodyOperand.expr(body),
+        ];
         let installed = self.packet(n, RawOp.effect_handle, .expr(computation), words.as_slice(), void)!;
         let run = if scope.has_exit { self.wrap_exits(n, label, installed)! } else { installed }
         self.unit.*.slots.truncate(marker);
@@ -541,11 +539,10 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if decision is arm? do {
             let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
             let skip = self.emit(n, RawOp.unit, 0u64, void);
-            let arms =
-                [
-                    MatchArm { pattern: arm, guard: guard, body: branch },
-                    MatchArm { pattern: wild, body: skip },
-                ];
+            let arms = [
+                MatchArm { pattern: arm, guard: guard, body: branch },
+                MatchArm { pattern: wild, body: skip },
+            ];
             branch =
                 self
                     .finish_match(
@@ -640,7 +637,11 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.value_type(step)
     }
 
-    fn iteration_bounds(*self, n: HirNode, setup: *Vec<ExprId>) -> !ElabErr IterationBounds {
+    fn iteration_bounds(*self, n: HirNode, setup: *Vec<ExprId>) -> !ElabErr IterationBounds
+    where
+        requires separated(setup, self.unit.*.trial_state_view()),
+        requires separated(setup, self.input.*.meta_session'reach),
+    {
         let source = self.child(n, 1usize)!;
         if self.kind(source) == .range_expr {
             let limits = self.index_range(n)!;
@@ -687,7 +688,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let mark = self.unit.*.slots.len();
         var setup = Vec<ExprId>.new();
         let bounds = self.iteration_bounds(n, setup.ref)!;
-        let t = self.value_type(bounds.low);
+        let t = self.value_operand(self.value_type(bounds.low)).ok_or(ElabErr.InvalidType)!;
         let void = ty(TermId.ty_void);
         let start = self.materialize(n, bounds.low, .mutable = true, .is_comptime = true)!;
         let end = self.materialize(n, bounds.high, .is_comptime = true)!;
@@ -1239,4 +1240,13 @@ test inline_for_unrolls_fixed_size_const_array {
         }
     }
     std.panic.assert_eq(indices, 3usize);
+}
+
+test comptime_index_uses_the_value_type_of_an_annotated_bound {
+    var code = 0u16;
+    let source =
+        "comptime fn get(i:usize) -> &i usize { i } "
+        "comptime fn run(n:usize) -> usize { var acc=0usize; "
+        "for i in get(n)..n { acc += i; } for i in 0..get(n) { acc += i; } acc }";
+    let _ = expr_tests.program(source, code.ref).unwrap();
 }

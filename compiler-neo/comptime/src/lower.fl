@@ -482,6 +482,11 @@ fn lower_type_op(inst: Inst, op: RawOp, t: luna_body_ir.TypeExpr) -> !ComptimeEr
     var args = ExtraSlice.EMPTY;
 
     t match {
+        .unary { kind, value } => {
+            return error ComptimeErr.InvalidBody while kind > 2u8;
+            i.x = kind.as(u32);
+            i.y = value.raw_u32();
+        },
         .binary { op: _, left, right } => {
             i.x = left.raw_u32();
             i.y = right.raw_u32();

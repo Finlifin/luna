@@ -1,3 +1,4 @@
+use builtin.CloneValue;
 use builtin.emit_item;
 use random_values.Seeded;
 use std.prelude.*;
@@ -41,7 +42,7 @@ impl Selection<T> where T {
 pub fn check(comptime T: Type, property: %c fn(*T) -> bool, .config: PropertyConfig = PropertyConfig.DEFAULT) -> !TestErr ?Failure<T>
 where
     .strategy: Symbol = .uniform,
-    requires T :- Clone + Arbitrary<strategy> + Shrink,
+    requires T :- CloneValue + Arbitrary<strategy> + Shrink,
     c: Type.vars.Closure,
     requires repeatable_scoped(property),
 {
@@ -52,7 +53,7 @@ where
         let sample = T.as(Arbitrary<strategy>).arbitrary(rng.ref, config.max_size_hint)!;
         continue while property(sample.ref);
         var budget = config.max_shrink_steps;
-        var best = T.as(Clone).clone(sample.ref);
+        var best = T.as(CloneValue).clone_value(sample.ref);
         while budget > 0usize {
             var selection = Selection<T>.new(budget);
             do {

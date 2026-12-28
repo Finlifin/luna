@@ -437,6 +437,8 @@ where
     quote alloc: lift *A,
     outcomes func.mutate_outcomes(alloc) and read(live),
 {
+    -- Flags have no ordinary spill instruction on either native target.
+    return error RegAllocErr.NoAllocatableRegister while cls == .flags;
     let slot = func
         .try_add_spill_slot(
             SpillSlotDesc {
@@ -509,9 +511,7 @@ where
     A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        func.mutate_outcomes(alloc)
-            and modify(active_vregs, bank_used, spilled)
-            and read(live, constraints)
+        func.mutate_outcomes(alloc) and modify(active_vregs, bank_used, spilled) and read(live, constraints)
             and kill(
                 active_vregs.sub_view(0usize, active_vregs.length()),
                 spilled.sub_view(0usize, spilled.length()),
@@ -919,13 +919,16 @@ where
             let pv_live_forbid = builtin.math.bit_or(bank_used[bk].*, dead_params[bk].*);
             let pv_forbid = builtin.math.bit_or(pv_live_forbid, pv_clobber_forbid);
             let pv_rule = constraints[pv.index()].*;
-            let pv_cold_split = allow_splits
-                and not func.blocks[bi].is_cold.*
-                and pv_rule.only_cold_calls
-                and pv_rule.call_weight > 0u64
-                and pv_rule.call_weight <= 4u64;
+            let pv_cold_split =
+                allow_splits
+                    and not func.blocks[bi].is_cold.*
+                    and pv_rule.only_cold_calls
+                    and pv_rule.call_weight > 0u64
+                    and pv_rule.call_weight <= 4u64;
             let hint_forbid = if pv_cold_split {
-                builtin.math.bit_or(builtin.math.bit_or(pv_live_forbid, pv_split_forbid), pv_rule.split_forbidden)
+                builtin
+                    .math
+                    .bit_or(builtin.math.bit_or(pv_live_forbid, pv_split_forbid), pv_rule.split_forbidden)
             } else {
                 pv_forbid
             }
@@ -1245,6 +1248,42 @@ where
                 }
             }
 
+            -- Simultaneous destinations interfere even when a result is
+            -- dead at the end of this instruction. Reserve constrained
+            -- siblings up front so free choices cannot steal their registers.
+            var inst_def_mask = Array<u32, 4usize>.from_repeat(0u32);
+            var reserved_defs = Array<u32, 4usize>.from_repeat(0u32);
+            for oi in 0usize..ops_len {
+                let op = func.inst_operands(iid)[oi].*;
+                var reserve: ?PReg = null;
+                if op.is_def() {
+                    let dv = op.as_vreg().unwrap();
+                    if func.assigned_loc(dv) is loc? do {
+                        if loc.as_reg() is reg? do {
+                            let bank = reg.bank_bits().as(usize);
+                            let bit = 1u32.wrapping_shl(reg.hw_index().as(u32));
+                            return error RegAllocErr.InvalidSsaForm while builtin
+                                .math
+                                .bit_and(inst_def_mask[bank].*, bit)
+                                != 0u32;
+                            inst_def_mask[bank].* = builtin.math.bit_or(inst_def_mask[bank].*, bit);
+                        }
+                    }
+                    if op.role == .fixed_def {
+                        reserve = op.as_fixed_preg();
+                    }
+                } else if op.role == .tied_use_vreg {
+                    if func.assigned_loc(op.as_vreg().unwrap()) is loc? do {
+                        reserve = loc.as_reg();
+                    }
+                }
+                if reserve is reg? do {
+                    let bank = reg.bank_bits().as(usize);
+                    let bit = 1u32.wrapping_shl(reg.hw_index().as(u32));
+                    reserved_defs[bank].* = builtin.math.bit_or(reserved_defs[bank].*, bit);
+                }
+            }
+
             -- Assign each defined VReg.
             for oi in 0usize..ops_len {
                 let op = func.inst_operands(iid)[oi].*;
@@ -1272,15 +1311,25 @@ where
                     }
                 }
 
+                var sibling_mask = inst_def_mask[bk].*;
+                if op.role != .fixed_def and tied_loc.is_none() {
+                    sibling_mask = builtin.math.bit_or(sibling_mask, reserved_defs[bk].*);
+                }
+                let occupied = builtin.math.bit_or(bank_used[bk].*, sibling_mask);
                 let live_forbid = if op.role == .early_def_vreg {
-                    builtin.math.bit_or(bank_used[bk].*, input_mask[bk].*)
+                    builtin.math.bit_or(occupied, input_mask[bk].*)
                 } else {
-                    bank_used[bk].*
+                    occupied
                 }
                 let dv_split_forbid =
                     loop_split_forbid_mask(loop_splits.ref, loop_map.ref, func, live, bi, dv, bk);
                 let dv_clobber_forbid =
-                    builtin.math.bit_or(vreg_forbidden.get(dv.index()).unwrap()[bk].*, dv_split_forbid);
+                    builtin
+                        .math
+                        .bit_or(
+                            vreg_forbidden.get(dv.index()).unwrap()[bk].*,
+                            builtin.math.bit_or(dv_split_forbid, sibling_mask),
+                        );
                 let forbid = builtin.math.bit_or(live_forbid, dv_clobber_forbid);
                 let alloc_mask = target.allocable_mask(bk);
 
@@ -1322,6 +1371,8 @@ where
                 if fixed is fr? do {
                     let fbit = 1u32.wrapping_shl(fr.hw_index().as(u32));
                     let tied_ok = if tied_loc is tl? do { tl == PhysLoc.from_reg(fr) } else { true }
+                    return error RegAllocErr.NoAllocatableRegister while op.role == .fixed_def
+                        and (not tied_ok or builtin.math.bit_and(sibling_mask, fbit) != 0u32);
                     let can_use_fixed =
                         op.role == .fixed_def
                             or (builtin.math.bit_and(dv_clobber_forbid, fbit) == 0u32 and tied_ok);
@@ -1365,24 +1416,31 @@ where
                     }
                 } else {
                     let dv_rule = constraints[dv.index()].*;
-                    let dv_cold_split = allow_splits
-                        and not func.blocks[bi].is_cold.*
-                        and dv_rule.only_cold_calls
-                        and dv_rule.call_weight > 0u64
-                        and dv_rule.call_weight <= 4u64;
+                    let dv_cold_split =
+                        allow_splits
+                            and not func.blocks[bi].is_cold.*
+                            and dv_rule.only_cold_calls
+                            and dv_rule.call_weight > 0u64
+                            and dv_rule.call_weight <= 4u64;
                     let hint_forbid = if dv_cold_split {
-                        builtin.math.bit_or(builtin.math.bit_or(live_forbid, dv_split_forbid), dv_rule.split_forbidden)
+                        builtin
+                            .math
+                            .bit_or(
+                                builtin.math.bit_or(live_forbid, dv_split_forbid),
+                                dv_rule.split_forbidden,
+                            )
                     } else {
                         forbid
                     }
-                    let aff_pref = resolve_affinity_preg_with_hints(
-                        func,
-                        vreg_affinity.ref,
-                        fixed_hints.as_slice(),
-                        dv,
-                        bk,
-                        .forbid_mask = hint_forbid,
-                    );
+                    let aff_pref =
+                        resolve_affinity_preg_with_hints(
+                            func,
+                            vreg_affinity.ref,
+                            fixed_hints.as_slice(),
+                            dv,
+                            bk,
+                            .forbid_mask = hint_forbid,
+                        );
                     let eff_pref = if copy_pref.is_some() { copy_pref } else { aff_pref }
                     let fb_pref = if copy_pref.is_some() { aff_pref } else { null }
                     let dv_avoid = peer_avoid.avoid_mask_for(func, vreg_affinity.ref, dv, bk);
@@ -1405,15 +1463,16 @@ where
                             );
                     }
                     if chosen.is_none() {
-                        chosen = pick_free_preg_with_avoid(
-                            bk,
-                            alloc_mask,
-                            forbid,
-                            eff_pref,
-                            fb_pref,
-                            dv_avoid,
-                            .caller_saved_mask = target.caller_saved_mask(bk),
-                        );
+                        chosen =
+                            pick_free_preg_with_avoid(
+                                bk,
+                                alloc_mask,
+                                forbid,
+                                eff_pref,
+                                fb_pref,
+                                dv_avoid,
+                                .caller_saved_mask = target.caller_saved_mask(bk),
+                            );
                     }
                     if chosen.is_none() and not dv_can_remat {
                         chosen =
@@ -1469,6 +1528,8 @@ where
                     func.try_assign_vreg(dv, PhysLoc.from_reg(pr))! {
                         _ => return error RegAllocErr.InvalidSsaForm,
                     }
+                    let def_bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
+                    inst_def_mask[bk].* = builtin.math.bit_or(inst_def_mask[bk].*, def_bit);
                     if last_use.get(dv.index()).unwrap() > ii.as(i32) {
                         let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
                         bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);

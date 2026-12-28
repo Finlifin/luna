@@ -234,7 +234,10 @@ impl ResponseWriter {
     }
 }
 
-pub typealias Handler = fn(*RequestCtx, *ResponseWriter) -> #AsyncRuntimeOps !WebErr bool;
+-- The connection loop owns the request, writer and scratch storage.
+-- Neither middleware nor a handler may retain them past dispatch.
+pub typealias Handler =
+    refines { nonescaping_args(itself) } (fn(*RequestCtx, *ResponseWriter) -> #AsyncRuntimeOps !WebErr bool);
 
 pub struct Router {
     routes: RadixRouter,
@@ -262,7 +265,10 @@ impl Router {
         *self, reactor_ctx: usize, stream: *AsyncTcpStream,
         middleware: %c fn(*RequestCtx, *ResponseWriter, Handler) -> #AsyncRuntimeOps !WebErr bool,
     ) -> #AsyncRuntimeOps u64
-    where c: Type.vars.Closure, requires repeatable(middleware)
+    where
+        c: Type.vars.Closure,
+        requires repeatable(middleware),
+        requires nonescaping_args(middleware),
     {
         let handlers = self.handlers;
         serve_http1_connection(reactor_ctx, stream, self.routes, |req: *RequestCtx, rw: *ResponseWriter| {
@@ -332,7 +338,12 @@ pub fn serve_http1_connection(
     stream: *AsyncTcpStream,
     router: *RadixRouter,
     dispatch: %c fn(*RequestCtx, *ResponseWriter) -> #AsyncRuntimeOps bool,
-) -> #AsyncRuntimeOps u64 where c: Type.vars.Closure, requires repeatable(dispatch) {
+) -> #AsyncRuntimeOps u64
+where
+    c: Type.vars.Closure,
+    requires repeatable(dispatch),
+    requires nonescaping_args(dispatch),
+{
     var rx_buf = Vec<u8>.try_with_capacity(4096usize) match {
         v! => v,
         error _ => return 0u64,

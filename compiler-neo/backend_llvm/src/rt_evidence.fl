@@ -18,38 +18,109 @@ fn build_flurry_find_operation(t: RuntimeTypes, f: Function, trap_fn: Function) 
 
     let bb_entry = f.entry();
     let bb_test = f.block();
+    let bb_kind = f.block();
     let bb_compare = f.block();
     let bb_next = f.block();
     let bb_found = f.block();
     let bb_fail = f.block();
+    let bb_boundary = f.block();
+    let bb_active = f.block();
+    let bb_scan = f.block();
+    let bb_compare_frame = f.block();
+    let bb_ancestor = f.block();
+    let bb_load = f.block();
+    let bb_slice = f.block();
+    let bb_visit = f.block();
+    let bb_match = f.block();
+    let bb_skip = f.block();
+    let bb_hit = f.block();
+    let bb_parent = f.block();
 
     let b_entry = bb_entry.builder();
-    let v_slot = t.exec_ctx(b_entry.ref, v_ctx)!.evidence_head()!;
-    let v_first = b_entry.load(v_slot)!;
+    let null_ptr = f.zero(t.ptr)!;
+    let caller = t.exec_ctx(b_entry.ref, v_ctx)!;
+    let v_first = b_entry.load(caller.evidence_head()!)!;
+    let chain = b_entry.load(caller.ancestor()!)!;
     b_entry.branch(bb_test)!;
 
     let b_test = bb_test.builder();
-    let args_args_p = [v_first];
-    let args_p = [bb_entry];
-    let v_p = b_test.phi(args_args_p.as_slice(), args_p.as_slice())!;
-    let v_empty = b_test.compare(.eq, v_p, f.zero(t.ptr)!)!;
-    b_test.cond_branch(v_empty, bb_fail, bb_compare)!;
+    let v_p = b_test.phi([v_first].as_slice(), [bb_entry].as_slice())!;
+    b_test.cond_branch(b_test.compare(.eq, v_p, null_ptr)!, bb_fail, bb_kind)!;
+
+    -- The boundary record is owned by the suspended frame itself. It has
+    -- no operation identity, including when the requested key is zero.
+    let b_kind = bb_kind.builder();
+    let owner = b_kind.load(t.evidence(b_kind.ref, v_p)!.owner()!)!;
+    b_kind.cond_branch(b_kind.compare(.eq, owner, null_ptr)!, bb_boundary, bb_compare)!;
 
     let b_compare = bb_compare.builder();
-    let v_kp = t.evidence(b_compare.ref, v_p)!.key()!;
-    let v_candidate = b_compare.load(v_kp)!;
-    let v_ok = b_compare.compare(.eq, v_key, v_candidate)!;
-    b_compare.cond_branch(v_ok, bb_found, bb_next)!;
+    let v_candidate = b_compare.load(t.evidence(b_compare.ref, v_p)!.key()!)!;
+    b_compare.cond_branch(b_compare.compare(.eq, v_key, v_candidate)!, bb_found, bb_next)!;
+    bb_found.builder().ret(v_p)!;
+
+    -- An immutable AncestorEvLink contains the parent continuation,
+    -- its captured evidence head and the next link. Never follow a
+    -- suspended parent's stale runtime tail past its own boundary.
+    let b_boundary = bb_boundary.builder();
+    let current = b_boundary.load(t.exec_ctx(b_boundary.ref, v_ctx)!.active_cont()!)!;
+    let root = b_boundary.compare(.eq, current, null_ptr)!;
+    let empty = b_boundary.compare(.eq, chain, null_ptr)!;
+    b_boundary.cond_branch(b_boundary.arithmetic(.bit_or, root, empty)!, bb_next, bb_active)!;
+    let b_active = bb_active.builder();
+    let tail = t.cont_frame(b_active.ref, current)!.inherited()!.address();
+    b_active.cond_branch(b_active.compare(.eq, tail, v_p)!, bb_ancestor, bb_scan)!;
+
+    -- An inherited arm executes with its own installation removed. At
+    -- its lexical boundary continue at the next older snapshot. Starting
+    -- from the chain head here would redispatch into the same arm.
+    let b_scan = bb_scan.builder();
+    let candidate = b_scan.phi([chain].as_slice(), [bb_active].as_slice())!;
+    b_scan.cond_branch(b_scan.compare(.eq, candidate, null_ptr)!, bb_next, bb_compare_frame)!;
+    let b_frame = bb_compare_frame.builder();
+    let ancestor = t.ancestor(b_frame.ref, candidate)!;
+    let frame = b_frame.load(ancestor.continuation()!)!;
+    let boundary = t.cont_frame(b_frame.ref, frame)!.inherited()!.address();
+    let older = b_frame.load(ancestor.parent()!)!;
+    b_frame.cond_branch(b_frame.compare(.eq, boundary, v_p)!, bb_ancestor, bb_scan)!;
+    b_scan.incoming(candidate, bb_compare_frame, older)!;
+
+    let b_ancestor = bb_ancestor.builder();
+    let link = b_ancestor.phi([chain, older].as_slice(), [bb_active, bb_compare_frame].as_slice())!;
+    b_ancestor.cond_branch(b_ancestor.compare(.eq, link, null_ptr)!, bb_next, bb_load)!;
+    let b_load = bb_load.builder();
+    let snapshot = t.ancestor(b_load.ref, link)!;
+    let head = b_load.load(snapshot.head()!)!;
+    let parent = b_load.load(snapshot.parent()!)!;
+    b_load.branch(bb_slice)!;
+    let b_slice = bb_slice.builder();
+    let row = b_slice.phi([head].as_slice(), [bb_load].as_slice())!;
+    b_slice.cond_branch(b_slice.compare(.eq, row, null_ptr)!, bb_parent, bb_visit)!;
+    let b_visit = bb_visit.builder();
+    let source = b_visit.load(t.evidence(b_visit.ref, row)!.owner()!)!;
+    b_visit.cond_branch(b_visit.compare(.eq, source, null_ptr)!, bb_parent, bb_match)!;
+    let b_match = bb_match.builder();
+    let tag = b_match.load(t.evidence(b_match.ref, row)!.key()!)!;
+    b_match.cond_branch(b_match.compare(.eq, tag, v_key)!, bb_hit, bb_skip)!;
+    bb_hit.builder().ret(row)!;
+    let b_skip = bb_skip.builder();
+    let next = b_skip.load(t.evidence(b_skip.ref, row)!.next()!)!;
+    b_skip.branch(bb_slice)!;
+    b_slice.incoming(row, bb_skip, next)!;
+    bb_parent.builder().branch(bb_ancestor)!;
+    b_ancestor.incoming(link, bb_parent, parent)!;
 
     let b_next = bb_next.builder();
-    let v_prev = b_next.load(t.evidence(b_next.ref, v_p)!.next()!)!;
+    let base =
+        b_next
+            .phi(
+                [v_p, v_p, v_p, tail].as_slice(),
+                [bb_compare, bb_boundary, bb_scan, bb_ancestor].as_slice(),
+            )!;
+    let v_prev = b_next.load(t.evidence(b_next.ref, base)!.next()!)!;
     b_next.branch(bb_test)!;
-
-    let b_found = bb_found.builder();
-    b_found.ret(v_p)!;
+    b_test.incoming(v_p, bb_next, v_prev)!;
 
     let b_fail = bb_fail.builder();
     b_fail.call_void(trap_fn, Slice<llvm_kit.Value>.empty())!;
     b_fail.unreachable()!;
-    b_test.incoming(v_p, bb_next, v_prev)!;
 }

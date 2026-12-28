@@ -465,7 +465,8 @@ where
 
 -- 在映射表 `(old_raw -> new_val)` 中查找替换值，未命中则保留原值（循环不变量）
 pub fn lookup_val_remap(keys: Slice<u32>, vals: Slice<FlowValId>, v: FlowValId) -> FlowValId
-where outcomes read(keys, vals) and system()
+where
+    outcomes read(keys, vals) and system()
 {
     let raw = v.raw_u32();
     var i = keys.len();
@@ -643,10 +644,10 @@ where
     quote alloc: lift *A,
     outcomes
         graph
-            .mutate_view_outcomes(
-                alloc,
-                union_view(graph.region_view(), graph.extra_view(), graph.undo_view()),
-            )
+        .mutate_view_outcomes(
+            alloc,
+            union_view(graph.region_view(), graph.extra_view(), graph.undo_view()),
+        )
             and read(prefix_nodes),
 {
     let rrow? = graph.region_row(rid) else { return error FlowErr.InvalidRegionId; }
@@ -690,10 +691,10 @@ where
     requires separated(out_nodes, graph.node_views()),
     outcomes
         graph
-            .mutate_view_outcomes(
-                alloc,
-                union_view(graph.hot_view(), graph.cold_view(), graph.env_view(), out_nodes.buffer()),
-            )
+        .mutate_view_outcomes(
+            alloc,
+            union_view(graph.hot_view(), graph.cold_view(), graph.env_view(), out_nodes.buffer()),
+        )
             and modify(out_nodes),
 {
     let nid =
@@ -1570,8 +1571,10 @@ where
     quote alloc: lift *A,
     outcomes graph.mutate_outcomes(alloc),
 {
-    deliver_domain_alloc<
-        alloc>(FlowErr, try_unroll_counted_theta(graph, theta_nid, factor, .config = config))
+    deliver_domain_alloc<alloc>(
+        FlowErr,
+        try_unroll_counted_theta(graph, theta_nid, factor, .config = config),
+    )
 }
 
 -- 整图扫描：自动展开所有符合条件的平坦内层计数 `theta_loop`（跳过已标记 `is_vector_hint` 的循环）

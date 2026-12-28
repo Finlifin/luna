@@ -9,31 +9,66 @@ use tests.assert_bytes_eq;
 test edit_move_respects_adjacent_four_byte_spill_slots {
     var f = MachFunc.new(SymId.empty);
     for offset in [-4i32, -8i32, -16i32] {
-        let _ = f.add_spill_slot(SpillSlotDesc {
-            size_bytes: if offset == -16i32 { 8u32 } else { 4u32 },
-            align_bytes: 4u32, kind: .spill, rbp_offset: offset,
-        }).unwrap();
+        let _ =
+            f
+                .add_spill_slot(
+                    SpillSlotDesc {
+                        size_bytes: if offset == -16i32 { 8u32 } else { 4u32 },
+                        align_bytes: 4u32,
+                        kind: .spill,
+                        rbp_offset: offset,
+                    }
+                )
+                .unwrap();
     }
     let a = PhysLoc.from_stack(0u32).unwrap();
     let b = PhysLoc.from_stack(1u32).unwrap();
     let large = PhysLoc.from_stack(2u32).unwrap();
     let rax = PhysLoc.from_reg(PReg.gp(0u8).unwrap());
     var code = CodeBuffer.new();
-    try_emit_phys_move(f.ref, code.ref, rax, b, .gpr32)! { _ => std.panic.panic("unexpected spill move failure"), }
-    try_emit_phys_move(f.ref, code.ref, b, a, .gpr32)! { _ => std.panic.panic("unexpected spill move failure"), }
-    try_emit_phys_move(f.ref, code.ref, a, rax, .gpr32)! { _ => std.panic.panic("unexpected spill move failure"), }
+    try_emit_phys_move(f.ref, code.ref, rax, b, .gpr32)! {
+        _ => std.panic.panic("unexpected spill move failure"),
+    }
+    try_emit_phys_move(f.ref, code.ref, b, a, .gpr32)! {
+        _ => std.panic.panic("unexpected spill move failure"),
+    }
+    try_emit_phys_move(f.ref, code.ref, a, rax, .gpr32)! {
+        _ => std.panic.panic("unexpected spill move failure"),
+    }
     -- A narrow edit stays narrow even in a wider home.
-    try_emit_phys_move(f.ref, code.ref, rax, large, .gpr32)! { _ => std.panic.panic("unexpected spill move failure"), }
-    try_emit_phys_move(f.ref, code.ref, rax, large, .gpr64)! { _ => std.panic.panic("unexpected spill move failure"), }
+    try_emit_phys_move(f.ref, code.ref, rax, large, .gpr32)! {
+        _ => std.panic.panic("unexpected spill move failure"),
+    }
+    try_emit_phys_move(f.ref, code.ref, rax, large, .gpr64)! {
+        _ => std.panic.panic("unexpected spill move failure"),
+    }
     let resolved = code.finish().unwrap();
-    assert_bytes_eq(resolved.as_bytes(), [
-        0x89u8, 0x45u8, 0xF8u8,
-        0x44u8, 0x8Bu8, 0x5Du8, 0xF8u8,
-        0x44u8, 0x89u8, 0x5Du8, 0xFCu8,
-        0x8Bu8, 0x45u8, 0xFCu8,
-        0x89u8, 0x45u8, 0xF0u8,
-        0x48u8, 0x89u8, 0x45u8, 0xF0u8,
-    ].as_slice());
+    assert_bytes_eq(
+        resolved.as_bytes(),
+        [
+            0x89u8,
+            0x45u8,
+            0xF8u8,
+            0x44u8,
+            0x8Bu8,
+            0x5Du8,
+            0xF8u8,
+            0x44u8,
+            0x89u8,
+            0x5Du8,
+            0xFCu8,
+            0x8Bu8,
+            0x45u8,
+            0xFCu8,
+            0x89u8,
+            0x45u8,
+            0xF0u8,
+            0x48u8,
+            0x89u8,
+            0x45u8,
+            0xF0u8,
+        ].as_slice()
+    );
 
     var bad_code = CodeBuffer.new();
     let missing = PhysLoc.from_stack(3u32).unwrap();

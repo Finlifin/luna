@@ -26,11 +26,16 @@ fn phase_id(phase: ImplPhase) -> u32 {
 fn encode_impls(index: *FrozenImplIndex, source: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
     var plan = source;
     var table = Swiss.new(index.buckets.len())!;
-    var slab = Section.with_capacity(
-        .impl_swiss_table,
-        0usize,
-        12usize + index.len() * 64usize + index.terms.len() * 4usize + index.obligations.len() * 12usize,
-    );
+    var slab =
+        Section
+            .with_capacity(
+                .impl_swiss_table,
+                0usize,
+                12usize
+                    + index.len() * 64usize
+                    + index.terms.len() * 4usize
+                    + index.obligations.len() * 12usize,
+            );
     slab.word(index.len().as(u32));
     slab.word(index.terms.len().as(u32));
     slab.word(index.obligations.len().as(u32));
@@ -190,12 +195,20 @@ impl:impl_access MappedFlimg {
             if e.impl_decl.raw_u32() < self.decl_base.* or e.impl_decl.raw_u32() >= self.decl_end.* {
                 foreign_owner = true;
             }
-            let start = if by_impl.get(e.impl_decl) is prior? do { let (begin, _) = prior; begin } else { i }
+            let start = if by_impl.get(e.impl_decl) is prior? do {
+                let (begin, _) = prior;
+                begin
+            } else {
+                i
+            }
             let _ = by_impl.insert(e.impl_decl, (start, i + 1usize));
             next_subject.push(n);
             next_anonymous.push(n);
-            if not e.inherent and not e.negative {
-                if seen.insert(e.trait_decl) {
+            -- Anonymous selection must observe opt-outs, including while a
+            -- rigid subject waits for a constructor. Trait enumeration for
+            -- extension methods remains positive-only.
+            if not e.inherent {
+                if not e.negative and seen.insert(e.trait_decl) {
                     positive.push(e.trait_decl);
                 }
                 if e.name.is_none() {
@@ -225,7 +238,6 @@ impl:impl_access MappedFlimg {
         }
     }
 
-
     fn slabs(*self) -> !FlimgErr Slabs {
         if self.checked_slabs.get_copy() is cached? do {
             return cached;
@@ -240,9 +252,18 @@ impl:impl_access MappedFlimg {
         let third = second + m * 4usize;
         return error FlimgErr.InvalidRecord while third + k * 12usize
             != self.section(.impl_swiss_table).byte_len.as(usize);
-        let layout = Slabs { rows: first, terms: second, reqs: third, entries: n, params: m, constraints: k }
+        let layout = Slabs {
+            rows: first,
+            terms: second,
+            reqs: third,
+            entries: n,
+            params: m,
+            constraints: k,
+        }
         -- Racing readers compute the same offsets in the immutable image.
-        self.checked_slabs.set(layout)! { _ => {}, }
+        self.checked_slabs.set(layout)! {
+            _ => {},
+        }
         layout
     }
 

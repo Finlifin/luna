@@ -8,8 +8,8 @@ use luna_base.SymId;
 use luna_body_ir.{BodyIrBuilder, ExprId, InstanceArgs, LocalMeta}
 use luna_pool.{RawTermTag, RuntimeAtom, TermId, TypeId, TypeRef}
 use pipeline.IirVerifyErr;
-use std.prelude.*;
 use std.collections.HashSet;
+use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
 
 -- Reconstruct the local address space of this IIR instance. Hidden
@@ -70,6 +70,28 @@ impl:carriers Lower {
     }
 
     fn carry(*self, frame: Frame, atom: RuntimeAtom) -> !IirVerifyErr IirInstId {
+        -- Type arguments do not have explicit delivery expressions.
+        -- Select the image slot by its specialized identity, never by
+        -- matching a carrier's type or the position of a lexical hole.
+        let depth = self.captures.len();
+        if depth > 0usize {
+            let row = self.captures.get(depth - 1usize).unwrap();
+            let pool = self.fc.*.pool;
+            for i in 0usize..row.len_usize() / 4usize {
+                let offset = row.start_usize() + 4usize * i;
+                let init? = ExprId.new(self.read(offset + 3usize)!) else { continue; }
+                let parents = self.captures.as_slice().slice(0usize, depth - 1usize).unwrap();
+                let source = discovery.delivery_origin(pool, self.body.*, init, parents)! {
+                    _ => continue,
+                }
+                let name = self.renamed(pool.intern_env([source].as_slice()))!;
+                continue while pool.env_atom(name, 0usize) != atom;
+                let local = self.read(offset)!;
+                let owner = self.out.*.locals.get(local.as(usize)).ok_or(IirVerifyErr.InvalidLocal)!;
+                let ty = TypeId.from_term(pool, owner.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                return self.out.*.append(RawIirOp.local, local.as(u64), ty, owner.env, frame.span);
+            }
+        }
         append_carrier(self.out.*, self.fc.*, atom, frame.span)
     }
 }
@@ -85,15 +107,16 @@ pub fn append_carrier(
 where
     outcomes
         unit.opt_extra_outcomes(DefaultAllocator.default)
-            and kill(unit.inst_view()) and modify(fc)
-            and fc.pool.intern_outcomes(DefaultAllocator.default) and io_effect(),
+            and kill(unit.inst_view())
+            and modify(fc)
+            and fc.pool.intern_outcomes(DefaultAllocator.default)
+            and io_effect(),
 {
     let pool = fc.pool;
     let slot = atom.kind match {
         .rigid_param
             if atom.payload_a
-                == unit.physical_key.decl.*
-                    .raw_u32() =>
+                == unit.physical_key.decl.*.raw_u32() =>
             unit
                 .env_params
                 .get(atom.payload_b.as(usize))
@@ -107,8 +130,7 @@ where
     let owner = unit.locals.get(slot.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
     let ty = TypeId.from_term(pool, owner.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
     let read = unit.append(RawIirOp.local, slot.as(u64), ty, owner.env, span);
-    return read while atom.kind == .rigid_param
-        or (atom.kind == .local_slot and atom.payload_b == 0u32);
+    return read while atom.kind == .rigid_param or (atom.kind == .local_slot and atom.payload_b == 0u32);
     var p = Packet.new();
     p.push(read);
 

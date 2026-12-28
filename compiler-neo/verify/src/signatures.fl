@@ -329,14 +329,17 @@ fn selected_projections(fc: *Fcu, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Pla
                                 _ => return error VerifyErr.CfgMalformed,
                             }
                             if next_opt is next? do {
-                                return error VerifyErr.MemoryBudgetExceeded(site)
-                                    while pending.len() + next.len() > fuel;
+                                return error VerifyErr
+                                    .MemoryBudgetExceeded(site) while pending.len() + next.len() > fuel;
                                 for j in 0usize..next.len() {
                                     let sub = next.get(j).unwrap();
                                     if pool.tag_of(sub) == RawTermTag.comptime_call {
                                         return null while (projection(pool, sub)!).is_some();
                                     }
-                                    pending.push(ViewOperand { term_id: sub, receiver: base, forbid_open: true });
+                                    pending
+                                        .push(
+                                            ViewOperand { term_id: sub, receiver: base, forbid_open: true },
+                                        );
                                 }
                                 continue;
                             }
@@ -477,34 +480,49 @@ fn make_row(pool: *SemanticPool, tag: RawTermTag, items: *Vec<u32>) -> TermId {
     pool.intern(tag, 0u32, items.as_slice())
 }
 
--- A checked AsCell on a record value can project a field through
--- the receiver's final load. Match that exact exchange in both
--- directions: `p.*` covers `p.field.*`, and `p.field.*` covers
--- `p.*.field`, never the bare address `p.field` or a sibling field.
+-- A checked AsCell can load a whole record before projecting its
+-- inline fields, or load the nested field at the end of the chain.
+-- Compare the same fields in order and require the ordinary load in
+-- both representations. A bare address or a different indirect step
+-- cannot satisfy a loaded receiver.
 fn direct_projection(bound: Place, actual: Place) -> !VerifyErr bool {
     return true while bound.covers(actual);
-    let site = luna_body_ir.ExprId.new(0u32).unwrap();
-    if
-        bound.depth >= 2u32
-            and bound.indirect'bitvec[0..1].as(u32) == 1u32
-            and bound.indirect'bitvec[1..2].as(u32) == 0u32
-            and bound.field_from_end(0u32) == 0u32
-    {
-        let receiver = bound.prefix(bound.depth - 2u32, site)!;
-        let field = bound.field_from_end(1u32);
-        let swapped = receiver.pointee(site)!.project(field, site)!;
-        return true while swapped.covers(actual);
-    }
     return false while bound.depth == 0u32
-        or actual.depth <= bound.depth
+        or actual.depth < bound.depth
         or bound.indirect'bitvec[0..1].as(u32) == 0u32
         or bound.field_from_end(0u32) != 0u32;
-
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
     let receiver = bound.prefix(bound.depth - 1u32, site)!;
-    let field = actual.field_from_end(actual.depth - bound.depth);
-    let address = receiver.project(field, site)!;
-    let loaded = address.pointee(site)!;
-    loaded.covers(actual)
+    if receiver.covers(actual) {
+        -- p.* accepts p.a.b.* but never the address p.a.b.
+        var at = actual.depth - receiver.depth;
+        while at > 0u32 {
+            at -= 1u32;
+            if builtin.math.bit_and(actual.indirect, 1u32.wrapping_shl(at)) != 0u32 {
+                return actual.field_from_end(at) == 0u32;
+            }
+        }
+        return false;
+    }
+
+    -- p.a.b.* also accepts p.*.a.b and p.a.*.b. Only move
+    -- the last load across fields, never across another load.
+    var skipped = 1u32;
+    while skipped < bound.depth {
+        return false while builtin.math.bit_and(bound.indirect, 1u32.wrapping_shl(skipped)) != 0u32;
+        let prefix = bound.prefix(bound.depth - skipped - 1u32, site)!;
+        var swapped = prefix.pointee(site)!;
+        if swapped.covers(actual) {
+            var field = skipped;
+            while field > 0u32 {
+                swapped = swapped.project(bound.field_from_end(field), site)!;
+                field -= 1u32;
+            }
+            return swapped.covers(actual);
+        }
+        skipped += 1u32;
+    }
+    false
 }
 
 impl Signature {
@@ -546,22 +564,8 @@ impl Signature {
     -- syntactically absent qualifier inherits the requirement. A spec
     -- expression that has no direct Place must not grant extra roots.
     fn read(fc: *Fcu, id: DeclId, .implementation: ?DeclId = null) -> !VerifyErr Self {
-        var sig = Self.declared(fc, id)!;
-        var inherited = implementation.is_some();
-        if not sig.declares_reach and sig.result.is_some() {
-            if (conformance.requirement(fc, id)!) is method? do {
-                let requirement = Self.declared(fc, method)!;
-                inherited = true;
-                sig.declares_reach = requirement.declares_reach;
-                sig.returns.extend_from_slice(requirement.returns.as_slice());
-                sig.views.extend_from_slice(requirement.views.as_slice());
-            }
-        }
-        let member = implementation.unwrap_or(id);
-        if inherited and sig.views.len() == 1usize {
-            sig.inherited_roots(fc, member)!;
-        }
-        sig.resolve_views(fc, member, .inherited = inherited)!;
+        let shape = Self.resolved_shape(fc, id, .implementation = implementation)!;
+        var sig = shape.finish(fc.pool)!;
         if
             not sig.declares_reach
                 and sig.result.is_some()
@@ -575,7 +579,7 @@ impl Signature {
                 -- interface. Its formal types expose the actual fields
                 -- behind Self. No implementation facts or annotations are
                 -- imported into the requirement.
-                let concrete = Self.declared(fc, provided)!;
+                let concrete = Self.declared_shape(fc, provided)!.info;
                 callable = concrete.function.ok_or(VerifyErr.CfgMalformed)!;
                 result = concrete.result.ok_or(VerifyErr.CfgMalformed)!;
             }
@@ -587,7 +591,7 @@ impl Signature {
             -- Use the same applied signature as the structural walk.
             -- Only automatic element sources contribute here. Neither
             -- spec projections nor implementation effects are bounds.
-            let declared = fc.contract_words(member)! {
+            let declared = fc.contract_words(implementation.unwrap_or(id))! {
                 _ => return error VerifyErr.CfgMalformed,
             }
             if declared is words? do {
@@ -607,6 +611,29 @@ impl Signature {
             sig.returns.extend_from_slice(transported.as_slice());
         }
         sig
+    }
+
+    -- Only consumers of concrete effect/error rows need to intern them.
+    -- Reachability paths are fully resolved on the inspected signature.
+    fn resolved_shape(fc: *Fcu, id: DeclId, .implementation: ?DeclId = null) -> !VerifyErr SignatureShape {
+        let shape = Self.declared_shape(fc, id)!;
+        var sig = shape.info;
+        var inherited = implementation.is_some();
+        if not sig.declares_reach and sig.result.is_some() {
+            if (conformance.requirement(fc, id)!) is method? do {
+                let requirement = Self.declared_shape(fc, method)!.info;
+                inherited = true;
+                sig.declares_reach = requirement.declares_reach;
+                sig.returns.extend_from_slice(requirement.returns.as_slice());
+                sig.views.extend_from_slice(requirement.views.as_slice());
+            }
+        }
+        let member = implementation.unwrap_or(id);
+        if inherited and sig.views.len() == 1usize {
+            sig.inherited_roots(fc, member)!;
+        }
+        sig.resolve_views(fc, member, .inherited = inherited)!;
+        SignatureShape { info: sig, rows: shape.rows }
     }
 
     -- Ordinary methods carry a return template only for the single
@@ -688,12 +715,16 @@ impl Signature {
                     let subj = term(pool, call, 4usize)!;
                     if pool.tag_of(subj) matches .nominal or .nominal_nullary or .normal_form_type {
                         if (find_concrete_view_member(fc, view_decl, subj)!) is concrete? do {
-                            let has_fwd = (fc.forwarded_views(concrete)! {
-                                _ => null,
-                            }).is_some();
-                            let has_words = (fc.contract_words(concrete)! {
-                                _ => null,
-                            }).is_some();
+                            let has_fwd =
+                                (fc.forwarded_views(concrete)! {
+                                    _ => null,
+                                })
+                                    .is_some();
+                            let has_words =
+                                (fc.contract_words(concrete)! {
+                                    _ => null,
+                                })
+                                    .is_some();
                             if has_fwd or has_words {
                                 selected = concrete;
                                 resolved_concrete = true;
@@ -1109,6 +1140,39 @@ test direct_view_preserves_the_loaded_receiver {
     std.panic.assert(not direct_projection(loaded, address.project(0u32, site).unwrap()).unwrap());
 }
 
+test direct_view_tracks_nested_inline_fields_without_erasing_loads {
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    let root = Place { root: .param, ordinal: 0u32 }
+    let loaded = root.pointee(site).unwrap();
+    let header = root.project(3u32, site).unwrap();
+    let bytes = header.project(2u32, site).unwrap();
+    let nested = bytes.pointee(site).unwrap();
+    let value = loaded.project(3u32, site).unwrap().project(2u32, site).unwrap();
+    std.panic.assert(direct_projection(loaded, nested).unwrap());
+    std.panic.assert(direct_projection(nested, value).unwrap());
+    std
+        .panic
+        .assert(
+            direct_projection(nested, header.pointee(site).unwrap().project(2u32, site).unwrap()).unwrap(),
+        );
+    std.panic.assert(not direct_projection(loaded, bytes).unwrap());
+    std
+        .panic
+        .assert(
+            not direct_projection(nested, loaded.project(3u32, site).unwrap().project(1u32, site).unwrap())
+                .unwrap(),
+        );
+    std
+        .panic
+        .assert(
+            not direct_projection(nested, loaded.project(3u32, site).unwrap().pointee(site).unwrap())
+                .unwrap(),
+        );
+    var other = nested;
+    other.path += 1u64;
+    std.panic.assert(not direct_projection(loaded, other).unwrap());
+}
+
 test result_paths_use_the_same_slot_width_as_summary_places {
     var pool = SemanticPool.new();
     let p = pool.ref;
@@ -1251,7 +1315,10 @@ fn project_field_ref(fc: *Fcu, owner: luna_pool.TypeRef, index: u32) -> ?luna_po
     let cur =
         fc
             .pool
-            .try_instantiate(luna_pool.TypeRef.with_env(carrier, owner.env), Slice<luna_pool.TypeRef>.empty())
+            .try_instantiate(
+                luna_pool.TypeRef.with_env(carrier, owner.env),
+                Slice<luna_pool.TypeRef>.empty(),
+            )
             .unwrap();
     if fc.pool.tag_of(cur.core) == RawTermTag.record {
         return null while index >= fc.pool.extra_word(cur.core, 0usize)?;
@@ -1310,10 +1377,14 @@ fn project_place_type(fc: *Fcu, base_ty: luna_pool.TypeRef, place: Place) -> ?lu
             }
             let payload = TermId.from_raw(raw)?;
             return null while fc.pool.sort(payload) != .ty;
-            cur = fc.pool.try_instantiate(
-                luna_pool.TypeRef.with_env(payload, owner.env),
-                Slice<luna_pool.TypeRef>.empty(),
-            ).unwrap();
+            cur =
+                fc
+                    .pool
+                    .try_instantiate(
+                        luna_pool.TypeRef.with_env(payload, owner.env),
+                        Slice<luna_pool.TypeRef>.empty(),
+                    )
+                    .unwrap();
         } else {
             cur = project_field_ref(fc, owner, index)?;
         }
@@ -1357,11 +1428,11 @@ fn types_closed_for_view(pool: *SemanticPool, ty: luna_pool.TypeRef) -> bool {
         }
         return false while tag
             matches .rigid_type
-                or .rigid_value
-                or .comptime_call
-                or .associated_type
-                or .associated_value
-                or .associated_type_call;
+            or .rigid_value
+            or .comptime_call
+            or .associated_type
+            or .associated_value
+            or .associated_type_call;
         if luna_pool.data_is_term(tag) {
             let child? = TermId.from_raw(pool.data_of(id)) else { return false; }
             stack.push((child, frames));
@@ -1417,7 +1488,8 @@ test project_place_type_follows_derefs_and_fields_preserving_env {
     let r_env =
         pool
             .intern_env(
-                [luna_pool.RuntimeAtom { kind: .rigid_param, payload_a: 42u32, payload_b: 0u32 }].as_slice(),
+                [luna_pool.RuntimeAtom { kind: .rigid_param, payload_a: 42u32, payload_b: 0u32 }]
+                    .as_slice(),
             );
     let projected_r =
         project_place_type(fc.ref, luna_pool.TypeRef.with_env(ptr_ptr_c, r_env), self_deref).unwrap();
@@ -1466,7 +1538,6 @@ test apply_specialized_views_expands_matching_projections_transitively_without_w
     std.panic.assert_eq(other.returns.get(0usize).unwrap(), sibling);
 }
 
-
 test projected_view_receiver_preserves_addresses_and_checks_sum_payloads {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let pool = fc.ref.pool;
@@ -1482,7 +1553,9 @@ test projected_view_receiver_preserves_addresses_and_checks_sum_payloads {
     let text = luna_pool.TypeRef.pure_core(TermId.ty_str);
     std.panic.assert_eq(pointer_subject_ref(fc.ref, projected).unwrap(), text);
     std.panic.assert_eq(project_place_type(fc.ref, base, some.pointee(site).unwrap()).unwrap(), text);
-    std.panic.assert_eq(project_place_type(fc.ref, luna_pool.TypeRef.pure_core(record), some).unwrap(), text);
+    std
+        .panic
+        .assert_eq(project_place_type(fc.ref, luna_pool.TypeRef.pure_core(record), some).unwrap(), text);
     std.panic.assert(project_place_type(fc.ref, base, field.project(1u32, site).unwrap()).is_none());
     std.panic.assert(project_place_type(fc.ref, base, field.payload(0u32, 0u32, site).unwrap()).is_none());
     std.panic.assert(project_place_type(fc.ref, base, field.payload(1u32, 1u32, site).unwrap()).is_none());

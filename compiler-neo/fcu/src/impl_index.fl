@@ -96,7 +96,8 @@ impl Head {
                 or .trait_object
                 or .normal_form_type
                 or .normal_form_value
-                or .normal_form_runtime) => pool.extra_word(core, 0usize)?,
+                or .normal_form_runtime) =>
+                pool.extra_word(core, 0usize)?,
             (tag matches .bound or .bound_large) => return Self { tag: BLANKET },
             else => return Self { tag: tag.code().as(u32) },
         }
@@ -135,6 +136,7 @@ fn header_key(e: ImplEntry) -> u64 {
 pub struct ImplIndexBuilder {
     headers: HashMap<u64, Tuple<usize, usize>> = HashMap<u64, Tuple<usize, usize>>.new(),
     next_header: Vec<usize> = Vec<usize>.new(),
+    anonymous: HashMap<DeclId, Vec<usize>> = HashMap<DeclId, Vec<usize>>.new(),
     candidates: Vec<Candidate>,
     has_raw_heads: bool = false,
     terms: Vec<TermId>,
@@ -163,7 +165,25 @@ impl ImplIndexBuilder {
     }
 
     spec fn header_views(*self) -> MemoryView =
-        union_view(self.candidates.buffer(), self.headers.buffer(), self.next_header.buffer());
+        union_view(
+            self.candidates.buffer(),
+            self.headers.buffer(),
+            self.next_header.buffer(),
+            self.anonymous.buffer(),
+            -- A per-trait list can grow independently of the map's buckets.
+            self.anonymous'reach,
+        );
+
+    -- The index builder spans all files of one implementation world.
+    -- Return copies so subsequent insertions never invalidate a reader.
+    pub fn anonymous_entry(*self, id: DeclId, ordinal: usize) -> ?ImplEntry {
+        let rows = self.anonymous.get_ptr(id.ref)?;
+        let index = rows.get(ordinal)?;
+        let row = self.candidates.get(index)?;
+        row.entry
+    }
+
+    pub fn requirement(*self, index: usize) -> ?ImplRequirement = self.obligations.get(index);
 
     pub fn term(*self, index: usize) -> ?TermId = self.terms.get(index);
 
@@ -186,7 +206,7 @@ impl ImplIndexBuilder {
     }
 
     -- Exact overlap can be rejected before an implementation is ever
-    -- queried. Different conditions still require the solver at use sites.
+    -- queried. Different conditions go through the full overlap check.
     pub fn duplicate_header(*self, e: ImplEntry) -> ?DeclId {
         return null while e.inherent or e.name.is_some();
         let key = header_key(e);
@@ -212,11 +232,10 @@ impl ImplIndexBuilder {
             }
             continue while not equal;
 
-            -- Opposite-polarity (positive vs negative) impls on the same
-            -- trait and subject conflict regardless of priority or constraints.
-            return prior.impl_decl while prior.negative != e.negative;
-
-            continue while prior.priority != e.priority or prior.constraints.len() != e.constraints.len();
+            -- Opposite polarities conflict even across priorities, but
+            -- distinct guards can still prove the intersection empty.
+            continue while prior.negative == e.negative and prior.priority != e.priority;
+            continue while prior.constraints.len() != e.constraints.len();
             for j in 0usize..e.constraints.len_usize() {
                 equal =
                     equal
@@ -269,6 +288,13 @@ impl ImplIndexBuilder {
         let index = self.candidates.len();
         self.next_header.push(usize.MAX);
         if not e.inherent and e.name.is_none() {
+            if self.anonymous.get_mut(e.trait_decl.ref) is rows? do {
+                rows.push(index);
+            } else {
+                var rows = Vec<usize>.new();
+                rows.push(index);
+                let _ = self.anonymous.insert(e.trait_decl, rows);
+            }
             let key = header_key(e);
             if self.headers.get(key) is pair? do {
                 let (first, tail) = pair;

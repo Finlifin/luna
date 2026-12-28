@@ -79,6 +79,89 @@ fn publish_summary(fcu: &Fcu, input: SummaryInput<'_>) -> FnVerificationSummary 
 }
 
 #[test]
+fn comptime_float_is_consumed_before_lowering_runtime_operations() {
+    let fcu = Fcu::new(1);
+    let decl = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "compare",
+        "app.math.compare",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    let summary = publish_summary(&fcu, SummaryInput::default());
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let float = TypeRef::from_closed(TermId::FLOAT);
+    let range = span(0, 10);
+    for case in 0..4 {
+        let mut b = BodyIrBuilder::new(
+            AnalUnitId::ZERO,
+            decl,
+            FunctionPhase::Runtime,
+            BodySafety::Safe,
+            BodyBoundary::Public,
+            range,
+        );
+        let value = b.emit_lit_f64(1.5f64.to_bits(), float, range);
+        let root = match case {
+            0 => {
+                let other = b.emit_lit_f64(2.0f64.to_bits(), float, range);
+                b.emit_int_binary(
+                    IntegerOp::Less,
+                    value,
+                    other,
+                    TypeRef::from_closed(TermId::BOOL),
+                    range,
+                )
+            }
+            1 => b.emit_unary_conv(
+                body_ir::UnaryConvOp::PrimitiveConvert,
+                value,
+                TypeRef::from_closed(TermId::F64),
+                range,
+            ),
+            2 => value,
+            _ => {
+                let concrete = TypeRef::from_closed(TermId::F32);
+                let param = b.push_param(concrete, OptSymId::NONE, false);
+                let other = b.emit_local(param, concrete, range);
+                b.emit_int_binary(
+                    IntegerOp::GreaterEqual,
+                    other,
+                    value,
+                    TypeRef::from_closed(TermId::BOOL),
+                    range,
+                )
+            }
+        };
+        let body = b.finish(root);
+        let result = lower_mono_unit(&mut pt, MonoKey::monomorphic(decl), body.as_ref(), &summary);
+        if case == 2 {
+            assert!(
+                result.is_err(),
+                "a bare Float cannot become a machine literal"
+            );
+            continue;
+        }
+        let unit = result.unwrap();
+        verify_iir_unit(&fcu, &unit).unwrap();
+        let root = unit.inst_view(unit.root);
+        if case == 0 {
+            assert!(matches!(root, Some(IirInstView::LitBool(true))));
+        } else if case == 1 {
+            assert!(matches!(root, Some(IirInstView::LitF64(bits)) if bits == 1.5f64.to_bits()));
+        } else {
+            let Some(IirInstView::IntBinary { right, .. }) = root else {
+                panic!("mixed comparison must read the runtime operand");
+            };
+            assert!(
+                matches!(unit.inst_view(right), Some(IirInstView::LitF32(bits)) if bits == 1.5f32.to_bits())
+            );
+        }
+    }
+}
+#[test]
 fn loop_and_flow_check_elision_roundtrip() {
     let fcu = Fcu::new(1);
     let decl = register_fn_decl(

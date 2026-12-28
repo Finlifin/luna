@@ -19,7 +19,7 @@ pub trait Serialize where format: Symbol {
     fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.Err] void
     where
         W :- ByteWriter,
-        outcomes read(self) and modify(writer) and heap_effect();
+        outcomes read(self) and modify(writer) and heap_effect() and W.as(ByteWriter).sink_effect(writer);
 
     fn serialize(*self) -> !DecideAllocErr(allocator) !SerializeErr Vec<u8, .A = A, .allocator = allocator>
     where
@@ -87,6 +87,8 @@ pub trait Deserialize where format: Symbol {
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
+        outcomes modify(cursor, slots'reach)
+            and connect(cursor.*'reach, slots'reach) and std.mem.alloc_effect(allocator),
     {
         null
     }
@@ -154,7 +156,7 @@ pub trait InPlaceDeserialize where format: Symbol, Cursor: Type {
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
-        outcomes modify(cursor, out, A.as(Allocator).alloc_state_view(allocator)) and connect(cursor.*'reach, out) and heap_effect();
+        outcomes modify(cursor, out) and connect(cursor.*'reach, out) and std.mem.alloc_effect(allocator);
 }
 
 {-
@@ -177,5 +179,7 @@ pub trait BatchDeserialize where format: Symbol, Cursor: Type {
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        quote .allocator: lift *A = DefaultAllocator.default,
+        outcomes modify(cursor, slots'reach)
+            and connect(cursor.*'reach, slots'reach) and std.mem.alloc_effect(allocator);
 }

@@ -91,7 +91,7 @@ where
     }
 
     ^attrs.compilation.inline_always
-    pub fn new() -> Self {
+    pub pure fn new() -> Self {
         SoaVec<T, .A = A, .allocator = alloc> { data: null, raw_len: 0usize, raw_cap: 0usize }
     }
 

@@ -42,13 +42,12 @@ impl BodyWordSource for MappedBodySource<A, alloc> where A :- Allocator, quote a
         decode_term_in(self.pool.*, self.mapped.*.image_idx, raw)
     }
 
+    spec fn relocate_effect(*self) -> MemoryEffect =
+        self.pool.*.bindings_outcomes(alloc) and modify(self) and kill(self.env_cache.buffer());
+
     fn resolve_env(*self, raw: u32) -> !FlimgErr RuntimeEnvId
     where
-        outcomes
-            realloc_effect(self.pool.*, self.pool.*.bindings_view(), alloc)
-                and modify(self)
-                and kill(self.env_cache.buffer())
-                and io_effect(),
+        outcomes Self.as(BodyWordSource).relocate_effect(self),
     {
         return RuntimeEnvId.empty while raw == 0u32;
         let slot = (raw - 1u32).as(usize);
@@ -241,9 +240,7 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
         requires L :- ImplLane,
     {
         let raw = lane.lane_u32();
-        let head? = Head.of(self.pool, core) else {
-            return error FlimgErr.InvalidHandle;
-        }
+        let head? = Head.of(self.pool, core) else { return error FlimgErr.InvalidHandle; }
         return self.impl_index.lookup(id.raw_u32(), head, false) while raw == 0u32;
         let img? = self.image(raw) else { return error FlimgErr.InvalidHandle; }
         let key? = self.pool.disk_decl_in(img.image_idx.*, id) else { return ExtraSlice.EMPTY; }
@@ -256,9 +253,7 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
         requires L :- ImplLane,
     {
         let raw = lane.lane_u32();
-        let head? = Head.of(self.pool, core) else {
-            return error FlimgErr.InvalidHandle;
-        }
+        let head? = Head.of(self.pool, core) else { return error FlimgErr.InvalidHandle; }
         return self.impl_index.lookup(0u32, head, true) while raw == 0u32;
         let img? = self.image(raw) else { return error FlimgErr.InvalidHandle; }
         img.lookup(self.pool, 0u32, head, true)
@@ -353,9 +348,19 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         image.contract_words(self.pool, id.raw_u32() - image.decl_base.*, .trait_bound = trait_bound)
     }
 
+    pub fn public_exit(*self, id: DeclId) -> !FlimgErr ?Vec<u32> {
+        let image? = self.upstream(id) else {
+            let words? = self.decls.proven_exit(id) else { return null; }
+            let result = case_recipe.public_exit(words.as_slice())!;
+            return null while result.is_empty();
+            return result;
+        }
+        image.scalar_recipe(self.pool, id.raw_u32() - image.decl_base.*, true)
+    }
+
     pub fn conditional_effects(*self, id: DeclId) -> !FlimgErr ?Vec<u32> {
         let image? = self.upstream(id) else { return self.decls.conditional_effects(id); }
-        image.conditional_effects(self.pool, id.raw_u32() - image.decl_base.*)
+        image.scalar_recipe(self.pool, id.raw_u32() - image.decl_base.*, false)
     }
 
     pub fn effect_views(*self, id: DeclId, .trait_bound: bool = false) -> !FlimgErr ?Vec<u32> {
@@ -411,6 +416,34 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
             _ => return 0usize,
         }
         row.fields.len_usize()
+    }
+
+    pub fn field_name(*self, id: DeclId, index: usize) -> ?SymId {
+        if self.upstream(id) is img? do {
+            let (name, _) = img.field_identity(self.pool, id.raw_u32() - img.decl_base.*, index)! {
+                _ => return null,
+            }
+            return name;
+        }
+        let (name, _) = self.decls.named_field(id, index)?;
+        name
+    }
+
+    pub fn field_alignment(*self, id: DeclId, index: usize) -> ?u32 {
+        if self.upstream(id) is img? do {
+            return img.field_alignment(id.raw_u32() - img.decl_base.*, index).ok();
+        }
+        self.decls.field_alignment(id, index)
+    }
+
+    pub fn field_is_public(*self, id: DeclId, index: usize) -> bool {
+        if self.upstream(id) is img? do {
+            let (_, visible) = img.field_identity(self.pool, id.raw_u32() - img.decl_base.*, index)! {
+                _ => return false,
+            }
+            return visible;
+        }
+        self.decls.field_is_public(id, index)
     }
 
     pub fn field_type(*self, id: DeclId, index: usize) -> ?TermId {
@@ -480,7 +513,11 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
 
     fn install_upstream_body(*self, id: DeclId, body: BodyIr) -> &self.decls !AllocErr BodyRead
     where
-        outcomes self.decls_outcomes() and modify(body'cell) and connect(body'cell, self),
+        outcomes
+            modify(self, body'cell)
+                and kill(self.decls.storage.payload().mounted_body_buffers())
+                and connect(body'cell, self)
+                and io_effect(),
     {
         let writer = self.decls.storage.write();
 
@@ -490,13 +527,17 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         BodyRead { body: cols.cache_upstream_body(id, body)! }
     }
 
+    pub spec fn body_cache_view(*self) -> MemoryView =
+        union_view(self.decls.storage.payload().mounted_body_buffers(), self.pool.bindings_view());
+
     -- Read a local body or demand-decode and cache an upstream .flimg body.
     -- Upstream body chunks remain unverified until first accessed.
-    -- A miss may replace the body's backing storage. The declaration
-    -- table owns the newly acquired guard across that replacement.
+    -- Decoding relocates term identities through the immutable mounted
+    -- image. Only binding tables can grow in the pool. The returned Arc
+    -- owns its body independently of the cache's replaceable slots.
     pub fn body_or_load(*self, id: DeclId) -> &self.decls !FlimgErr ?BodyRead
     where
-        outcomes realloc_effect(self, union_view(self.decls.storage, self.pool), alloc) and io_effect(),
+        outcomes realloc_effect(self, self.body_cache_view(), alloc) and io_effect(),
     {
         if self.cached_body(id) is hit? do {
             return hit;
@@ -551,7 +592,8 @@ unsafe impl Send for MountedEviction {}
 impl Task for MountedEviction {
     fn run(self, worker: usize) -> Control
     where
-        outcomes modify(self'cell, self'reach) and kill(self.fc.decls.storage, self.fc.pool) and io_effect(),
+        outcomes
+            modify(self'cell, self'reach) and kill(self.fc.decls.storage, self.fc.pool) and io_effect(),
     {
         if worker == 0usize {
             let reader = self.fc.body_or_load(self.id).unwrap().unwrap();
@@ -865,7 +907,9 @@ test image_body_storage_does_not_change_the_published_digest {
         let name = src.ref.strings.intern("stored").unwrap();
         let decl = src.ref.decls.add(.name = name, .exported = true);
         var builder = luna_body_ir.BodyIrBuilder.new(decl);
-        let root = builder.push_expr(luna_body_ir.RawOp.lit_i64, 37u64, luna_pool.TypeRef.pure_core(TermId.ty_i64));
+        let root =
+            builder
+                .push_expr(luna_body_ir.RawOp.lit_i64, 37u64, luna_pool.TypeRef.pure_core(TermId.ty_i64));
         std.panic.assert(src.ref.decls.set_body(decl, builder.finish(root).unwrap(), .transparent = true));
         let key = src.export_flimg(pkg, path.as_str(), .durability_fsync = false).unwrap();
         do {

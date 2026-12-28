@@ -139,7 +139,7 @@ derive Clone, Copy for ScheduleMark;
 -- One stable, lazily allocated slab owner. Waiting continuations drop
 -- before the pool even if a region unwinds without reaching drain().
 pub struct LocalScheduler {
-    pools: Vec<BoundedStackPool<524288usize>>,
+    slab: ?Box<BoundedStackPool<524288usize>>,
     publications: Vec<Publication>,
     floor: usize,
     waiters: Vec<Waiter>,
@@ -151,7 +151,7 @@ pub struct LocalScheduler {
 impl LocalScheduler {
     pub fn new() -> Self {
         Self {
-            pools: Vec<BoundedStackPool<524288usize>>.new(),
+            slab: null,
             publications: Vec<Publication>.new(),
             floor: 0usize,
             waiters: Vec<Waiter>.new(),
@@ -159,12 +159,15 @@ impl LocalScheduler {
         }
     }
 
-    fn pool(*self) -> &self.pools.buffer() *BoundedStackPool<524288usize> {
-        self.pools.get_ref(0usize).unwrap()
+    fn pool(*self) -> &self.slab *BoundedStackPool<524288usize> {
+        if self.slab is owner? do {
+            return owner.as_ptr();
+        }
+        std.panic.panic("stack requested before first submission")
     }
 
     pub fn active_slots(*self) -> usize {
-        if self.pools.is_empty() { 0usize } else { self.pool().active_slots() }
+        if self.slab is owner? do { owner.as_ptr().active_slots() } else { 0usize }
     }
 
     pub fn pending(*self) -> usize = self.waiters.len();
@@ -246,7 +249,6 @@ impl LocalScheduler {
         union_view(
             self.answers.storage_view(),
             self.waiters.storage_view(),
-            self.pools.buffer(),
             self.publications.storage_view(),
         )
     }
@@ -260,12 +262,12 @@ impl LocalScheduler {
         outcomes self.mutate_outcomes() and modify(entry'cell) and connect(entry'cell, self),
     {
         self.spend()!;
-        if self.pools.is_empty() {
-            -- The stack pool stays owned by `self.pools` for the lifetime of parked goals.
+        if self.slab is null do {
+            -- A parked continuation must keep the same stack owner when the scheduler moves.
             let pool = unsafe { BoundedStackPool<524288usize>.new(4usize) }! {
                 _ => return error ScheduleErr.NoStack,
             }
-            self.pools.push(pool);
+            self.slab.* = Box<BoundedStackPool<524288usize>>.new(pool);
         }
         let result = run_goal_step(self.pool(), entry);
         self.park(result)! {
@@ -296,13 +298,11 @@ impl LocalScheduler {
 
     pub fn publish(*self, key: WaitKey) -> !ScheduleErr void
     where
-        outcomes self.mutate_outcomes() =
-        self.notify(key, false);
+        outcomes self.mutate_outcomes() = self.notify(key, false);
 
     pub fn producer_failed(*self, key: WaitKey) -> !ScheduleErr void
     where
-        outcomes self.mutate_outcomes() =
-        self.notify(key, true);
+        outcomes self.mutate_outcomes() = self.notify(key, true);
 
     pub fn drain(*self) -> !ScheduleErr void
     where

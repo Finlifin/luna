@@ -193,13 +193,13 @@ impl WaitGraph {
                 deliver_alloc<DefaultAllocator.default>(diag.try_add_note(note.as_str()));
 
                 if source_for(decls, elem) is src? do {
-                    deliver_alloc<
-                        DefaultAllocator.default>(diag.try_add_label(source_span(src), note.as_str()));
+                    deliver_alloc<DefaultAllocator.default>(
+                        diag.try_add_label(source_span(src), note.as_str()),
+                    );
                 }
             }
 
-            deliver_alloc<
-                DefaultAllocator.default>(
+            deliver_alloc<DefaultAllocator.default>(
                 diag
                     .try_add_help(
                         "break the cycle by moving a shared definition outside this dependency chain",
@@ -296,8 +296,7 @@ pub fn layout_cycle(fc: *fcu.Fcu, anchor: DiagSpan, path: Slice<LayoutEdge>) -> 
 
     chain.push_str(name);
     deliver_alloc<DefaultAllocator.default>(diag.try_add_note(chain.as_str()));
-    deliver_alloc<
-        DefaultAllocator.default>(
+    deliver_alloc<DefaultAllocator.default>(
         diag.try_add_help("break the cycle with a pointer or another indirection"),
     );
 

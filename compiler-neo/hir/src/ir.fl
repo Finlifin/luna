@@ -456,14 +456,22 @@ where
     -- every column, so callers must release all outstanding slices first.
     pub fn try_compact(*self) -> !AllocErr void
     where
-        outcomes realloc_effect(self, self.nodes.buffer(), alloc)
-            and kill(self.exprs.buffer()) and kill(self.pats.buffer())
-            and kill(self.line_starts.buffer()) and kill(self.spellings.buffer())
-            and kill(self.unresolved.buffer()) and kill(self.local_uses.buffer())
-            and kill(self.member_attrs.buffer()) and kill(self.origins.buffer())
-            and kill(self.views.buffer()) and kill(self.other_spans.buffer())
-            and kill(self.owners.buffer()) and kill(self.extra.buffer())
-            and kill(self.expr_spans.buffer()) and kill(self.pat_spans.buffer()),
+        outcomes
+            realloc_effect(self, self.nodes.buffer(), alloc)
+                and kill(self.exprs.buffer())
+                and kill(self.pats.buffer())
+                and kill(self.line_starts.buffer())
+                and kill(self.spellings.buffer())
+                and kill(self.unresolved.buffer())
+                and kill(self.local_uses.buffer())
+                and kill(self.member_attrs.buffer())
+                and kill(self.origins.buffer())
+                and kill(self.views.buffer())
+                and kill(self.other_spans.buffer())
+                and kill(self.owners.buffer())
+                and kill(self.extra.buffer())
+                and kill(self.expr_spans.buffer())
+                and kill(self.pat_spans.buffer()),
     {
         self.line_starts.try_shrink_to_fit()!;
         self.spellings.try_shrink_to_fit()!;

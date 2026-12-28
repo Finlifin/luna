@@ -158,12 +158,18 @@ where
     }
 
     -- ── Low-Level Typed Pointer & Raw Address Loads / Stores ────────────────
-    pub unsafe fn load_unaligned(ptr: *T) -> Self {
-        Self.load_unaligned_addr(builtin.mem.ptr_addr(ptr))
+    pub unsafe fn load_unaligned(ptr: *T) -> Self
+    where
+        outcomes verification.read(ptr'refcell(0usize..N)),
+    {
+        Simd<T, N> { raw: LlvmSimd.simd_load_unaligned'intrinsic(ptr).as(SimdStorage<T, N>) }
     }
 
-    pub unsafe fn load_aligned(ptr: *T) -> Self {
-        Self.load_aligned_addr(builtin.mem.ptr_addr(ptr))
+    pub unsafe fn load_aligned(ptr: *T) -> Self
+    where
+        outcomes verification.read(ptr'refcell(0usize..N)),
+    {
+        Simd<T, N> { raw: LlvmSimd.simd_load_aligned'intrinsic(ptr).as(SimdStorage<T, N>) }
     }
 
     pub unsafe fn load_unaligned_addr(addr: usize) -> Self {
@@ -178,12 +184,18 @@ where
         Simd<T, N> { raw: LlvmSimd.simd_masked_load'intrinsic(addr, mask.to_bitmask(), passthrough.raw).as(SimdStorage<T, N>) }
     }
 
-    pub unsafe fn store_unaligned(self, ptr: *T) {
-        self.store_unaligned_addr(builtin.mem.ptr_addr(ptr));
+    pub unsafe fn store_unaligned(self, ptr: *T)
+    where
+        outcomes verification.write(ptr'refcell(0usize..N)),
+    {
+        LlvmSimd.simd_store_unaligned'intrinsic(ptr, self.raw);
     }
 
-    pub unsafe fn store_aligned(self, ptr: *T) {
-        self.store_aligned_addr(builtin.mem.ptr_addr(ptr));
+    pub unsafe fn store_aligned(self, ptr: *T)
+    where
+        outcomes verification.write(ptr'refcell(0usize..N)),
+    {
+        LlvmSimd.simd_store_aligned'intrinsic(ptr, self.raw);
     }
 
     pub unsafe fn store_unaligned_addr(self, addr: usize) {

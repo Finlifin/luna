@@ -26,9 +26,9 @@ fn builtin_package(input: UnitInput) -> ?PackageId {
     -- `builtin` package root itself may have no hydrated file in `input.files`.
     if input.module_names is modules? do {
         if input.package_names is packages? do {
-            if modules.get(root.index()) is canonical? do {
-                for i in 0usize..input.sysroot_count.min(packages.len()) {
-                    return PackageId.new(i.as(u16)) while packages.get(i) == canonical;
+            if modules.values.get(root.index()) is canonical? do {
+                for i in 0usize..input.sysroot_count.min(packages.values.len()) {
+                    return PackageId.new(i.as(u16)) while packages.values.get(i) == canonical;
                 }
             }
         }
@@ -83,6 +83,8 @@ derive Copy, Clone for Entry;
 -- may attach the same spelling to a user trait or a nested declaration.
 -- Neither is eligible for a language protocol.
 pub struct LanguageItems {
+    task_spawn: ?DeclId = null,
+    ambiguous_spawn: bool = false,
     symbols: HashMap<SymId, ?DeclId>,
     symbol_keys: Vec<SymId>,
     protocols: Vec<Entry>,
@@ -114,6 +116,7 @@ const RECORD_RUNTIME: u32 = 2u32;
 const RECORD_STRUCT: u32 = 3u32;
 const RECORD_PROTOCOL: u32 = 4u32;
 const RECORD_COMPTIME_TRAIT: u32 = 5u32;
+const RECORD_TASK_SPAWN: u32 = 6u32;
 
 fn protocol_code(key: Protocol) -> ?Tuple<u32, u32> {
     key match {
@@ -212,9 +215,28 @@ impl LanguageItems {
 
     pub fn is_standalone(*self) -> bool = self.standalone.*;
 
+    pub fn is_record(kind: u32) -> bool = kind >= RECORD_SYMBOL and kind <= RECORD_TASK_SPAWN;
+
+    -- One trusted runtime entry may install a child with the parent's
+    -- evidence. The same spelling in a different package has no authority.
+    fn register_spawn(*self, id: DeclId) {
+        if self.task_spawn.*.is_some() {
+            self.ambiguous_spawn.* = true;
+        }
+        self.task_spawn.* = id;
+    }
+
+    pub fn async_spawn_task(*self) -> ?DeclId {
+        return null while self.ambiguous_spawn.*;
+        self.task_spawn.*
+    }
+
     pub fn export_records(*self) -> Vec<Tuple<u32, SymId, DeclId, u32>> {
         var out = Vec<Tuple<u32, SymId, DeclId, u32>>.new();
         let placeholder = DeclId.new(0u32).unwrap();
+        if self.async_spawn_task() is id? do {
+            out.push((RECORD_TASK_SPAWN, SymId.empty, id, 0u32));
+        }
         for i in 0usize..self.symbol_keys.len() {
             let key = self.symbol_keys.get(i).unwrap();
             let val = self.symbols.get(key).unwrap_or(null);
@@ -285,6 +307,12 @@ impl LanguageItems {
                         record(result.ref.records, result.ref.record_keys, key, rebased);
                     }
                 }
+            } else if kind == RECORD_TASK_SPAWN {
+                if decl.raw_u32().checked_add(decl_base) is raw? do {
+                    if DeclId.new(raw) is rebased? do {
+                        result.register_spawn(rebased);
+                    }
+                }
             } else if protocol_from_code(kind, aux, decl_base) is proto? do {
                 if decl.raw_u32().checked_add(decl_base) is raw? do {
                     if DeclId.new(raw) is rebased? do {
@@ -329,6 +357,14 @@ impl LanguageItems {
 
                 if owner.lexical_parent.is_none() {
                     continue while owner.visibility != .public and input.builtin_root != file.module.*;
+                    if
+                        primary
+                            and owner.item_tag == .fn_def
+                            and owner.visibility == .public
+                            and fc.strings.get(owner.name) == "async_spawn_task"
+                    {
+                        result.register_spawn(id);
+                    }
                     if primary and (owner.item_tag matches .struct_def or .enum_def) {
                         record(result.ref.records, result.ref.record_keys, owner.name, id);
                     } else if
@@ -349,7 +385,10 @@ impl LanguageItems {
                         primary
                             or (trusted(input, file.pkg.*)
                                 and (fc.strings.get(owner.name)
-                                    matches "AsCell"? or "Send"? or "Sync"? or "TuplePatternView"?))
+                                    matches "AsCell"?
+                                    or "Send"?
+                                    or "Sync"?
+                                    or "TuplePatternView"?))
                     {
                         record(result.ref.runtime, result.ref.runtime_keys, owner.name, id);
                         order.push(owner.name);
@@ -553,4 +592,24 @@ test language_items_round_trip_export_and_rebasing {
     let overlay = protocol_overlay<fc.ref>(input);
     std.panic.assert_eq(overlay.lookup(.comptime_trait(DeclId.new(12u32).unwrap())), DeclId.new(13u32));
     std.panic.assert_eq(overlay.lookup(.resource(.copy)), DeclId.new(14u32));
+}
+
+test task_spawn_identity_uses_the_trusted_package_and_relocates {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "pub fn async_spawn_task() -> void {} "
+                "mod shadow { pub fn async_spawn_task() -> void {} }",
+                fc.ref.strings,
+            );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let untrusted = LanguageItems.collect(fc.ref, input);
+    std.panic.assert(untrusted.async_spawn_task().is_none());
+    input.builtin_root = file.module;
+    let items = LanguageItems.collect(fc.ref, input);
+    std.panic.assert_eq(items.async_spawn_task(), input.decl(0usize));
+    let exported = items.export_records();
+    let restored = LanguageItems.from_records(false, exported.as_slice(), .decl_base = 10u32);
+    std.panic.assert_eq(restored.async_spawn_task(), DeclId.new(10u32));
 }

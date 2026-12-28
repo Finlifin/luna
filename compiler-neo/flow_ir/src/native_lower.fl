@@ -17,18 +17,25 @@
       conversions, and BitVec operations.
 -}
 use builtin.math.{bit_and, bit_xor}
-use luna_base.{DeclId, Digest128, Digest256, ExtraSlice, ItemRelSpan, StringPool, SymId, TargetSpec}
-use luna_body_ir.{IntrinsicOperation, LocalIdx, PatId, RawOp, RawPatOp}
-use luna_fcu.{Fcu, FnVerificationSummary}
+use errors.LoweringErr;
 use graph.{FlowGraph, FlowRegionRow}
 use ho_dosl.{StatePartitionPlan, build_state_partition}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use lower_iir.{verify_flow_graph}
-use ops.{FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR, FLOW_RET_ABI_SRET, FlowCmpKind, FlowFloatBinOp, FlowIntBinOp}
+use luna_base.{DeclId, Digest128, Digest256, ExtraSlice, ItemRelSpan, StringPool, SymId, TargetSpec}
+use luna_body_ir.{IntrinsicOperation, LocalIdx, PatId, RawOp, RawPatOp}
+use luna_fcu.{Fcu, FnVerificationSummary}
 use luna_iir.{CodegenDecl, CodegenInfo, EnvAbiKind, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey}
 use luna_pool.{LayoutWorld, PoolLayoutWorld, RawTermTag, SemanticPool, TermId, TypeId, TypeRef}
 use native_rodata.RodataTable;
-use errors.LoweringErr;
+use ops.{
+    FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SCALAR,
+    FLOW_RET_ABI_SRET,
+    FlowCmpKind,
+    FlowFloatBinOp,
+    FlowIntBinOp,
+}
 use std.prelude.*;
 
 fn align_up_8_u32(n: u32) -> u32 {
@@ -55,7 +62,16 @@ where
         let f_end = row.fields.end_usize();
         continue while f_end > all_fields.len();
         let fields = all_fields.slice(f_start, f_end).unwrap();
-        world.register(decl, row.kind, fields, .niche = row.niche, .encoding = row.encoding);
+        world
+            .register(
+                decl,
+                row.kind,
+                fields,
+                .niche = row.niche,
+                .encoding = row.encoding,
+                .minimum_alignment = row.minimum_alignment,
+                .field_alignments = info.field_alignments(row),
+            );
     }
 }
 
@@ -68,11 +84,11 @@ fn layout_type_size_bytes(world: *PoolLayoutWorld, term: TermId) -> u32 {
     layout.size.as(u32)
 }
 
-fn layout_type_align_bytes(world: *PoolLayoutWorld, term: TermId) -> u32 {
+fn layout_tagged_payload_offset(world: *PoolLayoutWorld, term: TermId) -> u32 {
     let layout = world.layout_of(term)! {
         _ => return 8u32,
     }
-    layout.align.max(1u32)
+    layout.tagged_payload_offset().max(1u32)
 }
 
 fn error_row_tag_for(pool: *SemanticPool, row: TermId, err_ty: TermId) -> ?u32 {
@@ -179,8 +195,13 @@ pub fn effective_return_term(pool: *SemanticPool, unit: *IirUnit) -> TermId
 where
     outcomes pool.intern_outcomes(DefaultAllocator.default) and read(unit),
 {
-    let base = unit.return_ty.*.term();
-    let errors = unit.error_row.*.term();
+    effective_return_term_from_parts(pool, unit.return_ty.*.term(), unit.error_row.*.term())
+}
+
+pub fn effective_return_term_from_parts(pool: *SemanticPool, base: TermId, errors: TermId) -> TermId
+where
+    outcomes pool.intern_outcomes(DefaultAllocator.default),
+{
     return base while errors == TermId.val_empty_error_row;
     let n = pool.extra_slice(errors).len_usize();
     var labels = Vec<TermId>.with_capacity(if n > 1usize { n - 1usize } else { 0usize });
@@ -331,7 +352,12 @@ fn closure_capture_offset(world: *PoolLayoutWorld, fc: *Fcu, core: TermId, at: u
 
 -- Homogeneous storage has a stride, not a list of record field offsets.
 -- Use the element layout (including any tail padding) for every dimension.
-fn sequence_stride(world: *PoolLayoutWorld, fc: *Fcu, info: *CodegenInfo, term: TermId) -> !LoweringErr ?u32 {
+fn sequence_stride(
+    world: *PoolLayoutWorld,
+    fc: *Fcu,
+    info: *CodegenInfo,
+    term: TermId,
+) -> !LoweringErr ?u32 {
     let decl? = nominal_decl_for_term(fc, info, term) else { return null; }
     return null while decl.kind != .array and decl.kind != .vector;
     let raw = fc.pool.extra_word(term, 2usize).ok_or(LoweringErr.InvalidLowering)!;
@@ -470,7 +496,8 @@ pub struct EffectSynthContext {
     pub frozen: bool = false,
     pub retry: bool = false,
     pub synth_units: Vec<SyntheticFlowUnit>,
-    pub synth_serial: u32,
+    owner: ?SymId = null,
+    next_helper: u32 = 0u32,
     pub uses_effect_rt: bool,
     pub uses_capturing_rt: bool,
 }
@@ -479,17 +506,27 @@ impl EffectSynthContext {
     pub fn new() -> Self {
         Self {
             synth_units: Vec<SyntheticFlowUnit>.new(),
-            synth_serial: 0u32,
             uses_effect_rt: false,
             uses_capturing_rt: false,
         }
     }
 
-    fn next_serial(*self) -> !LoweringErr u32 {
+    -- A helper is identified by the owning physical unit and its local
+    -- emission order. A splice can rebuild this unit alone, with the same
+    -- symbols and relocations as a complete build. Nested thunks share the
+    -- root counter. Never put a session-local SymId into an object name.
+    fn begin_unit(*self, symbol: SymId) {
+        self.owner.* = symbol;
+        self.next_helper.* = 0u32;
+    }
+
+    fn next_name(*self, fc: *Fcu, role: str) -> !LoweringErr String {
         return error LoweringErr.InvalidLowering while self.frozen.*;
-        let s = self.synth_serial.*;
-        self.synth_serial.* = s + 1u32;
-        s
+        let owner? = self.owner.* else { return error LoweringErr.InvalidLowering; }
+        let name? = fc.strings.get(owner) else { return error LoweringErr.InvalidLowering; }
+        let ordinal = self.next_helper.*;
+        self.next_helper.* = ordinal.checked_add(1u32).ok_or(LoweringErr.InvalidLowering)!;
+        std.fmt.format("flurry_{}_{}_{}", role, ordinal, name)
     }
 }
 
@@ -627,15 +664,11 @@ pure fn map_int_binary_subop(raw_code: u32, is_unsigned: bool) -> ?FlowIntBinOp 
         raw_code == RawOp.int_sub.code().as(u32) => FlowIntBinOp.int_sub,
         raw_code == RawOp.int_mul.code().as(u32) => FlowIntBinOp.int_mul,
         raw_code
-            == RawOp
-                .int_div_trunc
-                .code()
-                .as(u32) => if is_unsigned { FlowIntBinOp.int_udiv } else { FlowIntBinOp.int_sdiv },
+            == RawOp.int_div_trunc.code().as(u32) =>
+            if is_unsigned { FlowIntBinOp.int_udiv } else { FlowIntBinOp.int_sdiv },
         raw_code
-            == RawOp
-                .int_rem_trunc
-                .code()
-                .as(u32) => if is_unsigned { FlowIntBinOp.int_urem } else { FlowIntBinOp.int_srem },
+            == RawOp.int_rem_trunc.code().as(u32) =>
+            if is_unsigned { FlowIntBinOp.int_urem } else { FlowIntBinOp.int_srem },
         else => null,
     }
 }
@@ -649,28 +682,20 @@ pure fn map_scalar_cmp_cc(raw_code: u32, is_unsigned: bool) -> ?FlowCmpKind {
         raw_code == RawOp.int_ne.code().as(u32) => FlowCmpKind.ne,
         raw_code == RawOp.int_lt.code().as(u32)
             or raw_code
-                == RawOp
-                    .scalar_lt
-                    .code()
-                    .as(u32) => if is_unsigned { FlowCmpKind.ult } else { FlowCmpKind.slt },
+                == RawOp.scalar_lt.code().as(u32) =>
+            if is_unsigned { FlowCmpKind.ult } else { FlowCmpKind.slt },
         raw_code == RawOp.int_ge.code().as(u32)
             or raw_code
-                == RawOp
-                    .scalar_ge
-                    .code()
-                    .as(u32) => if is_unsigned { FlowCmpKind.uge } else { FlowCmpKind.sge },
+                == RawOp.scalar_ge.code().as(u32) =>
+            if is_unsigned { FlowCmpKind.uge } else { FlowCmpKind.sge },
         raw_code == RawOp.int_le.code().as(u32)
             or raw_code
-                == RawOp
-                    .scalar_le
-                    .code()
-                    .as(u32) => if is_unsigned { FlowCmpKind.ule } else { FlowCmpKind.sle },
+                == RawOp.scalar_le.code().as(u32) =>
+            if is_unsigned { FlowCmpKind.ule } else { FlowCmpKind.sle },
         raw_code == RawOp.int_gt.code().as(u32)
             or raw_code
-                == RawOp
-                    .scalar_gt
-                    .code()
-                    .as(u32) => if is_unsigned { FlowCmpKind.ugt } else { FlowCmpKind.sgt },
+                == RawOp.scalar_gt.code().as(u32) =>
+            if is_unsigned { FlowCmpKind.ugt } else { FlowCmpKind.sgt },
         else => null,
     }
 }
@@ -778,7 +803,9 @@ impl UnitSymTable {
             capacity *= 2usize;
         }
         var slots = Vec<u32>.with_capacity(capacity);
-        for _ in 0usize..capacity { slots.push(0u32); }
+        for _ in 0usize..capacity {
+            slots.push(0u32);
+        }
         var names = Vec<SymId>.with_capacity(declarations);
         var contexts = Vec<bool>.with_capacity(declarations);
         for _ in 0usize..declarations {
@@ -800,9 +827,14 @@ impl UnitSymTable {
     pub fn register(*self, key: PhysicalCodegenKey, sym: SymId, context: bool) -> bool
     where
         outcomes
-            modify(self) and heap_effect() and kill(self.keys.buffer()) and kill(self.syms.buffer())
-                and kill(self.takes_ctx.buffer()) and kill(self.key_slots.storage_view())
-                and kill(self.decl_syms.storage_view()) and kill(self.decl_takes_ctx.storage_view()),
+            modify(self)
+                and heap_effect()
+                and kill(self.keys.buffer())
+                and kill(self.syms.buffer())
+                and kill(self.takes_ctx.buffer())
+                and kill(self.key_slots.storage_view())
+                and kill(self.decl_syms.storage_view())
+                and kill(self.decl_takes_ctx.storage_view()),
     {
         let d = key.decl.index();
         return false while d >= self.decl_syms.len() or self.key_slots.is_empty();
@@ -1218,6 +1250,7 @@ struct FlowLowerer {
     local_request_root: ?IirInstId = null,
     active_cont_cell: ?FlowValId,
     direct_return: ?FlowValId = null,
+    cleanup_links: Vec<native_lower_calls.CleanupLink> = Vec<native_lower_calls.CleanupLink>.new(),
     unwind_sites: Vec<luna_iir.InstList> = Vec<luna_iir.InstList>.new(),
     arm_out_ptr: ?FlowValId,
     arm_ret_ty: TypeId,
@@ -1735,11 +1768,11 @@ impl FlowLowerer {
         let needs_ctx = unit_takes_exec_ctx(self.fc.*.pool, self.unit.*);
         let specialized = self.bound_call.*.is_some();
         let total_args =
-            (if has_sret { 1usize } else { 0usize })
-                + param_count
-                + env_count
-                + (if specialized { 1usize } else { 0usize })
-                + (if needs_ctx { 1usize } else { 0usize });
+            (if has_sret { 1usize } else { 0usize }) + param_count + env_count + (if specialized {
+                1usize
+            } else {
+                0usize
+            }) + (if needs_ctx { 1usize } else { 0usize });
         var root_args = Vec<FlowValId>.with_capacity(total_args);
         if has_sret {
             let sv = self.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
@@ -1849,6 +1882,9 @@ pub fn lower_codegen_unit(
     .effect_synth: ?*EffectSynthContext = null,
     .bound_call: ?BoundCall = null,
 ) -> !LoweringErr StructuredLowerOutput {
+    if effect_synth is synth? do {
+        synth.begin_unit(sym);
+    }
     var physical = unit.physical_key.*;
     if bound_call is bound? do {
         physical.dispatch_hash = bound.dispatch;
@@ -1958,15 +1994,14 @@ test wave23c_layout_member_term_resolves_product_tuple_elements {
     var strings = StringPool.new();
     let tuple_sym = strings.intern("Tuple").unwrap();
     let tuple_decl = DeclId.new(0u32).unwrap();
-    let list_words =
-        [
-            TermId.ty_unit.raw_u32(),
-            u32.MAX,
-            3u32,
-            TermId.ty_bool.raw_u32(),
-            TermId.ty_u16.raw_u32(),
-            TermId.ty_u64.raw_u32(),
-        ];
+    let list_words = [
+        TermId.ty_unit.raw_u32(),
+        u32.MAX,
+        3u32,
+        TermId.ty_bool.raw_u32(),
+        TermId.ty_u16.raw_u32(),
+        TermId.ty_u64.raw_u32(),
+    ];
     let elem_list = pool.intern(RawTermTag.val_nominal, 0u32, list_words.as_slice());
     let tuple_ty = pool.application(RawTermTag.normal_form_type, tuple_decl, [elem_list].as_slice());
 
@@ -2031,6 +2066,8 @@ test scalar_bitrev_sat_overflow_funnel_and_try_convert_lower_without_imports {
     let owner = fc.decls.add(.name = fn_name, .exported = true);
     let target = fc.decls.add(.name = target_name);
     let pool = fc.ref.pool;
+    let wide = TypeId.from_term(pool, TermId.ty_u128).unwrap();
+    let signed_wide = TypeId.from_term(pool, TermId.ty_i128).unwrap();
     let ty_u64 = TypeId.from_term(pool, TermId.ty_u64).unwrap();
     let ty_i64 = TypeId.from_term(pool, TermId.ty_i64).unwrap();
     let ty_u32 = TypeId.from_term(pool, TermId.ty_u32).unwrap();
@@ -2105,41 +2142,48 @@ test scalar_bitrev_sat_overflow_funnel_and_try_convert_lower_without_imports {
     let c30 = push_test_intrinsic(ir.ref, target, .scalar_maximum, [a_f32, b_f32].as_slice(), ty_f32);
     let c31 = push_test_intrinsic(ir.ref, target, .float_fma, [a_f32, b_f32, b_f32].as_slice(), ty_f32);
     let c32 = push_test_intrinsic(ir.ref, target, .scalar_powi, [b_f32, a_u32].as_slice(), ty_f32);
-    let stmts =
-        [
-            c1,
-            c2,
-            c3,
-            c4,
-            c5,
-            c6,
-            c7,
-            c9,
-            c10,
-            c11,
-            c12,
-            c13,
-            c14,
-            c15,
-            c16,
-            c17,
-            c18,
-            c19,
-            c20,
-            c21,
-            c22,
-            c23,
-            c24,
-            c25,
-            c26,
-            c27,
-            c28,
-            c29,
-            c30,
-            c31,
-            c32,
-            c8,
-        ];
+    let x = ir.append(.lit_u64, 1u64, wide, env, ItemRelSpan.SYNTHETIC);
+    let y = ir.append(.lit_i64, u64.MAX, signed_wide, env, ItemRelSpan.SYNTHETIC);
+    let left = push_test_intrinsic(ir.ref, target, .wrapping_shl, [x, a_u32].as_slice(), wide);
+    let right = push_test_intrinsic(ir.ref, target, .wrapping_shr, [x, a_u32].as_slice(), wide);
+    let signed = push_test_intrinsic(ir.ref, target, .wrapping_shr, [y, a_u32].as_slice(), signed_wide);
+    let stmts = [
+        left,
+        right,
+        signed,
+        c1,
+        c2,
+        c3,
+        c4,
+        c5,
+        c6,
+        c7,
+        c9,
+        c10,
+        c11,
+        c12,
+        c13,
+        c14,
+        c15,
+        c16,
+        c17,
+        c18,
+        c19,
+        c20,
+        c21,
+        c22,
+        c23,
+        c24,
+        c25,
+        c26,
+        c27,
+        c28,
+        c29,
+        c30,
+        c31,
+        c32,
+        c8,
+    ];
     let blk = ir.encode(stmts.as_slice(), [1u32].as_slice());
     ir.root = ir.append(luna_iir.RawIirOp.block, blk, ty_u64, env, ItemRelSpan.SYNTHETIC);
 
@@ -2167,6 +2211,19 @@ test scalar_bitrev_sat_overflow_funnel_and_try_convert_lower_without_imports {
         )
             .unwrap();
     std.panic.assert_eq(out.import_syms.len(), 0usize);
+    -- A 128-bit temporary is a frame address, never a scalar ALU input.
+    var slots = 0usize;
+    for i in 0usize..out.graph.node_count() {
+        let id = FlowNodeId.from_index(i).unwrap();
+        let hot = out.graph.hot_row(id).unwrap();
+        if hot.op == .stack_slot and hot.data == 16u64 {
+            slots += 1usize;
+        }
+        if hot.op == .int_binary {
+            std.panic.assert(not native_lower_wide.wide_integer(hot.result_ty.term()));
+        }
+    }
+    std.panic.assert(slots >= 5usize);
 }
 
 test native_symbols_preserve_bodyless_imports_across_private_name_collisions {

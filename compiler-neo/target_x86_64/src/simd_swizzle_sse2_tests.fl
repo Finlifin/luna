@@ -114,21 +114,27 @@ fn run_x86_64_fn_3ptrs(
 
     -- ELF64 Header at 0x000
     var ehdr = Vec<u8>.new();
-    ehdr.push(0x7Fu8); ehdr.push(0x45u8); ehdr.push(0x4Cu8); ehdr.push(0x46u8);
-    ehdr.push(2u8); ehdr.push(1u8); ehdr.push(1u8); ehdr.push(0u8);
+    ehdr.push(0x7Fu8);
+    ehdr.push(0x45u8);
+    ehdr.push(0x4Cu8);
+    ehdr.push(0x46u8);
+    ehdr.push(2u8);
+    ehdr.push(1u8);
+    ehdr.push(1u8);
+    ehdr.push(0u8);
     for _ in 0usize..8usize {
         ehdr.push(0u8);
     }
-    push_le16(ehdr.ref, 2u16);            -- ET_EXEC
-    push_le16(ehdr.ref, 62u16);           -- EM_X86_64
-    push_le32(ehdr.ref, 1u32);            -- EV_CURRENT
-    push_le64(ehdr.ref, 0x400100u64);     -- e_entry
-    push_le64(ehdr.ref, 64u64);           -- e_phoff
-    push_le64(ehdr.ref, 0u64);            -- e_shoff
-    push_le32(ehdr.ref, 0u32);            -- e_flags
-    push_le16(ehdr.ref, 64u16);           -- e_ehsize
-    push_le16(ehdr.ref, 56u16);           -- e_phentsize
-    push_le16(ehdr.ref, 1u16);            -- e_phnum
+    push_le16(ehdr.ref, 2u16);        -- ET_EXEC
+    push_le16(ehdr.ref, 62u16);       -- EM_X86_64
+    push_le32(ehdr.ref, 1u32);        -- EV_CURRENT
+    push_le64(ehdr.ref, 0x400100u64); -- e_entry
+    push_le64(ehdr.ref, 64u64);       -- e_phoff
+    push_le64(ehdr.ref, 0u64);        -- e_shoff
+    push_le32(ehdr.ref, 0u32);        -- e_flags
+    push_le16(ehdr.ref, 64u16);       -- e_ehsize
+    push_le16(ehdr.ref, 56u16);       -- e_phentsize
+    push_le16(ehdr.ref, 1u16);        -- e_phnum
     push_le16(ehdr.ref, 0u16);
     push_le16(ehdr.ref, 0u16);
     push_le16(ehdr.ref, 0u16);
@@ -138,14 +144,14 @@ fn run_x86_64_fn_3ptrs(
 
     -- ELF64 Program Header at 0x040
     var phdr = Vec<u8>.new();
-    push_le32(phdr.ref, 1u32);                  -- PT_LOAD
-    push_le32(phdr.ref, 7u32);                  -- PF_R | PF_W | PF_X
-    push_le64(phdr.ref, 0u64);                  -- p_offset
-    push_le64(phdr.ref, 0x400000u64);           -- p_vaddr
-    push_le64(phdr.ref, 0x400000u64);           -- p_paddr
-    push_le64(phdr.ref, total_size.as(u64));    -- p_filesz
-    push_le64(phdr.ref, total_size.as(u64));    -- p_memsz
-    push_le64(phdr.ref, 0x1000u64);             -- p_align
+    push_le32(phdr.ref, 1u32);               -- PT_LOAD
+    push_le32(phdr.ref, 7u32);               -- PF_R | PF_W | PF_X
+    push_le64(phdr.ref, 0u64);               -- p_offset
+    push_le64(phdr.ref, 0x400000u64);        -- p_vaddr
+    push_le64(phdr.ref, 0x400000u64);        -- p_paddr
+    push_le64(phdr.ref, total_size.as(u64)); -- p_filesz
+    push_le64(phdr.ref, total_size.as(u64)); -- p_memsz
+    push_le64(phdr.ref, 0x1000u64);          -- p_align
     for i in 0usize..phdr.len() {
         img.set(64usize + i, phdr.get(i).unwrap());
     }
@@ -167,23 +173,42 @@ fn run_x86_64_fn_3ptrs(
     --   xor edi, edi                 ; 31 FF
     --   syscall                      ; 0F 05
     var stub = Vec<u8>.new();
-    stub.push(0x48u8); stub.push(0x83u8); stub.push(0xE4u8); stub.push(0xF0u8);
-    stub.push(0xBFu8); push_le32(stub.ref, 0x0040_2000u32);
-    stub.push(0xBEu8); push_le32(stub.ref, 0x0040_2040u32);
-    stub.push(0xBAu8); push_le32(stub.ref, 0x0040_2080u32);
+    stub.push(0x48u8);
+    stub.push(0x83u8);
+    stub.push(0xE4u8);
+    stub.push(0xF0u8);
+    stub.push(0xBFu8);
+    push_le32(stub.ref, 0x0040_2000u32);
+    stub.push(0xBEu8);
+    push_le32(stub.ref, 0x0040_2040u32);
+    stub.push(0xBAu8);
+    push_le32(stub.ref, 0x0040_2080u32);
     let call_next_vaddr = 0x400100u64 + stub.len().as(u64) + 5u64;
     let rel32 = (0x400200i64 - call_next_vaddr.as(i64)).as(i32)'bitvec.as(u32);
-    stub.push(0xE8u8); push_le32(stub.ref, rel32);
-    stub.push(0x41u8); stub.push(0xB8u8); push_le32(stub.ref, 0x0040_20C0u32);
-    stub.push(0x49u8); stub.push(0x89u8); stub.push(0x00u8);
-    stub.push(0xB8u8); push_le32(stub.ref, 1u32);
-    stub.push(0xBFu8); push_le32(stub.ref, 1u32);
-    stub.push(0xBEu8); push_le32(stub.ref, 0x0040_2080u32);
-    stub.push(0xBAu8); push_le32(stub.ref, 72u32);
-    stub.push(0x0Fu8); stub.push(0x05u8);
-    stub.push(0xB8u8); push_le32(stub.ref, 231u32);
-    stub.push(0x31u8); stub.push(0xFFu8);
-    stub.push(0x0Fu8); stub.push(0x05u8);
+    stub.push(0xE8u8);
+    push_le32(stub.ref, rel32);
+    stub.push(0x41u8);
+    stub.push(0xB8u8);
+    push_le32(stub.ref, 0x0040_20C0u32);
+    stub.push(0x49u8);
+    stub.push(0x89u8);
+    stub.push(0x00u8);
+    stub.push(0xB8u8);
+    push_le32(stub.ref, 1u32);
+    stub.push(0xBFu8);
+    push_le32(stub.ref, 1u32);
+    stub.push(0xBEu8);
+    push_le32(stub.ref, 0x0040_2080u32);
+    stub.push(0xBAu8);
+    push_le32(stub.ref, 72u32);
+    stub.push(0x0Fu8);
+    stub.push(0x05u8);
+    stub.push(0xB8u8);
+    push_le32(stub.ref, 231u32);
+    stub.push(0x31u8);
+    stub.push(0xFFu8);
+    stub.push(0x0Fu8);
+    stub.push(0x05u8);
     for i in 0usize..stub.len() {
         img.set(0x100usize + i, stub.get(i).unwrap());
     }
@@ -218,9 +243,15 @@ fn run_x86_64_fn_3ptrs(
     }
     var rax: u64 = 0u64;
     for i in 0usize..8usize {
-        rax = builtin
-            .math
-            .bit_or(rax, builtin.math.wrapping_shl(out.stdout.get(64usize + i).unwrap().as(u64), (i * 8usize).as(u32)));
+        rax =
+            builtin
+                .math
+                .bit_or(
+                    rax,
+                    builtin
+                        .math
+                        .wrapping_shl(out.stdout.get(64usize + i).unwrap().as(u64), (i * 8usize).as(u32)),
+                );
     }
     (res_buf, rax)
 }
@@ -257,7 +288,10 @@ fn build_swizzle_dyn_flow(lane_bits: u32, elem_bytes: u32, lanes: u32) -> FlowGr
                     purity_bound: PurityTier.p4,
                     owner_node: null,
                     parent: null,
-                    args: g.push_extra_words([arg_tbl.raw_u32(), arg_idx.raw_u32(), arg_out.raw_u32()].as_slice()),
+                    args: g
+                        .push_extra_words(
+                            [arg_tbl.raw_u32(), arg_idx.raw_u32(), arg_out.raw_u32()].as_slice(),
+                        ),
                     results: ExtraSlice.EMPTY,
                     state_in: ExtraSlice.EMPTY,
                     state_out: ExtraSlice.EMPTY,
@@ -378,7 +412,8 @@ fn build_swizzle_dyn_flow(lane_bits: u32, elem_bytes: u32, lanes: u32) -> FlowGr
     rrow.nodes =
         g
             .push_extra_words(
-                [n_tbl.raw_u32(), n_idx.raw_u32(), n_swz.raw_u32(), n_st.raw_u32(), n_zero.raw_u32()].as_slice(),
+                [n_tbl.raw_u32(), n_idx.raw_u32(), n_swz.raw_u32(), n_st.raw_u32(), n_zero.raw_u32()]
+                    .as_slice(),
             );
     rrow.results = g.push_extra_words([v_zero.raw_u32()].as_slice());
     g.try_update_region_row(root_rid, rrow)! {
@@ -390,7 +425,8 @@ fn build_swizzle_dyn_flow(lane_bits: u32, elem_bytes: u32, lanes: u32) -> FlowGr
 fn compile_max_opt_code(g: *FlowGraph, features: IsaFeatureMask) -> Vec<u8> {
     let target = RegTargetConfig.x86_64_sysv();
     var mfunc =
-        lower_flow_to_mach_x86(g, IselConfig { call_conv: CallingConv.sysv64, features: features }).unwrap();
+        lower_flow_to_mach_x86(g, IselConfig { call_conv: CallingConv.sysv64, features: features })
+            .unwrap();
     let _ra = allocate_chordal(mfunc.ref, target).unwrap();
     let _ver = verify_allocation(mfunc.ref, target).unwrap();
     let emit_cfg = EmitMachConfig {
@@ -431,16 +467,59 @@ test snd_nat_01_simd_swizzle_dyn_u8_16_u8_32_and_wide_lanes_tpde_and_max_opt {
     --    Previously `vpshufb` silently wrapped `16..127` mod 16; portable semantics MUST produce `0`!
     let g_u8x16 = build_swizzle_dyn_flow(8u32, 1u32, 16u32);
     let tbl16 = [
-        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
-        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+        0x10u8,
+        0x11u8,
+        0x12u8,
+        0x13u8,
+        0x14u8,
+        0x15u8,
+        0x16u8,
+        0x17u8,
+        0x18u8,
+        0x19u8,
+        0x1Au8,
+        0x1Bu8,
+        0x1Cu8,
+        0x1Du8,
+        0x1Eu8,
+        0x1Fu8,
     ];
-    let idx16 = [
-        0u8, 15u8, 16u8, 17u8, 31u8, 127u8, 128u8, 255u8,
-        7u8, 8u8, 32u8, 63u8, 1u8, 14u8, 100u8, 15u8,
-    ];
+    let idx16 =
+        [
+            0u8,
+            15u8,
+            16u8,
+            17u8,
+            31u8,
+            127u8,
+            128u8,
+            255u8,
+            7u8,
+            8u8,
+            32u8,
+            63u8,
+            1u8,
+            14u8,
+            100u8,
+            15u8,
+        ];
     let exp16 = [
-        0x10u8, 0x1Fu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-        0x17u8, 0x18u8, 0u8, 0u8, 0x11u8, 0x1Eu8, 0u8, 0x1Fu8,
+        0x10u8,
+        0x1Fu8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0x17u8,
+        0x18u8,
+        0u8,
+        0u8,
+        0x11u8,
+        0x1Eu8,
+        0u8,
+        0x1Fu8,
     ];
 
     let tpde_avx_16 = compile_tpde_code(g_u8x16.ref, avx2);
@@ -455,10 +534,38 @@ test snd_nat_01_simd_swizzle_dyn_u8_16_u8_32_and_wide_lanes_tpde_and_max_opt {
         tbl32.push((0xA0usize + i).as(u8));
     }
     let idx32 = [
-        31u8, 16u8, 15u8, 0u8, 32u8, 33u8, 63u8, 127u8,
-        128u8, 255u8, 20u8, 19u8, 17u8, 18u8, 30u8, 29u8,
-        0u8, 1u8, 14u8, 15u8, 16u8, 31u8, 32u8, 48u8,
-        127u8, 200u8, 5u8, 25u8, 10u8, 26u8, 12u8, 31u8,
+        31u8,
+        16u8,
+        15u8,
+        0u8,
+        32u8,
+        33u8,
+        63u8,
+        127u8,
+        128u8,
+        255u8,
+        20u8,
+        19u8,
+        17u8,
+        18u8,
+        30u8,
+        29u8,
+        0u8,
+        1u8,
+        14u8,
+        15u8,
+        16u8,
+        31u8,
+        32u8,
+        48u8,
+        127u8,
+        200u8,
+        5u8,
+        25u8,
+        10u8,
+        26u8,
+        12u8,
+        31u8,
     ];
     var exp32 = Vec<u8>.new();
     for i in 0usize..32usize {
@@ -473,17 +580,41 @@ test snd_nat_01_simd_swizzle_dyn_u8_16_u8_32_and_wide_lanes_tpde_and_max_opt {
     let g_u32x4 = build_swizzle_dyn_flow(32u32, 4u32, 4u32);
     let g_u16x8 = build_swizzle_dyn_flow(16u32, 2u32, 8u32);
     let tbl_w4 = [
-        0x01u8, 0x02u8, 0x03u8, 0x04u8, -- lane 0
-        0x11u8, 0x12u8, 0x13u8, 0x14u8, -- lane 1
-        0x21u8, 0x22u8, 0x23u8, 0x24u8, -- lane 2
-        0x31u8, 0x32u8, 0x33u8, 0x34u8, -- lane 3
+        0x01u8,
+        0x02u8,
+        0x03u8,
+        0x04u8, -- lane 0
+        0x11u8,
+        0x12u8,
+        0x13u8,
+        0x14u8, -- lane 1
+        0x21u8,
+        0x22u8,
+        0x23u8,
+        0x24u8, -- lane 2
+        0x31u8,
+        0x32u8,
+        0x33u8,
+        0x34u8, -- lane 3
     ];
     let idx_w4 = [3u8, 4u8, 1u8, 127u8];
     let exp_w4 = [
-        0x31u8, 0x32u8, 0x33u8, 0x34u8,
-        0u8, 0u8, 0u8, 0u8,
-        0x11u8, 0x12u8, 0x13u8, 0x14u8,
-        0u8, 0u8, 0u8, 0u8,
+        0x31u8,
+        0x32u8,
+        0x33u8,
+        0x34u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0x11u8,
+        0x12u8,
+        0x13u8,
+        0x14u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
     ];
     let idx_u16x8 = [7u8, 8u8, 0u8, 3u8, 127u8, 255u8, 5u8, 2u8];
     var exp_u16x8 = Vec<u8>.new();
@@ -519,68 +650,217 @@ test snd_nat_01_simd_swizzle_dyn_u8_16_u8_32_and_wide_lanes_tpde_and_max_opt {
     let opt_avx_u32x8 = compile_max_opt_code(g_u32x8.ref, avx2);
 
     let g_u64x2 = build_swizzle_dyn_flow(64u32, 8u32, 2u32);
-    let tbl_u64x2 = [
-        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
-        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
-    ];
+    let tbl_u64x2 =
+        [
+            1u8,
+            2u8,
+            3u8,
+            4u8,
+            5u8,
+            6u8,
+            7u8,
+            8u8,
+            9u8,
+            10u8,
+            11u8,
+            12u8,
+            13u8,
+            14u8,
+            15u8,
+            16u8,
+        ];
     let idx_u64x2 = [1u8, 2u8];
-    let exp_u64x2 = [
-        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
-        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    ];
+    let exp_u64x2 =
+        [
+            9u8,
+            10u8,
+            11u8,
+            12u8,
+            13u8,
+            14u8,
+            15u8,
+            16u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+        ];
     let opt_avx_u64x2 = compile_max_opt_code(g_u64x2.ref, avx2);
     let opt_sse2_u64x2 = compile_max_opt_code(g_u64x2.ref, sse2);
 
     if host_is_x86_64_linux() {
-        let (r1, _) = run_x86_64_fn_3ptrs("tpde_avx_16", tpde_avx_16.as_slice(), tbl16.as_slice(), idx16.as_slice(), 16usize);
+        let (r1, _) =
+            run_x86_64_fn_3ptrs(
+                "tpde_avx_16",
+                tpde_avx_16.as_slice(),
+                tbl16.as_slice(),
+                idx16.as_slice(),
+                16usize,
+            );
         assert_bytes_match(r1.as_slice(), exp16.as_slice());
 
-        let (r2, _) = run_x86_64_fn_3ptrs("tpde_base_16", tpde_base_16.as_slice(), tbl16.as_slice(), idx16.as_slice(), 16usize);
+        let (r2, _) =
+            run_x86_64_fn_3ptrs(
+                "tpde_base_16",
+                tpde_base_16.as_slice(),
+                tbl16.as_slice(),
+                idx16.as_slice(),
+                16usize,
+            );
         assert_bytes_match(r2.as_slice(), exp16.as_slice());
 
-        let (r3, _) = run_x86_64_fn_3ptrs("opt_avx_16", opt_avx_16.as_slice(), tbl16.as_slice(), idx16.as_slice(), 16usize);
+        let (r3, _) =
+            run_x86_64_fn_3ptrs(
+                "opt_avx_16",
+                opt_avx_16.as_slice(),
+                tbl16.as_slice(),
+                idx16.as_slice(),
+                16usize,
+            );
         assert_bytes_match(r3.as_slice(), exp16.as_slice());
 
-        let (r4, _) = run_x86_64_fn_3ptrs("opt_sse2_16", opt_sse2_16.as_slice(), tbl16.as_slice(), idx16.as_slice(), 16usize);
+        let (r4, _) =
+            run_x86_64_fn_3ptrs(
+                "opt_sse2_16",
+                opt_sse2_16.as_slice(),
+                tbl16.as_slice(),
+                idx16.as_slice(),
+                16usize,
+            );
         assert_bytes_match(r4.as_slice(), exp16.as_slice());
 
-        let (r5, _) = run_x86_64_fn_3ptrs("tpde_avx_32", tpde_avx_32.as_slice(), tbl32.as_slice(), idx32.as_slice(), 32usize);
+        let (r5, _) =
+            run_x86_64_fn_3ptrs(
+                "tpde_avx_32",
+                tpde_avx_32.as_slice(),
+                tbl32.as_slice(),
+                idx32.as_slice(),
+                32usize,
+            );
         assert_bytes_match(r5.as_slice(), exp32.as_slice());
 
-        let (r6, _) = run_x86_64_fn_3ptrs("tpde_base_32", tpde_base_32.as_slice(), tbl32.as_slice(), idx32.as_slice(), 32usize);
+        let (r6, _) =
+            run_x86_64_fn_3ptrs(
+                "tpde_base_32",
+                tpde_base_32.as_slice(),
+                tbl32.as_slice(),
+                idx32.as_slice(),
+                32usize,
+            );
         assert_bytes_match(r6.as_slice(), exp32.as_slice());
 
-        let (r7, _) = run_x86_64_fn_3ptrs("opt_avx_32", opt_avx_32.as_slice(), tbl32.as_slice(), idx32.as_slice(), 32usize);
+        let (r7, _) =
+            run_x86_64_fn_3ptrs(
+                "opt_avx_32",
+                opt_avx_32.as_slice(),
+                tbl32.as_slice(),
+                idx32.as_slice(),
+                32usize,
+            );
         assert_bytes_match(r7.as_slice(), exp32.as_slice());
 
-        let (r8, _) = run_x86_64_fn_3ptrs("tpde_avx_u32x4", tpde_avx_u32x4.as_slice(), tbl_w4.as_slice(), idx_w4.as_slice(), 16usize);
+        let (r8, _) =
+            run_x86_64_fn_3ptrs(
+                "tpde_avx_u32x4",
+                tpde_avx_u32x4.as_slice(),
+                tbl_w4.as_slice(),
+                idx_w4.as_slice(),
+                16usize,
+            );
         assert_bytes_match(r8.as_slice(), exp_w4.as_slice());
 
-        let (r9, _) = run_x86_64_fn_3ptrs("opt_avx_u32x4", opt_avx_u32x4.as_slice(), tbl_w4.as_slice(), idx_w4.as_slice(), 16usize);
+        let (r9, _) =
+            run_x86_64_fn_3ptrs(
+                "opt_avx_u32x4",
+                opt_avx_u32x4.as_slice(),
+                tbl_w4.as_slice(),
+                idx_w4.as_slice(),
+                16usize,
+            );
         assert_bytes_match(r9.as_slice(), exp_w4.as_slice());
 
-        let (r10, _) = run_x86_64_fn_3ptrs("opt_sse2_u32x4", opt_sse2_u32x4.as_slice(), tbl_w4.as_slice(), idx_w4.as_slice(), 16usize);
+        let (r10, _) =
+            run_x86_64_fn_3ptrs(
+                "opt_sse2_u32x4",
+                opt_sse2_u32x4.as_slice(),
+                tbl_w4.as_slice(),
+                idx_w4.as_slice(),
+                16usize,
+            );
         assert_bytes_match(r10.as_slice(), exp_w4.as_slice());
 
-        let (r11, _) = run_x86_64_fn_3ptrs("tpde_avx_u16x8", tpde_avx_u16x8.as_slice(), tbl_w4.as_slice(), idx_u16x8.as_slice(), 16usize);
+        let (r11, _) =
+            run_x86_64_fn_3ptrs(
+                "tpde_avx_u16x8",
+                tpde_avx_u16x8.as_slice(),
+                tbl_w4.as_slice(),
+                idx_u16x8.as_slice(),
+                16usize,
+            );
         assert_bytes_match(r11.as_slice(), exp_u16x8.as_slice());
 
-        let (r12, _) = run_x86_64_fn_3ptrs("opt_avx_u16x8", opt_avx_u16x8.as_slice(), tbl_w4.as_slice(), idx_u16x8.as_slice(), 16usize);
+        let (r12, _) =
+            run_x86_64_fn_3ptrs(
+                "opt_avx_u16x8",
+                opt_avx_u16x8.as_slice(),
+                tbl_w4.as_slice(),
+                idx_u16x8.as_slice(),
+                16usize,
+            );
         assert_bytes_match(r12.as_slice(), exp_u16x8.as_slice());
 
-        let (r13, _) = run_x86_64_fn_3ptrs("opt_sse2_u16x8", opt_sse2_u16x8.as_slice(), tbl_w4.as_slice(), idx_u16x8.as_slice(), 16usize);
+        let (r13, _) =
+            run_x86_64_fn_3ptrs(
+                "opt_sse2_u16x8",
+                opt_sse2_u16x8.as_slice(),
+                tbl_w4.as_slice(),
+                idx_u16x8.as_slice(),
+                16usize,
+            );
         assert_bytes_match(r13.as_slice(), exp_u16x8.as_slice());
 
-        let (r14, _) = run_x86_64_fn_3ptrs("tpde_avx_u32x8", tpde_avx_u32x8.as_slice(), tbl_u32x8.as_slice(), idx_u32x8.as_slice(), 32usize);
+        let (r14, _) =
+            run_x86_64_fn_3ptrs(
+                "tpde_avx_u32x8",
+                tpde_avx_u32x8.as_slice(),
+                tbl_u32x8.as_slice(),
+                idx_u32x8.as_slice(),
+                32usize,
+            );
         assert_bytes_match(r14.as_slice(), exp_u32x8.as_slice());
 
-        let (r15, _) = run_x86_64_fn_3ptrs("opt_avx_u32x8", opt_avx_u32x8.as_slice(), tbl_u32x8.as_slice(), idx_u32x8.as_slice(), 32usize);
+        let (r15, _) =
+            run_x86_64_fn_3ptrs(
+                "opt_avx_u32x8",
+                opt_avx_u32x8.as_slice(),
+                tbl_u32x8.as_slice(),
+                idx_u32x8.as_slice(),
+                32usize,
+            );
         assert_bytes_match(r15.as_slice(), exp_u32x8.as_slice());
 
-        let (r16, _) = run_x86_64_fn_3ptrs("opt_avx_u64x2", opt_avx_u64x2.as_slice(), tbl_u64x2.as_slice(), idx_u64x2.as_slice(), 16usize);
+        let (r16, _) =
+            run_x86_64_fn_3ptrs(
+                "opt_avx_u64x2",
+                opt_avx_u64x2.as_slice(),
+                tbl_u64x2.as_slice(),
+                idx_u64x2.as_slice(),
+                16usize,
+            );
         assert_bytes_match(r16.as_slice(), exp_u64x2.as_slice());
 
-        let (r17, _) = run_x86_64_fn_3ptrs("opt_sse2_u64x2", opt_sse2_u64x2.as_slice(), tbl_u64x2.as_slice(), idx_u64x2.as_slice(), 16usize);
+        let (r17, _) =
+            run_x86_64_fn_3ptrs(
+                "opt_sse2_u64x2",
+                opt_sse2_u64x2.as_slice(),
+                tbl_u64x2.as_slice(),
+                idx_u64x2.as_slice(),
+                16usize,
+            );
         assert_bytes_match(r17.as_slice(), exp_u64x2.as_slice());
     }
 }
@@ -620,7 +900,8 @@ test nat_6_baseline_sse2_max_opt_128bit_simd_end_to_end {
                     purity_bound: PurityTier.p4,
                     owner_node: null,
                     parent: null,
-                    args: g.push_extra_words([arg_a.raw_u32(), arg_b.raw_u32(), arg_out.raw_u32()].as_slice()),
+                    args: g
+                        .push_extra_words([arg_a.raw_u32(), arg_b.raw_u32(), arg_out.raw_u32()].as_slice()),
                     results: ExtraSlice.EMPTY,
                     state_in: ExtraSlice.EMPTY,
                     state_out: ExtraSlice.EMPTY,
@@ -821,8 +1102,7 @@ test nat_6_baseline_sse2_max_opt_128bit_simd_end_to_end {
                     n_sel.raw_u32(),
                     n_st.raw_u32(),
                     n_msk.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     rrow.results = g.push_extra_words([v_msk.raw_u32()].as_slice());
     g.try_update_region_row(root_rid, rrow)! {
@@ -887,13 +1167,20 @@ test nat_6_baseline_sse2_max_opt_128bit_simd_end_to_end {
         push_le32(exp_out.ref, 5u32);
 
         let (actual_out, rax) =
-            run_x86_64_fn_3ptrs("nat6_sse2", code_sse2.as_slice(), buf_a.as_slice(), buf_b.as_slice(), 16usize);
+            run_x86_64_fn_3ptrs(
+                "nat6_sse2",
+                code_sse2.as_slice(),
+                buf_a.as_slice(),
+                buf_b.as_slice(),
+                16usize,
+            );
         assert_bytes_match(actual_out.as_slice(), exp_out.as_slice());
         std.panic.assert_eq(rax, 0x0F0Fu64);
     }
 
     -- Also verify 256-bit SIMD still cleanly rejects on baseline SSE2 (requires AVX2)
     let g_32b = build_swizzle_dyn_flow(8u32, 1u32, 32u32);
-    let rej = lower_flow_to_mach_x86(g_32b.ref, IselConfig { call_conv: CallingConv.sysv64, features: sse2 });
+    let rej =
+        lower_flow_to_mach_x86(g_32b.ref, IselConfig { call_conv: CallingConv.sysv64, features: sse2 });
     std.panic.assert(rej matches error _);
 }

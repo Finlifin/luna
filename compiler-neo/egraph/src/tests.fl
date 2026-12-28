@@ -5,13 +5,12 @@
     3. `SlottedEGraph` `α`-等价自动合并、冗余槽位剪枝（`x * 0 == 0`）、对称性记录与 `Linear EGraphTx` 回滚；
     4. `egglog` 4 张格表 `:merge`、矛盾检测、半朴素有界饱和与燃料耗尽安全停机；
     5. `Statewalk DP` 微架构最优提取、`CertifiedBound` 硬过滤、非法状态交错/分叉拦截与超宽 Reference Lowering 回退；
-    6. Tier-0 穷举 `bv8` `ProofCert` 证明 Proposal 0008 JSON 单表 `vpmaxub+vpshufb` 规则并捕获错误规则反例；
+    6. Tier-0 位向量规则 AST 全域判定、证书绑定、位宽和反例；
     7. Tier 0/1/2 `RulePool` 证书完整性、DR-0017 特性、WASM 沙箱限额与 Tier-2 白名单门禁；
     8. `EGraphDisplay` / `AeGraphDisplay` / `ProofCertDisplay` 纯 Lisp 平衡括号与转义验证；
     9. 自定义 Arena 分配器（非默认分配器路径）验证。
 -}
-use aegraph.{AeGraph, AeSubOp, small_const_mul_decomp}
-use builtin.math.{bit_and, bit_xor}
+use aegraph.{AeGraph, AeSubOp, IntegerContext, bit_width_of_ty, small_const_mul_decomp, type_all_ones_mask}
 use display.{ProofCertDisplay, dump_aegraph, dump_slotted_egraph}
 use egglog.{BitRangeFact, EgglogRelDb, PatternDomainFact, SaturationBudget, try_run_bounded_saturation}
 use errors.{EGraphErr, RulePkgErr}
@@ -58,7 +57,8 @@ use magic_div.{
     verify_magic_u32_edges,
     verify_magic_u64_edges,
 }
-use proof_cert.{ProofCert, export_rule_smtlib2, verify_bv8_predicate_rule}
+use proof_cert.{export_rule_smtlib2, verify_word_rule}
+use rule_ir.{RuleExpr, RuleFamily, decide_word_rule}
 use rule_loader.{DeclarativeRule, RulePackageDescriptor, RulePool, SandboxRunTelemetry}
 use slotted.{AppliedId, SlottedEGraph, SmallSlotMap}
 use statewalk_dp.{
@@ -71,8 +71,6 @@ use statewalk_dp.{
 use std.mem.{AllocErr, ArenaAllocator}
 use std.prelude.*;
 use superopt_rules.{
-    PHASE1_RULE_BMI1_BLSR,
-    PHASE1_RULE_JSON_STOP_LUT,
     build_phase1_certified_rule_pool,
     phase1_rule_label,
 }
@@ -251,7 +249,7 @@ test slotted_egraph_alpha_equivalence_redundant_pruning_and_tx_rollback {
 
     -- 2. 无捕获替换（闭合常量替换移除 target_slot，绝不误捕获 $s0！）
     let pair_app = AppliedId { class_id: e_a.class_id, slots: SmallSlotMap.from_pair(3u8, 7u8) }
-    let subst_closed = SlottedEGraph.substitute_slot(pair_app, 3u8, c1);
+    let subst_closed = ok_eg(eg.try_substitute_slot(pair_app, 3u16, c1));
     std.panic.assert_eq(subst_closed.slots.len, 1u8);
     std.panic.assert_eq(subst_closed.slots.get(0usize).unwrap(), 7u8);
 
@@ -630,49 +628,12 @@ test statewalk_dp_extraction_interleaving_rejection_and_certified_bound {
     std.panic.assert(wide_plan.used_reference_fallback);
 }
 
-test proof_cert_tier0_json_byte_rule_and_rule_pool_gates {
-    -- 验证 Proposal 0008 JSON 字符串停止集单表规则：
-    --   P(x) = (x < 32) or (x == 34) or (x == 92)
-    --   rhs: y = max(x, 31); z = if y >= 128 { 0 } else { T[y & 15] }; hit = (y == z)
-    var tbl = Array<u8, 16usize>.from_repeat(0u8);
-    for i in 0usize..16usize {
-        tbl[i].* = bit_xor(i, 1usize).as(u8);
-    }
-    tbl[15usize].* = 31u8; -- 31 & 15 == 15 (覆盖全部控制字节 < 32)
-    tbl[2usize].* = 34u8;  -- 34 & 15 == 2  ('"')
-    tbl[12usize].* = 92u8; -- 92 & 15 == 12 ('\\')
-
+test proof_cert_tier0_rule_binding_and_package_gates {
     var strings = StringPool.new();
-    let rname = strings.intern("json_stop_vpmaxub_vpshufb").unwrap();
-    let cert =
-        verify_bv8_predicate_rule(
-            rname,
-            Digest256.ZERO,
-            avx2_features(),
-            true,
-            |_x: u8| true,
-            |x: u8| x < 32u8 or x == 34u8 or x == 92u8,
-            |x: u8| {
-                let y = if x > 31u8 { x } else { 31u8 }
-                let z = if y >= 128u8 { 0u8 } else { tbl[bit_and(y, 15u8).as(usize)].* }
-                y == z
-            },
-        )
-            .unwrap();
+    let rname = strings.intern("pow2_rem_mask").unwrap();
+    let body = RuleFamily.pow2_rem_mask.body(rname, -2i16);
+    let cert = verify_word_rule(body, avx2_features(), .max_bits = 16u16).unwrap();
     cert.verify_integrity().unwrap();
-
-    -- 篡改规则必被 Tier-0 穷举验真捕获精确反例 witness = 34 (引号漏检!)
-    let bad_cert =
-        verify_bv8_predicate_rule(
-            rname,
-            Digest256.ZERO,
-            avx2_features(),
-            true,
-            |_x: u8| true,
-            |x: u8| x < 32u8 or x == 34u8 or x == 92u8,
-            |x: u8| x < 32u8 or x == 92u8,
-        );
-    std.panic.assert(bad_cert.contains_err(RulePkgErr.CounterexampleFound { witness: 34u64 }));
 
     -- 导出 QF_BV SMT-LIB2 验证条件
     let smt =
@@ -695,26 +656,24 @@ test proof_cert_tier0_json_byte_rule_and_rule_pool_gates {
     var pool_avx2 = RulePool.new(avx2_features(), .tier2_authorized = false, .require_constant_time = true);
 
     -- 1. 无 ProofCert 规则必拒
-    let uncertified = DeclarativeRule {
-        rule_name: rname,
-        match_op: .int_mul,
-        replace_op: .bit_shl,
-        imm_mask: 2u64,
-        cost_delta: -2i16,
-        cert: null,
-    }
+    let uncertified = DeclarativeRule { body: body }
     std.panic.assert(pool_avx2.admit_rule(uncertified).contains_err(RulePkgErr.MissingProofCert));
-
-    -- 2. 已认证 AVX2 + constant-time 规则准入成功
-    let ok_rule = DeclarativeRule {
-        rule_name: rname,
-        match_op: .int_mul,
-        replace_op: .bit_shl,
-        imm_mask: 2u64,
-        cost_delta: -2i16,
-        cert: cert,
-    }
-    pool_avx2.admit_rule(ok_rule).unwrap();
+    var copied = DeclarativeRule { body: body, cert: cert }
+    copied.body.cost_delta = -3i16;
+    std.panic.assert(pool_avx2.admit_rule(copied).contains_err(RulePkgErr.InvalidProofCert));
+    copied.body = RuleFamily.redundant_mask.body(rname, -2i16);
+    std.panic.assert(pool_avx2.admit_rule(copied).contains_err(RulePkgErr.InvalidProofCert));
+    var edited = cert;
+    edited.verified_bitwidth_max = 64u16;
+    std
+        .panic
+        .assert(
+            pool_avx2
+                .admit_rule(DeclarativeRule { body: body, cert: edited })
+                .contains_err(RulePkgErr.InvalidProofCert),
+        );
+    pool_avx2.admit_rule(DeclarativeRule { body: body, cert: cert }).unwrap();
+    std.panic.assert(not pool_avx2.allows_rewrite(.pow2_rem_mask, 16u32));
 
     -- 3. 未授权 Tier-2 包必拒
     let t2_desc = RulePackageDescriptor {
@@ -752,6 +711,80 @@ test proof_cert_tier0_json_byte_rule_and_rule_pool_gates {
     std
         .panic
         .assert(pool_avx2.load_package(t1_desc, over_fuel).contains_err(RulePkgErr.SandboxFuelExceeded));
+    std
+        .panic
+        .assert(pool_avx2.load_package(t1_desc, null).contains_err(RulePkgErr.MissingSandboxTelemetry));
+    var sample = SandboxRunTelemetry {
+        fuel_used: 1000u64,
+        peak_linear_mem_bytes: 65537u32,
+        elapsed_ms: 500u32,
+    }
+    std
+        .panic
+        .assert(pool_avx2.load_package(t1_desc, sample).contains_err(RulePkgErr.SandboxMemoryExceeded));
+    sample.peak_linear_mem_bytes = 65536u32;
+    sample.elapsed_ms = 501u32;
+    std.panic.assert(pool_avx2.load_package(t1_desc, sample).contains_err(RulePkgErr.SolverTimeout));
+    sample.elapsed_ms = 500u32;
+    var no_timeout = t1_desc;
+    no_timeout.limits.wall_timeout_ms = 0u32;
+    std
+        .panic
+        .assert(pool_avx2.load_package(no_timeout, sample).contains_err(RulePkgErr.InvalidSandboxLimits));
+    var oversized = t1_desc;
+    oversized.limits.fuel_budget = u64.MAX;
+    var excess = sample;
+    excess.fuel_used = SandboxLimits.standard().fuel_budget + 1u64;
+    std
+        .panic
+        .assert(pool_avx2.load_package(oversized, excess).contains_err(RulePkgErr.SandboxFuelExceeded));
+    std.panic.assert_eq(pool_avx2.package_count(), 0usize);
+    pool_avx2.load_package(t1_desc, sample).unwrap();
+    std.panic.assert_eq(pool_avx2.package_count(), 1usize);
+    std.panic.assert(pool_avx2.allows_rewrite(.pow2_rem_mask, 16u32));
+    std.panic.assert(not pool_avx2.allows_rewrite(.pow2_rem_mask, 17u32));
+    std.panic.assert(not pool_avx2.allows_rewrite(.pow2_rem_mask, 0u32));
+    var sem = SemanticPool.new();
+    let mask = pool_avx2.activation_mask();
+    for term in [TermId.ty_u16, TermId.ty_u32] {
+        let ty = TypeId.from_term(sem.ref, term).unwrap();
+        let enabled = term == TermId.ty_u16;
+        var ae = AeGraph.new(.active_features = avx2_features(), .rule_mask = mask);
+        ae.try_push_scope().unwrap();
+        let x = ok_eg(ae.try_add_param(ty, 1u64));
+        let d = ok_eg(ae.try_add_const(ty, 4u64));
+        let rem = ok_eg(ae.try_add_binary(.int_binary, .int_urem, ty, x, d));
+        std.panic.assert_eq(ae.row(ae.best_of(rem).unwrap()).unwrap().sub_op == .bit_and, enabled);
+        var eg = SlottedEGraph.new();
+        var db = EgglogRelDb.new();
+        let y = ok_eg(eg.try_add_slot_var(ty, 1u8));
+        let divisor = ok_eg(eg.try_add_const(ty, 4u64));
+        let _ =
+            ok_eg(
+                eg
+                    .try_add_node(
+                        .int_binary,
+                        .int_urem,
+                        ty,
+                        y,
+                        divisor,
+                        null,
+                        0u64,
+                        0u32,
+                        .p5,
+                        false,
+                        false,
+                        Digest128.ZERO,
+                    ),
+            );
+        var budget = SaturationBudget.DEFAULT;
+        budget.active_features = avx2_features();
+        budget.rule_mask = mask;
+        let report = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, budget));
+        std.panic.assert_eq(report.pool_rules_fired != 0u32, enabled);
+    }
+    let mismatch = mask.for_target(IsaFeatureMask.AARCH64_BASELINE);
+    std.panic.assert(not mismatch.allows(.pow2_rem_mask, 16u32));
 }
 
 test custom_arena_allocator_path {
@@ -803,7 +836,14 @@ test phase1_bmi_bitvec_and_pow2_superopt_rewrites {
     bmi1_mask.bmi1 = true;
 
     -- 1. -O1 AeGraph (启用 BMI1): pow2 mul/udiv/urem, BMI1 blsr/andn/bextr, 64-bit rotl
-    var ae = AeGraph.new(.max_nodes = 256u32, .active_features = bmi1_mask);
+    let certified = build_phase1_certified_rule_pool(bmi1_mask).unwrap();
+    var ae =
+        AeGraph
+            .new(
+                .max_nodes = 256u32,
+                .active_features = bmi1_mask,
+                .rule_mask = certified.activation_mask(),
+            );
     ae.try_push_scope().unwrap();
     let x = ok_eg(ae.try_add_param(u64_ty, 1u64));
     let y = ok_eg(ae.try_add_param(u64_ty, 2u64));
@@ -971,10 +1011,15 @@ test phase1_bmi_bitvec_and_pow2_superopt_rewrites {
         );
 
     var db = EgglogRelDb.new();
-    let _rep = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
+    var budget = SaturationBudget.DEFAULT;
+    budget.active_features = bmi1_mask;
+    budget.rule_mask = certified.activation_mask();
+    let _rep = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, budget));
     std.panic.assert_eq(eg.find(m_outer.class_id).raw_u32(), eg.find(m_inner.class_id).raw_u32());
 
-    let plan = ok_eg(try_extract_statewalk_dp(eg.ref, e_rem.class_id, StatewalkExtractorConfig.DEFAULT));
+    let roots = [e_rem.class_id, wrap32.class_id];
+    let plan =
+        ok_eg(try_extract_statewalk_dp_multi(eg.ref, roots.as_slice(), StatewalkExtractorConfig.DEFAULT));
     let best_rem = plan.chosen_nodes.get(eg.find(e_rem.class_id).index()).unwrap().unwrap();
     std.panic.assert_eq(eg.node_row(best_rem).unwrap().sub_op.code(), AeSubOp.bit_and.code());
     let best_wrap = plan.chosen_nodes.get(eg.find(wrap32.class_id).index()).unwrap().unwrap();
@@ -982,29 +1027,24 @@ test phase1_bmi_bitvec_and_pow2_superopt_rewrites {
 }
 
 test phase1_tier0_certified_rule_pool_and_feature_gating {
-    -- Baseline x86_64 仅准入 4 条不依赖 AVX2/BMI1 的基线认证规则
     let base_pool = build_phase1_certified_rule_pool(IsaFeatureMask.X86_64_BASELINE).unwrap();
-    std.panic.assert_eq(base_pool.rule_count(), 4usize);
     std.panic.assert_eq(base_pool.package_count(), 1usize);
-
-    -- 完整 AVX2 + BMI1 目标准入全部 8 条现场 256 态穷举验证通过的 Tier-0 ProofCert 规则
+    std.panic.assert(base_pool.allows_rewrite(.pow2_rem_mask, 128u32));
+    std.panic.assert(base_pool.allows_rewrite(.redundant_mask, 128u32));
+    std.panic.assert(not base_pool.allows_rewrite(.blsr, 32u32));
     var native_mask = avx2_features();
     native_mask.bmi1 = true;
     let full_pool = build_phase1_certified_rule_pool(native_mask, .require_constant_time = true).unwrap();
-    std.panic.assert_eq(full_pool.rule_count(), 8usize);
     std.panic.assert_eq(full_pool.package_count(), 1usize);
-    std
-        .panic
-        .assert(
-            phase1_rule_label(SymId.new(PHASE1_RULE_JSON_STOP_LUT).unwrap()).unwrap()
-                == "json_stop_vpmaxub_vpshufb",
-        );
-    std
-        .panic
-        .assert(
-            phase1_rule_label(SymId.new(PHASE1_RULE_BMI1_BLSR).unwrap()).unwrap()
-                == "bmi1_blsr_power_of_two_or_zero",
-        );
+    std.panic.assert(full_pool.allows_rewrite(.blsr, 64u32));
+    std.panic.assert(full_pool.allows_rewrite(.andn, 64u32));
+    std.panic.assert(full_pool.allows_rewrite(.bextr, 64u32));
+    std.panic.assert(not full_pool.allows_rewrite(.madd, 64u32));
+    for i in 0usize..full_pool.rule_count() {
+        let rule = full_pool.rule_at(i).unwrap();
+        std.panic.assert(phase1_rule_label(rule.body.rule_name).is_some());
+        std.panic.assert(full_pool.allows_rewrite(rule.body.family().unwrap(), 128u32));
+    }
 }
 
 test flow_bridge_inplace_aegraph_and_statewalk_writeback {
@@ -1316,8 +1356,7 @@ test flow_bridge_inplace_aegraph_and_statewalk_writeback {
                     n_sub1.raw_u32(),
                     n_blsr.raw_u32(),
                     n_trap.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     r1_row.results = g1.push_extra_words([v_id.raw_u32()].as_slice());
     g1.try_update_region_row(r1, r1_row) match {
@@ -1540,8 +1579,7 @@ test flow_bridge_inplace_aegraph_and_statewalk_writeback {
                     n_srem64.raw_u32(),
                     n_m1.raw_u32(),
                     n_m2.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     r2_row.results = g2.push_extra_words([v_m2.raw_u32()].as_slice());
     g2.try_update_region_row(r2, r2_row) match {
@@ -1578,26 +1616,25 @@ test wave3_granlund_montgomery_magic_u32_and_u64_exactness {
     std.panic.assert(compute_magic_u64(1024u64).is_none());
 
     -- Phase-1 全部工作负载除数（含 Adler-32 65521、UTF-8/JSON/Hash/Decimal 常量）精确验真
-    let ds32 =
-        [
-            3u32,
-            5u32,
-            7u32,
-            9u32,
-            10u32,
-            15u32,
-            17u32,
-            31u32,
-            95u32,
-            97u32,
-            250u32,
-            1009u32,
-            1021u32,
-            10000u32,
-            65521u32,
-            0x8000_0001u32,
-            u32.MAX,
-        ];
+    let ds32 = [
+        3u32,
+        5u32,
+        7u32,
+        9u32,
+        10u32,
+        15u32,
+        17u32,
+        31u32,
+        95u32,
+        97u32,
+        250u32,
+        1009u32,
+        1021u32,
+        10000u32,
+        65521u32,
+        0x8000_0001u32,
+        u32.MAX,
+    ];
     for i in 0usize..ds32.len() {
         let d = ds32[i].*;
         let cfg = compute_magic_u32(d).unwrap();
@@ -1969,28 +2006,27 @@ test wave4_signed_magic_i32_and_i64_exactness {
     std.panic.assert(compute_magic_i64(-1i64).is_none());
     std.panic.assert(compute_magic_i64(i64.MIN).is_none());
 
-    let ds32 =
-        [
-            2i32,
-            3i32,
-            5i32,
-            7i32,
-            9i32,
-            10i32,
-            95i32,
-            97i32,
-            250i32,
-            1009i32,
-            1021i32,
-            10000i32,
-            65521i32,
-            1000003i32,
-            i32.MAX,
-            -3i32,
-            -7i32,
-            -97i32,
-            -1000003i32,
-        ];
+    let ds32 = [
+        2i32,
+        3i32,
+        5i32,
+        7i32,
+        9i32,
+        10i32,
+        95i32,
+        97i32,
+        250i32,
+        1009i32,
+        1021i32,
+        10000i32,
+        65521i32,
+        1000003i32,
+        i32.MAX,
+        -3i32,
+        -7i32,
+        -97i32,
+        -1000003i32,
+    ];
     for i in 0usize..ds32.len() {
         let d = ds32[i].*;
         let cfg = compute_magic_i32(d).unwrap();
@@ -2469,8 +2505,7 @@ test wave4_flow_bridge_compound_writeback_magic_div_and_small_mul {
                     n_sdiv_97.raw_u32(),
                     n_sdiv_neg1.raw_u32(),
                     n_sdiv_zero.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     rr.results = g.push_extra_words([FlowValId.out_at(n_sdiv_97.raw_u32()).unwrap().raw_u32()].as_slice());
     g.try_update_region_row(r, rr) match {
@@ -2659,8 +2694,7 @@ test wave4_flow_bridge_ancestor_const_dominance_post_owner_guard {
                             [
                                 FlowValId.out_at(n_body_srem3.raw_u32()).unwrap(),
                                 FlowValId.out_at(c7_body.raw_u32()).unwrap(),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                             Slice<StateChainId>.empty(),
                             [i32_ty].as_slice(),
                             Slice<StateChainId>.empty(),
@@ -2749,8 +2783,7 @@ test wave4_flow_bridge_ancestor_const_dominance_post_owner_guard {
                             [
                                 FlowValId.out_at(theta_nid.raw_u32()).unwrap(),
                                 FlowValId.out_at(c97_after.raw_u32()).unwrap(),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                             Slice<StateChainId>.empty(),
                             [i32_ty].as_slice(),
                             Slice<StateChainId>.empty(),
@@ -2946,7 +2979,7 @@ test wave5_egglog_magic_div_movsxd_sext_and_redundant_ext_elision {
                 RuntimeEnvId.empty,
             );
 
-    -- 1. 已符号扩展值 x_sext = xs >>s 32，再做 x_sext % 3 -> 必跳过冗余 (x << 32) >>s 32，直接复用 x_sext 作 int_sub 左操作数！
+    -- 1. 已符号扩展值 x_sext = mulhi_s32(xs, 32)，再做 x_sext % 3 -> 必跳过冗余 (x << 32) >>s 32，直接复用 x_sext 作 int_sub 左操作数！
     let n_x_sext =
         g
             .append_node(
@@ -2961,7 +2994,8 @@ test wave5_egglog_magic_div_movsxd_sext_and_redundant_ext_elision {
                             Slice<StateChainId>.empty(),
                             [i32_ty].as_slice(),
                             Slice<StateChainId>.empty(),
-                            [8u32, OverflowMode.wrapping.code()].as_slice(),
+                            [luna_flow_ir.FlowIntBinOp.int_mulhi_s32.code(), OverflowMode.wrapping.code()]
+                                .as_slice(),
                         ),
                 },
                 FlowNodeColdRow {
@@ -2985,8 +3019,7 @@ test wave5_egglog_magic_div_movsxd_sext_and_redundant_ext_elision {
                             [
                                 FlowValId.out_at(n_x_sext.raw_u32()).unwrap(),
                                 FlowValId.out_at(c3.raw_u32()).unwrap(),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                             Slice<StateChainId>.empty(),
                             [i32_ty].as_slice(),
                             Slice<StateChainId>.empty(),
@@ -3068,8 +3101,7 @@ test wave5_egglog_magic_div_movsxd_sext_and_redundant_ext_elision {
                             [
                                 FlowValId.out_at(n_x_zext.raw_u32()).unwrap(),
                                 FlowValId.out_at(c97u.raw_u32()).unwrap(),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                             Slice<StateChainId>.empty(),
                             [u32_ty].as_slice(),
                             Slice<StateChainId>.empty(),
@@ -3100,8 +3132,7 @@ test wave5_egglog_magic_div_movsxd_sext_and_redundant_ext_elision {
                     n_srem_1m3.raw_u32(),
                     n_x_zext.raw_u32(),
                     n_urem_zext.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     rr.results =
         g.push_extra_words([FlowValId.out_at(n_urem_zext.raw_u32()).unwrap().raw_u32()].as_slice());
@@ -3303,8 +3334,7 @@ test const_reassoc_and_shared_sext_magic_srem {
                             [
                                 FlowValId.out_at(n_add1.raw_u32()).unwrap(),
                                 FlowValId.out_at(n_c17.raw_u32()).unwrap(),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                             Slice<StateChainId>.empty(),
                             [i32_ty].as_slice(),
                             Slice<StateChainId>.empty(),
@@ -3327,8 +3357,7 @@ test const_reassoc_and_shared_sext_magic_srem {
                             [
                                 FlowValId.out_at(n_add2.raw_u32()).unwrap(),
                                 FlowValId.out_at(n_c95.raw_u32()).unwrap(),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                             Slice<StateChainId>.empty(),
                             [i32_ty].as_slice(),
                             Slice<StateChainId>.empty(),
@@ -3349,8 +3378,7 @@ test const_reassoc_and_shared_sext_magic_srem {
                     n_add1.raw_u32(),
                     n_add2.raw_u32(),
                     n_srem95.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     rr.results = g.push_extra_words([FlowValId.out_at(n_srem95.raw_u32()).unwrap().raw_u32()].as_slice());
     g.try_update_region_row(r, rr) match {
@@ -3597,8 +3625,7 @@ fn build_cross_region_gvn_graph(
                 [
                     FlowValId.out_at(n_then_add.raw_u32()).unwrap().raw_u32(),
                     FlowValId.out_at(n_then_xor.raw_u32()).unwrap().raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     must_update_region(g.ref, r_then, rt_row);
 
@@ -3732,8 +3759,7 @@ test cross_candidate_mat_memo_div_rem_sharing {
                 [
                     FlowValId.out_at(n_div.raw_u32()).unwrap().raw_u32(),
                     FlowValId.out_at(n_rem.raw_u32()).unwrap().raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     must_update_region(g.ref, r, rr);
 
@@ -4232,8 +4258,7 @@ fn build_extended_ops_graph(pool: *SemanticPool) -> ExtOpsFixture {
                             [
                                 FlowValId.out_at(n_fadd1.raw_u32()).unwrap(),
                                 FlowValId.out_at(n_fadd1.raw_u32()).unwrap(),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                             Slice<StateChainId>.empty(),
                             [bool_ty].as_slice(),
                             Slice<StateChainId>.empty(),
@@ -4270,8 +4295,7 @@ fn build_extended_ops_graph(pool: *SemanticPool) -> ExtOpsFixture {
                     n_fadd_swapped.raw_u32(),
                     n_fsub_self.raw_u32(),
                     n_fcmp_refl.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     rr.results =
         g.push_extra_words([FlowValId.out_at(n_sel_const.raw_u32()).unwrap().raw_u32()].as_slice());
@@ -4886,8 +4910,7 @@ test effectful_load_cse_store_forwarding_and_clobber_soundness {
                     n_st_w16.raw_u32(),
                     n_ld_w16_1.raw_u32(),
                     n_ld_w16_2.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     rr.results = g.push_extra_words([FlowValId.out_at(n_sum42.raw_u32()).unwrap().raw_u32()].as_slice());
     must_update_region(g.ref, r, rr);
@@ -5651,80 +5674,283 @@ test statewalk_disjoint_field_and_stack_slot_stores_preserve_load_cse {
             );
     g.root_region = r;
 
-    let c99 = g.append_node(FlowNodeHotRow {
-        op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: r, result_ty: i64_ty, data: 99u64,
-    }, cold, RuntimeEnvId.empty);
+    let c99 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r,
+                    result_ty: i64_ty,
+                    data: 99u64,
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
     let c99_v = FlowValId.out_at(c99.raw_u32()).unwrap();
 
     -- 1. Same base pointer `p_struct`, same shared `root_io` chain:
     --    load `[p_struct + 0, 8]` -> store `[p_struct + 8, 8]` (disjoint!) -> load `[p_struct + 0, 8]` (MUST CSE!)
     --    then store `[p_struct + 4, 8]` (overlaps `[0..8)`!) -> load `[p_struct + 0, 8]` (MUST NOT CSE!).
-    let ld_f0 = g.append_node(FlowNodeHotRow {
-        op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
-        data: g.encode_packet([p_struct].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [0u32, 8u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
-    let st_f8 = g.append_node(FlowNodeHotRow {
-        op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: unit_ty,
-        data: g.encode_packet([p_struct, c99_v].as_slice(), [ch].as_slice(), Slice<TypeId>.empty(), [ch].as_slice(), [8u32, 8u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
-    let ld_f0_again = g.append_node(FlowNodeHotRow {
-        op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
-        data: g.encode_packet([p_struct].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [0u32, 8u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
-    let st_overlap = g.append_node(FlowNodeHotRow {
-        op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: unit_ty,
-        data: g.encode_packet([p_struct, c99_v].as_slice(), [ch].as_slice(), Slice<TypeId>.empty(), [ch].as_slice(), [4u32, 8u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
-    let ld_f0_clobbered = g.append_node(FlowNodeHotRow {
-        op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
-        data: g.encode_packet([p_struct].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [0u32, 8u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
+    let ld_f0 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_load,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r,
+                    result_ty: i64_ty,
+                    data: g
+                        .encode_packet(
+                            [p_struct].as_slice(),
+                            [ch].as_slice(),
+                            [i64_ty].as_slice(),
+                            [ch].as_slice(),
+                            [0u32, 8u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
+    let st_f8 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_store,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r,
+                    result_ty: unit_ty,
+                    data: g
+                        .encode_packet(
+                            [p_struct, c99_v].as_slice(),
+                            [ch].as_slice(),
+                            Slice<TypeId>.empty(),
+                            [ch].as_slice(),
+                            [8u32, 8u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
+    let ld_f0_again =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_load,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r,
+                    result_ty: i64_ty,
+                    data: g
+                        .encode_packet(
+                            [p_struct].as_slice(),
+                            [ch].as_slice(),
+                            [i64_ty].as_slice(),
+                            [ch].as_slice(),
+                            [0u32, 8u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
+    let st_overlap =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_store,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r,
+                    result_ty: unit_ty,
+                    data: g
+                        .encode_packet(
+                            [p_struct, c99_v].as_slice(),
+                            [ch].as_slice(),
+                            Slice<TypeId>.empty(),
+                            [ch].as_slice(),
+                            [4u32, 8u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
+    let ld_f0_clobbered =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_load,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r,
+                    result_ty: i64_ty,
+                    data: g
+                        .encode_packet(
+                            [p_struct].as_slice(),
+                            [ch].as_slice(),
+                            [i64_ty].as_slice(),
+                            [ch].as_slice(),
+                            [0u32, 8u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
 
     -- 2. Distinct local `stack_slot` allocations on the same shared `root_io` chain:
     --    load `slot_a` -> store `slot_b` -> load `slot_a` (MUST CSE!).
-    let slot_a = g.append_node(FlowNodeHotRow {
-        op: .stack_slot, flags: FlowNodeFlags.PURE_INLINE, region: r, result_ty: ptr_ty, data: 8u64,
-    }, cold, RuntimeEnvId.empty);
-    let slot_b = g.append_node(FlowNodeHotRow {
-        op: .stack_slot, flags: FlowNodeFlags.PURE_INLINE, region: r, result_ty: ptr_ty, data: 8u64,
-    }, cold, RuntimeEnvId.empty);
+    let slot_a =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .stack_slot,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r,
+                    result_ty: ptr_ty,
+                    data: 8u64,
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
+    let slot_b =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .stack_slot,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r,
+                    result_ty: ptr_ty,
+                    data: 8u64,
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
     let sa_v = FlowValId.out_at(slot_a.raw_u32()).unwrap();
     let sb_v = FlowValId.out_at(slot_b.raw_u32()).unwrap();
-    let ld_sa1 = g.append_node(FlowNodeHotRow {
-        op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
-        data: g.encode_packet([sa_v].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [0u32, 8u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
-    let st_sb = g.append_node(FlowNodeHotRow {
-        op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: unit_ty,
-        data: g.encode_packet([sb_v, c99_v].as_slice(), [ch].as_slice(), Slice<TypeId>.empty(), [ch].as_slice(), [0u32, 8u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
-    let ld_sa2 = g.append_node(FlowNodeHotRow {
-        op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
-        data: g.encode_packet([sa_v].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [0u32, 8u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
+    let ld_sa1 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_load,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r,
+                    result_ty: i64_ty,
+                    data: g
+                        .encode_packet(
+                            [sa_v].as_slice(),
+                            [ch].as_slice(),
+                            [i64_ty].as_slice(),
+                            [ch].as_slice(),
+                            [0u32, 8u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
+    let st_sb =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_store,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r,
+                    result_ty: unit_ty,
+                    data: g
+                        .encode_packet(
+                            [sb_v, c99_v].as_slice(),
+                            [ch].as_slice(),
+                            Slice<TypeId>.empty(),
+                            [ch].as_slice(),
+                            [0u32, 8u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
+    let ld_sa2 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_load,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r,
+                    result_ty: i64_ty,
+                    data: g
+                        .encode_packet(
+                            [sa_v].as_slice(),
+                            [ch].as_slice(),
+                            [i64_ty].as_slice(),
+                            [ch].as_slice(),
+                            [0u32, 8u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
 
-    let sum1 = g.append_node(FlowNodeHotRow {
-        op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: r, result_ty: i64_ty,
-        data: g.encode_packet(
-            [FlowValId.out_at(ld_f0_again.raw_u32()).unwrap(), FlowValId.out_at(ld_f0_clobbered.raw_u32()).unwrap()].as_slice(),
-            Slice<StateChainId>.empty(), [i64_ty].as_slice(), Slice<StateChainId>.empty(), [0u32].as_slice(),
-        ),
-    }, cold, RuntimeEnvId.empty);
-    let sum2 = g.append_node(FlowNodeHotRow {
-        op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: r, result_ty: i64_ty,
-        data: g.encode_packet(
-            [FlowValId.out_at(sum1.raw_u32()).unwrap(), FlowValId.out_at(ld_sa2.raw_u32()).unwrap()].as_slice(),
-            Slice<StateChainId>.empty(), [i64_ty].as_slice(), Slice<StateChainId>.empty(), [0u32].as_slice(),
-        ),
-    }, cold, RuntimeEnvId.empty);
+    let sum1 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r,
+                    result_ty: i64_ty,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(ld_f0_again.raw_u32()).unwrap(),
+                                FlowValId.out_at(ld_f0_clobbered.raw_u32()).unwrap(),
+                            ].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [i64_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
+    let sum2 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r,
+                    result_ty: i64_ty,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(sum1.raw_u32()).unwrap(),
+                                FlowValId.out_at(ld_sa2.raw_u32()).unwrap(),
+                            ].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [i64_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
 
     var rrow = g.region_row(r).unwrap();
-    rrow.nodes = g.push_extra_words([
-        c99.raw_u32(), ld_f0.raw_u32(), st_f8.raw_u32(), ld_f0_again.raw_u32(),
-        st_overlap.raw_u32(), ld_f0_clobbered.raw_u32(),
-        slot_a.raw_u32(), slot_b.raw_u32(), ld_sa1.raw_u32(), st_sb.raw_u32(), ld_sa2.raw_u32(),
-        sum1.raw_u32(), sum2.raw_u32(),
-    ].as_slice());
+    rrow.nodes =
+        g
+            .push_extra_words(
+                [
+                    c99.raw_u32(),
+                    ld_f0.raw_u32(),
+                    st_f8.raw_u32(),
+                    ld_f0_again.raw_u32(),
+                    st_overlap.raw_u32(),
+                    ld_f0_clobbered.raw_u32(),
+                    slot_a.raw_u32(),
+                    slot_b.raw_u32(),
+                    ld_sa1.raw_u32(),
+                    st_sb.raw_u32(),
+                    ld_sa2.raw_u32(),
+                    sum1.raw_u32(),
+                    sum2.raw_u32(),
+                ].as_slice()
+            );
     rrow.results = g.push_extra_words([FlowValId.out_at(sum2.raw_u32()).unwrap().raw_u32()].as_slice());
     let _ = g.try_update_region_row(r, rrow);
 
@@ -5745,89 +5971,284 @@ test statewalk_field_get_and_enum_tag_get_cse_slf_and_no_clobber {
     let ch = StateChainId.root_io;
     var g = make_test_flow_graph();
     let p_obj = g.alloc_region_arg_val().unwrap();
-    let r = g.append_region(FlowRegionRow {
-        kind: .fn_region,
-        purity_bound: .p3,
-        owner_node: null,
-        parent: null,
-        args: g.push_extra_words([p_obj.raw_u32()].as_slice()),
-        results: ExtraSlice.EMPTY,
-        state_in: g.push_extra_words([ch.raw_u32()].as_slice()),
-        state_out: g.push_extra_words([ch.raw_u32()].as_slice()),
-        nodes: ExtraSlice.EMPTY,
-    });
+    let r =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p3,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([p_obj.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: g.push_extra_words([ch.raw_u32()].as_slice()),
+                    state_out: g.push_extra_words([ch.raw_u32()].as_slice()),
+                    nodes: ExtraSlice.EMPTY,
+                }
+            );
     g.root_region = r;
 
     -- 1. Load `[p_obj + 0, 8]`, read an unrelated `field_get` `[p_obj + 16, 8]` (MUST NOT clobber `mem_table`!),
     --    then read `[p_obj + 0, 8]` again via `field_get` (MUST CSE with `ld0`!).
-    let ld0 = g.append_node(FlowNodeHotRow {
-        op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
-        data: g.encode_packet([p_obj].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [0u32, 8u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
-    let fg16 = g.append_node(FlowNodeHotRow {
-        op: .field_get, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
-        data: g.encode_packet([p_obj].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [2u32, 16u32, 8u32, 1u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
-    let fg0_dup = g.append_node(FlowNodeHotRow {
-        op: .field_get, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
-        data: g.encode_packet([p_obj].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [0u32, 0u32, 8u32, 1u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
+    let ld0 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_load,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r,
+                    result_ty: i64_ty,
+                    data: g
+                        .encode_packet(
+                            [p_obj].as_slice(),
+                            [ch].as_slice(),
+                            [i64_ty].as_slice(),
+                            [ch].as_slice(),
+                            [0u32, 8u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
+    let fg16 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .field_get,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r,
+                    result_ty: i64_ty,
+                    data: g
+                        .encode_packet(
+                            [p_obj].as_slice(),
+                            [ch].as_slice(),
+                            [i64_ty].as_slice(),
+                            [ch].as_slice(),
+                            [2u32, 16u32, 8u32, 1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
+    let fg0_dup =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .field_get,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r,
+                    result_ty: i64_ty,
+                    data: g
+                        .encode_packet(
+                            [p_obj].as_slice(),
+                            [ch].as_slice(),
+                            [i64_ty].as_slice(),
+                            [ch].as_slice(),
+                            [0u32, 0u32, 8u32, 1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
 
     -- 2. `enum_tag_get` (`[p_obj + 8, 1]`) CSE + subword zext forwarding into `mem_store(p_obj + 9, tag, 1)` -> `enum_tag_get(p_obj + 9, 1)`!
-    let tag1 = g.append_node(FlowNodeHotRow {
-        op: .enum_tag_get, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: u8_ty,
-        data: g.encode_packet([p_obj].as_slice(), [ch].as_slice(), [u8_ty].as_slice(), [ch].as_slice(), [8u32, 1u32, 1u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
-    let tag1_dup = g.append_node(FlowNodeHotRow {
-        op: .enum_tag_get, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: u8_ty,
-        data: g.encode_packet([p_obj].as_slice(), [ch].as_slice(), [u8_ty].as_slice(), [ch].as_slice(), [8u32, 1u32, 1u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
-    let st_tag9 = g.append_node(FlowNodeHotRow {
-        op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: unit_ty,
-        data: g.encode_packet([p_obj, FlowValId.out_at(tag1.raw_u32()).unwrap()].as_slice(), [ch].as_slice(), Slice<TypeId>.empty(), [ch].as_slice(), [9u32, 1u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
-    let tag9_fwd = g.append_node(FlowNodeHotRow {
-        op: .enum_tag_get, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: u8_ty,
-        data: g.encode_packet([p_obj].as_slice(), [ch].as_slice(), [u8_ty].as_slice(), [ch].as_slice(), [9u32, 1u32, 1u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
+    let tag1 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .enum_tag_get,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r,
+                    result_ty: u8_ty,
+                    data: g
+                        .encode_packet(
+                            [p_obj].as_slice(),
+                            [ch].as_slice(),
+                            [u8_ty].as_slice(),
+                            [ch].as_slice(),
+                            [8u32, 1u32, 1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
+    let tag1_dup =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .enum_tag_get,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r,
+                    result_ty: u8_ty,
+                    data: g
+                        .encode_packet(
+                            [p_obj].as_slice(),
+                            [ch].as_slice(),
+                            [u8_ty].as_slice(),
+                            [ch].as_slice(),
+                            [8u32, 1u32, 1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
+    let st_tag9 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_store,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r,
+                    result_ty: unit_ty,
+                    data: g
+                        .encode_packet(
+                            [p_obj, FlowValId.out_at(tag1.raw_u32()).unwrap()].as_slice(),
+                            [ch].as_slice(),
+                            Slice<TypeId>.empty(),
+                            [ch].as_slice(),
+                            [9u32, 1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
+    let tag9_fwd =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .enum_tag_get,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r,
+                    result_ty: u8_ty,
+                    data: g
+                        .encode_packet(
+                            [p_obj].as_slice(),
+                            [ch].as_slice(),
+                            [u8_ty].as_slice(),
+                            [ch].as_slice(),
+                            [9u32, 1u32, 1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
 
     -- 3. Negative soundness: volatile `field_get` MUST NOT be CSE'd and MUST clobber `mem_table`!
-    let fg_vol = g.append_node(FlowNodeHotRow {
-        op: .field_get, flags: FlowNodeFlags.STATEFUL_PACKET.with_volatile(true), region: r, result_ty: i64_ty,
-        data: g.encode_packet([p_obj].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [0u32, 0u32, 8u32, 1u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
-    let fg16_after_vol = g.append_node(FlowNodeHotRow {
-        op: .field_get, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
-        data: g.encode_packet([p_obj].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [2u32, 16u32, 8u32, 1u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
+    let fg_vol =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .field_get,
+                    flags: FlowNodeFlags.STATEFUL_PACKET.with_volatile(true),
+                    region: r,
+                    result_ty: i64_ty,
+                    data: g
+                        .encode_packet(
+                            [p_obj].as_slice(),
+                            [ch].as_slice(),
+                            [i64_ty].as_slice(),
+                            [ch].as_slice(),
+                            [0u32, 0u32, 8u32, 1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
+    let fg16_after_vol =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .field_get,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r,
+                    result_ty: i64_ty,
+                    data: g
+                        .encode_packet(
+                            [p_obj].as_slice(),
+                            [ch].as_slice(),
+                            [i64_ty].as_slice(),
+                            [ch].as_slice(),
+                            [2u32, 16u32, 8u32, 1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
 
-    let sum_a = g.append_node(FlowNodeHotRow {
-        op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: r, result_ty: i64_ty,
-        data: g.encode_packet(
-            [FlowValId.out_at(fg0_dup.raw_u32()).unwrap(), FlowValId.out_at(fg16_after_vol.raw_u32()).unwrap()].as_slice(),
-            Slice<StateChainId>.empty(), [i64_ty].as_slice(), Slice<StateChainId>.empty(), [0u32].as_slice(),
-        ),
-    }, cold, RuntimeEnvId.empty);
-    let sum_t = g.append_node(FlowNodeHotRow {
-        op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: r, result_ty: u8_ty,
-        data: g.encode_packet(
-            [FlowValId.out_at(tag1_dup.raw_u32()).unwrap(), FlowValId.out_at(tag9_fwd.raw_u32()).unwrap()].as_slice(),
-            Slice<StateChainId>.empty(), [u8_ty].as_slice(), Slice<StateChainId>.empty(), [0u32].as_slice(),
-        ),
-    }, cold, RuntimeEnvId.empty);
+    let sum_a =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r,
+                    result_ty: i64_ty,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(fg0_dup.raw_u32()).unwrap(),
+                                FlowValId.out_at(fg16_after_vol.raw_u32()).unwrap(),
+                            ].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [i64_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
+    let sum_t =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r,
+                    result_ty: u8_ty,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(tag1_dup.raw_u32()).unwrap(),
+                                FlowValId.out_at(tag9_fwd.raw_u32()).unwrap(),
+                            ].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [u8_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty
+            );
 
     var rrow = g.region_row(r).unwrap();
-    rrow.nodes = g.push_extra_words([
-        ld0.raw_u32(), fg16.raw_u32(), fg0_dup.raw_u32(),
-        tag1.raw_u32(), tag1_dup.raw_u32(), st_tag9.raw_u32(), tag9_fwd.raw_u32(),
-        fg_vol.raw_u32(), fg16_after_vol.raw_u32(),
-        sum_a.raw_u32(), sum_t.raw_u32(),
-    ].as_slice());
-    rrow.results = g.push_extra_words([
-        FlowValId.out_at(sum_a.raw_u32()).unwrap().raw_u32(),
-        FlowValId.out_at(sum_t.raw_u32()).unwrap().raw_u32(),
-        FlowValId.out_at(fg_vol.raw_u32()).unwrap().raw_u32(),
-    ].as_slice());
+    rrow.nodes =
+        g
+            .push_extra_words(
+                [
+                    ld0.raw_u32(),
+                    fg16.raw_u32(),
+                    fg0_dup.raw_u32(),
+                    tag1.raw_u32(),
+                    tag1_dup.raw_u32(),
+                    st_tag9.raw_u32(),
+                    tag9_fwd.raw_u32(),
+                    fg_vol.raw_u32(),
+                    fg16_after_vol.raw_u32(),
+                    sum_a.raw_u32(),
+                    sum_t.raw_u32(),
+                ].as_slice()
+            );
+    rrow.results =
+        g
+            .push_extra_words(
+                [
+                    FlowValId.out_at(sum_a.raw_u32()).unwrap().raw_u32(),
+                    FlowValId.out_at(sum_t.raw_u32()).unwrap().raw_u32(),
+                    FlowValId.out_at(fg_vol.raw_u32()).unwrap().raw_u32(),
+                ].as_slice()
+            );
     let _ = g.try_update_region_row(r, rrow);
 
     let _stats = apply_statewalk_extraction_to_flow(g.ref).unwrap();
@@ -5857,29 +6278,199 @@ test egglog_bit_range_folds_proven_unsigned_bounds_and_preserves_ambiguous_or_si
     let c100 = ok_eg(eg.try_add_const(u64_ty, 100u64));
 
     -- 1. `(x & 15) <u 16` => constant `1`; `(x & 15) >=u 16` => constant `0`
-    let masked = ok_eg(eg.try_add_node(.int_binary, .bit_and, u64_ty, x64, c15, null, 0u64, 0u32, .p5, false, false, zc));
-    let cmp_and_lt = ok_eg(eg.try_add_node(.scalar_cmp, .scalar_cmp, bool_ty, masked, c16, null, FlowCmpKind.ult.code().as(u64), 0u32, .p5, false, false, zc));
-    let cmp_and_ge = ok_eg(eg.try_add_node(.scalar_cmp, .scalar_cmp, bool_ty, masked, c16, null, FlowCmpKind.uge.code().as(u64), 0u32, .p5, false, false, zc));
+    let masked =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .bit_and,
+                    u64_ty,
+                    x64,
+                    c15,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    zc,
+                ),
+        );
+    let cmp_and_lt =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .scalar_cmp,
+                    .scalar_cmp,
+                    bool_ty,
+                    masked,
+                    c16,
+                    null,
+                    FlowCmpKind.ult.code().as(u64),
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    zc,
+                ),
+        );
+    let cmp_and_ge =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .scalar_cmp,
+                    .scalar_cmp,
+                    bool_ty,
+                    masked,
+                    c16,
+                    null,
+                    FlowCmpKind.uge.code().as(u64),
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    zc,
+                ),
+        );
     -- Ambiguous: `(x & 15) <u 10` MUST NOT fold
-    let cmp_and_amb = ok_eg(eg.try_add_node(.scalar_cmp, .scalar_cmp, bool_ty, masked, c10, null, FlowCmpKind.ult.code().as(u64), 0u32, .p5, false, false, zc));
+    let cmp_and_amb =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .scalar_cmp,
+                    .scalar_cmp,
+                    bool_ty,
+                    masked,
+                    c10,
+                    null,
+                    FlowCmpKind.ult.code().as(u64),
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    zc,
+                ),
+        );
 
     -- 2. `(x % 100) <u 100` => constant `1`
-    let rem100 = ok_eg(eg.try_add_node(.int_binary, .int_urem, u64_ty, x64, c100, null, 0u64, 0u32, .p5, false, false, zc));
-    let cmp_rem_lt = ok_eg(eg.try_add_node(.scalar_cmp, .scalar_cmp, bool_ty, rem100, c100, null, FlowCmpKind.ult.code().as(u64), 0u32, .p5, false, false, zc));
+    let rem100 =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .int_urem,
+                    u64_ty,
+                    x64,
+                    c100,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    zc,
+                ),
+        );
+    let cmp_rem_lt =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .scalar_cmp,
+                    .scalar_cmp,
+                    bool_ty,
+                    rem100,
+                    c100,
+                    null,
+                    FlowCmpKind.ult.code().as(u64),
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    zc,
+                ),
+        );
 
     -- 3. Narrow `u8`: `(b >> 4) <u 16` => constant `1`
     let b8 = ok_eg(eg.try_add_slot_var(u8_ty, 2u8));
     let c4_8 = ok_eg(eg.try_add_const(u8_ty, 4u64));
     let c16_8 = ok_eg(eg.try_add_const(u8_ty, 16u64));
-    let nibble = ok_eg(eg.try_add_node(.int_binary, .bit_shr, u8_ty, b8, c4_8, null, 0u64, 0u32, .p5, false, false, zc));
-    let cmp_shr_lt = ok_eg(eg.try_add_node(.scalar_cmp, .scalar_cmp, bool_ty, nibble, c16_8, null, FlowCmpKind.ult.code().as(u64), 0u32, .p5, false, false, zc));
+    let nibble =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .bit_shr,
+                    u8_ty,
+                    b8,
+                    c4_8,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    zc,
+                ),
+        );
+    let cmp_shr_lt =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .scalar_cmp,
+                    .scalar_cmp,
+                    bool_ty,
+                    nibble,
+                    c16_8,
+                    null,
+                    FlowCmpKind.ult.code().as(u64),
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    zc,
+                ),
+        );
 
     -- 4. Negative soundness: signed `(s & 0xFF) <s 200` on `i8` MUST NOT fold using unsigned range!
     let s8 = ok_eg(eg.try_add_slot_var(i8_ty, 3u8));
     let c7f_8 = ok_eg(eg.try_add_const(i8_ty, 0xFFu64));
     let c80_8 = ok_eg(eg.try_add_const(i8_ty, 0x80u64));
-    let s_masked = ok_eg(eg.try_add_node(.int_binary, .bit_and, i8_ty, s8, c7f_8, null, 0u64, 0u32, .p5, false, false, zc));
-    let cmp_signed = ok_eg(eg.try_add_node(.scalar_cmp, .scalar_cmp, bool_ty, s_masked, c80_8, null, FlowCmpKind.slt.code().as(u64), 0u32, .p5, false, false, zc));
+    let s_masked =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .bit_and,
+                    i8_ty,
+                    s8,
+                    c7f_8,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    zc,
+                ),
+        );
+    let cmp_signed =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .scalar_cmp,
+                    .scalar_cmp,
+                    bool_ty,
+                    s_masked,
+                    c80_8,
+                    null,
+                    FlowCmpKind.slt.code().as(u64),
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    zc,
+                ),
+        );
 
     let _rep = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
 
@@ -5918,12 +6509,16 @@ test comparison_domains_survive_region_snapshots_and_rollback {
     std.panic.assert(g.structural_digest() != copy.structural_digest());
 }
 
-test division_must_prove_nonzero_in_the_operand_width_before_rewriting {
+test division_and_shifts_must_be_safe_in_the_operand_width_before_rewriting {
     var pool = SemanticPool.new();
     var g = make_test_flow_graph();
     let empty = ExtraSlice.EMPTY;
     let packet = luna_flow_ir.FlowPacket {
-        val_in: empty, state_in: empty, val_out_tys: empty, state_out: empty, aux: empty,
+        val_in: empty,
+        state_in: empty,
+        val_out_tys: empty,
+        state_out: empty,
+        aux: empty,
     }
     var hot = FlowNodeHotRow {
         op: .int_binary,
@@ -5936,6 +6531,13 @@ test division_must_prove_nonzero_in_the_operand_width_before_rewriting {
         std.panic.assert(not bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, null));
         std.panic.assert(not bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, 256u64));
         std.panic.assert(bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, 257u64));
+    }
+    -- A shift by the declared width cannot establish register sign extension.
+    hot.result_ty = TypeId.from_term(pool.ref, TermId.ty_i32).unwrap();
+    for op in [AeSubOp.bit_shl, AeSubOp.bit_shr, AeSubOp.bit_sar] {
+        std.panic.assert(not bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, null));
+        std.panic.assert(not bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, 32u64));
+        std.panic.assert(bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, 31u64));
     }
     hot.result_ty = TypeId.from_term(pool.ref, TermId.ty_i16).unwrap();
     for op in [AeSubOp.int_sdiv, AeSubOp.int_srem] {
@@ -5952,7 +6554,12 @@ test integer_folding_respects_register_and_operand_widths {
     let u16_ty = TypeId.from_term(pool.ref, TermId.ty_u16).unwrap();
     let i32_ty = ty_i32(pool.ref);
     std.panic.assert_eq(aegraph.fold_integer_binary(.int_sub, i8_ty, 0u64, 1u64).unwrap(), u64.MAX);
-    std.panic.assert_eq(aegraph.fold_integer_binary(.int_add, i32_ty, 0x7FFF_FFFFu64, 1u64).unwrap(), 0xFFFF_FFFF_8000_0000u64);
+    std
+        .panic
+        .assert_eq(
+            aegraph.fold_integer_binary(.int_add, i32_ty, 0x7FFF_FFFFu64, 1u64).unwrap(),
+            0xFFFF_FFFF_8000_0000u64,
+        );
     std.panic.assert_eq(aegraph.fold_integer_binary(.int_sub, u8_ty, 0u64, 1u64).unwrap(), 255u64);
     std.panic.assert(aegraph.fold_integer_binary(.bit_shr, i8_ty, 255u64, 1u64).is_none());
     std.panic.assert(aegraph.fold_integer_binary(.int_udiv, i8_ty, 255u64, 2u64).is_none());
@@ -5966,4 +6573,830 @@ test integer_folding_respects_register_and_operand_widths {
     let over = ok_eg(ae.try_add_const(u8_ty, 256u64));
     let product = ok_eg(ae.try_add_binary(.int_binary, .int_mul, u8_ty, x, over));
     std.panic.assert(ae.row(ae.best_of(product).unwrap()).unwrap().sub_op != .bit_shl);
+}
+
+test comparisons_require_a_known_reflexive_domain_in_either_engine {
+    var pool = SemanticPool.new();
+    let boolean = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let wrapped = pool.application(.nominal, DeclId.new(92u32).unwrap(), [TermId.ty_f64].as_slice());
+    let opaque_type = pool.alloc_term(.nominal_nullary, 93u32);
+    let bv = pool.alloc_term(.primitive_bitvec, 13u32);
+    var snapshot = aegraph.IntegerSnapshot.new();
+    for term in [bv, wrapped, opaque_type] {
+        snapshot.try_observe(pool.ref, term).unwrap();
+    }
+    let integers = IntegerContext { snapshot: snapshot.ref }
+    for operand in [
+        TermId.ty_f16,
+        TermId.ty_bf16,
+        TermId.ty_f32,
+        TermId.ty_f64,
+        wrapped,
+        opaque_type,
+        TermId.ty_u32,
+        TermId.ty_bool,
+        bv,
+    ] {
+        let ty = TypeId.from_term(pool.ref, operand).unwrap();
+        let known = operand == TermId.ty_u32 or operand == TermId.ty_bool or operand == bv;
+        var g = make_test_flow_graph();
+        let param = g.alloc_typed_arg(ty);
+        std
+            .panic
+            .assert_eq(
+                bridge_materialize.comparable_operands(g.ref, param, param, .integers = integers),
+                known,
+            );
+        for cmp_op in [FlowCmpKind.ne, FlowCmpKind.eq] {
+            let cc = cmp_op.code().as(u64);
+            let result = if cmp_op == .eq { 1u64 } else { 0u64 }
+            var ae = AeGraph.new(.integers = integers);
+            ae.try_push_scope().unwrap();
+            let x = ok_eg(ae.try_add_param(ty, 1u64));
+            let cmp = ok_eg(ae.try_add_binary_data(.scalar_cmp, .scalar_cmp, boolean, x, x, cc));
+            var eg = SlottedEGraph.new(.integers = integers);
+            var db = EgglogRelDb.new();
+            let y = ok_eg(eg.try_add_slot_var(ty, 1u8));
+            let neq =
+                ok_eg(
+                    eg
+                        .try_add_node(
+                            .scalar_cmp,
+                            .scalar_cmp,
+                            boolean,
+                            y,
+                            y,
+                            null,
+                            cc,
+                            0u32,
+                            .p5,
+                            false,
+                            false,
+                            Digest128.ZERO,
+                        ),
+                );
+            let _ = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
+            let fact = db.lookup_bit_range_canonical(eg.ref, neq.class_id);
+            if known {
+                std.panic.assert_eq(ae.const_val_of(cmp).unwrap(), result);
+                std.panic.assert_eq(fact.unwrap().umin, result);
+            } else {
+                std.panic.assert(ae.const_val_of(cmp).is_none());
+                std.panic.assert(fact.is_none());
+            }
+        }
+    }
+}
+
+test shifts_check_the_untruncated_distance {
+    var pool = SemanticPool.new();
+    let u8_ty = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    for op in [AeSubOp.bit_shl, AeSubOp.bit_shr] {
+        std.panic.assert(aegraph.fold_integer_binary(op, u8_ty, 1u64, 7u64).is_some());
+        std.panic.assert(aegraph.fold_integer_binary(op, u8_ty, 1u64, 8u64).is_none());
+        std.panic.assert(aegraph.fold_integer_binary(op, u8_ty, 1u64, 256u64).is_none());
+    }
+}
+
+test integer_domains_follow_the_pool_and_target_without_guessing_the_host {
+    var pool = SemanticPool.new();
+    let bv17 = TypeId.from_term(pool.ref, pool.alloc_term(.primitive_bitvec, 17u32)).unwrap();
+    let bv65 = TypeId.from_term(pool.ref, pool.alloc_term(.primitive_bitvec, 65u32)).unwrap();
+    let i13 = TypeId.from_term(pool.ref, pool.integer_type(13u16, true).unwrap()).unwrap();
+    let word = TypeId.from_term(pool.ref, TermId.ty_usize).unwrap();
+    let hostless = IntegerContext {}
+    std.panic.assert(hostless.width(bv17).is_none());
+    std.panic.assert(hostless.width(word).is_none());
+    var graph = make_test_flow_graph();
+    let arg = graph.alloc_typed_arg(bv17);
+    let region =
+        graph
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: graph.push_extra_words([arg.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    graph.root_region = region;
+    for ty in [bv65, i13] {
+        let _ =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .const_int,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: region,
+                        result_ty: ty,
+                        data: 1u64,
+                    },
+                    synth_cold(),
+                    RuntimeEnvId.empty,
+                );
+    }
+    let snapshot = aegraph.IntegerSnapshot.try_capture(graph.ref, pool.ref).unwrap();
+    let context = IntegerContext { snapshot: snapshot.ref, pointer_bits: 32u32 }
+    std.panic.assert_eq(context.width(word).unwrap(), 32u32);
+    std.panic.assert_eq(context.width(bv17).unwrap(), 17u32);
+    std.panic.assert_eq(context.width(bv65).unwrap(), 65u32);
+    std.panic.assert(context.mask(bv65).is_none());
+    std.panic.assert_eq(context.fold(.int_add, bv17, 0x1FFFFu64, 2u64).unwrap(), 1u64);
+    std.panic.assert_eq(context.fold(.int_sub, i13, 0u64, 1u64).unwrap(), u64.MAX);
+    let slt = luna_flow_ir.FlowCmpKind.slt.code();
+    std.panic.assert_eq(aegraph.eval_const_scalar_cmp(slt, 13u32, 4096u64, 1u64).unwrap(), 1u64);
+    std.panic.assert(aegraph.eval_const_scalar_cmp(slt, 0u32, 0u64, 1u64).is_none());
+    std.panic.assert(aegraph.eval_const_scalar_cmp(slt, 65u32, 0u64, 1u64).is_none());
+}
+
+test wide_integer_masks_do_not_turn_a_low_word_into_an_identity {
+    var pool = SemanticPool.new();
+    let wide = TypeId.from_term(pool.ref, TermId.ty_u128).unwrap();
+    std.panic.assert_eq(bit_width_of_ty(wide).unwrap(), 128u32);
+    std.panic.assert(type_all_ones_mask(wide).is_none());
+    var ae = AeGraph.new(.max_nodes = 64u32);
+    ae.try_push_scope().unwrap();
+    let x = ok_eg(ae.try_add_param(wide, 1u64));
+    let mask = ok_eg(ae.try_add_const(wide, u64.MAX));
+    let masked = ok_eg(ae.try_add_binary(.int_binary, .bit_and, wide, x, mask));
+    std.panic.assert(ae.best_of(masked).unwrap() != x);
+    var eg = SlottedEGraph.new();
+    var db = EgglogRelDb.new();
+    let y = ok_eg(eg.try_add_slot_var(wide, 1u8));
+    let bits = ok_eg(eg.try_add_const(wide, u64.MAX));
+    let both =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .bit_and,
+                    wide,
+                    y,
+                    bits,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let _ = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
+    std.panic.assert(eg.find(y.class_id) != eg.find(both.class_id));
+}
+
+test word_decider_checks_all_variables_guards_and_field_origins {
+    let name = SymId.new(1u32).unwrap();
+    let arch = IsaFeatureMask.AARCH64_BASELINE;
+    let correct = RuleFamily.andn.body(name, -2i16);
+    for w in [1u16, 2u16, 7u16, 32u16, 64u16, 127u16, 128u16] {
+        let cert = verify_word_rule(correct, arch, .max_bits = w).unwrap();
+        std.panic.assert_eq(cert.max_width(), w);
+        decide_word_rule(RuleFamily.bextr.body(name, -1i16), w).unwrap();
+        decide_word_rule(RuleFamily.sbfx.body(name, -1i16), w).unwrap();
+        decide_word_rule(RuleFamily.madd.body(name, -1i16), w).unwrap();
+    }
+    std.panic.assert(decide_word_rule(correct, 0u16).contains_err(RulePkgErr.InvalidProofCert));
+    std.panic.assert(decide_word_rule(correct, 129u16).contains_err(RulePkgErr.InvalidProofCert));
+    std
+        .panic
+        .assert(
+            verify_word_rule(correct, IsaFeatureMask.EMPTY)
+                .contains_err(RulePkgErr.TargetFeatureUnsupported),
+        );
+    var swapped = correct;
+    swapped.rhs.a = .y;
+    swapped.rhs.b = .x;
+    std
+        .panic
+        .assert(
+            decide_word_rule(swapped, 128u16)
+                .contains_err(RulePkgErr.CounterexampleFound { witness: 1u64 }),
+        );
+    var lost_z = RuleFamily.madd.body(name, -1i16);
+    lost_z.rhs.c = .x;
+    std
+        .panic
+        .assert(
+            decide_word_rule(lost_z, 128u16).contains_err(RulePkgErr.CounterexampleFound { witness: 1u64 }),
+        );
+    var no_guard = RuleFamily.redundant_mask.body(name, -1i16);
+    no_guard.guard = .total;
+    std
+        .panic
+        .assert(
+            decide_word_rule(no_guard, 128u16)
+                .contains_err(RulePkgErr.CounterexampleFound { witness: 1u64 }),
+        );
+    var wrong_extension = RuleFamily.bextr.body(name, -1i16);
+    wrong_extension.rhs.op = .bit_sbfx;
+    std
+        .panic
+        .assert(
+            decide_word_rule(wrong_extension, 128u16)
+                .contains_err(RulePkgErr.CounterexampleFound { witness: 33554689u64 }),
+        );
+    var invalid = correct;
+    invalid.rhs = RuleExpr { op: .int_udiv, a: .x, b: .y }
+    std.panic.assert(verify_word_rule(invalid, arch).contains_err(RulePkgErr.SolverUnknown));
+}
+
+test slot_maps_preserve_ternary_binding_and_spilled_identifiers {
+    var pool = SemanticPool.new();
+    let ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph.new();
+    let stack =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .stack_slot,
+                    .none,
+                    ty,
+                    null,
+                    null,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let x = ok_eg(eg.try_add_slot_var(ty, 0u8));
+    let y = ok_eg(eg.try_add_slot_var(ty, 1u8));
+    let z = ok_eg(eg.try_add_slot_var_id(ty, SlotId.new(65534u16).unwrap()));
+    std.panic.assert(stack.class_id != x.class_id);
+    std.panic.assert(eg.class_row(stack.class_id).unwrap().canonical_slots.is_empty());
+    std.panic.assert_eq(eg.slot_at(z.slots, 0usize).unwrap(), 65534u16);
+    let high = ok_eg(eg.try_add_slot_var(ty, 254u8));
+    std.panic.assert_eq(eg.slot_at(high.slots, 0usize).unwrap(), 254u16);
+    let xyz =
+        ok_eg(
+            eg
+                .try_add_ternary_node(
+                    .int_binary,
+                    .int_madd,
+                    ty,
+                    x,
+                    y,
+                    z,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let xyx =
+        ok_eg(
+            eg
+                .try_add_ternary_node(
+                    .int_binary,
+                    .int_madd,
+                    ty,
+                    x,
+                    y,
+                    x,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    std.panic.assert(xyz.class_id != xyx.class_id);
+    std.panic.assert_eq(xyz.slots.len_usize(), 3usize);
+    let row = eg.node_row(eg.class_row(xyz.class_id).unwrap().ref_node).unwrap();
+    let third = ok_eg(eg.try_compose_slots(xyz.slots, row.third_slots));
+    std.panic.assert(eg.slot_maps_eq(third, z.slots));
+    let wide = ok_eg(eg.try_identity_slot_map(17usize));
+    var reverse = Vec<SlotId>.new();
+    for i in 0u16..17u16 {
+        reverse.push(SlotId.new(16u16 - i).unwrap());
+    }
+    let reversed = ok_eg(eg.try_slot_map(reverse.as_slice()));
+    let combined = ok_eg(eg.try_compose_slots(reversed, reversed));
+    std.panic.assert_eq(combined.len_usize(), 17usize);
+    std.panic.assert(eg.slot_maps_eq(combined, wide));
+    var invalid_slot = false;
+    let _ = eg.try_compose_slots(x.slots, wide)! {
+        EGraphErr.InvalidSlotId => {
+            invalid_slot = true;
+            SmallSlotMap.EMPTY
+        },
+        _ => std.panic.panic("unexpected composition failure"),
+    }
+    std.panic.assert(invalid_slot);
+    let _ = ok_eg(eg.try_rebuild());
+    std.panic.assert(eg.find(xyz.class_id) != eg.find(xyx.class_id));
+}
+
+fn slot_binary(eg: *SlottedEGraph, ty: TypeId, op: AeSubOp, x: AppliedId, y: AppliedId) -> AppliedId {
+    ok_eg(eg.try_add_node(.int_binary, op, ty, x, y, null, 0u64, 0u32, .p5, false, false, Digest128.ZERO))
+}
+
+fn has_sub_op(eg: *SlottedEGraph, root: AppliedId, op: AeSubOp) -> bool {
+    var cur = eg.class_row(root.class_id).unwrap().node_head;
+    while cur is id? do {
+        let node = eg.node_row(id).unwrap();
+        return true while node.sub_op == op;
+        cur = node.next_in_class;
+    }
+    false
+}
+
+test slot_permutation_and_parent_shrink_survive_rebuild_and_rollback {
+    var pool = SemanticPool.new();
+    let ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph.new();
+    let x = ok_eg(eg.try_add_slot_var(ty, 3u8));
+    let y = ok_eg(eg.try_add_slot_var(ty, 7u8));
+    let z = ok_eg(eg.try_add_slot_var(ty, 9u8));
+    let diff = slot_binary(eg.ref, ty, .int_sub, x, y);
+    let reverse = slot_binary(eg.ref, ty, .int_sub, y, x);
+    let negated =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_unary,
+                    .int_neg,
+                    ty,
+                    reverse,
+                    null,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let p = slot_binary(eg.ref, ty, .int_mul, negated, z);
+    let q = slot_binary(eg.ref, ty, .int_mul, diff, z);
+    let zero = ok_eg(eg.try_add_const(ty, 0u64));
+    let killed = slot_binary(eg.ref, ty, .int_mul, y, zero);
+    let parent = slot_binary(eg.ref, ty, .int_add, killed, x);
+    let equivalent = slot_binary(eg.ref, ty, .int_add, zero, x);
+    let tx = eg.begin_tx();
+    let _ = ok_eg(eg.try_union_applied(diff, negated));
+    let _ = ok_eg(eg.try_union_applied(killed, zero));
+    let _ = ok_eg(eg.try_rebuild());
+    let aligned = ok_eg(eg.try_resolve(negated));
+    std.panic.assert(eg.slot_maps_eq(aligned.slots, diff.slots));
+    std.panic.assert_eq(eg.find(p.class_id), eg.find(q.class_id));
+    let rp = ok_eg(eg.try_resolve(p));
+    let rq = ok_eg(eg.try_resolve(q));
+    std.panic.assert(eg.slot_maps_eq(rp.slots, rq.slots));
+    let replay = slot_binary(eg.ref, ty, .int_mul, negated, z);
+    std.panic.assert_eq(replay.class_id, rp.class_id);
+    std.panic.assert(eg.slot_maps_eq(replay.slots, rp.slots));
+    let reduced = ok_eg(eg.try_resolve(parent));
+    std.panic.assert_eq(reduced.class_id, eg.find(equivalent.class_id));
+    std.panic.assert(eg.slot_maps_eq(reduced.slots, x.slots));
+    tx.rollback(eg.ref);
+    std.panic.assert(eg.find(p.class_id) != eg.find(q.class_id));
+    std.panic.assert(eg.find(parent.class_id) != eg.find(equivalent.class_id));
+    std.panic.assert_eq(ok_eg(eg.try_resolve(parent)).slots.len_usize(), 2usize);
+    std.panic.assert_eq(slot_binary(eg.ref, ty, .int_mul, negated, z), p);
+}
+
+test nested_rewrites_compare_slot_instantiations_before_fusing {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    var eg = SlottedEGraph.new();
+    var db = EgglogRelDb.new();
+    let x = ok_eg(eg.try_add_slot_var(ty, 3u8));
+    let y = ok_eg(eg.try_add_slot_var(ty, 7u8));
+    let one = ok_eg(eg.try_add_const(ty, 1u64));
+    let k = ok_eg(eg.try_add_const(ty, 6u64));
+    let r = ok_eg(eg.try_add_const(ty, 26u64));
+    let dec = slot_binary(eg.ref, ty, .int_sub, y, one);
+    let good = slot_binary(eg.ref, ty, .bit_and, y, dec);
+    let bad = slot_binary(eg.ref, ty, .bit_and, x, dec);
+    let left = slot_binary(eg.ref, ty, .bit_shl, x, k);
+    let right = slot_binary(eg.ref, ty, .bit_shr, y, r);
+    let mixed = slot_binary(eg.ref, ty, .bit_or, left, right);
+    var budget = SaturationBudget.DEFAULT;
+    budget.active_features.bmi1 = true;
+    let rules = build_phase1_certified_rule_pool(budget.active_features).unwrap();
+    budget.rule_mask = rules.activation_mask();
+    let _ = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, budget));
+    std.panic.assert(has_sub_op(eg.ref, good, .bit_blsr));
+    std.panic.assert(not has_sub_op(eg.ref, bad, .bit_blsr));
+    std.panic.assert(not has_sub_op(eg.ref, mixed, .bit_rotl));
+    std.panic.assert_eq(ok_eg(eg.try_resolve(bad)).slots.len_usize(), 2usize);
+}
+
+test nested_madd_instantiates_all_three_children_in_caller_order {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    var eg = SlottedEGraph.new();
+    var db = EgglogRelDb.new();
+    let x = ok_eg(eg.try_add_slot_var(ty, 8u8));
+    let y = ok_eg(eg.try_add_slot_var(ty, 17u8));
+    let acc = ok_eg(eg.try_add_slot_var(ty, 42u8));
+    let mul = slot_binary(eg.ref, ty, .int_mul, x, y);
+    let add = slot_binary(eg.ref, ty, .int_add, acc, mul);
+    var budget = SaturationBudget.DEFAULT;
+    budget.active_features = IsaFeatureMask.AARCH64_BASELINE;
+    let rules = build_phase1_certified_rule_pool(budget.active_features).unwrap();
+    budget.rule_mask = rules.activation_mask();
+    let _ = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, budget));
+    var cur = eg.class_row(add.class_id).unwrap().node_head;
+    var saw = false;
+    while cur is nid? do {
+        let raw = eg.node_row(nid).unwrap();
+        cur = raw.next_in_class;
+        continue while raw.sub_op != .int_madd;
+        let fused = ok_eg(eg.try_instantiate_row(raw, add)).unwrap();
+        std.panic.assert(eg.slot_maps_eq(fused.lhs_slots, x.slots));
+        std.panic.assert(eg.slot_maps_eq(fused.rhs_slots, y.slots));
+        std.panic.assert(eg.slot_maps_eq(fused.third_slots, acc.slots));
+        saw = true;
+    }
+    std.panic.assert(saw);
+}
+
+test path_compression_keeps_old_occurrences_and_reverses_with_the_transaction {
+    var pool = SemanticPool.new();
+    let ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph.new();
+    let x = ok_eg(eg.try_add_slot_var(ty, 9u8));
+    let zero = ok_eg(eg.try_add_const(ty, 0u64));
+    var cur = x;
+    for _ in 0usize..12usize {
+        let step = slot_binary(eg.ref, ty, .int_add, cur, zero);
+        let _ = ok_eg(eg.try_union_applied(step, cur));
+        cur = step;
+    }
+    let original_parent = eg.uf_parent.get(x.class_id.index()).unwrap();
+    let tx = eg.begin_tx();
+    let _ = ok_eg(eg.try_rebuild());
+    let rep = ok_eg(eg.try_resolve(x));
+    std.panic.assert_eq(eg.uf_parent.get(x.class_id.index()).unwrap(), rep.class_id.raw_u32());
+    std.panic.assert(eg.slot_maps_eq(rep.slots, x.slots));
+    tx.rollback(eg.ref);
+    std.panic.assert_eq(eg.uf_parent.get(x.class_id.index()).unwrap(), original_parent);
+    let _ = ok_eg(eg.try_rebuild());
+    std.panic.assert_eq(eg.uf_parent.get(x.class_id.index()).unwrap(), eg.find(x.class_id).raw_u32());
+}
+
+test identifying_instances_projects_the_entire_noncyclic_orbit {
+    var pool = SemanticPool.new();
+    let ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph.new();
+    let x = ok_eg(eg.try_add_slot_var(ty, 3u8));
+    let y = ok_eg(eg.try_add_slot_var(ty, 7u8));
+    let z = ok_eg(eg.try_add_slot_var(ty, 9u8));
+    -- If f(x,y) = f(y,z) for every x,y,z, then f is closed. Intersecting
+    -- just once leaves y in different argument positions on opposite sides.
+    let a = slot_binary(eg.ref, ty, .int_sub, x, y);
+    let b = slot_binary(eg.ref, ty, .int_sub, y, z);
+    std.panic.assert_eq(a.class_id, b.class_id);
+    let _ = ok_eg(eg.try_union_applied(a, b));
+    let _ = ok_eg(eg.try_rebuild());
+    std.panic.assert(ok_eg(eg.try_resolve(a)).slots.is_empty());
+    std.panic.assert(ok_eg(eg.try_resolve(b)).slots.is_empty());
+}
+
+test saturation_revisits_a_late_range_user_without_rescanning_unrelated_rows {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let flag = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    var eg = SlottedEGraph.new();
+    var db = EgglogRelDb.new();
+    let z = Digest128.ZERO;
+    for i in 100usize..260usize {
+        let _ = ok_eg(eg.try_add_const(ty, i.as(u64)));
+    }
+    let x =
+        ok_eg(eg.try_add_node(.stack_slot, .none, ty, null, null, null, 1u64, 0u32, .p5, false, false, z));
+    let y =
+        ok_eg(eg.try_add_node(.stack_slot, .none, ty, null, null, null, 2u64, 0u32, .p5, false, false, z));
+    let bound = ok_eg(eg.try_add_const(ty, 16u64));
+    let yes = ok_eg(eg.try_add_const(flag, 1u64));
+    -- The comparison precedes the only producer of the range fact.
+    let test_lt =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .scalar_cmp,
+                    .scalar_cmp,
+                    flag,
+                    y,
+                    bound,
+                    null,
+                    FlowCmpKind.ult.code().as(u64),
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    z,
+                )
+        );
+    let mask = ok_eg(eg.try_add_const(ty, 15u64));
+    let masked = slot_binary(eg.ref, ty, .bit_and, x, mask);
+    let _ = ok_eg(eg.try_union_applied(y, masked));
+    -- Supply the other facts up front so that the range change alone
+    -- has to wake the earlier comparison.
+    ok_eg(db.try_assert_bit_range(BitRangeFact.exact_const(bound.class_id, 16u64)));
+    ok_eg(db.try_assert_bit_range(BitRangeFact.exact_const(mask.class_id, 15u64)));
+    var budget = SaturationBudget.DEFAULT;
+    budget.fuel_limit = eg.node_count().as(u32) + 12u32;
+    let rep = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, budget));
+    std.panic.assert(rep.saturated and not rep.hit_budget);
+    std.panic.assert(rep.fuel_spent < budget.fuel_limit and rep.completed_iters >= 2u16);
+    std.panic.assert_eq(eg.find(test_lt.class_id), eg.find(yes.class_id));
+    std.panic.assert_eq(db.lookup_purity(eg.find(test_lt.class_id)).unwrap(), PurityTier.p5);
+    budget.fuel_limit = 0u32;
+    let interrupted = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, budget));
+    std.panic.assert(interrupted.hit_budget and not interrupted.saturated);
+    std.panic.assert_eq(interrupted.fuel_spent, 0u32);
+}
+
+test pattern_domains_have_consistent_enum_identities_across_a_union {
+    var pool = SemanticPool.new();
+    let ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph.new();
+    var db = EgglogRelDb.new();
+    let x = ok_eg(eg.try_add_const(ty, 1u64));
+    let y = ok_eg(eg.try_add_const(ty, 2u64));
+    let sum = slot_binary(eg.ref, ty, .int_add, x, x);
+    let empty = db
+        .try_assert_pattern_domain(
+            PatternDomainFact {
+                class_id: x.class_id,
+                enum_decl_raw: 3u32,
+                active_variant_mask: 0u64,
+            }
+        ) match {
+        error EGraphErr.LatticeContradiction => true,
+        _ => false,
+    }
+    std.panic.assert(empty);
+    ok_eg(
+        db
+            .try_assert_pattern_domain(
+                PatternDomainFact {
+                    class_id: sum.class_id,
+                    enum_decl_raw: 3u32,
+                    active_variant_mask: 0b110u64,
+                }
+            )
+    );
+    ok_eg(
+        db
+            .try_assert_pattern_domain(
+                PatternDomainFact {
+                    class_id: y.class_id,
+                    enum_decl_raw: 3u32,
+                    active_variant_mask: 0b011u64,
+                }
+            )
+    );
+    let _ = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
+    let root = eg.find(sum.class_id);
+    std.panic.assert_eq(eg.find(y.class_id), root);
+    std.panic.assert_eq(db.lookup_pattern_domain(root).unwrap().active_variant_mask, 0b010u64);
+    let refused = db
+        .try_assert_pattern_domain(
+            PatternDomainFact {
+                class_id: root,
+                enum_decl_raw: 4u32,
+                active_variant_mask: 0b010u64,
+            }
+        ) match {
+        error EGraphErr.LatticeContradiction => true,
+        _ => false,
+    }
+    std.panic.assert(refused);
+}
+
+test barrier_occurrences_are_unique_and_consume_state_even_without_an_effect_flag {
+    var pool = SemanticPool.new();
+    let ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph.new();
+    var db = EgglogRelDb.new();
+    let z = Digest128.ZERO;
+    let origin =
+        ok_eg(eg.try_add_node(.seq_node, .none, ty, null, null, null, 0u64, 0u32, .p1, false, true, z));
+    let a =
+        ok_eg(eg.try_add_node(.seq_node, .none, ty, null, origin, null, 1u64, 0u32, .p1, false, true, z));
+    let b =
+        ok_eg(eg.try_add_node(.seq_node, .none, ty, null, origin, null, 1u64, 0u32, .p1, false, true, z));
+    std.panic.assert(a.class_id != b.class_id);
+    let invalid_union = eg.try_union_applied(a, b) match {
+        error EGraphErr.InvalidStateInterleaving => true,
+        _ => false,
+    }
+    std.panic.assert(invalid_union);
+    let zero = ok_eg(eg.try_add_const(ty, 0u64));
+    let discarded = slot_binary(eg.ref, ty, .int_mul, a, zero);
+    let _ = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
+    std.panic.assert(eg.find(discarded.class_id) != eg.find(zero.class_id));
+    std.panic.assert(eg.find(a.class_id) != eg.find(b.class_id));
+
+    var chosen = Vec<?ENodeId>.new();
+    for i in 0usize..eg.class_count() {
+        chosen.push(eg.class_row(EClassId.from_index(i).unwrap()).unwrap().ref_node);
+    }
+    ok_eg(verify_effectful_extraction(eg.ref, chosen.as_slice(), a.class_id));
+    let fork = [a.class_id, b.class_id];
+    let invalid_fork = verify_effectful_extraction_multi(eg.ref, chosen.as_slice(), fork.as_slice()) match {
+        error EGraphErr.InvalidStateInterleaving => true,
+        _ => false,
+    }
+    std.panic.assert(invalid_fork);
+    chosen.set(a.class_id.index(), chosen.get(b.class_id.index()).unwrap());
+    let substitution = verify_effectful_extraction(eg.ref, chosen.as_slice(), a.class_id) match {
+        error EGraphErr.InvalidNodeId => true,
+        _ => false,
+    }
+    std.panic.assert(substitution);
+}
+
+fn dp_leaf(eg: *SlottedEGraph, ty: TypeId, id: u64) -> AppliedId {
+    ok_eg(
+        eg
+            .try_add_node(
+                .stack_slot,
+                .none,
+                ty,
+                null,
+                null,
+                null,
+                id,
+                0u32,
+                .p5,
+                false,
+                false,
+                Digest128.ZERO,
+            ),
+    )
+}
+
+test frontier_requires_two_simultaneous_switches_to_make_sharing_profitable {
+    var pool = SemanticPool.new();
+    let ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph.new();
+    let x = dp_leaf(eg.ref, ty, 1u64);
+    let y = dp_leaf(eg.ref, ty, 2u64);
+    let z = dp_leaf(eg.ref, ty, 3u64);
+    let w = dp_leaf(eg.ref, ty, 4u64);
+    -- Independent alternatives cost 159 each. Switching just one
+    -- consumer to use S costs 159 + 63 > 159. Switching both wins.
+    let a = slot_binary(eg.ref, ty, .int_mul, x, z);
+    let b = slot_binary(eg.ref, ty, .int_mul, y, w);
+    let shared = slot_binary(eg.ref, ty, .int_mul, x, y);
+    let left = slot_binary(eg.ref, ty, .int_add, shared, z);
+    let right = slot_binary(eg.ref, ty, .bit_xor, shared, w);
+    let r1 = ok_eg(eg.try_union_applied(a, left));
+    let r2 = ok_eg(eg.try_union_applied(b, right));
+    let _ = ok_eg(eg.try_rebuild());
+    let roots = [r1, r2];
+    let regular_cfg = StatewalkExtractorConfig.DEFAULT;
+    let one = ok_eg(try_extract_statewalk_dp(eg.ref, r1, regular_cfg));
+    std.panic.assert_eq(one.total_cost, 159u64);
+    let plan = ok_eg(try_extract_statewalk_dp_multi(eg.ref, roots.as_slice(), regular_cfg));
+    std.panic.assert(not plan.used_reference_fallback);
+    std.panic.assert_eq(plan.total_cost, 285u64);
+    let l = plan.chosen_nodes.get(r1.index()).unwrap().unwrap();
+    let r = plan.chosen_nodes.get(r2.index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(l).unwrap().sub_op, AeSubOp.int_add);
+    std.panic.assert_eq(eg.node_row(r).unwrap().sub_op, AeSubOp.bit_xor);
+    -- An unreachable, over-wide and over-bound state must not poison
+    -- even the fallback for the two requested roots.
+    let unused =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .osdc_drop_node,
+                    .none,
+                    ty,
+                    null,
+                    null,
+                    null,
+                    0u64,
+                    0xFFFFu32,
+                    .p1,
+                    true,
+                    true,
+                    Digest128.ZERO,
+                )
+        );
+    var tight = StatewalkExtractorConfig.DEFAULT;
+    tight.max_frontier_states = 1u32;
+    tight.certified_frame_headroom = 0u32;
+    let fallback = ok_eg(try_extract_statewalk_dp_multi(eg.ref, roots.as_slice(), tight));
+    std.panic.assert(fallback.used_reference_fallback);
+    std.panic.assert_eq(fallback.total_cost, 318u64);
+    std.panic.assert_eq(fallback.total_frame_bytes, 0u32);
+    std.panic.assert(fallback.chosen_nodes.get(unused.class_id.index()).unwrap().is_none());
+}
+
+test frontier_budget_bounds_live_states_not_program_length_or_unrelated_chains {
+    var pool = SemanticPool.new();
+    let ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph.new();
+    let x = dp_leaf(eg.ref, ty, 1u64);
+    let y = dp_leaf(eg.ref, ty, 2u64);
+    var acc = x;
+    for _ in 0usize..4100usize {
+        acc = slot_binary(eg.ref, ty, .int_sub, acc, y);
+    }
+    var roots = Vec<EClassId>.new();
+    roots.push(acc.class_id);
+    for i in 0u32..12u32 {
+        let event =
+            ok_eg(
+                eg
+                    .try_add_node(
+                        .mem_store,
+                        .none,
+                        ty,
+                        null,
+                        null,
+                        null,
+                        i.as(u64),
+                        1u32.wrapping_shl(i),
+                        .p1,
+                        true,
+                        false,
+                        Digest128.ZERO,
+                    )
+            );
+        roots.push(event.class_id);
+    }
+    var cfg = StatewalkExtractorConfig.DEFAULT;
+    cfg.max_frontier_states = 1u32;
+    cfg.max_width = 1usize;
+    let plan = ok_eg(try_extract_statewalk_dp_multi(eg.ref, roots.as_slice(), cfg));
+    std.panic.assert(not plan.used_reference_fallback);
+    std.panic.assert(plan.explored_states > 4096u32);
+    std.panic.assert_eq(plan.max_width_observed, 1usize);
+    ok_eg(verify_effectful_extraction_multi(eg.ref, plan.chosen_nodes.as_slice(), roots.as_slice()));
+}
+
+test cyclic_frontier_discards_a_cheaper_backedge_and_retains_the_base_expression {
+    var pool = SemanticPool.new();
+    let ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph.new();
+    let x = dp_leaf(eg.ref, ty, 1u64);
+    let y = dp_leaf(eg.ref, ty, 2u64);
+    let quotient = slot_binary(eg.ref, ty, .int_udiv, x, y);
+    let z = Digest128.ZERO;
+    let neg =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_unary,
+                    .int_neg,
+                    ty,
+                    quotient,
+                    null,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    z,
+                ),
+        );
+    let twice =
+        ok_eg(eg.try_add_node(.int_unary, .int_neg, ty, neg, null, null, 0u64, 0u32, .p5, false, false, z));
+    let root = ok_eg(eg.try_union_applied(twice, quotient));
+    let _ = ok_eg(eg.try_rebuild());
+    let plan = ok_eg(try_extract_statewalk_dp(eg.ref, neg.class_id, StatewalkExtractorConfig.DEFAULT));
+    std.panic.assert(not plan.used_reference_fallback);
+    let selected = plan.chosen_nodes.get(root.index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(selected).unwrap().sub_op, AeSubOp.int_udiv);
+    ok_eg(verify_effectful_extraction(eg.ref, plan.chosen_nodes.as_slice(), neg.class_id));
+}
+
+test reference_projection_omits_the_variable_pruned_by_xor {
+    var pool = SemanticPool.new();
+    let ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph.new();
+    var db = EgglogRelDb.new();
+    let x = ok_eg(eg.try_add_slot_var(ty, 3u8));
+    let root = slot_binary(eg.ref, ty, .bit_xor, x, x);
+    let _ = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
+    var cfg = StatewalkExtractorConfig.DEFAULT;
+    cfg.max_frontier_states = 0u32;
+    let plan = ok_eg(try_extract_statewalk_dp(eg.ref, root.class_id, cfg));
+    std.panic.assert(plan.used_reference_fallback);
+    let chosen = plan.chosen_nodes.get(eg.find(root.class_id).index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(chosen).unwrap().op, FlowOpKind.const_int);
+    std.panic.assert(plan.chosen_nodes.get(x.class_id.index()).unwrap().is_none());
 }

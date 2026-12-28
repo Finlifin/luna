@@ -13,7 +13,7 @@ use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, SplNodeId}
 use luna_base.ExtraSlice;
 use luna_pool.TermId;
-use ops.{EarlyExitKind, FlowAtomicOp, FlowOpKind, RegionKind, SimdMemMode, SimdSubOp}
+use ops.{FlowAtomicOp, FlowOpKind, RegionKind, SimdMemMode, SimdSubOp}
 use soa_kit.{SoaRecord, SoaVec}
 use std.mem.{
     AllocErr,
@@ -1024,15 +1024,8 @@ where
             },
 
             .early_exit => {
-                let exit_kind = if graph.decode_packet(nid) is pkt? do {
-                    if graph.packet_aux(pkt, 0usize) is raw? do {
-                        EarlyExitKind.decode(raw).unwrap_or(EarlyExitKind.ret_val)
-                    } else {
-                        EarlyExitKind.ret_val
-                    }
-                } else {
-                    EarlyExitKind.ret_val
-                }
+                let pkt = graph.decode_packet(nid).ok_or(SplErr.InvalidBoundaryVertex)!;
+                let exit_kind = graph.early_exit_kind(pkt).ok_or(SplErr.InvalidBoundaryVertex)!;
                 let use_mask = packet_val_in_mask(graph, ctx, nid)!;
                 let akind = exit_kind match {
                     .break_loop => SplNodeKind.atom_break,

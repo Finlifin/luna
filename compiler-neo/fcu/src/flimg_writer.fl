@@ -1,5 +1,5 @@
 {-
-    Build FLIM v12 in directory order. The checksum table describes the
+    Build FLIM v15 in directory order. The checksum table describes the
     payload from ImportTable to EOF, excluding itself and the header.
     Header bytes 56..72 are zero while hashing the complete header page.
 -}
@@ -162,7 +162,8 @@ impl Archive {
         var entries = Vec<FlimgSectionDesc>.with_capacity(DIR_COUNT);
         -- Reserve header page and chunk checksum table directly in `out` without intermediate copies.
         pad(out.ref, FLIMG_PAGE_BYTES);
-        entries.push(FlimgSectionDesc { offset: 0u64, byte_len: FLIMG_PAGE_BYTES.as(u64), entry_count: 1u64 });
+        entries
+            .push(FlimgSectionDesc { offset: 0u64, byte_len: FLIMG_PAGE_BYTES.as(u64), entry_count: 1u64 });
         let table_bytes = chunks * 16usize;
         pad(out.ref, FLIMG_PAGE_BYTES + table_bytes);
         entries
@@ -304,7 +305,8 @@ pub fn publish_image(path: str, data: *Vec<u8>, .durability_fsync: bool = true) 
     {
         var id_word = 0u64;
         for k in 0usize..8usize {
-            id_word = builtin.math.bit_or(id_word, raw[24usize + k].*.as(u64).wrapping_shl((k * 8usize).as(u32)));
+            id_word =
+                builtin.math.bit_or(id_word, raw[24usize + k].*.as(u64).wrapping_shl((k * 8usize).as(u32)));
         }
         id_word
     } else {
@@ -329,7 +331,9 @@ pub fn publish_image(path: str, data: *Vec<u8>, .durability_fsync: bool = true) 
     error FlimgErr.IoFailed
 }
 
-fn persist(file: *File, data: *Vec<u8>, temp: str, path: str, durability_fsync: bool) -> !std.io.IoErr void {
+fn persist(file: *File, data: *Vec<u8>, temp: str, path: str, durability_fsync: bool) -> !std
+    .io
+    .IoErr void {
     file.write_bytes(data)!;
     if durability_fsync {
         file.sync_all()!;

@@ -65,17 +65,32 @@ fn split_result(
             and tag != RawTermTag.refinement;
         if tag == RawTermTag.error_qualified {
             for i in 2usize..pool.extra_slice(core).len_usize() {
-                let label = TermId.from_raw(pool.extra_word(core, i).unwrap()).ok_or(IirVerifyErr.MalformedTypeRef)!;
-                members.push(pool.try_instantiate(TypeRef.with_env(label, selected.env), Slice<TypeRef>.empty()).unwrap());
+                let label =
+                    TermId
+                        .from_raw(pool.extra_word(core, i).unwrap())
+                        .ok_or(IirVerifyErr.MalformedTypeRef)!;
+                members
+                    .push(
+                        pool
+                            .try_instantiate(TypeRef.with_env(label, selected.env), Slice<TypeRef>.empty())
+                            .unwrap(),
+                    );
             }
         }
         core = first(pool, core)!;
     }
-    let payload = pool.try_instantiate(TypeRef.with_env(core, selected.env), Slice<TypeRef>.empty()).unwrap();
+    let payload =
+        pool.try_instantiate(TypeRef.with_env(core, selected.env), Slice<TypeRef>.empty()).unwrap();
     return (payload, summary) while members.is_empty();
     for i in 1usize..pool.extra_slice(summary.core).len_usize() {
-        let label = TermId.from_raw(pool.extra_word(summary.core, i).unwrap()).ok_or(IirVerifyErr.MalformedTypeRef)!;
-        members.push(pool.try_instantiate(TypeRef.with_env(label, summary.env), Slice<TypeRef>.empty()).unwrap());
+        let label =
+            TermId
+                .from_raw(pool.extra_word(summary.core, i).unwrap())
+                .ok_or(IirVerifyErr.MalformedTypeRef)!;
+        members
+            .push(
+                pool.try_instantiate(TypeRef.with_env(label, summary.env), Slice<TypeRef>.empty()).unwrap(),
+            );
     }
 
     -- Use ordinary substitution to rebase distinct runtime environments
@@ -154,11 +169,16 @@ impl:types Lower {
         var ty = body.ty_of(root).ok_or(IirVerifyErr.MalformedTypeRef)!;
         let root_ty = ty;
         let inputs = body.env_params_slice();
-        let formal = if inputs.is_empty() {
+        -- Summary rows are indexed in the declaration's lexical
+        -- environment. Keep the physical indices for renamed(), even
+        -- when the prefix shares a delivery slot with a declared quote.
+        let start = self.declared_env_start.*;
+        return error IirVerifyErr.DanglingRuntimeEnv while start > inputs.len();
+        let formal = if start == inputs.len() {
             RuntimeEnvId.empty
         } else {
-            var atoms = Vec<RuntimeAtom>.with_capacity(inputs.len());
-            for i in 0usize..inputs.len() {
+            var atoms = Vec<RuntimeAtom>.with_capacity(inputs.len() - start);
+            for i in start..inputs.len() {
                 atoms
                     .push(
                         RuntimeAtom {
@@ -221,6 +241,7 @@ impl:types Lower {
         let pool = self.fc.*.pool;
         let body = self.body.*;
         let count = body.env_params_slice().len();
+        let owner = body.owner.*.raw_u32();
         let incoming = self.runtime.*;
         return error IirVerifyErr.DanglingRuntimeEnv while not incoming.is_empty()
             and pool.env_len(incoming) != count;
@@ -242,7 +263,7 @@ impl:types Lower {
                     .push(
                         RuntimeAtom {
                             kind: .rigid_param,
-                            payload_a: body.owner.*.raw_u32(),
+                            payload_a: owner,
                             payload_b: i.as(u32),
                         },
                     );
@@ -260,11 +281,14 @@ impl:types Lower {
         }
 
         for i in 0usize..count {
-            let entry = body.env_params_slice()[i].*;
+            let entry = self.body.*.env_params_slice()[i].*;
             return error IirVerifyErr.DanglingRuntimeEnv while entry.hole_index.as(usize) != i;
 
             let atom =
-                pool
+                self
+                    .fc
+                    .*
+                    .pool
                     .env_atom(incoming, i)
                     .unwrap_or(RuntimeAtom { kind: .bound_var, payload_a: i.as(u32), payload_b: 0u32 });
             if atom.is_global() {
@@ -282,8 +306,13 @@ impl:types Lower {
 
             if slot == ordered.len() {
                 ordered.push(atom);
-                let local = body.locals_slice()
-                    .get(entry.local.index()).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                let local =
+                    self
+                        .body
+                        .*
+                        .locals_slice()
+                        .get(entry.local.index())
+                        .ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
                 let carrier = self.specialize(TypeRef.with_env(entry.ty, local.ty.env))!;
                 self
                     .out
@@ -304,7 +333,7 @@ impl:types Lower {
                 .push(
                     RuntimeAtom {
                         kind: .rigid_param,
-                        payload_a: body.owner.*.raw_u32(),
+                        payload_a: owner,
                         payload_b: slot.as(u32),
                     },
                 );
@@ -312,10 +341,10 @@ impl:types Lower {
 
         self.remap_ready.* = true;
 
-        let locals = body.locals_slice();
+        let local_count = self.body.*.locals_slice().len();
         var at = 0usize;
-        for i in 0usize..locals.len() {
-            let local = body.locals_slice()[i].*;
+        for i in 0usize..local_count {
+            let local = self.body.*.locals_slice()[i].*;
             let ty = self.specialize(local.ty)!;
 
             -- Keep slot numbering shared with BodyIr, but do not send
@@ -331,11 +360,11 @@ impl:types Lower {
             continue while not local.is_param or local.is_env_param;
 
             let contracts = summary.words(self.words.*, 2usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
-            let attrs = ptr_attrs(pool.is_thin_pointer(ty.core), contracts.get(at));
+            let attrs = ptr_attrs(self.fc.*.pool.is_thin_pointer(ty.core), contracts.get(at));
             at += 1usize;
             continue while local.is_comptime;
 
-            let core = TypeId.from_term(pool, ty.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            let core = TypeId.from_term(self.fc.*.pool, ty.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
             self
                 .out
                 .*
@@ -355,9 +384,9 @@ impl:types Lower {
             self.out.*.locals.extend_from_slice(carriers);
         }
 
-        let deliveries = body.deliveries_slice();
-        for i in 0usize..deliveries.len() {
-            var record = body.deliveries_slice()[i].*;
+        let delivery_count = self.body.*.deliveries_slice().len();
+        for i in 0usize..delivery_count {
+            var record = self.body.*.deliveries_slice()[i].*;
 
             if record.source is .from_env_param(index) do {
                 let atom = self.remap.get(index.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;

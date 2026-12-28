@@ -18,7 +18,14 @@ use luna_base.{
     SymId,
     str_as_bytes,
 }
-use luna_fcu.{Fcu, FnVerificationSummary, VerificationRecord, VerifyFlags, compiler_abi_hash, publish_artifact}
+use luna_fcu.{
+    Fcu,
+    FnVerificationSummary,
+    VerificationRecord,
+    VerifyFlags,
+    compiler_abi_hash,
+    publish_artifact,
+}
 use luna_hir.{FileHir, HirItemTag, HirOwnerRecord}
 use luna_hydrate.{decode_flprod_full, encode_flprod}
 use luna_iir.{ArtifactKind, EnvAbiKind, IirUnit, PhysicalCodegenKey}
@@ -139,7 +146,8 @@ const INC_MAGIC_0: u8 = 70u8; -- 'F'
 const INC_MAGIC_1: u8 = 76u8; -- 'L'
 const INC_MAGIC_2: u8 = 73u8; -- 'I'
 const INC_MAGIC_3: u8 = 78u8; -- 'N'
-const INC_VERSION: u32 = 3u32;
+-- v5 uses owner-scoped helper symbols and has no global serial cursor.
+const INC_VERSION: u32 = 5u32;
 
 const INC_OWNER_PLAIN_FN: u8 = 1u8;
 const INC_OWNER_PUB: u8 = 2u8;
@@ -218,21 +226,19 @@ struct IncBundle {
     entry_sym_name: String,
     uses_effect_rt: bool,
     uses_capturing_rt: bool,
-    next_synth_serial: u32,
     first_local: u32,
     owners: Vec<IncOwnerEntry>,
     instances: Vec<IncInstanceEntry>,
     extras: Vec<IncExtraEntry>,
     ver_summaries: Vec<IncVerifiedEntry>,
-    raw_buf: ?Vec<u8>,
+    raw_buf: Vec<u8>,
     payload_off: usize,
     payload_len: usize,
 }
 
 impl IncBundle {
-    fn payload_slice(*self) -> &self Slice<u8> {
-        let raw? = self.raw_buf else { std.panic.panic("bundle payload is in use"); }
-        let base = raw.as_slice();
+    fn payload_slice(*self) -> &self.raw_buf.buffer() Slice<u8> {
+        let base = self.raw_buf.as_slice();
         let off = self.payload_off.*;
         let end = off + self.payload_len.*;
         base.slice(off, end).unwrap()
@@ -343,19 +349,9 @@ fn decode_env_abi(raw: u8) -> ?EnvAbiKind {
 }
 
 fn hash_atom_key(key: CguAtomKey) -> Digest128 {
-    var h = FastHasher128.new();
-    h.write_str("luna.flinc.atomkey.v1");
-    h.write_u32(key.domain.raw_u16().as(u32));
-    h.write_str(key.kind'tag_name);
-    let aug = key.augment_hash.bytes;
-    h.write_bytes(aug.as_slice());
-    h.write_u32(key.physical.decl.raw_u32());
-    let abi = key.physical.erased_abi_args.bytes;
-    h.write_bytes(abi.as_slice());
-    h.write_u8(encode_env_abi(key.physical.env_abi_kind));
-    let disp = key.physical.dispatch_hash.bytes;
-    h.write_bytes(disp.as_slice());
-    h.finish_128()
+    -- Only synthesized helpers and data use the extras index. Their
+    -- dispatch fingerprint and bound export name survive local renumbering.
+    Digest128.from_blake3_256(key.digest_256(key.physical.dispatch_hash).bytes)
 }
 
 fn is_inc_eligible_build(
@@ -364,14 +360,15 @@ fn is_inc_eligible_build(
     opts: SessionOptions,
     proj: *Project,
 ) -> bool {
-    let backend = native_pipeline.active_backend(cmd, opts);
+    -- Native dump routing may infer a pipeline from the optimization
+    -- level. An LLVM build must always go through the LLVM object cache.
     cmd == .build_cmd(.native_object)
         and not opts.no_cache
         and opts.hydrate_mode != .hotpatch
         and not req.emit_only
         and req.expression.is_empty()
         and not req.path.is_empty()
-        and (backend == .tpde or backend == .max_opt)
+        and (opts.backend == .tpde or opts.backend == .max_opt)
         and opts.debug == .none
         and not opts.separate_debug
         and proj.roots.len() == 1usize
@@ -388,20 +385,16 @@ fn inc_bundle_path(
     let stamp = native_hotpatch.compiler_stamp()?;
     let abi = compiler_abi_hash(opts.target);
     var h = FastHasher128.new();
-    h.write_str("luna.flinc.path.v1");
+    h.write_str("luna.flinc.path.v3");
+    h.write_u32(luna_pipeline.FLPROD_FORMAT_VERSION);
     let sb = stamp.bytes;
     h.write_bytes(sb.as_slice());
     let ab = abi.bytes;
     h.write_bytes(ab.as_slice());
     let cfg = proj.configuration.*.bytes;
     h.write_bytes(cfg.as_slice());
-    h.write_str(backend'tag_name);
-    h.write_u32(opts.opt_level.as(u32));
-    h.write_u32(opts.opt_size.as(u32));
-    h.write_str(opts.target_cpu'tag_name);
-    h.write_str(opts.debug'tag_name);
-    h.write_u32(opts.separate_debug.select(1u32, 0u32));
-    h.write_u32(opts.thin_lto.select(1u32, 0u32));
+    let build = target_backend.atom_build(opts, backend).bytes;
+    h.write_bytes(build.as_slice());
     h.write_u64(opts.hydrate_mem_budget);
     h.write_u64(req.entry.byte_length());
     h.write_str(req.entry);
@@ -651,8 +644,11 @@ fn diff_dirty_owners(
 }
 
 fn inc_bundle_meta_capacity(bundle: *IncBundle) -> usize {
-    var cap = 160usize + bundle.entry_sym_name.len() + bundle.owners.len() * 41usize
-        + bundle.extras.len() * 29usize;
+    var cap =
+        160usize
+            + bundle.entry_sym_name.len()
+            + bundle.owners.len() * 41usize
+            + bundle.extras.len() * 29usize;
     for i in 0usize..bundle.instances.len() {
         cap += 168usize + bundle.instances[i].sym_name.len();
     }
@@ -706,7 +702,6 @@ fn serialize_inc_bundle(bundle: *IncBundle) -> Vec<u8> {
         rt_flags = bit_or(rt_flags, 2u8);
     }
     out.push(rt_flags);
-    inc_push_u32(out.ref, bundle.next_synth_serial.*);
     inc_push_u32(out.ref, bundle.first_local.*);
     inc_push_u32(out.ref, bundle.owners.len().as(u32));
     inc_push_u32(out.ref, bundle.instances.len().as(u32));
@@ -787,7 +782,6 @@ fn deserialize_inc_bundle_owned(raw_buf: Vec<u8>) -> ?IncBundle {
     let rt_flags = inc_read_u8(cur.ref)?;
     let uses_capturing_rt = bit_and(rt_flags, 1u8) != 0u8;
     let uses_effect_rt = bit_and(rt_flags, 2u8) != 0u8;
-    let next_synth_serial = inc_read_u32(cur.ref)?;
     let first_local = inc_read_u32(cur.ref)?;
     let n_owners = inc_read_u32(cur.ref)?.as(usize);
     let n_instances = inc_read_u32(cur.ref)?.as(usize);
@@ -932,7 +926,6 @@ fn deserialize_inc_bundle_owned(raw_buf: Vec<u8>) -> ?IncBundle {
         entry_sym_name: entry_sym_name,
         uses_effect_rt: uses_effect_rt,
         uses_capturing_rt: uses_capturing_rt,
-        next_synth_serial: next_synth_serial,
         first_local: first_local,
         owners: owners,
         instances: instances,
@@ -1161,44 +1154,25 @@ fn compute_callee_sig_digest(
         h.write_bytes(dh.as_slice());
         let cabi = abi_by_key.get(pk).unwrap_or(Digest128.ZERO).bytes;
         h.write_bytes(cabi.as_slice());
-        let csym_name = if sym_by_key.get(pk) is csym? do {
-            fc.strings.get(csym).unwrap_or("")
-        } else {
-            ""
-        }
+        let csym_name = if sym_by_key.get(pk) is csym? do { fc.strings.get(csym).unwrap_or("") } else { "" }
         h.write_u64(csym_name.byte_length());
         h.write_str(csym_name);
     }
     h.finish_128()
 }
 
--- Transfer the allocation for the duration of decoding. Restore it on
--- both success and malformed input, before callers inspect the bundle.
 fn decode_bundle_products(
     bundle: *IncBundle,
     strings: *StringPool,
     skip_keys: ?*HashSet<PhysicalCodegenKey>,
     .skip_owner_decls: ?*HashSet<DeclId> = null,
-) -> ?Vec<CguProduct> {
-    let raw = bundle.raw_buf.take()?;
-    let off = bundle.payload_off.*;
-    let result = if raw.as_slice().slice(off, off + bundle.payload_len.*) is bytes? do {
-        decode_payload(bundle, bytes, strings, skip_keys, .skip_owner_decls = skip_owner_decls)
-    } else { null }
-    bundle.raw_buf.* = raw;
-    result
-}
-
-fn decode_payload(
-    bundle: *IncBundle,
-    payload: Slice<u8>,
-    strings: *StringPool,
-    skip_keys: ?*HashSet<PhysicalCodegenKey>,
-    .skip_owner_decls: ?*HashSet<DeclId> = null,
 ) -> ?Vec<CguProduct>
 where
-    requires separated(strings.meta_view(), payload),
+    requires separated(strings.meta_view(), bundle.raw_buf.buffer()),
 {
+    let begin = bundle.payload_off.*;
+    let end = begin.checked_add(bundle.payload_len.*)?;
+    let payload = bundle.raw_buf.as_slice().slice(begin, end)?;
     var out = Vec<CguProduct>.with_capacity(bundle.instances.len() + bundle.extras.len() + 4usize);
     for i in 0usize..bundle.instances.len() {
         let inst = bundle.instances[i];
@@ -1241,7 +1215,11 @@ fn hydrate_from_cached_bundle(
     output_path: str,
     image_digest: ?*Digest128,
     .link_args: ?Slice<str> = null,
-) -> bool {
+) -> bool
+where
+    requires separated(fc.strings.meta_view(), bundle.raw_buf.buffer())
+        and separated(fc, image_digest'reach),
+{
     var products? = decode_bundle_products(bundle, fc.strings, null) else { return false; }
     let entry_sym: ?SymId = if bundle.entry_sym_name.is_empty() {
         null
@@ -1277,10 +1255,12 @@ fn try_exact_bundle_hydrate(
     fc: *Fcu,
     image_digest: ?*Digest128,
     .prof: ?*timings.PhaseTimings = null,
-) -> bool {
+) -> bool
+where
+    requires separated(fc, image_digest'reach),
+{
     return false while not is_inc_eligible_build(cmd, req, opts, proj);
-    let backend = native_pipeline.active_backend(cmd, opts);
-    return false while backend != .tpde and backend != .max_opt;
+    let backend = opts.backend;
     let cdir? = semantic.effective_cache_dir(req, opts) else { return false; }
     let bpath? = inc_bundle_path(cdir.as_str(), proj, backend, opts, req) else { return false; }
     let bundle? = load_inc_bundle(bpath.as_str()) else { return false; }
@@ -1317,12 +1297,12 @@ fn unit_has_effect_or_dyn(unit: *IirUnit) -> bool {
     for i in 0usize..ops.len() {
         ops[i].* match {
             .dyn_cast
-                or .effect_computation
-                or .effect_run
-                or .effect_request
-                or .effect_handle
-                or .effect_resume
-                or .effect_using => return true,
+            or .effect_computation
+            or .effect_run
+            or .effect_request
+            or .effect_handle
+            or .effect_resume
+            or .effect_using => return true,
             _ => {},
         }
     }
@@ -1474,7 +1454,6 @@ fn persist_full_session_bundle(
         entry_sym_name: entry_name,
         uses_effect_rt: session.uses_effect_rt.*,
         uses_capturing_rt: session.uses_capturing_rt.*,
-        next_synth_serial: session.next_synth_serial.*,
         first_local: fc.decls.first_local(),
         owners: owners_copy,
         instances: instances,
@@ -1525,11 +1504,7 @@ fn encode_dirty_batch_for_persist(
             _ => return null,
         }
         let owner_decl = if i < dirty_synth_owners.len() {
-            if dirty_synth_owners[i].* is od? do {
-                od.raw_u32()
-            } else {
-                u32.MAX
-            }
+            if dirty_synth_owners[i].* is od? do { od.raw_u32() } else { u32.MAX }
         } else {
             u32.MAX
         }
@@ -1579,10 +1554,13 @@ fn persist_spliced_bundle(
     cur_owners: Slice<IncOwnerEntry>,
     replaced_keys: *HashSet<PhysicalCodegenKey>,
     replaced_decls: *HashSet<DeclId>,
-    compiled: *native_pipeline_lower.IncrementalCompileOutput,
+    dirty_units: *Vec<IirUnit>,
+    dirty_syms: *Vec<SymId>,
+    dirty_aug_hashes: Vec<Digest128>,
+    dirty_takes_ctx: *Vec<bool>,
+    dirty_max_frames: *Vec<?u32>,
     encoded_batch: *DirtyEncodedBatch,
     uses_effect_rt: bool,
-    next_synth_serial: u32,
 )
 where
     requires separated(fc, old_bundle),
@@ -1591,10 +1569,9 @@ where
 
     var abi_by_key =
         HashMap<PhysicalCodegenKey, Digest128>
-            .with_capacity(old_bundle.instances.len() + compiled.dirty_units.len());
+            .with_capacity(old_bundle.instances.len() + dirty_units.len());
     var sym_by_key =
-        HashMap<PhysicalCodegenKey, SymId>
-            .with_capacity(old_bundle.instances.len() + compiled.dirty_units.len());
+        HashMap<PhysicalCodegenKey, SymId>.with_capacity(old_bundle.instances.len() + dirty_units.len());
     for i in 0usize..old_bundle.instances.len() {
         let inst = old_bundle.instances[i];
         let _ = abi_by_key.insert(inst.physical_key.*, inst.abi_sig_hash.*);
@@ -1602,10 +1579,10 @@ where
             let _ = sym_by_key.insert(inst.physical_key.*, isym);
         }
     }
-    for i in 0usize..compiled.dirty_units.len() {
-        let u = compiled.dirty_units[i];
+    for i in 0usize..dirty_units.len() {
+        let u = dirty_units[i];
         let _ = abi_by_key.insert(u.physical_key.*, u.abi_sig_hash.*);
-        let _ = sym_by_key.insert(u.physical_key.*, compiled.dirty_syms[i].*);
+        let _ = sym_by_key.insert(u.physical_key.*, dirty_syms[i].*);
     }
     let old_payload = old_bundle.payload_slice();
 
@@ -1671,8 +1648,8 @@ where
         payload_cursor += len;
     }
 
-    var dirty_inst_off = Vec<u32>.with_capacity(compiled.dirty_units.len());
-    for i in 0usize..compiled.dirty_units.len() {
+    var dirty_inst_off = Vec<u32>.with_capacity(dirty_units.len());
+    for i in 0usize..dirty_units.len() {
         let blen = encoded_batch.unit_blobs[i].len();
         return while payload_cursor > u32.MAX.as(usize) or blen > u32.MAX.as(usize);
         dirty_inst_off.push(payload_cursor.as(u32));
@@ -1689,9 +1666,9 @@ where
     return while payload_cursor > u32.MAX.as(usize);
 
     -- Refresh verified summaries for re-verified dirty decls while keeping unchanged ones.
-    var updated_verified = HashMap<DeclId, IncVerifiedEntry>.with_capacity(compiled.dirty_units.len());
-    for i in 0usize..compiled.dirty_units.len() {
-        let did = compiled.dirty_units[i].key.decl.*;
+    var updated_verified = HashMap<DeclId, IncVerifiedEntry>.with_capacity(dirty_units.len());
+    for i in 0usize..dirty_units.len() {
+        let did = dirty_units[i].key.decl.*;
         continue while updated_verified.contains_key(did);
         if capture_verified_entry(fc, did) is entry? do {
             let _ = updated_verified.insert(did, entry);
@@ -1703,20 +1680,25 @@ where
         continue while updated_verified.contains_key(did);
         kept_ver_indices.push(i);
     }
-    var new_ver_list = Vec<IncVerifiedEntry>.with_capacity(compiled.dirty_units.len());
-    for i in 0usize..compiled.dirty_units.len() {
-        let did = compiled.dirty_units[i].key.decl.*;
+    var new_ver_list = Vec<IncVerifiedEntry>.with_capacity(dirty_units.len());
+    for i in 0usize..dirty_units.len() {
+        let did = dirty_units[i].key.decl.*;
         if updated_verified.remove(did) is entry? do {
             new_ver_list.push(entry);
         }
     }
 
-    let n_inst_total = kept_inst_idx.len() + compiled.dirty_units.len();
+    let n_inst_total = kept_inst_idx.len() + dirty_units.len();
     let n_ex_total = kept_ex_idx.len() + encoded_batch.extra_blobs.len();
     let n_ver_total = kept_ver_indices.len() + new_ver_list.len();
 
-    var est_meta = 256usize + old_bundle.entry_sym_name.len() + cur_owners.len() * 41usize
-        + n_inst_total * 208usize + n_ex_total * 29usize + n_ver_total * 128usize;
+    var est_meta =
+        256usize
+            + old_bundle.entry_sym_name.len()
+            + cur_owners.len() * 41usize
+            + n_inst_total * 208usize
+            + n_ex_total * 29usize
+            + n_ver_total * 128usize;
     var out = Vec<u8>.with_capacity(est_meta + payload_cursor + 32usize);
 
     out.push(INC_MAGIC_0);
@@ -1736,7 +1718,6 @@ where
         rt_flags = bit_or(rt_flags, 2u8);
     }
     out.push(rt_flags);
-    inc_push_u32(out.ref, next_synth_serial);
     inc_push_u32(out.ref, fc.decls.first_local());
     inc_push_u32(out.ref, cur_owners.len().as(u32));
     inc_push_u32(out.ref, n_inst_total.as(u32));
@@ -1773,11 +1754,11 @@ where
         inc_push_u32(out.ref, inst.flprod_len.*);
     }
 
-    for i in 0usize..compiled.dirty_units.len() {
-        let u = compiled.dirty_units[i];
+    for i in 0usize..dirty_units.len() {
+        let u = dirty_units[i];
         let pk = u.physical_key.*;
         var flags = 0u8;
-        if compiled.dirty_takes_ctx[i].* {
+        if dirty_takes_ctx[i].* {
             flags = bit_or(flags, INC_INST_TAKES_CTX);
         }
         if u.behavior.has_capturing_effect.* {
@@ -1790,14 +1771,14 @@ where
             flags = bit_or(flags, INC_INST_IS_TEST);
         }
         var max_frame = 0u32;
-        if compiled.dirty_max_frames[i].* is bound? do {
+        if dirty_max_frames[i].* is bound? do {
             flags = bit_or(flags, INC_INST_HAS_MAX_FRAME);
             max_frame = bound;
         }
         if unit_has_dyn_dispatch(u) {
             flags = bit_or(flags, INC_INST_HAS_DYN_DISPATCH);
         }
-        let sym_str = fc.strings.get(compiled.dirty_syms[i].*).unwrap_or("");
+        let sym_str = fc.strings.get(dirty_syms[i].*).unwrap_or("");
         let owner_bh = body_by_decl.get(pk.decl).unwrap_or(Digest128.ZERO);
         let callee_sig = compute_callee_sig_digest(fc, u, abi_by_key.ref, sym_by_key.ref);
         inc_push_u32(out.ref, pk.decl.raw_u32());
@@ -1806,7 +1787,7 @@ where
         inc_push_d128(out.ref, pk.dispatch_hash);
         inc_push_str(out.ref, sym_str);
         inc_push_d256(out.ref, u.content_hash.*);
-        inc_push_d128(out.ref, compiled.dirty_aug_hashes.get(i).unwrap());
+        inc_push_d128(out.ref, dirty_aug_hashes[i].*);
         inc_push_d128(out.ref, u.abi_sig_hash.*);
         inc_push_d128(out.ref, u.verified_hash.*);
         inc_push_d128(out.ref, owner_bh);
@@ -1846,7 +1827,7 @@ where
         let (rs, re) = copy_ranges.get(ri).unwrap();
         out.extend_from_slice(old_payload.slice(rs, re).unwrap());
     }
-    for i in 0usize..compiled.dirty_units.len() {
+    for i in 0usize..dirty_units.len() {
         out.extend_from_slice(encoded_batch.unit_blobs[i].as_slice());
     }
     for i in 0usize..encoded_batch.extra_blobs.len() {

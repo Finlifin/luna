@@ -104,7 +104,10 @@ fn callback_signature(
 
 -- Interface validation runs after the declaration and constant barriers,
 -- independently of whether this request will demand any concrete IIR.
-fn discover(fc: *Fcu, inputs: Slice<luna_elab.UnitInput>) -> !DriverErr Vec<Projection> {
+fn discover(fc: *Fcu, inputs: *Vec<luna_elab.UnitInput>) -> !DriverErr Vec<Projection>
+where
+    requires separated(fc, inputs.buffer()),
+{
     var plan = Vec<Projection>.new();
     var marked = std.collections.HashMap<DeclId, bool>.new();
     var pending = Vec<Tuple<DeclId, DeclId>>.new();
@@ -584,18 +587,22 @@ fn is_blanket_or_structural_subject(pool: *luna_pool.SemanticPool, subject: Term
     }
 }
 
-fn register_derived_links(hir: *luna_hir.FileHir, range: ExtraSlice, links: *Vec<?DeclId>) {
-    let owners = hir.owners_slice();
-    for k in 0usize..owners.len() {
-        if DeclId.new(range.start() + k.as(u32)) is mapped_decl? do {
-            let src_idx = owners[k].decl_id.*.index();
-            while links.len() <= src_idx {
-                links.push(null);
-            }
-            if links.get(src_idx).unwrap().is_none() {
-                links[src_idx].* = mapped_decl;
-            }
-        }
+fn register_derived_links(
+    hir: *luna_hir.FileHir,
+    range: ExtraSlice,
+    links: *Vec<?DeclId>,
+) -> !DriverErr void {
+    -- Source declarations occupy the prefix of this resolver session.
+    -- A cached expansion's temporary IDs belonged to another session
+    -- and may already denote unrelated downstream declarations.
+    return error DriverErr.CacheCorrupted while hir.owner_count() != range.len_usize()
+        or links.len() > u32.MAX.as(usize);
+    luna_hir.Derivation.rebase_generated(hir, links.len().as(u32))! {
+        _ => return error DriverErr.CacheCorrupted,
+    }
+    for i in 0usize..range.len_usize() {
+        let id = DeclId.new(range.start() + i.as(u32)).ok_or(DriverErr.CacheCorrupted)!;
+        links.push(id);
     }
 }
 
@@ -607,7 +614,10 @@ struct HydrationIndex {
     template_words: Vec<u32> = Vec<u32>.new(),
     templates: std
         .collections
-        .HashMap<usize, ExtraSlice> = std.collections.HashMap<usize, ExtraSlice>.new(),
+        .HashMap<usize, ExtraSlice> = std
+        .collections
+        .HashMap<usize, ExtraSlice>
+        .new(),
     initialized: bool = false,
     runtime: bool = false,
     derivers_loaded: bool = false,
@@ -881,7 +891,7 @@ fn hydrate_closure(
                 let di = index.generated[ui].get(k).unwrap();
                 continue while upstream_derived[di].hydrated.*;
                 let range = upstream_derived[di].range.*;
-                let candidate? = cached_template(
+                let restored? = cached_template(
                     index,
                     range,
                     target_file,
@@ -891,7 +901,8 @@ fn hydrate_closure(
                     complete = false;
                     break;
                 }
-                register_derived_links(candidate.ref, range, links);
+                var candidate = restored;
+                register_derived_links(candidate.ref, range, links)!;
                 scan_hir_refs(
                     candidate.ref,
                     links.as_slice(),
@@ -911,12 +922,13 @@ fn hydrate_closure(
                 derivations.expand(fc, files.as_slice(), problems.ref, .only_file = target_file)!;
             expanded.reverse();
             var ord = 0usize;
-            while expanded.pop() is candidate? do {
+            while expanded.pop() is restored? do {
+                var candidate = restored;
                 let di? = index.generated[ui].get(ord) else { break; }
                 ord += 1usize;
                 if not upstream_derived[di].hydrated.* {
                     let derived_range = upstream_derived[di].range.*;
-                    register_derived_links(candidate.ref, derived_range, links);
+                    register_derived_links(candidate.ref, derived_range, links)!;
                     scan_hir_refs(
                         candidate.ref,
                         links.as_slice(),
@@ -947,8 +959,8 @@ struct Sources {
     files: Vec<luna_hir.FileHir>,
     ranges: Vec<ExtraSlice>,
     links: Vec<?DeclId>,
-    names: Vec<SymId>,
-    paths: Vec<SymId>,
+    names: luna_elab.NameColumn,
+    paths: luna_elab.NameColumn,
     index: luna_elab.SourceNames,
     items: luna_elab.LanguageItems,
     build: luna_elab.BuildInputs,
@@ -986,8 +998,8 @@ impl Sources {
             files: files,
             ranges: ranges,
             links: links,
-            names: names,
-            paths: paths,
+            names: luna_elab.NameColumn { values: names },
+            paths: luna_elab.NameColumn { values: paths },
             index: index,
             items: items,
             build: build,
@@ -1113,8 +1125,8 @@ impl Sources {
         source.files = self.files.as_slice();
         source.ranges = self.ranges.as_slice();
         source.links = self.links;
-        source.package_names = self.names.as_slice();
-        source.module_names = self.paths.as_slice();
+        source.package_names = self.names;
+        source.module_names = self.paths;
         source.source_names = self.index;
         source.language_items = self.items;
         source.build_inputs = self.build.*;
@@ -1196,24 +1208,27 @@ fn number(fc: *Fcu, n: u64) -> TermId {
 
 fn handle(fc: *Fcu, unit: *IirUnit, job: Projection, session: *MetaSession) -> TermId {
     let seal = fc.pool.intern(RawTermTag.val_nominal, 0u32, [job.seal.raw_u32(), u32.MAX, 0u32].as_slice());
-    let words =
-        [
-            job.handle.raw_u32(),
-            u32.MAX,
-            5u32,
-            number(fc, session.id()).raw_u32(),
-            fc.pool.alloc_term(RawTermTag.val_str, unit.symbol.*.raw_u32()).raw_u32(),
-            number(fc, unit.params.len().as(u64)).raw_u32(),
-            TermId.val_true.raw_u32(),
-            seal.raw_u32(),
-        ];
+    let words = [
+        job.handle.raw_u32(),
+        u32.MAX,
+        5u32,
+        number(fc, session.id()).raw_u32(),
+        fc.pool.alloc_term(RawTermTag.val_str, unit.symbol.*.raw_u32()).raw_u32(),
+        number(fc, unit.params.len().as(u64)).raw_u32(),
+        TermId.val_true.raw_u32(),
+        seal.raw_u32(),
+    ];
     fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
 }
 
 fn snapshot(unit: *IirUnit, job: Projection) -> !DriverErr MetaSession where quote fc: *Fcu {
+    luna_iir.verify_iir_unit(unit, fc.pool)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+
     var failed = false;
     var session =
-        prepare_pipeline_session(
+        prepare_verified(
             fc,
             unit,
             |t| {
@@ -1248,8 +1263,6 @@ where
     requires separated(union_view(fc, sources), union_view(unit, session)),
 {
     sources.ensure_hydrated(fc, job.callback)!;
-    var input = sources.input(job.callback).ok_or(DriverErr.CompilationFailed)!;
-    input.meta_session = session;
     var budget = VmBudget.default_budget();
     budget.max_steps = sources.fuel.*;
 
@@ -1262,6 +1275,8 @@ where
                 return error codegen
                     .failure(fc, job.callback, "pipeline projection", "callback body is unavailable"),
         }
+        var input = sources.input(job.callback).ok_or(DriverErr.CompilationFailed)!;
+        input.meta_session = session;
         luna_elab.eval_frozen(pt.ref, read.view(), args.as_slice(), budget.ref, .input = input)# {
             luna_base.emit_diag(d) => frontend.record(diags.ref, d),
         }
@@ -1371,6 +1386,21 @@ where
     }
 }
 
+-- Consume the renderer before demanding any additional body or
+-- interning a label. Its captures may refer to the source FCU.
+fn render_types(
+    types: *Vec<TypeRef>,
+    result: TypeRef,
+    describe: %c fn(TypeRef) -> String,
+) -> Vec<String> where c: Type.vars.Closure, requires repeatable(describe) {
+    var labels = Vec<String>.new();
+    for i in 0usize..types.len() {
+        labels.push(describe(types.get(i).unwrap()));
+    }
+    labels.push(describe(result));
+    labels
+}
+
 pub fn prepare_pipeline_session(
     fc: *Fcu,
     unit: *IirUnit,
@@ -1379,6 +1409,7 @@ pub fn prepare_pipeline_session(
 where
     c: Type.vars.Closure,
     requires repeatable(describe),
+    requires separated(describe'reach, fc.pool),
     outcomes
         modify(fc)
             and read(unit)
@@ -1389,6 +1420,14 @@ where
         _ => return error DriverErr.CompilationFailed,
     }
 
+    prepare_verified(fc, unit, describe)
+}
+
+fn prepare_verified(
+    fc: *Fcu,
+    unit: *IirUnit,
+    describe: %c fn(TypeRef) -> String,
+) -> !DriverErr MetaSession where c: Type.vars.Closure, requires repeatable(describe) {
     let decl = unit.key.decl.*;
     let symbol = unit.symbol.*;
     return error DriverErr.CompilationFailed while symbol == SymId.empty
@@ -1416,20 +1455,21 @@ where
     let result = TypeRef.with_env(unit.return_ty.*.term(), unit.return_env.*);
     let body = luna_iir.dump_iir(unit, fc.pool);
 
-    var formals = Vec<Tuple<?SymId, TypeRef>>.new();
+    let labels = render_types(param_types.ref, result, describe);
+    var formals = Vec<?SymId>.new();
     for i in 0usize..param_locals.len() {
-        formals.push((local_name(fc, decl, param_locals.get(i).unwrap()), param_types.get(i).unwrap()));
+        formals.push(local_name(fc, decl, param_locals.get(i).unwrap()));
     }
     var parameters = Vec<IirParameter>.new();
 
     for i in 0usize..formals.len() {
-        let (source, t) = formals.get(i).unwrap();
+        let source = formals.get(i).unwrap();
         let name = if source is id? do { id } else { text(fc, std.fmt.format("arg{}", i).as_str())! }
-        let label = describe(t);
+        let label = labels.ref [i];
         parameters.push(IirParameter { name: name, type_name: text(fc, label.as_str())! });
     }
 
-    let ret = describe(result);
+    let ret = labels.ref [formals.len()];
     let snapshot = FrozenFunction {
         symbol: symbol,
         parameters: parameters,
@@ -1505,15 +1545,14 @@ test pipeline_contracts_are_checked_even_when_no_iir_is_requested {
     let path = std.fmt.format("/tmp/luna-projection-{}.fl", std.process.id());
     var engine = DriverEngine.new(SessionOptions.default_options());
     let req = requests.SemanticRequest { path: path.as_str() }
-    let invalid =
-        [
-            "^{__flurry_pipeline:true} fn runtime() {}",
-            "comptime fn callback(ir:u32) {} ^{__flurry_pipeline_projection:callback} fn target() {}",
-            "^{__flurry_pipeline:true} comptime fn callback(ir:u32) {} const domain = "
-            "{__flurry_pipeline_projection:callback} ^domain fn target() {}",
-            "struct Func {} ^{__flurry_pipeline:true} comptime fn callback(ir:Func) {} "
-            "^{__flurry_pipeline_projection:callback} fn target() {}",
-        ];
+    let invalid = [
+        "^{__flurry_pipeline:true} fn runtime() {}",
+        "comptime fn callback(ir:u32) {} ^{__flurry_pipeline_projection:callback} fn target() {}",
+        "^{__flurry_pipeline:true} comptime fn callback(ir:u32) {} const domain = "
+        "{__flurry_pipeline_projection:callback} ^domain fn target() {}",
+        "struct Func {} ^{__flurry_pipeline:true} comptime fn callback(ir:Func) {} "
+        "^{__flurry_pipeline_projection:callback} fn target() {}",
+    ];
     for i in 0usize..invalid.len() {
         engine.set_overlay(req.path, invalid[i].*).unwrap();
         let result = engine.execute_semantic(.check_cmd, req).unwrap();

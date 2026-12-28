@@ -116,8 +116,7 @@ test cold_materialization_sinks_into_cold_block_only {
                     MachOperand.symbol_ref(MachSymId.new(1u32).unwrap()),
                     MachOperand.use_reg(msg_ptr, .gpr64),
                     MachOperand.use_reg(msg_len, .gpr64),
-                ]
-                    .as_slice(),
+                ].as_slice(),
                 .flags = call_f,
             )
             .unwrap();
@@ -222,8 +221,7 @@ test cold_block_splitting_emits_text_cold_section_and_pc32_relocs {
                     [
                         MachOperand.def_reg(r_rdi, .gpr64),
                         MachOperand.symbol_ref(MachSymId.new(0u32).unwrap()),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                 )
                 .unwrap();
         let c_len =
@@ -247,8 +245,7 @@ test cold_block_splitting_emits_text_cold_section_and_pc32_relocs {
                     [
                         MachOperand.fixed_def_reg(r_ret, .gpr64, rax),
                         MachOperand.symbol_ref(MachSymId.new(1u32).unwrap()),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                     .flags = call_f,
                 )
                 .unwrap();
@@ -267,8 +264,7 @@ test cold_block_splitting_emits_text_cold_section_and_pc32_relocs {
                     [
                         MachOperand.fixed_def_reg(r_hot_ret, .gpr64, rax),
                         MachOperand.symbol_ref(MachSymId.new(2u32).unwrap()),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                     .flags = call_f,
                 )
                 .unwrap();
@@ -440,8 +436,7 @@ test direct_call_split_emits_balanced_ipra_patch_points_and_precise_clobbers {
                 [
                     MachOperand.fixed_def_reg(v_res, .gpr64, rax),
                     MachOperand.symbol_ref(MachSymId.new(0u32).unwrap()),
-                ]
-                    .as_slice(),
+                ].as_slice(),
                 .flags = call_f,
             )
             .unwrap();
@@ -453,8 +448,7 @@ test direct_call_split_emits_balanced_ipra_patch_points_and_precise_clobbers {
                     MachOperand.def_reg(v_res, .gpr64),
                     MachOperand.use_reg(v_res, .gpr64),
                     MachOperand.use_reg(v_keep, .gpr64),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             )
             .unwrap();
     var term = MachInstFlags.empty();
@@ -554,78 +548,193 @@ test gamma_branch_cold_noreturn_arm_lowers_hot_fallthrough_and_splits_text_cold 
     var g = FlowGraph.new(key.physical, SymId.empty);
     let cond = g.alloc_region_arg_val().unwrap();
     let x = g.alloc_region_arg_val().unwrap();
-    let root = g.append_region(FlowRegionRow {
-        kind: RegionKind.fn_region, purity_bound: PurityTier.p4, owner_node: null, parent: null,
-        args: g.push_extra_words([cond.raw_u32(), x.raw_u32()].as_slice()),
-        results: ExtraSlice.EMPTY, state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
-    });
+    let root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p4,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([cond.raw_u32(), x.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                }
+            );
     g.root_region = root;
     let cold_row = FlowNodeColdRow {
-        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
     }
     var arm_row = FlowRegionRow {
-        kind: RegionKind.gamma, purity_bound: PurityTier.p4, owner_node: null, parent: root,
-        args: ExtraSlice.EMPTY, results: ExtraSlice.EMPTY, state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY,
+        kind: RegionKind.gamma,
+        purity_bound: PurityTier.p4,
+        owner_node: null,
+        parent: root,
+        args: ExtraSlice.EMPTY,
+        results: ExtraSlice.EMPTY,
+        state_in: ExtraSlice.EMPTY,
+        state_out: ExtraSlice.EMPTY,
         nodes: ExtraSlice.EMPTY,
     }
     let then_rid = g.append_region(arm_row);
     let else_rid = g.append_region(arm_row);
-    let gamma = g.append_node(FlowNodeHotRow {
-        op: FlowOpKind.gamma_branch, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty_i64,
-        data: g.encode_packet([cond].as_slice(), Slice<StateChainId>.empty(), [ty_i64].as_slice(),
-            Slice<StateChainId>.empty(), [then_rid.raw_u32(), else_rid.raw_u32()].as_slice()),
-    }, cold_row, RuntimeEnvId.empty);
+    let gamma =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.gamma_branch,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [cond].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [then_rid.raw_u32(), else_rid.raw_u32()].as_slice(),
+                        ),
+                },
+                cold_row,
+                RuntimeEnvId.empty
+            );
     arm_row.owner_node = gamma;
 
     -- `then` arm is a cold panic path (`const_str` + 2 constants + `noreturn` call -> >= 24B).
-    let msg = g.append_node(FlowNodeHotRow {
-        op: FlowOpKind.const_str, flags: FlowNodeFlags.PURE_PACKET, region: then_rid, result_ty: ty_i64,
-        data: g.encode_packet(Slice<FlowValId>.empty(), Slice<StateChainId>.empty(), [ty_i64].as_slice(),
-            Slice<StateChainId>.empty(), [0u32, 32u32].as_slice()),
-    }, cold_row, RuntimeEnvId.empty);
-    let c_line = g.append_node(FlowNodeHotRow {
-        op: FlowOpKind.const_int, flags: FlowNodeFlags.PURE_INLINE, region: then_rid, result_ty: ty_i64,
-        data: 12345u64,
-    }, cold_row, RuntimeEnvId.empty);
-    let panic_call = g.append_node(FlowNodeHotRow {
-        op: FlowOpKind.apply_direct, flags: FlowNodeFlags.PURE_PACKET, region: then_rid, result_ty: ty_nr,
-        data: g.encode_packet(
-            [FlowValId.out_at(msg.raw_u32()).unwrap(), FlowValId.out_at(c_line.raw_u32()).unwrap()].as_slice(),
-            Slice<StateChainId>.empty(), Slice<TypeId>.empty(), Slice<StateChainId>.empty(), [1u32, 0u32].as_slice(),
-        ),
-    }, cold_row, RuntimeEnvId.empty);
+    let msg =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.const_str,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: then_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            Slice<FlowValId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32, 32u32].as_slice(),
+                        ),
+                },
+                cold_row,
+                RuntimeEnvId.empty
+            );
+    let c_line =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: then_rid,
+                    result_ty: ty_i64,
+                    data: 12345u64,
+                },
+                cold_row,
+                RuntimeEnvId.empty
+            );
+    let panic_call =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.apply_direct,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: then_rid,
+                    result_ty: ty_nr,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(msg.raw_u32()).unwrap(),
+                                FlowValId.out_at(c_line.raw_u32()).unwrap(),
+                            ].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            [1u32, 0u32].as_slice(),
+                        ),
+                },
+                cold_row,
+                RuntimeEnvId.empty
+            );
     var trow = arm_row;
     trow.nodes = g.push_extra_words([msg.raw_u32(), c_line.raw_u32(), panic_call.raw_u32()].as_slice());
     let _ = g.try_update_region_row(then_rid, trow);
 
     -- `else` arm is the hot continuation (`x + 1`).
-    let c1 = g.append_node(FlowNodeHotRow {
-        op: FlowOpKind.const_int, flags: FlowNodeFlags.PURE_INLINE, region: else_rid, result_ty: ty_i64,
-        data: 1u64,
-    }, cold_row, RuntimeEnvId.empty);
-    let add = g.append_node(FlowNodeHotRow {
-        op: FlowOpKind.int_binary, flags: FlowNodeFlags.PURE_PACKET, region: else_rid, result_ty: ty_i64,
-        data: g.encode_packet([x, FlowValId.out_at(c1.raw_u32()).unwrap()].as_slice(), Slice<StateChainId>.empty(),
-            [ty_i64].as_slice(), Slice<StateChainId>.empty(), [0u32].as_slice()),
-    }, cold_row, RuntimeEnvId.empty);
+    let c1 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: else_rid,
+                    result_ty: ty_i64,
+                    data: 1u64,
+                },
+                cold_row,
+                RuntimeEnvId.empty
+            );
+    let add =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: else_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [x, FlowValId.out_at(c1.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32].as_slice(),
+                        ),
+                },
+                cold_row,
+                RuntimeEnvId.empty
+            );
     var erow = arm_row;
     erow.nodes = g.push_extra_words([c1.raw_u32(), add.raw_u32()].as_slice());
     erow.results = g.push_extra_words([FlowValId.out_at(add.raw_u32()).unwrap().raw_u32()].as_slice());
     let _ = g.try_update_region_row(else_rid, erow);
 
-    let ret = g.append_node(FlowNodeHotRow {
-        op: FlowOpKind.early_exit, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty_i64,
-        data: g.encode_packet([FlowValId.out_at(gamma.raw_u32()).unwrap()].as_slice(), Slice<StateChainId>.empty(),
-            Slice<TypeId>.empty(), Slice<StateChainId>.empty(), Slice<u32>.empty()),
-    }, cold_row, RuntimeEnvId.empty);
+    let ret =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [FlowValId.out_at(gamma.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            Slice<u32>.empty(),
+                        ),
+                },
+                cold_row,
+                RuntimeEnvId.empty
+            );
     var rrow = g.region_row(root).unwrap();
     rrow.nodes = g.push_extra_words([gamma.raw_u32(), ret.raw_u32()].as_slice());
     let _ = g.try_update_region_row(root, rrow);
 
-    var mfunc = lower_flow_to_mach_x86(
-        g.ref,
-        IselConfig { certified_max_frame: 256u32, features: IsaFeatureMask.x86_64_v3() },
-    ).unwrap();
+    var mfunc =
+        lower_flow_to_mach_x86(
+            g.ref,
+            IselConfig { certified_max_frame: 256u32, features: IsaFeatureMask.x86_64_v3() },
+        )
+            .unwrap();
     -- Cold `then` arm is automatically marked `is_cold = true, exec_weight = 1`.
     var saw_cold_block = false;
     for bi in 1usize..mfunc.block_count() {
@@ -640,10 +749,17 @@ test gamma_branch_cold_noreturn_arm_lowers_hot_fallthrough_and_splits_text_cold 
     let target = RegTargetConfig.x86_64_flurry_fast();
     let _ = allocate_chordal(mfunc.ref, target).unwrap();
     verify_allocation(mfunc.ref, target).unwrap();
-    let out = emit_mach_func_x86(
-        mfunc.ref,
-        EmitMachConfig { key: key, hydrate_group: HydrateGroupId.primary, target: target, features: IsaFeatureMask.x86_64_v3() },
-    ).unwrap();
+    let out =
+        emit_mach_func_x86(
+            mfunc.ref,
+            EmitMachConfig {
+                key: key,
+                hydrate_group: HydrateGroupId.primary,
+                target: target,
+                features: IsaFeatureMask.x86_64_v3(),
+            },
+        )
+            .unwrap();
     -- Cold panic arm splits into `.text.cold` automatically!
     std.panic.assert_eq(out.product.header.section_tocs.len(), 2usize);
     std.panic.assert_eq(out.product.header.section_tocs.get(1usize).unwrap().kind, SectionKind.text_cold);
@@ -677,41 +793,147 @@ test multiblock_cold_diamond_propagates_cold_and_splits_as_unit {
     call_f.is_call = true;
     call_f.has_side_effect = true;
 
-    let e_tst = f.push_inst(X86MachOp.test_rr64.code(), [MachOperand.use_reg(x, .gpr64), MachOperand.use_reg(x, .gpr64)].as_slice(), .flags = cmp_f).unwrap();
-    let e_br = f.push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(cold_head)].as_slice(), .flags = cond).unwrap();
-    let e_jmp = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(hot)].as_slice(), .flags = term).unwrap();
+    let e_tst =
+        f
+            .push_inst(
+                X86MachOp.test_rr64.code(),
+                [MachOperand.use_reg(x, .gpr64), MachOperand.use_reg(x, .gpr64)].as_slice(),
+                .flags = cmp_f,
+            )
+            .unwrap();
+    let e_br =
+        f
+            .push_inst(
+                X86MachOp.jcc_z.code(),
+                [MachOperand.branch_target(cold_head)].as_slice(),
+                .flags = cond,
+            )
+            .unwrap();
+    let e_jmp =
+        f
+            .push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(hot)].as_slice(), .flags = term)
+            .unwrap();
 
     let h_ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
 
-    let ch_tst = f.push_inst(X86MachOp.test_rr64.code(), [MachOperand.use_reg(x, .gpr64), MachOperand.use_reg(x, .gpr64)].as_slice(), .flags = cmp_f).unwrap();
-    let ch_br = f.push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(cold_a)].as_slice(), .flags = cond).unwrap();
-    let ch_jmp = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(cold_b)].as_slice(), .flags = term).unwrap();
+    let ch_tst =
+        f
+            .push_inst(
+                X86MachOp.test_rr64.code(),
+                [MachOperand.use_reg(x, .gpr64), MachOperand.use_reg(x, .gpr64)].as_slice(),
+                .flags = cmp_f,
+            )
+            .unwrap();
+    let ch_br =
+        f
+            .push_inst(
+                X86MachOp.jcc_z.code(),
+                [MachOperand.branch_target(cold_a)].as_slice(),
+                .flags = cond,
+            )
+            .unwrap();
+    let ch_jmp =
+        f
+            .push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(cold_b)].as_slice(), .flags = term)
+            .unwrap();
 
-    let ca_lea = f.push_inst(X86MachOp.lea_rip_sym.code(), [MachOperand.def_reg(r_rdi, .gpr64), MachOperand.symbol_ref(MachSymId.new(0u32).unwrap())].as_slice()).unwrap();
-    let ca_call = f.push_inst(X86MachOp.call_sym.code(), [MachOperand.fixed_def_reg(r_ret, .gpr64, rax), MachOperand.symbol_ref(MachSymId.new(1u32).unwrap())].as_slice(), .flags = call_f).unwrap();
+    let ca_lea =
+        f
+            .push_inst(
+                X86MachOp.lea_rip_sym.code(),
+                [MachOperand.def_reg(r_rdi, .gpr64), MachOperand.symbol_ref(MachSymId.new(0u32).unwrap())]
+                    .as_slice(),
+            )
+            .unwrap();
+    let ca_call =
+        f
+            .push_inst(
+                X86MachOp.call_sym.code(),
+                [
+                    MachOperand.fixed_def_reg(r_ret, .gpr64, rax),
+                    MachOperand.symbol_ref(MachSymId.new(1u32).unwrap()),
+                ].as_slice(),
+                .flags = call_f,
+            )
+            .unwrap();
     let ca_ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
 
-    let cb_lea = f.push_inst(X86MachOp.lea_rip_sym.code(), [MachOperand.def_reg(r_rdi, .gpr64), MachOperand.symbol_ref(MachSymId.new(2u32).unwrap())].as_slice()).unwrap();
-    let cb_call = f.push_inst(X86MachOp.call_sym.code(), [MachOperand.fixed_def_reg(r_ret, .gpr64, rax), MachOperand.symbol_ref(MachSymId.new(1u32).unwrap())].as_slice(), .flags = call_f).unwrap();
+    let cb_lea =
+        f
+            .push_inst(
+                X86MachOp.lea_rip_sym.code(),
+                [MachOperand.def_reg(r_rdi, .gpr64), MachOperand.symbol_ref(MachSymId.new(2u32).unwrap())]
+                    .as_slice(),
+            )
+            .unwrap();
+    let cb_call =
+        f
+            .push_inst(
+                X86MachOp.call_sym.code(),
+                [
+                    MachOperand.fixed_def_reg(r_ret, .gpr64, rax),
+                    MachOperand.symbol_ref(MachSymId.new(1u32).unwrap()),
+                ].as_slice(),
+                .flags = call_f,
+            )
+            .unwrap();
     let cb_ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
 
     let regs = Slice<VReg>.empty();
     let blocks = Slice<MachBlockId>.empty();
-    f.set_block_contents(entry, [e_tst, e_br, e_jmp].as_slice(), regs, [cold_head, hot].as_slice(), blocks, regs).unwrap();
+    f
+        .set_block_contents(
+            entry,
+            [e_tst, e_br, e_jmp].as_slice(),
+            regs,
+            [cold_head, hot].as_slice(),
+            blocks,
+            regs,
+        )
+        .unwrap();
     f.set_block_contents(hot, [h_ret].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
-    f.set_block_contents(cold_head, [ch_tst, ch_br, ch_jmp].as_slice(), regs, [cold_a, cold_b].as_slice(), [entry].as_slice(), regs).unwrap();
-    f.set_block_contents(cold_a, [ca_lea, ca_call, ca_ret].as_slice(), regs, blocks, [cold_head].as_slice(), regs).unwrap();
-    f.set_block_contents(cold_b, [cb_lea, cb_call, cb_ret].as_slice(), regs, blocks, [cold_head].as_slice(), regs).unwrap();
+    f
+        .set_block_contents(
+            cold_head,
+            [ch_tst, ch_br, ch_jmp].as_slice(),
+            regs,
+            [cold_a, cold_b].as_slice(),
+            [entry].as_slice(),
+            regs,
+        )
+        .unwrap();
+    f
+        .set_block_contents(
+            cold_a,
+            [ca_lea, ca_call, ca_ret].as_slice(),
+            regs,
+            blocks,
+            [cold_head].as_slice(),
+            regs,
+        )
+        .unwrap();
+    f
+        .set_block_contents(
+            cold_b,
+            [cb_lea, cb_call, cb_ret].as_slice(),
+            regs,
+            blocks,
+            [cold_head].as_slice(),
+            regs,
+        )
+        .unwrap();
 
-    let out = emit_mach_func_x86(
-        f.ref,
-        EmitMachConfig {
-            key: make_test_cgu_key(),
-            hydrate_group: HydrateGroupId.primary,
-            target: RegTargetConfig.x86_64_flurry_fast(),
-            features: IsaFeatureMask.x86_64_v3(),
-        },
-    ).unwrap();
+    let out =
+        emit_mach_func_x86(
+            f.ref,
+            EmitMachConfig {
+                key: make_test_cgu_key(),
+                hydrate_group: HydrateGroupId.primary,
+                target: RegTargetConfig.x86_64_flurry_fast(),
+                features: IsaFeatureMask.x86_64_v3(),
+            },
+        )
+            .unwrap();
     std.panic.assert_eq(out.product.header.section_tocs.len(), 2usize);
     std.panic.assert_eq(out.product.header.bb_layout.get(entry.index()).unwrap().section_idx, 0u32);
     std.panic.assert_eq(out.product.header.bb_layout.get(hot.index()).unwrap().section_idx, 0u32);
@@ -724,7 +946,12 @@ test multiblock_cold_diamond_propagates_cold_and_splits_as_unit {
 test reload_state_preserves_spill_across_heap_store_and_shift {
     var f = MachFunc.new(SymId.empty);
     let entry = f.add_block().unwrap();
-    let slot = f.add_spill_slot(SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: SpillSlotKind.spill }).unwrap();
+    let slot =
+        f
+            .add_spill_slot(
+                SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: SpillSlotKind.spill },
+            )
+            .unwrap();
     let v_ptr = f.new_vreg(.gpr64).unwrap();
     let v_val = f.new_vreg(.gpr64).unwrap();
     let v_sh = f.new_vreg(.gpr64).unwrap();
@@ -747,19 +974,74 @@ test reload_state_preserves_spill_across_heap_store_and_shift {
     term.is_terminator = true;
 
     -- pos 0: heap store `[rdi + 0] = rax` (pre-edit reloads `slot -> r8`)
-    let st = f.push_inst(X86MachOp.mov_mr64.code(), [MachOperand.use_reg(v_ptr, .gpr64), MachOperand.use_reg(v_val, .gpr64), MachOperand.imm_i32(0i32)].as_slice(), .flags = wf).unwrap();
+    let st =
+        f
+            .push_inst(
+                X86MachOp.mov_mr64.code(),
+                [
+                    MachOperand.use_reg(v_ptr, .gpr64),
+                    MachOperand.use_reg(v_val, .gpr64),
+                    MachOperand.imm_i32(0i32),
+                ].as_slice(),
+                .flags = wf,
+            )
+            .unwrap();
     -- pos 1: shift `r9 <<= 2`
-    let sh = f.push_inst(X86MachOp.shl_ri8.code(), [MachOperand.def_reg(v_sh, .gpr64), MachOperand.tied_use(v_sh, .gpr64, 0u8), MachOperand.imm_i32(2i32)].as_slice(), .flags = shf).unwrap();
+    let sh =
+        f
+            .push_inst(
+                X86MachOp.shl_ri8.code(),
+                [
+                    MachOperand.def_reg(v_sh, .gpr64),
+                    MachOperand.tied_use(v_sh, .gpr64, 0u8),
+                    MachOperand.imm_i32(2i32),
+                ].as_slice(),
+                .flags = shf,
+            )
+            .unwrap();
     -- pos 2: `add rax, r8` (pre-edit requests reload `slot -> r8`, which MUST be elided because `r8` still holds `slot`!)
-    let add = f.push_inst(X86MachOp.add_rr64.code(), [MachOperand.def_reg(v_val, .gpr64), MachOperand.tied_use(v_val, .gpr64, 0u8), MachOperand.use_reg(v_sp, .gpr64)].as_slice(), .flags = shf).unwrap();
+    let add =
+        f
+            .push_inst(
+                X86MachOp.add_rr64.code(),
+                [
+                    MachOperand.def_reg(v_val, .gpr64),
+                    MachOperand.tied_use(v_val, .gpr64, 0u8),
+                    MachOperand.use_reg(v_sp, .gpr64),
+                ].as_slice(),
+                .flags = shf,
+            )
+            .unwrap();
     let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
     let regs = Slice<VReg>.empty();
     let blocks = Slice<MachBlockId>.empty();
     f.set_block_contents(entry, [st, sh, add, ret].as_slice(), regs, blocks, blocks, regs).unwrap();
 
     let sp_loc = PhysLoc.from_stack(slot.raw_u32()).unwrap();
-    f.try_record_edit(EditMove { block: entry, pos_in_block: 0u32, before_inst: true, src: sp_loc, dst: PhysLoc.from_reg(r8), reg_class: .gpr64 }).unwrap();
-    f.try_record_edit(EditMove { block: entry, pos_in_block: 2u32, before_inst: true, src: sp_loc, dst: PhysLoc.from_reg(r8), reg_class: .gpr64 }).unwrap();
+    f
+        .try_record_edit(
+            EditMove {
+                block: entry,
+                pos_in_block: 0u32,
+                before_inst: true,
+                src: sp_loc,
+                dst: PhysLoc.from_reg(r8),
+                reg_class: .gpr64,
+            },
+        )
+        .unwrap();
+    f
+        .try_record_edit(
+            EditMove {
+                block: entry,
+                pos_in_block: 2u32,
+                before_inst: true,
+                src: sp_loc,
+                dst: PhysLoc.from_reg(r8),
+                reg_class: .gpr64,
+            },
+        )
+        .unwrap();
 
     let cfg = EmitMachConfig {
         key: make_test_cgu_key(),
@@ -803,29 +1085,91 @@ test shrink_wrap_defers_prologue_and_callee_saves_off_hot_fast_path {
     call_f.is_cold = true;
 
     -- Entry tests `rdi`: if zero -> fast frameless return; else -> slow path using callee-saved `rbx` + call.
-    let chk = f.push_inst(X86MachOp.test_rr64.code(), [MachOperand.use_reg(v_arg, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice(), .flags = cmp_f).unwrap();
-    let jz_fast = f.push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(fast_ret)].as_slice(), .flags = cond).unwrap();
-    let jmp_slow = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(slow)].as_slice(), .flags = term).unwrap();
+    let chk =
+        f
+            .push_inst(
+                X86MachOp.test_rr64.code(),
+                [MachOperand.use_reg(v_arg, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice(),
+                .flags = cmp_f,
+            )
+            .unwrap();
+    let jz_fast =
+        f
+            .push_inst(
+                X86MachOp.jcc_z.code(),
+                [MachOperand.branch_target(fast_ret)].as_slice(),
+                .flags = cond,
+            )
+            .unwrap();
+    let jmp_slow =
+        f
+            .push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(slow)].as_slice(), .flags = term)
+            .unwrap();
 
     let r_fast = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
 
-    let save_rbx = f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(v_saved, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice()).unwrap();
-    let slow_call = f.push_inst(X86MachOp.call_sym.code(), [MachOperand.fixed_def_reg(v_ret, .gpr64, rax), MachOperand.symbol_ref(MachSymId.new(0u32).unwrap())].as_slice(), .flags = call_f).unwrap();
-    let use_rbx = f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(v_ret, .gpr64), MachOperand.use_reg(v_saved, .gpr64)].as_slice()).unwrap();
+    let save_rbx =
+        f
+            .push_inst(
+                X86MachOp.mov_rr64.code(),
+                [MachOperand.def_reg(v_saved, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice(),
+            )
+            .unwrap();
+    let slow_call =
+        f
+            .push_inst(
+                X86MachOp.call_sym.code(),
+                [
+                    MachOperand.fixed_def_reg(v_ret, .gpr64, rax),
+                    MachOperand.symbol_ref(MachSymId.new(0u32).unwrap()),
+                ].as_slice(),
+                .flags = call_f,
+            )
+            .unwrap();
+    let use_rbx =
+        f
+            .push_inst(
+                X86MachOp.mov_rr64.code(),
+                [MachOperand.def_reg(v_ret, .gpr64), MachOperand.use_reg(v_saved, .gpr64)].as_slice(),
+            )
+            .unwrap();
     let r_slow = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
 
     let regs = Slice<VReg>.empty();
     let blocks = Slice<MachBlockId>.empty();
-    f.set_block_contents(entry, [chk, jz_fast, jmp_slow].as_slice(), regs, [fast_ret, slow].as_slice(), blocks, regs).unwrap();
+    f
+        .set_block_contents(
+            entry,
+            [chk, jz_fast, jmp_slow].as_slice(),
+            regs,
+            [fast_ret, slow].as_slice(),
+            blocks,
+            regs,
+        )
+        .unwrap();
     f.set_block_contents(fast_ret, [r_fast].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
-    f.set_block_contents(slow, [save_rbx, slow_call, use_rbx, r_slow].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+    f
+        .set_block_contents(
+            slow,
+            [save_rbx, slow_call, use_rbx, r_slow].as_slice(),
+            regs,
+            blocks,
+            [entry].as_slice(),
+            regs,
+        )
+        .unwrap();
 
-    let out = emit_mach_func_x86(f.ref, EmitMachConfig {
-        key: make_test_cgu_key(),
-        hydrate_group: HydrateGroupId.primary,
-        target: RegTargetConfig.x86_64_flurry_fast(),
-        features: IsaFeatureMask.x86_64_v3(),
-    }).unwrap();
+    let out =
+        emit_mach_func_x86(
+            f.ref,
+            EmitMachConfig {
+                key: make_test_cgu_key(),
+                hydrate_group: HydrateGroupId.primary,
+                target: RegTargetConfig.x86_64_flurry_fast(),
+                features: IsaFeatureMask.x86_64_v3(),
+            }
+        )
+            .unwrap();
 
     let b_entry = out.product.header.bb_layout.get(entry.index()).unwrap();
     let b_fast = out.product.header.bb_layout.get(fast_ret.index()).unwrap();
@@ -883,17 +1227,57 @@ test shrink_wrap_rejects_backedge_to_save_block {
     let v_rbx = f.new_vreg(.gpr64).unwrap();
     f.assign_vreg(v_arg, PhysLoc.from_reg(rdi)).unwrap();
     f.assign_vreg(v_rbx, PhysLoc.from_reg(rbx)).unwrap();
-    let chk = f.push_inst(X86MachOp.test_rr64.code(), [MachOperand.use_reg(v_arg, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice(), .flags = cmp_f).unwrap();
-    let jz = f.push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(fast)].as_slice(), .flags = cond).unwrap();
-    let jmp = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(slow)].as_slice(), .flags = term).unwrap();
+    let chk =
+        f
+            .push_inst(
+                X86MachOp.test_rr64.code(),
+                [MachOperand.use_reg(v_arg, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice(),
+                .flags = cmp_f,
+            )
+            .unwrap();
+    let jz =
+        f
+            .push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(fast)].as_slice(), .flags = cond)
+            .unwrap();
+    let jmp =
+        f
+            .push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(slow)].as_slice(), .flags = term)
+            .unwrap();
     let rf = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
-    let mv = f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(v_rbx, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice()).unwrap();
-    let chk2 = f.push_inst(X86MachOp.test_rr64.code(), [MachOperand.use_reg(v_rbx, .gpr64), MachOperand.use_reg(v_rbx, .gpr64)].as_slice(), .flags = cmp_f).unwrap();
-    let back = f.push_inst(X86MachOp.jcc_nz.code(), [MachOperand.branch_target(slow)].as_slice(), .flags = cond).unwrap();
+    let mv =
+        f
+            .push_inst(
+                X86MachOp.mov_rr64.code(),
+                [MachOperand.def_reg(v_rbx, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice(),
+            )
+            .unwrap();
+    let chk2 =
+        f
+            .push_inst(
+                X86MachOp.test_rr64.code(),
+                [MachOperand.use_reg(v_rbx, .gpr64), MachOperand.use_reg(v_rbx, .gpr64)].as_slice(),
+                .flags = cmp_f,
+            )
+            .unwrap();
+    let back =
+        f
+            .push_inst(X86MachOp.jcc_nz.code(), [MachOperand.branch_target(slow)].as_slice(), .flags = cond)
+            .unwrap();
     let rs = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
-    f.set_block_contents(entry, [chk, jz, jmp].as_slice(), regs, [fast, slow].as_slice(), blocks, regs).unwrap();
+    f
+        .set_block_contents(entry, [chk, jz, jmp].as_slice(), regs, [fast, slow].as_slice(), blocks, regs)
+        .unwrap();
     f.set_block_contents(fast, [rf].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
-    f.set_block_contents(slow, [mv, chk2, back, rs].as_slice(), regs, [slow].as_slice(), [entry, slow].as_slice(), regs).unwrap();
+    f
+        .set_block_contents(
+            slow,
+            [mv, chk2, back, rs].as_slice(),
+            regs,
+            [slow].as_slice(),
+            [entry, slow].as_slice(),
+            regs,
+        )
+        .unwrap();
     let out = emit_mach_func_x86(f.ref, cfg).unwrap();
     let .native_sections { sections, ... } = out.product.payload.ref else { std.panic.panic("native"); }
     std.panic.assert_eq(sections.get_ref(0usize).unwrap().bytes.as_slice()[0usize].*, 0x55u8);
@@ -931,17 +1315,61 @@ test shrink_wrap_rejects_bypass_into_in_frame {
     f.assign_vreg(v_arg, PhysLoc.from_reg(rdi)).unwrap();
     f.assign_vreg(v_rbx, PhysLoc.from_reg(rbx)).unwrap();
     f.assign_vreg(v_ret, PhysLoc.from_reg(rax)).unwrap();
-    let chk = f.push_inst(X86MachOp.test_rr64.code(), [MachOperand.use_reg(v_arg, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice(), .flags = cmp_f).unwrap();
-    let jz = f.push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(fast)].as_slice(), .flags = cond).unwrap();
-    let jmp_s = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(slow)].as_slice(), .flags = term).unwrap();
-    let jmp_fj = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(join)].as_slice(), .flags = term).unwrap();
-    let mv = f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(v_rbx, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice()).unwrap();
-    let mv2 = f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(v_ret, .gpr64), MachOperand.use_reg(v_rbx, .gpr64)].as_slice()).unwrap();
-    let jmp_sj = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(join)].as_slice(), .flags = term).unwrap();
+    let chk =
+        f
+            .push_inst(
+                X86MachOp.test_rr64.code(),
+                [MachOperand.use_reg(v_arg, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice(),
+                .flags = cmp_f,
+            )
+            .unwrap();
+    let jz =
+        f
+            .push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(fast)].as_slice(), .flags = cond)
+            .unwrap();
+    let jmp_s =
+        f
+            .push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(slow)].as_slice(), .flags = term)
+            .unwrap();
+    let jmp_fj =
+        f
+            .push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(join)].as_slice(), .flags = term)
+            .unwrap();
+    let mv =
+        f
+            .push_inst(
+                X86MachOp.mov_rr64.code(),
+                [MachOperand.def_reg(v_rbx, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice(),
+            )
+            .unwrap();
+    let mv2 =
+        f
+            .push_inst(
+                X86MachOp.mov_rr64.code(),
+                [MachOperand.def_reg(v_ret, .gpr64), MachOperand.use_reg(v_rbx, .gpr64)].as_slice(),
+            )
+            .unwrap();
+    let jmp_sj =
+        f
+            .push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(join)].as_slice(), .flags = term)
+            .unwrap();
     let rj = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
-    f.set_block_contents(entry, [chk, jz, jmp_s].as_slice(), regs, [fast, slow].as_slice(), blocks, regs).unwrap();
-    f.set_block_contents(fast, [jmp_fj].as_slice(), regs, [join].as_slice(), [entry].as_slice(), regs).unwrap();
-    f.set_block_contents(slow, [mv, mv2, jmp_sj].as_slice(), regs, [join].as_slice(), [entry].as_slice(), regs).unwrap();
+    f
+        .set_block_contents(entry, [chk, jz, jmp_s].as_slice(), regs, [fast, slow].as_slice(), blocks, regs)
+        .unwrap();
+    f
+        .set_block_contents(fast, [jmp_fj].as_slice(), regs, [join].as_slice(), [entry].as_slice(), regs)
+        .unwrap();
+    f
+        .set_block_contents(
+            slow,
+            [mv, mv2, jmp_sj].as_slice(),
+            regs,
+            [join].as_slice(),
+            [entry].as_slice(),
+            regs,
+        )
+        .unwrap();
     f.set_block_contents(join, [rj].as_slice(), regs, blocks, [fast, slow].as_slice(), regs).unwrap();
     let out = emit_mach_func_x86(f.ref, cfg).unwrap();
     let .native_sections { sections, ... } = out.product.payload.ref else { std.panic.panic("native"); }
@@ -974,20 +1402,62 @@ test shrink_wrap_rejects_live_in_rflags {
     let slow2 = f.add_block().unwrap();
     let v_arg = f.new_vreg(.gpr64).unwrap();
     let v_rbx = f.new_vreg(.gpr64).unwrap();
-    let slot = f.add_spill_slot(SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: SpillSlotKind.spill }).unwrap();
+    let slot =
+        f
+            .add_spill_slot(
+                SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: SpillSlotKind.spill },
+            )
+            .unwrap();
     f.assign_vreg(v_arg, PhysLoc.from_reg(rdi)).unwrap();
     f.assign_vreg(v_rbx, PhysLoc.from_reg(rbx)).unwrap();
-    let chk = f.push_inst(X86MachOp.test_rr64.code(), [MachOperand.use_reg(v_arg, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice(), .flags = cmp_f).unwrap();
-    let jz = f.push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(fast)].as_slice(), .flags = cond).unwrap();
-    let jmp_s = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(slow)].as_slice(), .flags = term).unwrap();
+    let chk =
+        f
+            .push_inst(
+                X86MachOp.test_rr64.code(),
+                [MachOperand.use_reg(v_arg, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice(),
+                .flags = cmp_f,
+            )
+            .unwrap();
+    let jz =
+        f
+            .push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(fast)].as_slice(), .flags = cond)
+            .unwrap();
+    let jmp_s =
+        f
+            .push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(slow)].as_slice(), .flags = term)
+            .unwrap();
     let rf = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
-    let mv = f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(v_rbx, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice()).unwrap();
-    let jnz2 = f.push_inst(X86MachOp.jcc_nz.code(), [MachOperand.branch_target(slow2)].as_slice(), .flags = cond).unwrap();
+    let mv =
+        f
+            .push_inst(
+                X86MachOp.mov_rr64.code(),
+                [MachOperand.def_reg(v_rbx, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice(),
+            )
+            .unwrap();
+    let jnz2 =
+        f
+            .push_inst(
+                X86MachOp.jcc_nz.code(),
+                [MachOperand.branch_target(slow2)].as_slice(),
+                .flags = cond,
+            )
+            .unwrap();
     let rs1 = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
     let rs2 = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
-    f.set_block_contents(entry, [chk, jz, jmp_s].as_slice(), regs, [fast, slow].as_slice(), blocks, regs).unwrap();
+    f
+        .set_block_contents(entry, [chk, jz, jmp_s].as_slice(), regs, [fast, slow].as_slice(), blocks, regs)
+        .unwrap();
     f.set_block_contents(fast, [rf].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
-    f.set_block_contents(slow, [mv, jnz2, rs1].as_slice(), regs, [slow2].as_slice(), [entry].as_slice(), regs).unwrap();
+    f
+        .set_block_contents(
+            slow,
+            [mv, jnz2, rs1].as_slice(),
+            regs,
+            [slow2].as_slice(),
+            [entry].as_slice(),
+            regs,
+        )
+        .unwrap();
     f.set_block_contents(slow2, [rs2].as_slice(), regs, blocks, [slow].as_slice(), regs).unwrap();
     let _ = slot;
     let out = emit_mach_func_x86(f.ref, cfg).unwrap();

@@ -244,7 +244,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let holes = self.holes.*;
         let template_exit = self.template_exit.*;
         let indices = self.indices.len();
-        let input = self.input.*;
+        let input = self.input.default_owner.*;
         let returns = self.returns.*;
         let first = self.scope_start.*;
         let floor = self.loop_floor.*;
@@ -253,14 +253,15 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let deliver = tail and self.result_context.* and self.ambient.*.is_some();
         let result = self.check(id, expected, .deliver_value = deliver)! {
             err => {
-                u.scheduler.rollback(pending);
-                u.staged.rollback(staged);
-                u.slots.truncate(slots);
-                u.uninitialized.truncate(uninitialized);
-                u.inf.rollback(inference);
-                u.ptc.rollback(evidence);
-                u.overlay.rollback(local_impls);
-                u.body.rollback(body);
+                self.restore_input(input);
+                self.unit.*.scheduler.rollback(pending);
+                self.unit.*.staged.rollback(staged);
+                self.unit.*.slots.truncate(slots);
+                self.unit.*.uninitialized.truncate(uninitialized);
+                self.unit.*.inf.rollback(inference);
+                self.unit.*.ptc.rollback(evidence);
+                self.unit.*.overlay.rollback(local_impls);
+                self.unit.*.body.rollback(body);
                 self.loops.truncate(loops.len());
 
                 for i in 0usize..loops.len() {
@@ -275,7 +276,6 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 self.holes.* = holes;
                 self.template_exit.* = template_exit;
                 self.indices.truncate(indices);
-                self.input.* = input;
                 self.returns.* = returns;
                 self.scope_start.* = first;
                 self.loop_floor.* = floor;
@@ -286,9 +286,17 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             },
         }
 
-        u.scheduler.commit(pending);
-        u.ptc.rollback(evidence);
-        if not tail and fc.pool.tag_of(self.value_type(result).core) == RawTermTag.error_qualified {
+        self.unit.*.scheduler.commit(pending);
+        self.unit.*.ptc.rollback(evidence);
+        if not tail {
+            self.check_unused_error(result)!;
+        }
+        result
+    }
+
+    fn check_unused_error(*self, result: ExprId) -> !ElabErr void {
+        let t = self.value_operand(self.value_type(result)).unwrap_or(self.value_type(result));
+        if fc.pool.tag_of(t.core) == RawTermTag.error_qualified {
             return error self
                 .reject(
                     .InvalidExpression,
@@ -297,7 +305,16 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     .hint = "propagate it with `!` or handle the error explicitly",
                 );
         }
-        result
+    }
+
+    -- An if without an alternative produces void on both paths.
+    -- Preserve evaluation and cleanup of a discarded value, while
+    -- requiring explicit handling of an error result as in a statement.
+    fn effect_only_arm(*self, n: HirNode, result: ExprId) -> !ElabErr ExprId {
+        let t = self.value_type(result);
+        return result while t.core == TermId.ty_void or t.core == TermId.ty_noreturn;
+        self.check_unused_error(result)!;
+        self.emit(n, RawOp.discard_op, result.raw_u32().as(u64), ty(TermId.ty_void))
     }
 
     fn block(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
@@ -347,13 +364,20 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             },
             .constant(.signed(n)) => {
                 if n >= i32.MIN.as(i64) and n <= i32.MAX.as(i64) {
-                    fc.pool.alloc_term(RawTermTag.val_int, n.as(i32)'bitvec.as(u32), .local = self.pt.*.pool_local)
+                    fc
+                        .pool
+                        .alloc_term(
+                            RawTermTag.val_int,
+                            n.as(i32)'bitvec.as(u32),
+                            .local = self.pt.*.pool_local,
+                        )
                 } else {
                     literals.wide_integer(fc, n.as(i128).unsigned_abs(), n < 0i64)
                 }
             },
             .constant(.boolean(b)) => if b { TermId.val_true } else { TermId.val_false },
-            .constant(.symbol(s)) => fc.pool.alloc_term(RawTermTag.val_symbol, s.raw_u32(), .local = self.pt.*.pool_local),
+            .constant(.symbol(s)) =>
+                fc.pool.alloc_term(RawTermTag.val_symbol, s.raw_u32(), .local = self.pt.*.pool_local),
             .constant(.comptime_value(v) or .staged_value(v) or .type_value(v))
                 if not v.has_runtime_env() and luna_pool.all_closed(fc.pool, [v.core].as_slice()) => v.core,
             _ => null,
@@ -384,10 +408,48 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             _ => return,
         }
         let sort = (slot.ty.core == TermId.ty_type).select(0u32, 1u32);
-        let slot_term = fc.pool.try_bound(0u32, local.raw_u32() + base, sort, .local = self.pt.*.pool_local)! {
+        let slot_term = fc
+            .pool
+            .try_bound(0u32, local.raw_u32() + base, sort, .local = self.pt.*.pool_local)! {
             _ => return,
         }
         u.const_cases.push(unit_elab.ConstCase { slot_term: slot_term, values: leaves });
+    }
+
+    fn pure_type_callee(*self, value: ExprId) -> ?luna_base.DeclId {
+        let body = self.unit.*.body.body;
+        let call = luna_body_ir.BodyExprView<.body = body> { id: value }
+        -- A method on a generic receiver carries its substitution on
+        -- the function reference. Argument labels can also select the
+        -- general call encoding. Neither changes the callee's identity.
+        let callee = call match {
+            .call(.simple { callee, ... }) => callee,
+            .call(.general { callee, environments, bindings, ... })
+                if environments.is_empty() and bindings.is_empty() => callee,
+            _ => return null,
+        }
+        let fn_ref = luna_body_ir.BodyExprView<.body = body> { id: callee }
+        let d = fn_ref match {
+            .constant(.function(decl)) => decl,
+            .call(.function { decl, ... }) => decl,
+            _ => return null,
+        }
+        return null while not sigs.is_pure_comptime_decl(fc, d);
+        d
+    }
+
+    -- A checked pure type application in an open comparison carries
+    -- the same identity as an immutable binding of that application.
+    -- Keep the full origin map and limit the observation to the trial.
+    fn type_comparison_operand(*self, id: HirNodeId, value: ExprId) -> ExprId {
+        return value while self.kind(id) != .call;
+        let d? = self.pure_type_callee(value) else { return value; }
+        let actual? = self.local_type(id).ok() else { return value; }
+        return value while fc.pool.tag_of(actual.core) != RawTermTag.comptime_call
+            or fc.pool.extra_word(actual.core, 0usize) != d.raw_u32()
+            or fc.pool.extra_word(actual.core, 1usize) != TermId.ty_type.raw_u32();
+        let bits = pack2(actual.core.raw_u32(), actual.env.raw_u32());
+        self.emit(self.node(id), RawOp.type_value, bits, ty(TermId.ty_type))
     }
 
     -- A Type-valued constant keeps its physical slot for evaluation.
@@ -401,23 +463,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let slot = body.locals_slice()[local.index()].*;
         return while slot.is_mutable or slot.ty != ty(TermId.ty_type);
 
-        let call = luna_body_ir.BodyExprView<.body = body> { id: value }
-        -- A method on a generic receiver carries its substitution on
-        -- the function reference. Argument labels can also select the
-        -- general call encoding. Neither changes the callee's identity.
-        let callee = call match {
-            .call(.simple { callee, ... }) => callee,
-            .call(.general { callee, environments, bindings, ... })
-                if environments.is_empty() and bindings.is_empty() => callee,
-            _ => return,
-        }
-        let fn_ref = luna_body_ir.BodyExprView<.body = body> { id: callee }
-        let d = fn_ref match {
-            .constant(.function(decl)) => decl,
-            .call(.function { decl, ... }) => decl,
-            _ => return,
-        }
-        return while not sigs.is_pure_comptime_decl(fc, d);
+        let d? = self.pure_type_callee(value) else { return; }
 
         let node = self.node(id);
         let init = self.child(node, node.children.len_usize() - 1usize).unwrap();
@@ -426,7 +472,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         -- The new name cannot shadow another binding in its initializer.
         let _ = u.slots.pop();
         let recipe = self.type_at(init);
-        u.slots.push(local);
+        self.unit.*.slots.push(local);
 
         let actual = recipe! {
             _ => return,
@@ -436,12 +482,12 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             or fc.pool.extra_word(actual, 0usize) != d.raw_u32()
             or fc.pool.extra_word(actual, 1usize) != TermId.ty_type.raw_u32();
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner()).unwrap();
-        binder.evidence = u;
+        binder.evidence = self.unit.*;
 
         let bound = binder.ref.local_term(slot.name)! {
             _ => return,
         }
-        u.ptc.assume(.ty_eq(bound, actual));
+        self.unit.*.ptc.assume(.ty_eq(bound, actual));
     }
 
     fn block_body(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
@@ -524,16 +570,17 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     -- type literals. Only inspect literal tests, so this shortcut never
     -- skips statements, user calls or a failing condition.
     fn selected_type_literal(*self, source: ExprId) -> ?ExprId {
-        let body = self.unit.*.body.body;
         var current = source;
         while true {
+            let body = self.unit.*.body.body;
             let leaf = expr_stage.query_root(body, .start = current)?;
             let view = luna_body_ir.BodyExprView<.body = body> { id: leaf }
             return leaf while view matches .constant(.type_value(_));
             let .control_flow(.branch { condition, yes, no }) = view else { return null; }
             let test_expr = luna_body_ir.BodyExprView<.body = body> { id: condition }
             return null while not (test_expr
-                matches .constant(.boolean(_)) or .type_op(.binary { op: .type_equal, ... }));
+                matches .constant(.boolean(_))
+                or .type_op(.binary { op: .type_equal, ... }));
             let active = self.known_instance_bool(condition, 0u32, self.unit.*.normalized_instance.*)?;
             current = if active { yes } else { no? }
             return null while current.index() >= leaf.index();
@@ -541,7 +588,13 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         null
     }
 
-    fn binding_value(*self, id: HirNodeId, want: ?TypeRef, tag: HirExprTag, preserve_any: bool) -> !ElabErr ExprId {
+    fn binding_value(
+        *self,
+        id: HirNodeId,
+        want: ?TypeRef,
+        tag: HirExprTag,
+        preserve_any: bool,
+    ) -> !ElabErr ExprId {
         if tag != .const_stmt or self.phase() == .comptime_phase {
             return self.check(id, want, .deliver_value = true);
         }
@@ -564,7 +617,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let body = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = body> { id: value }
         return value while fc.pool.tag_of(self.value_type(value).core)
-            matches .contextual_code or .code_pattern;
+            matches .contextual_code
+            or .code_pattern;
         return value while view matches .constant(.type_value(_) or .function(_)) or .quote_op(_);
 
         -- A selected inline branch can wrap a type literal in empty
@@ -659,11 +713,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     and not self.allow_open_defer.*
                     and self.quote_scope.*.is_none()
                     and (self.type_calls(declared.core, 0u32, true)!).is_some()
-            {
-                self.reduce_type_call(declared)!
-            } else {
-                declared
-            }
+            { self.reduce_type_call(declared)! } else { declared }
         }
 
         let required: ?TypeRef = if annotation is declared? do {
@@ -673,8 +723,12 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         let mark = self.unit.*.body.checkpoint();
-        let dynamic = tag == .const_stmt and kind == .binding and self.phase() == .runtime_phase
-            and not self.checking_inline.* and (required.is_none() or required == ty(TermId.ty_any));
+        let dynamic =
+            tag == .const_stmt
+                and kind == .binding
+                and self.phase() == .runtime_phase
+                and not self.checking_inline.*
+                and (required.is_none() or required == ty(TermId.ty_any));
         let init = self.binding_value(self.child(n, end - 1usize)!, required, tag, dynamic)!;
         let value = if dynamic and self.value_type(init) == ty(TermId.ty_any) {
             -- An immutable Any initializer can return ordinary data or a
@@ -794,7 +848,12 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
             }
         }
-        let result = if no is e? do { self.joined(yes, e)! } else { ty(TermId.ty_void) }
+        let result = if no is e? do {
+            self.joined(yes, e)!
+        } else {
+            yes = self.effect_only_arm(n, yes)!;
+            ty(TermId.ty_void)
+        }
         let items = [BodyOperand.expr(yes), BodyOperand.word(encoded(no))];
         self
             .unit
@@ -824,21 +883,26 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         luna_resolution.type_kind(fc, t.core, selector.as(u32))
     }
 
-    fn conditional(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+    fn conditional(*self, n: HirNode, want: ?TypeRef, stage_selector: bool) -> !ElabErr ExprId {
         let condition_id = self.child(n, 0usize)!;
         let success = self.child(n, 1usize)!;
         self.node(success).element match {
-            .pattern(_) => return self.pattern_if(n, want)!,
-            .clause(.match_arm) => return self.match_node(n, .match_expr, want)!,
+            .pattern(_) => return self.pattern_if(n, want, .stage_selector = stage_selector)!,
+            .clause(.match_arm) =>
+                return self.match_node(n, .match_expr, want, .stage_selector = stage_selector)!,
             _ => {},
         }
 
-        let condition = self.check(condition_id, ty(TermId.ty_bool))!;
+        let condition = self.check_selector(condition_id, ty(TermId.ty_bool), stage_selector)!;
         let two = n.children.len_usize() == 3usize;
         let expected = if two { want } else { null }
 
         if self.selected_condition(condition) is chosen? do {
-            return self.check(success, expected) while chosen;
+            if chosen {
+                let value = self.check(success, expected)!;
+                return value while two;
+                return self.effect_only_arm(n, value);
+            }
             return self.check(self.child(n, 2usize)!, want) while two;
 
             return self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void));
@@ -850,41 +914,41 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let no_null = self.is_null_branch(else_id);
             if yes_null and not no_null {
                 self.site.* = condition_id;
-                let no_raw = infra_contracts.check_branch(self, condition, false, else_id, null)!;
+                let no_raw = self.check_branch(condition, false, else_id, null)!;
                 let b = self.value_operand(self.value_type(no_raw)).ok_or(ElabErr.InvalidType)!;
                 if b.core != TermId.ty_noreturn {
                     let opt_ty = self.optional_of(b);
                     let no_val = self.coerce(self.node(else_id), no_raw, opt_ty)!;
                     self.site.* = condition_id;
-                    let yes_val = infra_contracts.check_branch(self, condition, true, success, opt_ty)!;
+                    let yes_val = self.check_branch(condition, true, success, opt_ty)!;
                     return self.branch(n, condition, yes_val, no_val);
                 }
                 self.site.* = condition_id;
-                let yes_val = infra_contracts.check_branch(self, condition, true, success, null)!;
+                let yes_val = self.check_branch(condition, true, success, null)!;
                 return self.branch(n, condition, yes_val, no_raw);
             } else if not yes_null and no_null {
                 self.site.* = condition_id;
-                let yes_raw = infra_contracts.check_branch(self, condition, true, success, null)!;
+                let yes_raw = self.check_branch(condition, true, success, null)!;
                 let a = self.value_operand(self.value_type(yes_raw)).ok_or(ElabErr.InvalidType)!;
                 if a.core != TermId.ty_noreturn {
                     let opt_ty = self.optional_of(a);
                     let yes_val = self.coerce(self.node(success), yes_raw, opt_ty)!;
                     self.site.* = condition_id;
-                    let no_val = infra_contracts.check_branch(self, condition, false, else_id, opt_ty)!;
+                    let no_val = self.check_branch(condition, false, else_id, opt_ty)!;
                     return self.branch(n, condition, yes_val, no_val);
                 }
                 self.site.* = condition_id;
-                let no_val = infra_contracts.check_branch(self, condition, false, else_id, null)!;
+                let no_val = self.check_branch(condition, false, else_id, null)!;
                 return self.branch(n, condition, yes_raw, no_val);
             }
         }
         self.site.* = condition_id;
         if not two or want.is_some() {
-            let yes = infra_contracts.check_branch(self, condition, true, success, expected)!;
+            let yes = self.check_branch(condition, true, success, expected)!;
             var no: ?ExprId = null;
             if two {
                 self.site.* = condition_id;
-                no = infra_contracts.check_branch(self, condition, false, self.child(n, 2usize)!, want)!;
+                no = self.check_branch(condition, false, self.child(n, 2usize)!, want)!;
             }
             return self.branch(n, condition, yes, no);
         }
@@ -904,7 +968,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let before_yes_issues = self.issues.len();
         let before_yes_unreachable = self.unreachable.len();
 
-        var yes = infra_contracts.check_branch(self, condition, true, success, null)! {
+        var yes = self.check_branch(condition, true, success, null)! {
             err => {
                 u.scheduler.rollback(before_yes_sched);
                 u.ptc.rollback(before_yes_ptc);
@@ -917,7 +981,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         if a_op.core == TermId.ty_integer or a_op.core == TermId.ty_float {
             self.site.* = condition_id;
-            let probe_no = infra_contracts.check_branch(self, condition, false, else_id, null)! {
+            let probe_no = self.check_branch(condition, false, else_id, null)! {
                 err => {
                     u.scheduler.rollback(before_yes_sched);
                     u.ptc.rollback(before_yes_ptc);
@@ -938,9 +1002,9 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 self.issues.truncate(before_yes_issues);
                 self.unreachable.truncate(before_yes_unreachable);
                 self.site.* = condition_id;
-                yes = infra_contracts.check_branch(self, condition, true, success, b)!;
+                yes = self.check_branch(condition, true, success, b)!;
                 self.site.* = condition_id;
-                no = infra_contracts.check_branch(self, condition, false, else_id, b)!;
+                no = self.check_branch(condition, false, else_id, b)!;
             } else {
                 u.scheduler.commit(before_yes_sched);
                 u.ptc.rollback(before_yes_ptc);
@@ -961,7 +1025,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 let e_issues = self.issues.len();
                 let e_unreachable = self.unreachable.len();
                 self.site.* = condition_id;
-                let attempt = infra_contracts.check_branch(self, condition, false, else_id, a);
+                let attempt = self.check_branch(condition, false, else_id, a);
                 u.ptc.rollback(e_ptc);
                 if attempt is checked! do {
                     u.scheduler.commit(e_sched);
@@ -979,7 +1043,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     self.site.* = condition_id;
                     let retry_ptc = u.ptc.checkpoint();
                     let r_sched = u.scheduler.checkpoint();
-                    let retry = infra_contracts.check_branch(self, condition, false, else_id, null);
+                    let retry = self.check_branch(condition, false, else_id, null);
                     u.ptc.rollback(retry_ptc);
                     if retry is widened! do {
                         let b_op =
@@ -1006,7 +1070,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                             self.issues.truncate(e_issues);
                             self.unreachable.truncate(e_unreachable);
                             self.site.* = condition_id;
-                            no = infra_contracts.check_branch(self, condition, false, else_id, a)!;
+                            no = self.check_branch(condition, false, else_id, a)!;
                         }
                     } else {
                         u.scheduler.rollback(r_sched);
@@ -1019,7 +1083,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         self.issues.truncate(e_issues);
                         self.unreachable.truncate(e_unreachable);
                         self.site.* = condition_id;
-                        no = infra_contracts.check_branch(self, condition, false, else_id, a)!;
+                        no = self.check_branch(condition, false, else_id, a)!;
                     }
                 } else {
                     u.scheduler.rollback(e_sched);
@@ -1028,13 +1092,13 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             } else {
                 let other: ?TypeRef = if a.core != TermId.ty_noreturn { a } else { null }
                 self.site.* = condition_id;
-                no = infra_contracts.check_branch(self, condition, false, else_id, other)!;
+                no = self.check_branch(condition, false, else_id, other)!;
             }
         }
         self.branch(n, condition, yes, no)
     }
 
-    fn when_node(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+    fn when_node(*self, n: HirNode, want: ?TypeRef, stage_selector: bool) -> !ElabErr ExprId {
         let routes = receiver_cases.routes(self, n).unwrap_or(Vec<receiver_cases.Route>.new());
         let equations = int_branches.equations(self, n, want)!.unwrap_or(Vec<TermId>.new());
         var result: ?ExprId = null;
@@ -1053,7 +1117,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 result = self.checked_when_arm(arm, null, want, equations.ref, routes.ref, i)!;
                 continue;
             }
-            let condition = self.check(self.child(arm, 0usize)!, ty(TermId.ty_bool))!;
+            let condition =
+                self.check_selector(self.child(arm, 0usize)!, ty(TermId.ty_bool), stage_selector)!;
             let yes = self.checked_when_arm(arm, condition, want, equations.ref, routes.ref, i)!;
             result = self.branch(arm, condition, yes, result)!;
         }
@@ -1070,12 +1135,12 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         i: usize,
     ) -> !ElabErr ExprId {
         let item = self.child(arm, condition.is_some().select(1usize, 0usize))!;
-        if receiver_cases.probe(self, routes, i, item, want)! is checked? do {
+        if self.probe_receiver_cases(routes, i, item, want)! is checked? do {
             return checked;
         }
         let inferred? = equations.get(i) else {
             if condition is test_expr? do {
-                return infra_contracts.check_branch(self, test_expr, true, item, want);
+                return self.check_branch(test_expr, true, item, want);
             }
             return self.check(item, want);
         }
@@ -1092,7 +1157,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let mark = ptc.checkpoint();
         ptc.assume(.ty_eq(expected.core, inferred));
         let checked = self.check(item, arm_want);
-        ptc.rollback(mark);
+        self.unit.*.ptc.rollback(mark);
         let value = checked!;
         return value while self.value_type(value) == expected;
         let actual = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
@@ -1421,13 +1486,12 @@ test invocation_checks_stop_false_assumptions_and_non_decreasing_loops {
 }
 
 test pattern_loops_dispatch_once_and_break_on_failure {
-    let cases =
-        [
-            "fn run(a:?u32)->u32 { while a is x? do { return x; } 0u32 }",
-            "fn next()->?u32; fn run() { while next() is x? do { if x == 3u32 { continue; } break; } }",
-            "fn run(a:?u32)->u32 { while a is do { x? => { return x; }, null => { break; }, } 0u32 }",
-            "fn run(a:?u32)->u32 { while a is x? if x > 0u32 do { return x; } 0u32 }",
-        ];
+    let cases = [
+        "fn run(a:?u32)->u32 { while a is x? do { return x; } 0u32 }",
+        "fn next()->?u32; fn run() { while next() is x? do { if x == 3u32 { continue; } break; } }",
+        "fn run(a:?u32)->u32 { while a is do { x? => { return x; }, null => { break; }, } 0u32 }",
+        "fn run(a:?u32)->u32 { while a is x? if x > 0u32 do { return x; } 0u32 }",
+    ];
     var code = 0u16;
     for i in 0usize..cases.len() {
         let b = expr_tests.program(cases[i].*, code.ref)! {
@@ -1449,17 +1513,25 @@ test pattern_loops_dispatch_once_and_break_on_failure {
     std.panic.assert(ordinary matches error ElabErr.TypeMismatch);
 }
 
+test one_armed_conditionals_discard_values_but_require_error_handling {
+    var code = 0u16;
+    let value = expr_tests.program("fn run(c:bool) { if c { 3u32 } }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(value.ref, RawOp.discard_op));
+    let bad = "enum SendErr { Failed } fn send() -> !SendErr void; fn run(c:bool) { if c { send() } }";
+    std.panic.assert(expr_tests.program(bad, code.ref) matches error _);
+    std.panic.assert_eq(code, 2245u16);
+}
+
 test if_else_bidirectional_null_inference_lifts_payload_and_optional {
     var code = 0u16;
-    let cases =
-        [
-            "fn run(c: bool) -> ?u32 { let k = if c { null } else { 7u32 }; k }",
-            "fn run(c: bool) -> ?u32 { let k = if c { let x = c; null } else { 7u32 }; k }",
-            "fn run(c: bool) -> ?u32 { let k = if c { 8u32 } else { let x = c; null }; k }",
-            "fn run(c: bool, opt: ?u32) -> ?u32 { let k = if c { null } else { opt }; k }",
-            "fn run(c: bool) -> ?u32 { let k = if c { 7u32 } else { null }; k }",
-            "fn run(c: bool, opt: ?u32) -> ?u32 { let k = if c { opt } else { null }; k }",
-        ];
+    let cases = [
+        "fn run(c: bool) -> ?u32 { let k = if c { null } else { 7u32 }; k }",
+        "fn run(c: bool) -> ?u32 { let k = if c { let x = c; null } else { 7u32 }; k }",
+        "fn run(c: bool) -> ?u32 { let k = if c { 8u32 } else { let x = c; null }; k }",
+        "fn run(c: bool, opt: ?u32) -> ?u32 { let k = if c { null } else { opt }; k }",
+        "fn run(c: bool) -> ?u32 { let k = if c { 7u32 } else { null }; k }",
+        "fn run(c: bool, opt: ?u32) -> ?u32 { let k = if c { opt } else { null }; k }",
+    ];
     for i in 0usize..cases.len() {
         let body = expr_tests.program(cases[i].*, code.ref)! {
             err => std.panic.panic("if null LUB case {} failed {} {}", i, code, err'tag_name),
@@ -1475,12 +1547,11 @@ test if_else_bidirectional_null_inference_lifts_payload_and_optional {
 
 test if_else_joins_untyped_numeric_and_optional_widening {
     var code = 0u16;
-    let cases =
-        [
-            "fn clamp(raw: f64) -> f64 { let x = if raw > 64.0 { 64.0 } else { raw }; x }",
-            "fn fallback(c: bool, raw: u32) -> u32 { let x = if c { 0 } else { raw }; x }",
-            "fn opt_join(c: bool, a: u32, b: ?u32) -> ?u32 { let x = if c { a } else { b }; x }",
-        ];
+    let cases = [
+        "fn clamp(raw: f64) -> f64 { let x = if raw > 64.0 { 64.0 } else { raw }; x }",
+        "fn fallback(c: bool, raw: u32) -> u32 { let x = if c { 0 } else { raw }; x }",
+        "fn opt_join(c: bool, a: u32, b: ?u32) -> ?u32 { let x = if c { a } else { b }; x }",
+    ];
     for i in 0usize..cases.len() {
         let body = expr_tests.program(cases[i].*, code.ref)! {
             err => std.panic.panic("if join case {} failed {} {}", i, code, err'tag_name),
@@ -1494,15 +1565,14 @@ test if_else_joins_untyped_numeric_and_optional_widening {
 }
 
 test positive_matches_schedule_bindings_before_branch_elaboration {
-    let cases =
-        [
-            "fn run(v:bool,a:?u32)->u32 { if a matches v? { v } else { if v { 0u32 } else { 1u32 } } }",
-            "fn run(v:bool,a:?u32)->u32 { while a matches v? { return v; } 0u32 }",
-            "fn run(v:bool,a:?u32)->u32 { when { a matches v? => v, else => 0u32 } }",
-            "fn run(v:bool,a:?u32)->u32 { if (a matches v?) and v > 0u32 { return v; } 0u32 }",
-            "fn run(v:bool,a:?u32)->u32 { if v and (a matches v?) { return v; } 0u32 }",
-            "fn run(a:?u32,b:?u32)->u32 { if (a matches x?) and (b matches y?) { x + y } else { 0u32 } }",
-        ];
+    let cases = [
+        "fn run(v:bool,a:?u32)->u32 { if a matches v? { v } else { if v { 0u32 } else { 1u32 } } }",
+        "fn run(v:bool,a:?u32)->u32 { while a matches v? { return v; } 0u32 }",
+        "fn run(v:bool,a:?u32)->u32 { when { a matches v? => v, else => 0u32 } }",
+        "fn run(v:bool,a:?u32)->u32 { if (a matches v?) and v > 0u32 { return v; } 0u32 }",
+        "fn run(v:bool,a:?u32)->u32 { if v and (a matches v?) { return v; } 0u32 }",
+        "fn run(a:?u32,b:?u32)->u32 { if (a matches x?) and (b matches y?) { x + y } else { 0u32 } }",
+    ];
     var code = 0u16;
     for i in 0usize..cases.len() {
         let body = expr_tests.program(cases[i].*, code.ref)! {
@@ -1514,12 +1584,11 @@ test positive_matches_schedule_bindings_before_branch_elaboration {
 
 test inferred_branches_close_proof_scopes_without_an_enclosing_statement {
     let bindings = "pub typealias BitVec<n: Integer> = .BitVec'builtin<n>; ";
-    let cases =
-        [
-            "fn run(b: bool) -> BitVec<1> = (if b { 1u8 } else { 0u8 })'bitvec[0..1];",
-            "fn run(a: ?u8) -> BitVec<1> = (if a is n? do { n } else { 0u8 })'bitvec[0..1];",
-            "fn run(b: bool) -> BitVec<1> = (if b { 1 } else { 0u8 })'bitvec[0..1];",
-        ];
+    let cases = [
+        "fn run(b: bool) -> BitVec<1> = (if b { 1u8 } else { 0u8 })'bitvec[0..1];",
+        "fn run(a: ?u8) -> BitVec<1> = (if a is n? do { n } else { 0u8 })'bitvec[0..1];",
+        "fn run(b: bool) -> BitVec<1> = (if b { 1 } else { 0u8 })'bitvec[0..1];",
+    ];
     for i in 0usize..cases.len() {
         var code = 0u16;
         let source = std.fmt.format("{}{}", bindings, cases[i].*);

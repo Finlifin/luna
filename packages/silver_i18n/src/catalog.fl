@@ -296,7 +296,7 @@ where
 
     pub fn register_compiled(*self, msg: CompiledMessage) -> !DecideAllocErr(alloc) MessageKey
     where
-        outcomes realloc_effect(self, self.entries.buffer(), alloc),
+        outcomes realloc_effect(self, self.entries.buffer(), alloc) and connect(msg'cell, self.entries),
     {
         let idx = self.entries.len();
         self.entries.push(msg)!;

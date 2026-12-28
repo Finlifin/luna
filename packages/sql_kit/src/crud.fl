@@ -12,7 +12,10 @@ pub struct Table where E, T, name: str, .primary: meta.List<Symbol> = [] {
 
 -- The collector owns variable-width parameters until SQLite has copied them.
 enum Bound {
-    scalar(SqlValueRef),
+    null_val,
+    bool_val(bool),
+    i64_val(i64),
+    f64_val(f64),
     text(String),
     blob(Vec<u8>),
 }
@@ -34,21 +37,28 @@ impl SqlParamSink for Writer {
                 bytes.extend_from_slice(b);
                 self.args.push(.blob(bytes));
             },
-            _ => self.args.push(.scalar(value)),
+            .null_val => self.args.push(.null_val),
+            .bool_val(v) => self.args.push(.bool_val(v)),
+            .i64_val(v) => self.args.push(.i64_val(v)),
+            .f64_val(v) => self.args.push(.f64_val(v)),
         }
     }
 }
 
 impl Writer {
+    spec fn build_effect(*self) -> MemoryEffect {
+        modify(self) and kill(self.text.buffer(), self.args.buffer()) and heap_effect()
+    }
+
     fn new() -> Self = Self { text: String.new(), args: Vec<Bound>.new() }
 
     fn write(*self, piece: str) {
         self.text.push_str(piece);
     }
 
-    fn param(*self, v: *V) -> !SqlErr void where V :- ToSql<.sqlite> {
+    fn param(*self, v: *V) -> !SqlErr void where V {
+        session.put(self, self.args.len(), v)!;
         self.write("?");
-        v.as(ToSql<.sqlite>).to_sql(self, self.args.len())
     }
 
     fn transfer(*self, c: *S, start: usize) -> !SqlErr void where S :- SqlParamSink {
@@ -56,7 +66,10 @@ impl Writer {
             let args = self.args.as_slice();
             let ptr = args.get_ptr(i).unwrap();
             ptr match {
-                .scalar(val) => c.bind(start + i, val.*)!,
+                .null_val => c.bind(start + i, .null_val)!,
+                .bool_val(v) => c.bind(start + i, .bool_val(v.*))!,
+                .i64_val(v) => c.bind(start + i, .i64_val(v.*))!,
+                .f64_val(v) => c.bind(start + i, .f64_val(v.*))!,
                 .text(s) => c.bind(start + i, .text_val(s.as_str()))!,
                 .blob(b) => c.bind(start + i, .bytes_val(b.as_slice()))!,
             }
@@ -87,11 +100,20 @@ trait Condition {
         true
     }
 
-    fn emit(*self, w: *Writer) -> !SqlErr void;
+    fn emit(*self, w: *Writer) -> !SqlErr void
+    where
+        requires separated(self, w.text.buffer()),
+        requires separated(self, w.args.buffer()),
+        outcomes modify(self) and w.build_effect();
 }
 
 impl Condition for T where T :- ToSql<.sqlite> {
-    fn emit(*self, w: *Writer) -> !SqlErr void {
+    fn emit(*self, w: *Writer) -> !SqlErr void
+    where
+        requires separated(self, w.text.buffer()),
+        requires separated(self, w.args.buffer()),
+        outcomes modify(self) and w.build_effect(),
+    {
         w.write(" = ");
         w.param(self)
     }
@@ -121,7 +143,12 @@ pub fn ne(value: T) -> &value Predicate<T> where T = Predicate<T> { kind: .ne, v
 pub fn like(value: str) -> &value Predicate<str> = Predicate<str> { kind: .like, value: value }
 
 impl Condition for Predicate<T> where T :- ToSql<.sqlite> {
-    fn emit(*self, w: *Writer) -> !SqlErr void {
+    fn emit(*self, w: *Writer) -> !SqlErr void
+    where
+        requires separated(self, w.text.buffer()),
+        requires separated(self, w.args.buffer()),
+        outcomes modify(self) and w.build_effect(),
+    {
         w
             .write(
                 self.kind.* match {
@@ -145,7 +172,12 @@ pub struct Interval where T {
 pub fn between(lo: T, hi: T) -> &(lo, hi) Interval<T> where T = Interval<T> { lo: lo, hi: hi }
 
 impl Condition for Interval<T> where T :- ToSql<.sqlite> {
-    fn emit(*self, w: *Writer) -> !SqlErr void {
+    fn emit(*self, w: *Writer) -> !SqlErr void
+    where
+        requires separated(self, w.text.buffer()),
+        requires separated(self, w.args.buffer()),
+        outcomes modify(self) and w.build_effect(),
+    {
         w.write(" BETWEEN ");
         w.param(self.lo)!;
         w.write(" AND ");
@@ -161,7 +193,12 @@ pub fn is_null() -> NullTest = NullTest { present: false }
 pub fn is_not_null() -> NullTest = NullTest { present: true }
 
 impl Condition for NullTest {
-    fn emit(*self, w: *Writer) -> !SqlErr void {
+    fn emit(*self, w: *Writer) -> !SqlErr void
+    where
+        requires separated(self, w.text.buffer()),
+        requires separated(self, w.args.buffer()),
+        outcomes modify(self) and w.build_effect(),
+    {
         w.write(if self.present.* { " IS NOT NULL" } else { " IS NULL" });
     }
 }
@@ -185,7 +222,12 @@ pub fn if_present(value: ?P) -> &value IfPresent<P> where P {
 impl Condition for IfPresent<P> where P :- Condition + Copy {
     fn enabled(*self) -> bool = self.inner.*.is_some();
 
-    fn emit(*self, w: *Writer) -> !SqlErr void {
+    fn emit(*self, w: *Writer) -> !SqlErr void
+    where
+        requires separated(self, w.text.buffer()),
+        requires separated(self, w.args.buffer()),
+        outcomes modify(self) and w.build_effect(),
+    {
         let v? = self.inner.* else { return error SqlErr.InvalidState; }
         v.as(Condition).emit(w)
     }
@@ -215,7 +257,12 @@ comptime fn check_value(field: Type, actual: Type) -> bool {
     true
 }
 
-fn conditions(comptime T: Type, w: *Writer, props: *P) -> !SqlErr void where P {
+fn conditions(comptime T: Type, w: *Writer, props: *P) -> !SqlErr void
+where
+    P,
+    requires separated(props, w.text.buffer()),
+    requires separated(props, w.args.buffer()),
+{
     const fields = plan.keys(P);
     var first = true;
     inline for i in 0..fields.len() {
@@ -321,7 +368,8 @@ impl Table<E, T, name, .primary = pk> where E :- Prepare, T, name: str, pk: meta
         quote .allocator: lift *A = DefaultAllocator.default,
     {
         var result = Vec<T, .A = A, .allocator = allocator>.new();
-        session.collect_into(self.select_rows(filters.ref, clauses.ref)!, result.ref)!;
+        var c = self.select_rows(filters.ref, clauses.ref)!;
+        session.collect_into(c.ref, result.ref)!;
         result
     }
 
@@ -346,7 +394,12 @@ impl Table<E, T, name, .primary = pk> where E :- Prepare, T, name: str, pk: meta
     }
 }
 
-fn assignments(comptime T: Type, w: *Writer, values: *P, comptime insert: bool) -> !SqlErr void where P {
+fn assignments(comptime T: Type, w: *Writer, values: *P, comptime insert: bool) -> !SqlErr void
+where
+    P,
+    requires separated(values, w.text.buffer()),
+    requires separated(values, w.args.buffer()),
+{
     const fields = plan.keys(P);
     inline if fields.len() == 0 {
         meta.compilation.err("expected at least one column to write")
@@ -388,7 +441,7 @@ fn assignments(comptime T: Type, w: *Writer, values: *P, comptime insert: bool) 
                     meta.compilation.err("relative changes require an UPDATE")
                 }
                 let subtract = v.subtract.*;
-                let amount = v.amount.*;
+                let amount: i64 = v.amount.*;
                 w.write(key);
                 w.write(if subtract { " - " } else { " + " });
                 w.param(amount.ref)!;
@@ -505,7 +558,11 @@ impl VariadicCollector for Values {
         ()
     }
 
-    fn variadic_collect(_tmp: *Tmp(S), args: S) -> Self where S {
+    fn variadic_collect(_tmp: *Tmp(S), args: S) -> &empty_view() Self
+    where
+        S,
+        outcomes read(args'reach, args'cell) and move(args'cell) and heap_effect(),
+    {
         var w = Writer.new();
         var failure: ?SqlErr = null;
         inline if Type.predicates.is_tuple(S) {
@@ -527,7 +584,12 @@ impl VariadicCollector for Values {
 pub fn one_of(...items: Values) -> &items Values = items;
 
 impl Condition for Values {
-    fn emit(*self, w: *Writer) -> !SqlErr void {
+    fn emit(*self, w: *Writer) -> !SqlErr void
+    where
+        requires separated(self, w.text.buffer()),
+        requires separated(self, w.args.buffer()),
+        outcomes modify(self) and w.build_effect(),
+    {
         if self.failure.* is e? do {
             return error e;
         }
@@ -537,4 +599,35 @@ impl Condition for Values {
         w.write(")");
         self.items.transfer(w, w.args.len())
     }
+}
+
+test writer_replays_owned_arguments_in_order {
+    var source = Writer.new();
+    let number = 45i64;
+    source.param(number.ref).unwrap();
+    let text = "bound";
+    source.param(text.ref).unwrap();
+    source.bind(2usize, .null_val).unwrap();
+    var bytes = Vec<u8>.new();
+    bytes.push(0x42u8);
+    source.bind(3usize, .bytes_val(bytes.as_slice())).unwrap();
+    bytes.clear();
+    source.bind(4usize, .bool_val(true)).unwrap();
+    source.bind(5usize, .f64_val(3.5f64)).unwrap();
+    std.panic.assert(source.bind(4usize, .null_val) matches error SqlErr.InvalidParameter);
+    var sink = Writer.new();
+    source.transfer(sink.ref, 0usize).unwrap();
+    std.panic.assert_eq(sink.parameter_count(), 6usize);
+    let .i64_val(first) = sink.args.get_ref(0usize).unwrap() else { std.panic.panic("expected integer") }
+    std.panic.assert_eq(first.*, number);
+    let .text(second) = sink.args.get_ref(1usize).unwrap() else { std.panic.panic("expected text") }
+    std.panic.assert_eq(second.as_str(), text);
+    std.panic.assert(sink.args.get_ref(2usize).unwrap() matches .null_val);
+    let .blob(copy) = sink.args.get_ref(3usize).unwrap() else { std.panic.panic("expected bytes") }
+    std.panic.assert_eq(copy.len(), 1usize);
+    std.panic.assert_eq(copy[0usize].*, 0x42u8);
+    let .bool_val(flag) = sink.args.get_ref(4usize).unwrap() else { std.panic.panic("expected flag") }
+    std.panic.assert(flag.*);
+    let .f64_val(amount) = sink.args.get_ref(5usize).unwrap() else { std.panic.panic("expected float") }
+    std.panic.assert(amount.* == 3.5f64);
 }

@@ -336,11 +336,10 @@ test guard_failure_transfers_to_the_second_arms_distinct_binding {
     let guard = b.push_expr(RawOp.lit_bool, 0u64, typed(TermId.ty_bool));
     let x = b.local_read(arm1).unwrap();
     let y = b.local_read(arm2).unwrap();
-    let arms =
-        [
-            luna_body_ir.MatchArm { pattern: a, guard: guard, body: x },
-            luna_body_ir.MatchArm { pattern: c, body: y },
-        ];
+    let arms = [
+        luna_body_ir.MatchArm { pattern: a, guard: guard, body: x },
+        luna_body_ir.MatchArm { pattern: c, body: y },
+    ];
     let pi = b.compile_match(token, arms.as_slice()).unwrap();
     let root = b.match_expr(value, pi, token).unwrap();
     let body = b.finish(root).unwrap();
@@ -378,17 +377,16 @@ test repeated_observation_retains_noncopy_captures_for_reverse_cleanup {
     let observe_y = b.push_expr(RawOp.address_of, y.raw_u32().as(u64), addr);
     let value = b.push_expr(RawOp.lit_u64, 0u64, num);
     let result = b.block([observe_x, observe_y].as_slice(), value, num).unwrap();
-    let packet =
-        [
-            BodyOperand.word(0u32),
-            .word(2u32),
-            .local(first),
-            .ty(token),
-            .absent,
-            .local(second),
-            .ty(token),
-            .absent,
-        ];
+    let packet = [
+        BodyOperand.word(0u32),
+        .word(2u32),
+        .local(first),
+        .ty(token),
+        .absent,
+        .local(second),
+        .ty(token),
+        .absent,
+    ];
     let closure = b.packet_expr(RawOp.closure, .expr(result), packet.as_slice(), ty).unwrap();
     let bind = b.push_expr(RawOp.let_op, pack2(cb.raw_u32(), closure.raw_u32()), typed(TermId.ty_void));
     let callee = b.local_read(cb).unwrap();
@@ -458,30 +456,31 @@ test handler_payload_remains_borrowed_until_its_arm_is_selected {
         }
         let take = b.local_read(z).unwrap();
         let no = b.block([take].as_slice(), null, empty).unwrap();
-        let packet =
-            [
-                BodyOperand.word(1u32),
-                .word(0u32),
-                .decl(id(2u32)),
-                .word(0u32),
-                .word(0u32),
-                .absent,
-                .ty(empty),
-                .word(2u32),
-                .pat(pattern),
-                guard,
-                .expr(yes),
-                .pat(later),
-                .absent,
-                .expr(no),
-            ];
+        let packet = [
+            BodyOperand.word(1u32),
+            .word(0u32),
+            .decl(id(2u32)),
+            .word(0u32),
+            .word(0u32),
+            .absent,
+            .ty(empty),
+            .word(2u32),
+            .pat(pattern),
+            guard,
+            .expr(yes),
+            .pat(later),
+            .absent,
+            .expr(no),
+        ];
         let root = b.packet_expr(.effect_handle, .expr(computation), packet.as_slice(), empty).unwrap();
         let body = b.finish(root).unwrap();
         let graph = build_cfg(body.ref).unwrap();
         let ok = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) match {
             error VerifyErr.UseAfterMove(issue) =>
-                mode != 0u32 and issue.id == site
-                    and issue.kind == .move_while_borrowed and issue.local == a,
+                mode != 0u32
+                    and issue.id == site
+                    and issue.kind == .move_while_borrowed
+                    and issue.local == a,
             error _ => false,
             _ => mode == 0u32,
         }
@@ -509,23 +508,22 @@ test cfg_handler_miss_revokes_the_first_binding_and_installs_the_second {
         let yes = b.block([x].as_slice(), null, empty).unwrap();
         let y = b.local_read(if stale { first } else { second }).unwrap();
         let no = b.block([y].as_slice(), null, empty).unwrap();
-        let packet =
-            [
-                BodyOperand.word(1u32),
-                .word(0u32),
-                .decl(id(2u32)),
-                .word(0u32),
-                .word(0u32),
-                .absent,
-                .ty(empty),
-                .word(2u32),
-                .pat(pat),
-                .absent,
-                .expr(yes),
-                .pat(other),
-                .absent,
-                .expr(no),
-            ];
+        let packet = [
+            BodyOperand.word(1u32),
+            .word(0u32),
+            .decl(id(2u32)),
+            .word(0u32),
+            .word(0u32),
+            .absent,
+            .ty(empty),
+            .word(2u32),
+            .pat(pat),
+            .absent,
+            .expr(yes),
+            .pat(other),
+            .absent,
+            .expr(no),
+        ];
         let root = b.packet_expr(.effect_handle, .expr(computation), packet.as_slice(), empty).unwrap();
         let body = b.finish(root).unwrap();
         let graph = build_cfg(body.ref).unwrap();
@@ -551,20 +549,19 @@ test direct_handler_cannot_reissue_an_affine_parameter {
         let wild = b.push_pattern(luna_body_ir.RawPatOp.wild, 0u64);
         let read = b.local_read(slot).unwrap();
         let arm = b.block([read].as_slice(), null, nothing).unwrap();
-        let packet =
-            [
-                BodyOperand.word(1u32),
-                .word(0u32),
-                .decl(id(2u32)),
-                .word(0u32),
-                .word(abi),
-                .absent,
-                .ty(nothing),
-                .word(1u32),
-                .pat(wild),
-                .absent,
-                .expr(arm),
-            ];
+        let packet = [
+            BodyOperand.word(1u32),
+            .word(0u32),
+            .decl(id(2u32)),
+            .word(0u32),
+            .word(abi),
+            .absent,
+            .ty(nothing),
+            .word(1u32),
+            .pat(wild),
+            .absent,
+            .expr(arm),
+        ];
         let root = b.packet_expr(RawOp.effect_handle, .expr(comp), packet.as_slice(), nothing).unwrap();
         let body = b.finish(root).unwrap();
         let graph = build_cfg(body.ref).unwrap();
@@ -1186,5 +1183,49 @@ test discarded_block_statements_are_dropped_but_the_result_is_delivered {
         seen.set(ix, true);
         std.panic.assert_eq(site.kind, CleanupKind.drop_temporary(statements.get(ix).unwrap()));
         std.panic.assert(not site.conditional and not site.runs_on_unwind);
+    }
+}
+
+test request_result_remains_uninitialized_while_its_own_handler_suspends {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let inner = unit.ref.decls.add();
+    let token = typed(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32()));
+    var pt = PerThread<unit.ref>.new(0u16);
+    let iface = id(4u32);
+    let num = typed(TermId.ty_u32);
+    let formal = [num.core.raw_u32(), 1u32, token.core.raw_u32()];
+    let func = typed(unit.ref.pool.intern(RawTermTag.function, 0u32, formal.as_slice()));
+    var b = BodyIrBuilder.new(id(3u32));
+    let _ = b.push_witness(record(token, iface)).unwrap();
+    let target = b.push_expr(RawOp.function, 4u64, func);
+    let packet = [BodyOperand.decl(id(6u32)), .word(0u32), .ty(token), .word(0u32)];
+    let request = b.packet_expr(.effect_request, .word(3u32), packet.as_slice(), token).unwrap();
+    let consume = b.call(target, [request].as_slice(), num).unwrap();
+    let launch = [BodyOperand.decl(id(7u32)), .word(0u32), .ty(token), .word(0u32)];
+    let spawn = b.packet_expr(.effect_request, .word(2u32), launch.as_slice(), token).unwrap();
+    let wild = b.push_pattern(.wild, 0u64);
+    let slots = [
+        BodyOperand.word(1u32),
+        .word(0u32),
+        .decl(id(6u32)),
+        .word(0u32),
+        .word(3u32),
+        .absent,
+        .ty(token),
+        .word(1u32),
+        .pat(wild),
+        .absent,
+        .expr(spawn),
+    ];
+    let root = b.packet_expr(.effect_handle, .expr(consume), slots.as_slice(), num).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    var ov = ImplOverlay.new();
+    ov.register(.resource(.drop), iface);
+    ov.push_local_impl(local_impl(token, iface));
+    let plan = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref).unwrap();
+    for i in 0usize..plan.sites.len() {
+        let site = plan.sites.get(i).unwrap();
+        std.panic.assert(site.kind != CleanupKind.drop_temporary(request));
     }
 }

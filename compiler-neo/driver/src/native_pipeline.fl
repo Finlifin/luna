@@ -14,6 +14,7 @@ use linker.Scratch;
 use luna_base.{DeclId, Digest128, PackageId, SymId, str_as_bytes}
 use luna_fcu.Fcu;
 use luna_flow_ir.FlowDisplay;
+use luna_flow_ir.native_lower.lookup_unit_symbol;
 use luna_mach_ir.MachFuncDisplay;
 use luna_pipeline.{
     AtomicCguSet,
@@ -28,7 +29,6 @@ use luna_pipeline.{
     PassDagDisplay,
 }
 use luna_target_wasm.WasmModuleDisplay;
-use luna_flow_ir.native_lower.lookup_unit_symbol;
 use native_pipeline_codegen.{compile_wasm_products, merge_wasm_products}
 use native_pipeline_hydrate.{
     build_hydration_graph,
@@ -120,7 +120,10 @@ fn dump_or_emit_mach_ir(
     req: SemanticRequest,
     opts: SessionOptions,
     log: *String,
-) -> !DriverErr i32 {
+) -> !DriverErr i32
+where
+    requires separated(fc, log),
+{
     var rendered = String.from_str("(mach-program");
     let isa_mnemonic = mach_isa_mnemonic_fn(opts.target);
     for i in 0usize..session.lowered.len() {
@@ -172,7 +175,10 @@ fn execute_wasm_track(
     req: SemanticRequest,
     opts: SessionOptions,
     log: *String,
-) -> !DriverErr i32 {
+) -> !DriverErr i32
+where
+    requires separated(fc, log),
+{
     let (modules, products) = compile_wasm_products(fc, session)!;
     if cmd == .dump_cmd(.wasm) {
         var rendered = String.from_str("(wasm-program");
@@ -210,7 +216,8 @@ fn try_execute_incremental_splice(
 ) -> !DriverErr bool
 where
     quote fc: *Fcu,
-    requires separated(fc, bindings) and separated(fc, inc_ctx),
+    requires separated(fc, req'reach),
+    requires separated(fc, bindings) and separated(fc, inc_ctx) and separated(fc, image_digest'reach),
 {
     let bundle? = inc_ctx.bundle else { return false; }
     let plan? = inc_ctx.plan else { return false; }
@@ -218,8 +225,16 @@ where
 
     let compiled_opt =
         native_pipeline_lower
-            .compile_incremental_dirty_units<
-                fc>(pkg, entry_decl, backend, opts, bindings, bundle, plan, .prof = prof)!;
+            .compile_incremental_dirty_units<fc>(
+                pkg,
+                entry_decl,
+                backend,
+                opts,
+                bindings,
+                bundle,
+                plan,
+                .prof = prof,
+            )!;
     let compiled? = compiled_opt else { return false; }
 
     let output = native_build.destination(req, "")!;
@@ -259,10 +274,19 @@ where
         return false;
     }
 
-    products.append(compiled.dirty_products.ref);
-    products.append(compiled.dirty_synth_products.ref);
-    compiled.new_rodata.ref.reverse();
-    while compiled.new_rodata.ref.pop() is rp? do {
+    var dirty_prods = compiled.dirty_products;
+    dirty_prods.reverse();
+    while dirty_prods.pop() is dp? do {
+        products.push(dp);
+    }
+    var dirty_synths = compiled.dirty_synth_products;
+    dirty_synths.reverse();
+    while dirty_synths.pop() is sp? do {
+        products.push(sp);
+    }
+    var new_ro = compiled.new_rodata;
+    new_ro.reverse();
+    while new_ro.pop() is rp? do {
         let kh = codegen_cache.hash_atom_key(rp.header.key);
         continue while seen_extras.contains(kh);
         let _ = seen_extras.insert(kh);
@@ -299,6 +323,7 @@ where
     )!;
     timings.add_hydrate_us(prof, t_hyd);
 
+    let dirty_aug_hashes = compiled.dirty_aug_hashes;
     let t_pers = timings.mark_opt(prof);
     codegen_cache
         .persist_spliced_bundle(
@@ -310,10 +335,13 @@ where
             inc_ctx.owners.as_slice(),
             compiled.replaced_keys.ref,
             compiled.replaced_decls.ref,
-            compiled.ref,
+            compiled.dirty_units.ref,
+            compiled.dirty_syms.ref,
+            dirty_aug_hashes,
+            compiled.dirty_takes_ctx.ref,
+            compiled.dirty_max_frames.ref,
             encoded_batch.ref,
             compiled.uses_effect_rt,
-            compiled.next_synth_serial,
         );
     timings.add_hotpatch_persist_us(prof, t_pers);
     true
@@ -339,7 +367,9 @@ fn execute(
 ) -> !DriverErr i32
 where
     quote fc: *Fcu,
-    requires separated(fc, bindings) and separated(fc, inc_ctx),
+    requires separated(fc, req'reach),
+    requires separated(bindings, log),
+    requires separated(fc, union_view(bindings, log, inc_ctx'reach, image_digest'reach)),
 {
     let backend = active_backend(cmd, opts);
     return run_tests<fc>(pkg, req, opts, bindings, log) while cmd == .test_cmd;
@@ -364,8 +394,18 @@ where
                     and (backend == .tpde or backend == .max_opt)
             {
                 let spliced =
-                    try_execute_incremental_splice<
-                        fc>(pkg, entry_decl, backend, req, opts, bindings, p, ctx, image_digest, prof)!;
+                    try_execute_incremental_splice<fc>(
+                        pkg,
+                        entry_decl,
+                        backend,
+                        req,
+                        opts,
+                        bindings,
+                        p,
+                        ctx,
+                        image_digest,
+                        prof,
+                    )!;
                 if spliced {
                     bindings.has_skipped_bodies.* = false;
                     return 0i32;
@@ -395,8 +435,7 @@ where
     let dag = build_track_pass_dag(fc, backend)!;
     var atom_set = AtomicCguSet.new();
     var session =
-        lower_all_units<
-            fc>(
+        lower_all_units<fc>(
             pkg,
             selected,
             entry_decl,
@@ -527,6 +566,9 @@ fn run_tests(
 ) -> !DriverErr i32
 where
     quote fc: *Fcu,
+    requires separated(fc, req'reach),
+    requires separated(fc, log),
+    requires separated(bindings, log),
     requires separated(fc, bindings),
 {
     let backend = active_backend(.test_cmd, opts);
@@ -549,7 +591,7 @@ where
                 continue;
             }
             if req.list_tests {
-                std.fmt.format_into(log, "{}\n", name);
+                log.push_str(std.fmt.format("{}\n", name).as_str());
                 continue;
             }
         }
@@ -584,14 +626,17 @@ where
         let micros = then.elapsed().as_micros().as(u64);
         let ok = report.ok;
         let test_name = fc.strings.get(name_sym).unwrap_or("");
-        std
-            .fmt
-            .format_into(
-                log,
-                "test {} ... {} ({} us)\n",
-                test_name,
-                if ok { "ok" } else { "FAILED" },
-                micros,
+        log
+            .push_str(
+                std
+                    .fmt
+                    .format(
+                        "test {} ... {} ({} us)\n",
+                        test_name,
+                        if ok { "ok" } else { "FAILED" },
+                        micros,
+                    )
+                    .as_str()
             );
         if ok {
             passed += 1usize;
@@ -610,16 +655,19 @@ where
     }
     return 0i32 while req.list_tests;
 
-    std
-        .fmt
-        .format_into(
-            log,
-            "test result: {}. {} passed; {} failed; {} filtered out ({} ms)\n",
-            if failed == 0usize { "ok" } else { "FAILED" },
-            passed,
-            failed,
-            filtered,
-            start.elapsed().as_millis().as(u64),
+    log
+        .push_str(
+            std
+                .fmt
+                .format(
+                    "test result: {}. {} passed; {} failed; {} filtered out ({} ms)\n",
+                    if failed == 0usize { "ok" } else { "FAILED" },
+                    passed,
+                    failed,
+                    filtered,
+                    start.elapsed().as_millis().as(u64),
+                )
+                .as_str()
         );
     (failed == 0usize).select(0i32, 1i32)
 }
@@ -633,13 +681,16 @@ fn test_roots(
 ) -> !DriverErr i32
 where
     quote fc: *Fcu,
+    requires separated(fc, req'reach),
+    requires separated(fc, payload),
+    requires separated(bindings, payload),
     requires separated(fc, bindings),
 {
     var code = 0i32;
     for i in 0usize..project.roots.len() {
         let pkg = project.roots.get(i).unwrap();
         let name = fc.strings.get(project.packages[pkg.index()].name.*).unwrap();
-        std.fmt.format_into(payload, "Testing {}\n", name);
+        payload.push_str(std.fmt.format("Testing {}\n", name).as_str());
         let outcome = run_tests<fc>(pkg, req, opts, bindings, payload)! {
             .CompilationFailed or .LinkFailed => 1i32,
             err => return error err,

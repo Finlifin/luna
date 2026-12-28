@@ -79,11 +79,10 @@ fn build_flurry_osdc_unwind(
     let v_prev = b_read.load(t.cleanup_node(b_read.ref, v_node)!.prev()!)!;
     let v_kp = t.cleanup_node(b_read.ref, v_node)!.kind()!;
     let v_kind = b_read.load(v_kp)!;
-    let cases =
-        [
-            f.constant_of(t.i32, runtime_abi.CLEANUP_DROP)!,
-            f.constant_of(t.i32, runtime_abi.CLEANUP_BOUNDARY)!,
-        ];
+    let cases = [
+        f.constant_of(t.i32, runtime_abi.CLEANUP_DROP)!,
+        f.constant_of(t.i32, runtime_abi.CLEANUP_BOUNDARY)!,
+    ];
     let targets = [bb_normal, bb_finish];
     b_read.switch(v_kind, bb_barrier, cases.as_slice(), targets.as_slice())!;
 

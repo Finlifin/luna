@@ -143,7 +143,7 @@ test flprod_canonical_wire_pods_match_exact_spec_byte_sizes {
     std.panic.assert_eq(Type.size_of(IpraFnSummary), 24usize);
     std.panic.assert_eq(Type.size_of(CompactReloc), 20usize);
     std.panic.assert_eq(Type.size_of(PatchPointEntry), 16usize);
-    std.panic.assert_eq(FLPROD_FORMAT_VERSION, 3u32);
+    std.panic.assert_eq(FLPROD_FORMAT_VERSION, 4u32);
     std.panic.assert_eq(FLPROD_MAX_PAGE_ALIGN, 65536u64);
 
     var hdr = FlprodHeader.empty(.native_sections);
@@ -455,7 +455,18 @@ test sparse_fact_flights_survive_growth_abort_and_retry {
         let guard = facts.begin_flight(id)! {
             _ => std.panic.panic("nested begin_flight failed"),
         }
-        let cert = CguMetricCert.seal(key, i, i, i, .exact_machine, true, Digest256.ZERO);
+        let cert =
+            CguMetricCert
+                .seal(
+                    key,
+                    Digest128.hash_str("fixture.target"),
+                    i,
+                    i,
+                    i,
+                    .exact_machine,
+                    true,
+                    Digest256.ZERO,
+                );
         guard.publish(facts.ref, cert).unwrap();
     }
     let cyclic = facts.begin_flight(high) match {
@@ -472,7 +483,18 @@ test sparse_fact_flights_survive_growth_abort_and_retry {
     let retry = facts.begin_flight(high)! {
         _ => std.panic.panic("retry after abort failed"),
     }
-    let cert = CguMetricCert.seal(key, 17u32, 17u32, 1u32, .exact_machine, true, Digest256.ZERO);
+    let cert =
+        CguMetricCert
+            .seal(
+                key,
+                Digest128.hash_str("fixture.target"),
+                17u32,
+                17u32,
+                1u32,
+                .exact_machine,
+                true,
+                Digest256.ZERO,
+            );
     retry.publish(facts.ref, cert).unwrap();
     std.panic.assert_eq(facts.certified_bound_for(high), 17u32);
     for i in 0u32..256u32 {
@@ -500,7 +522,18 @@ test single_flight_reflection_osdc_truncation_drop_on_s0_and_monotonic_bound {
     }
     std.panic.assert(cyclic);
 
-    let cert = CguMetricCert.seal(key, 128u32, 320u32, 240u32, .exact_machine, true, Digest256.ZERO);
+    let cert =
+        CguMetricCert
+            .seal(
+                key,
+                Digest128.hash_str("fixture.target"),
+                128u32,
+                320u32,
+                240u32,
+                .exact_machine,
+                true,
+                Digest256.ZERO,
+            );
     guard.publish(facts.ref, cert).unwrap();
     std.panic.assert_eq(facts.certified_bound_for(a0).unwrap(), 128u32);
 
@@ -508,14 +541,36 @@ test single_flight_reflection_osdc_truncation_drop_on_s0_and_monotonic_bound {
     let guard2 = facts.begin_flight(a0)! {
         _ => std.panic.panic("second begin_flight failed"),
     }
-    let bigger = CguMetricCert.seal(key, 144u32, 336u32, 240u32, .exact_machine, true, Digest256.ZERO);
+    let bigger =
+        CguMetricCert
+            .seal(
+                key,
+                Digest128.hash_str("fixture.target"),
+                144u32,
+                336u32,
+                240u32,
+                .exact_machine,
+                true,
+                Digest256.ZERO,
+            );
     std.panic.assert(guard2.publish(facts.ref, bigger) matches error ReflectErr.CertifiedBoundViolated);
 
     -- Failed publish must unlock the single-flight slot while retaining the monotonic bound (128B).
     let guard3 = facts.begin_flight(a0)! {
         _ => std.panic.panic("third begin_flight failed after rejected publish"),
     }
-    let tighter = CguMetricCert.seal(key, 112u32, 304u32, 224u32, .exact_machine, true, Digest256.ZERO);
+    let tighter =
+        CguMetricCert
+            .seal(
+                key,
+                Digest128.hash_str("fixture.target"),
+                112u32,
+                304u32,
+                224u32,
+                .exact_machine,
+                true,
+                Digest256.ZERO,
+            );
     guard3.publish(facts.ref, tighter).unwrap();
     std.panic.assert_eq(facts.certified_bound_for(a0).unwrap(), 112u32);
 
@@ -534,39 +589,37 @@ test single_flight_reflection_osdc_truncation_drop_on_s0_and_monotonic_bound {
     --    node 0 (worker, 128B) -> direct call node 1 (flurry_rt helper, 64B)
     --                          -> osdc_suspend_trunc (args=16B => cost=align16(64+16+32)=112B)
     --                          -> osdc_drop_on_s0 node 2 (heavy Drop thunk, 4096B on S0 => 0B on S!)
-    let nodes =
-        [
-            ClosureFnFacts {
-                frame_bytes: 128u32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 0usize,
-                edge_len: 3usize,
-            },
-            ClosureFnFacts {
-                frame_bytes: 64u32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 3usize,
-                edge_len: 0usize,
-            },
-            ClosureFnFacts {
-                frame_bytes: 4096u32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 3usize,
-                edge_len: 0usize,
-            },
-        ];
-    let edges =
-        [
-            ClosureCallEdge { callee_idx: 1u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
-            ClosureCallEdge { callee_idx: 0u32, kind: .osdc_suspend_trunc, suspend_args_ret_bytes: 16u32 },
-            ClosureCallEdge { callee_idx: 2u32, kind: .osdc_drop_on_s0, suspend_args_ret_bytes: 0u32 },
-        ];
+    let nodes = [
+        ClosureFnFacts {
+            frame_bytes: 128u32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 0usize,
+            edge_len: 3usize,
+        },
+        ClosureFnFacts {
+            frame_bytes: 64u32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 3usize,
+            edge_len: 0usize,
+        },
+        ClosureFnFacts {
+            frame_bytes: 4096u32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 3usize,
+            edge_len: 0usize,
+        },
+    ];
+    let edges = [
+        ClosureCallEdge { callee_idx: 1u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+        ClosureCallEdge { callee_idx: 0u32, kind: .osdc_suspend_trunc, suspend_args_ret_bytes: 16u32 },
+        ClosureCallEdge { callee_idx: 2u32, kind: .osdc_drop_on_s0, suspend_args_ret_bytes: 0u32 },
+    ];
     let res = compute_closure_stack_bound(0usize, nodes.as_slice(), edges.as_slice());
     std.panic.assert_eq(osdc_suspend_cost(16u32), 112u32);
 
@@ -575,17 +628,16 @@ test single_flight_reflection_osdc_truncation_drop_on_s0_and_monotonic_bound {
     std.panic.assert_eq(res.bound_kind, StackBoundKind.exact_machine);
 
     -- 3. Direct recursion cycle yields unbounded_recursion.
-    let rec_nodes =
-        [
-            ClosureFnFacts {
-                frame_bytes: 64u32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 0usize,
-                edge_len: 1usize,
-            },
-        ];
+    let rec_nodes = [
+        ClosureFnFacts {
+            frame_bytes: 64u32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 0usize,
+            edge_len: 1usize,
+        },
+    ];
     let rec_edges =
         [ClosureCallEdge { callee_idx: 0u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 }];
     let rec_res = compute_closure_stack_bound(0usize, rec_nodes.as_slice(), rec_edges.as_slice());
@@ -593,25 +645,24 @@ test single_flight_reflection_osdc_truncation_drop_on_s0_and_monotonic_bound {
     std.panic.assert_eq(rec_res.bound_kind, StackBoundKind.unbounded_recursion);
 
     -- 4. Checked addition overflow degrades safely to unbounded_dynamic instead of trapping.
-    let ovf_nodes =
-        [
-            ClosureFnFacts {
-                frame_bytes: 0xFFFF_FFFFu32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 0usize,
-                edge_len: 1usize,
-            },
-            ClosureFnFacts {
-                frame_bytes: 64u32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 1usize,
-                edge_len: 0usize,
-            },
-        ];
+    let ovf_nodes = [
+        ClosureFnFacts {
+            frame_bytes: 0xFFFF_FFFFu32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 0usize,
+            edge_len: 1usize,
+        },
+        ClosureFnFacts {
+            frame_bytes: 64u32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 1usize,
+            edge_len: 0usize,
+        },
+    ];
     let ovf_edges =
         [ClosureCallEdge { callee_idx: 1u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 }];
     let ovf_res = compute_closure_stack_bound(0usize, ovf_nodes.as_slice(), ovf_edges.as_slice());
@@ -705,6 +756,8 @@ test atomic_cgu_set_differentiates_domains_canonicalizes_and_formats_sexpr {
         PassCacheKey
             .seal(
                 k_host,
+                build_inputs(),
+                Digest128.hash_str("fixture.target"),
                 Digest128.hash_str("p"),
                 Digest256.ZERO,
                 Digest128.ZERO,
@@ -716,6 +769,8 @@ test atomic_cgu_set_differentiates_domains_canonicalizes_and_formats_sexpr {
         PassCacheKey
             .seal(
                 k_host,
+                build_inputs(),
+                Digest128.hash_str("fixture.target"),
                 Digest128.hash_str("p"),
                 Digest256.ZERO,
                 Digest128.ZERO,
@@ -893,16 +948,48 @@ test aarch64_isa_feature_mask_layouts_and_mmap_page_alignment {
 
     -- Verify align_mmap_window for 4 KiB, 16 KiB, and 64 KiB page sizes.
     let w4k = align_mmap_window(4096u64, 512usize, 4096u64).unwrap();
-    std.panic.assert_eq(w4k, MmapWindowAlign { aligned_offset: 4096u64, sub_page_offset: 0usize, mapped_length: 512usize });
+    std
+        .panic
+        .assert_eq(
+            w4k,
+            MmapWindowAlign { aligned_offset: 4096u64, sub_page_offset: 0usize, mapped_length: 512usize },
+        );
 
     let w16k = align_mmap_window(20480u64, 4096usize, 16384u64).unwrap();
-    std.panic.assert_eq(w16k, MmapWindowAlign { aligned_offset: 16384u64, sub_page_offset: 4096usize, mapped_length: 8192usize });
+    std
+        .panic
+        .assert_eq(
+            w16k,
+            MmapWindowAlign {
+                aligned_offset: 16384u64,
+                sub_page_offset: 4096usize,
+                mapped_length: 8192usize,
+            },
+        );
 
     let w64k = align_mmap_window(12288u64, 4096usize, 65536u64).unwrap();
-    std.panic.assert_eq(w64k, MmapWindowAlign { aligned_offset: 0u64, sub_page_offset: 12288usize, mapped_length: 16384usize });
+    std
+        .panic
+        .assert_eq(
+            w64k,
+            MmapWindowAlign {
+                aligned_offset: 0u64,
+                sub_page_offset: 12288usize,
+                mapped_length: 16384usize,
+            },
+        );
 
     let w64k_hi = align_mmap_window(69632u64, 8192usize, 65536u64).unwrap();
-    std.panic.assert_eq(w64k_hi, MmapWindowAlign { aligned_offset: 65536u64, sub_page_offset: 4096usize, mapped_length: 12288usize });
+    std
+        .panic
+        .assert_eq(
+            w64k_hi,
+            MmapWindowAlign {
+                aligned_offset: 65536u64,
+                sub_page_offset: 4096usize,
+                mapped_length: 12288usize,
+            },
+        );
 
     std.panic.assert(align_mmap_window(4096u64, 0usize, 4096u64).is_none());
     std.panic.assert(align_mmap_window(4096u64, 512usize, 0u64).is_none());
@@ -934,7 +1021,8 @@ test aarch64_isa_feature_mask_layouts_and_mmap_page_alignment {
 
     var hdr64 = FlprodHeader.empty(.native_sections, .page_align = FLPROD_MAX_PAGE_ALIGN);
     hdr64.region1_bytes = 20000u64;
-    hdr64.region2_offset = align_up_page(hdr64.region1_offset + hdr64.region1_bytes, FLPROD_MAX_PAGE_ALIGN).unwrap();
+    hdr64.region2_offset =
+        align_up_page(hdr64.region1_offset + hdr64.region1_bytes, FLPROD_MAX_PAGE_ALIGN).unwrap();
     std.panic.assert_eq(hdr64.region2_offset, 131072u64);
     std.panic.assert(hdr64.is_valid_alignment_for(FLPROD_MAX_PAGE_ALIGN));
     std.panic.assert(hdr64.is_valid_alignment_for(FLPROD_DARWIN_PAGE_ALIGN));
@@ -948,4 +1036,75 @@ test aarch64_isa_feature_mask_layouts_and_mmap_page_alignment {
     std.panic.assert(not ipra32.clobbers_gpr(32u8));
     std.panic.assert(ipra32.clobbers_vec(31u8));
     std.panic.assert(not ipra32.clobbers_vec(0u8));
+}
+
+fn build_inputs() -> atom.AtomBuild {
+    atom.AtomBuild {
+        target: luna_base.TargetSpec.host_x86_64_linux(),
+        features: IsaFeatureMask.X86_64_BASELINE,
+        mode: .debug,
+        relocation: .fixed,
+        code_model: .small,
+        backend: "tpde",
+        cpu: "baseline",
+        opt_level: 0u8,
+        opt_size: 0u8,
+        thin_lto: false,
+        debug: .none,
+        separate_debug: false,
+    }
+}
+
+fn pass_key(build: atom.AtomBuild, key: CguAtomKey, decl: Digest128) -> Digest256 {
+    PassCacheKey
+        .seal(
+            key,
+            build,
+            decl,
+            Digest128.hash_str("flow"),
+            Digest256.ZERO,
+            Digest128.ZERO,
+            Digest128.ZERO,
+            Digest128.ZERO,
+            0u32,
+        )
+        .key_digest
+}
+
+test atom_and_pass_keys_bind_the_observable_build_context {
+    let original = build_inputs();
+    let owner = Digest128.hash_str("pkg.module.apply");
+    let attr = Digest128.hash_str("profile");
+    let digest = atom.AtomBuild.bind(original.digest(), attr, owner, "apply");
+    let key = sample_atom_key(DomainId.HOST_NATIVE, 21u32, digest);
+    let baseline = pass_key(original, key, owner);
+    for dimension in 0u32..11u32 {
+        var changed = original;
+        dimension match {
+            0u32 => changed.target = luna_base.TargetSpec.aarch64_linux_gnu(),
+            1u32 => changed.features.avx2 = true,
+            2u32 => changed.mode = .release_safe,
+            3u32 => changed.relocation = .pie,
+            4u32 => changed.relocation = .pic,
+            5u32 => changed.code_model = .large,
+            6u32 => changed.opt_level = 2u8,
+            7u32 => changed.opt_size = 1u8,
+            8u32 => changed.backend = "max_opt",
+            9u32 => changed.cpu = "native_cpu",
+            _ => changed.thin_lto = true,
+        }
+        let other = atom.AtomBuild.bind(changed.digest(), attr, owner, "apply");
+        std.panic.assert(other != digest);
+
+        -- Even an identical input atom must not let a pass reuse its
+        -- result if the ambient context changed independently.
+        std.panic.assert(pass_key(changed, key, owner) != baseline);
+    }
+    var relocated = key;
+    relocated.physical.decl = DeclId.new(91u32).unwrap();
+    std.panic.assert_eq(key.digest_256(owner), relocated.digest_256(owner));
+    std.panic.assert_eq(baseline, pass_key(original, relocated, owner));
+    let different = Digest128.hash_str("pkg.other.apply");
+    std.panic.assert(baseline != pass_key(original, key, different));
+    std.panic.assert(digest != atom.AtomBuild.bind(original.digest(), attr, owner, "alias"));
 }

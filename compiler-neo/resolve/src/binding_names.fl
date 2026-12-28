@@ -31,18 +31,22 @@ impl BindingIndex {
 
     fn prepare(*self, tree: *ModuleTree) {
         return while not self.names.is_empty();
+        var names = Vec<Vec<SymId>>.with_capacity(tree.module_count());
+        var fallback = Vec<Vec<SymId>>.with_capacity(tree.module_count());
         for i in 0usize..tree.module_count() {
-            self.names.push(Vec<SymId>.new());
-            self.fallback.push(Vec<SymId>.new());
+            names.push(Vec<SymId>.new());
+            fallback.push(Vec<SymId>.new());
         }
         for i in 0usize..tree.slots.len() {
             let key = tree.slots.key_at(i).unwrap();
-            self.names[key.module.index()].push(key.name);
+            names[key.module.index()].push(key.name);
         }
         for i in 0usize..tree.implicit_packages.len() {
             let key = tree.implicit_packages.key_at(i).unwrap();
-            self.fallback[key.module.index()].push(key.name);
+            fallback[key.module.index()].push(key.name);
         }
+        self.names.* = names;
+        self.fallback.* = fallback;
     }
 
     -- A spelling is only a candidate. Inspect it from the original caller
@@ -89,7 +93,7 @@ impl BindingIndex {
                 _ => return null,
             }
         }
-        let slot = tree.lexical(caller, name, .track = false)! {
+        let slot = tree.find_lexical(caller, name, null)! {
             _ => return null,
         }
         slot?.entry.target

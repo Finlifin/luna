@@ -414,7 +414,8 @@ impl WindowManager {
 
     pub fn push_event(*self, id: WindowId, ev: WindowEvent) -> !WindowErr void
     where
-        outcomes modify(self) and kill(self.windows.at_view(id.index())) and heap_effect(),
+        outcomes modify(self) and kill(self.windows.at_view(id.index()))
+            and connect(ev'reach, self.windows.at_view(id.index())) and heap_effect(),
     {
         let idx = id.index();
         if idx >= self.windows.len() {

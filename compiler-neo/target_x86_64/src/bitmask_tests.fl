@@ -69,7 +69,8 @@ fn make_scan(
     let seed = node(g.ref, root, .mem_load, word, [b].as_slice(), [8u32, 8u32].as_slice());
     let addr = node(g.ref, body, .ptr_elem, word, [src, iv].as_slice(), [bytes, 0u32].as_slice());
     let ld = node(g.ref, body, .mem_load, elem, [value(addr)].as_slice(), [0u32, bytes].as_slice());
-    let test_val = node(g.ref, body, .scalar_cmp, boolean, [value(ld), value(c)].as_slice(), [cc.code()].as_slice());
+    let test_val =
+        node(g.ref, body, .scalar_cmp, boolean, [value(ld), value(c)].as_slice(), [cc.code()].as_slice());
     var work = Vec<u32>.new();
     for id in [addr, ld, test_val] {
         work.push(id.raw_u32());
@@ -80,7 +81,15 @@ fn make_scan(
         -- Feeding a full-lane vector mask into it is unsound.
         let neg = node(g.ref, body, .bool_logic, boolean, [value(test_val)].as_slice(), [0u32].as_slice());
         let truth = inline_node(g.ref, body, .const_int, boolean, 1u64);
-        pred = node(g.ref, body, .scalar_cmp, boolean, [value(neg), value(truth)].as_slice(), [FlowCmpKind.eq.code()].as_slice());
+        pred =
+            node(
+                g.ref,
+                body,
+                .scalar_cmp,
+                boolean,
+                [value(neg), value(truth)].as_slice(),
+                [FlowCmpKind.eq.code()].as_slice(),
+            );
         for id in [neg, truth, pred] {
             work.push(id.raw_u32());
         }
@@ -88,11 +97,43 @@ fn make_scan(
         -- (x < 128 or x == 130) and not (x == 126)
         let hi = inline_node(g.ref, body, .const_int, elem, 130u64);
         let lo = inline_node(g.ref, body, .const_int, elem, 126u64);
-        let a = node(g.ref, body, .scalar_cmp, boolean, [value(ld), value(hi)].as_slice(), [FlowCmpKind.eq.code()].as_slice());
-        let b_eq = node(g.ref, body, .scalar_cmp, boolean, [value(ld), value(lo)].as_slice(), [FlowCmpKind.eq.code()].as_slice());
-        let either = node(g.ref, body, .bool_logic, boolean, [value(test_val), value(a)].as_slice(), [2u32].as_slice());
+        let a =
+            node(
+                g.ref,
+                body,
+                .scalar_cmp,
+                boolean,
+                [value(ld), value(hi)].as_slice(),
+                [FlowCmpKind.eq.code()].as_slice(),
+            );
+        let b_eq =
+            node(
+                g.ref,
+                body,
+                .scalar_cmp,
+                boolean,
+                [value(ld), value(lo)].as_slice(),
+                [FlowCmpKind.eq.code()].as_slice(),
+            );
+        let either =
+            node(
+                g.ref,
+                body,
+                .bool_logic,
+                boolean,
+                [value(test_val), value(a)].as_slice(),
+                [2u32].as_slice(),
+            );
         let neg = node(g.ref, body, .bool_logic, boolean, [value(b_eq)].as_slice(), [0u32].as_slice());
-        pred = node(g.ref, body, .bool_logic, boolean, [value(either), value(neg)].as_slice(), [1u32].as_slice());
+        pred =
+            node(
+                g.ref,
+                body,
+                .bool_logic,
+                boolean,
+                [value(either), value(neg)].as_slice(),
+                [1u32].as_slice(),
+            );
         for id in [hi, lo, a, b_eq, either, neg, pred] {
             work.push(id.raw_u32());
         }
@@ -103,7 +144,8 @@ fn make_scan(
         let constant_arm = region(g.ref, .gamma, body, empty);
         let rhs_arm = region(g.ref, .gamma, body, empty);
         let conjunction = form == .short_and;
-        let truth = inline_node(g.ref, constant_arm, .const_int, boolean, if conjunction { 0u64 } else { 1u64 });
+        let truth =
+            inline_node(g.ref, constant_arm, .const_int, boolean, if conjunction { 0u64 } else { 1u64 });
         let hi = inline_node(g.ref, rhs_arm, .const_int, elem, if conjunction { 126u64 } else { 130u64 });
         var rhs = Vec<u32>.new();
         rhs.push(hi.raw_u32());
@@ -134,7 +176,15 @@ fn make_scan(
                 );
             rhs.push(x.raw_u32());
         }
-        let result = node(g.ref, rhs_arm, .scalar_cmp, boolean, [value(x), value(hi)].as_slice(), [FlowCmpKind.eq.code()].as_slice());
+        let result =
+            node(
+                g.ref,
+                rhs_arm,
+                .scalar_cmp,
+                boolean,
+                [value(x), value(hi)].as_slice(),
+                [FlowCmpKind.eq.code()].as_slice(),
+            );
         rhs.push(result.raw_u32());
         let arms = if conjunction {
             [rhs_arm.raw_u32(), constant_arm.raw_u32()]
@@ -158,11 +208,35 @@ fn make_scan(
         } else {
             node(g.ref, body, .gamma_branch, boolean, [value(test_val)].as_slice(), arms.as_slice())
         }
-        set_region_states(g.ref, constant_arm, pred, ports, ports, [truth.raw_u32()].as_slice(), [value(truth).raw_u32()].as_slice());
-        set_region_states(g.ref, rhs_arm, pred, ports, ports, rhs.as_slice(), [value(result).raw_u32()].as_slice());
+        set_region_states(
+            g.ref,
+            constant_arm,
+            pred,
+            ports,
+            ports,
+            [truth.raw_u32()].as_slice(),
+            [value(truth).raw_u32()].as_slice(),
+        );
+        set_region_states(
+            g.ref,
+            rhs_arm,
+            pred,
+            ports,
+            ports,
+            rhs.as_slice(),
+            [value(result).raw_u32()].as_slice(),
+        );
         work.push(pred.raw_u32());
     }
-    let sh = node(g.ref, body, .int_binary, word, [value(pred), iv].as_slice(), [FlowIntBinOp.bit_shl.code(), mode.code()].as_slice());
+    let sh =
+        node(
+            g.ref,
+            body,
+            .int_binary,
+            word,
+            [value(pred), iv].as_slice(),
+            [FlowIntBinOp.bit_shl.code(), mode.code()].as_slice(),
+        );
     let add =
         node(
             g.ref,
@@ -225,16 +299,15 @@ fn make_scan(
             [value(ret)].as_slice(),
             [luna_flow_ir.FLOW_RET_ABI_SCALAR].as_slice(),
         );
-    let roots =
-        [
-            one.raw_u32(),
-            c.raw_u32(),
-            n.raw_u32(),
-            seed.raw_u32(),
-            theta.raw_u32(),
-            ret.raw_u32(),
-            exit.raw_u32(),
-        ];
+    let roots = [
+        one.raw_u32(),
+        c.raw_u32(),
+        n.raw_u32(),
+        seed.raw_u32(),
+        theta.raw_u32(),
+        ret.raw_u32(),
+        exit.raw_u32(),
+    ];
     set_region_states(
         g.ref,
         root,
@@ -249,11 +322,23 @@ fn make_scan(
     if unsafe_arm or form == .short_or or form == .short_and {
         let converted = luna_flow_ir.if_convert_pure_gammas(g.ref, .fold_identity = true).unwrap();
         std.panic.assert_eq(converted.gammas_converted, if unsafe_arm { 0u32 } else { 1u32 });
-        std.panic.assert_eq(g.op_of(pred), if unsafe_arm { luna_flow_ir.FlowOpKind.gamma_branch } else { luna_flow_ir.FlowOpKind.int_binary });
+        std
+            .panic
+            .assert_eq(
+            g.op_of(pred),
+            if unsafe_arm {
+            luna_flow_ir.FlowOpKind.gamma_branch
+        } else {
+            luna_flow_ir.FlowOpKind.int_binary
+        });
     }
     let report = auto_vectorize_loops(g.ref, .config = VectorizeConfig.for_policy(policy)).unwrap();
     verify_flow_graph(g.ref).unwrap();
-    let expected = if mode == .checked_trap or policy.arch == .wasm32 or unsafe_arm or form == .retest { 0u32 } else { 1u32 }
+    let expected = if mode == .checked_trap or policy.arch == .wasm32 or unsafe_arm or form == .retest {
+        0u32
+    } else {
+        1u32
+    }
     std.panic.assert_eq(report.loops_vectorized, expected);
     std.panic.assert_eq(report.scan_loops_lifted, expected);
     std.panic.assert_eq(report.reductions_vectorized, expected);

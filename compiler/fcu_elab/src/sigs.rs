@@ -1347,20 +1347,42 @@ fn elaborate_fn_sig_data(
         })
         .unwrap_or_default();
     let root_env = SigSubstEnv::root(file, &param_names, &param_domains, &type_params);
-    let mut collect_accesses = |pt: &mut PerThread<'_>, expr| {
+    let mut collect_accesses = |pt: &mut PerThread<'_>, expr: OwnedExprId, unconditional: bool| {
         if let Some(words) = &mut accesses {
             let mut active = Vec::new();
-            if !collect_sig_accesses_env(
-                exec,
-                pt,
-                &root_env,
-                expr,
-                trait_members,
-                parent_trait,
-                &mut active,
-                words,
-            ) {
+            // Publish only effects guaranteed on every path. For a conditional
+            // hook the ordinary conservative signature is required.
+            let mut work = vec![expr];
+            while let Some(e) = work.pop() {
+                if unconditional && !e.is_none() {
+                    if let OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) =
+                        file.expr(e).kind
+                    {
+                        work.push(r);
+                        work.push(l);
+                        continue;
+                    }
+                    if let Some((bound, member, slots)) =
+                        bound_trait_effect(exec, pt, &root_env, e, &capabilities)
+                    {
+                        SignatureGuarantee::BoundTraitEffect(bound, member, &slots).encode(words);
+                        continue;
+                    }
+                }
+                if collect_sig_accesses_env(
+                    exec,
+                    pt,
+                    &root_env,
+                    e,
+                    trait_members,
+                    parent_trait,
+                    &mut active,
+                    words,
+                ) {
+                    continue;
+                }
                 accesses = None;
+                break;
             }
         }
     };
@@ -1412,7 +1434,7 @@ fn elaborate_fn_sig_data(
             OwnedClauseConstraintKind::Decreases(_) => dec_words.push(ci as u32),
             OwnedClauseConstraintKind::OutcomeUnconditional(e) => {
                 outcome_words.push(ci as u32);
-                collect_accesses(pt, *e);
+                collect_accesses(pt, *e, true);
                 let mut active = Vec::new();
                 collect_sig_outcome_guarantees_env(
                     exec,
@@ -1431,7 +1453,7 @@ fn elaborate_fn_sig_data(
             OwnedClauseConstraintKind::OutcomeCases(cases) => {
                 outcome_words.push(ci as u32);
                 for oc in cases {
-                    collect_accesses(pt, oc.effect);
+                    collect_accesses(pt, oc.effect, false);
                     let mut active = Vec::new();
                     collect_sig_outcome_guarantees_env(
                         exec,
@@ -1515,9 +1537,13 @@ fn elaborate_fn_sig_data(
                             }
                         }
                         if outcome_words.is_empty() && !has_own_trait_effect {
-                            for g in SignatureGuarantee::decode(words)
-                                .filter(|g| matches!(g, SignatureGuarantee::TraitEffect(_)))
-                            {
+                            for g in SignatureGuarantee::decode(words).filter(|g| {
+                                matches!(
+                                    g,
+                                    SignatureGuarantee::TraitEffect(_)
+                                        | SignatureGuarantee::TraitEffectArgs(..)
+                                )
+                            }) {
                                 g.encode(&mut guarantee_words);
                             }
                         }
@@ -5307,7 +5333,8 @@ fn check_symbolic_call_domains(
 ) -> ElabResult<()> {
     let pool = &pt.fcu.pool;
     if !pt.fcu.decls.meta(decl).is_some_and(|m| {
-        m.kind == DeclKind::Function && m.flags.contains(DeclFlags::IS_COMPTIME)
+        matches!(m.kind, DeclKind::Function | DeclKind::Method)
+            && m.flags.contains(DeclFlags::IS_COMPTIME)
     }) || !args.iter().any(|a| {
         matches!(*a, RawTypeArg::Positional(t, _) if matches!(pool.view(t), TermData::Bound { .. } | TermData::Rigid { .. }))
     }) {
@@ -5863,15 +5890,25 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
             let cv = pt.ensure_const_val(decl, exec)?;
             Ok(cv.val)
         }
-        DeclKind::Function if meta.flags.contains(DeclFlags::IS_COMPTIME) => {
+        DeclKind::Function | DeclKind::Method if meta.flags.contains(DeclFlags::IS_COMPTIME) => {
             // Never evaluate a comptime function on un-evaluable `DomainMarker(Any)` or symbolic
             // `Bound`/`Rigid` parameters; preserve a residual `ComptimeCall` for later instantiation.
             let has_any = args.iter().any(|&a| term_contains_any_marker(pool, a, 0));
             if has_any {
                 return Ok(TermId::ANY_TYPE);
             }
+            // A sibling trait method needs an implementation even if its
+            // explicit arguments are closed. Preserve the member identity
+            // until signature conformance supplies that implementation.
+            let pending_member = meta.kind == DeclKind::Method
+                && meta.parent.get().is_some_and(|parent| {
+                    pt.fcu
+                        .decls
+                        .meta(parent)
+                        .is_some_and(|p| p.kind == DeclKind::Trait)
+                });
             let has_symbolic = args.iter().any(|&a| term_contains_symbolic(pool, a, 0));
-            if has_symbolic {
+            if pending_member || has_symbolic {
                 let fn_ret_ty = pt
                     .ensure_decl_sig(decl, exec)
                     .ok()
@@ -12240,15 +12277,15 @@ fn collect_sig_requires_guarantees_env(
                         );
                         for &(pa, a_is_carried) in &lhs_slots {
                             for &(pb, b_is_carried) in &rhs_slots {
-                                if pa != pb {
-                                    let mask =
-                                        (u32::from(a_is_carried)) | (u32::from(b_is_carried) << 1);
-                                    if mask != 0 {
-                                        SignatureGuarantee::SeparatedCarried(pa, pb, mask)
-                                            .encode(out);
-                                    } else {
-                                        SignatureGuarantee::Separated(pa, pb).encode(out);
-                                    }
+                                // Equal formal slots can designate different pointer
+                                // fields. Preserve the requirement so the typed
+                                // projections survive verification and image replay.
+                                let mask =
+                                    (u32::from(a_is_carried)) | (u32::from(b_is_carried) << 1);
+                                if mask != 0 {
+                                    SignatureGuarantee::SeparatedCarried(pa, pb, mask).encode(out);
+                                } else {
+                                    SignatureGuarantee::Separated(pa, pb).encode(out);
                                 }
                             }
                         }
@@ -13402,6 +13439,109 @@ fn trait_receiver_view(
     Some((slot, index as u32))
 }
 
+/// Resolve an unguarded `W.as(Trait).hook(out, ...)` through the signature's
+/// type bound. Require the actual receiver to be a direct `*W` parameter.
+/// Projections and instantiated traits require richer substitution metadata.
+fn bound_trait_effect(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    env: &SigSubstEnv<'_>,
+    expr: OwnedExprId,
+    capabilities: &[ClauseItem],
+) -> Option<(u32, u32, SmallVec<[u32; 4]>)> {
+    let file = env.file;
+    let OwnedExprKind::Application(head, args) = &file.expr(expr).kind else {
+        return None;
+    };
+    let OwnedExprKind::Projection(base, name) = &file.expr(*head).kind else {
+        return None;
+    };
+    let (receiver, interface) = match &file.expr(*base).kind {
+        OwnedExprKind::Cast(receiver, tr) => (*receiver, *tr),
+        OwnedExprKind::Application(h, a) => {
+            let OwnedExprKind::Projection(r, n) = &file.expr(*h).kind else {
+                return None;
+            };
+            let [OwnedArg::Positional(t)] = a.as_slice() else {
+                return None;
+            };
+            if n != "as" {
+                return None;
+            }
+            (*r, *t)
+        }
+        _ => return None,
+    };
+    let subject_name = match &file.expr(receiver).kind {
+        OwnedExprKind::ResolvedClauseParam(n, _) | OwnedExprKind::UnresolvedIdent(n) => n.as_str(),
+        _ => return None,
+    };
+    let slots: SmallVec<[u32; 4]> = args
+        .iter()
+        .map(|arg| {
+            let OwnedArg::Positional(e) = arg else {
+                return None;
+            };
+            if !matches!(
+                &file.expr(*e).kind,
+                OwnedExprKind::SelfValue
+                    | OwnedExprKind::UnresolvedIdent(_)
+                    | OwnedExprKind::ResolvedLocal(..)
+                    | OwnedExprKind::ResolvedFnParam(..)
+            ) {
+                return None;
+            }
+            env_root_param(env, *e)
+        })
+        .collect::<Option<_>>()?;
+    let pool = &pt.fcu.pool;
+    let TermData::Pointer(target) = pool.view(*env.root_domains.get(*slots.first()? as usize)?)
+    else {
+        return None;
+    };
+    let TermData::Bound {
+        index,
+        sort: Sort::Type,
+        depth: 1,
+    } = pool.view(target)
+    else {
+        return None;
+    };
+    if pool.sym_str(env.root_clauses.get(index as usize)?.name.get()?) != subject_name {
+        return None;
+    }
+    let trait_decl = resolve_expr_to_decl(pt, file, interface)?;
+    let bound = capabilities.iter().position(|c| {
+        let ClauseItem::TraitBound {
+            subject,
+            trait_id,
+            trait_args,
+        } = c
+        else {
+            return false;
+        };
+        *trait_id == trait_decl
+            && trait_args.is_empty()
+            && matches!(pool.view(*subject), TermData::Bound {
+                depth: 0, index: i, sort: Sort::Type
+            } if i == index)
+    })?;
+    let hdr = *pt.ensure_trait_header(trait_decl, exec).ok()?;
+    let members = fcu_tyres::decode_decl_slice(pool, hdr.members);
+    let ordinal = members.iter().position(|&d| {
+        pt.fcu.decls.meta(d).is_some_and(|m| {
+            m.flags.contains(DeclFlags::IS_SPEC) && pool.sym_str(m.name) == name.as_str()
+        })
+    })?;
+    let sig = pt.ensure_decl_sig(members[ordinal], exec).ok()?;
+    if extract_fn_ret_ty(pool, sig.sig) != TermId::MEMORY_EFFECT
+        || pool.extra_slice(sig.param_domains).len() != slots.len()
+    {
+        return None;
+    }
+    Some((bound as u32, ordinal as u32, slots))
+}
+
 /// Recognize an associated `spec fn` returning `MemoryEffect` in a trait method's `outcomes`
 /// clause (e.g. `Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other)` or
 /// `Self.as(Splice).splice_effect()`), returning its member ordinal within `parent_trait`.
@@ -13743,6 +13883,27 @@ fn collect_sig_accesses_env(
                     trait_effect_spec(exec, pt, env.file, expr, members, parent_trait)
             {
                 SignatureGuarantee::TraitEffect(ord).encode(out);
+                let slots: Option<SmallVec<[u32; 4]>> = args
+                    .iter()
+                    .map(|arg| {
+                        let OwnedArg::Positional(e) = arg else {
+                            return None;
+                        };
+                        if !matches!(
+                            &env.file.expr(*e).kind,
+                            OwnedExprKind::SelfValue
+                                | OwnedExprKind::UnresolvedIdent(_)
+                                | OwnedExprKind::ResolvedLocal(..)
+                                | OwnedExprKind::ResolvedFnParam(..)
+                        ) {
+                            return None;
+                        }
+                        env_root_param(env, *e)
+                    })
+                    .collect();
+                if let Some(slots) = slots {
+                    SignatureGuarantee::TraitEffectArgs(ord, &slots).encode(out);
+                }
                 return true;
             }
             if matches!(

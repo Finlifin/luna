@@ -106,9 +106,8 @@ where
 {
     let i? = cols.local_index(id) else { return false; }
     return false while cols.contracts.get(i).unwrap().is_some() or words.len() > u32.MAX.as(usize);
-    let span? = ExtraSlice.new(cols.contract_extra.len().as(u32), words.len().as(u32)) else {
-        return false;
-    }
+    let span? = ExtraSlice
+        .new(cols.contract_extra.len().as(u32), words.len().as(u32)) else { return false; }
     let end = cols.contract_extra.len() + words.len();
     return false while end + trait_bound.len() > u32.MAX.as(usize);
     var bound: ?ExtraSlice = null;
@@ -230,7 +229,8 @@ where
         }
         var staged = ExtraSlice.EMPTY;
         if reuse {
-            let slice? = ExtraSlice.from_range(replacements.len(), required.as(usize)) else { return false; }
+            let slice? = ExtraSlice
+                .from_range(replacements.len(), required.as(usize)) else { return false; }
             staged = slice;
         }
         let count = item.effect_members.*.len();
@@ -249,13 +249,16 @@ where
                 payload.extend_from_slice(words);
             }
         }
-        batch.push(VerifiedRow {
-            index: index,
-            certificate: cert,
-            allocation: allocation,
-            staged: staged,
-            members: members,
-        });
+        batch
+            .push(
+                VerifiedRow {
+                    index: index,
+                    certificate: cert,
+                    allocation: allocation,
+                    staged: staged,
+                    members: members,
+                }
+            );
     }
     cols.summary_extra.extend_from_slice(payload.as_slice());
     cols.contract_extra.extend_from_slice(effects.as_slice());
@@ -298,7 +301,7 @@ impl:verified_products DenseDeclTable {
 
     pub fn discard_body(*self, id: DeclId) -> bool
     where
-        outcomes self.mutate_outcomes(),
+        outcomes modify(self) and kill(self.storage.payload().body_buffers()) and io_effect(),
     {
         let guard = self.storage.write();
         commit_discard_body(guard.as_ptr(), id)
@@ -396,9 +399,11 @@ impl:verified_products DenseDeclTable {
         c.direct_view.*
     }
 
+    pub spec fn proven_exit_buffer(*self) -> MemoryView = self.storage.payload().contract_extra.buffer();
+
     pub fn set_proven_exit(*self, id: DeclId, words: Slice<u32>) -> bool
     where
-        outcomes self.mutate_outcomes() and read(words),
+        outcomes modify(self) and kill(self.proven_exit_buffer()) and read(words) and io_effect(),
     {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
@@ -439,7 +444,9 @@ impl:verified_products DenseDeclTable {
     pub fn effect_views(*self, id: DeclId, .trait_bound: bool = false) -> ?Vec<u32> {
         let row = self.published.get(id)?;
         let c = row.contract_ptr()?;
-        let src? = if trait_bound { c.trait_bound_views } else { c.effect_views } else { return null; }
+        let src? = if trait_bound { c.trait_bound_views } else { c.effect_views } else {
+            return null;
+        }
         var result = Vec<u32>.with_capacity(src.len());
         result.extend_from_slice(src.as_slice());
         result
@@ -459,9 +466,15 @@ impl:verified_products DenseDeclTable {
         result
     }
 
+    pub spec fn verification_buffers(*self) -> MemoryView =
+        union_view(self.proven_exit_buffer(), self.storage.payload().summary_extra.buffer());
+
+    pub spec fn verification_working_set(*self) -> MemoryView =
+        union_view(self.verification_buffers(), self.storage.payload().body_buffers());
+
     pub fn publish_verified(*self, pool: *SemanticPool, records: Slice<VerificationRecord>) -> bool
     where
-        outcomes self.mutate_outcomes() and read(records),
+        outcomes modify(self) and kill(self.verification_buffers()) and read(records) and io_effect(),
     {
         var seen = std.collections.HashSet<DeclId>.new();
         for i in 0usize..records.len() {
@@ -509,9 +522,10 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
         let raw = id.raw_u32();
         let tag = next.owner.item_tag;
         let renamed = old.owner.name != next.owner.name;
-        return false while renamed and (next.owner.lexical_parent.is_some()
-            or cols.meta[i].name.* != next.owner.name
-            or not (tag matches .fn_def or .use_stmt));
+        return false while renamed
+            and (next.owner.lexical_parent.is_some()
+                or cols.meta[i].name.* != next.owner.name
+                or not (tag matches .fn_def or .use_stmt));
         let header = renamed or old.owner.header_hash != next.owner.header_hash;
         let body = old.owner.body_hash != next.owner.body_hash;
         let executable = tag matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def;
@@ -622,7 +636,8 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
                     let raw = flimg_reader.uint(data, k * 4usize, 4usize).as(u32);
                     let previous = if k == 0usize { 0u32 } else { words.get(words.len() - 1usize).unwrap() }
                     if j < 2usize and verify_summary.fact_decl(k, previous) {
-                        let d = self.pool.mapped_decl_in(image.image_idx.*, raw).ok_or(FlimgErr.InvalidHandle)!;
+                        let d =
+                            self.pool.mapped_decl_in(image.image_idx.*, raw).ok_or(FlimgErr.InvalidHandle)!;
                         words.push(d.raw_u32());
                     } else {
                         words.push(raw);
@@ -682,11 +697,10 @@ test private_batch_is_atomic_and_bodies_leave_no_holes {
     let repeated = [r, VerificationRecord { decl: a, summary: sealed, words: words.as_slice() }];
     std.panic.assert(not table.publish_verified(fc.ref.pool, repeated.as_slice()));
     std.panic.assert(table.summary(a).is_none());
-    let both =
-        [
-            VerificationRecord { decl: a, summary: sealed, words: words.as_slice() },
-            VerificationRecord { decl: b, summary: sealed, words: words.as_slice() },
-        ];
+    let both = [
+        VerificationRecord { decl: a, summary: sealed, words: words.as_slice() },
+        VerificationRecord { decl: b, summary: sealed, words: words.as_slice() },
+    ];
     std.panic.assert(table.publish_verified(fc.ref.pool, both.as_slice()));
     std.panic.assert_eq(table.summary(b).unwrap().cleanup_sites.start(), 2u32);
     let saved = fc.certificate(b).unwrap().unwrap();
@@ -863,10 +877,28 @@ test mounted_facts_relocate_both_place_ordinals_before_certificate_validation {
         let tls = src.ref.decls.add(.name = src.ref.strings.intern("tls").unwrap(), .exported = true);
         let method = src.ref.decls.add(.name = src.ref.strings.intern("load").unwrap(), .exported = true);
         let words = [
-            4u32, 3u32, global.raw_u32(), 1u32, 4u32, 4u32, tls.raw_u32(), 0u32, 0u32,
-            1u32, 6u32, 3u32, 0u32, 0u32, 3u32, global.raw_u32(), 0u32, 0u32,
+            4u32,
+            3u32,
+            global.raw_u32(),
+            1u32,
+            4u32,
+            4u32,
+            tls.raw_u32(),
+            0u32,
+            0u32,
+            1u32,
+            6u32,
+            3u32,
+            0u32,
+            0u32,
+            3u32,
+            global.raw_u32(),
+            0u32,
+            0u32,
         ];
-        std.panic.assert(src.ref.decls.set_contract(method, words.as_slice(), .trait_bound = words.as_slice()));
+        std
+            .panic
+            .assert(src.ref.decls.set_contract(method, words.as_slice(), .trait_bound = words.as_slice()));
         var cert = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
         cert.footprint = ExtraSlice.new(0u32, 9u32).unwrap();
         cert.reachability = ExtraSlice.new(9u32, 9u32).unwrap();
@@ -883,8 +915,24 @@ test mounted_facts_relocate_both_place_ordinals_before_certificate_validation {
     fc.mount_upstream_flimg(path.as_str(), key).unwrap();
     let d = DeclId.new(3u32).unwrap();
     let expected = [
-        4u32, 3u32, 1u32, 1u32, 4u32, 4u32, 2u32, 0u32, 0u32,
-        1u32, 6u32, 3u32, 0u32, 0u32, 3u32, 1u32, 0u32, 0u32,
+        4u32,
+        3u32,
+        1u32,
+        1u32,
+        4u32,
+        4u32,
+        2u32,
+        0u32,
+        0u32,
+        1u32,
+        6u32,
+        3u32,
+        0u32,
+        0u32,
+        3u32,
+        1u32,
+        0u32,
+        0u32,
     ];
     let saved = fc.certificate(d).unwrap().unwrap();
     std.panic.assert_eq(saved.summary.summary_hash, sealed_hash);
@@ -945,10 +993,17 @@ test editor_refresh_discards_both_initializer_products_without_syntax_changes {
             std.panic.assert(table.set_signature(id, ty));
             std.panic.assert(table.set_const_value(id, frozen));
             for unit in [signature, value] {
-                let _ = pt.ensure_unit(unit, |_worker, _key| slot.UnitResult {
-                    handle: id.raw_u32(),
-                    digest: luna_base.Digest128.ZERO,
-                }).unwrap();
+                let _ =
+                    pt
+                        .ensure_unit(
+                            unit,
+                            |_worker, _key|
+                                slot.UnitResult {
+                                    handle: id.raw_u32(),
+                                    digest: luna_base.Digest128.ZERO,
+                                }
+                        )
+                        .unwrap();
                 std.panic.assert(fc.ref.units.status(unit) == .done);
             }
             std.panic.assert_eq(table.signature(id).unwrap(), ty);
@@ -1044,13 +1099,26 @@ test editor_rename_matches_a_clean_declaration_directory_and_mapped_certificate 
     std.panic.assert_eq(warm.ref.pool.canonical_decl_key(id), key);
     let expected = clean.ref.pool.intern(.val_fn_nullary, fresh.raw_u32(), Slice<u32>.empty());
     std.panic.assert(before != warm.ref.pool.canonical_term_digest(handle));
-    std.panic.assert_eq(warm.ref.pool.canonical_term_digest(handle), clean.ref.pool.canonical_term_digest(expected));
+    std
+        .panic
+        .assert_eq(
+            warm.ref.pool.canonical_term_digest(handle),
+            clean.ref.pool.canonical_term_digest(expected),
+        );
     std.panic.assert_eq(warm.ref.pool.intern(.val_fn_nullary, id.raw_u32(), Slice<u32>.empty()), handle);
 
     let callback = warm.ref.decls.add(.name = warm.ref.strings.intern("callback").unwrap(), .module = 1u32);
-    std.panic.assert(warm.ref.decls.set_const_value(
-        callback, luna_pool.FrozenConstant.from_term(warm.ref.pool, handle).unwrap(),
-    ));
+    std
+        .panic
+        .assert(
+            warm
+                .ref
+                .decls
+                .set_const_value(
+                    callback,
+                    luna_pool.FrozenConstant.from_term(warm.ref.pool, handle).unwrap(),
+                )
+        );
     let words = [4u32, 3u32, id.raw_u32(), 1u32, 4u32, 3u32, id.raw_u32(), 1u32, 0u32];
     var cert = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
     cert.footprint = ExtraSlice.new(0u32, 9u32).unwrap();
@@ -1062,7 +1130,12 @@ test editor_rename_matches_a_clean_declaration_directory_and_mapped_certificate 
     reader.mount_upstream_flimg(path.as_str(), digest).unwrap();
     std.panic.assert_eq(reader.ref.pool.canonical_decl_key(id), key);
     let mapped = reader.const_value(callback).unwrap().unwrap().term();
-    std.panic.assert_eq(reader.ref.pool.canonical_term_digest(mapped), clean.ref.pool.canonical_term_digest(expected));
+    std
+        .panic
+        .assert_eq(
+            reader.ref.pool.canonical_term_digest(mapped),
+            clean.ref.pool.canonical_term_digest(expected),
+        );
     std.panic.assert_eq(reader.certificate(id).unwrap().unwrap().summary.summary_hash, sealed.summary_hash);
     std.panic.assert(not unsafe { reader.ref.relink_names(names.as_slice()) });
 
@@ -1077,9 +1150,17 @@ test editor_rename_matches_a_clean_declaration_directory_and_mapped_certificate 
     std.panic.assert(cold.ref.decls.set_source(fresh_id, src));
     let alias = cold.ref.decls.add(.name = cold.ref.strings.intern("callback").unwrap(), .module = 1u32);
     let value = cold.ref.pool.intern(.val_fn_nullary, fresh_id.raw_u32(), Slice<u32>.empty());
-    std.panic.assert(cold.ref.decls.set_const_value(
-        alias, luna_pool.FrozenConstant.from_term(cold.ref.pool, value).unwrap(),
-    ));
+    std
+        .panic
+        .assert(
+            cold
+                .ref
+                .decls
+                .set_const_value(
+                    alias,
+                    luna_pool.FrozenConstant.from_term(cold.ref.pool, value).unwrap(),
+                )
+        );
     let cold_seal = cert.seal(cold.ref.pool, words.as_slice()).unwrap();
     let cold_item = VerificationRecord { decl: fresh_id, summary: cold_seal, words: words.as_slice() }
     std.panic.assert(cold.ref.decls.publish_verified(cold.ref.pool, [cold_item].as_slice()));

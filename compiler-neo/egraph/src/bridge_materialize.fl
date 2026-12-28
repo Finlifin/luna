@@ -168,18 +168,26 @@ fn is_safe_to_ingest_binary(
     pkt: FlowPacket,
     sub: AeSubOp,
     rhs_const: ?u64,
+    .integers: aegraph.IntegerContext = aegraph.IntegerContext {},
 ) -> bool
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    -- The shift count has its own type (normally u32). Never truncate
+    -- it to the width of the shifted value before checking its range.
+    if sub matches .bit_shl or .bit_shr or .bit_sar {
+        let count? = rhs_const else { return false; }
+        let bits? = integers.width(hot.result_ty) else { return false; }
+        return false while count >= bits.as(u64);
+    }
     -- A no-trap annotation cannot prove a division safe. Check the
     -- divisor in the actual operand width before an annihilating
     -- rewrite is allowed to discard its evaluation.
     if sub matches .int_udiv or .int_urem or .int_sdiv or .int_srem {
         let divisor? = rhs_const else { return false; }
-        let mask? = aegraph.type_all_ones_mask(hot.result_ty) else { return false; }
+        let mask? = integers.mask(hot.result_ty) else { return false; }
         let normalized = bit_and(divisor, mask);
         return false while normalized == 0u64;
         return false while (sub matches .int_sdiv or .int_srem) and normalized == mask;
@@ -192,6 +200,7 @@ fn comparable_operands(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     left: FlowValId,
     right: FlowValId,
+    .integers: aegraph.IntegerContext = aegraph.IntegerContext {},
 ) -> bool
 where
     A: Type,
@@ -200,7 +209,7 @@ where
 {
     let a? = graph.value_type(left) else { return false; }
     let b? = graph.value_type(right) else { return false; }
-    a == b and not is_float_ty(a)
+    a == b and integers.ordered(a)
 }
 
 pure fn hash_u32_key(k: u32) -> usize {
@@ -292,10 +301,10 @@ where
     where
         outcomes
             realloc_effect(
-                self,
-                union_view(self.vals.buffer(), self.vals.at_view(idx), self.undo.buffer()),
-                alloc,
-            ),
+            self,
+            union_view(self.vals.buffer(), self.vals.at_view(idx), self.undo.buffer()),
+            alloc,
+        ),
     {
         if idx >= self.vals.len() {
             let need = idx + 1usize - self.vals.len();
@@ -316,10 +325,10 @@ where
     where
         outcomes
             realloc_effect(
-                self,
-                union_view(self.vals.buffer(), self.vals.at_view(idx), self.undo.buffer()),
-                alloc,
-            ),
+            self,
+            union_view(self.vals.buffer(), self.vals.at_view(idx), self.undo.buffer()),
+            alloc,
+        ),
     {
         return while self.get(idx).is_some();
         self.try_set(idx, val)
@@ -537,13 +546,16 @@ where
         }
     }
 
-    fn get(*self, key: u32) -> ?u64 {
+    fn get(*self, key: u32) -> ?u64
+    where
+        outcomes read(self'reach),
+    {
         let cap = self.buckets.len();
         return null while cap == 0usize;
         let b = bit_and(hash_u32_key(key), cap - 1usize);
         var cur = self.buckets.get(b).unwrap_or(0u32);
         while cur != 0u32 {
-            let e = self.entries[(cur - 1u32).as(usize)].*;
+            let e = self.entries.get((cur - 1u32).as(usize))?;
             return e.val while e.key == key;
             cur = e.prev;
         }
@@ -844,14 +856,6 @@ where
     }
 }
 
-pure fn is_float_ty(ty: TypeId) -> bool {
-    let raw = ty.term().raw_u32();
-    raw == TermId.ty_f16.raw_u32()
-        or raw == TermId.ty_bf16.raw_u32()
-        or raw == TermId.ty_f32.raw_u32()
-        or raw == TermId.ty_f64.raw_u32()
-}
-
 fn pack_simd_aux_u64(graph: *FlowGraph<.A = A, .allocator = alloc>, pkt: FlowPacket) -> ?u64
 where
     A: Type,
@@ -933,10 +937,10 @@ where
     requires separated(pre_nodes, graph.node_views()),
     outcomes
         graph
-            .mutate_view_outcomes(
-                alloc,
-                union_view(graph.hot_view(), graph.cold_view(), graph.env_view(), pre_nodes.buffer()),
-            )
+        .mutate_view_outcomes(
+            alloc,
+            union_view(graph.hot_view(), graph.cold_view(), graph.env_view(), pre_nodes.buffer()),
+        )
             and modify(pre_nodes),
 {
     let nid =
@@ -947,7 +951,7 @@ where
                     flags: FlowNodeFlags.PURE_INLINE,
                     region: region,
                     result_ty: ty,
-                    data: aegraph.canonical_integer(ty, val),
+                    data: val,
                 },
                 FlowNodeColdRow {
                     span: ItemRelSpan.SYNTHETIC,

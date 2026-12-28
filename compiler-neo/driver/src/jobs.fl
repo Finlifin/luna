@@ -32,8 +32,7 @@ struct Failures {
 }
 
 impl Failures {
-    fn new() -> Self =
-        Self { failed: Arc<Mutex<FailedUnits>>.new(Mutex<FailedUnits>.new(FailedUnits {})) }
+    fn new() -> Self = Self { failed: Arc<Mutex<FailedUnits>>.new(Mutex<FailedUnits>.new(FailedUnits {})) }
 
     fn share(*self) -> Self = Self { failed: Arc<Mutex<FailedUnits>>.as(Clone).clone(self.failed) }
 
@@ -154,7 +153,8 @@ fn replay_failure(fc: *Fcu, edit: *revisions.Revision, batch: Slice<Pending>, th
         continue while previous.pkg.* != pkg or previous.members.len() != batch.len();
         for j in 0usize..batch.len() {
             let id = batch[j].decl.*;
-            return false while previous.members[j].* != id or fc.decls.summary(id).is_some()
+            return false while previous.members[j].* != id
+                or fc.decls.summary(id).is_some()
                 or fc.units.status(luna_fcu.AnalUnit.of(.fn_body, id.raw_u32())) != .done
                 or fc.units.status(luna_fcu.AnalUnit.of(.fn_verify, id.raw_u32())) != .unstarted;
         }
@@ -169,7 +169,11 @@ fn replay_failure(fc: *Fcu, edit: *revisions.Revision, batch: Slice<Pending>, th
     false
 }
 
-fn remember_failure(edit: *revisions.Revision, batch: Slice<Pending>, messages: Vec<luna_base.CompilerDiag>) {
+fn remember_failure(
+    edit: *revisions.Revision,
+    batch: Slice<Pending>,
+    messages: Vec<luna_base.CompilerDiag>,
+) {
     return while messages.is_empty();
     let pkg = batch[0usize].pkg.*;
     return while pkg == usize.MAX;
@@ -196,7 +200,10 @@ enum Job {
 unsafe impl Send for Job {}
 
 impl Task for Job {
-    fn run(self, worker: usize) -> Control {
+    fn run(self, worker: usize) -> Control
+    where
+        outcomes modify(self'reach) and kill(self'reach) and io_effect(),
+    {
         self match {
             .unit(job) => job.run(worker),
             .member { task, trace, cancel } => {
@@ -286,22 +293,26 @@ fn verify_wave(
 }
 
 fn assumptions_wave(
-    pool: ?*ThreadPool<Job>,
+    pool: *ThreadPool<Job>,
     cancel: ?*cancellation.Token,
     fc: *Fcu,
     inputs: Slice<UnitInput>,
     batch: Slice<Pending>,
-    slots: Slice<verify_units.AssumptionsSlot>,
+    results: verify_units.AssumptionsResults,
 ) -> bool {
     var group = TaskGroup<Job>.new();
     for i in 0usize..batch.len() {
         let item = batch[i].*;
         var src = inputs[item.source].*;
         src.synth_decls = fc.decls;
-        let task = verify_units.AssumptionsTask { fc: fc, input: src, decl: item.decl, slot: slots[i] }
+        let task = verify_units
+            .AssumptionsTask { fc: fc, input: src, decl: item.decl, results: results.share(), index: i }
         group.push(Job.assumptions { task: task, cancel: cancel });
     }
-    dispatch(pool, group, batch.len())
+    let stats = pool.run(group, .ranked = true)! {
+        _ => return false,
+    }
+    not stats.cancelled() and stats.completed() == batch.len()
 }
 
 impl UnitJob {
@@ -317,15 +328,28 @@ impl UnitJob {
                 verify_units.register(pt.ref, self.source, self.decl, .view_phase = view_phase)! {
                     _ => {
                         let is_spec = self.source.owner(self.decl).unwrap().modifiers.is_spec;
-                        self.failed.report(
-                            .pkg = self.source.hir.pkg.*.index(),
-                            .file = if view_phase or is_spec { null } else { self.source.hir.file.*.index() },
-                        );
+                        self
+                            .failed
+                            .report(
+                                .pkg = self.source.hir.pkg.*.index(),
+                                .file = if view_phase or is_spec {
+                                    null
+                                } else {
+                                    self.source.hir.file.*.index()
+                                },
+                            );
                     },
                 }
                 if before.is_some() {
                     let phase = if view_phase { "spec_view" } else { "contract" }
-                    timings.analysis_unit(phase, timings.PhaseTimings.elapsed_us(before), fc, self.source, self.decl);
+                    timings
+                        .analysis_unit(
+                            phase,
+                            timings.PhaseTimings.elapsed_us(before),
+                            fc,
+                            self.source,
+                            self.decl,
+                        );
                 }
                 return Control.proceed;
             },
@@ -334,10 +358,16 @@ impl UnitJob {
                 let inputs = [self.source];
                 let batch =
                     [Pending { source: 0usize, module: self.source.hir.module.*.index(), decl: self.decl }];
-                verify_units.publish(
-                    pt.ref, inputs.as_slice(), batch.as_slice(), false, publication.discard, .replay = publication.replay,
-                    .cancel = self.cancel,
-                )! {
+                verify_units
+                    .publish(
+                        pt.ref,
+                        inputs.as_slice(),
+                        batch.as_slice(),
+                        false,
+                        publication.discard,
+                        .replay = publication.replay,
+                        .cancel = self.cancel,
+                    )! {
                     _ => self.failed.report(),
                 }
                 return Control.proceed;
@@ -356,10 +386,16 @@ impl UnitJob {
                 let inputs = [self.source];
                 let batch =
                     [Pending { source: 0usize, module: self.source.hir.module.*.index(), decl: self.decl }];
-                verify_units.publish(
-                    pt.ref, inputs.as_slice(), batch.as_slice(), false, publication.discard, .replay = publication.replay,
-                    .cancel = self.cancel,
-                )! {
+                verify_units
+                    .publish(
+                        pt.ref,
+                        inputs.as_slice(),
+                        batch.as_slice(),
+                        false,
+                        publication.discard,
+                        .replay = publication.replay,
+                        .cancel = self.cancel,
+                    )! {
                     _ => self.failed.report(),
                 }
                 return Control.proceed;
@@ -423,7 +459,10 @@ fn signatures(
     pool: ?*ThreadPool<Job>,
     cancel: ?*cancellation.Token,
     .dirty: ?Slice<bool> = null,
-) -> !DriverErr void {
+) -> !DriverErr void
+where
+    requires separated(dirty'reach, pool'reach),
+{
     let failed = Failures.new();
 
     -- Package inputs arrive in dependency order. A signature can execute
@@ -570,15 +609,14 @@ fn verify_synthesized(fc: *Fcu, inputs: Slice<UnitInput>) -> !DriverErr void {
         let proof = checked! {
             _ => return error DriverErr.CompilationFailed,
         }
-        let records =
-            [
-                luna_fcu.VerificationRecord {
-                    decl: id,
-                    summary: proof.summary,
-                    words: proof.extra_words.as_slice(),
-                    effect_members: proof.effect_members.as_slice(),
-                },
-            ];
+        let records = [
+            luna_fcu.VerificationRecord {
+                decl: id,
+                summary: proof.summary,
+                words: proof.extra_words.as_slice(),
+                effect_members: proof.effect_members.as_slice(),
+            },
+        ];
         return error DriverErr.CompilationFailed while not fc
             .decls
             .publish_verified(fc.pool, records.as_slice());
@@ -619,7 +657,7 @@ fn body_weight(input: UnitInput, root: luna_hir.HirNodeId) -> u32 {
 
 fn analyze(
     fc: *Fcu,
-    inputs: Slice<UnitInput>,
+    inputs: *Vec<UnitInput>,
     jobs: u16,
     fuel: u64,
     discard: bool,
@@ -628,22 +666,17 @@ fn analyze(
     .analysis: ?*requests.AnalysisProgress = null,
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
     .cancel: ?*cancellation.Token = null,
-) -> !DriverErr void {
+) -> !DriverErr void
+where
+    requires separated(fc.decls.verification_working_set(), inputs.buffer()),
+{
     cancellation.checkpoint(cancel)!;
     -- Header, contract and body workers can all synthesize names. Finish
     -- exclusive prefix construction before the first worker sees the FCU.
     fc.strings.seal_source();
     let workers = requests.effective_workers(jobs)!;
-    if workers == 1usize {
-        let result = analyze_inputs(fc, inputs, workers, null, cancel, fuel, discard, revision, inc_ctx, analysis, cleanup);
-        timings.analysis_boundary("returned");
-        cancellation.checkpoint(cancel)!;
-        return result;
-    }
-    var threads = ThreadPool<Job>.new(workers, .stack_size = ANALYSIS_STACK_BYTES)! {
-        _ => return error DriverErr.CompilationFailed,
-    }
-    let result = analyze_inputs(fc, inputs, workers, threads.ref, cancel, fuel, discard, revision, inc_ctx, analysis, cleanup);
+    let result =
+        analyze_inputs(fc, inputs.as_slice(), workers, cancel, fuel, discard, revision, inc_ctx, analysis, cleanup);
     timings.analysis_boundary("returned");
     -- A cancelled wave deliberately leaves some job slots empty. Translate
     -- it only after all active workers have joined, before any diagnostics
@@ -715,7 +748,11 @@ impl Progress {
         let elapsed = now.saturating_sub(self.started.*.unwrap_or(now));
         self.started.* = now;
         eprintln(
-            "[analysis] stage={} count={} previous_us={} monotonic_us={}", stage, tasks, elapsed, now,
+            "[analysis] stage={} count={} previous_us={} monotonic_us={}",
+            stage,
+            tasks,
+            elapsed,
+            now,
         )! {
             _ => {},
         }
@@ -747,13 +784,18 @@ fn retain_jobs(
     if timings.is_enabled() {
         eprintln(
             "[resident] retry_check callbacks={} cycles={} synthetic={} images={}",
-            discharged, fc.wait_graph.cycle_count(), fc.decls.synth_count(), fc.mounted_image_count(),
+            discharged,
+            fc.wait_graph.cycle_count(),
+            fc.decls.synth_count(),
+            fc.mounted_image_count(),
         );
     }
     return while not discharged or not resumable(fc, inputs);
     var first = usize.MAX;
     var files = Vec<bool>.with_capacity(edit.source_count.*);
-    for _ in 0usize..edit.source_count.* { files.push(false); }
+    for _ in 0usize..edit.source_count.* {
+        files.push(false);
+    }
     var retry = Vec<DeclId>.new();
     for batch in [locals, interfaces] {
         for i in 0usize..batch.len() {
@@ -765,8 +807,12 @@ fn retain_jobs(
                 return while body != .done or fc.decls.summary(id).is_none();
                 continue;
             }
-            return while item.pkg == usize.MAX or fc.decls.summary(id).is_some()
-                or body == .in_progress or body == .poisoned or proof == .in_progress or proof == .poisoned;
+            return while item.pkg == usize.MAX
+                or fc.decls.summary(id).is_some()
+                or body == .in_progress
+                or body == .poisoned
+                or proof == .in_progress
+                or proof == .poisoned;
             -- A completed body remains immutable and can enter verification
             -- again. A failed body cannot have published a payload.
             return while (body == .done) != fc.decls.has_cached_body(id);
@@ -790,8 +836,9 @@ fn retain_jobs(
 fn replay_jobs(fc: *Fcu, pending: Slice<DeclId>) -> !DriverErr Vec<bool> {
     var mask = Vec<bool>.new();
     return mask while pending.is_empty();
-    for _ in 0usize..fc.decls.len() { mask.push(false); }
-    let empty = Vec<luna_fcu.Observation>.new();
+    for _ in 0usize..fc.decls.len() {
+        mask.push(false);
+    }
     for i in 0usize..pending.len() {
         let id = pending[i].*;
         return error DriverErr.CompilationFailed while id.index() >= mask.len();
@@ -801,9 +848,7 @@ fn replay_jobs(fc: *Fcu, pending: Slice<DeclId>) -> !DriverErr Vec<bool> {
             luna_fcu.AnalUnit.of(.fn_verify, id.raw_u32()),
         ];
         for unit in units {
-            let state = fc.units.status(unit);
-            continue while state == .done or state == .unstarted;
-            let _ = fc.try_verify_batch(unit, empty.ref)! {
+            fc.retry_failure(unit)! {
                 _ => return error DriverErr.CompilationFailed,
             }
         }
@@ -815,7 +860,6 @@ fn analyze_inputs(
     fc: *Fcu,
     inputs: Slice<UnitInput>,
     workers: usize,
-    pool: ?*ThreadPool<Job>,
     cancel: ?*cancellation.Token,
     fuel: u64,
     discard: bool,
@@ -823,7 +867,19 @@ fn analyze_inputs(
     inc_ctx: ?*codegen_cache.IncrementalContext,
     analysis: ?*requests.AnalysisProgress,
     cleanup: ?*codegen.CleanupReplay,
-) -> !DriverErr void {
+) -> !DriverErr void
+where
+    requires separated(fc.decls.verification_working_set(), inputs),
+{
+    -- Keep worker lifetimes inside the analysis boundary. On every
+    -- return the pool joins before cancellation reaches the coordinator.
+    var threads: ?ThreadPool<Job> = null;
+    if workers > 1usize {
+        threads = ThreadPool<Job>.new(workers, .stack_size = ANALYSIS_STACK_BYTES)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+    }
+    let pool = if threads.ref is active? do { active } else { null }
     -- A signature may invoke a comptime method. Freeze the index after
     -- demanding its implementation heads and before submitting consumers.
     -- Even when an index fails, visit independent declarations for their
@@ -925,7 +981,11 @@ fn analyze_inputs(
         for j in 0usize..input.range.len_usize() {
             let owner = input.hir.owners_slice()[j].*;
             continue while not (owner.item_tag
-                matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);
+                matches .fn_def
+                or .fn_decl
+                or .test_def
+                or .case_def
+                or .predicate_def);
             continue while derivations.template_member(input, owner)!;
             let id = input.decl(j).unwrap();
             continue while retry_only and not replay[id.index()].*;
@@ -956,7 +1016,10 @@ fn analyze_inputs(
                 if verified_by_decl.get(id) is vidx? do {
                     if inc_ctx is ctx_ref? do {
                         if ctx_ref.bundle is bundle? do {
-                            if codegen_cache.reconstruct_verified_summary(fc, bundle.ver_summaries[vidx]) is sum? do {
+                            if
+                                codegen_cache
+                                    .reconstruct_verified_summary(fc, bundle.ver_summaries[vidx]) is sum? do
+                            {
                                 skipped_decls.push(id);
                                 skipped_ver_idx.push(vidx);
                                 skipped_summaries.push(sum);
@@ -988,16 +1051,21 @@ fn analyze_inputs(
         if timings.is_enabled() {
             eprintln(
                 "[resident] retry_contract cycles={} synthetic={} images={} refresh={} resume={}",
-                fc.wait_graph.cycle_count(), fc.decls.synth_count(), fc.mounted_image_count(),
-                refreshing, resume_bodies,
+                fc.wait_graph.cycle_count(),
+                fc.decls.synth_count(),
+                fc.mounted_image_count(),
+                refreshing,
+                resume_bodies,
             );
         }
         -- Starting from a previously verified revision could leave
         -- published bodies in the clean prefix. Replaying their proofs
         -- is not idempotent, so only resume an initial contract wave.
         if revision is edit? do {
-            if (not refreshing or resume_bodies) and edit.syntax_budget.* != 0usize
-                and resumable(fc, inputs)
+            if
+                (not refreshing or resume_bodies)
+                    and edit.syntax_budget.* != 0usize
+                    and resumable(fc, inputs)
             {
                 invalid_contract.retain_contracts(edit);
             }
@@ -1094,11 +1162,9 @@ fn analyze_inputs(
         let start_module = local[start].module.*;
         var end = start + 1usize;
 
-        while
-            end < local.len()
-                and local[end].pkg.* == pkg
-                and (pkg != usize.MAX or local[end].module.* == start_module)
-        {
+        while end < local.len()
+            and local[end].pkg.* == pkg
+            and (pkg != usize.MAX or local[end].module.* == start_module) {
             end += 1usize;
         }
 
@@ -1118,11 +1184,19 @@ fn analyze_inputs(
         } else if complete {
             var messages = Vec<luna_base.CompilerDiag>.new();
             let record = if revision is edit? do { edit.syntax_budget.* != 0usize } else { false }
-            verify_units.publish(
-                pt.ref, inputs, batch, true, discard, .replay = publication.replay,
-                .checks = checks.ref, .pool = pool, .cancel = cancel,
-                .capture = if record { messages.ref } else { null },
-            )! {
+            verify_units
+                .publish(
+                    pt.ref,
+                    inputs,
+                    batch,
+                    true,
+                    discard,
+                    .replay = publication.replay,
+                    .checks = checks.ref,
+                    .pool = pool,
+                    .cancel = cancel,
+                    .capture = if record { messages.ref } else { null },
+                )! {
                 .CompilationFailed => complete = false,
                 err => return error err,
             }
@@ -1145,7 +1219,11 @@ fn analyze_inputs(
     }
 
     if timings.is_enabled() and skipped_proofs != 0usize {
-        eprintln("[resident] failed_groups={} private_members={}", revision.unwrap().reused_failures.*, skipped_proofs);
+        eprintln(
+            "[resident] failed_groups={} private_members={}",
+            revision.unwrap().reused_failures.*,
+            skipped_proofs,
+        );
     }
 
     -- A cold check groups all private functions of a package, including
@@ -1160,8 +1238,8 @@ fn analyze_inputs(
             continue while unavailable.as_slice().contains(module.ref);
             for j in 0usize..input.range.len_usize() {
                 let owner = input.hir.owners_slice()[j].*;
-                continue while owner.body.is_none() or not (owner.item_tag
-                    matches .fn_def or .test_def or .case_def or .predicate_def);
+                continue while owner.body.is_none()
+                    or not (owner.item_tag matches .fn_def or .test_def or .case_def or .predicate_def);
                 continue while derivations.template_member(input, owner)!;
                 continue while luna_verify.boundary(fc, input.decl(j).unwrap());
                 unavailable.push(module);
@@ -1240,7 +1318,15 @@ fn analyze_inputs(
     progress.ref.start("public", public_jobs.len());
     let failed = Failures.new();
     if unavailable.is_empty() {
-        run_units(fc, inputs, pool, cancel, public_jobs, .body_and_verify_public(publication), failed.share())!;
+        run_units(
+            fc,
+            inputs,
+            pool,
+            cancel,
+            public_jobs,
+            .body_and_verify_public(publication),
+            failed.share(),
+        )!;
     } else {
         start = 0usize;
         let batch_width = workers * 8usize;
@@ -1266,7 +1352,15 @@ fn analyze_inputs(
             }
 
             -- Join before elaborating more bodies to bound live IR storage.
-            run_units(fc, inputs, pool, cancel, ready.as_slice(), .verify_public(publication), failed.share())!;
+            run_units(
+                fc,
+                inputs,
+                pool,
+                cancel,
+                ready.as_slice(),
+                .verify_public(publication),
+                failed.share(),
+            )!;
             start = end;
         }
     }
@@ -1328,13 +1422,12 @@ test package_private_effects_are_sealed_before_interface_checks {
         "pub fn run(p:*u32)->u32 where outcomes read(p) { inspect(p) }";
     std.fs.write_str(entry.as_str(), consumer).unwrap();
     let req = requests.SemanticRequest { path: root.as_str() }
-    let sources =
-        [
-            "fn inspect(p:*u32)->u32 { p.* }",
-            "fn inspect(p:*u32)->u32 { p.* = 1u32; p.* }",
-            "pub fn inspect(p:*u32)->u32 { p.* }",
-            "fn inspect(p:*u32)->u32 { p.* }",
-        ];
+    let sources = [
+        "fn inspect(p:*u32)->u32 { p.* }",
+        "fn inspect(p:*u32)->u32 { p.* = 1u32; p.* }",
+        "pub fn inspect(p:*u32)->u32 { p.* }",
+        "fn inspect(p:*u32)->u32 { p.* }",
+    ];
     let workers = [1u16, 4u16];
     for i in 0usize..workers.len() {
         var opts = requests.SessionOptions.default_options();

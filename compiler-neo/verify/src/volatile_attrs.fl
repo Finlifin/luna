@@ -437,7 +437,14 @@ fn check_volatile_ptr_expr(fc: *Fcu, lookup: HirLookup, body: *BodyIr, ptr_expr:
                     return true while inner_vol;
                     let iv = BodyExprView<.body = body> { id: inner }
                     if iv is .aggregate(.field { op: _, value, index }) do {
-                        return true while check_volatile_field_access(fc, lookup, body, value, index, inner);
+                        return true while check_volatile_field_access(
+                            fc,
+                            lookup,
+                            body,
+                            value,
+                            index,
+                            inner,
+                        );
                     } else if iv is .aggregate(.named { value, name }) do {
                         return true while check_volatile_named_field_access(
                             fc,
@@ -549,7 +556,8 @@ fn expr_is_volatile_access(fc: *Fcu, lookup: HirLookup, body: *BodyIr, id: ExprI
         },
         .local_write(.place { local, fields, value }) =>
             check_volatile_place(fc, lookup, body, local, fields, value),
-        .local_write(.assign { local, value }) or .local_write(.bind { local, value }) =>
+        .local_write(.assign { local, value })
+        or .local_write(.bind { local, value }) =>
             check_volatile_place(fc, lookup, body, local, ExtraSlice.EMPTY, value),
         .call(.intrinsic { checked_op: code?, ... }) => {
             let iop? = luna_body_ir.IntrinsicOperation.from_code(code) else { return false; }
@@ -636,23 +644,77 @@ fn build_snd01_test_hir(
     -- nodes (9 nodes, 7 words each)
     w.push(9u32);
     -- Node 0: expr(0) .path "attrs"
-    w.push(2u32); w.push(0u32); w.push(0u32); w.push(0u32); w.push(0u32); w.push(0u32); w.push(u32.MAX);
+    w.push(2u32);
+    w.push(0u32);
+    w.push(0u32);
+    w.push(0u32);
+    w.push(0u32);
+    w.push(0u32);
+    w.push(u32.MAX);
     -- Node 1: expr(1) .projection "memory", child extra[0..1]
-    w.push(2u32); w.push(1u32); w.push(0u32); w.push(1u32); w.push(1u32); w.push(1u32); w.push(u32.MAX);
+    w.push(2u32);
+    w.push(1u32);
+    w.push(0u32);
+    w.push(1u32);
+    w.push(1u32);
+    w.push(1u32);
+    w.push(u32.MAX);
     -- Node 2: expr(2) .projection "volatile", child extra[1..2]
-    w.push(2u32); w.push(2u32); w.push(1u32); w.push(1u32); w.push(2u32); w.push(2u32); w.push(u32.MAX);
+    w.push(2u32);
+    w.push(2u32);
+    w.push(1u32);
+    w.push(1u32);
+    w.push(2u32);
+    w.push(2u32);
+    w.push(u32.MAX);
     -- Node 3: clause(attribute=18), child extra[2..3], cold=other_spans[0]
-    w.push(4u32); w.push(18u32); w.push(2u32); w.push(1u32); w.push(u32.MAX); w.push(u32.MAX); w.push(0u32);
+    w.push(4u32);
+    w.push(18u32);
+    w.push(2u32);
+    w.push(1u32);
+    w.push(u32.MAX);
+    w.push(u32.MAX);
+    w.push(0u32);
     -- Node 4: clause(field=6) "status", cold=other_spans[0]
-    w.push(4u32); w.push(6u32); w.push(0u32); w.push(0u32); w.push(3u32); w.push(3u32); w.push(0u32);
+    w.push(4u32);
+    w.push(6u32);
+    w.push(0u32);
+    w.push(0u32);
+    w.push(3u32);
+    w.push(3u32);
+    w.push(0u32);
     -- Node 5: clause(field=6) "plain", cold=other_spans[0]
-    w.push(4u32); w.push(6u32); w.push(0u32); w.push(0u32); w.push(4u32); w.push(4u32); w.push(0u32);
+    w.push(4u32);
+    w.push(6u32);
+    w.push(0u32);
+    w.push(0u32);
+    w.push(4u32);
+    w.push(4u32);
+    w.push(0u32);
     -- Node 6: item(0) Reg, children extra[4..6], cold=other_spans[0]
-    w.push(1u32); w.push(0u32); w.push(4u32); w.push(2u32); w.push(5u32); w.push(5u32); w.push(0u32);
+    w.push(1u32);
+    w.push(0u32);
+    w.push(4u32);
+    w.push(2u32);
+    w.push(5u32);
+    w.push(5u32);
+    w.push(0u32);
     -- Node 7: item(1) MmioReg, cold=other_spans[0]
-    w.push(1u32); w.push(1u32); w.push(0u32); w.push(0u32); w.push(6u32); w.push(6u32); w.push(0u32);
+    w.push(1u32);
+    w.push(1u32);
+    w.push(0u32);
+    w.push(0u32);
+    w.push(6u32);
+    w.push(6u32);
+    w.push(0u32);
     -- Node 8: item(2) MMIO_PORT, cold=other_spans[0]
-    w.push(1u32); w.push(2u32); w.push(0u32); w.push(0u32); w.push(7u32); w.push(7u32); w.push(0u32);
+    w.push(1u32);
+    w.push(2u32);
+    w.push(0u32);
+    w.push(0u32);
+    w.push(7u32);
+    w.push(7u32);
+    w.push(0u32);
     -- The three declaration owners share a real point at their item origin.
     -- The attribute expressions below have no source and remain synthetic.
     let origin = luna_base.ItemRelSpan.direct(0u32, 0u32).unwrap();
@@ -736,11 +798,25 @@ fn setup_snd01_fixture(fc: *Fcu) -> Tuple<FileHir, DeclId, DeclId, DeclId, DeclI
     let mmio_ty = pool.alloc_term(RawTermTag.nominal_nullary, mmio_decl.raw_u32());
     let s_status = fc.strings.intern("status").unwrap();
     let s_plain = fc.strings.intern("plain").unwrap();
-    std.panic.assert(fc.decls.set_fields(reg_decl, [TermId.ty_u32, TermId.ty_u32].as_slice(), .names = [s_status, s_plain].as_slice()));
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_fields(
+                    reg_decl,
+                    [TermId.ty_u32, TermId.ty_u32].as_slice(),
+                    .names = [s_status, s_plain].as_slice(),
+                ),
+        );
     std.panic.assert(fc.decls.set_fields(mmio_decl, [TermId.ty_u32].as_slice()));
     std.panic.assert(fc.decls.set_fields(wrap_decl, [mmio_ty].as_slice()));
     std.panic.assert(fc.decls.set_static_storage(static_decl, .mutable = false));
-    std.panic.assert(fc.decls.set_signature(static_decl, luna_pool.TypeId.from_term(pool, TermId.ty_u32).unwrap()));
+    std
+        .panic
+        .assert(
+            fc.decls.set_signature(static_decl, luna_pool.TypeId.from_term(pool, TermId.ty_u32).unwrap()),
+        );
 
     let (hir, _) = build_snd01_test_hir(fc, file_id, reg_decl, mmio_decl, static_decl);
     (hir, reg_decl, mmio_decl, wrap_decl, static_decl, s_status, s_plain)
@@ -761,7 +837,16 @@ test snd01_volatile_attribute_queries {
     std.panic.assert(is_nominal_volatile(fc, lookup, mmio_decl));
     std.panic.assert(type_contains_volatile(fc, lookup, wrap_ty, 0u32));
     std.panic.assert(is_volatile_static(fc, lookup, static_decl));
-    std.panic.assert(not graphs.immutable_storage(fc, places.Place { root: .global, ordinal: static_decl.raw_u32() }, .hir = lookup));
+    std
+        .panic
+        .assert(
+            not graphs
+                .immutable_storage(
+                    fc,
+                    places.Place { root: .global, ordinal: static_decl.raw_u32() },
+                    .hir = lookup,
+                ),
+        );
 }
 
 test snd01_volatile_field_rejected_in_pure_and_spec_fn {
@@ -775,18 +860,45 @@ test snd01_volatile_field_rejected_in_pure_and_spec_fn {
 
     var pt = luna_fcu.PerThread<fc>.new(0u16);
     var ov = luna_resolution.ImplOverlay.new();
-    let base_sig = pool.intern(RawTermTag.function, 0u32, [TermId.ty_u32.raw_u32(), 1u32, ptr_reg_ty.raw_u32()].as_slice());
+    let base_sig =
+        pool
+            .intern(
+                RawTermTag.function,
+                0u32,
+                [TermId.ty_u32.raw_u32(), 1u32, ptr_reg_ty.raw_u32()].as_slice(),
+            );
     let pure_sig = pool.alloc_term(RawTermTag.pure_function, base_sig.raw_u32());
 
     -- Case 1: Reading volatile field `r.status.*` in `pure fn` MUST be rejected with PurityViolation!
     if true {
         let fn_decl = fc.decls.add(.exported = true);
-        std.panic.assert(fc.decls.set_signature(fn_decl, luna_pool.TypeId.from_term(pool, pure_sig).unwrap()));
+        std
+            .panic
+            .assert(fc.decls.set_signature(fn_decl, luna_pool.TypeId.from_term(pool, pure_sig).unwrap()));
         var b = luna_body_ir.BodyIrBuilder.new(fn_decl);
-        let p = b.push_local(luna_body_ir.LocalMeta { name: SymId.empty, ty: luna_pool.TypeRef.pure_core(ptr_reg_ty), is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+        let p =
+            b
+                .push_local(
+                    luna_body_ir.LocalMeta {
+                        name: SymId.empty,
+                        ty: luna_pool.TypeRef.pure_core(ptr_reg_ty),
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
         let rp = b.local_read(p).unwrap();
-        let fp = b.push_expr(RawOp.ptr_field, luna_body_ir.pack2(rp.raw_u32(), 0u32), luna_pool.TypeRef.pure_core(ptr_u32_ty));
-        let ld = b.push_expr(RawOp.read_ptr, fp.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
+        let fp =
+            b
+                .push_expr(
+                    RawOp.ptr_field,
+                    luna_body_ir.pack2(rp.raw_u32(), 0u32),
+                    luna_pool.TypeRef.pure_core(ptr_u32_ty),
+                );
+        let ld =
+            b.push_expr(RawOp.read_ptr, fp.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
         let body = b.finish(ld).unwrap();
         let res = pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref, .hir = hir.ref)# {
             luna_base.emit_diag(_) => {},
@@ -797,13 +909,34 @@ test snd01_volatile_field_rejected_in_pure_and_spec_fn {
     -- Case 2: Reading volatile field `r.status.*` in `spec fn` MUST be rejected with PurityViolation!
     if true {
         let fn_decl = fc.decls.add(.exported = true);
-        std.panic.assert(fc.decls.set_signature(fn_decl, luna_pool.TypeId.from_term(pool, base_sig).unwrap()));
+        std
+            .panic
+            .assert(fc.decls.set_signature(fn_decl, luna_pool.TypeId.from_term(pool, base_sig).unwrap()));
         std.panic.assert(fc.decls.mark_spec(fn_decl));
         var b = luna_body_ir.BodyIrBuilder.new(fn_decl);
-        let p = b.push_local(luna_body_ir.LocalMeta { name: SymId.empty, ty: luna_pool.TypeRef.pure_core(ptr_reg_ty), is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+        let p =
+            b
+                .push_local(
+                    luna_body_ir.LocalMeta {
+                        name: SymId.empty,
+                        ty: luna_pool.TypeRef.pure_core(ptr_reg_ty),
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
         let rp = b.local_read(p).unwrap();
-        let fp = b.push_expr(RawOp.ptr_field, luna_body_ir.pack2(rp.raw_u32(), 0u32), luna_pool.TypeRef.pure_core(ptr_u32_ty));
-        let ld = b.push_expr(RawOp.read_ptr, fp.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
+        let fp =
+            b
+                .push_expr(
+                    RawOp.ptr_field,
+                    luna_body_ir.pack2(rp.raw_u32(), 0u32),
+                    luna_pool.TypeRef.pure_core(ptr_u32_ty),
+                );
+        let ld =
+            b.push_expr(RawOp.read_ptr, fp.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
         let body = b.finish(ld).unwrap();
         let res = pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref, .hir = hir.ref)# {
             luna_base.emit_diag(_) => {},
@@ -814,17 +947,39 @@ test snd01_volatile_field_rejected_in_pure_and_spec_fn {
     -- Case 3: Reading non-volatile sibling `r.plain.*` (field 1) in `spec fn` PASSES!
     if true {
         let fn_decl = fc.decls.add(.exported = true);
-        std.panic.assert(fc.decls.set_signature(fn_decl, luna_pool.TypeId.from_term(pool, base_sig).unwrap()));
+        std
+            .panic
+            .assert(fc.decls.set_signature(fn_decl, luna_pool.TypeId.from_term(pool, base_sig).unwrap()));
         std.panic.assert(fc.decls.mark_spec(fn_decl));
         var b = luna_body_ir.BodyIrBuilder.new(fn_decl);
-        let p = b.push_local(luna_body_ir.LocalMeta { name: SymId.empty, ty: luna_pool.TypeRef.pure_core(ptr_reg_ty), is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+        let p =
+            b
+                .push_local(
+                    luna_body_ir.LocalMeta {
+                        name: SymId.empty,
+                        ty: luna_pool.TypeRef.pure_core(ptr_reg_ty),
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
         let rp = b.local_read(p).unwrap();
-        let fp = b.push_expr(RawOp.ptr_field, luna_body_ir.pack2(rp.raw_u32(), 1u32), luna_pool.TypeRef.pure_core(ptr_u32_ty));
-        let ld = b.push_expr(RawOp.read_ptr, fp.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
+        let fp =
+            b
+                .push_expr(
+                    RawOp.ptr_field,
+                    luna_body_ir.pack2(rp.raw_u32(), 1u32),
+                    luna_pool.TypeRef.pure_core(ptr_u32_ty),
+                );
+        let ld =
+            b.push_expr(RawOp.read_ptr, fp.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
         let body = b.finish(ld).unwrap();
-        let out = pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref, .hir = hir.ref)# {
-            luna_base.emit_diag(_) => {},
-        }.unwrap();
+        let out =
+            pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref, .hir = hir.ref)# {
+                luna_base.emit_diag(_) => {},
+            }.unwrap();
         std.panic.assert(out.summary.purity >= 3u8);
         std.panic.assert(out.summary.flags.no_sync);
     }
@@ -834,10 +989,19 @@ test snd01_volatile_field_rejected_in_pure_and_spec_fn {
         let z_sig = pool.intern(RawTermTag.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice());
         let z_pure = pool.alloc_term(RawTermTag.pure_function, z_sig.raw_u32());
         let fn_decl = fc.decls.add(.exported = true);
-        std.panic.assert(fc.decls.set_signature(fn_decl, luna_pool.TypeId.from_term(pool, z_pure).unwrap()));
+        std
+            .panic
+            .assert(fc.decls.set_signature(fn_decl, luna_pool.TypeId.from_term(pool, z_pure).unwrap()));
         var b = luna_body_ir.BodyIrBuilder.new(fn_decl);
-        let addr = b.push_expr(RawOp.static_address, static_decl.raw_u32().as(u64), luna_pool.TypeRef.pure_core(ptr_u32_ty));
-        let ld = b.push_expr(RawOp.read_ptr, addr.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
+        let addr =
+            b
+                .push_expr(
+                    RawOp.static_address,
+                    static_decl.raw_u32().as(u64),
+                    luna_pool.TypeRef.pure_core(ptr_u32_ty),
+                );
+        let ld =
+            b.push_expr(RawOp.read_ptr, addr.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
         let body = b.finish(ld).unwrap();
         let res = pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref, .hir = hir.ref)# {
             luna_base.emit_diag(_) => {},
@@ -857,21 +1021,56 @@ test snd01_volatile_field_requires_system_outcomes_and_degrades_flags {
 
     var pt = luna_fcu.PerThread<fc>.new(0u16);
     var ov = luna_resolution.ImplOverlay.new();
-    let base_sig = pool.intern(RawTermTag.function, 0u32, [TermId.ty_u32.raw_u32(), 1u32, ptr_reg_ty.raw_u32()].as_slice());
+    let base_sig =
+        pool
+            .intern(
+                RawTermTag.function,
+                0u32,
+                [TermId.ty_u32.raw_u32(), 1u32, ptr_reg_ty.raw_u32()].as_slice(),
+            );
 
     -- Case A: Explicit `outcomes empty_effect()` MUST fail FootprintExceeded!
     if true {
         let fn_decl = fc.decls.add(.exported = true);
-        std.panic.assert(fc.decls.set_signature(fn_decl, luna_pool.TypeId.from_term(pool, base_sig).unwrap()));
+        std
+            .panic
+            .assert(fc.decls.set_signature(fn_decl, luna_pool.TypeId.from_term(pool, base_sig).unwrap()));
         var b = luna_body_ir.BodyIrBuilder.new(fn_decl);
-        let p = b.push_local(luna_body_ir.LocalMeta { name: SymId.empty, ty: luna_pool.TypeRef.pure_core(ptr_reg_ty), is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
-        let empty_eff = b.packet_expr(RawOp.mem_effect_atomic, .word(places.Action.empty.tag()), [luna_body_ir.BodyOperand.word(u32.MAX), .word(u32.MAX)].as_slice(), luna_pool.TypeRef.pure_core(TermId.ty_memory_effect)).unwrap();
+        let p =
+            b
+                .push_local(
+                    luna_body_ir.LocalMeta {
+                        name: SymId.empty,
+                        ty: luna_pool.TypeRef.pure_core(ptr_reg_ty),
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
+        let empty_eff =
+            b
+                .packet_expr(
+                    RawOp.mem_effect_atomic,
+                    .word(places.Action.empty.tag()),
+                    [luna_body_ir.BodyOperand.word(u32.MAX), .word(u32.MAX)].as_slice(),
+                    luna_pool.TypeRef.pure_core(TermId.ty_memory_effect),
+                )
+                .unwrap();
         var contracts = luna_body_ir.BodyContracts.EMPTY;
         contracts.outcomes_exprs = b.push_exprs([empty_eff].as_slice()).unwrap();
         b.set_contracts(contracts).unwrap();
         let rp = b.local_read(p).unwrap();
-        let fp = b.push_expr(RawOp.ptr_field, luna_body_ir.pack2(rp.raw_u32(), 0u32), luna_pool.TypeRef.pure_core(ptr_u32_ty));
-        let ld = b.push_expr(RawOp.read_ptr, fp.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
+        let fp =
+            b
+                .push_expr(
+                    RawOp.ptr_field,
+                    luna_body_ir.pack2(rp.raw_u32(), 0u32),
+                    luna_pool.TypeRef.pure_core(ptr_u32_ty),
+                );
+        let ld =
+            b.push_expr(RawOp.read_ptr, fp.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
         let body = b.finish(ld).unwrap();
         let res = pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref, .hir = hir.ref)# {
             luna_base.emit_diag(_) => {},
@@ -883,24 +1082,76 @@ test snd01_volatile_field_requires_system_outcomes_and_degrades_flags {
     -- degrades purity to P0, clears `no_sync`/`no_free`, and sets `memory_effect == 4` (NOT readonly)!
     if true {
         let fn_decl = fc.decls.add(.exported = true);
-        std.panic.assert(fc.decls.set_signature(fn_decl, luna_pool.TypeId.from_term(pool, base_sig).unwrap()));
+        std
+            .panic
+            .assert(fc.decls.set_signature(fn_decl, luna_pool.TypeId.from_term(pool, base_sig).unwrap()));
         var b = luna_body_ir.BodyIrBuilder.new(fn_decl);
-        let p = b.push_local(luna_body_ir.LocalMeta { name: SymId.empty, ty: luna_pool.TypeRef.pure_core(ptr_reg_ty), is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
-        let sys_eff = b.packet_expr(RawOp.mem_effect_atomic, .word(places.Action.system_event.tag()), [luna_body_ir.BodyOperand.word(u32.MAX), .word(u32.MAX)].as_slice(), luna_pool.TypeRef.pure_core(TermId.ty_memory_effect)).unwrap();
+        let p =
+            b
+                .push_local(
+                    luna_body_ir.LocalMeta {
+                        name: SymId.empty,
+                        ty: luna_pool.TypeRef.pure_core(ptr_reg_ty),
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
+        let sys_eff =
+            b
+                .packet_expr(
+                    RawOp.mem_effect_atomic,
+                    .word(places.Action.system_event.tag()),
+                    [luna_body_ir.BodyOperand.word(u32.MAX), .word(u32.MAX)].as_slice(),
+                    luna_pool.TypeRef.pure_core(TermId.ty_memory_effect),
+                )
+                .unwrap();
         let rp_v = b.local_read(p).unwrap();
-        let p_root = b.push_expr(RawOp.mem_ref_cell_view, luna_body_ir.pack2(rp_v.raw_u32(), u32.MAX), luna_pool.TypeRef.pure_core(TermId.ty_memory_view));
-        let read_eff = b.packet_expr(RawOp.mem_effect_atomic, .word(places.Action.read.tag()), [luna_body_ir.BodyOperand.expr(p_root), .word(u32.MAX)].as_slice(), luna_pool.TypeRef.pure_core(TermId.ty_memory_effect)).unwrap();
-        let joined = b.binary(RawOp.mem_effect_join, sys_eff, read_eff, luna_pool.TypeRef.pure_core(TermId.ty_memory_effect)).unwrap();
+        let p_root =
+            b
+                .push_expr(
+                    RawOp.mem_ref_cell_view,
+                    luna_body_ir.pack2(rp_v.raw_u32(), u32.MAX),
+                    luna_pool.TypeRef.pure_core(TermId.ty_memory_view),
+                );
+        let read_eff =
+            b
+                .packet_expr(
+                    RawOp.mem_effect_atomic,
+                    .word(places.Action.read.tag()),
+                    [luna_body_ir.BodyOperand.expr(p_root), .word(u32.MAX)].as_slice(),
+                    luna_pool.TypeRef.pure_core(TermId.ty_memory_effect),
+                )
+                .unwrap();
+        let joined =
+            b
+                .binary(
+                    RawOp.mem_effect_join,
+                    sys_eff,
+                    read_eff,
+                    luna_pool.TypeRef.pure_core(TermId.ty_memory_effect),
+                )
+                .unwrap();
         var contracts = luna_body_ir.BodyContracts.EMPTY;
         contracts.outcomes_exprs = b.push_exprs([joined].as_slice()).unwrap();
         b.set_contracts(contracts).unwrap();
         let rp = b.local_read(p).unwrap();
-        let fp = b.push_expr(RawOp.ptr_field, luna_body_ir.pack2(rp.raw_u32(), 0u32), luna_pool.TypeRef.pure_core(ptr_u32_ty));
-        let ld = b.push_expr(RawOp.read_ptr, fp.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
+        let fp =
+            b
+                .push_expr(
+                    RawOp.ptr_field,
+                    luna_body_ir.pack2(rp.raw_u32(), 0u32),
+                    luna_pool.TypeRef.pure_core(ptr_u32_ty),
+                );
+        let ld =
+            b.push_expr(RawOp.read_ptr, fp.raw_u32().as(u64), luna_pool.TypeRef.pure_core(TermId.ty_u32));
         let body = b.finish(ld).unwrap();
-        let out = pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref, .hir = hir.ref)# {
-            luna_base.emit_diag(_) => {},
-        }.unwrap();
+        let out =
+            pipeline.verify_fn_unit(pt.ref, fn_decl, body.ref, ov.ref, .hir = hir.ref)# {
+                luna_base.emit_diag(_) => {},
+            }.unwrap();
         std.panic.assert_eq(out.summary.purity, 0u8);
         std.panic.assert(not out.summary.flags.no_sync);
         std.panic.assert(not out.summary.flags.no_free);

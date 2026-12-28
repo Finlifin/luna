@@ -3,9 +3,7 @@
 -}
 pub use schedule.{x86_post_ra_desc, x86_pre_ra_latency}
 pub use abi.{AbiRegSpec, CallingConv, OsdcContextLayout, gp_mask_2, gp_mask_6}
-pub use mask_logic.try_fold_byte_masks;
 pub use branch_threading.try_thread_boolean_joins;
-pub use guard_sink.{try_sink_frame_addresses, try_sink_guarded_arithmetic}
 pub use crocus_rules.{BUILTIN_CROCUS_RULE_COUNT, CrocusRule, builtin_crocus_rules, count_enabled_rules}
 pub use emit_mach.{EmitMachConfig, EmitMachOutput, emit_mach_func_x86, try_emit_mach_func_x86}
 pub use encode.{CodeBuffer, CodeBufferDisplay, ResolvedCode}
@@ -23,6 +21,7 @@ pub use fixup.{
     MachSymId,
     RelocKind,
 }
+pub use guard_sink.{try_sink_frame_addresses, try_sink_guarded_arithmetic}
 pub use isa.{
     Avx2Cap,
     Avx512BwCap,
@@ -70,6 +69,7 @@ pub use isel.{
     try_lower_flow_to_mach_x86,
     x86_opcode_mnemonic,
 }
+pub use mask_logic.try_fold_byte_masks;
 pub use regs.{
     ActiveMaskReg,
     CondCode,

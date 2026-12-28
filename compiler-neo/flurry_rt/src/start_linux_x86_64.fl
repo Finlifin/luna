@@ -96,11 +96,7 @@ pub fn flurry_page_size() -> usize {
 pub fn flurry_set_page_size(page_size: usize) {
     let sanitized = if
         page_size >= 4096usize and builtin.math.bit_and(page_size, page_size - 1usize) == 0usize
-    {
-        page_size
-    } else {
-        DEFAULT_PAGE_SIZE
-    }
+    { page_size } else { DEFAULT_PAGE_SIZE }
     unsafe {
         builtin.atomics.atomic_store(flurry_page_size_slot.ref, sanitized, ATOMIC_RELEASE);
     }
@@ -686,63 +682,59 @@ pub pure fn flurry_syscall6_x86_64_bytes() -> Array<u8, 27usize> {
 }
 
 {-
-    Exact 42-byte Linux x86-64 `flurry_stack_probe(rdi=frame_bytes)` machine code:
-    Touches one qword per 4 KiB page below `rsp` so frames > 4096B cannot skip guard pages.
-      00: 48 89 e0                mov rax, rsp
-      03: 48 89 f9                mov rcx, rdi
-      06: 48 81 f9 00 10 00 00    cmp rcx, 0x1000
-      0d: 76 13                   jbe +19 (0x22)
-      0f: 48 2d 00 10 00 00       sub rax, 0x1000
-      15: 48 83 08 00             or qword ptr [rax], 0
-      19: 48 81 e9 00 10 00 00    sub rcx, 0x1000
-      20: eb e4                   jmp -28 (0x06)
-      22: 48 29 c8                sub rax, rcx
-      25: 48 83 08 00             or qword ptr [rax], 0
-      29: c3                      ret
+    flurry_stack_probe(rdi=frame_bytes). The call pushed a return address
+    below the caller's stack pointer. Probe one byte at a time down to
+    exactly caller_sp - frame_bytes and preserve all argument registers.
+    Scratch registers are rax and r11.
 -}
-pub pure fn flurry_stack_probe_x86_64_bytes() -> Array<u8, 42usize> {
+pub pure fn flurry_stack_probe_x86_64_bytes() -> Array<u8, 47usize> {
     [
-        0x48u8,
+        0x48u8, -- test rdi, rdi
+        0x85u8,
+        0xFFu8,
+        0x74u8, -- je done
+        0x29u8,
+        0x48u8, -- lea rax, [rsp + 8]
+        0x8Du8,
+        0x44u8,
+        0x24u8,
+        0x08u8,
+        0x49u8, -- mov r11, rdi
         0x89u8,
-        0xE0u8,
-        0x48u8,
-        0x89u8,
-        0xF9u8,
-        0x48u8,
+        0xFBu8,
+        0x49u8, -- loop: cmp r11, 4096
         0x81u8,
-        0xF9u8,
+        0xFBu8,
         0x00u8,
         0x10u8,
         0x00u8,
         0x00u8,
-        0x76u8,
-        0x13u8,
-        0x48u8,
+        0x76u8, -- jbe last
+        0x12u8,
+        0x48u8, -- sub rax, 4096
         0x2Du8,
         0x00u8,
         0x10u8,
         0x00u8,
         0x00u8,
-        0x48u8,
-        0x83u8,
+        0x80u8, -- or byte ptr [rax], 0
         0x08u8,
         0x00u8,
-        0x48u8,
+        0x49u8, -- sub r11, 4096
         0x81u8,
-        0xE9u8,
+        0xEBu8,
         0x00u8,
         0x10u8,
         0x00u8,
         0x00u8,
-        0xEBu8,
-        0xE4u8,
-        0x48u8,
+        0xEBu8, -- jmp loop
+        0xE5u8,
+        0x4Cu8, -- last: sub rax, r11
         0x29u8,
-        0xC8u8,
-        0x48u8,
-        0x83u8,
+        0xD8u8,
+        0x80u8, -- or byte ptr [rax], 0
         0x08u8,
         0x00u8,
-        0xC3u8,
+        0xC3u8, -- done: ret
     ]
 }

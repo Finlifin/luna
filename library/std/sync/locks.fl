@@ -65,6 +65,12 @@ where
     T: Type,
     requires T :- Send,
 {
+    -- Only specifications may project the protected storage. Runtime
+    -- access still needs the corresponding guard.
+    pub spec fn payload(*self) -> &self.data *T {
+        self.data
+    }
+
     pub fn new(value: T) -> Self {
         Mutex<T> { state: AtomicU32.new(0), data: value }
     }
@@ -250,6 +256,12 @@ where
     T: Type,
     requires T :- Send + Sync,
 {
+    -- Only specifications may project the protected storage. Runtime
+    -- access still needs the corresponding guard.
+    pub spec fn payload(*self) -> &self.data *T {
+        self.data
+    }
+
     pub fn new(value: T) -> Self {
         RwLock<T> { state: AtomicU64.new(0u64), writer_futex: AtomicU32.new(0u32), reader_futex: AtomicU32.new(0u32), data: value }
     }

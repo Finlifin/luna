@@ -1,5 +1,5 @@
 {-
-    BIR6 transparent body, little-endian u32 words. Every section start
+    BIR7 transparent body, little-endian u32 words. Every section start
     is the prefix sum of its row count times the stride given below.
     The reader can skip all cold columns using just the 32-word header.
 
@@ -16,8 +16,8 @@
     Pairs and u64 use low word first. Optional IDs use MAX. Sink callbacks
     distinguish raw words from relocatable disk handles without pointer casts.
 -}
--- BIR6 adds a field ordinal to delivery rows. Non-projections store zero.
-pub const BODY_WIRE_MAGIC: u32 = 0x42495236u32;
+-- BIR7 reserves bit 1 of the witness phase word for inherited bodies.
+pub const BODY_WIRE_MAGIC: u32 = 0x42495237u32;
 
 use body.{
     BodyContracts,
@@ -37,7 +37,7 @@ use builder.{BodyErr, pack2}
 use luna_base.{DeclId, ExtraSlice, GlobalRuntimeId, ItemRelSpan, StagePhase, SymId, deliver_domain_alloc}
 use luna_pool.{EnvDeliverySource, RuntimeEnvId, TermId, TypeRef}
 use match_plan.{DecisionIdx, DecisionKind, DecisionNode, MatchArm}
-use std.mem.{Allocator, DecideAllocErr, deliver_alloc}
+use std.mem.{Allocator, DecideAllocErr, alloc_effect, deliver_alloc}
 use std.prelude.*;
 use wire_tags.Word;
 
@@ -64,7 +64,13 @@ pub trait BodyWordSource {
 
     fn resolve_term(*self, raw: u32) -> !Err TermId;
 
-    fn resolve_env(*self, raw: u32) -> !Err RuntimeEnvId;
+    -- Most readers only advance their cursor. Mapped readers may
+    -- intern relocated runtime identities and grow their own cache.
+    spec fn relocate_effect(*self) -> MemoryEffect = modify(self) and system();
+
+    fn resolve_env(*self, raw: u32) -> !Err RuntimeEnvId
+    where
+        outcomes Self.as(BodyWordSource).relocate_effect(self);
 
     fn resolve_decl(*self, raw: u32) -> !Err DeclId;
 
@@ -293,7 +299,11 @@ fn decode_word(
     src: *S,
     value: u32,
     kind: Word,
-) -> !S.as(BodyWordSource).Err !BodyErr u32 where S :- BodyWordSource {
+) -> !S.as(BodyWordSource).Err !BodyErr u32
+where
+    S :- BodyWordSource,
+    outcomes modify(src) and system() and S.as(BodyWordSource).relocate_effect(src),
+{
     kind match {
         .raw => value,
         .symbol => src.resolve_symbol(value)!.raw_u32(),
@@ -464,7 +474,8 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
             let w = self.witnesses.get(i).unwrap();
             emit_kind(out, w.kind)!;
             out.put_decl(w.trait_decl)!;
-            out.put((w.phase == StagePhase.comptime_phase).select(1u32, 0u32))!;
+            let phase = (w.phase == StagePhase.comptime_phase).select(1u32, 0u32);
+            out.put(phase + w.inherited.select(2u32, 0u32))!;
             out.put_term(w.subject.core)!;
             out.put_env(w.subject.env)!;
             put_pair(out, w.impl_subst)!;
@@ -619,7 +630,12 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
 
     pub fn read_words(
         src: *S,
-    ) -> !DecideAllocErr(alloc) !S.as(BodyWordSource).Err !BodyErr Self where S :- BodyWordSource {
+    ) -> !DecideAllocErr(alloc) !S.as(BodyWordSource).Err !BodyErr Self
+    where
+        S :- BodyWordSource,
+        outcomes
+            modify(src) and system() and S.as(BodyWordSource).relocate_effect(src) and alloc_effect(alloc),
+    {
         let magic = src.get()!;
         return error BodyErr.InvalidWireData while magic != BODY_WIRE_MAGIC;
         let owner = src.resolve_decl(src.get()!)!;
@@ -763,8 +779,9 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
                 op == RawPatOp.lit_pending => src.resolve_symbol(high_raw)!.raw_u32(),
                 else => high_raw,
             }
-            deliver_alloc<
-                alloc>(body.ref.patterns.hot.try_push(PatHotRow { op: op, data: pack2(low, high) }))!;
+            deliver_alloc<alloc>(
+                body.ref.patterns.hot.try_push(PatHotRow { op: op, data: pack2(low, high) }),
+            )!;
         }
 
         deliver_alloc<alloc>(body.ref.patterns.spans.try_reserve(p_cnt))!;
@@ -830,7 +847,8 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
             let kind = read_kind(src)!;
             let trait_decl = src.resolve_decl(src.get()!)!;
             let phase_raw = src.get()!;
-            let phase: StagePhase = phase_raw match {
+            return error BodyErr.InvalidWireData while phase_raw > 3u32;
+            let phase: StagePhase = (phase_raw % 2u32) match {
                 0u32 => .runtime_phase,
                 1u32 => .comptime_phase,
                 _ => return error BodyErr.InvalidWireData,
@@ -845,6 +863,7 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
                 trait_decl: trait_decl,
                 phase: phase,
                 subject: TypeRef.with_env(subj_core, subj_env),
+                inherited: phase_raw >= 2u32,
                 impl_subst: impl_subst,
                 env_deliveries: env_deliveries,
             }
@@ -893,11 +912,7 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
                 kind == DecisionKind.test_literal
                     and pattern.is_some()
                     and body.ref.pat_op(pattern.unwrap()) == RawPatOp.lit_pending
-            {
-                decode_word(src, high_raw, .symbol)!
-            } else {
-                high_raw
-            }
+            { decode_word(src, high_raw, .symbol)! } else { high_raw }
             let yes = read_decision_opt(src, n_cnt)!;
             let no = read_decision_opt(src, n_cnt)!;
             let witness = read_witness_opt(src, w_cnt)!;
@@ -1108,6 +1123,7 @@ test write_and_read_words_round_trip_relocates_handles_and_impl_frame {
                     trait_decl: trait_decl,
                     phase: .runtime_phase,
                     subject: open_ty,
+                    inherited: true,
                     impl_subst: ExtraSlice.EMPTY,
                     env_deliveries: ExtraSlice.EMPTY,
                 },
@@ -1116,9 +1132,14 @@ test write_and_read_words_round_trip_relocates_handles_and_impl_frame {
             )
             .unwrap();
     let point = ItemRelSpan.direct(0u32, 0u32).unwrap();
-    let e_str = b.push_expr(
-        RawOp.lit_str, str_sym.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_str), .span = point,
-    );
+    let e_str =
+        b
+            .push_expr(
+                RawOp.lit_str,
+                str_sym.raw_u32().as(u64),
+                TypeRef.pure_core(TermId.ty_str),
+                .span = point,
+            );
     let e_fn = b.push_expr(RawOp.function, callee.raw_u32().as(u64), open_ty);
     let pat = b.push_pattern(RawPatOp.wild, 0u64);
     let arms = [MatchArm { pattern: pat, body: e_fn, guard: null, reachable: true }];
@@ -1194,6 +1215,7 @@ test write_and_read_words_round_trip_relocates_handles_and_impl_frame {
             shifted.ref.witnesses_slice()[0usize].kind.*,
             WitnessKind.frozen_impl(DeclId.new(129u32).unwrap()),
         );
+    std.panic.assert(shifted.ref.witnesses_slice()[0usize].inherited.*);
     std.panic.assert_eq(shifted.ref.witnesses_slice()[0usize].trait_decl.*, DeclId.new(123u32).unwrap());
     std.panic.assert_eq(shifted.ref.raw_data_of(e_str).unwrap(), 209u64);
     std.panic.assert_eq(shifted.ref.raw_data_of(e_fn).unwrap(), 111u64);
@@ -1201,7 +1223,7 @@ test write_and_read_words_round_trip_relocates_handles_and_impl_frame {
 
     -- Corruption rejection: bad magic, truncated stream, bad impl_frame tag.
     var bad_magic = TestWordBuffer { words: reencoded.words }
-    bad_magic.ref.words.as_slice()[0usize].* = 0x42495235u32;
+    bad_magic.ref.words.as_slice()[0usize].* = 0x42495236u32;
     std.panic.assert(BodyIr.read_words(bad_magic.ref) matches error BodyErr.InvalidWireData);
     bad_magic.ref.words.as_slice()[0usize].* = BODY_WIRE_MAGIC;
     bad_magic.pos = 0usize;
@@ -1220,7 +1242,9 @@ test projected_delivery_checks_the_owner_slot_and_reserved_field_column {
         source: .from_local_field { local: 3u32, field: 9u32 },
     }
     emit_delivery(wire.ref, item).unwrap();
-    let decoded = read_delivery(wire.ref, 4usize, 0usize)! { _ => std.panic.panic("decode delivery"), }
+    let decoded = read_delivery(wire.ref, 4usize, 0usize)! {
+        _ => std.panic.panic("decode delivery"),
+    }
     std.panic.assert_eq(decoded.source, item.source);
     std.panic.assert_eq(decoded.target_hole, item.target_hole);
     wire.pos = 0usize;

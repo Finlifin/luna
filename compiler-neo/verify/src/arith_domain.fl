@@ -76,12 +76,7 @@ impl Bound {
         self match {
             .neg_inf => .pos_inf,
             .pos_inf => .neg_inf,
-            .finite(v) =>
-                if v.checked_neg() is n? do {
-                    .finite(n)
-                } else {
-                    .pos_inf
-                },
+            .finite(v) => if v.checked_neg() is n? do { .finite(n) } else { .pos_inf },
         }
     }
 
@@ -172,8 +167,7 @@ impl Interval {
 
     pub fn neg(self) -> Self = Self { lo: self.hi.neg(), hi: self.lo.neg() }
 
-    pub fn add(self, rhs: Self) -> Self =
-        Self { lo: self.lo.add_lo(rhs.lo), hi: self.hi.add_hi(rhs.hi) }
+    pub fn add(self, rhs: Self) -> Self = Self { lo: self.lo.add_lo(rhs.lo), hi: self.hi.add_hi(rhs.hi) }
 
     pub fn sub(self, rhs: Self) -> Self = self.add(rhs.neg());
 
@@ -187,12 +181,18 @@ impl Interval {
     }
 
     pub fn mul(self, rhs: Self) -> Self {
-        if self.lo is .finite(a0) and self.hi is .finite(a1) and rhs.lo is .finite(b0) and rhs.hi is .finite(b1) do {
-            if a0.checked_mul(b0) is p0?
-                and a0.checked_mul(b1) is p1?
-                and a1.checked_mul(b0) is p2?
-                and a1.checked_mul(b1) is p3?
-            do {
+        if
+            self
+                .lo is .finite(a0) and self
+                .hi is .finite(a1) and rhs.lo is .finite(b0) and rhs.hi is .finite(b1) do
+        {
+            if
+                a0
+                    .checked_mul(b0) is p0? and a0
+                    .checked_mul(b1) is p1? and a1
+                    .checked_mul(b0) is p2? and a1
+                    .checked_mul(b1) is p3? do
+            {
                 let lo = p0.min(p1).min(p2).min(p3);
                 let hi = p0.max(p1).max(p2).max(p3);
                 return Self.finite(lo, hi);
@@ -583,7 +583,8 @@ impl ArithEnv {
                 if next.hi.is_finite() {
                     if self.diff_upper.get(dbm_key(other, v)) is c? do {
                         let o_prev = self.interval_of(other);
-                        let o_next = o_prev.intersect(Interval { lo: .neg_inf, hi: next.hi.add_hi(.finite(c)) });
+                        let o_next =
+                            o_prev.intersect(Interval { lo: .neg_inf, hi: next.hi.add_hi(.finite(c)) });
                         if o_next.is_empty() {
                             self.unreachable.* = true;
                             return;
@@ -598,7 +599,10 @@ impl ArithEnv {
                     if self.diff_upper.get(dbm_key(v, other)) is c? do {
                         let o_prev = self.interval_of(other);
                         let o_next =
-                            o_prev.intersect(Interval { lo: next.lo.add_lo(Bound.finite(c).neg()), hi: .pos_inf });
+                            o_prev
+                                .intersect(
+                                    Interval { lo: next.lo.add_lo(Bound.finite(c).neg()), hi: .pos_inf },
+                                );
                         if o_next.is_empty() {
                             self.unreachable.* = true;
                             return;

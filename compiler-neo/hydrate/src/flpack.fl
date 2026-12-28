@@ -198,23 +198,23 @@ pub fn decode_flpack_index(buf: Slice<u8>) -> ![AllocErr, HydrateErr] FlpackInde
         cur.read(4usize)! {
             _ => return error HydrateErr.CorruptProductFormat,
         }
-            .as(u32);
+        .as(u32);
     let version =
         cur.read(4usize)! {
             _ => return error HydrateErr.CorruptProductFormat,
         }
-            .as(u32);
+        .as(u32);
     return error HydrateErr.CorruptProductFormat while magic != FLPACK_MAGIC or version != FLPACK_VERSION;
     let entry_count =
         cur.read(4usize)! {
             _ => return error HydrateErr.CorruptProductFormat,
         }
-            .as(u32);
+        .as(u32);
     let flags =
         cur.read(4usize)! {
             _ => return error HydrateErr.CorruptProductFormat,
         }
-            .as(u32);
+        .as(u32);
     let toc_offset = cur.read(8usize)! {
         _ => return error HydrateErr.CorruptProductFormat,
     }
@@ -246,12 +246,12 @@ pub fn decode_flpack_index(buf: Slice<u8>) -> ![AllocErr, HydrateErr] FlpackInde
             cur.read(4usize)! {
                 _ => return error HydrateErr.CorruptProductFormat,
             }
-                .as(u32);
+            .as(u32);
         let pad0 =
             cur.read(4usize)! {
                 _ => return error HydrateErr.CorruptProductFormat,
             }
-                .as(u32);
+            .as(u32);
         let region1_rel_off = cur.read(8usize)! {
             _ => return error HydrateErr.CorruptProductFormat,
         }
@@ -300,23 +300,23 @@ pub fn read_flpack_index_from_fd(fd: i32) -> ![AllocErr, HydrateErr] FlpackIndex
         cur.read(4usize)! {
             _ => return error HydrateErr.CorruptProductFormat,
         }
-            .as(u32);
+        .as(u32);
     let version =
         cur.read(4usize)! {
             _ => return error HydrateErr.CorruptProductFormat,
         }
-            .as(u32);
+        .as(u32);
     return error HydrateErr.CorruptProductFormat while magic != FLPACK_MAGIC or version != FLPACK_VERSION;
     let entry_count =
         cur.read(4usize)! {
             _ => return error HydrateErr.CorruptProductFormat,
         }
-            .as(u32);
+        .as(u32);
     let _flags =
         cur.read(4usize)! {
             _ => return error HydrateErr.CorruptProductFormat,
         }
-            .as(u32);
+        .as(u32);
     let toc_offset = cur.read(8usize)! {
         _ => return error HydrateErr.CorruptProductFormat,
     }

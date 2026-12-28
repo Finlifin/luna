@@ -25,7 +25,13 @@ pub enum NominalKind {
 
 derive Clone, Copy, Eq, Debug for NominalKind;
 
+pub pure fn valid_minimum_alignment(bytes: u32) -> bool {
+    bytes != 0u32 and bytes <= 536870912u32 and bytes.is_power_of_two()
+}
+
 struct Definition {
+    minimum_alignment: u32,
+    alignments: ExtraSlice,
     kind: NominalKind,
     encoding: ?discrete.EnumRepr,
     fields: ExtraSlice,
@@ -77,6 +83,7 @@ where
     remaining_siblings: usize = 0usize,
     siblings: Vec<DeclId, .A = A, .allocator = allocator>,
     members: Vec<TermId, .A = A, .allocator = allocator>,
+    alignments: Vec<u32, .A = A, .allocator = allocator>,
     option_cases: HashMap<TermId, bool, .A = A, .allocator = allocator>,
     widths: HashMap<TermId, u32, .A = A, .allocator = allocator>,
     discrete_niches: HashMap<TermId, DiscreteNiche, .A = A, .allocator = allocator>,
@@ -98,6 +105,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             defs: HashMap<DeclId, Definition, .A = A, .allocator = alloc>.new(),
             siblings: Vec<DeclId, .A = A, .allocator = alloc>.new(),
             members: Vec<TermId, .A = A, .allocator = alloc>.new(),
+            alignments: Vec<u32, .A = A, .allocator = alloc>.new(),
             option_cases: HashMap<TermId, bool, .A = A, .allocator = alloc>.new(),
             widths: HashMap<TermId, u32, .A = A, .allocator = alloc>.new(),
             discrete_niches: HashMap<TermId, DiscreteNiche, .A = A, .allocator = alloc>.new(),
@@ -106,6 +114,19 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             offsets: Vec<u64, .A = A, .allocator = alloc>.new(),
         }
     }
+
+    -- Queries that intern new terms must use this world's pool. Recover
+    -- the handle at the point of use instead of carrying a second alias
+    -- across layout updates that invalidate local term storage.
+    pub fn semantic_pool(*self) -> &self.pool.* *SemanticPool<.A = A, .allocator = alloc>
+    where
+        outcomes read(self),
+    {
+        self.pool.*
+    }
+
+    pub spec fn intern_layout_outcomes(*self) -> MemoryEffect =
+        self.layout_outcomes() and self.pool.*.intern_outcomes(alloc);
 
     pub spec fn invalidate_view(*self) -> MemoryView =
         union_view(self.cache.buffer(), self.widths.buffer(), self.discrete_niches.buffer());
@@ -116,6 +137,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
     pub spec fn cache_view(*self) -> MemoryView =
         union_view(
             self.members.buffer(),
+            self.alignments.buffer(),
             self.cache.buffer(),
             self.widths.buffer(),
             self.discrete_niches.buffer(),
@@ -210,15 +232,22 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         fields: Slice<TermId>,
         .niche: NicheKind = .none,
         .encoding: ?discrete.EnumRepr = null,
+        .minimum_alignment: u32 = 1u32,
+        .field_alignments: Slice<u32> = Slice<u32>.empty(),
         .is_volatile: bool = false,
     ) -> !DecideAllocErr(alloc) void
     where
         outcomes
             realloc_effect(
-                self,
-                union_view(self.defs.buffer(), self.members.buffer(), self.invalidate_view()),
-                alloc,
-            )
+            self,
+            union_view(
+                self.defs.buffer(),
+                self.members.buffer(),
+                self.alignments.buffer(),
+                self.invalidate_view(),
+            ),
+            alloc,
+        )
                 and io_effect(),
     {
         let res =
@@ -229,6 +258,8 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                     fields,
                     .niche = niche,
                     .encoding = encoding,
+                    .minimum_alignment = minimum_alignment,
+                    .field_alignments = field_alignments,
                     .is_volatile = is_volatile,
                 );
         deliver_alloc<alloc>(res)
@@ -241,20 +272,43 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         fields: Slice<TermId>,
         .niche: NicheKind = .none,
         .encoding: ?discrete.EnumRepr = null,
+        .minimum_alignment: u32 = 1u32,
+        .field_alignments: Slice<u32> = Slice<u32>.empty(),
         .is_volatile: bool = false,
     ) -> !AllocErr void
     where
         outcomes
             realloc_effect(
-                self,
-                union_view(self.defs.buffer(), self.members.buffer(), self.invalidate_view()),
-                alloc,
-            )
+            self,
+            union_view(
+                self.defs.buffer(),
+                self.members.buffer(),
+                self.alignments.buffer(),
+                self.invalidate_view(),
+            ),
+            alloc,
+        )
                 and io_effect(),
     {
         let range = ExtraSlice.from_range(self.members.len(), fields.len()).ok_or(AllocErr.OutOfMemory)!;
+        let positions =
+            ExtraSlice
+                .from_range(self.alignments.len(), field_alignments.len())
+                .ok_or(AllocErr.OutOfMemory)!;
+        -- Stage alignment overrides before growing either backing buffer.
+        -- An ordinary declaration has no extra words or allocation.
+        var requested = Vec<u32, .A = A, .allocator = alloc>.new();
+        requested.try_extend_from_slice(field_alignments)!;
         self.members.try_extend_from_slice(fields)!;
+        self.alignments.try_extend_from_slice(requested.as_slice())! {
+            e => {
+                self.members.truncate(range.start_usize());
+                return error e;
+            },
+        }
         let def = Definition {
+            minimum_alignment: minimum_alignment,
+            alignments: positions,
             kind: kind,
             fields: range,
             niche: niche,
@@ -264,6 +318,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         let previous = self.defs.try_insert(decl, def)! {
             e => {
                 self.members.truncate(range.start_usize());
+                self.alignments.truncate(positions.start_usize());
                 return error e;
             },
         }
@@ -318,6 +373,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         kind: NominalKind,
         niche: NicheKind,
         is_volatile: bool,
+        .field_start: ?usize = null,
     ) -> ![AllocErr, LayoutErr] TypeLayout {
         var size = 0u64;
         var align = 1u32;
@@ -345,7 +401,12 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                     return error err;
                 },
             }
-            let alignment = (kind == .packed_byte).select(1u32, field.align);
+            var alignment = (kind == .packed_byte).select(1u32, field.align);
+            if field_start is first? do {
+                let minimum = self.alignments.get(first + i).ok_or(LayoutErr.UnsupportedIncompleteType)!;
+                return error LayoutErr.UnsupportedIncompleteType while not valid_minimum_alignment(minimum);
+                alignment = alignment.max(minimum);
+            }
             align = align.max(alignment);
 
             if kind == .enumeration or kind == .shared_storage {
@@ -444,15 +505,18 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         result.fields =
             ExtraSlice.from_range(self.offsets.len(), total_offsets).ok_or(LayoutErr.LayoutOverflow)!;
         if use_inline {
-            self.offsets.try_extend_from_slice(inline_offsets.as_slice().slice(0usize, inline_len).unwrap())!;
+            self
+                .offsets
+                .try_extend_from_slice(inline_offsets.as_slice().slice(0usize, inline_len).unwrap())!;
         } else {
             self.offsets.try_extend_from_slice(offsets.as_slice())!;
         }
         result
     }
 
-    -- A fixed vector has no per-lane padding. Its ABI alignment is its
-    -- power-of-two byte width capped at the target vector ABI ceiling.
+    -- All supported lane counts and element sizes are powers of two.
+    -- A vector wider than one hardware register still occupies a single
+    -- naturally aligned field in the target data layout.
     fn vector_layout(*self, id: TermId) -> !LayoutErr TypeLayout {
         let p = self.pool.*;
         return error LayoutErr.UnsupportedIncompleteType while p.tag_of(id) != RawTermTag.normal_form_type
@@ -470,9 +534,14 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         return error LayoutErr.UnsupportedIncompleteType while p.tag_of(count) != RawTermTag.val_int;
         let n = p.data_of(count);
         return error LayoutErr.UnsupportedIncompleteType while not (n
-            matches 2u32 or 4u32 or 8u32 or 16u32 or 32u32 or 64u32);
+            matches 2u32
+            or 4u32
+            or 8u32
+            or 16u32
+            or 32u32
+            or 64u32);
         let size = bytes * n;
-        scalar(size.as(u64), size.min(64u32))
+        scalar(size.as(u64), size)
     }
 
     fn array_layout(*self, id: TermId) -> ![AllocErr, LayoutErr] TypeLayout {
@@ -515,6 +584,27 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             return error LayoutErr.UnsupportedIncompleteType;
         }
 
+        if
+            not valid_minimum_alignment(def.minimum_alignment)
+                or (not def.alignments.is_empty()
+                    and (def.kind != .structure or def.alignments.len() != def.fields.len()))
+                or (def.minimum_alignment > 1u32 and (def.kind matches .packed_byte or .packed_bit))
+        {
+            return error LayoutErr.UnsupportedIncompleteType;
+        }
+        var layout = self.nominal_fields(id, def)!;
+        if layout.align < def.minimum_alignment {
+            if def.kind == .enumeration and def.encoding.is_none() {
+                layout.payload_log2 = layout.align.trailing_zeros().as(u8);
+            }
+            layout.align = def.minimum_alignment;
+            layout.size = pad(layout.size, layout.align)!;
+        }
+        layout
+    }
+
+    fn nominal_fields(*self, id: TermId, def: Definition) -> ![AllocErr, LayoutErr] TypeLayout {
+        let p = self.pool.*;
         if def.encoding is repr? do {
             return error LayoutErr.UnsupportedIncompleteType while def.kind != .enumeration
                 or self.try_bit_width(repr.base)! != repr.width;
@@ -587,7 +677,19 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         }
 
         return self.bit_fields(id, fields) while def.kind == .packed_bit;
-        self.aggregate(id, fields, def.kind, def.niche, def.is_volatile)
+        self
+            .aggregate(
+                id,
+                fields,
+                def.kind,
+                def.niche,
+                def.is_volatile,
+                .field_start = if not def.alignments.is_empty() {
+                    def.alignments.start_usize()
+                } else {
+                    null
+                },
+            )
     }
 
     fn composite(*self, id: TermId, tag: RawTermTag) -> ![AllocErr, LayoutErr] TypeLayout {
@@ -787,6 +889,7 @@ test fixed_vector_layout_uses_only_registered_declarations_and_rejects_open_widt
     let count = pool.alloc_term(RawTermTag.val_int, 16u32);
     let pack = pool.application(.normal_form_type, head, [TermId.ty_i32, count].as_slice());
     let wide = pool.application(.normal_form_type, head, [TermId.ty_f64, count].as_slice());
+    let optional = pool.alloc_term(RawTermTag.optional, wide.raw_u32());
     let n = pool.try_bound(0u32, 0u32, 1u32).unwrap();
     let open = pool.application(.normal_form_type, head, [TermId.ty_u8, n].as_slice());
 
@@ -797,7 +900,10 @@ test fixed_vector_layout_uses_only_registered_declarations_and_rejects_open_widt
     std.panic.assert_eq(shape.align, 64u32);
     let w = world.layout_of(wide).unwrap();
     std.panic.assert_eq(w.size, 128u64);
-    std.panic.assert_eq(w.align, 64u32);
+    std.panic.assert_eq(w.align, 128u32);
+    let opt = world.layout_of(optional).unwrap();
+    std.panic.assert_eq(opt.align, w.align);
+    std.panic.assert_eq(opt.size, 256u64);
     std.panic.assert(world.layout_of(open) matches error LayoutErr.UnsupportedIncompleteType);
 }
 
@@ -816,6 +922,39 @@ test continuation_primitive_has_word_layout {
     world.register(head, .enumeration, [TermId.ty_u32, pair].as_slice());
     let enum_shape = world.layout_of(enum_ty).unwrap();
     std.panic.assert(enum_shape.size >= 16u64 and enum_shape.align == 8u32);
+}
+
+test explicit_alignment_controls_positions_stride_and_redefinition {
+    var pool = SemanticPool.new();
+    let head = DeclId.new(23u32).unwrap();
+    let item = pool.alloc_term(RawTermTag.nominal_nullary, head.raw_u32());
+    var world = PoolLayoutWorld.new(pool.ref);
+    let fields = [TermId.ty_u8, TermId.ty_u16, TermId.ty_u8];
+    world
+        .register(
+            head,
+            .structure,
+            fields.as_slice(),
+            .minimum_alignment = 32u32,
+            .field_alignments = [1u32, 16u32, 1u32].as_slice(),
+        );
+    let shape = world.layout_of(item).unwrap();
+    std.panic.assert_eq(shape.align, 32u32);
+    std.panic.assert_eq(shape.size, 32u64);
+    std.panic.assert_eq(world.field_offset(shape, 1usize), 16u64);
+    std.panic.assert_eq(world.field_offset(shape, 2usize), 18u64);
+    world.register(head, .structure, fields.as_slice(), .minimum_alignment = 3u32);
+    std.panic.assert(world.layout_of(item) matches error LayoutErr.UnsupportedIncompleteType);
+    world.register(head, .structure, fields.as_slice());
+    let reset = world.layout_of(item).unwrap();
+    std.panic.assert_eq(reset.align, 2u32);
+    std.panic.assert_eq(reset.size, 6u64);
+    std.panic.assert_eq(world.field_offset(reset, 1usize), 2u64);
+    world.register(head, .enumeration, fields.as_slice(), .minimum_alignment = 32u32);
+    let tagged_shape = world.layout_of(item).unwrap();
+    std.panic.assert_eq(tagged_shape.align, 32u32);
+    std.panic.assert_eq(tagged_shape.size, 32u64);
+    std.panic.assert_eq(tagged_shape.tagged_payload_offset(), 2u32);
 }
 
 test layout_demands_only_by_value_heads_and_reuses_completed_fields {

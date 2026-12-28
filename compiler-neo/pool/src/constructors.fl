@@ -216,6 +216,29 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         ConstructorView { tag: info.tag, data: info.data, len: info.len.as(usize), id: id }
     }
 
+    -- Select only from an application of this exact head. Never unfold a
+    -- normal form or conflate the argument with an ordinal in a VM frame.
+    -- Re-interning after substitution replays the same projection.
+    fn insert_normal_argument(
+        *self,
+        words: Slice<u32>,
+        local: ?*PoolLocal,
+    ) -> ![AllocErr, PoolErr] TermId {
+        return error PoolErr.InvalidPayload while words.len() != 4usize;
+        let subject = TermId.from_raw(words[1usize].*).ok_or(PoolErr.InvalidReference)!;
+        let index = words[2usize].*.as(usize);
+        if
+            self.tag_of(subject) == RawTermTag.normal_form_type
+                and self.extra_word(subject, 0usize) == words[0usize].*
+                and index < self.extra_word(subject, 1usize).unwrap().as(usize)
+        {
+            let raw = self.extra_word(subject, index + 2usize).ok_or(PoolErr.InvalidPayload)!;
+            let arg = TermId.from_raw(raw).ok_or(PoolErr.InvalidReference)!;
+            return arg while self.sort(arg) == decoded_sort(words[3usize].*);
+        }
+        self.insert_ordered(RawTermTag.normal_argument, 0u32, words, local)
+    }
+
     fn insert_primitive(
         *self,
         words: Slice<u32>,
@@ -234,7 +257,13 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
                 return error PoolErr.InvalidPayload while self.extra_word(arg, 0usize) != 1u32;
                 self.extra_word(arg, 1usize).ok_or(PoolErr.InvalidPayload)!
             },
-            .bound or .bound_large or .rigid_value or .associated_value or .normal_form_value or .comptime_call => {
+            .bound
+            or .bound_large
+            or .rigid_value
+            or .normal_argument
+            or .associated_value
+            or .normal_form_value
+            or .comptime_call => {
                 return error PoolErr.InvalidPayload while self.sort(arg) != .comptime_val;
                 return self.insert_ordered(RawTermTag.primitive_application, 0u32, words, local);
             },
@@ -283,13 +312,11 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         let term = TermId.from_raw(self.extra_word(t, 1usize)?)?;
         return null while self.tag_of(term) != RawTermTag.val_int;
         let axis = self.data_of(term);
-        for
-            p in [
-                CallbackPredicate.repeatable,
-                CallbackPredicate.nonescaping_args,
-                CallbackPredicate.returns_only,
-            ]
-        {
+        for p in [
+            CallbackPredicate.repeatable,
+            CallbackPredicate.nonescaping_args,
+            CallbackPredicate.returns_only,
+        ] {
             return p while axis == p.selector();
         }
         null
@@ -369,7 +396,8 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         self.tag_of(id) match {
             .primitive => {
                 let primitive? = TermId.from_raw(self.data_of(id)) else { return false; }
-                primitive matches .ty_type
+                primitive
+                    matches .ty_type
                     or .ty_object
                     or .ty_integer
                     or .ty_float
@@ -442,6 +470,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             or .runtime_field => .runtime_val,
             .comptime_call =>
                 if self.extra_word(id, 1usize) == TermId.ty_type.raw_u32() { .ty } else { .comptime_val },
+            .normal_argument => decoded_sort(self.extra_word(id, 3usize).unwrap()),
             .hole => decoded_sort(self.data_of(id) / 65536u32),
             .bound or .bound_large => {
                 let (_, _, code) = self.bound_parts(id);
@@ -494,9 +523,12 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
                 for i in offset..words.len() - 1usize {
                     bits = builtin.math.bit_or(bits, words[i].*);
                 }
-                return error PoolErr.InvalidPayload while not encoding.valid_collectors(
-                    n, bits, words[words.len() - 2usize].*,
-                );
+                return error PoolErr.InvalidPayload while not encoding
+                    .valid_collectors(
+                        n,
+                        bits,
+                        words[words.len() - 2usize].*,
+                    );
             }
         }
         return error PoolErr.InvalidReference while data_is_term(tag) and not (self.validate_ref(data)!);

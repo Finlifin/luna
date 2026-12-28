@@ -153,8 +153,11 @@ impl Encoder {
             },
             .val_int or .val_int_big => {
                 let n = flat_numbers.read(pool, value).ok_or(FlatErr.Unsupported)!;
-                let narrow = n.magnitude
-                    <= if n.negative { 1u128.wrapping_shl(63u32) } else { i64.MAX.as(u128) }
+                let narrow = n.magnitude <= if n.negative {
+                    1u128.wrapping_shl(63u32)
+                } else {
+                    i64.MAX.as(u128)
+                }
                 let bits = if n.negative { 0u128.wrapping_sub(n.magnitude) } else { n.magnitude }
                 if narrow {
                     self.tag(.signed)!;

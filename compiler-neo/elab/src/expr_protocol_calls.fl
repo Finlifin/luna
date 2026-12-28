@@ -21,6 +21,20 @@ struct ProtocolCall {
 
 derive Clone, Copy for ProtocolCall;
 
+-- A runtime collector may lend its backing buffer to its result. The
+-- surrounding call owns that buffer until the callee has returned.
+struct Collected {
+    value: ExprId,
+    binding: ?ExprId = null,
+}
+
+impl Collected {
+    fn closed(self) -> !ElabErr ExprId {
+        return error ElabErr.InvalidCall while self.binding.is_some();
+        self.value
+    }
+}
+
 impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn protocol_call(
         *self,
@@ -30,7 +44,8 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         params: Slice<TypeRef>,
     ) -> !ElabErr ProtocolCall {
         let u = self.unit.*;
-        let plans = self.delivery(t)!;
+        let iface = u.overlay.lookup(.capability(cap)).ok_or(ElabErr.InvalidCall)!;
+        let plans = self.witness_delivery(t, iface, params)!;
         let index = u.body.body.witnesses_slice().len();
         let slot = WitnessIdx.new(index.as(u32)).unwrap();
         let result =
@@ -171,7 +186,9 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         }
     }
 
-    fn argument_tuple(*self, n: HirNode, steps: Slice<ExprId>, values: Slice<ExprId>) -> !ElabErr ExprId {
+    fn argument_tuple(*self, n: HirNode, prior: Slice<ExprId>, values: Slice<ExprId>) -> !ElabErr ExprId {
+        var steps = Vec<ExprId>.with_capacity(prior.len());
+        steps.extend_from_slice(prior);
         let head = ingest.builtin_binding(fc, self.input.*, "Tuple").ok_or(ElabErr.UnknownName)!;
         var types = Vec<TypeRef>.new();
         var fields = Vec<BodyOperand>.new();
@@ -185,41 +202,49 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         }
         let t = self.literal_instance(head, types.as_slice())!;
         let product = self.packet(n, RawOp.tuple, .word(fields.len().as(u32)), fields.as_slice(), t)!;
-        self.finish_steps(n, steps, product)
+        self.finish_steps(n, steps.as_slice(), product)
     }
 
-    fn collect_arguments(*self, n: HirNode, call: ProtocolCall, source: ExprId) -> !ElabErr ExprId {
+    fn collect_arguments(
+        *self,
+        n: HirNode,
+        call: ProtocolCall,
+        source: ExprId,
+        .extended: bool = false,
+    ) -> !ElabErr Collected {
         let t = call.record.subject;
-        let phase = self.phase();
         let input = self.value_type(source);
-        if phase == .comptime_phase {
-            let member = self.protocol_member(n, call, "comptime_variadic_collect", input)!;
+        if self.phase() == .comptime_phase {
+            let name = if extended {
+                "comptime_extended_variadic_collect"
+            } else {
+                "comptime_variadic_collect"
+            }
+            let member = self.protocol_member(n, call, name, input)!;
             let args = [source];
             let result = self.protocol_apply(n, call, member, args.as_slice())!;
-            return self.coerce(n, result, t);
+            return Collected { value: self.coerce(n, result, t)! }
         }
-        let mutator = self.protocol_member(n, call, "variadic_collect", input)!;
-        let init = self.protocol_member(n, call, "variadic_init", input)!;
-        let none = Vec<ExprId>.new();
-        let tmp = self.protocol_apply(n, call, init, none.as_slice())!;
-        var steps = Vec<ExprId>.new();
-        let scratch = self.materialize(n, tmp, .mutable = true)!.append(steps.ref);
-        let base = self.value_type(scratch);
-        let ptr = fc.pool.alloc_term(RawTermTag.pointer, base.core.raw_u32());
+        let collect = if extended { "extended_variadic_collect" } else { "variadic_collect" }
+        let initialize = if extended { "extended_variadic_init" } else { "variadic_init" }
+        let mutator = self.protocol_member(n, call, collect, input)!;
+        let init = self.protocol_member(n, call, initialize, input)!;
+        let tmp = self.protocol_apply(n, call, init, Slice<ExprId>.empty())!;
+        let scratch = self.materialize(n, tmp, .mutable = true)!;
+        let base = self.value_type(scratch.value);
         let address =
-            self.emit(n, RawOp.address_of, scratch.raw_u32().as(u64), TypeRef.with_env(ptr, base.env));
+            self.emit(n, RawOp.address_of, scratch.value.raw_u32().as(u64), self.pointer_to(base));
         let actuals = [address, source];
         let result = self.protocol_apply(n, call, mutator, actuals.as_slice())!;
-        let collected = self.coerce(n, result, t)!;
-        self.finish_steps(n, steps.as_slice(), collected)
+        Collected { value: self.coerce(n, result, t)!, binding: scratch.binding }
     }
 
     fn collect_extended(
         *self,
         n: HirNode,
         target_type: TypeRef,
-        ext_items: Slice<luna_hir.HirNodeId>,
-    ) -> !ElabErr ExprId {
+        ext_items: Vec<luna_hir.HirNodeId>,
+    ) -> !ElabErr Collected {
         let iface =
             ingest.builtin_trait(fc, self.input.*, "ExtendedVariadicCollector").ok_or(ElabErr.InvalidCall)!;
         let index = self.unit.*.body.body.witnesses_slice().len();
@@ -230,27 +255,7 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
                 .ok_or(ElabErr.InvalidCall)!;
         let call = ProtocolCall { slot: slot, record: record }
         let source = self.record_items(n, ext_items, null, self.site.*)!;
-        let input = self.value_type(source);
-        if self.phase() == .comptime_phase {
-            let member = self.protocol_member(n, call, "comptime_extended_variadic_collect", input)!;
-            let args = [source];
-            let result = self.protocol_apply(n, call, member, args.as_slice())!;
-            return self.coerce(n, result, target_type);
-        }
-        let mutator = self.protocol_member(n, call, "extended_variadic_collect", input)!;
-        let init = self.protocol_member(n, call, "extended_variadic_init", input)!;
-        let none = Vec<ExprId>.new();
-        let tmp = self.protocol_apply(n, call, init, none.as_slice())!;
-        var steps = Vec<ExprId>.new();
-        let scratch = self.materialize(n, tmp, .mutable = true)!.append(steps.ref);
-        let base = self.value_type(scratch);
-        let ptr = fc.pool.alloc_term(RawTermTag.pointer, base.core.raw_u32());
-        let address =
-            self.emit(n, RawOp.address_of, scratch.raw_u32().as(u64), TypeRef.with_env(ptr, base.env));
-        let actuals = [address, source];
-        let result = self.protocol_apply(n, call, mutator, actuals.as_slice())!;
-        let collected = self.coerce(n, result, target_type)!;
-        self.finish_steps(n, steps.as_slice(), collected)
+        self.collect_arguments(n, call, source, .extended = true)
     }
 
     fn call_context(*self, n: HirNode, t: TypeRef, d: ?DeclId, protocol: DeclId) -> !ElabErr ExprId {

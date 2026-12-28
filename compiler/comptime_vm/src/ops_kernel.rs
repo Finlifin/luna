@@ -115,6 +115,7 @@ fn integer_mask(width: u32) -> VmResult<u128> {
 
 fn primitive_to_machine_int(
     pool: &SemanticPool,
+    budget: &mut VmBudget,
     operand: TermId,
     signed: bool,
     width: u32,
@@ -138,6 +139,49 @@ fn primitive_to_machine_int(
                 signed,
                 width,
             );
+        }
+        TermData::ValDecimal(_) => {
+            // Truncate the exact coefficient before saturation. Rounding through
+            // f64 first would change whole numbers at and above 2^53.
+            let value = decimal_from_term(pool, operand, budget)?;
+            let digits = value.digits();
+            let negative = value.is_negative();
+            if digits == "0" || (negative && !signed) {
+                return truncate_integer(0, signed, width);
+            }
+            let exp = value.exponent();
+            let power = exp.to_i128().unwrap_or_else(|_| {
+                if exp.is_negative() {
+                    i128::MIN
+                } else {
+                    i128::MAX
+                }
+            });
+            let whole = (digits.len() as i128).saturating_add(power);
+            // u128 has at most 39 decimal digits. Bound the work independently
+            // of the exponent, including exponents too large to materialize.
+            let magnitude = if whole <= 0 {
+                0
+            } else if whole > 39 {
+                u128::MAX
+            } else {
+                digits
+                    .bytes()
+                    .chain(std::iter::repeat(b'0'))
+                    .take(whole as usize)
+                    .fold(0u128, |n, digit| {
+                        n.saturating_mul(10)
+                            .saturating_add(u128::from(digit - b'0'))
+                    })
+            };
+            let mask = integer_mask(width)?;
+            let max = if signed { mask >> 1 } else { mask };
+            let bits = if negative {
+                magnitude.min(max + 1).wrapping_neg()
+            } else {
+                magnitude.min(max)
+            };
+            return truncate_integer(bits, signed, width);
         }
         TermData::ValBool(v) => return truncate_integer(u128::from(v), signed, width),
         TermData::ValChar(c) => return truncate_integer(c as u128, signed, width),
@@ -1080,7 +1124,7 @@ pub fn eval_unary_conv(
                 integer_layout_for_ty(pool, result_ty, target, target_sensitive)
             {
                 let m = if op == UnaryConvOp::PrimitiveConvert {
-                    primitive_to_machine_int(pool, operand, signed, width)?
+                    primitive_to_machine_int(pool, budget, operand, signed, width)?
                 } else {
                     to_machine_int(pool, operand, signed, width)?
                 };

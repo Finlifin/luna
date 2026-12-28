@@ -65,6 +65,8 @@ fn module_context(diag: CompilerDiag, first: bool) -> CompilerDiag {
 }
 
 struct Context {
+    sources: *SourceMap,
+    packages: Slice<PackageSources>,
     vfs: ?*vfs_kit.Vfs = null,
     inputs: ?*Vec<String> = null,
     macro_limits: MacroBudget,
@@ -75,7 +77,6 @@ struct Builder {
     registry: MacroRegistry = MacroRegistry.new(),
     recover: bool = false,
     retain_asts: bool = false,
-    previous: ast_cache.SyntaxCache = ast_cache.SyntaxCache {},
     asts: ParsedAstCache = ParsedAstCache.new(),
     tree: ModuleTree,
     imports: Vec<Import>,
@@ -102,8 +103,7 @@ impl Builder {
         .identity: luna_base.Digest128 = luna_base.Digest128.ZERO,
         .container: ?DeclId = null,
     ) -> !ResolveErr ModuleId {
-        deliver_domain_alloc<
-            DefaultAllocator.default>(
+        deliver_domain_alloc<DefaultAllocator.default>(
             ResolveErr,
             self.tree.add_module(pkg, parent, name, vis, .identity = identity, .container = container),
         )
@@ -116,8 +116,10 @@ impl Builder {
         target: BindingTarget,
         vis: Visibility,
     ) -> !ResolveErr void {
-        deliver_domain_alloc<
-            DefaultAllocator.default>(ResolveErr, self.tree.declare(module, name, target, vis))
+        deliver_domain_alloc<DefaultAllocator.default>(
+            ResolveErr,
+            self.tree.declare(module, name, target, vis),
+        )
     }
 
     fn attach(*self, module: ModuleId, file: FileId) -> !ResolveErr void {
@@ -337,29 +339,9 @@ impl Builder {
     where
         quote map: *SourceMap,
         quote file: FileId,
-        requires separated(self, union_view(map, tree)),
+        requires separated(self, tree),
     {
         self.register_ast(tree, module, .standalone = standalone)#
-    }
-
-    -- Registration borrows a finished tree. The cache takes ownership
-    -- only after all names have been installed successfully.
-    fn publish_file(
-        *self,
-        tree: AstTree<map, file>,
-        module: ModuleId,
-        .cacheable: bool = false,
-        .reused: bool = false,
-    ) -> #emit_diag !ResolveErr void
-    where
-        quote map: *SourceMap,
-        quote file: FileId,
-        requires separated(self, map),
-    {
-        self.register_file_ast(tree.ref, module)#!;
-        if self.retain_asts.* {
-            self.asts.insert<map, file>(module, tree, .cacheable = cacheable, .reused = reused);
-        }
     }
 
     fn register_ast(
@@ -371,7 +353,7 @@ impl Builder {
     where
         quote map: *SourceMap,
         quote file: FileId,
-        requires separated(self, union_view(map, tree)),
+        requires separated(self, tree),
     {
         var remaining = self.index_items(tree)! {
             .ParseFailed => {
@@ -416,7 +398,8 @@ impl Builder {
                 if not (view matches .item(_)) {
                     let trace = self.tree.expansions.as_slice();
                     if origins.original(span, trace).expansion.is_some() {
-                        let error_kind = macro_diagnostics.failure(.InvalidItemExpansion, span, null, trace)#;
+                        let error_kind =
+                            macro_diagnostics.failure(.InvalidItemExpansion, span, null, trace)#;
                         return error ResolveErr.MacroFailed(error_kind);
                     }
                 }
@@ -542,6 +525,7 @@ impl Builder {
 
     fn process(
         *self,
+        previous: *ast_cache.SyntaxCache,
         strings: *StringPool,
         module: ModuleId,
         depth: usize,
@@ -554,7 +538,7 @@ impl Builder {
     where
         quote map: *SourceMap,
         quote file: FileId,
-        requires separated(self, map),
+        requires separated(self, previous),
     {
         var failed = false;
         var diagnosed = false;
@@ -565,7 +549,7 @@ impl Builder {
         -- Syntax snapshots currently have no registry key. Never reuse
         -- tokens across a possible change of macro input mode.
         let cacheable = depth == 0usize and bindings.is_empty();
-        let restored = if cacheable { self.previous.restore<map, file>(strings) } else { null }
+        let restored = if cacheable { previous.restore<map, file>(strings) } else { null }
         var reused = false;
         var ast = if restored is prior? do {
             reused = true;
@@ -608,9 +592,13 @@ impl Builder {
             }
 
             if not failed {
-                let batch = template_stream.expand_templates(
-                    tokens.ref, self.tree.expansions.as_slice(), depth, budget,
-                )#! {
+                let batch = template_stream
+                    .expand_templates(
+                        tokens.ref,
+                        self.tree.expansions.as_slice(),
+                        depth,
+                        budget,
+                    )#! {
                     err => return error ResolveErr.MacroFailed(err),
                 }
                 if batch is changes? do {
@@ -635,7 +623,10 @@ impl Builder {
 
             -- Publish recovered bindings for navigation only. Never execute
             -- expansions from a damaged syntax tree.
-            self.publish_file<map, file>(ast, module)#!;
+            self.register_file_ast(ast.ref, module)#!;
+            if self.retain_asts.* {
+                self.asts.insert<map, file>(module, ast);
+            }
 
             return null;
         }
@@ -656,43 +647,52 @@ impl Builder {
             .vfs = vfs,
         )#! {
             err => {
-                if inputs is sink? do { sink.append(observed.ref); }
+                if inputs is sink? do {
+                    sink.append(observed.ref);
+                }
                 return error ResolveErr.MacroFailed(err);
             },
         }
 
         if changes is batch? do {
-            if inputs is sink? do { sink.append(observed.ref); }
+            if inputs is sink? do {
+                sink.append(observed.ref);
+            }
             return batch;
         }
 
         self.forward_warnings(warnings.ref)#;
-        self.publish_file<map, file>(
-            ast, module,
-            .cacheable = cacheable and not diagnosed,
-            .reused = reused,
-        )#!;
+        -- Registration borrows a finished tree. The cache takes ownership
+        -- only after all names have been installed successfully.
+        self.register_file_ast(ast.ref, module)#!;
+        if self.retain_asts.* {
+            self
+                .asts
+                .insert<map, file>(module, ast, .cacheable = cacheable and not diagnosed, .reused = reused);
+        }
         null
     }
 
     fn add_packages(
         *self,
-        packages: Slice<PackageSources>,
-        sources: *SourceMap,
         ctx: Context,
+        previous: *ast_cache.SyntaxCache,
     ) -> #[emit_diag, stop_resolution] !ResolveErr void
     where
-        requires separated(self, sources),
+        requires separated(self, ctx.strings),
+        requires separated(previous, ctx.strings.intern_view()),
+        requires separated(self, previous),
     {
         -- Complete one package's identity range before reserving the next
         -- root. Inline modules and file modules then use the same order in
         -- a cold build and in any extension of its frozen prefix.
-        for index in 0usize..packages.len() {
+        for index in 0usize..ctx.packages.len() {
             checkpoint()#!;
             let first = self.tree.module_count();
-            self.register(Plan.make(packages[index], ctx.strings)!)! {
+            let plan = Plan.make(ctx.packages[index], ctx.strings)!;
+            self.register(plan)! {
                 .DuplicateName => {
-                    let span = DiagSpan.new(packages[index].entry.*, 0u32, 0u32);
+                    let span = DiagSpan.new(ctx.packages[index].entry.*, 0u32, 0u32);
                     emit_diag(
                         report(
                             diag_codes.E4001,
@@ -707,7 +707,7 @@ impl Builder {
             }
 
             let end = self.tree.module_count();
-            let bindings = self.registry.lex_bindings(packages[index]);
+            let bindings = self.registry.lex_bindings(ctx.packages[index]);
             var parse_failed = false;
             for i in first..end {
                 let meta = self.tree.modules[i].*;
@@ -719,17 +719,16 @@ impl Builder {
 
                 while true {
                     checkpoint()#!;
-                    let map = sources;
+                    let map = ctx.sources;
                     let file = current;
                     let attempt = self
-                        .process<
-                            map,
-                            file>(
+                        .process<map, file>(
+                            previous,
                             ctx.strings,
                             meta.id,
                             depth,
                             budget.ref,
-                            packages[index],
+                            ctx.packages[index],
                             bindings.as_slice(),
                             ctx.inputs,
                             ctx.vfs,
@@ -741,7 +740,7 @@ impl Builder {
                     }
                     let changes? = attempt else { break; }
 
-                    current = changes.publish(sources, ctx.strings, self.tree)!;
+                    current = changes.publish(ctx.sources, ctx.strings, self.tree)!;
                     depth += 1usize;
                 }
             }
@@ -751,8 +750,8 @@ impl Builder {
             return error ResolveErr.ParseFailed while parse_failed;
         }
 
-        for i in 0usize..packages.len() {
-            let source = packages[i];
+        for i in 0usize..ctx.packages.len() {
+            let source = ctx.packages[i];
             for j in 0usize..source.dependencies.len() {
                 let (alias, id, fallback) = source.dependencies[j].*;
                 continue while self.tree.package_root(id).is_some() and (fallback or id != source.pkg.*);
@@ -773,11 +772,11 @@ impl Builder {
         }
 
         checkpoint()#!;
-        register_preludes(self.tree, packages, ctx.strings)!;
-        for i in 0usize..packages.len() {
+        register_preludes(self.tree, ctx.packages, ctx.strings)!;
+        for i in 0usize..ctx.packages.len() {
             -- A package's own prelude metadata cannot opt it out of
             -- receiving the language preludes from the sysroot.
-            inject_preludes(self.tree, packages[i].pkg.*)!;
+            inject_preludes(self.tree, ctx.packages[i].pkg.*)!;
         }
     }
 }
@@ -819,7 +818,9 @@ fn copy_base(base: *PackageSetBase) -> ModuleTree {
 
     for i in 0usize..src.implicit_packages.len() {
         let key = src.implicit_packages.key_at(i).unwrap();
-        deliver_alloc<DefaultAllocator.default>(out.ref.store_package(key, src.implicit_packages.value_at(i).unwrap().*));
+        deliver_alloc<DefaultAllocator.default>(
+            out.ref.store_package(key, src.implicit_packages.value_at(i).unwrap().*),
+        );
     }
 
     for i in 0usize..src.slots.len() {
@@ -850,13 +851,21 @@ fn build_package_set_internal(
     var b = Builder.new(ModuleTree.new());
     b.recover = recover;
     b.retain_asts = retain_asts;
-    b.previous = previous;
-    b.ref.previous.prepare(sources, strings, jobs)#;
+    var cache = previous;
+    cache.ref.prepare(sources, strings, jobs)#;
     b.registry = macro_registry;
     b.registry.prepare()#! {
         err => return error ResolveErr.MacroFailed(err),
     }
-    b.add_packages(packages, sources, Context { strings: strings, macro_limits: macro_limits, inputs: inputs, vfs: vfs })#!;
+    let ctx = Context {
+        sources: sources,
+        packages: packages,
+        strings: strings,
+        macro_limits: macro_limits,
+        inputs: inputs,
+        vfs: vfs,
+    }
+    b.add_packages(ctx, cache.ref)#!;
     let next_scope = b.ref.tree.module_count().as(u32);
     let next_decl = b.ref.tree.items.len().as(u32);
     var tree = b.tree;
@@ -883,18 +892,17 @@ pub fn build_package_set_base(
 where
     outcomes strings.intern_io_outcomes() and modify(sources, packages) and kill(sources.buffer()),
 {
-    let built =
-        build_package_set_internal(
-            packages,
-            sources,
-            strings,
-            recover,
-            macro_limits,
-            macro_registry,
-            false,
-        )# {
-            stop_resolution() => false,
-        }
+    let built = build_package_set_internal(
+        packages,
+        sources,
+        strings,
+        recover,
+        macro_limits,
+        macro_registry,
+        false,
+    )# {
+        stop_resolution() => false,
+    }
     let result = built!;
     result.base
 }
@@ -919,11 +927,17 @@ pub fn build_package_set_base_with_asts(
     .vfs: ?*vfs_kit.Vfs = null,
 ) -> #emit_diag &previous !ResolveErr PackageSetBaseWithAsts
 where
-    outcomes strings.intern_io_outcomes() and modify(sources, packages, inputs) and read(vfs)
-        and kill(sources.buffer()) and kill(include_paths_view(inputs)),
+    outcomes
+        strings.intern_io_outcomes()
+            and modify(sources, packages, inputs)
+            and read(vfs)
+            and kill(sources.buffer())
+            and kill(include_paths_view(inputs)),
 {
     build_package_set_observed(
-        packages, sources, strings,
+        packages,
+        sources,
+        strings,
         .recover = recover,
         .macro_limits = macro_limits,
         .macro_registry = macro_registry,
@@ -949,11 +963,21 @@ pub fn build_package_set_observed(
     .vfs: ?*vfs_kit.Vfs = null,
 ) -> #[emit_diag, stop_resolution] &previous !ResolveErr PackageSetBaseWithAsts
 where
-    outcomes strings.intern_io_outcomes() and modify(sources, packages, inputs) and read(vfs)
-        and kill(sources.buffer()) and kill(include_paths_view(inputs)),
+    outcomes
+        strings.intern_io_outcomes()
+            and modify(sources, packages, inputs)
+            and read(vfs)
+            and kill(sources.buffer())
+            and kill(include_paths_view(inputs)),
 {
     build_package_set_internal(
-        packages, sources, strings, recover, macro_limits, macro_registry, true,
+        packages,
+        sources,
+        strings,
+        recover,
+        macro_limits,
+        macro_registry,
+        true,
         .previous = previous,
         .jobs = jobs,
         .inputs = inputs,
@@ -972,19 +996,18 @@ pub fn extend_package_set(
 where
     outcomes strings.intern_io_outcomes() and modify(base, sources, packages) and kill(sources.buffer()),
 {
-    let extended =
-        extend_package_set_internal(
-            copy_base(base),
-            base.next_decl_raw.*,
-            packages,
-            sources,
-            strings,
-            macro_limits,
-            macro_registry,
-            false,
-        )# {
-            stop_resolution() => false,
-        }
+    let extended = extend_package_set_internal(
+        copy_base(base),
+        base.next_decl_raw.*,
+        packages,
+        sources,
+        strings,
+        macro_limits,
+        macro_registry,
+        false,
+    )# {
+        stop_resolution() => false,
+    }
     let result = extended!;
     result.scope
 }
@@ -1008,7 +1031,10 @@ where
     outcomes strings.intern_io_outcomes() and modify(sources, packages) and kill(sources.buffer()),
 {
     extend_package_set_observed(
-        base, packages, sources, strings,
+        base,
+        packages,
+        sources,
+        strings,
         .macro_limits = macro_limits,
         .macro_registry = macro_registry,
     )# {
@@ -1051,12 +1077,19 @@ fn extend_package_set_internal(
     retain_asts: bool,
 ) -> #[emit_diag, stop_resolution] !ResolveErr ResolvedPackageSetWithAsts {
     var b = Builder.new(initial);
+    var cache = ast_cache.SyntaxCache {}
     b.retain_asts = retain_asts;
     b.registry = macro_registry;
     b.registry.prepare()#! {
         err => return error ResolveErr.MacroFailed(err),
     }
-    b.add_packages(packages, sources, Context { strings: strings, macro_limits: macro_limits })#!;
+    let ctx = Context {
+        sources: sources,
+        packages: packages,
+        strings: strings,
+        macro_limits: macro_limits,
+    }
+    b.add_packages(ctx, cache.ref)#!;
     var tree = b.tree;
     let asts = b.asts;
     link_imports(tree.ref, strings, b.imports)#!;

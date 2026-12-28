@@ -142,7 +142,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         subject: TypeRef,
         domains: *PatternDomains,
         selected: ?expr_errors.ErrorCase,
-    ) -> !ElabErr PatId {
+    ) -> !ElabErr PatId
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         let u = self.unit.*;
         let outer = self.alternatives.*;
         let start = u.slots.len();
@@ -157,13 +163,15 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         return error ElabErr.InvalidPattern while first == n.children.len_usize();
         parts.push(self.pattern(self.child(n, first)!, subject, domains, .selected = selected)!);
 
-        let end = u.slots.len();
-        let locals = u.body.body.locals_slice();
+        let end = self.unit.*.slots.len();
+        let locals = self.unit.*.body.body.locals_slice();
         for i in start..end {
-            let name = locals[u.slots.get(i).unwrap().index()].name.*;
+            let name = locals[self.unit.*.slots.get(i).unwrap().index()].name.*;
 
             for j in start..i {
-                return error ElabErr.InvalidPattern while locals[u.slots.get(j).unwrap().index()].name.*
+                return error ElabErr.InvalidPattern while locals[self.unit.*.slots.get(j).unwrap().index()]
+                    .name
+                    .*
                     == name;
             }
         }
@@ -175,14 +183,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 continue while not self.accepts_pattern(child, scope, 0u32)!;
             }
             let part = self.pattern(child, subject, domains, .selected = selected)!;
-            return error ElabErr.InvalidPattern while u.slots.len() - end != end - start;
-            u.slots.truncate(end);
+            return error ElabErr.InvalidPattern while self.unit.*.slots.len() - end != end - start;
+            self.unit.*.slots.truncate(end);
             parts.push(part);
         }
 
         self.alternatives.* = outer;
         return parts.get(0usize).unwrap() while parts.len() == 1usize;
-        u.body.or_pattern(parts.as_slice(), .span = n.span)! {
+        self.unit.*.body.or_pattern(parts.as_slice(), .span = n.span)! {
             _ => return error ElabErr.InvalidPattern,
         }
     }
@@ -205,7 +213,10 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             sigs.resolve_type(fc, source, decl, field.node)!
         }
         let args = self.nominal_arguments(t)!;
-        fc.pool.try_instantiate(TypeRef.with_env(raw, t.env), args.as_slice(), .local = self.pt.*.pool_local).unwrap()
+        fc
+            .pool
+            .try_instantiate(TypeRef.with_env(raw, t.env), args.as_slice(), .local = self.pt.*.pool_local)
+            .unwrap()
     }
 
     fn payload_index(*self, v: *infra_headers.VariantPayload, key: SymId) -> !ElabErr usize {
@@ -373,7 +384,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         *self,
         subject: TypeRef,
         domains: *PatternDomains,
-    ) -> !ElabErr Tuple<TypeRef, ?WitnessIdx, bool> {
+    ) -> !ElabErr Tuple<TypeRef, ?WitnessIdx, bool>
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         if self.nominal(subject.core) is decl? do {
             if self.is_enum_decl(decl) {
                 return (subject, null, true);
@@ -460,7 +477,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         kind: HirPatTag,
         subject: TypeRef,
         domains: *PatternDomains,
-    ) -> !ElabErr PatId {
+    ) -> !ElabErr PatId
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         let head_id = if kind == .symbol { id } else { self.child(n, 0usize)! }
         var path = Vec<SymId>.new();
         let prefix = self.pattern_variant_path(head_id, path.ref)!;
@@ -549,7 +572,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     }
 
                     var group_leaves = Vec<HirNodeId>.new();
-                    infra_headers.leaves(scope, group_node, group_leaves.ref, 0u32)!;
+                    let file = self.input.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
+                    infra_headers.leaves(file, group_node, group_leaves.ref, 0u32)!;
                     if group_leaves.is_empty() {
                         let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
                         let never = self.emit(n, RawOp.lit_bool, 0u64, ty(TermId.ty_bool));
@@ -575,8 +599,10 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                             }
                         }
                         let ordinal = leaf_idx.ok_or(ElabErr.InvalidPattern)!;
+                        let current = self.input.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
                         let payload =
-                            infra_headers.variant_payload_for(fc, scope, decl, ordinal.as(usize), leaf_id)!;
+                            infra_headers
+                                .variant_payload_for(fc, current, decl, ordinal.as(usize), leaf_id)!;
                         var wilds = Vec<PatId>.new();
                         for _ in 0usize..payload.children.len() {
                             wilds.push(self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span));
@@ -653,7 +679,9 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             }
             domains
                 .variants
-                .push(VariantDomain { decl: decl, tag_count: domain_count, witness: witness, stable: stable });
+                .push(
+                    VariantDomain { decl: decl, tag_count: domain_count, witness: witness, stable: stable },
+                );
         }
 
         let bare = kind == .symbol;
@@ -807,7 +835,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         inner: PatId,
         label: u32,
         domains: *PatternDomains,
-    ) -> PatId {
+    ) -> PatId
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         let id =
             self
                 .unit
@@ -914,7 +948,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         borrowed: ?TypeRef,
         child: HirNodeId,
         domains: *PatternDomains,
-    ) -> !ElabErr ?PatId {
+    ) -> !ElabErr ?PatId
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         let outer = self.alternatives.*;
         let slots = self.unit.*.slots;
         let start = slots.len();
@@ -950,7 +990,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             self.alternatives.* = outer;
             let inner = result!;
             if alternatives.is_empty() {
-                end = slots.len();
+                end = self.unit.*.slots.len();
             } else {
                 if borrowed.is_some() and end > start {
                     return error self
@@ -960,8 +1000,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                             "cannot borrow a multi-error catch-all union in place; match specific error types or dereference the scrutinee",
                         );
                 }
-                return error ElabErr.InvalidPattern while slots.len() - end != end - start;
-                slots.truncate(end);
+                return error ElabErr.InvalidPattern while self.unit.*.slots.len() - end != end - start;
+                self.unit.*.slots.truncate(end);
             }
             alternatives.push(self.result_pattern(n, subject.core, inner, label.raw_u32(), domains));
         }
@@ -987,7 +1027,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         input_type: TypeRef,
         success: bool,
         domains: *PatternDomains,
-    ) -> !ElabErr PatId {
+    ) -> !ElabErr PatId
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         let borrowed = self.pointee(input_type);
         return error self
             .pointer_at_comptime() while borrowed.is_some() and self.phase() == .comptime_phase;
@@ -996,19 +1042,26 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let child = self.child(n, 0usize)!;
         if subject_tag != .error_qualified {
             let site? = domains.match_site.* else { return error ElabErr.InvalidPattern; }
-            return error ElabErr.InvalidPattern while not self.erased_row_operand(site, subject, .match_op)!;
+            return error ElabErr.InvalidPattern while not self
+                .erased_row_operand(site, subject, .match_op)!;
             -- An empty row carries only the payload. Preserve evaluation
             -- of the scrutinee and the ordinary match continuation.
-            if success { return self.pattern(child, input_type, domains); }
+            if success {
+                return self.pattern(child, input_type, domains);
+            }
             let .pattern(p) = self.node(child).element else { return error ElabErr.InvalidPattern; }
             return error ElabErr.InvalidPattern while self.input.hir.*.pat_tag(p) != .wild;
             let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
             let never = self.emit(n, RawOp.lit_bool, 0u64, ty(TermId.ty_bool));
-            return self.unit.*.body.push_pattern(
-                RawPatOp.guard,
-                pack2(wild.raw_u32(), never.raw_u32()),
-                .span = n.span,
-            );
+            return self
+                .unit
+                .*
+                .body
+                .push_pattern(
+                    RawPatOp.guard,
+                    pack2(wild.raw_u32(), never.raw_u32()),
+                    .span = n.span,
+                );
         }
         if self.has_row_call(subject.core) {
             var flags = self.unit.*.body.body.flags.*;
@@ -1028,11 +1081,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let .pattern(p) = self.node(child).element else { return error ElabErr.InvalidPattern; }
             let kind = self.input.hir.*.pat_tag(p).ok_or(ElabErr.InvalidPattern)!;
             if kind == .binding and borrowed.is_some() {
-                return error self.reject(
-                    .InvalidPattern,
-                    luna_base.diag_codes.E2236,
-                    "cannot borrow an open error union in place; match a specific error type or dereference the scrutinee",
-                );
+                return error self
+                    .reject(
+                        .InvalidPattern,
+                        luna_base.diag_codes.E2236,
+                        "cannot borrow an open error union in place; match a specific error type or dereference the scrutinee",
+                    );
             }
             -- Known members remain usable even if an unrelated producer
             -- is abstract and has no body from which to enumerate labels.
@@ -1043,13 +1097,21 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             }
             let domain = self.handler_domain(subject)!;
             return error ElabErr.InvalidPattern while fc.pool.tag_of(domain.core) != .error_qualified;
-            return self.error_row_pattern(n, domain, borrowed, child, domains)!.ok_or(ElabErr.InvalidPattern);
+            return self
+                .error_row_pattern(n, domain, borrowed, child, domains)!
+                .ok_or(ElabErr.InvalidPattern);
         }
 
         self.error_row_pattern(n, subject, borrowed, child, domains)!.ok_or(ElabErr.InvalidPattern)
     }
 
-    fn tuple_pattern(*self, node: HirNode, subject: TypeRef, domains: *PatternDomains) -> !ElabErr PatId {
+    fn tuple_pattern(*self, node: HirNode, subject: TypeRef, domains: *PatternDomains) -> !ElabErr PatId
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         let borrowed = self.pointee(subject);
         let peeled = self.value_operand(borrowed.unwrap_or(subject)).ok_or(ElabErr.InvalidType)!;
         let concrete = self.proven_concrete_type(peeled).unwrap_or(peeled);
@@ -1106,7 +1168,9 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let hi = value'bitvec[32..64].as(u32);
         if hi == 0u32 {
             let words = [1u32, lo];
-            return fc.pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice(), .local = self.pt.*.pool_local);
+            return fc
+                .pool
+                .intern(RawTermTag.val_int_big, 0u32, words.as_slice(), .local = self.pt.*.pool_local);
         }
         let words = [2u32, lo, hi];
         fc.pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice(), .local = self.pt.*.pool_local)
@@ -1134,9 +1198,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
         if include_seal {
             let sd = seal_decl.unwrap();
-            let seal_ty = fc.pool.alloc_term(RawTermTag.nominal_nullary, sd.raw_u32(), .local = self.pt.*.pool_local);
+            let seal_ty =
+                fc.pool.alloc_term(RawTermTag.nominal_nullary, sd.raw_u32(), .local = self.pt.*.pool_local);
             let sw = [seal_ty.raw_u32(), u32.MAX, 0u32];
-            let seal_val = fc.pool.intern(RawTermTag.val_nominal, 0u32, sw.as_slice(), .local = self.pt.*.pool_local);
+            let seal_val =
+                fc.pool.intern(RawTermTag.val_nominal, 0u32, sw.as_slice(), .local = self.pt.*.pool_local);
             words.push(seal_val.raw_u32());
         }
         fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice(), .local = self.pt.*.pool_local)
@@ -1177,7 +1243,9 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 } else {
                     n
                 }
-                let text? = fc.strings.get(lit_node.token.unwrap_or(SymId.empty)) else { return (2u32, null); }
+                let text? = fc.strings.get(lit_node.token.unwrap_or(SymId.empty)) else {
+                    return (2u32, null);
+                }
                 if text == "true" or text == "false" {
                     let v = if text == "true" { TermId.val_true } else { TermId.val_false }
                     return (2u32, luna_comptime.PatternConstant { ty: TermId.ty_bool, value: v });
@@ -1185,7 +1253,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 if text.starts_with("\"") {
                     if luna_lex.decode_string_literal(text) is decoded! do {
                         if fc.strings.intern(decoded.as_str()) is sym! do {
-                            let v = fc.pool.alloc_term(RawTermTag.val_str, sym.raw_u32(), .local = self.pt.*.pool_local);
+                            let v =
+                                fc
+                                    .pool
+                                    .alloc_term(
+                                        RawTermTag.val_str,
+                                        sym.raw_u32(),
+                                        .local = self.pt.*.pool_local,
+                                    );
                             return (2u32, luna_comptime.PatternConstant { ty: TermId.ty_str, value: v });
                         }
                     }
@@ -1201,7 +1276,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 if integer(text) is mag! do {
                     let val_term = if neg {
                         if mag <= 0x80000000u128 {
-                            fc.pool.alloc_term(RawTermTag.val_int, 0u32.wrapping_sub(mag.as(u32)), .local = self.pt.*.pool_local)
+                            fc
+                                .pool
+                                .alloc_term(
+                                    RawTermTag.val_int,
+                                    0u32.wrapping_sub(mag.as(u32)),
+                                    .local = self.pt.*.pool_local,
+                                )
                         } else {
                             let w0 = mag'bitvec[0..32].as(u32);
                             let w1 = mag'bitvec[32..64].as(u32);
@@ -1209,7 +1290,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                             let w3 = mag'bitvec[96..128].as(u32);
                             let head = builtin.math.bit_or(0x80000000u32, 4u32);
                             let words = [head, w0, w1, w2, w3];
-                            fc.pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice(), .local = self.pt.*.pool_local)
+                            fc
+                                .pool
+                                .intern(
+                                    RawTermTag.val_int_big,
+                                    0u32,
+                                    words.as_slice(),
+                                    .local = self.pt.*.pool_local,
+                                )
                         }
                     } else if mag <= i32.MAX.as(u128) {
                         fc.pool.alloc_term(RawTermTag.val_int, mag.as(u32), .local = self.pt.*.pool_local)
@@ -1219,10 +1307,19 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         let w2 = mag'bitvec[64..96].as(u32);
                         let w3 = mag'bitvec[96..128].as(u32);
                         let words = [4u32, w0, w1, w2, w3];
-                        fc.pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice(), .local = self.pt.*.pool_local)
+                        fc
+                            .pool
+                            .intern(
+                                RawTermTag.val_int_big,
+                                0u32,
+                                words.as_slice(),
+                                .local = self.pt.*.pool_local,
+                            )
                     }
                     let target_ty = if lit_node.name is sname? do {
-                        infra_scopes.integer_or_primitive(fc, fc.strings.get(sname).unwrap_or("")).unwrap_or(TermId.ty_integer)
+                        infra_scopes
+                            .integer_or_primitive(fc, fc.strings.get(sname).unwrap_or(""))
+                            .unwrap_or(TermId.ty_integer)
                     } else {
                         TermId.ty_integer
                     }
@@ -1244,14 +1341,24 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     ) -> !ElabErr Tuple<ExprId, TypeRef> {
         return error ElabErr.BudgetExhausted while depth >= 64u32;
         let row? = session.fragment(frag_id) else {
-            return error self.reject(.InvalidPattern, luna_base.diag_codes.E2503, "TuplePatternView: invalid ExprCode handle");
+            return error self
+                .reject(
+                    .InvalidPattern,
+                    luna_base.diag_codes.E2503,
+                    "TuplePatternView: invalid ExprCode handle",
+                );
         }
         let result_ty = row.result.*;
         row.origin match {
             .binding(bid) => {
                 let b = bid.*;
                 let loc? = locals.get(b.as(usize)).unwrap_or(null) else {
-                    return error self.reject(.InvalidPattern, luna_base.diag_codes.E2503, "TuplePatternView references binding before emission");
+                    return error self
+                        .reject(
+                            .InvalidPattern,
+                            luna_base.diag_codes.E2503,
+                            "TuplePatternView references binding before emission",
+                        );
                 }
                 let e = self.emit(n, RawOp.local, loc.raw_u32().as(u64), result_ty);
                 (e, result_ty)
@@ -1260,11 +1367,17 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let b = bid.*;
                 let idx = index.*;
                 let loc? = locals.get(b.as(usize)).unwrap_or(null) else {
-                    return error self.reject(.InvalidPattern, luna_base.diag_codes.E2503, "TuplePatternView references binding before emission");
+                    return error self
+                        .reject(
+                            .InvalidPattern,
+                            luna_base.diag_codes.E2503,
+                            "TuplePatternView references binding before emission",
+                        );
                 }
                 let base_ty = session.binding(b).ok_or(ElabErr.InvalidPattern)!;
                 let base_e = self.emit(n, RawOp.local, loc.raw_u32().as(u64), base_ty);
-                let field_e = self.emit(n, RawOp.anon_field, pack2(base_e.raw_u32(), idx.as(u32)), result_ty);
+                let field_e =
+                    self.emit(n, RawOp.anon_field, pack2(base_e.raw_u32(), idx.as(u32)), result_ty);
                 (field_e, result_ty)
             },
             .quoted(witness) => {
@@ -1297,10 +1410,20 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                                     }
                                 }
                                 let bid? = matched_bind else {
-                                    return error self.reject(.InvalidPattern, luna_base.diag_codes.E2503, "TuplePatternView fragment has unbound code port");
+                                    return error self
+                                        .reject(
+                                            .InvalidPattern,
+                                            luna_base.diag_codes.E2503,
+                                            "TuplePatternView fragment has unbound code port",
+                                        );
                                 }
                                 let loc? = locals.get(bid.as(usize)).unwrap_or(null) else {
-                                    return error self.reject(.InvalidPattern, luna_base.diag_codes.E2503, "TuplePatternView references binding before emission");
+                                    return error self
+                                        .reject(
+                                            .InvalidPattern,
+                                            luna_base.diag_codes.E2503,
+                                            "TuplePatternView references binding before emission",
+                                        );
                                 }
                                 let bty = self.unit.*.body.body.locals_slice()[loc.index()].ty.*;
                                 ports.push(luna_comptime.CodePort { name: wp.name, local: loc, ty: bty });
@@ -1324,9 +1447,19 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         emitted_steps: *Vec<bool>,
         prep_term: TermId,
         cur_pat_in: PatId,
-    ) -> !ElabErr PatId {
+    ) -> !ElabErr PatId
+    where
+        requires separated(locals, self.unit.*.scheduler.state_view()),
+        requires separated(emitted_steps, self.unit.*.scheduler.state_view()),
+        requires separated(session, self.unit.*.scheduler.state_view()),
+    {
         let fields? = self.tpv_nominal_fields(prep_term) else {
-            return error self.reject(.InvalidPattern, luna_base.diag_codes.E2503, "TuplePatternView hook returned malformed MatchPreparation");
+            return error self
+                .reject(
+                    .InvalidPattern,
+                    luna_base.diag_codes.E2503,
+                    "TuplePatternView hook returned malformed MatchPreparation",
+                );
         }
         return error ElabErr.InvalidPattern while fields.len() < 2usize;
         let prep_sid = self.tpv_term_u64(fields.get(0usize).unwrap()).unwrap_or(0u64);
@@ -1343,7 +1476,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
         return cur_pat_in while step_ids.is_empty();
         if prep_sid != session.id() {
-            return error self.reject(.InvalidPattern, luna_base.diag_codes.E2503, "TuplePatternView MatchPreparation session mismatch");
+            return error self
+                .reject(
+                    .InvalidPattern,
+                    luna_base.diag_codes.E2503,
+                    "TuplePatternView MatchPreparation session mismatch",
+                );
         }
         let all_preps = session.preparations();
         while emitted_steps.len() < all_preps.len() {
@@ -1353,30 +1491,64 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         for si in 0usize..step_ids.len() {
             let step_id = step_ids.get(si).unwrap().as(usize);
             if step_id >= all_preps.len() {
-                return error self.reject(.InvalidPattern, luna_base.diag_codes.E2503, "TuplePatternView: unknown MatchPreparation step");
+                return error self
+                    .reject(
+                        .InvalidPattern,
+                        luna_base.diag_codes.E2503,
+                        "TuplePatternView: unknown MatchPreparation step",
+                    );
             }
             if emitted_steps.get(step_id).unwrap() {
-                return error self.reject(.InvalidPattern, luna_base.diag_codes.E2503, "TuplePatternView: MatchPreparation step cannot be emitted twice");
+                return error self
+                    .reject(
+                        .InvalidPattern,
+                        luna_base.diag_codes.E2503,
+                        "TuplePatternView: MatchPreparation step cannot be emitted twice",
+                    );
             }
             emitted_steps.set(step_id, true);
             all_preps[step_id].* match {
                 .check(frag_id) => {
-                    let (cond_e, cond_ty) = self.tpv_splice_fragment(n, session, locals.as_slice(), frag_id, 0u32)!;
+                    let (cond_e, cond_ty) =
+                        self.tpv_splice_fragment(n, session, locals.as_slice(), frag_id, 0u32)!;
                     if cond_ty.core != TermId.ty_bool {
-                        return error self.reject(.TypeMismatch, luna_base.diag_codes.E2202, "TuplePatternView `check` requires a `bool` expression");
+                        return error self
+                            .reject(
+                                .TypeMismatch,
+                                luna_base.diag_codes.E2202,
+                                "TuplePatternView `check` requires a `bool` expression",
+                            );
                     }
-                    cur_pat = self.unit.*.body.push_pattern(RawPatOp.guard, pack2(cur_pat.raw_u32(), cond_e.raw_u32()), .span = n.span);
+                    cur_pat =
+                        self
+                            .unit
+                            .*
+                            .body
+                            .push_pattern(
+                                RawPatOp.guard,
+                                pack2(cur_pat.raw_u32(), cond_e.raw_u32()),
+                                .span = n.span,
+                            );
                 },
                 .bind { fragment: frag_id, binding: bid } => {
-                    let (val_e, val_ty) = self.tpv_splice_fragment(n, session, locals.as_slice(), frag_id, 0u32)!;
-                    let loc = self.unit.*.body.push_local(luna_body_ir.LocalMeta {
-                        name: SymId.empty,
-                        ty: val_ty,
-                        is_mutable: false,
-                        is_comptime: false,
-                        is_param: false,
-                        is_env_param: false,
-                    })! { _ => return error ElabErr.InvalidPattern, }
+                    let (val_e, val_ty) =
+                        self.tpv_splice_fragment(n, session, locals.as_slice(), frag_id, 0u32)!;
+                    let loc = self
+                        .unit
+                        .*
+                        .body
+                        .push_local(
+                            luna_body_ir.LocalMeta {
+                                name: SymId.empty,
+                                ty: val_ty,
+                                is_mutable: false,
+                                is_comptime: false,
+                                is_param: false,
+                                is_env_param: false,
+                            }
+                        )! {
+                        _ => return error ElabErr.InvalidPattern,
+                    }
                     while locals.len() <= bid.as(usize) {
                         locals.push(null);
                     }
@@ -1390,20 +1562,34 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     }
                 },
                 .try_bind { fragment: frag_id, binding: bid } => {
-                    let (opt_e, opt_ty) = self.tpv_splice_fragment(n, session, locals.as_slice(), frag_id, 0u32)!;
+                    let (opt_e, opt_ty) =
+                        self.tpv_splice_fragment(n, session, locals.as_slice(), frag_id, 0u32)!;
                     let inner_ty = if fc.pool.tag_of(opt_ty.core) == RawTermTag.optional {
                         self.operand_type(opt_ty).ok_or(ElabErr.InvalidPattern)!
                     } else {
-                        return error self.reject(.TypeMismatch, luna_base.diag_codes.E2202, "TuplePatternView `try_bind` requires an optional `?T` expression");
+                        return error self
+                            .reject(
+                                .TypeMismatch,
+                                luna_base.diag_codes.E2202,
+                                "TuplePatternView `try_bind` requires an optional `?T` expression",
+                            );
                     }
-                    let loc = self.unit.*.body.push_local(luna_body_ir.LocalMeta {
-                        name: SymId.empty,
-                        ty: inner_ty,
-                        is_mutable: false,
-                        is_comptime: false,
-                        is_param: false,
-                        is_env_param: false,
-                    })! { _ => return error ElabErr.InvalidPattern, }
+                    let loc = self
+                        .unit
+                        .*
+                        .body
+                        .push_local(
+                            luna_body_ir.LocalMeta {
+                                name: SymId.empty,
+                                ty: inner_ty,
+                                is_mutable: false,
+                                is_comptime: false,
+                                is_param: false,
+                                is_env_param: false,
+                            }
+                        )! {
+                        _ => return error ElabErr.InvalidPattern,
+                    }
                     while locals.len() <= bid.as(usize) {
                         locals.push(null);
                     }
@@ -1412,7 +1598,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     let obs = self.unit.*.body.bind_pattern(loc, wild, .observe = true, .span = n.span)! {
                         _ => return error ElabErr.InvalidPattern,
                     }
-                    let some_pat = self.unit.*.body.push_pattern(RawPatOp.optional_present, obs.raw_u32().as(u64), .span = n.span);
+                    let some_pat =
+                        self
+                            .unit
+                            .*
+                            .body
+                            .push_pattern(RawPatOp.optional_present, obs.raw_u32().as(u64), .span = n.span);
                     cur_pat = self.unit.*.body.then_pattern(cur_pat, opt_e, some_pat, .span = n.span)! {
                         _ => return error ElabErr.InvalidPattern,
                     }
@@ -1428,8 +1619,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         args: Slice<TermId>,
         session: *luna_comptime.MetaSession,
     ) -> !ElabErr TermId {
-        let mut_input = self.input.*;
-        var scoped = mut_input;
+        var scoped = self.input.*;
         scoped.meta_session = session;
         let loaded = fc.body_or_load(hook_decl)! {
             _ => return error ElabErr.ComptimeFailed,
@@ -1447,6 +1637,9 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let owned = built! {
                     _ => return error ElabErr.ComptimeFailed,
                 }
+                -- Elaboration may grow the thread scratch buffer. Reacquire the file for evaluation.
+                scoped = self.input.*;
+                scoped.meta_session = session;
                 infra_eval.eval_frozen(self.pt.*, owned.ref, args, budget.ref, .input = scoped)# {
                     luna_base.emit_diag(_) => {},
                 }
@@ -1462,19 +1655,27 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         node: HirNode,
         subject: TypeRef,
         domains: *PatternDomains,
-    ) -> !ElabErr ?PatId {
+    ) -> !ElabErr ?PatId
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         let tpv_trait? = ingest.builtin_trait(fc, self.input.*, "TuplePatternView") else { return null; }
         let cb_decl? = ingest.builtin_record(fc, self.input.*, "CodeBinding") else { return null; }
         let ps_decl? = ingest.builtin_record(fc, self.input.*, "PatternShape") else { return null; }
         let pi_decl? = ingest.builtin_record(fc, self.input.*, "PatternInput") else { return null; }
-        let prefix_decl? = ingest.builtin_record(fc, self.input.*, "TuplePatternPrefix") else { return null; }
+        let prefix_decl? = ingest
+            .builtin_record(fc, self.input.*, "TuplePatternPrefix") else { return null; }
         let seal_decl = ingest.builtin_record(fc, self.input.*, "Seal");
         let pat_seal_decl = ingest.builtin_record(fc, self.input.*, "PatternSeal");
         let tuple_nf = ingest.builtin_binding(fc, self.input.*, "Tuple");
         let list_nf = ingest.builtin_binding(fc, self.input.*, "List");
 
         let borrowed = self.pointee(subject);
-        return error self.pointer_at_comptime() while borrowed.is_some() and self.phase() == .comptime_phase;
+        return error self
+            .pointer_at_comptime() while borrowed.is_some() and self.phase() == .comptime_phase;
         let raw_shape = self.value_operand(borrowed.unwrap_or(subject)).ok_or(ElabErr.InvalidType)!;
         let shape = self.proven_concrete_type(raw_shape).unwrap_or(raw_shape);
         let plans = self.delivery(shape)!;
@@ -1493,11 +1694,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     .delivery = plans.as_slice(),
                 );
         let impl_owner: DeclId = selected match {
-            .selected(w) => w.kind match {
-                .frozen_impl(d) or .mounted_named_impl(d) => d,
-                .local_impl(i) => DeclId.new(i).unwrap(),
-                _ => return null,
-            },
+            .selected(w) =>
+                w.kind match {
+                    .frozen_impl(d) or .mounted_named_impl(d) => d,
+                    .local_impl(i) => DeclId.new(i).unwrap(),
+                    _ => return null,
+                },
             .budget_exceeded => return error ElabErr.BudgetExhausted,
             .ambiguous { candidate_count: _ } => return error ElabErr.Ambiguous,
             .blocked { wait_key: _, observed_gen: _, higher_precision_pending: _ } =>
@@ -1514,11 +1716,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
         let arity = node.children.len_usize();
         let (base_pat, _) = self.observed_input(node, subject)!;
-        let s_loc = LocalIdx.new(self.unit.*.body.body.pat_data(base_pat).unwrap()'bitvec[0..32].as(u32)).unwrap();
+        let s_loc =
+            LocalIdx.new(self.unit.*.body.body.pat_data(base_pat).unwrap()'bitvec[0..32].as(u32)).unwrap();
         var cur_pat = base_pat;
 
         var session = luna_comptime.MetaSession.pattern(fc.pool, .product = tuple_nf);
-        let subj_bind_id = session.add_binding(subject)! { _ => return error ElabErr.InvalidPattern, }
+        let subj_bind_id = session.add_binding(subject)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
         var locals = Vec<?LocalIdx>.new();
         locals.push(s_loc);
         var emitted_steps = Vec<bool>.new();
@@ -1528,22 +1733,62 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let cid = self.child(node, i)!;
             let (sh, cval) = self.tpv_classify_slot(cid);
             shapes.push(sh);
-            let _ = session.add_input(cval)! { _ => return error ElabErr.InvalidPattern, }
+            let _ = session.add_input(cval)! {
+                _ => return error ElabErr.InvalidPattern,
+            }
         }
 
-        let cb_self_ty = fc.pool.application(RawTermTag.nominal, cb_decl, [shape.core].as_slice(), .local = self.pt.*.pool_local);
-        let cb_any_ty = fc.pool.application(RawTermTag.nominal, cb_decl, [TermId.ty_any].as_slice(), .local = self.pt.*.pool_local);
-        let prefix_ty = fc.pool.application(RawTermTag.nominal, prefix_decl, [shape.core].as_slice(), .local = self.pt.*.pool_local);
-        let ps_ty = fc.pool.alloc_term(RawTermTag.nominal_nullary, ps_decl.raw_u32(), .local = self.pt.*.pool_local);
-        let pi_ty = fc.pool.alloc_term(RawTermTag.nominal_nullary, pi_decl.raw_u32(), .local = self.pt.*.pool_local);
+        let cb_self_ty =
+            fc
+                .pool
+                .application(
+                    RawTermTag.nominal,
+                    cb_decl,
+                    [shape.core].as_slice(),
+                    .local = self.pt.*.pool_local,
+                );
+        let cb_any_ty =
+            fc
+                .pool
+                .application(
+                    RawTermTag.nominal,
+                    cb_decl,
+                    [TermId.ty_any].as_slice(),
+                    .local = self.pt.*.pool_local,
+                );
+        let prefix_ty =
+            fc
+                .pool
+                .application(
+                    RawTermTag.nominal,
+                    prefix_decl,
+                    [shape.core].as_slice(),
+                    .local = self.pt.*.pool_local,
+                );
+        let ps_ty =
+            fc
+                .pool
+                .alloc_term(RawTermTag.nominal_nullary, ps_decl.raw_u32(), .local = self.pt.*.pool_local);
+        let pi_ty =
+            fc
+                .pool
+                .alloc_term(RawTermTag.nominal_nullary, pi_decl.raw_u32(), .local = self.pt.*.pool_local);
         let list_cb_any_ty = if list_nf is ld? do {
-            fc.pool.application(RawTermTag.normal_form_type, ld, [cb_any_ty].as_slice(), .local = self.pt.*.pool_local)
+            fc
+                .pool
+                .application(
+                    RawTermTag.normal_form_type,
+                    ld,
+                    [cb_any_ty].as_slice(),
+                    .local = self.pt.*.pool_local,
+                )
         } else {
             TermId.ty_any
         }
 
         let subj_sym = fc.strings.intern("__tpv_subject").unwrap();
-        let subj_sym_t = fc.pool.alloc_term(RawTermTag.val_symbol, subj_sym.raw_u32(), .local = self.pt.*.pool_local);
+        let subj_sym_t =
+            fc.pool.alloc_term(RawTermTag.val_symbol, subj_sym.raw_u32(), .local = self.pt.*.pool_local);
         let sid_t = self.tpv_u64_term(session.id());
         let sbid_t = self.tpv_u64_term(subj_bind_id.as(u64));
         let subj_fields = [subj_sym_t, TermId.val_false, sid_t, sbid_t];
@@ -1554,10 +1799,24 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let begin_args = [subj_val, arity_val];
         let start_val = self.tpv_invoke_hook(begin_m, begin_args.as_slice(), session.ref)!;
         let start_fields? = self.tpv_nominal_fields(start_val) else {
-            return error self.reject(.InvalidPattern, luna_base.diag_codes.E2503, "TuplePatternView `tuple_pattern_view_begin` must return `TuplePatternStart<Plan>`");
+            return error self
+                .reject(
+                    .InvalidPattern,
+                    luna_base.diag_codes.E2503,
+                    "TuplePatternView `tuple_pattern_view_begin` must return `TuplePatternStart<Plan>`",
+                );
         }
         return error ElabErr.InvalidPattern while start_fields.len() < 2usize;
-        cur_pat = self.tpv_emit_preparation(node, session.ref, locals.ref, emitted_steps.ref, start_fields.get(0usize).unwrap(), cur_pat)!;
+        cur_pat =
+            self
+                .tpv_emit_preparation(
+                    node,
+                    session.ref,
+                    locals.ref,
+                    emitted_steps.ref,
+                    start_fields.get(0usize).unwrap(),
+                    cur_pat,
+                )!;
         var plan_val = start_fields.get(1usize).unwrap();
 
         -- 2. Left-to-right elaboration of each slot `0..arity`
@@ -1571,12 +1830,29 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             for k in 0usize..prefix_elems.len() {
                 list_words.push(prefix_elems.get(k).unwrap().raw_u32());
             }
-            let elems_list_val = fc.pool.intern(RawTermTag.val_nominal, 0u32, list_words.as_slice(), .local = self.pt.*.pool_local);
+            let elems_list_val =
+                fc
+                    .pool
+                    .intern(
+                        RawTermTag.val_nominal,
+                        0u32,
+                        list_words.as_slice(),
+                        .local = self.pt.*.pool_local,
+                    );
             let pfields = [subj_val, arity_val, idx_val, elems_list_val];
-            let prefix_val = self.tpv_struct_term(prefix_ty, prefix_decl, pfields.as_slice(), pat_seal_decl);
+            let prefix_val =
+                self.tpv_struct_term(prefix_ty, prefix_decl, pfields.as_slice(), pat_seal_decl);
 
             let sh_words = [ps_ty.raw_u32(), shapes.get(i).unwrap(), 0u32];
-            let shape_val = fc.pool.intern(RawTermTag.val_nominal, 0u32, sh_words.as_slice(), .local = self.pt.*.pool_local);
+            let shape_val =
+                fc
+                    .pool
+                    .intern(
+                        RawTermTag.val_nominal,
+                        0u32,
+                        sh_words.as_slice(),
+                        .local = self.pt.*.pool_local,
+                    );
             let iid_val = self.tpv_u64_term(i.as(u64));
             let ifields = [sid_t, iid_val, shape_val];
             let item_val = self.tpv_struct_term(pi_ty, pi_decl, ifields.as_slice(), pat_seal_decl);
@@ -1584,44 +1860,84 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let next_args = [plan_val, prefix_val, item_val];
             let slot_val = self.tpv_invoke_hook(next_m, next_args.as_slice(), session.ref)!;
             let slot_fields? = self.tpv_nominal_fields(slot_val) else {
-                return error self.reject(.InvalidPattern, luna_base.diag_codes.E2503, "TuplePatternView `tuple_pattern_view_next` must return `TuplePatternSlot<Plan>`");
+                return error self
+                    .reject(
+                        .InvalidPattern,
+                        luna_base.diag_codes.E2503,
+                        "TuplePatternView `tuple_pattern_view_next` must return `TuplePatternSlot<Plan>`",
+                    );
             }
             return error ElabErr.InvalidPattern while slot_fields.len() < 3usize;
-            cur_pat = self.tpv_emit_preparation(node, session.ref, locals.ref, emitted_steps.ref, slot_fields.get(0usize).unwrap(), cur_pat)!;
+            cur_pat =
+                self
+                    .tpv_emit_preparation(
+                        node,
+                        session.ref,
+                        locals.ref,
+                        emitted_steps.ref,
+                        slot_fields.get(0usize).unwrap(),
+                        cur_pat,
+                    )!;
 
             let ec_term = slot_fields.get(1usize).unwrap();
             let ec_fields? = self.tpv_nominal_fields(ec_term) else {
-                return error self.reject(.InvalidPattern, luna_base.diag_codes.E2503, "TuplePatternView `TuplePatternSlot.value` must be a live `meta.ExprCode`");
+                return error self
+                    .reject(
+                        .InvalidPattern,
+                        luna_base.diag_codes.E2503,
+                        "TuplePatternView `TuplePatternSlot.value` must be a live `meta.ExprCode`",
+                    );
             }
             return error ElabErr.InvalidPattern while ec_fields.len() < 5usize;
             let ec_sid = self.tpv_term_u64(ec_fields.get(3usize).unwrap()).unwrap_or(0u64);
             let ec_hid = self.tpv_term_u64(ec_fields.get(4usize).unwrap()).unwrap_or(0u64).as(u32);
             if ec_sid != session.id() {
-                return error self.reject(.InvalidPattern, luna_base.diag_codes.E2503, "TuplePatternView `TuplePatternSlot.value` session mismatch");
+                return error self
+                    .reject(
+                        .InvalidPattern,
+                        luna_base.diag_codes.E2503,
+                        "TuplePatternView `TuplePatternSlot.value` session mismatch",
+                    );
             }
-            let (val_expr, elem_ty) = self.tpv_splice_fragment(node, session.ref, locals.as_slice(), ec_hid, 0u32)!;
-            let ei_loc = self.unit.*.body.push_local(luna_body_ir.LocalMeta {
-                name: SymId.empty,
-                ty: elem_ty,
-                is_mutable: false,
-                is_comptime: false,
-                is_param: false,
-                is_env_param: false,
-            })! { _ => return error ElabErr.InvalidPattern, }
-            let ei_bind_id = session.add_binding(elem_ty)! { _ => return error ElabErr.InvalidPattern, }
+            let (val_expr, elem_ty) =
+                self.tpv_splice_fragment(node, session.ref, locals.as_slice(), ec_hid, 0u32)!;
+            let ei_loc = self
+                .unit
+                .*
+                .body
+                .push_local(
+                    luna_body_ir.LocalMeta {
+                        name: SymId.empty,
+                        ty: elem_ty,
+                        is_mutable: false,
+                        is_comptime: false,
+                        is_param: false,
+                        is_env_param: false,
+                    }
+                )! {
+                _ => return error ElabErr.InvalidPattern,
+            }
+            let ei_bind_id = session.add_binding(elem_ty)! {
+                _ => return error ElabErr.InvalidPattern,
+            }
             while locals.len() <= ei_bind_id.as(usize) {
                 locals.push(null);
             }
             locals.set(ei_bind_id.as(usize), ei_loc);
 
             let ei_sym = fc.strings.intern(std.fmt.format("__tpv_elem_{}", i).as_str()).unwrap();
-            let ei_sym_t = fc.pool.alloc_term(RawTermTag.val_symbol, ei_sym.raw_u32(), .local = self.pt.*.pool_local);
+            let ei_sym_t =
+                fc.pool.alloc_term(RawTermTag.val_symbol, ei_sym.raw_u32(), .local = self.pt.*.pool_local);
             let ebid_t = self.tpv_u64_term(ei_bind_id.as(u64));
             let ef = [ei_sym_t, TermId.val_false, sid_t, ebid_t];
             prefix_elems.push(self.tpv_struct_term(cb_any_ty, cb_decl, ef.as_slice(), seal_decl));
 
             let sub_pat = self.pattern(self.child(node, i)!, elem_ty, domains)!;
-            let obs_sub = self.unit.*.body.bind_pattern(ei_loc, sub_pat, .observe = true, .span = node.span)! {
+            let obs_sub = self
+                .unit
+                .*
+                .body
+                .bind_pattern(ei_loc, sub_pat, .observe = true, .span = node.span)! {
                 _ => return error ElabErr.InvalidPattern,
             }
             cur_pat = self.unit.*.body.then_pattern(cur_pat, val_expr, obs_sub, .span = node.span)! {
@@ -1638,18 +1954,42 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         for k in 0usize..prefix_elems.len() {
             final_words.push(prefix_elems.get(k).unwrap().raw_u32());
         }
-        let final_list_val = fc.pool.intern(RawTermTag.val_nominal, 0u32, final_words.as_slice(), .local = self.pt.*.pool_local);
+        let final_list_val =
+            fc
+                .pool
+                .intern(
+                    RawTermTag.val_nominal,
+                    0u32,
+                    final_words.as_slice(),
+                    .local = self.pt.*.pool_local,
+                );
         let fp_fields = [subj_val, arity_val, arity_val, final_list_val];
-        let final_prefix = self.tpv_struct_term(prefix_ty, prefix_decl, fp_fields.as_slice(), pat_seal_decl);
+        let final_prefix =
+            self.tpv_struct_term(prefix_ty, prefix_decl, fp_fields.as_slice(), pat_seal_decl);
         let finish_args = [plan_val, final_prefix];
         let finish_prep = self.tpv_invoke_hook(finish_m, finish_args.as_slice(), session.ref)!;
-        cur_pat = self.tpv_emit_preparation(node, session.ref, locals.ref, emitted_steps.ref, finish_prep, cur_pat)!;
+        cur_pat =
+            self
+                .tpv_emit_preparation(
+                    node,
+                    session.ref,
+                    locals.ref,
+                    emitted_steps.ref,
+                    finish_prep,
+                    cur_pat,
+                )!;
         cur_pat
     }
 
     -- Resolve bindings in source order, then arrange the projected children
     -- by physical field ordinal. A field name is never a layout index.
-    fn head_pattern(*self, n: HirNode, subject: TypeRef, domains: *PatternDomains) -> !ElabErr PatId {
+    fn head_pattern(*self, n: HirNode, subject: TypeRef, domains: *PatternDomains) -> !ElabErr PatId
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         return error ElabErr.InvalidPattern while subject.core != TermId.ty_type
             or (self.phase() != .comptime_phase and not self.checking_inline.*);
         let head = self.child(n, 0usize)!;
@@ -1667,11 +2007,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         words.push(.word(params.len().as(u32)));
         for i in 0usize..params.len() {
             let edge = params.get(i).unwrap();
-            let formal = source.hir.node(edge).unwrap();
-            let domain = if binder.ref.domain_sort(edge, formal) == 0u32 {
+            let file = self.input.*.for_call(decl);
+            var parameter = sigs.Binder.open(fc, file, decl, .local = self.pt.*.pool_local)!;
+            let formal = file.hir.node(edge).unwrap();
+            let domain = if parameter.ref.domain_sort(edge, formal) == 0u32 {
                 TermId.ty_type
             } else {
-                binder.ref.parameter(edge)!
+                parameter.ref.parameter(edge)!
             }
 
             let inner = self.pattern(self.child(n, i + 1usize)!, ty(domain), domains)!;
@@ -1698,14 +2040,16 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let tag = fc.pool.tag_of(peeled.core);
         if tag == RawTermTag.optional {
             let inner = self.operand_type(peeled).ok_or(ElabErr.InvalidType)!;
-            let resolved_inner = self.resolve_symbol_type_fn(
-                inner,
-                shape,
-                iface,
-                sym_term,
-                runtime_assoc,
-                comptime_assoc,
-            )!;
+            let resolved_inner =
+                self
+                    .resolve_symbol_type_fn(
+                        inner,
+                        shape,
+                        iface,
+                        sym_term,
+                        runtime_assoc,
+                        comptime_assoc,
+                    )!;
             return self.optional_of(resolved_inner);
         }
         if tag == RawTermTag.associated_type_call {
@@ -1723,7 +2067,15 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     words.push(0u32);
                     words.push(1u32);
                     words.push(sym_term.raw_u32());
-                    let call = fc.pool.intern(RawTermTag.comptime_call, 0u32, words.as_slice(), .local = self.pt.*.pool_local);
+                    let call =
+                        fc
+                            .pool
+                            .intern(
+                                RawTermTag.comptime_call,
+                                0u32,
+                                words.as_slice(),
+                                .local = self.pt.*.pool_local,
+                            );
                     out = TypeRef.with_env(call, fn_ref.env);
                 } else if fn_tag == RawTermTag.val_fn {
                     let fn_decl = fc.pool.extra_word(fn_ref.core, 0usize).unwrap();
@@ -1736,12 +2088,21 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         words.push(fc.pool.extra_word(fn_ref.core, 2usize + ci).unwrap());
                     }
                     words.push(sym_term.raw_u32());
-                    let call = fc.pool.intern(RawTermTag.comptime_call, 0u32, words.as_slice(), .local = self.pt.*.pool_local);
+                    let call =
+                        fc
+                            .pool
+                            .intern(
+                                RawTermTag.comptime_call,
+                                0u32,
+                                words.as_slice(),
+                                .local = self.pt.*.pool_local,
+                            );
                     out = TypeRef.with_env(call, fn_ref.env);
                 }
             }
         } else if tag == RawTermTag.associated_type {
-            var scope = sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
+            var scope =
+                sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
             out = infra_methods.resolve_projection_ref(scope.ref, self.unit.*, peeled)!;
         } else if tag == RawTermTag.comptime_call and self.phase() == .comptime_phase {
             let pair = [shape, ty(sym_term)];
@@ -1882,10 +2243,17 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         borrowed: bool,
         domains: *PatternDomains,
         .observed: ?LocalIdx = null,
-    ) -> !ElabErr PatId {
+    ) -> !ElabErr PatId
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         let record = self.unit.*.body.body.witness_of(w_slot).ok_or(ElabErr.InvalidPattern)!;
         let call = expr_protocol_calls.ProtocolCall { slot: w_slot, record: record }
-        let sym_term = fc.pool.alloc_term(RawTermTag.val_symbol, name.raw_u32(), .local = self.pt.*.pool_local);
+        let sym_term =
+            fc.pool.alloc_term(RawTermTag.val_symbol, name.raw_u32(), .local = self.pt.*.pool_local);
         let payload_m = if self.phase() == .comptime_phase {
             self.protocol_member(n, call, "variant_pattern_view_payload_comptime", null)! {
                 .InvalidCall =>
@@ -1967,9 +2335,16 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         raw_subject: TypeRef,
         start: usize,
         domains: *PatternDomains,
-    ) -> !ElabErr ?PatId {
+    ) -> !ElabErr ?PatId
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         let borrowed = self.pointee(raw_subject);
-        return error self.pointer_at_comptime() while borrowed.is_some() and self.phase() == .comptime_phase;
+        return error self
+            .pointer_at_comptime() while borrowed.is_some() and self.phase() == .comptime_phase;
         let peeled = self.value_operand(borrowed.unwrap_or(raw_subject)).ok_or(ElabErr.InvalidType)!;
         let shape = self.proven_concrete_type(peeled).unwrap_or(peeled);
         let plans = self.delivery(shape)!;
@@ -2039,7 +2414,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var cur_pat = base_pat;
         var rest = false;
         let rt_method = if is_map { "map_pattern_view_get" } else { "struct_pattern_view_get" }
-        let ct_method = if is_map { "map_pattern_view_get_comptime" } else { "struct_pattern_view_get_comptime" }
+        let ct_method = if is_map {
+            "map_pattern_view_get_comptime"
+        } else {
+            "struct_pattern_view_get_comptime"
+        }
 
         for i in start..node.children.len_usize() {
             let child = self.child(node, i)!;
@@ -2054,7 +2433,10 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             }
             return error ElabErr.InvalidPattern while not (tag matches .binding or .property);
             let field_sym = item.name.ok_or(ElabErr.InvalidPattern)!;
-            let sym_term = fc.pool.alloc_term(RawTermTag.val_symbol, field_sym.raw_u32(), .local = self.pt.*.pool_local);
+            let sym_term =
+                fc
+                    .pool
+                    .alloc_term(RawTermTag.val_symbol, field_sym.raw_u32(), .local = self.pt.*.pool_local);
             let get_m = if self.phase() == .comptime_phase {
                 self.protocol_member(node, call, ct_method, null)! {
                     .InvalidCall => self.protocol_member(node, call, rt_method, ty(sym_term))!,
@@ -2070,17 +2452,20 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let sig = self.callable(signature.core).ok_or(ElabErr.InvalidCall)!;
             return error ElabErr.InvalidCall while fc.pool.extra_word(sig, 1usize) != 2u32;
             let raw_out = self.component(signature, self.signature_term(sig, 0usize)!);
-            let resolved_out = self.resolve_symbol_type_fn(
-                raw_out,
-                shape,
-                call.record.trait_decl,
-                sym_term,
-                "FieldType",
-                "FieldTypeComptime",
-            )!;
+            let resolved_out =
+                self
+                    .resolve_symbol_type_fn(
+                        raw_out,
+                        shape,
+                        call.record.trait_decl,
+                        sym_term,
+                        "FieldType",
+                        "FieldTypeComptime",
+                    )!;
             let eff_field_ty = if is_map {
                 let peeled_out = self.value_operand(resolved_out).ok_or(ElabErr.InvalidType)!;
-                return error ElabErr.TypeMismatch while fc.pool.tag_of(peeled_out.core) != RawTermTag.optional;
+                return error ElabErr.TypeMismatch while fc.pool.tag_of(peeled_out.core)
+                    != RawTermTag.optional;
                 self.operand_type(peeled_out).ok_or(ElabErr.InvalidType)!
             } else {
                 resolved_out
@@ -2088,22 +2473,39 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             if eff_field_ty.core == TermId.ty_noreturn {
                 let fname = fc.strings.get(field_sym).unwrap_or("");
                 let proto_name = if is_map { "MapPatternView" } else { "StructPatternView" }
-                let msg = std.fmt.format(
-                    "`{}` ({}) has no field `{}` (`FieldType` evaluated to `NoReturn`)",
-                    self.printer().format(shape).as_str(),
-                    proto_name,
-                    fname,
-                );
-                return error self.reject(.InvalidPattern, luna_base.diag_codes.E2201, msg.as_str(), .at = self.input.*.span(child));
+                let msg =
+                    std
+                        .fmt
+                        .format(
+                            "`{}` ({}) has no field `{}` (`FieldType` evaluated to `NoReturn`)",
+                            self.printer().format(shape).as_str(),
+                            proto_name,
+                            fname,
+                        );
+                return error self
+                    .reject(
+                        .InvalidPattern,
+                        luna_base.diag_codes.E2201,
+                        msg.as_str(),
+                        .at = self.input.*.span(child),
+                    );
             }
             let call_args = [get_m, recv, sym_e];
-            let get_e = self.unit.*.body.call_witness(call.slot, call_args.as_slice(), resolved_out, .span = node.span)! {
+            let get_e = self
+                .unit
+                .*
+                .body
+                .call_witness(call.slot, call_args.as_slice(), resolved_out, .span = node.span)! {
                 _ => return error ElabErr.InvalidCall,
             }
             let value_node = if tag == .property { self.child(item, 0usize)! } else { child }
             let sub_pat = self.pattern(value_node, eff_field_ty, domains)!;
             let next_pat = if is_map {
-                self.unit.*.body.push_pattern(RawPatOp.optional_present, sub_pat.raw_u32().as(u64), .span = node.span)
+                self
+                    .unit
+                    .*
+                    .body
+                    .push_pattern(RawPatOp.optional_present, sub_pat.raw_u32().as(u64), .span = node.span)
             } else {
                 sub_pat
             }
@@ -2121,7 +2523,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         named: bool,
         domains: *PatternDomains,
         .start_at: ?usize = null,
-    ) -> !ElabErr PatId {
+    ) -> !ElabErr PatId
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         let raw_subject = subject;
         let peeled = self.value_operand(subject).ok_or(ElabErr.InvalidType)!;
         let subject = self.proven_concrete_type(peeled).unwrap_or(peeled);
@@ -2220,12 +2628,19 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 }
 
                 let key = fc.strings.intern(decoded.as_str()).unwrap();
-                return self.literal_term(
-                    n,
-                    fc.pool.alloc_term(RawTermTag.val_str, key.raw_u32(), .local = self.pt.*.pool_local),
-                );
+                return self
+                    .literal_term(
+                        n,
+                        fc
+                            .pool
+                            .alloc_term(RawTermTag.val_str, key.raw_u32(), .local = self.pt.*.pool_local),
+                    );
             },
 
+            shape.core == TermId.ty_float => {
+                let term = literals.decimal_term(fc, text, negative, .local = self.pt.*.pool_local)!;
+                return self.literal_term(n, term);
+            },
             literals.is_float(shape.core) => {
                 let (op, bits) = if negative {
                     let signed = std.fmt.format("-{}", text);
@@ -2235,22 +2650,37 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 }
 
                 let term = when {
-                    op == RawOp.lit_f16 =>
+                    op
+                        == RawOp.lit_f16 =>
                         fc.pool.alloc_term(RawTermTag.val_f16, bits.as(u32), .local = self.pt.*.pool_local),
-                    op == RawOp.lit_bf16 =>
-                        fc.pool.alloc_term(RawTermTag.val_bf16, bits.as(u32), .local = self.pt.*.pool_local),
-                    op == RawOp.lit_f32 =>
+                    op
+                        == RawOp.lit_bf16 =>
+                        fc
+                            .pool
+                            .alloc_term(RawTermTag.val_bf16, bits.as(u32), .local = self.pt.*.pool_local),
+                    op
+                        == RawOp.lit_f32 =>
                         fc.pool.alloc_term(RawTermTag.val_f32, bits.as(u32), .local = self.pt.*.pool_local),
                     else => {
                         let words = [bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32)];
-                        fc.pool.intern(RawTermTag.val_f64, 0u32, words.as_slice(), .local = self.pt.*.pool_local)
+                        fc
+                            .pool
+                            .intern(
+                                RawTermTag.val_f64,
+                                0u32,
+                                words.as_slice(),
+                                .local = self.pt.*.pool_local,
+                            )
                     },
                 }
 
                 return self.literal_term(n, term);
             },
             else => {
-                let (width, signed)? = int_info(fc, shape.core) else {
+                let (width, signed)? = int_info(
+                    fc,
+                    shape.core,
+                ) else {
                     return error ElabErr.InvalidPattern;
                 }
 
@@ -2266,11 +2696,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
                 if negative or mag > u32.MAX.as(u128) {
                     let value = if negative and mag <= 0x80000000u128 {
-                        fc.pool.alloc_term(
-                            RawTermTag.val_int,
-                            0u32.wrapping_sub(mag.as(u32)),
-                            .local = self.pt.*.pool_local,
-                        )
+                        fc
+                            .pool
+                            .alloc_term(
+                                RawTermTag.val_int,
+                                0u32.wrapping_sub(mag.as(u32)),
+                                .local = self.pt.*.pool_local,
+                            )
                     } else {
                         literals.wide_integer(fc, mag, negative)
                     }
@@ -2352,7 +2784,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let row = owners[j].*;
                 continue while row.lexical_parent.is_some() or row.name != name;
                 continue while not (row.item_tag
-                    matches .struct_def or .enum_def or .union_def or .newtype_def or .typealias_def);
+                    matches .struct_def
+                    or .enum_def
+                    or .union_def
+                    or .newtype_def
+                    or .typealias_def);
                 continue while row.visibility == .private_vis and row.module != cur_mod;
                 let id? = DeclId.new(base + j.as(u32)) else { continue; }
                 return null while found.is_some();
@@ -2420,12 +2856,16 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let row = owners[j].*;
                 continue while row.lexical_parent.is_some() or row.name != member;
                 continue while not (row.item_tag
-                    matches .struct_def or .enum_def or .union_def or .newtype_def or .typealias_def);
+                    matches .struct_def
+                    or .enum_def
+                    or .union_def
+                    or .newtype_def
+                    or .typealias_def);
                 continue while not same_pkg and row.visibility != .public;
                 continue while same_pkg and row.visibility == .private_vis and row.module != cur_mod;
                 let midx = row.module.index();
-                continue while midx >= mod_names.len();
-                let mod_str? = fc.strings.get(mod_names[midx].*) else { continue; }
+                continue while midx >= mod_names.values.len();
+                let mod_str? = fc.strings.get(mod_names.values[midx].*) else { continue; }
                 continue while not module_path_matches(mod_str, prefix_str, same_pkg);
                 let id? = DeclId.new(base_id + j.as(u32)) else { continue; }
                 return null while found.is_some();
@@ -2457,7 +2897,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             if self.input.*.for_decl(d) is scope? do {
                 let row = scope.owner(d).unwrap();
                 return null while not (row.item_tag
-                    matches .struct_def or .enum_def or .union_def or .newtype_def or .typealias_def);
+                    matches .struct_def
+                    or .enum_def
+                    or .union_def
+                    or .newtype_def
+                    or .typealias_def);
                 return ty(self.signature(d)!);
             }
             let meta = fc.metadata(d)! {
@@ -2484,7 +2928,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 if self.input.*.for_decl(d) is scope? do {
                     let row = scope.owner(d).unwrap();
                     return null while not (row.item_tag
-                        matches .struct_def or .enum_def or .union_def or .newtype_def or .typealias_def);
+                        matches .struct_def
+                        or .enum_def
+                        or .union_def
+                        or .newtype_def
+                        or .typealias_def);
                     return ty(self.signature(d)!);
                 }
                 let meta = fc.metadata(d)! {
@@ -2564,9 +3012,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                             "range pattern endpoints must be compile-time constants",
                         );
                 }
-                let d? = sigs.reference(fc, self.input.*, id, name) else {
-                    return error ElabErr.UnknownName;
-                }
+                let d? = sigs
+                    .reference(fc, self.input.*, id, name) else { return error ElabErr.UnknownName; }
                 self.const_decl_endpoint(n, d, t)
             },
             .projection => {
@@ -2649,7 +3096,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             words.push(rem'bitvec[0..32].as(u32));
             rem = rem.wrapping_shr(32u32);
         }
-        let lit_term = fc.pool.intern(RawTermTag.val_bitvec, 0u32, words.as_slice(), .local = self.pt.*.pool_local);
+        let lit_term =
+            fc.pool.intern(RawTermTag.val_bitvec, 0u32, words.as_slice(), .local = self.pt.*.pool_local);
         let lit_pat = self.literal_term(n, lit_term);
         let next_pat = self.unit.*.body.then_pattern(cur_pat, slice_e, lit_pat, .span = n.span)! {
             _ => return error ElabErr.InvalidPattern,
@@ -2678,8 +3126,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             i += 1u64;
             continue while b == 95u8;
             if b == 120u8 or b == 88u8 or b == 63u8 {
-                let (p, pos) =
-                    self.flush_bit_run(n, bv_read, cur_pat, bit_pos, run_bits, run_val, total_w)!;
+                let (p, pos) = self
+                    .flush_bit_run(n, bv_read, cur_pat, bit_pos, run_bits, run_val, total_w)!;
                 cur_pat = p;
                 bit_pos = pos;
                 run_bits = 0u32;
@@ -2699,8 +3147,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 return error self.reject(.InvalidPattern, luna_base.diag_codes.E2202, msg.as_str());
             }
             if run_bits + bpd > 128u32 {
-                let (p, pos) =
-                    self.flush_bit_run(n, bv_read, cur_pat, bit_pos, run_bits, run_val, total_w)!;
+                let (p, pos) = self
+                    .flush_bit_run(n, bv_read, cur_pat, bit_pos, run_bits, run_val, total_w)!;
                 cur_pat = p;
                 bit_pos = pos;
                 run_bits = 0u32;
@@ -2712,7 +3160,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         self.flush_bit_run(n, bv_read, cur_pat, bit_pos, run_bits, run_val, total_w)
     }
 
-    fn bitvec_pattern(*self, n: HirNode, subject: TypeRef, domains: *PatternDomains) -> !ElabErr PatId {
+    fn bitvec_pattern(*self, n: HirNode, subject: TypeRef, domains: *PatternDomains) -> !ElabErr PatId
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         let shape = self.value_operand(subject).ok_or(ElabErr.InvalidType)!;
         if fc.pool.tag_of(shape.core) != RawTermTag.primitive_bitvec {
             let got = self.printer().format(subject);
@@ -2921,7 +3375,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         out
     }
 
-    fn list_pattern(*self, n: HirNode, subject: TypeRef, domains: *PatternDomains) -> !ElabErr PatId {
+    fn list_pattern(*self, n: HirNode, subject: TypeRef, domains: *PatternDomains) -> !ElabErr PatId
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         var elems = Vec<HirNodeId>.new();
         var has_rest = false;
         var rest_pat: ?HirNodeId = null;
@@ -3197,14 +3657,23 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             _ => return error ElabErr.InvalidPattern,
         }
 
-        let range_end_decl = ingest.builtin_record(fc, self.input.*, "RangeEnd").ok_or(ElabErr.InvalidPattern)!;
-        let bound_ty = if self.phase() == .comptime_phase {
-            self.pattern_assoc_type(shape, call.record.trait_decl, "BoundComptime", "Bound")!
-        } else {
-            self.pattern_assoc_type(shape, call.record.trait_decl, "Bound", null)!
-        }.unwrap_or(shape);
+        let range_end_decl =
+            ingest.builtin_record(fc, self.input.*, "RangeEnd").ok_or(ElabErr.InvalidPattern)!;
+        let bound_ty =
+            if self.phase() == .comptime_phase {
+                self.pattern_assoc_type(shape, call.record.trait_decl, "BoundComptime", "Bound")!
+            } else {
+                self.pattern_assoc_type(shape, call.record.trait_decl, "Bound", null)!
+            }.unwrap_or(shape);
         let range_end_core =
-            fc.pool.application(RawTermTag.nominal, range_end_decl, [bound_ty.core].as_slice(), .local = self.pt.*.pool_local);
+            fc
+                .pool
+                .application(
+                    RawTermTag.nominal,
+                    range_end_decl,
+                    [bound_ty.core].as_slice(),
+                    .local = self.pt.*.pool_local,
+                );
         let range_end_ty = TypeRef.with_env(range_end_core, shape.env);
 
         -- `RangeEnd` variants: 0 = unbounded, 1 = inclusive(T), 2 = exclusive(T)
@@ -3249,7 +3718,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             or (closed and not upper);
 
         let borrowed = self.pointee(t);
-        return error self.pointer_at_comptime() while borrowed.is_some() and self.phase() == .comptime_phase;
+        return error self
+            .pointer_at_comptime() while borrowed.is_some() and self.phase() == .comptime_phase;
         let raw_shape = self.value_operand(borrowed.unwrap_or(t)).ok_or(ElabErr.InvalidType)!;
         let shape = self.proven_concrete_type(raw_shape).unwrap_or(raw_shape);
         let is_primitive = borrowed.is_none() and (operators.operation(fc, "<=", shape.core) matches _!);
@@ -3307,10 +3777,17 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         false
     }
 
-    fn concat_pattern(*self, n: HirNode, subject: TypeRef, domains: *PatternDomains) -> !ElabErr PatId {
+    fn concat_pattern(*self, n: HirNode, subject: TypeRef, domains: *PatternDomains) -> !ElabErr PatId
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         return error ElabErr.InvalidPattern while n.children.len() != 2u32;
         let borrowed = self.pointee(subject);
-        return error self.pointer_at_comptime() while borrowed.is_some() and self.phase() == .comptime_phase;
+        return error self
+            .pointer_at_comptime() while borrowed.is_some() and self.phase() == .comptime_phase;
         let raw_shape = self.value_operand(borrowed.unwrap_or(subject)).ok_or(ElabErr.InvalidType)!;
         let shape = self.proven_concrete_type(raw_shape).unwrap_or(raw_shape);
         let plans = self.delivery(shape)!;
@@ -3341,10 +3818,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             .rejected(.missing_phase { impl_decl: decl, expected: phase }) =>
                 return error self.missing_phase(decl, phase),
             _ => {
-                let msg = std.fmt.format(
-                    "type `{}` does not implement `ConcatPatternView` for `++` pattern",
-                    self.printer().format(subject).as_str(),
-                );
+                let msg =
+                    std
+                        .fmt
+                        .format(
+                            "type `{}` does not implement `ConcatPatternView` for `++` pattern",
+                            self.printer().format(subject).as_str(),
+                        );
                 return error self.reject(.InvalidPattern, luna_base.diag_codes.E2202, msg.as_str());
             },
         }
@@ -3361,22 +3841,32 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             part_node = rhs;
             rest_node = lhs;
         } else {
-            return error self.reject(
-                .InvalidPattern,
-                luna_base.diag_codes.E2202,
-                "concat pattern (`++`) requires a concrete prefix or suffix value expression",
-            );
+            return error self
+                .reject(
+                    .InvalidPattern,
+                    luna_base.diag_codes.E2202,
+                    "concat pattern (`++`) requires a concrete prefix or suffix value expression",
+                );
         }
 
-        let part_ty = if self.phase() == .comptime_phase {
-            self.pattern_assoc_type(shape, call.record.trait_decl, "PartComptime", "Part")!
-        } else {
-            self.pattern_assoc_type(shape, call.record.trait_decl, "Part", null)!
-        }.ok_or(ElabErr.InvalidType)!;
+        let part_ty =
+            if self.phase() == .comptime_phase {
+                self.pattern_assoc_type(shape, call.record.trait_decl, "PartComptime", "Part")!
+            } else {
+                self.pattern_assoc_type(shape, call.record.trait_decl, "Part", null)!
+            }.ok_or(ElabErr.InvalidType)!;
         let part_e = self.range_endpoint(part_node, part_ty)!;
 
-        let rt_name = if is_prefix { "concat_pattern_view_strip_prefix" } else { "concat_pattern_view_strip_suffix" }
-        let ct_name = if is_prefix { "concat_pattern_view_strip_prefix_comptime" } else { "concat_pattern_view_strip_suffix_comptime" }
+        let rt_name = if is_prefix {
+            "concat_pattern_view_strip_prefix"
+        } else {
+            "concat_pattern_view_strip_suffix"
+        }
+        let ct_name = if is_prefix {
+            "concat_pattern_view_strip_prefix_comptime"
+        } else {
+            "concat_pattern_view_strip_suffix_comptime"
+        }
         let strip_m = self.list_protocol_member(n, call, rt_name, ct_name)!;
 
         let (base_pat, scrut_read) = self.observed_input(n, subject)!;
@@ -3392,7 +3882,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
         let rest_pat = self.pattern(rest_node, eff_rest_ty, domains)!;
         let opt_present =
-            self.unit.*.body.push_pattern(RawPatOp.optional_present, rest_pat.raw_u32().as(u64), .span = n.span);
+            self
+                .unit
+                .*
+                .body
+                .push_pattern(RawPatOp.optional_present, rest_pat.raw_u32().as(u64), .span = n.span);
         self.unit.*.body.then_pattern(base_pat, strip_e, opt_present, .span = n.span)! {
             _ => return error ElabErr.InvalidPattern,
         }
@@ -3438,7 +3932,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         subject: TypeRef,
         domains: *PatternDomains,
         .selected: ?expr_errors.ErrorCase = null,
-    ) -> !ElabErr PatId {
+    ) -> !ElabErr PatId
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         self.unit.*.budgets.spend(1u64)!;
         self.site.* = id;
         let n = self.node(id);
@@ -3565,10 +4065,17 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             },
             .symbol if subject.core == TermId.ty_symbol => {
                 let name = n.name.ok_or(ElabErr.InvalidPattern)!;
-                self.literal_term(
-                    n,
-                    fc.pool.alloc_term(RawTermTag.val_symbol, name.raw_u32(), .local = self.pt.*.pool_local),
-                )
+                self
+                    .literal_term(
+                        n,
+                        fc
+                            .pool
+                            .alloc_term(
+                                RawTermTag.val_symbol,
+                                name.raw_u32(),
+                                .local = self.pt.*.pool_local,
+                            ),
+                    )
             },
 
             .symbol or .app_tuple => self.variant_pattern(id, n, kind, subject, domains)!,
@@ -3810,13 +4317,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             }
         }
 
-        let domain_ev = luna_body_ir.try_extract_domain_evidence(
-            self.unit.*.body.body,
-            fc.pool,
-            t.core,
-            .pointer_bits = fc.target.pointer_bits.*.as(u32),
-            .literal_types = literal_types,
-        )! {
+        let domain_ev = luna_body_ir
+            .try_extract_domain_evidence(
+                self.unit.*.body.body,
+                fc.pool,
+                t.core,
+                .pointer_bits = fc.target.pointer_bits.*.as(u32),
+                .literal_types = literal_types,
+            )! {
             _ => return error ElabErr.InvalidPattern,
         }
         let idx = self
@@ -3838,7 +4346,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if not n.children.is_empty() {
             self.site.* = self.child(n, 0usize)!;
         }
-        return error self.incomplete(t, owned_arms.as_slice(), errors.as_slice()) while not plan.is_exhaustive;
+        return error self
+            .incomplete(t, owned_arms.as_slice(), errors.as_slice()) while not plan.is_exhaustive;
 
         if warn {
             var warned_sources = Vec<usize>.new();
@@ -3846,12 +4355,20 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let arm = self.unit.*.body.body.arms_slice()[plan.arms.start_usize() + i].*;
 
                 if not arm.reachable {
-                    let src_idx = if i < owned_arm_sources.len() { owned_arm_sources.as_slice()[i].* } else { i + 1usize }
+                    let src_idx = if i < owned_arm_sources.len() {
+                        owned_arm_sources.as_slice()[i].*
+                    } else {
+                        i + 1usize
+                    }
                     if not owned_arm_sources.is_empty() {
                         continue while warned_sources.contains(src_idx);
                         var any_reachable = false;
                         for k in 0usize..plan.arms.len_usize() {
-                            let k_src = if k < owned_arm_sources.len() { owned_arm_sources.as_slice()[k].* } else { k + 1usize }
+                            let k_src = if k < owned_arm_sources.len() {
+                                owned_arm_sources.as_slice()[k].*
+                            } else {
+                                k + 1usize
+                            }
                             continue while k_src != src_idx;
                             if self.unit.*.body.body.arms_slice()[plan.arms.start_usize() + k].reachable.* {
                                 any_reachable = true;
@@ -3879,7 +4396,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         let covered = self.pattern_key(arm.pattern);
                         let previous = self.pattern_key(prior.pattern);
                         continue while covered.is_some() and previous.is_some() and covered != previous;
-                        let prior_src = if j < owned_arm_sources.len() { owned_arm_sources.as_slice()[j].* } else { j + 1usize }
+                        let prior_src = if j < owned_arm_sources.len() {
+                            owned_arm_sources.as_slice()[j].*
+                        } else {
+                            j + 1usize
+                        }
                         continue while prior_src == src_idx or labeled_sources.contains(prior_src);
                         labeled_sources.push(prior_src);
                         diagnostics
@@ -3947,7 +4468,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         label: TermId,
         domains: *PatternDomains,
         observing: bool,
-    ) -> !ElabErr PatId {
+    ) -> !ElabErr PatId
+    where
+        requires separated(
+            domains,
+            union_view(self.unit.*.scheduler.state_view(), self.input.*.meta_session'reach),
+        ),
+    {
         let payload = self.component(catch_all.row, label);
         let previous = self.observing_pattern.*;
         self.observing_pattern.* = observing;
@@ -4122,24 +4649,24 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let e_issues = self.issues.len();
                 let e_unreachable = self.unreachable.len();
                 let attempt = self.check(else_id, a);
-                u.ptc.rollback(e_ptc);
+                self.unit.*.ptc.rollback(e_ptc);
                 if attempt is checked! do {
-                    u.scheduler.commit(e_sched);
+                    self.unit.*.scheduler.commit(e_sched);
                     checked
                 } else if attempt matches error ElabErr.TypeMismatch {
-                    u.scheduler.rollback(e_sched);
-                    u.staged.rollback(e_staged);
-                    u.slots.truncate(e_slots);
-                    u.uninitialized.truncate(e_uninit);
-                    u.inf.rollback(e_inf);
-                    u.overlay.rollback(e_ov);
-                    u.body.rollback(e_body);
+                    self.unit.*.scheduler.rollback(e_sched);
+                    self.unit.*.staged.rollback(e_staged);
+                    self.unit.*.slots.truncate(e_slots);
+                    self.unit.*.uninitialized.truncate(e_uninit);
+                    self.unit.*.inf.rollback(e_inf);
+                    self.unit.*.overlay.rollback(e_ov);
+                    self.unit.*.body.rollback(e_body);
                     self.issues.truncate(e_issues);
                     self.unreachable.truncate(e_unreachable);
-                    let retry_ptc = u.ptc.checkpoint();
-                    let r_sched = u.scheduler.checkpoint();
+                    let retry_ptc = self.unit.*.ptc.checkpoint();
+                    let r_sched = self.unit.*.scheduler.checkpoint();
                     let retry = self.check(else_id, null);
-                    u.ptc.rollback(retry_ptc);
+                    self.unit.*.ptc.rollback(retry_ptc);
                     if retry is widened! do {
                         let b_op =
                             self
@@ -4149,34 +4676,34 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                             fc.pool.tag_of(b_op.core) == RawTermTag.optional
                                 and self.operand_type(b_op) == a_op
                         {
-                            u.scheduler.commit(r_sched);
+                            self.unit.*.scheduler.commit(r_sched);
                             widened
                         } else {
-                            u.scheduler.rollback(r_sched);
-                            u.staged.rollback(e_staged);
-                            u.slots.truncate(e_slots);
-                            u.uninitialized.truncate(e_uninit);
-                            u.inf.rollback(e_inf);
-                            u.overlay.rollback(e_ov);
-                            u.body.rollback(e_body);
+                            self.unit.*.scheduler.rollback(r_sched);
+                            self.unit.*.staged.rollback(e_staged);
+                            self.unit.*.slots.truncate(e_slots);
+                            self.unit.*.uninitialized.truncate(e_uninit);
+                            self.unit.*.inf.rollback(e_inf);
+                            self.unit.*.overlay.rollback(e_ov);
+                            self.unit.*.body.rollback(e_body);
                             self.issues.truncate(e_issues);
                             self.unreachable.truncate(e_unreachable);
                             self.check(else_id, a)!
                         }
                     } else {
-                        u.scheduler.rollback(r_sched);
-                        u.staged.rollback(e_staged);
-                        u.slots.truncate(e_slots);
-                        u.uninitialized.truncate(e_uninit);
-                        u.inf.rollback(e_inf);
-                        u.overlay.rollback(e_ov);
-                        u.body.rollback(e_body);
+                        self.unit.*.scheduler.rollback(r_sched);
+                        self.unit.*.staged.rollback(e_staged);
+                        self.unit.*.slots.truncate(e_slots);
+                        self.unit.*.uninitialized.truncate(e_uninit);
+                        self.unit.*.inf.rollback(e_inf);
+                        self.unit.*.overlay.rollback(e_ov);
+                        self.unit.*.body.rollback(e_body);
                         self.issues.truncate(e_issues);
                         self.unreachable.truncate(e_unreachable);
                         self.check(else_id, a)!
                     }
                 } else {
-                    u.scheduler.rollback(e_sched);
+                    self.unit.*.scheduler.rollback(e_sched);
                     attempt!
                 }
             } else {
@@ -4235,8 +4762,15 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
     -- Pattern selection observes a delivered value. Route any
     -- computation once, before evaluating a candidate or its guard.
-    fn pattern_if(*self, n: HirNode, want: ?TypeRef, .exit: ?LocalIdx = null) -> !ElabErr ExprId {
-        let value = self.check(self.child(n, 0usize)!, null, .deliver_value = true)!;
+    fn pattern_if(
+        *self,
+        n: HirNode,
+        want: ?TypeRef,
+        .exit: ?LocalIdx = null,
+        .stage_selector: bool = false,
+    ) -> !ElabErr ExprId {
+        let value =
+            self.check_selector(self.child(n, 0usize)!, null, stage_selector, .deliver_value = true)!;
         let pat_id = self.child(n, 1usize)!;
         let yes_id = self.child(n, 2usize)!;
         if self.multi_error_catch_all(pat_id, self.value_type(value)) is catch_all? do {
@@ -4357,15 +4891,15 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var domains = PatternDomains {}
         var p = self.pattern(pat_id, self.value_type(value), domains.ref)! {
             err => {
-                u.scheduler.rollback(before_yes_sched);
-                u.ptc.rollback(before_yes_ptc);
+                self.unit.*.scheduler.rollback(before_yes_sched);
+                self.unit.*.ptc.rollback(before_yes_ptc);
                 return error err;
             },
         }
         var yes = self.check(yes_id, null)! {
             err => {
-                u.scheduler.rollback(before_yes_sched);
-                u.ptc.rollback(before_yes_ptc);
+                self.unit.*.scheduler.rollback(before_yes_sched);
+                self.unit.*.ptc.rollback(before_yes_ptc);
                 return error err;
             },
         }
@@ -4375,22 +4909,22 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var no = if a_op.core == TermId.ty_integer or a_op.core == TermId.ty_float {
             let probe_no = self.check(else_id, null)! {
                 err => {
-                    u.scheduler.rollback(before_yes_sched);
-                    u.ptc.rollback(before_yes_ptc);
+                    self.unit.*.scheduler.rollback(before_yes_sched);
+                    self.unit.*.ptc.rollback(before_yes_ptc);
                     return error err;
                 },
             }
             let b = self.value_type(probe_no);
             let b_op = self.value_operand(b).unwrap_or(b);
             if b_op.core != TermId.ty_noreturn and b_op != a_op {
-                u.scheduler.rollback(before_yes_sched);
-                u.ptc.rollback(before_yes_ptc);
-                u.staged.rollback(before_yes_staged);
-                u.slots.truncate(mark);
-                u.uninitialized.truncate(before_yes_uninit);
-                u.inf.rollback(before_yes_inf);
-                u.overlay.rollback(before_yes_ov);
-                u.body.rollback(before_yes_body);
+                self.unit.*.scheduler.rollback(before_yes_sched);
+                self.unit.*.ptc.rollback(before_yes_ptc);
+                self.unit.*.staged.rollback(before_yes_staged);
+                self.unit.*.slots.truncate(mark);
+                self.unit.*.uninitialized.truncate(before_yes_uninit);
+                self.unit.*.inf.rollback(before_yes_inf);
+                self.unit.*.overlay.rollback(before_yes_ov);
+                self.unit.*.body.rollback(before_yes_body);
                 self.issues.truncate(before_yes_issues);
                 self.unreachable.truncate(before_yes_unreachable);
                 domains = PatternDomains {}
@@ -4399,43 +4933,43 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 self.unit.*.slots.truncate(mark);
                 self.check(else_id, b)!
             } else {
-                u.scheduler.commit(before_yes_sched);
-                u.ptc.rollback(before_yes_ptc);
+                self.unit.*.scheduler.commit(before_yes_sched);
+                self.unit.*.ptc.rollback(before_yes_ptc);
                 probe_no
             }
         } else {
-            u.scheduler.commit(before_yes_sched);
-            u.ptc.rollback(before_yes_ptc);
+            self.unit.*.scheduler.commit(before_yes_sched);
+            self.unit.*.ptc.rollback(before_yes_ptc);
             if a_op.core != TermId.ty_noreturn and fc.pool.tag_of(a_op.core) != RawTermTag.optional {
-                let e_inf = u.inf.checkpoint();
-                let e_ptc = u.ptc.checkpoint();
-                let e_ov = u.overlay.checkpoint();
-                let e_body = u.body.checkpoint();
-                let e_staged = u.staged.checkpoint();
-                let e_sched = u.scheduler.checkpoint();
-                let e_slots = u.slots.len();
-                let e_uninit = u.uninitialized.len();
+                let e_inf = self.unit.*.inf.checkpoint();
+                let e_ptc = self.unit.*.ptc.checkpoint();
+                let e_ov = self.unit.*.overlay.checkpoint();
+                let e_body = self.unit.*.body.checkpoint();
+                let e_staged = self.unit.*.staged.checkpoint();
+                let e_sched = self.unit.*.scheduler.checkpoint();
+                let e_slots = self.unit.*.slots.len();
+                let e_uninit = self.unit.*.uninitialized.len();
                 let e_issues = self.issues.len();
                 let e_unreachable = self.unreachable.len();
                 let attempt = self.check(else_id, a);
-                u.ptc.rollback(e_ptc);
+                self.unit.*.ptc.rollback(e_ptc);
                 if attempt is checked! do {
-                    u.scheduler.commit(e_sched);
+                    self.unit.*.scheduler.commit(e_sched);
                     checked
                 } else if attempt matches error ElabErr.TypeMismatch {
-                    u.scheduler.rollback(e_sched);
-                    u.staged.rollback(e_staged);
-                    u.slots.truncate(e_slots);
-                    u.uninitialized.truncate(e_uninit);
-                    u.inf.rollback(e_inf);
-                    u.overlay.rollback(e_ov);
-                    u.body.rollback(e_body);
+                    self.unit.*.scheduler.rollback(e_sched);
+                    self.unit.*.staged.rollback(e_staged);
+                    self.unit.*.slots.truncate(e_slots);
+                    self.unit.*.uninitialized.truncate(e_uninit);
+                    self.unit.*.inf.rollback(e_inf);
+                    self.unit.*.overlay.rollback(e_ov);
+                    self.unit.*.body.rollback(e_body);
                     self.issues.truncate(e_issues);
                     self.unreachable.truncate(e_unreachable);
-                    let retry_ptc = u.ptc.checkpoint();
-                    let r_sched = u.scheduler.checkpoint();
+                    let retry_ptc = self.unit.*.ptc.checkpoint();
+                    let r_sched = self.unit.*.scheduler.checkpoint();
                     let retry = self.check(else_id, null);
-                    u.ptc.rollback(retry_ptc);
+                    self.unit.*.ptc.rollback(retry_ptc);
                     if retry is widened! do {
                         let b_op =
                             self
@@ -4445,34 +4979,34 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                             fc.pool.tag_of(b_op.core) == RawTermTag.optional
                                 and self.operand_type(b_op) == a_op
                         {
-                            u.scheduler.commit(r_sched);
+                            self.unit.*.scheduler.commit(r_sched);
                             widened
                         } else {
-                            u.scheduler.rollback(r_sched);
-                            u.staged.rollback(e_staged);
-                            u.slots.truncate(e_slots);
-                            u.uninitialized.truncate(e_uninit);
-                            u.inf.rollback(e_inf);
-                            u.overlay.rollback(e_ov);
-                            u.body.rollback(e_body);
+                            self.unit.*.scheduler.rollback(r_sched);
+                            self.unit.*.staged.rollback(e_staged);
+                            self.unit.*.slots.truncate(e_slots);
+                            self.unit.*.uninitialized.truncate(e_uninit);
+                            self.unit.*.inf.rollback(e_inf);
+                            self.unit.*.overlay.rollback(e_ov);
+                            self.unit.*.body.rollback(e_body);
                             self.issues.truncate(e_issues);
                             self.unreachable.truncate(e_unreachable);
                             self.check(else_id, a)!
                         }
                     } else {
-                        u.scheduler.rollback(r_sched);
-                        u.staged.rollback(e_staged);
-                        u.slots.truncate(e_slots);
-                        u.uninitialized.truncate(e_uninit);
-                        u.inf.rollback(e_inf);
-                        u.overlay.rollback(e_ov);
-                        u.body.rollback(e_body);
+                        self.unit.*.scheduler.rollback(r_sched);
+                        self.unit.*.staged.rollback(e_staged);
+                        self.unit.*.slots.truncate(e_slots);
+                        self.unit.*.uninitialized.truncate(e_uninit);
+                        self.unit.*.inf.rollback(e_inf);
+                        self.unit.*.overlay.rollback(e_ov);
+                        self.unit.*.body.rollback(e_body);
                         self.issues.truncate(e_issues);
                         self.unreachable.truncate(e_unreachable);
                         self.check(else_id, a)!
                     }
                 } else {
-                    u.scheduler.rollback(e_sched);
+                    self.unit.*.scheduler.rollback(e_sched);
                     attempt!
                 }
             } else {
@@ -4580,7 +5114,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         ty(fc.pool.error_result(values[0usize].*, errors.as_slice()))
     }
 
-    fn match_node(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
+    fn match_node(
+        *self,
+        n: HirNode,
+        tag: HirExprTag,
+        want: ?TypeRef,
+        .stage_selector: bool = false,
+    ) -> !ElabErr ExprId {
         let source = self.child(n, 0usize)!;
 
         -- A specification producing a memory view observes a place. Its
@@ -4593,7 +5133,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let value = if observing {
             self.check_place(source)!
         } else {
-            self.check(source, null, .deliver_value = true)!
+            self.check_selector(source, null, stage_selector, .deliver_value = true)!
         }
         let mark = self.observed_slots.len();
         let result = self.match_arms(n, tag, want, value, observing);
@@ -4769,7 +5309,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         continue;
                     }
                     var body = if effect_bound {
-                        infra_contracts.effect_word(self, value_id, 0u32)!
+                        self.effect_word(value_id, 0u32)!
                     } else {
                         self.check(value_id, result)!
                     }
@@ -4856,7 +5396,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 continue;
             }
             let arm_body = if effect_bound {
-                infra_contracts.effect_word(self, value_id, 0u32)
+                self.effect_word(value_id, 0u32)
             } else {
                 self.check(value_id, result)
             }
@@ -5175,24 +5715,22 @@ test observing_a_match_for_a_view_does_not_grant_payload_ownership {
 test borrowed_native_sums_expose_payload_pointers_without_moving_values {
     var code = 0u16;
     let definitions = "enum ReadErr { Missing, } struct Payload { value:u32, } ";
-    let borrow =
-        [
-            "fn ok(p:*(!ReadErr Payload)) -> &p ?*Payload { p match { v! => v, error _ => null, } }",
-            "fn err(p:*(!ReadErr Payload)) -> &p ?*ReadErr { p match { _! => null, error e => e, } }",
-            "fn some(p:*?Payload) -> &p ?*Payload { p match { v? => v, null => null, } }",
-        ];
+    let borrow = [
+        "fn ok(p:*(!ReadErr Payload)) -> &p ?*Payload { p match { v! => v, error _ => null, } }",
+        "fn err(p:*(!ReadErr Payload)) -> &p ?*ReadErr { p match { _! => null, error e => e, } }",
+        "fn some(p:*?Payload) -> &p ?*Payload { p match { v? => v, null => null, } }",
+    ];
     for i in 0usize..borrow.as_slice().len() {
         let text = std.fmt.format("{}{}", definitions, borrow[i].*);
         let body = expr_tests.program(text.as_str(), code.ref).unwrap();
         std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
         std.panic.assert(not expr_tests.contains(body.ref, RawOp.read_ptr));
     }
-    let take =
-        [
-            "fn take(p:*(!ReadErr Payload)) -> Payload { "
-            "p match { v! => v.*, error _ => Payload { value:0u32 }, } }",
-            "fn take(p:*?Payload) -> Payload { p match { v? => v.*, null => Payload { value:0u32 }, } }",
-        ];
+    let take = [
+        "fn take(p:*(!ReadErr Payload)) -> Payload { "
+        "p match { v! => v.*, error _ => Payload { value:0u32 }, } }",
+        "fn take(p:*?Payload) -> Payload { p match { v? => v.*, null => Payload { value:0u32 }, } }",
+    ];
     for i in 0usize..take.as_slice().len() {
         let text = std.fmt.format("{}{}", definitions, take[i].*);
         std.panic.assert(expr_tests.program(text.as_str(), code.ref) matches error _);
@@ -6073,17 +6611,16 @@ test variant_pattern_view_payload_tuple_struct_and_let_else {
 test pattern_if_joins_unannotated_optional_and_null_branches {
     var code = 0u16;
     let defs = "struct Meta { abi: ?u32, val: u32 } ";
-    let cases =
-        [
-            -- Already-optional `do` branch joined with `{ null }`
-            "fn run(existing: ?Meta) -> ?u32 { let abi = if existing is m? do { m.abi } else { null } abi }",
-            -- Plain non-optional `do` branch lifted to `?T` when joined with `{ null }`
-            "fn run(existing: ?Meta) -> ?u32 { let v = if existing is m? do { m.val } else { null } v }",
-            -- Reversed `{ null }` in `do` branch joined with plain `else` branch
-            "fn run(existing: ?Meta) -> ?u32 { let v = if existing is _? do { null } else { 7u32 } v }",
-            -- Unannotated `do` branch supplies context to untyped literal in `else`
-            "fn run(existing: ?Meta) -> u32 { let v = if existing is m? do { m.val } else { 0 } v }",
-        ];
+    let cases = [
+        -- Already-optional `do` branch joined with `{ null }`
+        "fn run(existing: ?Meta) -> ?u32 { let abi = if existing is m? do { m.abi } else { null } abi }",
+        -- Plain non-optional `do` branch lifted to `?T` when joined with `{ null }`
+        "fn run(existing: ?Meta) -> ?u32 { let v = if existing is m? do { m.val } else { null } v }",
+        -- Reversed `{ null }` in `do` branch joined with plain `else` branch
+        "fn run(existing: ?Meta) -> ?u32 { let v = if existing is _? do { null } else { 7u32 } v }",
+        -- Unannotated `do` branch supplies context to untyped literal in `else`
+        "fn run(existing: ?Meta) -> u32 { let v = if existing is m? do { m.val } else { 0 } v }",
+    ];
     for i in 0usize..cases.len() {
         let src = std.fmt.format("{}{}", defs, cases[i].*);
         let _ = expr_tests.program(src.as_str(), code.ref)! {
@@ -6223,14 +6760,12 @@ test multi_error_match_with_variant_arms_and_catch_all_maps_source_indices {
 
 test integer_range_and_bitvec_exhaustiveness_proves_complete_and_rejects_gaps {
     var code = 0u16;
-    let complete_u8 =
-        "fn run(x: u8) -> u32 { x match { 0u8..=127u8 => 1u32, 128u8..=255u8 => 2u32, } }";
+    let complete_u8 = "fn run(x: u8) -> u32 { x match { 0u8..=127u8 => 1u32, 128u8..=255u8 => 2u32, } }";
     let _ = expr_tests.program(complete_u8, code.ref)! {
         err => std.panic.panic("complete u8 range match rejected {} {}", code, err'tag_name),
     }
 
-    let complete_i8 =
-        "fn run(x: i8) -> u32 { x match { -128i8..=-1i8 => 1u32, 0i8..=127i8 => 2u32, } }";
+    let complete_i8 = "fn run(x: i8) -> u32 { x match { -128i8..=-1i8 => 1u32, 0i8..=127i8 => 2u32, } }";
     let _ = expr_tests.program(complete_i8, code.ref)! {
         err => std.panic.panic("complete i8 range match rejected {} {}", code, err'tag_name),
     }
@@ -6252,9 +6787,12 @@ test integer_range_and_bitvec_exhaustiveness_proves_complete_and_rejects_gaps {
     let gap_bv =
         "pub typealias BitVec<n: Integer> = .BitVec'builtin<n>; "
         "fn run(b: BitVec<2>) -> u32 { b match { 0b00 => 0u32, 0b1x => 2u32, } }";
-    std.panic.assert(
-        expr_tests.program(gap_bv, code.ref, .builtin_protocols = true) matches error ElabErr.NotExhaustive,
-    );
+    std
+        .panic
+        .assert(
+            expr_tests.program(gap_bv, code.ref, .builtin_protocols = true)
+                matches error ElabErr.NotExhaustive,
+        );
     std.panic.assert_eq(code, luna_base.diag_codes.E2301.number);
 }
 
@@ -6272,9 +6810,12 @@ test pattern_columns_follow_instantiated_width_and_projection {
         "typealias Flag = .u1'builtin; struct Flags where T { a: T, b: T, } "
         "fn run(x: Flags<Flag>) -> u8 { x match { "
         "Flags { a: 0u1, .. } => 1u8, Flags { b: 1u1, .. } => 2u8, } }";
-    std.panic.assert(
-        expr_tests.program(gap, code.ref, .builtin_protocols = true) matches error ElabErr.NotExhaustive,
-    );
+    std
+        .panic
+        .assert(
+            expr_tests.program(gap, code.ref, .builtin_protocols = true)
+                matches error ElabErr.NotExhaustive,
+        );
     std.panic.assert_eq(code, luna_base.diag_codes.E2301.number);
 
     code = 0u16;
@@ -6313,80 +6854,97 @@ test struct_map_range_concat_pattern_views_elaborate_and_reject_noreturn_fields 
         "fn concat_pattern_view_strip_suffix(*self, part: Part) -> ?Rest; } ";
 
     var code = 0u16;
-    let struct_view_ok = std.fmt.format(
-        "{}struct Virtual {{ raw: u32, }} "
-        "pure comptime fn vfield(s: Symbol) -> Type {{ s match {{ .x => u32, _ => NoReturn, }} }} "
-        "impl StructPatternView for Virtual {{ "
-        "assoc FieldType: pure comptime fn(Symbol) -> Type = vfield; "
-        "fn struct_pattern_view_get(*self, comptime field: Symbol) -> FieldType(field) {{ "
-        "inline if field == .x {{ self.raw.* }} else {{ while true {{}} }} }} }} "
-        "fn run(v: Virtual) -> u32 {{ v match {{ {{ x }} => x, }} }}",
-        protos,
-    );
+    let struct_view_ok =
+        std
+            .fmt
+            .format(
+                "{}struct Virtual {{ raw: u32, }} "
+                "pure comptime fn vfield(s: Symbol) -> Type {{ s match {{ .x => u32, _ => NoReturn, }} }} "
+                "impl StructPatternView for Virtual {{ "
+                "assoc FieldType: pure comptime fn(Symbol) -> Type = vfield; "
+                "fn struct_pattern_view_get(*self, comptime field: Symbol) -> FieldType(field) {{ "
+                "inline if field == .x {{ self.raw.* }} else {{ while true {{}} }} }} }} "
+                "fn run(v: Virtual) -> u32 {{ v match {{ {{ x }} => x, }} }}",
+                protos,
+            );
     let sv_body = expr_tests.program(struct_view_ok.as_str(), code.ref, .builtin_protocols = true)! {
         err => std.panic.panic("StructPatternView failed {} {}", code, err'tag_name),
     }
     std.panic.assert(expr_tests.contains(sv_body.ref, RawOp.call_trait_witness));
 
     code = 0u16;
-    let struct_view_bad = std.fmt.format(
-        "{}struct Virtual {{ raw: u32, }} "
-        "pure comptime fn vfield(s: Symbol) -> Type {{ s match {{ .x => u32, _ => NoReturn, }} }} "
-        "impl StructPatternView for Virtual {{ "
-        "assoc FieldType: pure comptime fn(Symbol) -> Type = vfield; "
-        "fn struct_pattern_view_get(*self, comptime field: Symbol) -> FieldType(field) {{ "
-        "inline if field == .x {{ self.raw.* }} else {{ while true {{}} }} }} }} "
-        "fn run(v: Virtual) -> u32 {{ v match {{ {{ missing }} => 0u32, }} }}",
-        protos,
-    );
-    std.panic.assert(
-        expr_tests.program(struct_view_bad.as_str(), code.ref, .builtin_protocols = true)
-            matches error ElabErr.InvalidPattern,
-    );
+    let struct_view_bad =
+        std
+            .fmt
+            .format(
+                "{}struct Virtual {{ raw: u32, }} "
+                "pure comptime fn vfield(s: Symbol) -> Type {{ s match {{ .x => u32, _ => NoReturn, }} }} "
+                "impl StructPatternView for Virtual {{ "
+                "assoc FieldType: pure comptime fn(Symbol) -> Type = vfield; "
+                "fn struct_pattern_view_get(*self, comptime field: Symbol) -> FieldType(field) {{ "
+                "inline if field == .x {{ self.raw.* }} else {{ while true {{}} }} }} }} "
+                "fn run(v: Virtual) -> u32 {{ v match {{ {{ missing }} => 0u32, }} }}",
+                protos,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(struct_view_bad.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.InvalidPattern,
+        );
     std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
 
     code = 0u16;
-    let map_view_ok = std.fmt.format(
-        "{}struct Bag {{ raw: u32, }} "
-        "pure comptime fn mfield(s: Symbol) -> Type {{ s match {{ .k => u32, _ => NoReturn, }} }} "
-        "impl MapPatternView for Bag {{ "
-        "assoc FieldType: pure comptime fn(Symbol) -> Type = mfield; "
-        "fn map_pattern_view_get(*self, comptime property: Symbol) -> ?FieldType(property) {{ "
-        "inline if property == .k {{ self.raw.* }} else {{ null }} }} }} "
-        "fn run(b: Bag) -> u32 {{ b match {{ {{ k }} => k, _ => 0u32, }} }}",
-        protos,
-    );
+    let map_view_ok =
+        std
+            .fmt
+            .format(
+                "{}struct Bag {{ raw: u32, }} "
+                "pure comptime fn mfield(s: Symbol) -> Type {{ s match {{ .k => u32, _ => NoReturn, }} }} "
+                "impl MapPatternView for Bag {{ "
+                "assoc FieldType: pure comptime fn(Symbol) -> Type = mfield; "
+                "fn map_pattern_view_get(*self, comptime property: Symbol) -> ?FieldType(property) {{ "
+                "inline if property == .k {{ self.raw.* }} else {{ null }} }} }} "
+                "fn run(b: Bag) -> u32 {{ b match {{ {{ k }} => k, _ => 0u32, }} }}",
+                protos,
+            );
     let mv_body = expr_tests.program(map_view_ok.as_str(), code.ref, .builtin_protocols = true)! {
         err => std.panic.panic("MapPatternView failed {} {}", code, err'tag_name),
     }
     std.panic.assert(expr_tests.contains(mv_body.ref, RawOp.call_trait_witness));
 
     code = 0u16;
-    let range_view_ok = std.fmt.format(
-        "{}struct Meter {{ val: u32, }} "
-        "impl RangePatternView for Meter {{ "
-        "assoc Bound: Type = u32; "
-        "fn range_pattern_view_contains(*self, start: RangeEnd<u32>, end: RangeEnd<u32>) -> bool {{ "
-        "let _ = start; let _ = end; self.val.* > 0u32 }} }} "
-        "fn run(m: Meter) -> u32 {{ m match {{ 1u32..=10u32 => 1u32, _ => 0u32, }} }}",
-        protos,
-    );
+    let range_view_ok =
+        std
+            .fmt
+            .format(
+                "{}struct Meter {{ val: u32, }} "
+                "impl RangePatternView for Meter {{ "
+                "assoc Bound: Type = u32; "
+                "fn range_pattern_view_contains(*self, start: RangeEnd<u32>, end: RangeEnd<u32>) -> bool {{ "
+                "let _ = start; let _ = end; self.val.* > 0u32 }} }} "
+                "fn run(m: Meter) -> u32 {{ m match {{ 1u32..=10u32 => 1u32, _ => 0u32, }} }}",
+                protos,
+            );
     let rv_body = expr_tests.program(range_view_ok.as_str(), code.ref, .builtin_protocols = true)! {
         err => std.panic.panic("RangePatternView failed {} {}", code, err'tag_name),
     }
     std.panic.assert(expr_tests.contains(rv_body.ref, RawOp.call_trait_witness));
 
     code = 0u16;
-    let concat_view_ok = std.fmt.format(
-        "{}struct Text {{ raw: str, }} "
-        "impl ConcatPatternView for Text {{ "
-        "assoc Part: Type = str; "
-        "assoc Rest: Type = Text; "
-        "fn concat_pattern_view_strip_prefix(*self, part: str) -> ?Text {{ let _ = part; self.* }} "
-        "fn concat_pattern_view_strip_suffix(*self, part: str) -> ?Text {{ let _ = part; self.* }} }} "
-        "fn run(t: Text) -> u32 {{ t match {{ \"pre:\" ++ _rest => 1u32, _head ++ \".fl\" => 2u32, _ => 0u32, }} }}",
-        protos,
-    );
+    let concat_view_ok =
+        std
+            .fmt
+            .format(
+                "{}struct Text {{ raw: str, }} "
+                "impl ConcatPatternView for Text {{ "
+                "assoc Part: Type = str; "
+                "assoc Rest: Type = Text; "
+                "fn concat_pattern_view_strip_prefix(*self, part: str) -> ?Text {{ let _ = part; self.* }} "
+                "fn concat_pattern_view_strip_suffix(*self, part: str) -> ?Text {{ let _ = part; self.* }} }} "
+                "fn run(t: Text) -> u32 {{ t match {{ \"pre:\" ++ _rest => 1u32, _head ++ \".fl\" => 2u32, _ => 0u32, }} }}",
+                protos,
+            );
     let cv_body = expr_tests.program(concat_view_ok.as_str(), code.ref, .builtin_protocols = true)! {
         err => std.panic.panic("ConcatPatternView failed {} {}", code, err'tag_name),
     }
@@ -6404,7 +6962,12 @@ test dst_enum_requires_wildcard_and_emits_no_unreachable_warning {
     var diag_codes = Vec<luna_base.DiagCode>.new();
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let ok_src =
-        std.fmt.format("{}fn run(w: *Wire) -> u8 {{ w match {{ .a(_) => 1u8, .b(_) => 2u8, _ => 0u8, }} }}", header);
+        std
+            .fmt
+            .format(
+                "{}fn run(w: *Wire) -> u8 {{ w match {{ .a(_) => 1u8, .b(_) => 2u8, _ => 0u8, }} }}",
+                header,
+            );
     let file = expr_tests.frontend(ok_src.as_str(), fc.ref.strings);
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
@@ -6428,7 +6991,12 @@ test dst_enum_requires_wildcard_and_emits_no_unreachable_warning {
         .panic
         .assert(
             expr_tests
-                .program(missing_wild.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+                .program(
+                    missing_wild.as_str(),
+                    code.ref,
+                    .builtin_protocols = true,
+                    .attrs_protocols = true,
+                )
                 .is_err(),
         );
 }

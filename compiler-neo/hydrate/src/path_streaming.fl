@@ -32,7 +32,14 @@ use elf64_emit.{
 use errors.{HydrateErr, elf_to_hydrate, product_to_hydrate}
 use flpack.{read_flpack_index_from_fd, read_flpack_range_from_fd}
 use luna_base.{Digest256, StringPool, deliver_domain_alloc}
-use luna_pipeline.{CguAtomKey, CguProduct, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI, FlpackTocEntry}
+use luna_pipeline.{
+    CguAtomKey,
+    CguProduct,
+    CguProductHeader,
+    CompactReloc,
+    FLPROD_FLAG_HAS_TLS_CFFI,
+    FlpackTocEntry,
+}
 use macho64_emit.BinaryFormat;
 use macho64_link.link_macho64_streaming;
 use path_parallel.{
@@ -291,7 +298,7 @@ pub fn link_path_streaming(
 ) -> ![AllocErr, HydrateErr] StreamingLinkOutput
 where
     requires separated(strings.meta_view(), flprod_sources'reach),
-    outcomes strings.intern_outcomes() and read(flprod_sources, flprod_sources'reach, cfg'reach),
+    outcomes strings.intern_io_outcomes() and read(flprod_sources, flprod_sources'reach, cfg'reach),
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
     let needed_owned = clone_str_slice_owned(cfg.link.needed_libs)!;
@@ -331,9 +338,11 @@ where
     -- Deterministic O(N log N) sort by CguAtomKey (identical to Path 2!)
     let order = sort_indices_by_cgu_key(keys.as_slice())!;
 
+    var relocations = Vec<Slice<CompactReloc>>.try_with_capacity(n)!;
     var hdr_ptrs = Vec<*CguProductHeader>.try_with_capacity(n)!;
     for i in 0usize..n {
         let orig_i = order.get(i).unwrap();
+        relocations.try_push(decoded_r0.get_ref(orig_i).unwrap().relocs.as_slice())!;
         hdr_ptrs.try_push(decoded_r0.get_ref(orig_i).unwrap().header)!;
     }
 
@@ -356,7 +365,13 @@ where
         extra_search_dirs: search_views.as_slice(),
         extra_libs: libs_views.as_slice(),
     }
-    let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, owned_link)!;
+    let plan =
+        compute_global_link_plan(
+            hdr_ptrs.as_slice(),
+            strings,
+            owned_link,
+            .relocations = relocations.as_slice(),
+        )!;
 
     -- ── Phase B: Pre-allocate skeleton + Windowed Streaming Relocate & Scatter ──
     let total_bytes = plan.elf_layout.total_file_bytes.as(usize);
@@ -426,8 +441,6 @@ where
                 decode_flprod_region1(
                     r1_slice,
                     r0_ref.header.section_tocs.as_slice(),
-                    r0_ref.reloc_count.*,
-                    r0_ref.relocs_rel_off.*,
                 );
             r1_res match {
                 r1! => {
@@ -447,7 +460,7 @@ where
                             sorted_i,
                             is_flurry,
                             sec_ptrs.as_slice(),
-                            r1.relocs.as_slice(),
+                            r0_ref.relocs.as_slice(),
                         );
                     if emit_res is error he do {
                         window_err = he;
@@ -602,7 +615,12 @@ where
         }
     }
     for i in 0usize..relocs.len() {
-        verify_zero_flurry_tls_for_arch(plan.arch.*, flurry, "", compact_reloc_kind(relocs.get(i).unwrap()))!;
+        verify_zero_flurry_tls_for_arch(
+            plan.arch.*,
+            flurry,
+            "",
+            compact_reloc_kind(relocs.get(i).unwrap()),
+        )!;
     }
 }
 
@@ -617,7 +635,7 @@ pub fn link_path_streaming_to_file(
 where
     requires separated(strings.meta_view(), flprod_sources'reach),
     outcomes
-        strings.intern_outcomes()
+        strings.intern_io_outcomes()
             and read(flprod_sources, flprod_sources'reach, products, products'reach, out_path, cfg'reach),
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
@@ -687,11 +705,18 @@ where
     let plan = if direct {
         plan_direct_products(products, order.ref, strings, owned_link, native_icf)!
     } else {
+        var relocations = Vec<Slice<CompactReloc>>.try_with_capacity(n)!;
         var headers = Vec<*CguProductHeader>.try_with_capacity(n)!;
         for i in 0usize..n {
+            relocations.try_push(decoded_r0.get_ref(order[i].*).unwrap().relocs.as_slice())!;
             headers.try_push(decoded_r0.get_ref(order[i].*).unwrap().header)!;
         }
-        compute_global_link_plan(headers.as_slice(), strings, owned_link)!
+        compute_global_link_plan(
+            headers.as_slice(),
+            strings,
+            owned_link,
+            .relocations = relocations.as_slice(),
+        )!
     }
 
     -- ── Phase B: File-Backed `ftruncate` + Bounded-Window `pwrite` (ZERO full-image RAM!) ──
@@ -826,8 +851,6 @@ where
                 decode_flprod_region1(
                     r1_slice,
                     r0_ref.header.section_tocs.as_slice(),
-                    r0_ref.reloc_count.*,
-                    r0_ref.relocs_rel_off.*,
                 );
             r1_res match {
                 r1! => {
@@ -850,7 +873,7 @@ where
                                 sorted_i,
                                 s.as(u32),
                                 is_flurry,
-                                r1.relocs.as_slice(),
+                                r0_ref.relocs.as_slice(),
                             ) is error he do
                         {
                             window_err = he;
@@ -862,13 +885,13 @@ where
                         }
                     }
                     if window_err.is_none() {
-                        for ri in 0usize..r1.relocs.len() {
+                        for ri in 0usize..r0_ref.relocs.len() {
                             if
                                 verify_zero_flurry_tls_for_arch(
                                     plan.arch,
                                     is_flurry,
                                     "",
-                                    compact_reloc_kind(r1.relocs.get(ri).unwrap()),
+                                    compact_reloc_kind(r0_ref.relocs.get(ri).unwrap()),
                                 ) is error he do
                             {
                                 window_err = he;
@@ -1036,8 +1059,6 @@ where
         decode_flprod_region1(
             r1_buf.as_slice(),
             r0.header.section_tocs.as_slice(),
-            r0.reloc_count.*,
-            r0.relocs_rel_off.*,
         )
             .use(product_to_hydrate)!;
     let sec_base = plan.cgu_sec_base.get(sorted_i).unwrap();
@@ -1054,16 +1075,16 @@ where
             sorted_i,
             s.as(u32),
             is_flurry,
-            r1.relocs.as_slice(),
+            r0.relocs.as_slice(),
         )!;
         pwrite_all_at(out_fd, p.file_off, sec_slice).use(elf_to_hydrate)!;
     }
-    for ri in 0usize..r1.relocs.len() {
+    for ri in 0usize..r0.relocs.len() {
         verify_zero_flurry_tls_for_arch(
             plan.arch.*,
             is_flurry,
             "",
-            compact_reloc_kind(r1.relocs.get(ri).unwrap()),
+            compact_reloc_kind(r0.relocs.get(ri).unwrap()),
         )!;
     }
 }
@@ -1087,7 +1108,7 @@ pub fn link_path_streaming_from_packs(
     cfg: StreamingLinkConfig,
 ) -> ![AllocErr, HydrateErr] StreamingLinkFileOutput
 where
-    outcomes strings.intern_outcomes() and read(pack_paths, pack_paths'reach, out_path, cfg'reach),
+    outcomes strings.intern_io_outcomes() and read(pack_paths, pack_paths'reach, out_path, cfg'reach),
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
     let out_path_copy = String.try_from_str(out_path)!;
@@ -1176,9 +1197,11 @@ where
 
     let n = decoded_r0.len();
     let order = sort_indices_by_cgu_key(keys.as_slice())!;
+    var relocations = Vec<Slice<CompactReloc>>.try_with_capacity(n)!;
     var hdr_ptrs = Vec<*CguProductHeader>.try_with_capacity(n)!;
     for i in 0usize..n {
         let orig_i = order.get(i).unwrap();
+        relocations.try_push(decoded_r0.get_ref(orig_i).unwrap().relocs.as_slice())!;
         hdr_ptrs.try_push(decoded_r0.get_ref(orig_i).unwrap().header)!;
     }
 
@@ -1201,7 +1224,13 @@ where
         extra_search_dirs: search_views.as_slice(),
         extra_libs: libs_views.as_slice(),
     }
-    let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, owned_link)!;
+    let plan =
+        compute_global_link_plan(
+            hdr_ptrs.as_slice(),
+            strings,
+            owned_link,
+            .relocations = relocations.as_slice(),
+        )!;
 
     -- ── Phase B: File-Backed `ftruncate` + Bounded-Window `pread -> relocate -> pwrite` ──
     let tmp_path = std.fmt.format("{}.hydrate-pack-{}.tmp", out_path_copy.as_str(), std.process.id());

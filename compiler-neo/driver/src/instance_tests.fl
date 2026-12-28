@@ -63,6 +63,74 @@ test closed_instance_rows_follow_source_decisions {
     assert_instance_exit(source, "rows");
 }
 
+-- Projection must preserve the discriminant and the ignored byte.
+-- Check writes through the projected addresses against the owner word.
+test llvm_discrete_field_borrows_update_the_original_storage {
+    let source =
+        "use std.prelude.*;\n"
+        "use meta.enums;\n"
+        "\n"
+        "^attrs.layout.base_type(u32)\n"
+        "^attrs.layout.width(32)\n"
+        "^attrs.layout.discrete_tag\n"
+        "pub enum Packet {\n"
+        "    data: 0xAB (upper: BitVec<8>) (_: BitVec<8>) (lower: BitVec<8>),\n"
+        "    empty = 0,\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i32 {\n"
+        "    var a = Packet.try_from(0xAB170213u32).unwrap();\n"
+        "    let upper = enums.enum_variant_field_ptr(Packet, a.ref, 0usize, 0usize).unwrap();\n"
+        "    let lower = enums.enum_variant_field_ptr(Packet, a.ref, 0usize, 1usize).unwrap();\n"
+        "    let empty = Packet.empty;\n"
+        "    if enums.enum_variant_field_ptr(Packet, empty.ref, 0usize, 0usize).is_some() {\n"
+        "        return 7i32;\n"
+        "    }\n"
+        "    upper.* = 21u8'bitvec;\n"
+        "    lower.* = 21u8'bitvec;\n"
+        "    return 3i32 while a'bitvec.as(u32) != 0xAB150215u32;\n"
+        "    42i32\n"
+        "}\n";
+    let path = std.fmt.format("/tmp/luna-llvm-projection-{}.fl", std.process.id());
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    let request = SemanticRequest {
+        path: path.as_str(),
+        sysroot: "library",
+        cache_dir: scratch.path.as_str(),
+    }
+    var options = SessionOptions.default_options();
+    options.backend = .llvm;
+    var engine = DriverEngine.new(options);
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let result = engine.execute_semantic(.run_cmd, request).unwrap();
+    std.panic.assert(result.diagnostics.is_empty());
+    std.panic.assert_eq(result.exit_code, 42i32);
+}
+
+-- These programs share both iterator specializations. Creating a
+-- different payload type shifts session-local term IDs in the writer.
+-- A cached iterator must find the handler installed by either caller.
+test llvm_cached_iterators_match_fresh_typed_handlers {
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    for name in ["reader", "writer", "reader", "writer"] {
+        let path = std.fmt.format("compiler-neo/driver/fixtures/wave4/effect_{}.fl", name);
+        let request = SemanticRequest {
+            path: path.as_str(),
+            sysroot: "library",
+            cache_dir: scratch.path.as_str(),
+        }
+        var options = SessionOptions.default_options();
+        options.backend = .llvm;
+        options.jobs = 4u16;
+        var engine = DriverEngine.new(options);
+        let result = engine.execute_semantic(.run_cmd, request).unwrap();
+        std.panic.assert(result.diagnostics.is_empty());
+        std.panic.assert_eq(result.exit_code, 0i32);
+    }
+}
+
 test mounted_row_helpers_evaluate_the_callers_identity_branch {
     let parent = std.env.temp_dir();
     let scratch = linker.Scratch.create(parent.as_str()).unwrap();
@@ -81,16 +149,136 @@ test mounted_row_helpers_evaluate_the_callers_identity_branch {
     }
 }
 
+-- Carrier 0 belongs to the enclosing type. The method's allocator
+-- controls its row independently on both success and failure edges.
+test method_rows_ignore_the_enclosing_type_carrier_prefix {
+    let source =
+        "use std.prelude.*;\n"
+        "use std.mem.{Allocator, ArenaAllocator, DefaultAllocator, DecideAllocErr}\n"
+        "enum ParseErr {\n"
+        "    Failed,\n"
+        "}\n"
+        "struct Label where A: Type, quote alloc: lift *A {}\n"
+        "impl Label<A, alloc> where A: Type, quote alloc: lift *A {\n"
+        "    fn make(fail: bool) -> !DecideAllocErr(allocator) !ParseErr u32\n"
+        "    where\n"
+        "        .B: Type = DefaultAllocator,\n"
+        "        requires B :- Allocator,\n"
+        "        quote .allocator: lift *B = DefaultAllocator.default,\n"
+        "    {\n"
+        "        return error ParseErr.Failed while fail;\n"
+        "        1u32\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var a = ArenaAllocator.new();\n"
+        "    let x = Label<ArenaAllocator, a.ref>.make(false).unwrap();\n"
+        "    let failed = Label<ArenaAllocator, a.ref>.make(true);\n"
+        "    if x == 1u32 and failed matches error ParseErr.Failed { 42 } else { 1 }\n"
+        "}\n";
+    assert_instance_exit(source, "row-prefix");
+}
+
+test comptime_defaults_reuse_supplied_values_in_source_order {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/default_inputs.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "default_inputs");
+}
+
+test computed_fields_and_receivers_produce_pointer_and_optional_types {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/unary_types.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "unary_types");
+}
+
+test inferred_constants_use_the_same_protocols_as_explicit_ones {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/inferred_inputs.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "inferred_inputs");
+}
+
+test staged_structures_preserve_their_field_types_and_identity {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/staged_inputs.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "staged_inputs");
+}
+
+test numeric_conversions_and_comparisons_consume_comptime_inputs {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/numeric_boundary.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "numeric_boundary");
+}
+
+test generated_attributes_before_and_after_publication {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/generated_attributes.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "generated_attributes");
+}
+
+test implicit_packs_preserve_heterogeneous_elements_and_method_receivers {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/pack_inference.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "pack_inference");
+}
+
+test tuple_reflection_uses_registered_products_and_preserves_type_identity {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/tuple_queries.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "tuple_queries");
+}
+
+test product_lowering_preserves_operand_effects_and_empty_products {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/product_effects.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "product_effects");
+}
+
+test sparse_enum_casts_preserve_declared_codes_and_pattern_identity {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/enum_codes.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "sparse-codes");
+}
+
+test derived_clone_replays_nested_enum_field_packs {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/clone_fragments.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "clone_fragments");
+}
+
+test over_aligned_rows_keep_field_offsets_and_enum_payloads {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/align_runtime.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "align_runtime");
+}
+
+test inline_comparisons_use_computed_types_and_keep_runtime_arms {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/inline_phase.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "inline_phase");
+}
+
 test physical_instances_retain_owner_cleanup_and_runtime_addresses {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/instance_cleanup.fl").unwrap();
     let source = String.from_utf8(bytes.as_slice()).unwrap();
     assert_instance_exit(source.as_str(), "cleanup");
 }
 
+test deferred_composite_signatures_bind_values_and_callback_parameters {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/deferred_types.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "deferred_types");
+}
+
 test implicit_cleanup_preserves_the_runtime_quote_field_projection {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/projected_cleanup.fl").unwrap();
     let source = String.from_utf8(bytes.as_slice()).unwrap();
     assert_instance_exit(source.as_str(), "projection");
+}
+
+test collect_variadic_inputs_in_the_parameter_phase {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/collect_phase.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "collect_phase");
 }
 
 test implicit_cleanup_uses_the_specialized_impl_quote_slot {
@@ -149,7 +337,11 @@ fn assert_instance_exit(source: str, label: str) {
     let name = std.fmt.format("/tmp/luna-instance-{}-{}.fl", label, std.process.id());
     let parent = std.env.temp_dir();
     let scratch = linker.Scratch.create(parent.as_str()).unwrap();
-    let request = SemanticRequest { path: name.as_str(), sysroot: "library", cache_dir: scratch.path.as_str() }
+    let request = SemanticRequest {
+        path: name.as_str(),
+        sysroot: "library",
+        cache_dir: scratch.path.as_str(),
+    }
     let backends = [BackendKind.tpde, BackendKind.max_opt];
     for i in 0usize..backends.len() {
         var options = SessionOptions.default_options();
@@ -160,7 +352,9 @@ fn assert_instance_exit(source: str, label: str) {
         engine.set_overlay(name.as_str(), source).unwrap();
         let result = engine.execute_semantic(.run_cmd, request).unwrap();
         if not result.diagnostics.is_empty() {
-            std.panic.panic("instance {} diagnostic {}", label, result.diagnostics[0usize].message.as_str());
+            std
+                .panic
+                .panic("instance {} diagnostic {}", label, result.diagnostics[0usize].message.as_str());
         }
         std.panic.assert_eq(result.exit_code, 42i32);
     }
@@ -205,7 +399,11 @@ test late_cleanup_checks_each_caller_and_the_projected_operand {
     for i in 0usize..scenarios.len() {
         let source = std.fmt.format("{}{}", header, scenarios[i].*);
         let name = std.fmt.format("/tmp/luna-drop-{}-{}.fl", std.process.id(), i);
-        let request = SemanticRequest { path: name.as_str(), sysroot: "library", cache_dir: scratch.path.as_str() }
+        let request = SemanticRequest {
+            path: name.as_str(),
+            sysroot: "library",
+            cache_dir: scratch.path.as_str(),
+        }
         var options = SessionOptions.default_options();
         options.backend = .tpde;
         var engine = DriverEngine.new(options);
@@ -233,6 +431,56 @@ test late_cleanup_checks_each_caller_and_the_projected_operand {
     }
 }
 
+-- Cleanup replay needs the implementation selected inside the sorting
+-- closure and the generic equality assertion, both after specialization.
+test cleanup_replay_restores_concrete_derived_callees {
+    let source =
+        "use std.prelude.*;\n"
+        "\n"
+        "struct Notify {}\n"
+        "impl Drop for Notify {\n"
+        "    fn drop(*self)\n"
+        "    where\n"
+        "        outcomes io_effect(),\n"
+        "    {\n"
+        "        try_println(\"drop\")! { _ => {}, }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "pub struct Index {\n"
+        "    pub key: u32,\n"
+        "}\n"
+        "derive Clone, Copy, Eq, Ord for Index;\n"
+        "\n"
+        "pub fn sorted() -> Vec<Index> {\n"
+        "    let watch = Notify {}\n"
+        "    var list = Vec<Index>.new();\n"
+        "    list.push(Index { key: 2u32 });\n"
+        "    list.push(Index { key: 1u32 });\n"
+        "    list.as_slice().sort_by(|a, b| a.cmp(b));\n"
+        "    list\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i32 {\n"
+        "    let out = sorted();\n"
+        "    std.panic.assert_eq(out.get(0usize).unwrap(), Index { key: 1u32 });\n"
+        "    42i32\n"
+        "}\n";
+    let path = std.fmt.format("/tmp/luna-derived-replay-{}.fl", std.process.id());
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    let request = SemanticRequest {
+        path: path.as_str(),
+        sysroot: "library",
+        cache_dir: scratch.path.as_str(),
+    }
+    var engine = DriverEngine.new(SessionOptions.default_options());
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let checked = engine.execute_semantic(.check_cmd, request).unwrap();
+    std.panic.assert_eq(checked.exit_code, 0i32);
+    std.panic.assert(checked.diagnostics.is_empty());
+}
+
 -- A concrete method has a closed receiver even when no main function
 -- happens to call it. The check entry point must validate its contract.
 test closed_cleanup_method_without_a_caller_is_still_checked {
@@ -249,7 +497,11 @@ test closed_cleanup_method_without_a_caller_is_still_checked {
     let name = std.fmt.format("/tmp/luna-drop-method-{}.fl", std.process.id());
     let parent = std.env.temp_dir();
     let scratch = linker.Scratch.create(parent.as_str()).unwrap();
-    let request = SemanticRequest { path: name.as_str(), sysroot: "library", cache_dir: scratch.path.as_str() }
+    let request = SemanticRequest {
+        path: name.as_str(),
+        sysroot: "library",
+        cache_dir: scratch.path.as_str(),
+    }
     var engine = DriverEngine.new(SessionOptions.default_options());
     engine.set_overlay(name.as_str(), source).unwrap();
     let checked = engine.execute_semantic(.check_cmd, request).unwrap();
@@ -311,4 +563,62 @@ test mounted_cleanup_checks_follow_the_selected_implementation {
             std.panic.assert_eq(result.exit_code, 42i32);
         }
     }
+}
+
+test quoted_reach_preserves_lifetime_without_freezing_separate_storage {
+    let cases = [
+        "use std.mem.Box; "
+        "fn make() -> *u32 { Box<u32>.new(3u32).into_raw() } "
+        "pub fn main() -> i32 { let p = make(); p.* = 42u32; "
+        "let b = unsafe { Box<u32>.from_raw(p) } b.get().as(i32) }",
+        "struct Marker {} const GLOBAL: Marker = Marker {} "
+        "fn borrow() -> &value *Marker where quote value: lift *Marker { value } "
+        "pub fn main() -> i32 { let p = borrow<GLOBAL.ref>(); p.* = Marker {}; 0 }",
+        "struct Holder { value: u32, } const GLOBAL: Holder = Holder { value: 8u32 } "
+        "fn field_of() -> &owner *u32 where quote owner: lift *Holder { owner.value } "
+        "pub fn main() -> i32 { let p = field_of<GLOBAL.ref>(); p.* = 5u32; 0 }",
+        "use std.mem.{AllocErr, ArenaAllocator, Box} "
+        "fn leave() -> !AllocErr *u32 { var arena = ArenaAllocator.new(); "
+        "let b = Box<u32, .A = ArenaAllocator, .allocator = arena.ref>.new(3u32)!; b.into_raw() } "
+        "pub fn main() -> i32 { let _ = leave(); 0 }",
+        "use std.mem.{AllocErr, Allocator, Box, DefaultAllocator} "
+        "fn roundtrip(x: u32) -> !AllocErr u32 where A :- Allocator, quote alloc: lift *A "
+        "{ let b = Box<u32, .A = A, .allocator = alloc>.try_new(x)!; "
+        "let p = b.into_raw(); p.* = p.* + 1u32; "
+        "let r = unsafe { Box<u32, .A = A, .allocator = alloc>.from_raw(p) } r.get() } "
+        "pub fn main() -> i32 { roundtrip<DefaultAllocator, DefaultAllocator.default>(41u32).unwrap().as(i32) }",
+        "struct Marker {} const GLOBAL: Marker = Marker {} "
+        "fn write_back() where quote value: lift *Marker { value.* = Marker {}; } "
+        "pub fn main() -> i32 { write_back<GLOBAL.ref>(); 0 }",
+    ];
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    var options = SessionOptions.default_options();
+    options.backend = .tpde;
+    var engine = DriverEngine.new(options);
+    for i in 0usize..cases.len() {
+        let name = std.fmt.format("/tmp/luna-quoted-{}-{}.fl", std.process.id(), i);
+        let request = SemanticRequest {
+            path: name.as_str(),
+            sysroot: "library",
+            cache_dir: scratch.path.as_str(),
+        }
+        engine.set_overlay(name.as_str(), cases[i].*).unwrap();
+        let result = engine.execute_semantic(.run_cmd, request).unwrap();
+        if i == 0usize or i == 4usize {
+            std.panic.assert(result.diagnostics.is_empty());
+            std.panic.assert_eq(result.exit_code, 42i32);
+        } else {
+            let expected = if i == 3usize { luna_base.diag_codes.E7306 } else { luna_base.diag_codes.E7301 }
+            std.panic.assert_eq(result.exit_code, 1i32);
+            std.panic.assert(not result.diagnostics.is_empty());
+            std.panic.assert_eq(result.diagnostics[0usize].code.*, expected);
+        }
+    }
+}
+
+test symbols_and_enum_arguments_use_the_declared_clause_domain {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/clause_domain.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "clause_domain");
 }

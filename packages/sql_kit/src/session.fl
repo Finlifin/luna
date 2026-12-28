@@ -39,8 +39,14 @@ fn bind_dynamic(cursor: *sqlite.Cursor, props: *P) -> !SqlErr void where P {
     }
 }
 
-fn put(cursor: *sqlite.Cursor, slot: usize, value: *T) -> !SqlErr void where T :- ToSql<.sqlite> {
-    value.as(ToSql<.sqlite>).to_sql(cursor, slot)
+-- Reflection and heterogeneous argument packs both enter here. Resolve
+-- the codec for each concrete argument before emitting the binding.
+fn put(cursor: *S, slot: usize, value: *T) -> !SqlErr void where S :- SqlParamSink, T {
+    inline if T :- ToSql<.sqlite> {
+        value.as(ToSql<.sqlite>).to_sql(cursor, slot)
+    } else {
+        meta.compilation.err("SQL arguments must implement ToSql<.sqlite>")
+    }
 }
 
 pub trait Prepare {
@@ -123,6 +129,7 @@ impl Session<E> where E :- Prepare {
         P,
         A :- Allocator,
         quote allocator: lift *A,
+        requires separated(self, out.buffer()),
         outcomes
             modify(self, out, A.as(Allocator).alloc_state_view(allocator))
                 and kill(out.buffer())
@@ -131,16 +138,23 @@ impl Session<E> where E :- Prepare {
                 and kill(.external)
                 and system(),
     {
-        collect_into(self.cursor(sql, .params = params)!, out)
+        var c = self.cursor(sql, .params = params)!;
+        collect_into(c.ref, out)
     }
 }
 
 fn collect_into(
-    c: sqlite.Cursor,
+    c: *sqlite.Cursor,
     out: *Vec<T, .A = A, .allocator = allocator>,
-) -> !DecideAllocErr(allocator) !SqlErr void where T, A :- Allocator, quote allocator: lift *A {
+) -> !DecideAllocErr(allocator) !SqlErr void
+where
+    T,
+    A :- Allocator,
+    quote allocator: lift *A,
+    requires separated(c, out.buffer()),
+{
     while (c.advance()!) {
-        out.push(decoding.read(T, c.ref)!)!;
+        out.push(decoding.read(T, c)!)!;
     }
 }
 
@@ -149,12 +163,24 @@ impl Session<sqlite.Db> {
         Session<sqlite.Tx> { executor: self.executor.begin_tx(.serializable)! }
     }
 
-    pub fn transaction(*self, lambda action: %c fn(*Session<sqlite.Tx>) -> !Err T) -> ![Err, SqlErr] T where T, Err, c: Type.vars.Closure {
+    pub fn transaction(*self, lambda action: %c fn(*Session<sqlite.Tx>) -> !Err T) -> ![Err, SqlErr] T
+    where
+        T,
+        Err,
+        c: Type.vars.Closure,
+        requires nonescaping_args(action),
+    {
         scope(self.begin()!, action)
     }
 }
 
-fn scope(tx: Session<sqlite.Tx>, action: %c fn(*Session<sqlite.Tx>) -> !Err T) -> ![Err, SqlErr] T where T, Err, c: Type.vars.Closure {
+fn scope(tx: Session<sqlite.Tx>, action: %c fn(*Session<sqlite.Tx>) -> !Err T) -> ![Err, SqlErr] T
+where
+    T,
+    Err,
+    c: Type.vars.Closure,
+    requires nonescaping_args(action),
+{
     let result = action(tx.ref)!;
     tx.commit()!;
     result
@@ -236,12 +262,12 @@ impl Link<E> for Table<E, R, name, .primary = pk> where E, R, name: str, pk: met
     fn connect(src: *Session<E>) -> &src Self = Self { source: src }
 }
 
-fn link(comptime T: Type, src: *Session<E>) -> &src T
-where
-    E,
-    requires T :- Link<E>,
-{
-    T.as(Link<E>).connect(src)
+fn link(comptime T: Type, src: *Session<E>) -> &src T where E {
+    inline if T :- Link<E> {
+        T.as(Link<E>).connect(src)
+    } else {
+        meta.compilation.err("SQL schema must consist of compatible table handles")
+    }
 }
 
 impl Query<T, text> where T, text: str {

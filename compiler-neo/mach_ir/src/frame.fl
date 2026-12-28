@@ -28,8 +28,7 @@ impl FrameArch {
         }
     }
 
-    pub pure fn from_target(target: RegTargetConfig) -> Self =
-        Self.from_target_arch(target.arch);
+    pub pure fn from_target(target: RegTargetConfig) -> Self = Self.from_target_arch(target.arch);
 }
 
 pub struct FrameLayoutPolicy {
@@ -83,8 +82,7 @@ impl FrameLayoutPolicy {
         }
     }
 
-    pub pure fn for_target(target: RegTargetConfig) -> Self =
-        Self.for_arch(FrameArch.from_target(target));
+    pub pure fn for_target(target: RegTargetConfig) -> Self = Self.for_arch(FrameArch.from_target(target));
 }
 
 pub struct FrameLayout {
@@ -95,7 +93,11 @@ pub struct FrameLayout {
     pub outgoing_arg_bytes: u32,
     pub aligned_below_rbp: u32 = 0u32,
     pub sub_imm_bytes: u32 = 0u32,
+    -- The certificate covers the worst displacement of the stack pointer.
+    -- Slot offsets and addressing use the fixed portion of the frame.
     pub total_frame_bytes: u32,
+    pub frame_alignment: u32 = 16u32,
+    pub realign_bytes: u32 = 0u32,
     pub needs_stack_probe: bool,
     pub reused_spill_slots: u32,
     pub arch: FrameArch = .x86_64_sysv,
@@ -113,10 +115,16 @@ pub struct IpraSummary {
 
 derive Clone, Copy, Eq, Debug for IpraSummary;
 
-pure fn align_up(value: u32, align: u32) -> u32 {
-    let a = if align == 0u32 { 1u32 } else { align }
-    let rem = value % a;
-    if rem == 0u32 { value } else { value + (a - rem) }
+-- All signed frame displacements and stack-adjustment immediates
+-- must be representable before they are narrowed for the emitters.
+fn extend_frame(cursor: u32, size: u32, align: u32) -> !MachErr u32 {
+    let end = cursor.as(u64) + size.as(u64);
+    let a = align.as(u64);
+    let rem = end % a;
+    let rounded = if rem == 0u64 { end } else { end + a - rem }
+    let limit = i32.MAX.as(u32);
+    return error MachErr.FrameBoundExceeded { actual: u32.MAX, limit: limit } while rounded > limit.as(u64);
+    rounded.as(u32)
 }
 
 fn mark_used_reg(p: PReg, gpr_used: *u32, vec_used: *u32, kmask_used: *u8) {
@@ -186,7 +194,6 @@ fn collect_used_regs(
             }
         }
     }
-
     (gpr_used, vec_used, kmask_used, has_calls)
 }
 
@@ -194,7 +201,6 @@ struct SpillColor {
     owner: usize,
     rbp_offset: i32,
     size_bytes: u32,
-    align_bytes: u32,
     live_end: u32,
 }
 
@@ -218,20 +224,29 @@ derive Clone, Copy for SpillAlias;
 
 fn mark_slot(uses: *Vec<SlotUse>, slot: usize, field: u32, weight: u64) {
     let old? = uses.get(slot) else { return; }
-    uses.set(slot, SlotUse {
-        live: true,
-        max_field: old.max_field.max(field),
-        accesses: old.accesses + if weight > 0u64 { 1u64 } else { 0u64 },
-        weight: old.weight.saturating_add(weight),
-    });
+    uses
+        .set(
+            slot,
+            SlotUse {
+                live: true,
+                max_field: old.max_field.max(field),
+                accesses: old.accesses + if weight > 0u64 { 1u64 } else { 0u64 },
+                weight: old.weight.saturating_add(weight),
+            }
+        );
 }
 
 -- Inspect block contents rather than the append-only instruction arena.
 -- Removed LEAs still count each time an allocator edit rematerializes them.
 fn mark_instruction_slots(
-    func: *MachFunc<.A = A, .allocator = alloc>, id: MachInstId, uses: *Vec<SlotUse>, weight: u64,
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    id: MachInstId,
+    uses: *Vec<SlotUse>,
+    weight: u64,
 )
-where A :- Allocator, quote alloc: lift *A,
+where
+    A :- Allocator,
+    quote alloc: lift *A,
 {
     let ops = func.inst_operands(id);
     for i in 0usize..ops.len() {
@@ -249,9 +264,14 @@ where A :- Allocator, quote alloc: lift *A,
 }
 
 fn mark_location_slots(
-    func: *MachFunc<.A = A, .allocator = alloc>, loc: PhysLoc, uses: *Vec<SlotUse>, weight: u64,
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    loc: PhysLoc,
+    uses: *Vec<SlotUse>,
+    weight: u64,
 )
-where A :- Allocator, quote alloc: lift *A,
+where
+    A :- Allocator,
+    quote alloc: lift *A,
 {
     if loc.as_stack_slot() is slot? do {
         mark_slot(uses, slot.as(usize), 0u32, weight);
@@ -266,11 +286,15 @@ pure fn access_weight(block: MachBlock) -> u64 {
 }
 
 fn referenced_slots(func: *MachFunc<.A = A, .allocator = alloc>) -> Vec<SlotUse>
-where A :- Allocator, quote alloc: lift *A,
+where
+    A :- Allocator,
+    quote alloc: lift *A,
 {
     let n = func.spill_slot_count();
     var uses = Vec<SlotUse>.with_capacity(n);
-    for _ in 0usize..n { uses.push(SlotUse {}); }
+    for _ in 0usize..n {
+        uses.push(SlotUse {});
+    }
     for i in 0usize..func.block_count() {
         let weight = access_weight(func.blocks.get(i).unwrap());
         let block = func.block_inst_slice(MachBlockId.from_index(i).unwrap());
@@ -304,7 +328,8 @@ where A :- Allocator, quote alloc: lift *A,
 -- reserves and gaps never move. The original color owns its whole extent.
 pure fn movable(desc: SpillSlotDesc, usage: SlotUse) -> bool {
     (desc.kind == .spill or (desc.kind == .local_var and desc.discard_if_unused))
-        and desc.align_bytes == 8u32 and desc.size_bytes % 8u32 == 0u32
+        and desc.align_bytes == 8u32
+        and desc.size_bytes % 8u32 == 0u32
         and usage.max_field < desc.size_bytes
 }
 
@@ -313,7 +338,9 @@ fn merge_alias_uses(
     aliases: Slice<SpillAlias>,
     uses: *Vec<SlotUse>,
 )
-where A :- Allocator, quote alloc: lift *A,
+where
+    A :- Allocator,
+    quote alloc: lift *A,
 {
     for i in 0usize..aliases.len() {
         let pair = aliases[i].*;
@@ -324,9 +351,9 @@ where A :- Allocator, quote alloc: lift *A,
         base.accesses += extra.accesses;
         base.weight = base.weight.saturating_add(extra.weight);
         let aligned = alias.align_bytes == 0u32 or 8u32 % alias.align_bytes == 0u32;
-        base.max_field = if aligned and owner.hot_group == alias.hot_group and extra.max_field < alias.size_bytes {
-            base.max_field.max(extra.max_field)
-        } else { u32.MAX }
+        base.max_field = if
+            aligned and owner.hot_group == alias.hot_group and extra.max_field < alias.size_bytes
+        { base.max_field.max(extra.max_field) } else { u32.MAX }
         uses.set(pair.owner, base);
     }
 }
@@ -337,9 +364,14 @@ where A :- Allocator, quote alloc: lift *A,
 -- credit only complete objects in the trial. Neither cost may increase.
 fn pack_short_offsets(
     func: *MachFunc<.A = A, .allocator = alloc>,
-    order: *Vec<usize>, roots: usize, aliases: Slice<SpillAlias>, uses: *Vec<SlotUse>,
+    order: *Vec<usize>,
+    roots: usize,
+    aliases: Slice<SpillAlias>,
+    uses: *Vec<SlotUse>,
 )
-where A :- Allocator, quote alloc: lift *A,
+where
+    A :- Allocator,
+    quote alloc: lift *A,
 {
     merge_alias_uses(func, aliases, uses);
 
@@ -365,7 +397,9 @@ where A :- Allocator, quote alloc: lift *A,
             return while depth >= 128u32;
         }
         end = i + 1usize;
-        if bottom > 128u32 { break; }
+        if bottom > 128u32 {
+            break;
+        }
     }
     return while end <= start;
     while end < roots {
@@ -404,8 +438,8 @@ where A :- Allocator, quote alloc: lift *A,
             let usage = uses[slot].*;
             let a = usage.weight.saturating_mul(best_size.as(u64));
             let b = best_weight.saturating_mul(size.as(u64));
-            continue while best_size > 0u32 and (a < b
-                or (a == b and usage.accesses * best_size.as(u64) <= best_hits * size.as(u64)));
+            continue while best_size > 0u32
+                and (a < b or (a == b and usage.accesses * best_size.as(u64) <= best_hits * size.as(u64)));
             best = j;
             best_size = size;
             best_weight = usage.weight;
@@ -422,7 +456,9 @@ where A :- Allocator, quote alloc: lift *A,
         hits += best_hits;
         weight = weight.saturating_add(best_weight);
     }
-    return while hits < old_hits or weight < old_weight or old_weight == u64.MAX
+    return while hits < old_hits
+        or weight < old_weight
+        or old_weight == u64.MAX
         or (hits == old_hits and weight == old_weight);
     for i in start..end {
         let slot = order[i].*;
@@ -448,7 +484,9 @@ fn pack_positive_window(
     window_end: u32,
     min_start_off: u32,
 )
-where A :- Allocator, quote alloc: lift *A,
+where
+    A :- Allocator,
+    quote alloc: lift *A,
 {
     return while window_end <= 8u32;
     let max_word_off = window_end - 8u32;
@@ -473,7 +511,9 @@ where A :- Allocator, quote alloc: lift *A,
             return while depth >= window_end;
         }
         end = i + 1usize;
-        if slot_end > window_end { break; }
+        if slot_end > window_end {
+            break;
+        }
     }
     return while end <= start;
     let last_in_crossing = func.spill_slots[order[end - 1usize].*].*;
@@ -514,8 +554,8 @@ where A :- Allocator, quote alloc: lift *A,
             let usage = uses[slot].*;
             let a = usage.weight.saturating_mul(best_size.as(u64));
             let b = best_weight.saturating_mul(size.as(u64));
-            continue while best_size > 0u32 and (a < b
-                or (a == b and usage.accesses * best_size.as(u64) <= best_hits * size.as(u64)));
+            continue while best_size > 0u32
+                and (a < b or (a == b and usage.accesses * best_size.as(u64) <= best_hits * size.as(u64)));
             best = j;
             best_size = size;
             best_weight = usage.weight;
@@ -532,7 +572,9 @@ where A :- Allocator, quote alloc: lift *A,
         hits += best_hits;
         weight = weight.saturating_add(best_weight);
     }
-    return while hits < old_hits or weight < old_weight or old_weight == u64.MAX
+    return while hits < old_hits
+        or weight < old_weight
+        or old_weight == u64.MAX
         or (hits == old_hits and weight == old_weight);
     for i in start..end {
         let slot = order[i].*;
@@ -556,14 +598,16 @@ pub fn compute_frame_layout(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(func, .heap) and kill(func.spill_slots.sub_view(0usize, func.spill_slots.length()), .heap) and system(),
+    outcomes
+        modify(func, .heap)
+            and kill(func.spill_slots.sub_view(0usize, func.spill_slots.length()), .heap)
+            and system(),
 {
     let policy = FrameLayoutPolicy.for_arch(arch.unwrap_or(FrameArch.from_target(target)));
     let (gpr_used, vec_used, _, has_calls) = collect_used_regs(func, target);
     let saved_gpr = builtin.math.bit_and(gpr_used, target.gpr_callee_saved_mask).count_ones();
     let saved_vec = builtin.math.bit_and(vec_used, target.vec_callee_saved_mask).count_ones();
-    let inferred_callee_save_bytes =
-        saved_gpr * policy.gpr_save_bytes + saved_vec * policy.vec_save_bytes;
+    let inferred_callee_save_bytes = saved_gpr * policy.gpr_save_bytes + saved_vec * policy.vec_save_bytes;
 
     -- Count any explicit `.callee_save` SpillSlotDesc entries so they are never double-counted
     -- against `inferred_callee_save_bytes`.
@@ -572,9 +616,12 @@ where
     var explicit_callee_save_bytes = 0u32;
     for i in 0usize..n {
         let d = func.spill_slots.get(i).unwrap();
-        if d.kind == .local_var and d.discard_if_unused { inspect_locals = true; }
+        if d.kind == .local_var and d.discard_if_unused {
+            inspect_locals = true;
+        }
         if d.kind == .callee_save {
-            explicit_callee_save_bytes += if d.size_bytes == 0u32 { 8u32 } else { d.size_bytes }
+            let size = if d.size_bytes == 0u32 { 8u32 } else { d.size_bytes }
+            explicit_callee_save_bytes = extend_frame(explicit_callee_save_bytes, size, 1u32)!;
         }
     }
     let implicit_callee_reserve = if inferred_callee_save_bytes > explicit_callee_save_bytes {
@@ -585,6 +632,7 @@ where
 
     -- Sort indices by (hot_group asc, live_start asc, align desc) for PLDI '22 cache clustering.
     var uses = if inspect_locals { referenced_slots(func) } else { Vec<SlotUse>.new() }
+    var frame_alignment = policy.stack_align_bytes;
     var order = Vec<usize>.with_capacity(n);
     for i in 0usize..n {
         if inspect_locals and not uses[i].live.* {
@@ -595,6 +643,12 @@ where
                 func.spill_slots.set(i, desc);
                 continue;
             }
+        }
+        let alignment = func.spill_slots.get(i).unwrap().align_bytes;
+        if alignment > policy.stack_align_bytes {
+            return error MachErr.UnsupportedTargetOp while builtin.math.bit_and(alignment, alignment - 1u32)
+                != 0u32;
+            frame_alignment = frame_alignment.max(alignment);
         }
         order.push(i);
     }
@@ -619,11 +673,11 @@ where
         }
     }
 
-    var cursor = if policy.positive_offsets {
-        policy.frame_record_bytes + implicit_callee_reserve
-    } else {
-        implicit_callee_reserve
-    }
+    let realigned = frame_alignment > policy.stack_align_bytes;
+    -- A realigned AAPCS64 frame stores its incoming SP immediately after
+    -- the saved FP/LR pair. Leave that word outside the packing windows.
+    let base_reserved = policy.frame_record_bytes + implicit_callee_reserve + realigned.select(8u32, 0u32);
+    var cursor = if policy.positive_offsets { base_reserved } else { implicit_callee_reserve }
     var callee_save_bytes = implicit_callee_reserve;
     var locals_bytes = 0u32;
     var spill_bytes = 0u32;
@@ -637,15 +691,19 @@ where
         let slot_i = order.get(idx).unwrap();
         var desc = func.spill_slots.get(slot_i).unwrap();
 
-        -- Reuse non-overlapping spill slots with compatible size and alignment.
+        let sz = if desc.size_bytes == 0u32 { 8u32 } else { desc.size_bytes }
+        let al = if desc.align_bytes == 0u32 { 8u32 } else { desc.align_bytes }
+
+        -- Check the actual displacement. Hot-slot repacking also consults
+        -- every alias before it can move this owner.
         var assigned_off: ?i32 = null;
         if desc.kind == .spill and desc.live_end > desc.live_start {
             for ci in 0usize..spill_colors.len() {
                 let c = spill_colors.get(ci).unwrap();
                 if
                     c.live_end <= desc.live_start
-                        and c.size_bytes >= desc.size_bytes
-                        and c.align_bytes >= desc.align_bytes
+                        and c.size_bytes >= sz
+                        and c.rbp_offset.as(i64) % al.as(i64) == 0i64
                 {
                     assigned_off = c.rbp_offset;
                     spill_colors[ci].live_end.* = desc.live_end;
@@ -663,16 +721,17 @@ where
 
         -- Compact the physical order in place. Reused slots follow
         -- their original owner through the displacement selection.
-        if roots < idx { order.set(roots, slot_i); }
+        if roots < idx {
+            order.set(roots, slot_i);
+        }
         roots += 1usize;
-        let sz = if desc.size_bytes == 0u32 { 8u32 } else { desc.size_bytes }
-        let al = if desc.align_bytes == 0u32 { 8u32 } else { desc.align_bytes }
         let slot_off = if policy.positive_offsets {
-            let start_off = align_up(cursor, al);
-            cursor = start_off + sz;
+            let start_off = extend_frame(cursor, 0u32, al)!;
+            cursor = extend_frame(start_off, sz, 1u32)!;
             start_off.as(i32)
         } else {
-            cursor = align_up(cursor, al) + sz;
+            -- The lowest address of a downward slot is its end depth.
+            cursor = extend_frame(cursor, sz, al)!;
             0i32 - cursor.as(i32)
         }
         desc.rbp_offset = slot_off;
@@ -689,7 +748,6 @@ where
                                 owner: slot_i,
                                 rbp_offset: slot_off,
                                 size_bytes: sz,
-                                align_bytes: al,
                                 live_end: desc.live_end,
                             },
                         );
@@ -704,25 +762,41 @@ where
     var aligned_below_rbp = 0u32;
     var sub_imm_bytes = 0u32;
     var raw_total = 0u32;
+    var realign_bytes = 0u32;
     if policy.positive_offsets {
         -- AAPCS64: entry sp % 16 == 0 (`bl` writes x30, does not push); `[x29, x30]` at `[sp + 0..16)`.
         -- Locals, callee-saves, and spills live at positive `[x29 + 16 .. total_frame_bytes)`.
-        let has_frame = cursor > policy.frame_record_bytes or has_calls or explicit_callee_save_bytes > 0u32;
-        raw_total = if has_frame { align_up(cursor, policy.stack_align_bytes) } else { 0u32 }
-        aligned_below_rbp = if has_frame { raw_total - policy.frame_record_bytes } else { 0u32 }
-        sub_imm_bytes = raw_total;
+        let has_frame =
+            cursor > policy.frame_record_bytes or has_calls or explicit_callee_save_bytes > 0u32;
+        if has_frame {
+            let fixed = extend_frame(cursor, 0u32, policy.stack_align_bytes)!;
+            if realigned {
+                realign_bytes = frame_alignment - policy.stack_align_bytes;
+            }
+            raw_total = extend_frame(fixed, realign_bytes, 1u32)!;
+            aligned_below_rbp = fixed - policy.frame_record_bytes;
+            sub_imm_bytes = raw_total;
+        }
     } else {
         -- SysV AMD64 16B stack alignment (entry rsp % 16 == 8; push rbp makes rbp % 16 == 0).
         -- Align depth below rbp to 16B so `(callee_save_bytes + sub_imm_bytes) % 16 == 0` -> `rsp % 16 == 0`
         -- at every call site for both odd and even callee-saved counts.
         let has_frame = cursor > 0u32 or has_calls;
-        aligned_below_rbp = align_up(cursor, policy.stack_align_bytes);
+        aligned_below_rbp = extend_frame(cursor, 0u32, policy.stack_align_bytes)!;
         sub_imm_bytes = if aligned_below_rbp > callee_save_bytes {
             aligned_below_rbp - callee_save_bytes
         } else {
             0u32
         }
-        raw_total = if has_frame { policy.frame_record_bytes + aligned_below_rbp } else { 0u32 }
+        if has_frame {
+            if frame_alignment > policy.stack_align_bytes {
+                -- Preserve a normal frame-chain record and the original
+                -- frame pointer, then align down from that 32-byte header.
+                realign_bytes = extend_frame(frame_alignment - policy.stack_align_bytes, 32u32, 1u32)!;
+            }
+            let fixed = extend_frame(aligned_below_rbp, policy.frame_record_bytes, 1u32)!;
+            raw_total = extend_frame(fixed, realign_bytes, 1u32)!;
+        }
     }
 
     if func.budget.*.certified_max_bytes is limit? do {
@@ -730,9 +804,10 @@ where
     }
 
     if policy.positive_offsets {
-        let base_reserved = policy.frame_record_bytes + implicit_callee_reserve;
         if cursor > policy.short_window_end and cursor <= 0x7FFF_FFFFu32 and roots > 1usize {
-            if not inspect_locals { uses = referenced_slots(func); }
+            if not inspect_locals {
+                uses = referenced_slots(func);
+            }
             merge_alias_uses(func, aliases.as_slice(), uses.ref);
             if base_reserved < policy.short_window_end {
                 pack_positive_window(
@@ -767,7 +842,9 @@ where
             and implicit_callee_reserve < policy.short_window_end
             and roots > 1usize
     {
-        if not inspect_locals { uses = referenced_slots(func); }
+        if not inspect_locals {
+            uses = referenced_slots(func);
+        }
         pack_short_offsets(func, order.ref, roots, aliases.as_slice(), uses.ref);
     }
 
@@ -780,7 +857,9 @@ where
         aligned_below_rbp: aligned_below_rbp,
         sub_imm_bytes: sub_imm_bytes,
         total_frame_bytes: raw_total,
-        needs_stack_probe: raw_total > 4096u32,
+        frame_alignment: frame_alignment,
+        realign_bytes: realign_bytes,
+        needs_stack_probe: sub_imm_bytes >= 4096u32 or realign_bytes >= 4096u32,
         reused_spill_slots: aliases.len().as(u32),
         arch: policy.arch,
     }
@@ -789,7 +868,7 @@ where
 pub fn compute_ipra_summary(
     func: *MachFunc<.A = A, .allocator = alloc>,
     layout: FrameLayout,
-    .target: RegTargetConfig = RegTargetConfig.x86_64_flurry_fast(),
+    target: RegTargetConfig,
 ) -> IpraSummary
 where
     A :- Allocator,

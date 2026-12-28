@@ -1147,9 +1147,7 @@ impl Program {
                 let i = words[pos].*.as(usize);
                 return error VerifyErr.CfgMalformed while i >= table.len();
                 self.activate(i);
-                self
-                    .locals[i]
-                    .* = Lifetime {
+                self.locals[i].* = Lifetime {
                     scope: root,
                     param: true,
                     capture: true,
@@ -1171,9 +1169,7 @@ impl Program {
                 self.activate(slot.index());
                 self.by_local[slot.index()].push(i);
             }
-            self
-                .activity[i]
-                .* = if
+            self.activity[i].* = if
                 ev.returns
                     or ev.loop_exit.is_some()
                     or ev.barrier

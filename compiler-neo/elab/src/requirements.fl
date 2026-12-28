@@ -28,28 +28,116 @@ fn constrained(file: UnitInput, owner: HirNodeId) -> bool {
 fn bind_branch(
     scope: *Binder,
     unit: *UnitElab,
-    file: UnitInput,
-    terms: Slice<HirNodeId>,
+    terms: *Vec<HirNodeId>,
     phase: StagePhase,
 ) -> !ElabErr void where quote fc: *Fcu {
     for pos in 0usize..terms.len() {
-        infra_contracts.bind_fact<fc>(scope, unit, file, terms[pos].*, phase)!;
+        infra_contracts.bind_fact<fc>(scope, unit, scope.input.*, terms[pos].*, phase)!;
     }
 }
 
 -- A requirement visible from a method can be inherited from an enclosing
 -- trait or impl. Resolve its names there, retaining the de Bruijn depth of
 -- the caller. Every alternative has a separate trial, including failures.
-fn by_cases(
-    source: UnitInput,
-    unit: *UnitElab,
-    frames: u32,
-    lambda prove: %c fn() -> !ElabErr bool,
-) -> !ElabErr bool where quote fc: *Fcu, c: Type.vars.Closure {
+struct CasePlan {
+    facts: Vec<CaseFact> = Vec<CaseFact>.new(),
+    ends: Vec<usize> = Vec<usize>.new(),
+}
+
+impl CasePlan {
+    -- Only stable identities cross handler dispatch. The active binder,
+    -- scheduler and trial buffers belong to the handler for each attempt.
+    fn prove_all(*self) -> #prove_case !ElabErr bool {
+        var start = 0usize;
+        for i in 0usize..self.ends.len() {
+            let end = self.ends.get(i).unwrap();
+            var all = true;
+            for index in start..end {
+                all = prove_case(self.facts.get(index).unwrap())#!;
+                break while not all;
+            }
+            return true while all;
+            start = end;
+        }
+        false
+    }
+}
+
+enum CaseFact {
+    branch(DeclId, u32, HirNodeId, StagePhase),
+    value(TermId, TermId),
+}
+
+derive Clone, Copy for CaseFact;
+
+struct CaseTrial {
+    tx: candidate.TrialTx,
+    bound: !ElabErr void,
+}
+
+impl CaseTrial {
+    fn check(self, unit: *UnitElab, lambda prove: %c fn() -> !ElabErr bool) -> !ElabErr bool
+    where
+        c: Type.vars.Closure,
+    {
+        let CaseTrial { tx, bound } = self;
+        let verdict = attempt(bound, prove);
+        unit.rollback_trial(tx);
+        verdict
+    }
+}
+
+fn attempt(bound: !ElabErr void, lambda prove: %c fn() -> !ElabErr bool) -> !ElabErr bool
+where
+    c: Type.vars.Closure,
+{
+    bound!;
+    prove()
+}
+
+impl CaseFact {
+    fn begin(self, unit: *UnitElab, source: UnitInput) -> CaseTrial where quote fc: *Fcu {
+        let tx = unit.begin_trial();
+        let bound = self.assume<fc>(unit, source);
+        CaseTrial { tx: tx, bound: bound }
+    }
+
+    fn assume(self, unit: *UnitElab, source: UnitInput) -> !ElabErr void where quote fc: *Fcu {
+        unit.budgets.spend(1u64)!;
+        self match {
+            .branch(owner, level, branch, phase) => {
+                let file = source.for_decl(owner).ok_or(ElabErr.InvalidDeclaration)!;
+                var scope = Binder.open(fc, file, owner)!;
+                scope.evidence = unit;
+                scope.frames = level;
+                if scope.owner.item_tag matches .fn_def or .fn_decl {
+                    scope.origins = OriginScope {}
+                }
+                let terms = infra_contracts.conjuncts<fc>(file, branch)!;
+                bind_branch<fc>(scope.ref, unit, terms.ref, phase)
+            },
+            .value(slot_term, val) => {
+                let prop: PtcProp = if fc.pool.sort(slot_term) == .ty {
+                    .ty_eq(slot_term, val)
+                } else {
+                    .val_eq(slot_term, val)
+                }
+                unit.ptc.assume(prop);
+                unit.case_subst.push((slot_term, val));
+                ()
+            },
+        }
+    }
+}
+
+effect prove_case(fact: CaseFact) -> !ElabErr bool;
+
+fn by_cases(source: UnitInput, unit: *UnitElab, frames: u32) -> !ElabErr CasePlan where quote fc: *Fcu {
+    var plan = CasePlan {}
     var owner = unit.owner.*;
     var level = frames;
     for _ in 0usize..128usize {
-        let file? = source.for_decl(owner) else { return false; }
+        let file? = source.for_decl(owner) else { return plan; }
         let hir = file.hir;
         var scope = Binder.open(fc, file, owner)!;
         scope.evidence = unit;
@@ -79,26 +167,10 @@ fn by_cases(
                     continue while infra_contracts.op<fc>(file, goal) != "or"
                         or not infra_contracts.is_proposition<fc>(file, goal, owner);
                     let branches = infra_contracts.conjuncts<fc>(file, goal, .join = "or")!;
-                    var all = true;
-
                     for index in 0usize..branches.len() {
-                        unit.budgets.spend(1u64)!;
-                        let terms = infra_contracts.conjuncts<fc>(file, branches.get(index).unwrap())!;
-                        let tx = unit.begin_trial();
-                        let bound = bind_branch<fc>(scope.ref, unit, file, terms.as_slice(), phase);
-                        var verdict: !ElabErr bool = false;
-
-                        if bound matches _! {
-                            verdict = prove();
-                        }
-
-                        unit.rollback_trial(tx);
-                        bound!;
-                        all = verdict!;
-                        break while not all;
+                        plan.facts.push(.branch(owner, level, branches.get(index).unwrap(), phase));
                     }
-
-                    return true while all;
+                    plan.ends.push(plan.facts.len());
                 }
             }
         }
@@ -134,26 +206,12 @@ fn by_cases(
         continue while already_active;
         let val_count = unit.const_cases[ci].values.len();
         continue while val_count == 0usize;
-        var all = true;
         for vi in 0usize..val_count {
-            unit.budgets.spend(1u64)!;
-            let val = unit.const_cases[ci].values.get(vi).unwrap();
-            let tx = unit.begin_trial();
-            let prop: PtcProp = if fc.pool.sort(slot_term) == .ty {
-                .ty_eq(slot_term, val)
-            } else {
-                .val_eq(slot_term, val)
-            }
-            unit.ptc.assume(prop);
-            unit.case_subst.push((slot_term, val));
-            let verdict = prove();
-            unit.rollback_trial(tx);
-            all = verdict!;
-            break while not all;
+            plan.facts.push(.value(slot_term, unit.const_cases[ci].values.get(vi).unwrap()));
         }
-        return true while all;
+        plan.ends.push(plan.facts.len());
     }
-    false
+    plan
 }
 
 -- Requirements can mention the identity of an ordinary argument under
@@ -301,6 +359,13 @@ struct Requirements where quote fc: *Fcu {
 }
 
 impl Requirements<fc> where quote fc: *Fcu {
+    fn check_derivation(*self, root: HirNodeId, count: usize) -> !ElabErr void {
+        for i in 0usize..count {
+            let guard = self.binder.*.child(root, i)!;
+            derivation.prove<fc>(self, guard, 0u32)!;
+        }
+    }
+
     -- Instantiate the enclosing binder before the method binder. Lifting
     -- the caller's arguments through the inner frame prevents capture of
     -- its indices, including those nested in associated projections.
@@ -398,7 +463,7 @@ impl Requirements<fc> where quote fc: *Fcu {
 
         if op == "and" {
             self.clause(b.child(id, 0usize)!, depth + 1u32)!;
-            return self.clause(b.child(id, 1usize)!, depth + 1u32);
+            return self.clause(self.binder.*.child(id, 1usize)!, depth + 1u32);
         }
 
         if op == "or" {
@@ -423,14 +488,14 @@ impl Requirements<fc> where quote fc: *Fcu {
                 return while fc.pool.sort(lhs.core) != .ty;
                 let rhs = self.actual(b.child(inner, 1usize)!)!;
                 return error ElabErr.TypeMismatch while fc.pool.sort(rhs.core) != .ty;
-                let flipped = if inner_op == "==" { "!=" } else { "==" }
+                let equal = inner_op == "!=";
                 if lhs.env == rhs.env {
-                    return while self.proved(flipped, lhs.core, rhs.core)!;
+                    return while self.proved(equal, lhs.core, rhs.core)!;
                 }
                 let a = self.normalize(lhs)!;
                 let z = self.normalize(rhs)!;
                 if a.env == z.env and (a != lhs or z != rhs) {
-                    return while self.proved(flipped, a.core, z.core)!;
+                    return while self.proved(equal, a.core, z.core)!;
                 }
                 return error ElabErr.TypeMismatch;
             }
@@ -461,13 +526,12 @@ impl Requirements<fc> where quote fc: *Fcu {
                     .unknown(.budget_exhausted) => return error ElabErr.BudgetExhausted,
                     _ => {},
                 }
-                var norm = ElabNormalizer<
-                    fc> {
+                var norm = ElabNormalizer<fc> {
                     pt: self.pt.*,
-                    input: b.input.*,
+                    input: self.binder.*.input.*,
                     steps: self.u.*.budgets.steps.*,
-                    caller: b.decl.*,
-                    site: b.owner.node.*,
+                    caller: self.binder.*.decl.*,
+                    site: self.binder.*.owner.node.*,
                     unit: self.u.*,
                 }
                 let pick =
@@ -527,6 +591,7 @@ impl Requirements<fc> where quote fc: *Fcu {
 
         let right = b.child(id, 1usize)!;
         return self.satisfy(b.resolve(left)!, right, 0u32) while op == ":-";
+        let equal = op == "==";
         let x = self.actual(left)!;
 
         -- An ordinary argument comparison is a runtime precondition.
@@ -535,7 +600,7 @@ impl Requirements<fc> where quote fc: *Fcu {
         return error ElabErr.TypeMismatch while fc.pool.sort(y.core) != .ty;
 
         if x.env == y.env {
-            return while self.proved(op, x.core, y.core)!;
+            return while self.proved(equal, x.core, y.core)!;
         }
 
         -- Only the caller's evidence can normalize a projection. Check
@@ -544,16 +609,16 @@ impl Requirements<fc> where quote fc: *Fcu {
         let z = self.normalize(y)!;
 
         if a.env != z.env {
-            return while op == "!=";
+            return while not equal;
             return error ElabErr.TypeMismatch;
         }
 
         return error ElabErr.TypeMismatch while a == x and z == y;
-        return error ElabErr.TypeMismatch while not self.proved(op, a.core, z.core)!;
+        return error ElabErr.TypeMismatch while not self.proved(equal, a.core, z.core)!;
     }
 
-    fn proved(*self, op: str, x: TermId, y: TermId) -> !ElabErr bool {
-        let prop: PtcProp = if op == "==" { .ty_eq(x, y) } else { .ty_neq(x, y) }
+    fn proved(*self, equal: bool, x: TermId, y: TermId) -> !ElabErr bool {
+        let prop: PtcProp = if equal { .ty_eq(x, y) } else { .ty_neq(x, y) }
         self.u.*.ptc.prove(prop, .pool = fc.pool) match {
             .proved(_) => true,
             .blocked { ... } => error ElabErr.UnresolvedMandatoryObligation,
@@ -565,13 +630,23 @@ impl Requirements<fc> where quote fc: *Fcu {
     fn discharge(*self, goal: HirNodeId) -> !ElabErr void {
         self.clause(goal, 0u32)! {
             .TypeMismatch => {
-                let forwarded = by_cases<
-                    fc>(self.binder.*.input.*, self.u.*, self.caller_frames.*) do || -> !ElabErr bool {
-                    self.clause(goal, 0u32)! {
-                        .TypeMismatch => return false,
-                        e => return error e,
-                    }
-                    true
+                let cases =
+                    by_cases<fc>(
+                        self.binder.*.input.*,
+                        self.u.*,
+                        self.caller_frames.*,
+                    )!;
+                let forwarded = cases.ref.prove_all()# {
+                    prove_case(fact) =>
+                        fact
+                            .begin<fc>(self.u.*, self.binder.*.input.*)
+                            .check(self.u.*) do || -> !ElabErr bool {
+                            self.clause(goal, 0u32)! {
+                                .TypeMismatch => return false,
+                                e => return error e,
+                            }
+                            true
+                        },
                 }
                 return error ElabErr.TypeMismatch while not forwarded!;
             },
@@ -580,27 +655,25 @@ impl Requirements<fc> where quote fc: *Fcu {
     }
 
     fn check(*self, owner: HirNodeId) -> !ElabErr void {
-        let b = self.binder.*;
-        let h = b.input.hir.*;
         var index = 0usize;
-        for i in 0usize..h.node(owner).unwrap().children.len_usize() {
-            let edge = b.child(owner, i)!;
-            let n = h.node(edge).unwrap();
+        for i in 0usize..self.binder.*.input.hir.*.node(owner).unwrap().children.len_usize() {
+            let edge = self.binder.*.child(owner, i)!;
+            let n = self.binder.*.input.hir.*.node(edge).unwrap();
             if n.element matches .clause(.clause_parameter) {
-                continue while has(n.flags, 1u16) and not b.nominal_slots();
+                continue while has(n.flags, 1u16) and not self.binder.*.nominal_slots();
                 if has(n.flags, 1024u16) {
                     return error ElabErr.InvalidCall while index >= self.inputs.len();
-                    let subject = b.formal_term(index.as(u32), b.domain_sort(edge, n))!;
+                    let subject = self.binder.*.formal_term(index.as(u32), self.binder.*.domain_sort(edge, n))!;
                     self.checking.* = edge;
                     self.bound.* = null;
-                    self.satisfy(subject, b.child(edge, 0usize)!, 0u32)!;
+                    self.satisfy(subject, self.binder.*.child(edge, 0usize)!, 0u32)!;
                 }
                 index += 1usize;
                 continue;
             }
             continue while not (n.element matches .clause(.requires_clause));
             for j in 0usize..n.children.len_usize() {
-                let goal = b.child(edge, j)!;
+                let goal = self.binder.*.child(edge, j)!;
                 self.checking.* = goal;
                 self.bound.* = null;
                 self.discharge(goal)!;
@@ -748,7 +821,14 @@ struct ElabNormalizer where quote fc: *Fcu {
 }
 
 impl luna_resolution.TermNormalizer for ElabNormalizer<fc> where quote fc: *Fcu {
-    fn normalize_comptime_call(*self, call: TermId) -> ?TermId {
+    spec fn normalization_effect(*self) -> MemoryEffect {
+        modify(self) and unit_elab.pt_elab_outcomes(self.pt.*, fc)
+    }
+
+    fn normalize_comptime_call(*self, call: TermId) -> ?TermId
+    where
+        outcomes self.normalization_effect(),
+    {
         let target = if self.unit.* is u? do {
             if u.case_subst.is_empty() {
                 call
@@ -795,8 +875,7 @@ impl TraitQuery<fc> where quote fc: *Fcu {
             _ => return error ElabErr.TypeMismatch,
         }
 
-        var norm = ElabNormalizer<
-            fc> {
+        var norm = ElabNormalizer<fc> {
             pt: self.pt.*,
             input: self.input.*,
             steps: u.budgets.steps.*,
@@ -844,7 +923,7 @@ impl TraitQuery<fc> where quote fc: *Fcu {
             .selected(record) => {
                 if self.construction.* is check? do {
                     if record.kind is .frozen_impl(d) do {
-                        check.require_impl(fc, d)!;
+                        check.require_impl(d)!;
                     }
                 }
             },
@@ -967,7 +1046,9 @@ fn parent_arguments(
     var outer = b.nested(parent)!;
     if outer.owner.item_tag == .trait_def {
         let view = luna_body_ir.BodyExprView<.body = body> { id: invoke.callee }
-        let .call(.method { iface, interface_arguments, ... }) = view else {
+        let .call(
+            .method { iface, interface_arguments, ... },
+        ) = view else {
             return error ElabErr.InvalidCall;
         }
         return error ElabErr.InvalidCall while iface != parent;
@@ -989,6 +1070,85 @@ fn parent_arguments(
     infra_inherent.receiver_inputs(outer.ref, subject)
 }
 
+struct CallRequirements where quote fc: *Fcu {
+    input: UnitInput,
+    invoke: expr_methods.Invocation,
+    metas: Slice<luna_pool.InferTermId>,
+    quotes: luna_pool.RuntimeEnvId,
+    args: Slice<calls.Argument>,
+}
+
+impl CallRequirements<fc> where quote fc: *Fcu {
+    fn check(*self, pt: *PerThread<fc>, u: *UnitElab, d: DeclId, failure: *?Unsatisfied) -> !ElabErr void {
+        -- Check both halves of witness dispatch. An implementation cannot
+        -- erase a type requirement declared by the trait method.
+        let targets = [d, self.invoke.contract.*.unwrap_or(d)];
+
+        for index in 0usize..2usize {
+            let id = targets[index].*;
+            continue while index > 0usize and id == d;
+            let file? = self.input.*.for_decl(id) else { continue; }
+            let owner? = file.owner(id) else { continue; }
+            continue while not constrained(file, owner.node);
+
+            var inputs = Vec<TypeRef>.new();
+
+            for i in 0usize..self.metas.*.len() {
+                let t = u
+                    .inf
+                    .freeze_to_type_ref(
+                        fc.pool,
+                        self.metas.*[i].*,
+                        u.body.body.locals_slice().len().as(u32),
+                    )! {
+                    _ => return error ElabErr.UnresolvedMandatoryObligation,
+                }
+
+                inputs.push(t);
+            }
+            -- Freezing may grow the pool. Open the selected declaration
+            -- against the current input only after all terms are stable.
+            let current = self.input.*.for_decl(id).ok_or(ElabErr.InvalidDeclaration)!;
+            var binder = Binder.open(fc, current, id)!;
+            binder.evidence = u;
+            let actuals = append_formals(binder.ref, u.body.body, self.args.*, inputs)!;
+
+            let phase: StagePhase = if owner.modifiers.is_comptime {
+                .comptime_phase
+            } else {
+                .runtime_phase
+            }
+            let parent = parent_arguments(binder.ref, u.body.body, self.invoke.*)!;
+            binder.origins = OriginScope { args: self.args.*, quotes: self.quotes.* }
+            var req = Requirements<fc> {
+                pt: pt,
+                u: u,
+                binder: binder.ref,
+                receiver: self.invoke.subject.*,
+                parent_inputs: parent.as_slice(),
+                inputs: actuals.as_slice(),
+                phase: phase,
+            }
+
+            req.check(owner.node)! {
+                err => {
+                    if err == ElabErr.TypeMismatch {
+                        if req.checking is site? do {
+                            let direct = (current.hir.element(site) matches .clause(.clause_parameter)?)
+                                or infra_contracts.op<fc>(current, site) == ":-";
+                            failure.* = Unsatisfied {
+                                owner: id, span: current.span(site),
+                                bound: if direct { req.bound } else { null },
+                            }
+                        }
+                    }
+                    return error err;
+                },
+            }
+        }
+    }
+}
+
 fn call(
     pt: *PerThread<fc>,
     u: *UnitElab,
@@ -1004,61 +1164,15 @@ where
     quote fc: *Fcu,
     outcomes fcu_elab_outcomes(fc) and modify(pt, u, failure) and read(metas, args),
 {
-    -- Check both halves of witness dispatch. An implementation cannot
-    -- erase a type requirement declared by the trait method.
-    let targets = [d, invoke.contract.unwrap_or(d)];
-
-    for index in 0usize..2usize {
-        let id = targets[index].*;
-        continue while index > 0usize and id == d;
-        let file? = input.for_decl(id) else { continue; }
-        let owner? = file.owner(id) else { continue; }
-        continue while not constrained(file, owner.node);
-
-        var binder = Binder.open(fc, file, id)!;
-        binder.evidence = u;
-        var inputs = Vec<TypeRef>.new();
-
-        for i in 0usize..metas.len() {
-            let t = u
-                .inf
-                .freeze_to_type_ref(fc.pool, metas[i].*, u.body.body.locals_slice().len().as(u32))! {
-                _ => return error ElabErr.UnresolvedMandatoryObligation,
-            }
-
-            inputs.push(t);
-        }
-        append_formals(binder.ref, u.body.body, args, inputs.ref)!;
-
-        let phase: StagePhase = if owner.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
-        let parent = parent_arguments(binder.ref, u.body.body, invoke)!;
-        binder.origins = OriginScope { args: args, quotes: quotes }
-        var req = Requirements<fc> {
-            pt: pt,
-            u: u,
-            binder: binder.ref,
-            receiver: invoke.subject,
-            parent_inputs: parent.as_slice(),
-            inputs: inputs.as_slice(),
-            phase: phase,
-        }
-
-        req.check(owner.node)! {
-            err => {
-                if err == ElabErr.TypeMismatch {
-                    if req.checking is site? do {
-                        let direct = (file.hir.element(site) matches .clause(.clause_parameter)?)
-                            or infra_contracts.op<fc>(file, site) == ":-";
-                        failure.* = Unsatisfied {
-                            owner: id, span: file.span(site),
-                            bound: if direct { req.bound } else { null },
-                        }
-                    }
-                }
-                return error err;
-            },
-        }
+    var check = CallRequirements<
+        fc> {
+        input: input,
+        invoke: invoke,
+        metas: metas,
+        quotes: quotes,
+        args: args,
     }
+    check.ref.check(pt, u, d, failure)
 }
 
 -- Mirror Binder.formal's numbering. A value parameter still occupies a
@@ -1067,15 +1181,15 @@ fn append_formals(
     b: *Binder,
     body: *luna_body_ir.BodyIr,
     args: Slice<calls.Argument>,
-    inputs: *Vec<TypeRef>,
-) -> !ElabErr void {
+    seed: Vec<TypeRef>,
+) -> !ElabErr Vec<TypeRef> {
+    var inputs = seed;
     let row = b.owner.*;
-    let h = b.input.hir.*;
     var position = 0usize;
 
-    for i in 0usize..h.node(row.node).unwrap().children.len_usize() {
+    for i in 0usize..b.input.hir.*.node(row.node).unwrap().children.len_usize() {
         let id = b.child(row.node, i)!;
-        let param = h.node(id).unwrap();
+        let param = b.input.hir.*.node(id).unwrap();
         continue while not (param.element matches .clause(.parameter));
 
         let slot = position;
@@ -1108,6 +1222,7 @@ fn append_formals(
 
         inputs.push(actual);
     }
+    inputs
 }
 
 fn has_comptime_call(pool: *luna_pool.SemanticPool, term: TermId, depth: u32) -> bool {
@@ -1524,7 +1639,9 @@ test deferred_bound_reduces_unpublished_comptime_predicates {
         for i in 0usize..range.len_usize() {
             let decl = unit_in.decl(i).unwrap();
             continue while unit_in.owner(decl).unwrap().item_tag
-                matches .mod_def or .use_stmt or .impl_use_stmt;
+                matches .mod_def
+                or .use_stmt
+                or .impl_use_stmt;
             let sig = infra_headers.elaborate_decl_sig(pt.ref, unit_in, decl)# {
                 luna_base.emit_diag(_) => {},
             }
@@ -1666,4 +1783,37 @@ test const_if_branch_cases_prove_comptime_predicate_requirements {
                 header,
             );
     std.panic.assert(expr_tests.program(bad.as_str(), code.ref).is_err());
+}
+
+test affine_parameter_rejects_a_linear_transfer_bound_at_the_call_site {
+    let prelude =
+        "pub typealias Any = .Any'builtin; fn erase(x: Any) {} "
+        "pub trait Linear {} pub trait Once :- Linear {} impl Once for T where T {} "
+        "struct Token { id: u32, } impl Linear for Token {} "
+        "struct Holder { value: ?Token, } "
+        "fn default_affine(x: T) where T {} fn observe(x: *T) where T {} "
+        "fn discard(x: T) where T :- Once {} "
+        "fn transfer(x: T) -> T where T :- Linear { x } ";
+    let cases = [
+        "fn run(x: Token) { discard(x) }",
+        "fn run(x: Holder) { discard(x) }",
+        "fn run(x: U) where U :- Linear { discard(x) }",
+        "fn run(x: Token) { default_affine(x) }",
+        "fn run(x: U) where U :- Linear { default_affine(x) }",
+        "fn run(x: Token) { erase(x) }",
+        "fn run(x: *Token) { observe(x) }",
+        "fn run(x: Token) -> Token { transfer(x) }",
+        "fn run(x: Holder) -> Holder { transfer(x) }",
+        "fn run(x: *Token) { discard(x) }",
+        "fn run(x: U) where U :- Once { discard(x) }",
+        "fn run(x: u32) -> u32 { transfer(x) }",
+    ];
+    for i in 0usize..cases.len() {
+        var code = 0u16;
+        let text = std.fmt.format("{}{}", prelude, cases[i].*);
+        let checked = expr_tests.program(text.as_str(), code.ref, .builtin_protocols = true);
+        if checked.is_err() != (i < 6usize) or (i < 6usize and code != luna_base.diag_codes.E2237.number) {
+            std.panic.panic("transfer requirement {} code {}", cases[i].*, code);
+        }
+    }
 }

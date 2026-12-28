@@ -18,7 +18,9 @@ fn collect(
     strings: *StringPool,
     config: ParseConfig,
 ) -> Tuple<AstTree<map, file>, usize>
-where quote map: *SourceMap, quote file: FileId,
+where
+    quote map: *SourceMap,
+    quote file: FileId,
 {
     var count = 0usize;
     let tree: AstTree<map, file> = parse_file<map, file>(tokens, strings, .config = config)# {
@@ -135,8 +137,12 @@ test changed_body_reuses_neighbors {
 
 fn compare_edit(before_text: str, after_text: str, lo: u32, hi: u32, reused: usize) {
     var map = SourceMap.new();
-    let old_file = map.add("edit.fl", before_text)! { _ => std.panic.panic("source"), }
-    let file = map.add("edit.fl", after_text)! { _ => std.panic.panic("source"), }
+    let old_file = map.add("edit.fl", before_text)! {
+        _ => std.panic.panic("source"),
+    }
+    let file = map.add("edit.fl", after_text)! {
+        _ => std.panic.panic("source"),
+    }
     var strings = StringPool.new();
     var before = scan<map.ref, old_file>(strings.ref)! {
         _ => std.panic.panic("lex"),
@@ -292,37 +298,36 @@ test declaration_families {
         "u32) -> u32; "
         "template test check where body: <|- void> {} fn main use add {} test demo use check {} predicate "
         "positive(x: u32) { x > 0 } axiom reflexive(x: T);";
-    let expected =
-        [
-            AstTag.item_nf_head,
-            AstTag.item_effect,
-            AstTag.item_effect_enum,
-            AstTag.item_struct,
-            AstTag.item_enum,
-            AstTag.item_union,
-            AstTag.item_trait,
-            AstTag.item_assoc,
-            AstTag.item_impl,
-            AstTag.item_impl_trait,
-            AstTag.item_derive,
-            AstTag.item_deriver,
-            AstTag.item_case,
-            AstTag.item_typealias,
-            AstTag.item_newtype,
-            AstTag.item_const,
-            AstTag.item_static,
-            AstTag.item_mod,
-            AstTag.item_mod_stmt,
-            AstTag.item_use,
-            AstTag.item_impl_use,
-            AstTag.item_test,
-            AstTag.item_fn_template,
-            AstTag.item_test_template,
-            AstTag.item_fn_template_inst,
-            AstTag.item_test_template_inst,
-            AstTag.item_predicate,
-            AstTag.item_axiom,
-        ];
+    let expected = [
+        AstTag.item_nf_head,
+        AstTag.item_effect,
+        AstTag.item_effect_enum,
+        AstTag.item_struct,
+        AstTag.item_enum,
+        AstTag.item_union,
+        AstTag.item_trait,
+        AstTag.item_assoc,
+        AstTag.item_impl,
+        AstTag.item_impl_trait,
+        AstTag.item_derive,
+        AstTag.item_deriver,
+        AstTag.item_case,
+        AstTag.item_typealias,
+        AstTag.item_newtype,
+        AstTag.item_const,
+        AstTag.item_static,
+        AstTag.item_mod,
+        AstTag.item_mod_stmt,
+        AstTag.item_use,
+        AstTag.item_impl_use,
+        AstTag.item_test,
+        AstTag.item_fn_template,
+        AstTag.item_test_template,
+        AstTag.item_fn_template_inst,
+        AstTag.item_test_template_inst,
+        AstTag.item_predicate,
+        AstTag.item_axiom,
+    ];
     check_tags(source, expected.as_slice());
 }
 
@@ -344,31 +349,30 @@ test postfix_type_and_contextual_families {
         "case:one true => system(), case:two else => read(t) { let a = '<.v>; let b = ~<t>; "
         "g<*T>(x).map() do |v: "
         "u32| v; x'bitvec[0..8].as(u8); f().ref.*.dyn(T).use(h).await?#; }";
-    let expected =
-        [
-            AstTag.expr_ty_ctx_expr,
-            AstTag.expr_ty_ctx_pat,
-            AstTag.expr_ty_eff,
-            AstTag.expr_ty_err,
-            AstTag.expr_ty_ptr,
-            AstTag.clause_requires,
-            AstTag.clause_outcomes,
-            AstTag.clause_outcome_case,
-            AstTag.expr_quote_pat,
-            AstTag.expr_splice_expr,
-            AstTag.expr_nf_call,
-            AstTag.expr_post_lambda,
-            AstTag.expr_take_view,
-            AstTag.expr_index_call,
-            AstTag.expr_type_cast,
-            AstTag.expr_refer,
-            AstTag.expr_deref,
-            AstTag.expr_dyn_cast,
-            AstTag.expr_handler_use,
-            AstTag.expr_await,
-            AstTag.expr_opt_prop,
-            AstTag.expr_effect_prop,
-        ];
+    let expected = [
+        AstTag.expr_ty_ctx_expr,
+        AstTag.expr_ty_ctx_pat,
+        AstTag.expr_ty_eff,
+        AstTag.expr_ty_err,
+        AstTag.expr_ty_ptr,
+        AstTag.clause_requires,
+        AstTag.clause_outcomes,
+        AstTag.clause_outcome_case,
+        AstTag.expr_quote_pat,
+        AstTag.expr_splice_expr,
+        AstTag.expr_nf_call,
+        AstTag.expr_post_lambda,
+        AstTag.expr_take_view,
+        AstTag.expr_index_call,
+        AstTag.expr_type_cast,
+        AstTag.expr_refer,
+        AstTag.expr_deref,
+        AstTag.expr_dyn_cast,
+        AstTag.expr_handler_use,
+        AstTag.expr_await,
+        AstTag.expr_opt_prop,
+        AstTag.expr_effect_prop,
+    ];
     check_tags(source, expected.as_slice());
 }
 
@@ -399,15 +403,14 @@ test labelled_contracts_and_expression_body {
     let source =
         "verified fn f(x: T) where T: Type, requires:valid allowed(x), ensures:done true "
         "{ asserts:bound true; assumes:ok true; invariant:stable true; decreases:limit 1; }";
-    let expected =
-        [
-            AstTag.clause_requires,
-            AstTag.clause_ensures,
-            AstTag.clause_asserts,
-            AstTag.clause_assumes,
-            AstTag.clause_invariant,
-            AstTag.clause_decreases,
-        ];
+    let expected = [
+        AstTag.clause_requires,
+        AstTag.clause_ensures,
+        AstTag.clause_asserts,
+        AstTag.clause_assumes,
+        AstTag.clause_invariant,
+        AstTag.clause_decreases,
+    ];
     check_tags(source, expected.as_slice());
 }
 
@@ -418,23 +421,22 @@ test pattern_families {
         "2, ref a and a is .ok(x) => 3, not null => 4, async Foo<A: t> => 5, [a, ...rest] => 6, .value "
         "{ key: _ } => "
         "7, } }";
-    let expected =
-        [
-            AstTag.pat_handler_bind,
-            AstTag.pat_bitvec,
-            AstTag.pat_range,
-            AstTag.pat_or,
-            AstTag.pat_concat,
-            AstTag.pat_guard,
-            AstTag.pat_ref,
-            AstTag.pat_and_is,
-            AstTag.pat_not,
-            AstTag.pat_async,
-            AstTag.pat_nf_app,
-            AstTag.pat_type_bind,
-            AstTag.pat_list_rest,
-            AstTag.pat_ext_app,
-        ];
+    let expected = [
+        AstTag.pat_handler_bind,
+        AstTag.pat_bitvec,
+        AstTag.pat_range,
+        AstTag.pat_or,
+        AstTag.pat_concat,
+        AstTag.pat_guard,
+        AstTag.pat_ref,
+        AstTag.pat_and_is,
+        AstTag.pat_not,
+        AstTag.pat_async,
+        AstTag.pat_nf_app,
+        AstTag.pat_type_bind,
+        AstTag.pat_list_rest,
+        AstTag.pat_ext_app,
+    ];
     check_tags(source, expected.as_slice());
 }
 
@@ -442,17 +444,16 @@ test token_buffer_parts_and_object_bodies {
     let source =
         "fn f(x: T) { let b = {{ { x: \$x, y: \$(x + 1), z: \$\$, t: \$self, q: \${x} } }} "
         "let a = { { key: 1 }, { key: 2 } } use_value() do { name: x } }";
-    let expected =
-        [
-            AstTag.expr_token_buffer,
-            AstTag.aux_buffer_token,
-            AstTag.aux_buffer_interp,
-            AstTag.aux_buffer_dollar,
-            AstTag.expr_sep_binary,
-            AstTag.expr_self_lower,
-            AstTag.expr_object,
-            AstTag.expr_post_lambda,
-        ];
+    let expected = [
+        AstTag.expr_token_buffer,
+        AstTag.aux_buffer_token,
+        AstTag.aux_buffer_interp,
+        AstTag.aux_buffer_dollar,
+        AstTag.expr_sep_binary,
+        AstTag.expr_self_lower,
+        AstTag.expr_object,
+        AstTag.expr_post_lambda,
+    ];
     check_tags(source, expected.as_slice());
 }
 
@@ -461,14 +462,13 @@ test macro_families {
         "define fixed 2 { fn \$0() { \$1 } } \$fixed one 1 define many 2 ... { const \$0 = \$1; } "
         "\$many A 1 B 2 \$ define wrap(x) { (\$x) } \$wrap(1 + 2) @use m.*; @path(1, 2); @path { {x} "
         "[y] } fn f() { let buf = {{ abc (\$x) }} let data = @builtin.include_str(\"input.fl\"); }";
-    let expected =
-        [
-            AstTag.item_macro_define,
-            AstTag.item_macro_use,
-            AstTag.item_macro_call,
-            AstTag.expr_token_buffer,
-            AstTag.expr_macro_call,
-        ];
+    let expected = [
+        AstTag.item_macro_define,
+        AstTag.item_macro_use,
+        AstTag.item_macro_call,
+        AstTag.expr_token_buffer,
+        AstTag.expr_macro_call,
+    ];
     check_tags(source, expected.as_slice());
 }
 
@@ -545,11 +545,11 @@ test arena_and_escaped_dump {
     let id = tree.top_levels()[0usize].node.*;
     let view = views
         .AstNodeView<
-            map.ref,
-            file,
-            .tree = tree.ref,
-            .A = ArenaAllocator,
-            .allocator = arena.ref> { id: id }
+        map.ref,
+        file,
+        .tree = tree.ref,
+        .A = ArenaAllocator,
+        .allocator = arena.ref> { id: id }
     let .item(item) = view else { std.panic.panic("arena item"); }
     std.panic.assert_eq(item.kind, AstTag.item_const);
     var out = String.new();

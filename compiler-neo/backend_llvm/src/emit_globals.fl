@@ -1,5 +1,6 @@
 {-
-    Addressable data uses one linkonce_odr symbol per declaration.
+    Named static storage is shared by declaration. Promoted constants
+    use the concrete type and initializer, including relocations.
     A constant's initializer is built from its frozen representation,
     independent of any particular function's stack or execution order.
 -}
@@ -35,6 +36,42 @@ struct Image {
 }
 
 impl Image {
+    fn identity(
+        *self,
+        m: *emit.Program,
+        core: TermId,
+        target: ?GlobalRuntimeId,
+    ) -> !LlvmBackendErr Digest256 {
+        var hash = luna_base.Blake3Hasher.new();
+        hash.write_str("FL3.constant");
+        let type_bytes = m.pool.*.canonical_term_digest(core).bytes;
+        hash.write_bytes(type_bytes.as_slice());
+        hash.write_u64(self.bytes.len().as(u64));
+        hash.write_bytes(self.bytes.as_slice());
+        hash.write_u32(if target is id? do { id.raw_u32() } else { u32.MAX });
+        hash.write_u64(self.texts.len().as(u64));
+        for i in 0usize..self.texts.len() {
+            let text = self.texts.get(i).unwrap();
+            let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+            let value = info.strings.*.get(text.key).ok_or(LlvmBackendErr.VerificationFailed)!;
+            hash.write_u64(text.offset.as(u64));
+            hash.write_u64(value.len().as(u64));
+            hash.write_str(value);
+        }
+        hash.write_u64(self.option_relocs.len().as(u64));
+        for i in 0usize..self.option_relocs.len() {
+            let slot = self.option_relocs.get(i).unwrap();
+            let name = m.symbol(slot.key);
+            hash.write_u64(slot.offset.as(u64));
+            let subject_bytes = m.pool.*.canonical_term_digest(slot.subject).bytes;
+            hash.write_bytes(subject_bytes.as_slice());
+            hash.write_u64(name.as_str().len().as(u64));
+            hash.write_str(name.as_str());
+            hash.write_u32(slot.env_count.as(u32));
+        }
+        hash.finish_256()
+    }
+
     fn text(*self, at: u32, key: SymId) -> !LlvmBackendErr void {
         return error LlvmBackendErr.VerificationFailed while at % 8u32 != 0u32;
         let entry = TextRelocation { offset: at.as(usize) / 8usize, key: key }
@@ -174,7 +211,8 @@ impl:globals FnCtx {
                         ok! => ok,
                         error _ => return false,
                     }
-                    return false while not self.eval_const_inst(out, unit_index, child, f_ty, at + f_off, depth + 1u32);
+                    return false while not self
+                        .eval_const_inst(out, unit_index, child, f_ty, at + f_off, depth + 1u32);
                 }
                 true
             },
@@ -190,7 +228,8 @@ impl:globals FnCtx {
                         ok! => ok,
                         error _ => return false,
                     }
-                    return false while not self.eval_const_inst(out, unit_index, child, f_ty, at + f_off, depth + 1u32);
+                    return false while not self
+                        .eval_const_inst(out, unit_index, child, f_ty, at + f_off, depth + 1u32);
                 }
                 true
             },
@@ -212,7 +251,8 @@ impl:globals FnCtx {
                         ok! => ok,
                         error _ => return false,
                     }
-                    return false while not self.eval_const_inst(out, unit_index, child, f_ty, at + f_off, depth + 1u32);
+                    return false while not self
+                        .eval_const_inst(out, unit_index, child, f_ty, at + f_off, depth + 1u32);
                 }
                 true
             },
@@ -227,10 +267,10 @@ impl:globals FnCtx {
                         return false;
                     }
                 }
-                if out.add(at, layout.align * 8u32, code.as(u64)) matches error _ {
+                if out.add(at, layout.tagged_payload_offset() * 8u32, code.as(u64)) matches error _ {
                     return false;
                 }
-                var offset = layout.align * 8u32;
+                var offset = layout.tagged_payload_offset() * 8u32;
                 for i in 0usize..c.fields.len() {
                     let unit = m.cgu.*.units[unit_index];
                     let child? = unit.input(c.fields, i) else { return false; }
@@ -241,7 +281,8 @@ impl:globals FnCtx {
                     }
                     let a = item.align * 8u32;
                     offset += (a - offset % a) % a;
-                    return false while not self.eval_const_inst(out, unit_index, child, c_ty.term(), at + offset, depth + 1u32);
+                    return false while not self
+                        .eval_const_inst(out, unit_index, child, c_ty.term(), at + offset, depth + 1u32);
                     offset += item.size.as(u32) * 8u32;
                 }
                 true
@@ -437,7 +478,7 @@ impl:globals FnCtx {
                     return;
                 }
             }
-            let off = m.layout(ty)!.align * 8u32;
+            let off = m.layout(ty)!.tagged_payload_offset() * 8u32;
             out.add(base, off, index.as(u64))!;
             base += off;
             core = m.member(ty, index.as(usize))!;
@@ -460,9 +501,11 @@ impl:globals FnCtx {
         core: TermId,
     ) -> !LlvmBackendErr Operand {
         let m = self.module.*;
-        for i in 0usize..m.globals.len() {
-            let item = m.globals.get(i).unwrap();
-            if item.decl == decl {
+        if source.is_none() {
+            for i in 0usize..m.globals.len() {
+                let item = m.globals.get(i).unwrap();
+                continue while item.decl != decl or item.constant.is_some();
+                return error LlvmBackendErr.VerificationFailed while item.core != core;
                 return ir.keep(.pointer, ir.f.*.global_address(item.symbol).unwrap());
             }
         }
@@ -476,18 +519,15 @@ impl:globals FnCtx {
             data.bytes.push(0u8);
         }
 
+        var target: ?GlobalRuntimeId = null;
         var initializer: ?llvm_kit.Value = null;
         if meta.value is value? do {
             let tag = m.pool.*.tag_of(value);
             if tag == RawTermTag.runtime_global_addr {
-                let addr =
-                    self
-                        .global_ptr(
-                            ir,
-                            GlobalRuntimeId
-                                .new(m.pool.*.data_of(value))
-                                .ok_or(LlvmBackendErr.VerificationFailed)!,
-                        )!;
+                let id =
+                    GlobalRuntimeId.new(m.pool.*.data_of(value)).ok_or(LlvmBackendErr.VerificationFailed)!;
+                target = id;
+                let addr = self.global_ptr(ir, id)!;
                 initializer = ir.resolve_value(addr);
             } else {
                 self.frozen_image(data.ref, value, core, 0u32, 0u32)!;
@@ -519,8 +559,18 @@ impl:globals FnCtx {
             return error LlvmBackendErr.UnsupportedIirOp while size.size != 0u64;
         }
 
-        let (pkg, origin) = m.owner(decl);
-        let name = std.fmt.format("_FL3D{}_{}_{}", pkg, origin, decl.raw_u32());
+        var identity: ?Digest256 = null;
+        if source.is_some() {
+            let digest = data.identity(m, core, target)!;
+            for i in 0usize..m.globals.len() {
+                let item = m.globals.get(i).unwrap();
+                if item.decl == decl and item.constant == digest {
+                    return ir.keep(.pointer, ir.f.*.global_address(item.symbol).unwrap());
+                }
+            }
+            identity = digest;
+        }
+        let name = m.storage_symbol(decl, identity);
         let value = if initializer is init? do { init } else { self.image_constant(ir, data.ref)! }
         let mutable = source.is_none() or not data.option_relocs.is_empty();
         let global = if mutable {
@@ -536,14 +586,15 @@ impl:globals FnCtx {
         global.symbol(.link_once_odr).unwrap();
         global.alignment(size.align).unwrap();
         let result = ir.keep(.pointer, ir.f.*.global_address(global).unwrap());
-        m.globals.push(emit.Static { decl: decl, symbol: global });
+        let index = m.globals.len();
+        m.globals.push(emit.Static { decl: decl, core: core, constant: identity, symbol: global });
         for i in 0usize..data.option_relocs.len() {
             let reloc = data.option_relocs.get(i).unwrap();
             m
                 .pending_ctors
                 .push(
                     emit.PendingOptionCtor {
-                        decl: decl,
+                        index: index,
                         offset: reloc.offset,
                         subject: reloc.subject,
                         key: reloc.key,
@@ -616,7 +667,12 @@ test read_frozen_static_from_two_references {
 test global_address_and_value_have_distinct_load_semantics {
     var strings = StringPool.new();
     var pool = SemanticPool.new();
-    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
     info
         .declarations
         .push(
@@ -721,5 +777,70 @@ test symbol_storage_preserves_text_in_nested_static_images {
         let cast = u.encode(condition.as_slice(), conv.as_slice());
         u.root = u.append(RawIirOp.unary_conv, cast, u.return_ty, e, span);
         emit_data.execute(pool.ref, u, if i == 1usize { 0i32 } else { 1i32 }, .info = info.ref);
+    }
+}
+
+test promoted_constants_share_only_the_same_concrete_type_and_initializer {
+    var strings = StringPool.new();
+    var pool = SemanticPool.new();
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    info
+        .declarations
+        .push(
+            CodegenDecl {
+                name: SymId.empty,
+                kind: .structure,
+                fields: ExtraSlice.EMPTY,
+                value: null,
+                signature: null,
+            },
+        );
+    var u = emit_data.test_unit(pool.ref);
+    let e = RuntimeEnvId.empty;
+    let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let values =
+        [(TermId.ty_u8, 1u64), (TermId.ty_u64, 19u64), (TermId.ty_u64, 11u64), (TermId.ty_u64, 11u64)];
+    var sum = u.append(.lit_u64, 0u64, u.return_ty, e, s);
+    for i in 0usize..values.len() {
+        let (core, n) = values[i].*;
+        let ty = TypeId.from_term(pool.ref, core).unwrap();
+        let ptr = pool.alloc_term(.pointer, core.raw_u32());
+        let addr_ty = TypeId.from_term(pool.ref, ptr).unwrap();
+        let value = u.append(.lit_u64, n, ty, e, s);
+        let lift_data = u.encode([value].as_slice(), [0u32].as_slice());
+        let addr = u.append(.const_addr, lift_data, addr_ty, e, s);
+        let read = u.encode([addr].as_slice(), Slice<u32>.empty());
+        let loaded = u.append(.read_ptr, read, ty, e, s);
+        let cast = u.encode([loaded].as_slice(), [6u32].as_slice());
+        let next = u.append(.unary_conv, cast, u.return_ty, e, s);
+        let flags = [luna_body_ir.RawOp.int_add.code().as(u32), 0u32];
+        let add = u.encode([sum, next].as_slice(), flags.as_slice());
+        sum = u.append(.int_binary, add, u.return_ty, e, s);
+    }
+    u.root = sum;
+    u.refresh_hash(pool.ref);
+    let host = backend.LlvmBackend.open().unwrap();
+    var cfg = tests.config(0u8, .llvm_ir_text);
+    cfg.info = info.ref;
+    let plan = tests.single_unit_plan(u, cfg, pool.ref);
+    let cgu = plan.groups[0usize];
+    let ir = String.from_utf8_vec(host.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
+    var count = 0usize;
+    for line in ir.as_str().split("\n") {
+        if line.starts_with("@_FL3D") {
+            count += 1usize;
+        }
+    }
+    std.panic.assert_eq(count, 3usize);
+    cfg.artifact = .native_object;
+    for i in 0u8..2u8 {
+        cfg.opt_level = 2u8 * i;
+        let obj = host.compile_cgu(cgu, pool.ref, cfg.ref).unwrap();
+        std.panic.assert_eq(tests.run(obj.as_slice()), 42i32);
     }
 }

@@ -197,7 +197,7 @@ pub trait OptionalOps where T {
         outcomes modify(self) and kill(self.*'cell) and io_effect();
     fn replace(*self, value: T) -> ?T
     where
-        outcomes modify(self, value'reach) and kill(self.*'cell) and heap_effect();
+        outcomes modify(self, value'reach) and kill(self.*'cell) and connect(value'cell, self) and heap_effect();
 
     fn ok_or(self, err: E) -> !E T where E;
     fn ok_or_else(self, err: %c fn() -> E) -> &opt_or_else_view(self, err) !E T
@@ -474,7 +474,7 @@ impl OptionalOps<T> for ?T where T {
 
     fn replace(*self, value: T) -> ?T
     where
-        outcomes modify(self, value'reach) and kill(self.*'cell) and heap_effect(),
+        outcomes modify(self, value'reach) and kill(self.*'cell) and connect(value'cell, self) and heap_effect(),
     {
         unsafe { raw.replace(self, value) }
     }

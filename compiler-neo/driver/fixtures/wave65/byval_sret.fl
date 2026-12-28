@@ -4,7 +4,9 @@ struct Triple {
     c: u64,
 }
 
-typealias Combine = ^attrs.abi(.c) fn(Triple, Triple) -> Triple;
+typealias Combine =
+    ^attrs.abi(.c)
+    fn(Triple, Triple) -> Triple;
 
 ^attrs.abi(.c)
 fn combine(x: Triple, y: Triple) -> Triple {

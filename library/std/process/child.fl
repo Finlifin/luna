@@ -12,6 +12,7 @@ use hal.fd.OwnedFd;
 use io.errors.{IoErr, check}
 use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_domain_alloc}
 use spawn_other;
+use time.{Duration, Instant, sleep}
 use stdio.{ChildStderr, ChildStdin, ChildStdout, ExitStatus, Output}
 
 const SIGKILL: i32 = 9i32;
@@ -38,12 +39,23 @@ where
     true
 }
 
+-- A zero timeout means an unbounded wait. Recompute after EINTR,
+-- and after every read, including when just one pipe remains open.
+fn remaining_ms(started: Instant, timeout_ms: u64) -> i32 {
+    return -1i32 while timeout_ms == 0u64;
+    let elapsed = started.elapsed().as_millis();
+    return 0i32 while elapsed >= timeout_ms.as(u128);
+    (timeout_ms - elapsed.as(u64)).min(i32.MAX.as(u64)).as(i32)
+}
+
 fn drain_two_pipes(
+    started: Instant,
+    timeout_ms: u64,
     out_fd_opt: ?OwnedFd,
     err_fd_opt: ?OwnedFd,
     stdout_buf: *Vec<u8, .A = A, .allocator = alloc>,
     stderr_buf: *Vec<u8, .A = A, .allocator = alloc>,
-) -> ![AllocErr, IoErr] void
+) -> ![AllocErr, IoErr] bool
 where
     A: Type,
     requires A :- Allocator,
@@ -72,20 +84,12 @@ where
                 null => -1i32,
             }
             break while out_raw < 0i32 and err_raw < 0i32;
-            if out_raw >= 0i32 and err_raw < 0i32 {
-                if (read_fd_chunk_linux<A, alloc>(out_raw, stdout_buf)!) {
-                    out_fd = null;
-                }
-                continue;
-            }
-            if err_raw >= 0i32 and out_raw < 0i32 {
-                if (read_fd_chunk_linux<A, alloc>(err_raw, stderr_buf)!) {
-                    err_fd = null;
-                }
-                continue;
-            }
+            let remaining = remaining_ms(started, timeout_ms);
+            return true while remaining == 0i32;
+            -- poll ignores negative descriptors, so the same deadline
+            -- applies after either stream reaches EOF.
             var pfds: Array<hal.linux.PollFd, 2> = [hal.linux.PollFd.new(out_raw, hal.linux.POLLIN), hal.linux.PollFd.new(err_raw, hal.linux.POLLIN)];
-            let rc = unsafe { hal.linux.sys_poll(builtin.mem.ptr_addr(pfds.ref), 2u64, -1i32) }
+            let rc = unsafe { hal.linux.sys_poll(builtin.mem.ptr_addr(pfds.ref), 2u64, remaining) }
             continue while rc == hal.linux.interrupted;
             let _ = check(rc)!;
             let rev0 = pfds[0].*.revents();
@@ -104,6 +108,7 @@ where
     } else {
         spawn_other.drain_two_pipes_other<A, alloc>(out_fd_opt, err_fd_opt, stdout_buf, stderr_buf)!;
     }
+    false
 }
 
 pub fn reap_pid_blocking(pid: i32, status_out: *i32) -> !IoErr void {
@@ -224,7 +229,10 @@ impl Child {
         status
     }
 
-    pub fn try_wait_with_output(self) -> ![AllocErr, IoErr] Output<.A = A, .allocator = allocator>
+    -- Capture both streams with one deadline. On expiry retain the bytes
+    -- already read, terminate the child if necessary and reap it. This
+    -- also bounds the wait when a descendant keeps a pipe open.
+    pub fn try_wait_with_output(self, .timeout_ms: u64 = 0u64) -> ![AllocErr, IoErr] Output<.A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -237,17 +245,43 @@ impl Child {
 
         var stdout_buf = Vec<u8, .A = A, .allocator = allocator>.new();
         var stderr_buf = Vec<u8, .A = A, .allocator = allocator>.new();
-        drain_two_pipes<A, allocator>(out_fd, err_fd, stdout_buf.ref, stderr_buf.ref)!;
+        let started = Instant.now();
+        var expired = drain_two_pipes<A, allocator>(
+            started, timeout_ms, out_fd, err_fd, stdout_buf.ref, stderr_buf.ref,
+        )! {
+            err => {
+                let _ = child.kill();
+                return error err;
+            },
+        }
+        -- A child may close both streams long before it exits.
+        if not expired and timeout_ms != 0u64 {
+            while child.try_wait()!.is_none() {
+                let remaining = remaining_ms(started, timeout_ms);
+                if remaining == 0i32 {
+                    expired = true;
+                    break;
+                }
+                sleep(Duration.from_millis(remaining.as(u64).min(5u64)));
+            }
+        }
+        if expired {
+            if child.try_wait()!.is_none() {
+                child.kill()!;
+            }
+        }
         let status = child.wait()!;
-        Output<.A = A, .allocator = allocator> { status: status, stdout: stdout_buf, stderr: stderr_buf }
+        Output<.A = A, .allocator = allocator> {
+            status: status, stdout: stdout_buf, stderr: stderr_buf, timed_out: expired,
+        }
     }
 
-    pub fn wait_with_output(self) -> !DecideAllocErr(allocator) !IoErr Output<.A = A, .allocator = allocator>
+    pub fn wait_with_output(self, .timeout_ms: u64 = 0u64) -> !DecideAllocErr(allocator) !IoErr Output<.A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        deliver_domain_alloc<allocator>(IoErr, self.try_wait_with_output<.A = A, .allocator = allocator>())
+        deliver_domain_alloc<allocator>(IoErr, self.try_wait_with_output<.A = A, .allocator = allocator>(.timeout_ms = timeout_ms))
     }
 }

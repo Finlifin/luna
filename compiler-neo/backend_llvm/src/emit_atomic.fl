@@ -190,7 +190,7 @@ impl:atomic_intrinsics IntrinsicCall {
                 let value = self.input_core(cas.select(2usize, 1usize))!;
                 return error LlvmBackendErr.VerificationFailed while value != ty;
             }
-            signed = m.signed(ty);
+            signed = m.signed(ty)!;
         }
 
         let slot = w.ir.alloc_slot(k);

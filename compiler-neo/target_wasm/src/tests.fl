@@ -17,8 +17,10 @@ use leb128.{
     encode_uleb32,
     try_checked_u32_len,
 }
-use lower_flow.{WasmLowerConfig, lower_flow_to_wasm}
+use lower_flow.{WasmFunction, WasmLowerConfig, WasmLowerOutput, lower_flow_to_wasm, lower_wasm_program}
+use luna_base.Digest256;
 use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, PurityTier, SymId, str_as_bytes}
+use luna_flow_ir.native_rodata.{DataRelocEntry, RodataEntry}
 use luna_flow_ir.{
     FlowGraph,
     FlowNodeColdRow,
@@ -312,8 +314,7 @@ test wasm_mvp_bulk_simd_encoding {
             0x64u8,
             0xFDu8,
             0x79u8,
-        ]
-            .as_slice(),
+        ].as_slice(),
     );
 }
 
@@ -323,7 +324,9 @@ test wasm_import_field_can_borrow_an_earlier_import_name {
     m.add_import("m", "borrowed", WasmImportDesc.func(t)).unwrap();
     let part = m.str_bytes_slice().slice(1usize, 9usize).unwrap();
     let field = std.text.from_utf8(part.ref).unwrap();
-    m.add_import("a second module name that grows the original slab", field, WasmImportDesc.func(t)).unwrap();
+    m
+        .add_import("a second module name that grows the original slab", field, WasmImportDesc.func(t))
+        .unwrap();
     let span = m.import_at(1usize).unwrap().field_name;
     let bytes = m.str_bytes_slice().slice(span.start_usize(), span.end_usize()).unwrap();
     std.panic.assert_eq(std.text.from_utf8(bytes.ref).unwrap(), "borrowed");
@@ -557,7 +560,10 @@ fn build_structured_gamma_theta_simd_flow() -> FlowGraph {
                 owner_node: mut_loop.owner_node,
                 parent: mut_loop.parent,
                 args: mut_loop.args,
-                results: mut_loop.results,
+                results: g
+                    .push_extra_words(
+                        [FlowValId.out_at(n_loop_body.raw_u32()).unwrap().raw_u32()].as_slice(),
+                    ),
                 state_in: mut_loop.state_in,
                 state_out: mut_loop.state_out,
                 nodes: loop_nodes,
@@ -653,7 +659,7 @@ test flow_to_wasm_structured_gamma_theta_simd_e2e {
     std.panic.assert(out.product.header.wire.is_valid_alignment());
 
     -- Inspect generated Wasm instruction stream for structured control + SIMD128 prefix
-    -- Also verify `region_arg(0..1)` (locals 0..1) did NOT collide with `node(0..2)` locals (>= 3)
+    -- Region arguments and node outputs occupy distinct local indices.
     let fn_body = out.module.code_at(0usize).unwrap();
     std.panic.assert(fn_body.total_locals.* >= 6u32);
     let code = fn_body.code_bytes();
@@ -929,8 +935,7 @@ test flow_to_wasm_canonical_subops_ptr_elem_and_bit_slice {
                     n_px.raw_u32(),
                     n_cm.raw_u32(),
                     n_ret.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     g.try_update_region_row(root_rid, rrow)! {
         _ => std.panic.panic("update root region failed"),
@@ -1192,8 +1197,7 @@ test wave3_wasm_gamma_switch_dense_sparse_and_stack_slot_loop {
                     n_ld16b.raw_u32(),
                     n_dense.raw_u32(),
                     n_sparse.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     g.try_update_region_row(root_rid, rrow)! {
         _ => std.panic.panic("update root failed"),
@@ -1500,6 +1504,8 @@ test wave3_wasm_simd_op_simd_mem_err_and_runtime_bitops {
             );
     var crow = g.region_row(catch_rid).unwrap();
     crow.nodes = g.push_extra_words([n_catch_c.raw_u32()].as_slice());
+    crow.results =
+        g.push_extra_words([FlowValId.out_at(n_catch_c.raw_u32()).unwrap().raw_u32()].as_slice());
     g.try_update_region_row(catch_rid, crow)! {
         _ => std.panic.panic("update catch_rid failed"),
     }
@@ -1527,6 +1533,27 @@ test wave3_wasm_simd_op_simd_mem_err_and_runtime_bitops {
                 RuntimeEnvId.empty,
             );
 
+    -- The normal arm and the propagation arm both return tag/payload.
+    let normal_ret =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [v_ew].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            [luna_flow_ir.FLOW_RET_ABI_PAIR16, 16u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
     var rrow = g.region_row(root_rid).unwrap();
     rrow.nodes =
         g
@@ -1542,8 +1569,8 @@ test wave3_wasm_simd_op_simd_mem_err_and_runtime_bitops {
                     n_ew.raw_u32(),
                     n_ee.raw_u32(),
                     n_ee_catch.raw_u32(),
-                ]
-                    .as_slice(),
+                    normal_ret.raw_u32(),
+                ].as_slice(),
             );
     g.try_update_region_row(root_rid, rrow)! {
         _ => std.panic.panic("update root failed"),
@@ -1878,8 +1905,7 @@ test wave4_wasm_region_out_and_mulhi_27_to_30 {
                     n_gb.raw_u32(),
                     n_ro.raw_u32(),
                     n_add.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     g.try_update_region_row(root_rid, rrow)! {
         _ => std.panic.panic("update wave4 wasm root failed"),
@@ -2034,8 +2060,7 @@ test wasm_dedicated_memory_float_ref_and_table_ops {
             0x11u8,
             0x00u8,
             0x01u8,
-        ]
-            .as_slice(),
+        ].as_slice(),
     );
 }
 
@@ -2107,8 +2132,7 @@ test wasm_natural_align_and_exact_simd_lanes {
             0xFDu8,
             0x21u8,
             0x01u8, -- f64x2.extract_lane 1
-        ]
-            .as_slice(),
+        ].as_slice(),
     );
 
     -- Verify shuffle header `0xFD 0x0D` + 16 lanes (0..7, 16..22, 31)
@@ -2632,8 +2656,7 @@ test snd_nat_01_wasm_simd_swizzle_dyn_u8_u32_f32_and_32b_reject {
                             [
                                 FlowValId.out_at(n_t.raw_u32()).unwrap(),
                                 FlowValId.out_at(n_i.raw_u32()).unwrap(),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                             Slice<StateChainId>.empty(),
                             [ty_i64].as_slice(),
                             Slice<StateChainId>.empty(),
@@ -2764,7 +2787,9 @@ test wasm_start_signature_and_funcref_element_table_validation {
     m.add_import("env", "init_ok", WasmImportDesc.func(t_void)).unwrap();
     m.add_import("env", "init_bad", WasmImportDesc.func(t_arg)).unwrap();
 
-    let def_ret = m.add_func(t_ret, WasmFuncBody.new(0u32)).unwrap();
+    var returns_i64 = WasmFuncBody.new(0u32);
+    returns_i64.i64_const(0i64);
+    let def_ret = m.add_func(t_ret, returns_i64).unwrap();
     let def_void = m.add_func(t_void, WasmFuncBody.new(0u32)).unwrap();
     let def_ext_tbl = m.add_table(RefType.externref, Limits.unbounded(1u32)).unwrap();
 
@@ -2827,136 +2852,131 @@ test wasm_core20_binary_structural_validator_accepts_and_rejects {
         );
 
     -- Reject out-of-order standard sections (Memory(5) before Type(1))
-    let bad_order =
-        [
-            0x00u8,
-            0x61u8,
-            0x73u8,
-            0x6Du8,
-            0x01u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            5u8,
-            3u8,
-            1u8,
-            0u8,
-            1u8,
-            1u8,
-            1u8,
-            0u8,
-        ];
+    let bad_order = [
+        0x00u8,
+        0x61u8,
+        0x73u8,
+        0x6Du8,
+        0x01u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        5u8,
+        3u8,
+        1u8,
+        0u8,
+        1u8,
+        1u8,
+        1u8,
+        0u8,
+    ];
     std.panic.assert(validate_wasm_binary(bad_order.as_slice()) matches error WasmErr.InvalidSectionId);
 
     -- Reject Function section without matching Code section count
-    let bad_fc_mismatch =
-        [
-            0x00u8,
-            0x61u8,
-            0x73u8,
-            0x6Du8,
-            0x01u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            1u8,
-            4u8,
-            1u8,
-            0x60u8,
-            0u8,
-            0u8,
-            3u8,
-            2u8,
-            1u8,
-            0u8,
-        ];
+    let bad_fc_mismatch = [
+        0x00u8,
+        0x61u8,
+        0x73u8,
+        0x6Du8,
+        0x01u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        1u8,
+        4u8,
+        1u8,
+        0x60u8,
+        0u8,
+        0u8,
+        3u8,
+        2u8,
+        1u8,
+        0u8,
+    ];
     std
         .panic
         .assert(validate_wasm_binary(bad_fc_mismatch.as_slice()) matches error WasmErr.SignatureMismatch);
 
     -- Reject duplicate export names in raw binary
-    let bad_dup_export =
-        [
-            0x00u8,
-            0x61u8,
-            0x73u8,
-            0x6Du8,
-            0x01u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            5u8,
-            3u8,
-            1u8,
-            0u8,
-            1u8,
-            7u8,
-            9u8,
-            2u8,
-            1u8,
-            0x61u8,
-            2u8,
-            0u8,
-            1u8,
-            0x61u8,
-            2u8,
-            0u8,
-        ];
+    let bad_dup_export = [
+        0x00u8,
+        0x61u8,
+        0x73u8,
+        0x6Du8,
+        0x01u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        5u8,
+        3u8,
+        1u8,
+        0u8,
+        1u8,
+        7u8,
+        9u8,
+        2u8,
+        1u8,
+        0x61u8,
+        2u8,
+        0u8,
+        1u8,
+        0x61u8,
+        2u8,
+        0u8,
+    ];
     std.panic.assert(validate_wasm_binary(bad_dup_export.as_slice()) matches error WasmErr.DuplicateExport);
 
     -- Reject memory limits > 65536 pages in raw binary (min = 65537 -> [0x81, 0x80, 0x04])
-    let bad_mem_cap =
-        [
-            0x00u8,
-            0x61u8,
-            0x73u8,
-            0x6Du8,
-            0x01u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            5u8,
-            5u8,
-            1u8,
-            0u8,
-            0x81u8,
-            0x80u8,
-            0x04u8,
-        ];
+    let bad_mem_cap = [
+        0x00u8,
+        0x61u8,
+        0x73u8,
+        0x6Du8,
+        0x01u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        5u8,
+        5u8,
+        1u8,
+        0u8,
+        0x81u8,
+        0x80u8,
+        0x04u8,
+    ];
     std.panic.assert(validate_wasm_binary(bad_mem_cap.as_slice()) matches error WasmErr.InvalidLimits);
 
     -- Reject non-void start function in raw binary
-    let bad_start =
-        [
-            0x00u8,
-            0x61u8,
-            0x73u8,
-            0x6Du8,
-            0x01u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            1u8,
-            5u8,
-            1u8,
-            0x60u8,
-            1u8,
-            0x7Fu8,
-            0u8,
-            3u8,
-            2u8,
-            1u8,
-            0u8,
-            8u8,
-            1u8,
-            0u8,
-            10u8,
-            4u8,
-            1u8,
-            2u8,
-            0u8,
-            0x0Bu8,
-        ];
+    let bad_start = [
+        0x00u8,
+        0x61u8,
+        0x73u8,
+        0x6Du8,
+        0x01u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        1u8,
+        5u8,
+        1u8,
+        0x60u8,
+        1u8,
+        0x7Fu8,
+        0u8,
+        3u8,
+        2u8,
+        1u8,
+        0u8,
+        8u8,
+        1u8,
+        0u8,
+        10u8,
+        4u8,
+        1u8,
+        2u8,
+        0u8,
+        0x0Bu8,
+    ];
     std.panic.assert(validate_wasm_binary(bad_start.as_slice()) matches error WasmErr.SignatureMismatch);
 }
 
@@ -3052,8 +3072,7 @@ test wasm_multiwidth_simd128_i16x8_i32x4_i64x2_lowering {
                             [
                                 FlowValId.out_at(n_splat32_a.raw_u32()).unwrap(),
                                 FlowValId.out_at(n_splat32_b.raw_u32()).unwrap(),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                             Slice<StateChainId>.empty(),
                             [ty_i64].as_slice(),
                             Slice<StateChainId>.empty(),
@@ -3134,8 +3153,7 @@ test wasm_multiwidth_simd128_i16x8_i32x4_i64x2_lowering {
                     n_bmask32.raw_u32(),
                     n_splat64.raw_u32(),
                     n_ext64.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     rrow.results = g.push_extra_words([FlowValId.out_at(n_ext64.raw_u32()).unwrap().raw_u32()].as_slice());
     g.try_update_region_row(r0, rrow)! {
@@ -3212,4 +3230,668 @@ test wasm_multiwidth_simd128_i16x8_i32x4_i64x2_lowering {
         _ => std.panic.panic("update rb failed"),
     }
     std.panic.assert(lower_flow_to_wasm(gbad.ref, cfg) matches error WasmErr.UnsupportedFlowOp);
+}
+
+fn control_fixture() -> FlowGraph {
+    var g = FlowGraph.new(make_wasm_cgu_key().physical, SymId.new(91u32).unwrap());
+    let root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p4,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                }
+            );
+    g.root_region = root;
+    g
+}
+
+fn wasm_node(g: *FlowGraph, op: FlowOpKind, ty: TypeId, data: u64, packet: bool) -> FlowValId {
+    let flags = if packet { FlowNodeFlags.PURE_PACKET } else { FlowNodeFlags.PURE_INLINE }
+    let nid =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: op,
+                    flags: flags,
+                    region: g.root_region.*.unwrap(),
+                    result_ty: ty,
+                    data: data,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    FlowValId.out_at(nid.raw_u32()).unwrap()
+}
+
+fn wasm_packet(
+    g: *FlowGraph,
+    op: FlowOpKind,
+    ty: TypeId,
+    args: Slice<FlowValId>,
+    aux: Slice<u32>,
+) -> FlowValId {
+    let data =
+        g
+            .encode_packet(
+                args,
+                Slice<StateChainId>.empty(),
+                [ty].as_slice(),
+                Slice<StateChainId>.empty(),
+                aux,
+            );
+    wasm_node(g, op, ty, data, true)
+}
+
+fn set_wasm_root(g: *FlowGraph, args: Slice<FlowValId>, results: Slice<FlowValId>) {
+    let root = g.root_region.*.unwrap();
+    var row = g.region_row(root).unwrap();
+    var words = Vec<u32>.new();
+    for i in 0usize..g.node_count() {
+        words.push(i.as(u32));
+    }
+    row.nodes = g.push_extra_words(words.as_slice());
+    words.clear();
+    for i in 0usize..args.len() {
+        words.push(args[i].*.raw_u32());
+    }
+    row.args = g.push_extra_words(words.as_slice());
+    words.clear();
+    for i in 0usize..results.len() {
+        words.push(results[i].*.raw_u32());
+    }
+    row.results = g.push_extra_words(words.as_slice());
+    g.try_update_region_row(root, row)! {
+        _ => std.panic.panic("could not update root region"),
+    }
+}
+
+fn test_wasm_config() -> WasmLowerConfig {
+    WasmLowerConfig {
+        key: make_wasm_cgu_key(),
+        hydrate_group: HydrateGroupId.primary,
+        export_name: "compute",
+    }
+}
+
+test root_results_are_explicit_ordered_and_allow_zero_values {
+    var g = control_fixture();
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let arg = g.alloc_typed_arg(ty);
+    let first = wasm_node(g.ref, .const_int, ty, 7u64, false);
+    let _ = wasm_node(g.ref, .const_int, ty, 9u64, false);
+    set_wasm_root(g.ref, [arg].as_slice(), [first, arg].as_slice());
+    let pair = lower_flow_to_wasm(g.ref, test_wasm_config()).unwrap();
+    let sig = pair.module.type_at(0usize).unwrap();
+    std.panic.assert_eq(sig.results.len(), 2u32);
+    let code = pair.module.code_at(0usize).unwrap().code_bytes();
+    assert_bytes_eq(
+        code,
+        [
+            0x42u8,
+            7u8,
+            0x21u8,
+            1u8,
+            0x42u8,
+            9u8,
+            0x21u8,
+            2u8,
+            0x20u8,
+            1u8,
+            0x20u8,
+            0u8,
+        ].as_slice()
+    );
+    set_wasm_root(g.ref, [arg].as_slice(), Slice<FlowValId>.empty());
+    let empty = lower_flow_to_wasm(g.ref, test_wasm_config()).unwrap();
+    std.panic.assert_eq(empty.module.type_at(0usize).unwrap().results.len(), 0u32);
+    let missing = FlowValId.out_at(99u32).unwrap();
+    set_wasm_root(g.ref, [arg].as_slice(), [missing].as_slice());
+    let bad = lower_flow_to_wasm(g.ref, test_wasm_config()) match {
+        error WasmErr.MalformedFlowGraph => true,
+        _ => false,
+    }
+    std.panic.assert(bad);
+}
+
+test typed_local_boundaries_include_vector_returns_and_a_zero_shift {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    var g = control_fixture();
+    let arg = g.alloc_region_arg_val().unwrap();
+    let out = wasm_packet(g.ref, .simd_op, ty, [arg].as_slice(), [14u32, 8u32, 16u32, 0u32].as_slice());
+    set_wasm_root(g.ref, [arg].as_slice(), [out].as_slice());
+    var cfg = test_wasm_config();
+    let vector_params = [ValType.v128];
+    cfg.param_types = vector_params.as_slice();
+    let vec = lower_flow_to_wasm(g.ref, cfg).unwrap();
+    let sig = vec.module.type_at(0usize).unwrap();
+    std.panic.assert_eq(vec.module.val_type_at(sig.params.start_usize()).unwrap(), ValType.v128);
+    std.panic.assert_eq(vec.module.val_type_at(sig.results.start_usize()).unwrap(), ValType.v128);
+    let bytes = vec.module.code_at(0usize).unwrap().code_bytes();
+    std.panic.assert_eq(bytes[2usize].*, OP_I32_CONST);
+    std.panic.assert_eq(bytes[3usize].*, 0u8);
+    let bad = lower_flow_to_wasm(g.ref, test_wasm_config()) match {
+        error WasmErr.SignatureMismatch => true,
+        _ => false,
+    }
+    std.panic.assert(bad);
+    let params = [
+        ValType.i32,
+        ValType.i64,
+        ValType.f32,
+        ValType.f64,
+        ValType.v128,
+        ValType.funcref,
+        ValType.externref,
+    ];
+    var identity = control_fixture();
+    var values = Vec<FlowValId>.new();
+    for _ in 0usize..params.len() {
+        values.push(identity.alloc_region_arg_val().unwrap());
+    }
+    set_wasm_root(identity.ref, values.as_slice(), values.as_slice());
+    cfg.param_types = params.as_slice();
+    let typed = lower_flow_to_wasm(identity.ref, cfg).unwrap();
+    let ts = typed.module.type_at(0usize).unwrap();
+    std.panic.assert_eq(ts.results.len_usize(), params.len());
+    for i in 0usize..params.len() {
+        std.panic.assert_eq(typed.module.val_type_at(ts.results.start_usize() + i).unwrap(), params[i].*);
+    }
+}
+
+test wasm_early_exit_uses_separate_control_and_aggregate_abi_words {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    var pair = control_fixture();
+    let src = pair.alloc_region_arg_val().unwrap();
+    let _ =
+        wasm_packet(
+            pair.ref,
+            .early_exit,
+            ty,
+            [src].as_slice(),
+            [luna_flow_ir.FLOW_RET_ABI_PAIR16, 16u32].as_slice(),
+        );
+    set_wasm_root(pair.ref, [src].as_slice(), Slice<FlowValId>.empty());
+    let ret_pair = lower_flow_to_wasm(pair.ref, test_wasm_config()).unwrap();
+    std.panic.assert_eq(ret_pair.module.type_at(0usize).unwrap().results.len(), 2u32);
+
+    var wide = control_fixture();
+    let from = wide.alloc_region_arg_val().unwrap();
+    let dest = wide.alloc_region_arg_val().unwrap();
+    let _ =
+        wasm_packet(
+            wide.ref,
+            .early_exit,
+            ty,
+            [from, dest].as_slice(),
+            [luna_flow_ir.FLOW_RET_ABI_SRET, 24u32].as_slice(),
+        );
+    set_wasm_root(wide.ref, [from, dest].as_slice(), Slice<FlowValId>.empty());
+    let ret_wide = lower_flow_to_wasm(wide.ref, test_wasm_config()).unwrap();
+    std.panic.assert_eq(ret_wide.module.type_at(0usize).unwrap().results.len(), 0u32);
+    let code = ret_wide.module.code_at(0usize).unwrap().code_bytes();
+    assert_bytes_eq(
+        code,
+        [
+            0x20u8,
+            1u8,
+            0xA7u8,
+            0x20u8,
+            0u8,
+            0xA7u8,
+            0x41u8,
+            24u8,
+            0xFCu8,
+            10u8,
+            0u8,
+            0u8,
+            0x0Fu8,
+            0u8,
+        ].as_slice()
+    );
+
+    var broken = control_fixture();
+    let header = luna_flow_ir.EarlyExitKind.break_loop.control_header();
+    let _ = wasm_packet(broken.ref, .early_exit, ty, Slice<FlowValId>.empty(), header.as_slice());
+    set_wasm_root(broken.ref, Slice<FlowValId>.empty(), Slice<FlowValId>.empty());
+    let rejected = lower_flow_to_wasm(broken.ref, test_wasm_config()) match {
+        error WasmErr.InvalidControlNesting => true,
+        _ => false,
+    }
+    std.panic.assert(rejected);
+}
+
+fn wasm_float_fixture(bits: u32) -> FlowGraph {
+    var g = control_fixture();
+    var pool = SemanticPool.new();
+    let float =
+        TypeId.from_term(pool.ref, if bits == 32u32 { TermId.ty_f32 } else { TermId.ty_f64 }).unwrap();
+    let flag = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let i = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let u = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let byte = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let x = g.alloc_typed_arg(float);
+    let y = g.alloc_typed_arg(float);
+    let args = [x, y];
+    let sum = wasm_packet(g.ref, .float_binary, float, args.as_slice(), [0u32, bits].as_slice());
+    let rem = wasm_packet(g.ref, .float_binary, float, args.as_slice(), [6u32, bits].as_slice());
+    let rounded = wasm_packet(g.ref, .float_unary, float, [x].as_slice(), [5u32, bits].as_slice());
+    let eq = wasm_packet(g.ref, .scalar_cmp, flag, args.as_slice(), [4u32, bits].as_slice());
+    let ne = wasm_packet(g.ref, .scalar_cmp, flag, args.as_slice(), [5u32].as_slice());
+    let same = wasm_packet(g.ref, .bit_eq, flag, args.as_slice(), Slice<u32>.empty());
+    let lane = if bits == 32u32 { 0u32 } else { 1u32 }
+    let integer = wasm_packet(g.ref, .scalar_conv, i, [x].as_slice(), [8u32 + lane].as_slice());
+    let narrow = wasm_packet(g.ref, .scalar_conv, byte, [x].as_slice(), [12u32 + lane].as_slice());
+    let full = wasm_packet(g.ref, .scalar_conv, u, [x].as_slice(), [10u32 + lane].as_slice());
+    set_wasm_root(
+        g.ref,
+        args.as_slice(),
+        [sum, rem, rounded, eq, ne, same, integer, narrow, full].as_slice(),
+    );
+    g
+}
+
+test typed_ieee_operations_and_bit_equality_have_distinct_instruction_domains {
+    let widths = [32u32, 64u32];
+    for i in 0usize..2usize {
+        var g = wasm_float_fixture(widths[i].*);
+        let out = lower_flow_to_wasm(g.ref, test_wasm_config()).unwrap();
+        let sig = out.module.type_at(0usize).unwrap();
+        std.panic.assert_eq(sig.results.len(), 9u32);
+        let ty = if i == 0usize { ValType.f32 } else { ValType.f64 }
+        std.panic.assert_eq(out.module.val_type_at(sig.params.start_usize()).unwrap(), ty);
+        std.panic.assert_eq(out.module.val_type_at(sig.results.start_usize()).unwrap(), ty);
+        let code = out.module.code_at(0usize).unwrap().code_bytes();
+        let eq = if i == 0usize { WasmNullaryOp.f32_eq } else { WasmNullaryOp.f64_eq }
+        let ne = if i == 0usize { WasmNullaryOp.f32_ne } else { WasmNullaryOp.f64_ne }
+        std.panic.assert(contains_byte(code, eq.code()) and contains_byte(code, ne.code()));
+        std.panic.assert(contains_byte(code, WasmNullaryOp.i64_eq.code()));
+    }
+}
+
+test scalar_conversion_rejects_an_unrecognized_kind {
+    var g = control_fixture();
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let arg = g.alloc_typed_arg(ty);
+    let result = wasm_packet(g.ref, .scalar_conv, ty, [arg].as_slice(), [999u32].as_slice());
+    set_wasm_root(g.ref, [arg].as_slice(), [result].as_slice());
+    let bad = lower_flow_to_wasm(g.ref, test_wasm_config()) match {
+        error WasmErr.UnsupportedFlowOp => true,
+        _ => false,
+    }
+    std.panic.assert(bad);
+}
+
+fn wasm_integer_fixture(term: TermId, op: u32, mode: u32, unary: bool) -> FlowGraph {
+    var g = control_fixture();
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, term).unwrap();
+    let x = g.alloc_typed_arg(ty);
+    let input = [x];
+    let operation = [op, mode];
+    if unary {
+        let result = wasm_packet(g.ref, .int_unary, ty, input.as_slice(), operation.as_slice());
+        set_wasm_root(g.ref, input.as_slice(), [result].as_slice());
+    } else {
+        let y = g.alloc_typed_arg(ty);
+        let args = [x, y];
+        let result = wasm_packet(g.ref, .int_binary, ty, args.as_slice(), operation.as_slice());
+        set_wasm_root(g.ref, args.as_slice(), [result].as_slice());
+    }
+    g
+}
+
+test integer_overflow_modes_select_distinct_guards {
+    let ops = [0u32, 1u32, 2u32, 9u32];
+    for i in 0usize..4usize {
+        var checked = wasm_integer_fixture(TermId.ty_i8, ops[i].*, 0u32, false);
+        let trapped = lower_flow_to_wasm(checked.ref, test_wasm_config()).unwrap();
+        let t = trapped.module.code_at(0usize).unwrap().code_bytes();
+        std
+            .panic
+            .assert(
+                contains_byte(t, WasmNullaryOp.i64_eq.code())
+                    or contains_byte(t, WasmNullaryOp.i64_ne.code()),
+            );
+        var saturating = wasm_integer_fixture(TermId.ty_i64, ops[i].*, 2u32, false);
+        let clamped = lower_flow_to_wasm(saturating.ref, test_wasm_config()).unwrap();
+        std
+            .panic
+            .assert(
+                contains_byte(
+                    clamped.module.code_at(0usize).unwrap().code_bytes(),
+                    WasmNullaryOp.select.code(),
+                ),
+            );
+    }
+    var narrow = wasm_integer_fixture(TermId.ty_u16, 13u32, 0u32, false);
+    let rotated = lower_flow_to_wasm(narrow.ref, test_wasm_config()).unwrap();
+    let code = rotated.module.code_at(0usize).unwrap().code_bytes();
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_shl.code()));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_shr_u.code()));
+}
+
+test integer_packet_rejects_unknown_modes_and_unary_opcodes {
+    var invalid = wasm_integer_fixture(TermId.ty_u8, 1u32, 24u32, false);
+    let invalid_mode = lower_flow_to_wasm(invalid.ref, test_wasm_config()) match {
+        error WasmErr.MalformedFlowGraph => true,
+        _ => false,
+    }
+    std.panic.assert(invalid_mode);
+    var unknown = wasm_integer_fixture(TermId.ty_u64, 42u32, 0u32, true);
+    let unknown_opcode = lower_flow_to_wasm(unknown.ref, test_wasm_config()) match {
+        error WasmErr.UnsupportedFlowOp => true,
+        _ => false,
+    }
+    std.panic.assert(unknown_opcode);
+}
+
+fn wasm_link_fixture(sret: bool, bad_import: bool, length: u32) -> !WasmErr WasmLowerOutput {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let data_sym = SymId.new(3921u32).unwrap();
+    let callee_sym = SymId.new(104u32).unwrap();
+    var caller = control_fixture();
+    var callee = control_fixture();
+    callee.symbol = callee_sym;
+    let text =
+        wasm_packet(callee.ref, .const_str, word, Slice<FlowValId>.empty(), [1u32, length].as_slice());
+    let abi = if sret { luna_flow_ir.FLOW_RET_ABI_SRET } else { luna_flow_ir.FLOW_RET_ABI_PAIR16 }
+    var values = Vec<FlowValId>.new();
+    var params = Vec<FlowValId>.new();
+    var args = Vec<FlowValId>.new();
+    values.push(text);
+    if sret {
+        let dest = callee.alloc_region_arg_val().unwrap();
+        callee.set_sret_param(dest, .bytes = 16u32);
+        params.push(dest);
+        values.push(dest);
+        args.push(wasm_node(caller.ref, .stack_slot, word, 16u64, false));
+    }
+    let _ = wasm_packet(callee.ref, .early_exit, word, values.as_slice(), [abi, 16u32].as_slice());
+    set_wasm_root(callee.ref, params.as_slice(), Slice<FlowValId>.empty());
+    let call = wasm_packet(caller.ref, .apply_direct, word, args.as_slice(), [0u32, abi].as_slice());
+    let ptr = wasm_packet(caller.ref, .mem_load, word, [call].as_slice(), [0u32, 8u32].as_slice());
+    let size = wasm_packet(caller.ref, .mem_load, word, [call].as_slice(), [8u32, 8u32].as_slice());
+    let first = wasm_packet(caller.ref, .mem_load, word, [ptr].as_slice(), [0u32, 1u32].as_slice());
+    set_wasm_root(caller.ref, Slice<FlowValId>.empty(), [first, size, ptr].as_slice());
+    let imports = [if bad_import { data_sym } else { callee_sym }, data_sym];
+    var helper = test_wasm_config();
+    helper.export_name = "text";
+    let functions = [
+        WasmFunction { graph: caller.ref, imports: imports.as_slice(), config: test_wasm_config() },
+        WasmFunction { graph: callee.ref, imports: imports.as_slice(), config: helper },
+    ];
+    var bytes = Vec<u8>.new();
+    bytes.extend_from_slice(str_as_bytes("Luna"));
+    var data = Vec<RodataEntry>.new();
+    data
+        .push(
+            RodataEntry {
+                sym: data_sym,
+                digest: Digest256.ZERO,
+                bytes: bytes,
+                relocs: Vec<DataRelocEntry>.new(),
+                align_bytes: 8u32,
+                is_mutable: false,
+            }
+        );
+    lower_wasm_program(functions.as_slice(), data.as_slice())
+}
+
+test calls_resolve_import_slots_and_share_memory_and_stack {
+    for i in 0usize..2usize {
+        let out = wasm_link_fixture(i == 0usize, false, 4u32).unwrap();
+        std.panic.assert_eq(out.module.defined_func_count(), 2usize);
+        std.panic.assert_eq(out.module.data_count(), 1usize);
+        std.panic.assert_eq(out.module.total_memory_count(), 1usize);
+        std.panic.assert_eq(out.module.total_global_count(), 1usize);
+        std.panic.assert_eq(out.product.header.exports.len(), 2usize);
+    }
+    let unresolved = wasm_link_fixture(true, true, 4u32) match {
+        error WasmErr.InvalidFuncIndex => true,
+        _ => false,
+    }
+    std.panic.assert(unresolved);
+    let oversized = wasm_link_fixture(false, false, 5u32) match {
+        error WasmErr.InvalidMemoryIndex => true,
+        _ => false,
+    }
+    std.panic.assert(oversized);
+}
+
+fn wasm_effect(graph: *FlowGraph, op: FlowOpKind, unit: TypeId, args: Slice<FlowValId>, aux: Slice<u32>) {
+    let chain = [StateChainId.root_io];
+    let packet =
+        graph
+            .encode_packet(
+                args,
+                chain.as_slice(),
+                Slice<TypeId>.empty(),
+                chain.as_slice(),
+                aux,
+            );
+    let _ =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: op,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: graph.root_region.*.unwrap(),
+                    result_ty: unit,
+                    data: packet,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+}
+
+fn wasm_cleanup_fixture(size: u64, abi: u32) -> !WasmErr WasmLowerOutput {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let unit = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    let symbol = SymId.new(104u32).unwrap();
+    var caller = control_fixture();
+    var cleanup = control_fixture();
+    cleanup.symbol = symbol;
+    let target = cleanup.alloc_typed_arg(word);
+    let delivery = cleanup.alloc_typed_arg(word);
+    wasm_effect(cleanup.ref, .mem_store, unit, [target, delivery].as_slice(), [24u32, 4u32].as_slice());
+    set_wasm_root(cleanup.ref, [target, delivery].as_slice(), Slice<FlowValId>.empty());
+
+    let prior = caller.alloc_typed_arg(word);
+    let mask = caller.alloc_typed_arg(word);
+    let head = wasm_node(caller.ref, .stack_slot, word, 8u64, false);
+    let node = wasm_node(caller.ref, .osdc_drop_node, word, size, false);
+    wasm_effect(caller.ref, .mem_store, unit, [node, prior].as_slice(), [0u32, 8u32].as_slice());
+    wasm_effect(caller.ref, .mem_store, unit, [head, node].as_slice(), [0u32, 8u32].as_slice());
+    let active = wasm_packet(caller.ref, .mem_load, word, [head].as_slice(), [0u32, 8u32].as_slice());
+    wasm_effect(caller.ref, .osdc_drop_call, unit, [active, mask].as_slice(), [0u32, abi].as_slice());
+    let observed = wasm_packet(caller.ref, .mem_load, word, [node].as_slice(), [24u32, 4u32].as_slice());
+    let prev = wasm_packet(caller.ref, .mem_load, word, [node].as_slice(), [0u32, 8u32].as_slice());
+    wasm_effect(caller.ref, .mem_store, unit, [head, prev].as_slice(), [0u32, 8u32].as_slice());
+    let restored = wasm_packet(caller.ref, .mem_load, word, [head].as_slice(), [0u32, 8u32].as_slice());
+    set_wasm_root(caller.ref, [prior, mask].as_slice(), [restored, observed].as_slice());
+    let imports = [symbol];
+    let functions = [
+        WasmFunction { graph: caller.ref, imports: imports.as_slice(), config: test_wasm_config() },
+        WasmFunction {
+            graph: cleanup.ref,
+            imports: Slice<SymId>.empty(),
+            config: test_wasm_config(),
+            exported: false,
+        },
+    ];
+    lower_wasm_program(functions.as_slice(), Slice<RodataEntry>.empty())
+}
+
+test wasm_cleanup_record_and_hidden_witness_have_distinct_storage_and_call_abis {
+    let bytes = luna_flow_ir.OSDC_DROP_BYTES.as(u64);
+    let out = wasm_cleanup_fixture(bytes, luna_flow_ir.FLOW_RET_ABI_SCALAR).unwrap();
+    std.panic.assert_eq(out.module.total_global_count(), 1usize);
+    std.panic.assert_eq(out.module.defined_func_count(), 2usize);
+    std.panic.assert_eq(out.product.header.exports.len(), 1usize);
+    std.panic.assert_eq(out.module.type_at(0usize).unwrap().results.len(), 2u32);
+    std.panic.assert_eq(out.module.type_at(1usize).unwrap().results.len(), 0u32);
+    let short = wasm_cleanup_fixture(bytes - 1u64, luna_flow_ir.FLOW_RET_ABI_SCALAR) match {
+        error WasmErr.MalformedFlowGraph => true,
+        _ => false,
+    }
+    std.panic.assert(short);
+    let invalid = wasm_cleanup_fixture(bytes, luna_flow_ir.FLOW_RET_ABI_SRET) match {
+        error WasmErr.MalformedFlowGraph => true,
+        _ => false,
+    }
+    std.panic.assert(invalid);
+}
+
+-- One [] -> [i32] body. Include the local run count and terminal end
+-- in each case so that the wire fixtures are independent of the emitter.
+fn validate_i32_body(body: Slice<u8>) -> !WasmErr void {
+    let prefix = [
+        0x00u8,
+        0x61u8,
+        0x73u8,
+        0x6Du8,
+        0x01u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x01u8,
+        0x05u8,
+        0x01u8,
+        0x60u8,
+        0x00u8,
+        0x01u8,
+        0x7Fu8,
+        0x03u8,
+        0x02u8,
+        0x01u8,
+        0x00u8,
+        0x0Au8,
+        (body.len() + 2usize).as(u8),
+        0x01u8,
+        body.len().as(u8),
+    ];
+    var bytes = Vec<u8>.new();
+    bytes.extend_from_slice(prefix.as_slice());
+    bytes.extend_from_slice(body);
+    validate_wasm_binary(bytes.as_slice())
+}
+
+test wire_validator_checks_stack_arity_and_operand_types_across_unreachable {
+    validate_i32_body([0u8, 0x41u8, 1u8, 0x0Bu8].as_slice()).unwrap();
+    validate_i32_body([0u8, 0u8, 0x6Au8, 0x0Bu8].as_slice()).unwrap();
+    let underflow = [0u8, 0x41u8, 0u8, 0x6Au8, 0x0Bu8];
+    let extra = [0u8, 0x41u8, 0u8, 0x41u8, 1u8, 0x0Bu8];
+    let wrong_return = [0u8, 0u8, 0x42u8, 0u8, 0x0Bu8];
+    let wrong_add = [0u8, 0x41u8, 0u8, 0x42u8, 0u8, 0x6Au8, 0x0Bu8];
+    std.panic.assert(validate_i32_body(underflow.as_slice()) matches error WasmErr.SignatureMismatch);
+    std.panic.assert(validate_i32_body(extra.as_slice()) matches error WasmErr.SignatureMismatch);
+    std.panic.assert(validate_i32_body(wrong_return.as_slice()) matches error WasmErr.SignatureMismatch);
+    std.panic.assert(validate_i32_body(wrong_add.as_slice()) matches error WasmErr.SignatureMismatch);
+}
+
+test wire_validator_checks_labels_and_branch_join_types {
+    let good = [0u8, 0x02u8, 0x7Fu8, 0x41u8, 1u8, 0x0Cu8, 0u8, 0x0Bu8, 0x0Bu8];
+    validate_i32_body(good.as_slice()).unwrap();
+    let depth = [0u8, 0x41u8, 1u8, 0x0Cu8, 1u8, 0x0Bu8];
+    let typed = [0u8, 0x02u8, 0x7Fu8, 0x42u8, 1u8, 0x0Cu8, 0u8, 0x0Bu8, 0x0Bu8];
+    let missing_else = [0u8, 0x41u8, 1u8, 0x04u8, 0x7Fu8, 0x41u8, 2u8, 0x0Bu8, 0x0Bu8];
+    let trailing = [0u8, 0x41u8, 1u8, 0x0Bu8, 0x0Bu8];
+    std.panic.assert(validate_i32_body(depth.as_slice()) matches error WasmErr.InvalidBranchDepth);
+    std.panic.assert(validate_i32_body(typed.as_slice()) matches error WasmErr.SignatureMismatch);
+    std.panic.assert(validate_i32_body(missing_else.as_slice()) matches error WasmErr.SignatureMismatch);
+    std.panic.assert(validate_i32_body(trailing.as_slice()) matches error WasmErr.InvalidControlNesting);
+}
+
+test wire_validator_checks_operand_indices_and_compressed_local_runs {
+    let big = [1u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8, 0x7Fu8, 0x20u8, 0u8, 0x0Bu8];
+    validate_i32_body(big.as_slice()).unwrap();
+    let out = [1u8, 1u8, 0x7Fu8, 0x20u8, 1u8, 0x0Bu8];
+    let call = [0u8, 0x10u8, 1u8, 0x0Bu8];
+    let memory = [0u8, 0x3Fu8, 0u8, 0x0Bu8];
+    let global = [0u8, 0x23u8, 0u8, 0x0Bu8];
+    std.panic.assert(validate_i32_body(out.as_slice()) matches error WasmErr.InvalidLocalIndex);
+    std.panic.assert(validate_i32_body(call.as_slice()) matches error WasmErr.InvalidFuncIndex);
+    std.panic.assert(validate_i32_body(memory.as_slice()) matches error WasmErr.InvalidMemoryIndex);
+    std.panic.assert(validate_i32_body(global.as_slice()) matches error WasmErr.InvalidGlobalIndex);
+}
+
+fn wasm_wide_fixture(mode: u64, bind: bool) -> !WasmErr WasmLowerOutput {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let symbol = SymId.new(330u32).unwrap();
+    let signed = builtin.math.bit_and(mode, 8u64) != 0u64;
+    let pred_only = builtin.math.bit_and(mode, 64u64) != 0u64;
+    let wide = if signed { TermId.ty_i128 } else { TermId.ty_u128 }
+    let term = if pred_only { TermId.ty_bool } else { wide }
+    let ty = TypeId.from_term(pool.ref, term).unwrap();
+    var g = control_fixture();
+    let a = g.alloc_typed_arg(word);
+    let b = g.alloc_typed_arg(word);
+    let flags = wasm_node(g.ref, .const_int, word, mode, false);
+    let input = [a, b, flags];
+    let abi = if pred_only { luna_flow_ir.FLOW_RET_ABI_SCALAR } else { luna_flow_ir.FLOW_RET_ABI_PAIR16 }
+    let value = wasm_packet(g.ref, .apply_direct, ty, input.as_slice(), [0u32, abi].as_slice());
+    if pred_only {
+        set_wasm_root(g.ref, [a, b].as_slice(), [value].as_slice());
+    } else {
+        let _ = wasm_packet(g.ref, .early_exit, word, [value].as_slice(), [abi, 16u32].as_slice());
+        set_wasm_root(g.ref, [a, b].as_slice(), Slice<FlowValId>.empty());
+    }
+    var cfg = test_wasm_config();
+    if bind {
+        cfg.int128_runtime = symbol;
+    }
+    let imports = [symbol];
+    let functions = [WasmFunction { graph: g.ref, imports: imports.as_slice(), config: cfg }];
+    lower_wasm_program(functions.as_slice(), Slice<RodataEntry>.empty())
+}
+
+test wasm_wide_runtime_obeys_pair_and_predicate_abis_and_requires_a_resolved_symbol {
+    let modes = [2u64, 10u64, 18u64, 26u64, 82u64, 90u64, 3u64, 11u64, 4u64, 12u64];
+    for i in 0usize..modes.len() {
+        let out = wasm_wide_fixture(modes[i].*, true).unwrap();
+        let sig = out.module.type_at(0usize).unwrap();
+        let pred_only = builtin.math.bit_and(modes[i].*, 64u64) != 0u64;
+        std.panic.assert_eq(sig.params.len(), 2u32);
+        std.panic.assert_eq(sig.results.len(), pred_only.select(1u32, 2u32));
+        let expected = if pred_only { ValType.i32 } else { ValType.i64 }
+        for j in sig.results.start_usize()..sig.results.end_usize() {
+            std.panic.assert_eq(out.module.val_type_at(j).unwrap(), expected);
+        }
+        std.panic.assert_eq(out.module.imported_func_count(), 0u32);
+    }
+    let unresolved = wasm_wide_fixture(2u64, false) match {
+        error WasmErr.InvalidFuncIndex => true,
+        _ => false,
+    }
+    std.panic.assert(unresolved);
+    let invalid = wasm_wide_fixture(7u64, true) match {
+        error WasmErr.UnsupportedFlowOp => true,
+        _ => false,
+    }
+    std.panic.assert(invalid);
 }

@@ -349,7 +349,10 @@ where
     }
 
     -- Logical immediate (AND/ORR/EOR have Rd: GprOrSp; ANDS/TST have Rd: GprOrZr)
-    pub fn try_and_imm(*self, width: RegWidth, rd: GprOrSp, rn: GprOrZr, imm: LogicalImm) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_and_imm(*self, width: RegWidth, rd: GprOrSp, rn: GprOrZr, imm: LogicalImm) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -357,7 +360,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_orr_imm(*self, width: RegWidth, rd: GprOrSp, rn: GprOrZr, imm: LogicalImm) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_orr_imm(*self, width: RegWidth, rd: GprOrSp, rn: GprOrZr, imm: LogicalImm) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -365,7 +371,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_eor_imm(*self, width: RegWidth, rd: GprOrSp, rn: GprOrZr, imm: LogicalImm) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_eor_imm(*self, width: RegWidth, rd: GprOrSp, rn: GprOrZr, imm: LogicalImm) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -373,7 +382,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_ands_imm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, imm: LogicalImm) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_ands_imm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, imm: LogicalImm) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -381,7 +393,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_tst_imm(*self, width: RegWidth, rn: GprOrZr, imm: LogicalImm) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_tst_imm(*self, width: RegWidth, rn: GprOrZr, imm: LogicalImm) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -411,7 +426,10 @@ where
     }
 
     -- Bitfield / immediate shifts / sign- and zero-extensions / EXTR / ROR
-    pub fn try_sbfm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, immr: u8, imms: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_sbfm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, immr: u8, imms: u8) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -419,7 +437,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_ubfm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, immr: u8, imms: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_ubfm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, immr: u8, imms: u8) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -427,7 +448,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_lsl_imm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, shift: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_lsl_imm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, shift: u8) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -440,7 +464,10 @@ where
         self.try_ubfm(width, rd, rn, bits - sh, bits - 1u8 - sh)
     }
 
-    pub fn try_lsr_imm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, shift: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_lsr_imm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, shift: u8) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -449,7 +476,10 @@ where
         self.try_ubfm(width, rd, rn, sh, bits - 1u8)
     }
 
-    pub fn try_asr_imm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, shift: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_asr_imm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, shift: u8) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -458,7 +488,10 @@ where
         self.try_sbfm(width, rd, rn, sh, bits - 1u8)
     }
 
-    pub fn try_ubfx(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, lsb: u8, bit_width: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_ubfx(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, lsb: u8, bit_width: u8) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -466,7 +499,10 @@ where
         self.try_ubfm(width, rd, rn, lsb, lsb + bit_width - 1u8)
     }
 
-    pub fn try_sbfx(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, lsb: u8, bit_width: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_sbfx(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, lsb: u8, bit_width: u8) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -495,7 +531,10 @@ where
         self.try_ubfm(RegWidth.w32, rd, rn, 0u8, 15u8)
     }
 
-    pub fn try_extr(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, lsb: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_extr(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, lsb: u8) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -514,7 +553,10 @@ where
         self.try_emit_word(w'bitvec.as(u32))!;
     }
 
-    pub fn try_ror_imm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, shift: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_ror_imm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, shift: u8) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -728,42 +770,90 @@ where
         self.try_emit_word(w'bitvec.as(u32))
     }
 
-    pub fn try_and_reg(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, .shift: ShiftType = ShiftType.lsl, .amount: u8 = 0u8) -> !AllocErr void
+    pub fn try_and_reg(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        .shift: ShiftType = ShiftType.lsl,
+        .amount: u8 = 0u8,
+    ) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
         self.try_emit_logical_reg(width, 0b00, false, rd, rn, rm, shift, amount)
     }
 
-    pub fn try_bic_reg(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, .shift: ShiftType = ShiftType.lsl, .amount: u8 = 0u8) -> !AllocErr void
+    pub fn try_bic_reg(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        .shift: ShiftType = ShiftType.lsl,
+        .amount: u8 = 0u8,
+    ) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
         self.try_emit_logical_reg(width, 0b00, true, rd, rn, rm, shift, amount)
     }
 
-    pub fn try_orr_reg(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, .shift: ShiftType = ShiftType.lsl, .amount: u8 = 0u8) -> !AllocErr void
+    pub fn try_orr_reg(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        .shift: ShiftType = ShiftType.lsl,
+        .amount: u8 = 0u8,
+    ) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
         self.try_emit_logical_reg(width, 0b01, false, rd, rn, rm, shift, amount)
     }
 
-    pub fn try_orn_reg(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, .shift: ShiftType = ShiftType.lsl, .amount: u8 = 0u8) -> !AllocErr void
+    pub fn try_orn_reg(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        .shift: ShiftType = ShiftType.lsl,
+        .amount: u8 = 0u8,
+    ) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
         self.try_emit_logical_reg(width, 0b01, true, rd, rn, rm, shift, amount)
     }
 
-    pub fn try_eor_reg(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, .shift: ShiftType = ShiftType.lsl, .amount: u8 = 0u8) -> !AllocErr void
+    pub fn try_eor_reg(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        .shift: ShiftType = ShiftType.lsl,
+        .amount: u8 = 0u8,
+    ) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
         self.try_emit_logical_reg(width, 0b10, false, rd, rn, rm, shift, amount)
     }
 
-    pub fn try_ands_reg(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, .shift: ShiftType = ShiftType.lsl, .amount: u8 = 0u8) -> !AllocErr void
+    pub fn try_ands_reg(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        .shift: ShiftType = ShiftType.lsl,
+        .amount: u8 = 0u8,
+    ) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -792,7 +882,14 @@ where
     }
 
     -- Conditional select family (CSEL / CSINC / CSINV / CSNEG / CSET)
-    pub fn try_csel(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, cond: CondCode) -> !AllocErr void
+    pub fn try_csel(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        cond: CondCode,
+    ) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -810,7 +907,14 @@ where
         self.try_emit_word(w'bitvec.as(u32))
     }
 
-    pub fn try_csinc(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, cond: CondCode) -> !AllocErr void
+    pub fn try_csinc(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        cond: CondCode,
+    ) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -828,7 +932,14 @@ where
         self.try_emit_word(w'bitvec.as(u32))
     }
 
-    pub fn try_csinv(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, cond: CondCode) -> !AllocErr void
+    pub fn try_csinv(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        cond: CondCode,
+    ) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -846,7 +957,14 @@ where
         self.try_emit_word(w'bitvec.as(u32))
     }
 
-    pub fn try_csneg(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, cond: CondCode) -> !AllocErr void
+    pub fn try_csneg(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        cond: CondCode,
+    ) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -872,7 +990,14 @@ where
     }
 
     -- Multiply / MADD / MSUB / SMULH / UMULH
-    pub fn try_madd(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, ra: GprOrZr) -> !AllocErr void
+    pub fn try_madd(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        ra: GprOrZr,
+    ) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -889,7 +1014,14 @@ where
         self.try_emit_word(w'bitvec.as(u32))
     }
 
-    pub fn try_msub(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, ra: GprOrZr) -> !AllocErr void
+    pub fn try_msub(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        ra: GprOrZr,
+    ) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -948,7 +1080,14 @@ where
     }
 
     -- Divide & Variable Shifts (UDIV/SDIV/LSLV/LSRV/ASRV/RORV)
-    fn try_emit_dp2(*self, width: RegWidth, opcode: BitVec<6>, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    fn try_emit_dp2(
+        *self,
+        width: RegWidth,
+        opcode: BitVec<6>,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+    ) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -1006,7 +1145,10 @@ where
     }
 
     -- CRC32 / CRC32C (ARMv8 CRC extension)
-    pub fn try_crc32(*self, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, sz_bits: u8, castagnoli: bool) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_crc32(*self, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, sz_bits: u8, castagnoli: bool) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -1017,7 +1159,8 @@ where
             64u8 => (RegWidth.w64, 3u8),
             _ => return error Aarch64EncodeErr.InvalidImmediate,
         }
-        let op_u8 = builtin.math.bit_or(0x10u8, builtin.math.bit_or(if castagnoli { 4u8 } else { 0u8 }, sz_code));
+        let op_u8 =
+            builtin.math.bit_or(0x10u8, builtin.math.bit_or(if castagnoli { 4u8 } else { 0u8 }, sz_code));
         self.try_emit_dp2(width, op_u8'bitvec[0..6], rd, rn, rm)!;
     }
 
@@ -1082,7 +1225,10 @@ where
 
     -- Convenience: apply an arbitrary 64-bit constant bit-op (uses LogicalImm when legal,
     -- otherwise materializes into `scratch` via `movz`/`movn`+`movk`).
-    pub fn try_and_const64(*self, rd: Gpr64, rn: Gpr64, imm: u64, .scratch: Gpr64 = Gpr64.x16) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_and_const64(*self, rd: Gpr64, rn: Gpr64, imm: u64, .scratch: Gpr64 = Gpr64.x16) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -1094,7 +1240,10 @@ where
         }
     }
 
-    pub fn try_orr_const64(*self, rd: Gpr64, rn: Gpr64, imm: u64, .scratch: Gpr64 = Gpr64.x16) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_orr_const64(*self, rd: Gpr64, rn: Gpr64, imm: u64, .scratch: Gpr64 = Gpr64.x16) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -1106,7 +1255,10 @@ where
         }
     }
 
-    pub fn try_eor_const64(*self, rd: Gpr64, rn: Gpr64, imm: u64, .scratch: Gpr64 = Gpr64.x16) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_eor_const64(*self, rd: Gpr64, rn: Gpr64, imm: u64, .scratch: Gpr64 = Gpr64.x16) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {

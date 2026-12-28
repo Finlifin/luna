@@ -204,6 +204,7 @@ impl Canvas<W> where W :- ByteWriter {
 
     fn messages(*self, frame: *Frame, text: str, report: *Report) -> !W.Err void
     where
+        requires separated(report, self),
         outcomes modify(self, .external) and read(frame, text, report) and kill(.external) and system(),
     {
         let out = self.out.*;

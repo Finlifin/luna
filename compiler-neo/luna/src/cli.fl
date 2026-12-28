@@ -77,7 +77,15 @@ struct SessionFlags {
 }
 
 fn tree() -> !AllocErr Tree {
-    var app = Tree.new("luna", .group, .version = "0.1.0", .about = "Pure-Flurry self-hosting compiler", .group = true)!;
+    var app =
+        Tree
+            .new(
+                "luna",
+                .group,
+                .version = "0.1.0",
+                .about = "Pure-Flurry self-hosting compiler",
+                .group = true,
+            )!;
     shared(app.ref, 0usize)!;
     session(app.ref, 0usize)!;
     semantic_args.commands(app.ref)!;
@@ -105,15 +113,48 @@ fn session(tree: *Tree, node: usize) -> !AllocErr void {
     tree.options(node, SessionFlags)!;
     tree.option(node, "jobs", "N", "Alias for --threads", .key = "threads")!;
     tree.option(node, "target", "TRIPLE", "Select the compilation target triple", .key = "target-triple")!;
-    tree.option(
-        node, "target-cpu", "CPU",
-        "Select target CPU profile: baseline, x86-64-v3, x86-64-v4, native, armv8-a, armv8.2-a, armv8.4-a, neoverse-n1, neoverse-v2 or apple-m1",
-    )!;
-    tree.option(node, "build-target", "ARCH OS BITS", "Set the build target arch, OS and pointer bits", .join = "::")!;
-    tree.option(node, "build-feature", "SPEC", "Enable or disable a target feature (name=true|false, +name, -name)", .many = true)!;
+    tree
+        .option(
+            node,
+            "target-cpu",
+            "CPU",
+            "Select target CPU profile: baseline, x86-64-v3, x86-64-v4, native, armv8-a, armv8.2-a, armv8.4-a, neoverse-n1, neoverse-v2 or apple-m1",
+        )!;
+    tree
+        .option(
+            node,
+            "build-target",
+            "ARCH OS BITS",
+            "Set the build target arch, OS and pointer bits",
+            .join = "::",
+        )!;
+    tree
+        .option(
+            node,
+            "build-feature",
+            "SPEC",
+            "Enable or disable a target feature (name=true|false, +name, -name)",
+            .many = true,
+        )!;
     tree.option(node, "build-mode", "MODE", "Select debug, release-safe, release-fast or release-small")!;
-    tree.option(node, "package-build-target", "PKG ARCH OS BITS", "Override target for a package", .many = true, .join = "=::")!;
-    tree.option(node, "package-build-feature", "PKG SPEC", "Override target feature for a package", .many = true, .join = "=")!;
+    tree
+        .option(
+            node,
+            "package-build-target",
+            "PKG ARCH OS BITS",
+            "Override target for a package",
+            .many = true,
+            .join = "=::",
+        )!;
+    tree
+        .option(
+            node,
+            "package-build-feature",
+            "PKG SPEC",
+            "Override target feature for a package",
+            .many = true,
+            .join = "=",
+        )!;
     tree.option(node, "package-build-mode", "PKG=MODE", "Override build mode for a package", .many = true)!;
     tree.option(node, "sysroot", "DIR", "Select the standard library")!;
     tree.option(node, "cache-dir", "DIR", "Set the compilation cache directory")

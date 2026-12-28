@@ -53,7 +53,7 @@ pub trait JsonEncode {
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.Err] void
     where
         W :- ByteWriter,
-        outcomes read(self) and modify(out) and heap_effect();
+        outcomes read(self) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out);
 
     fn is_json_null(*self) -> bool
     where
@@ -90,7 +90,9 @@ pub trait JsonDecode {
 
     -- A custom value decoder owns its representation. Only the blanket
     -- document adapter opts into batches supplied by a document deriver.
-    fn try_decode_batch(reader: *JsonRawReader, budget: DecodeBudget, slots: Slice<MaybeUninit<Self>>) -> !DeserializeErr ?BatchDecodeStatus {
+    fn try_decode_batch(reader: *JsonRawReader, budget: DecodeBudget, slots: Slice<MaybeUninit<Self>>) -> !DeserializeErr ?BatchDecodeStatus
+    where outcomes decode_into_effect(reader, reader.*'reach, slots'reach) and read(slots'reach)
+    {
         null
     }
 
@@ -121,7 +123,9 @@ pub trait JsonDecode {
         error DeserializeErr.MissingField
     }
 
-    fn decode_json_into(reader: *JsonRawReader, out: *Self, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr void {
+    fn decode_json_into(reader: *JsonRawReader, out: *Self, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr void
+    where outcomes decode_into_effect(reader, reader.*'reach, out) and read(out)
+    {
         let val = Self.decode_json_raw(reader, depth, max_depth)!;
         unsafe {
             out.write_ptr(val);

@@ -172,11 +172,10 @@ fn build_flurry_cont_crosses_c_frame(t: RuntimeTypes, f: Function) -> !LlvmErr v
     let v_tag = t.cleanup_node(b_scan.ref, v_node)!.kind()!;
     let v_kind = b_scan.load(v_tag)!;
     let v_prev = b_scan.load(t.cleanup_node(b_scan.ref, v_node)!.prev()!)!;
-    let cases =
-        [
-            f.constant_of(t.i32, runtime_abi.CLEANUP_DROP)!,
-            f.constant_of(t.i32, runtime_abi.CLEANUP_BOUNDARY)!,
-        ];
+    let cases = [
+        f.constant_of(t.i32, runtime_abi.CLEANUP_DROP)!,
+        f.constant_of(t.i32, runtime_abi.CLEANUP_BOUNDARY)!,
+    ];
     let targets = [bb_step, bb_next];
     b_scan.switch(v_kind, bb_yes, cases.as_slice(), targets.as_slice())!;
 

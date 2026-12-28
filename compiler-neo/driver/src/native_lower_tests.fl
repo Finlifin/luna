@@ -1,6 +1,7 @@
 use engine.DriverEngine;
 use requests.{BackendKind, SemanticRequest, SessionOptions, TargetCpuProfile}
 use std.prelude.*;
+
 test wave23c_short_circuit_and_closure_capture_e2e {
     let src_path = std.fmt.format("/tmp/luna-w23c-lang-{}.fl", std.process.id());
     let source =

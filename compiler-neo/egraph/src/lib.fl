@@ -2,7 +2,7 @@
     `luna_egraph` — 唯一中端 `FlowIR` 的双档内嵌等式饱和引擎显式导出入口（严禁 `pub use m.*;`）：
     - `-O1` 无环仅追加 `ægraph` + 单遍 Elaborator；
     - `max-opt` 有界 `egglog` + `Slotted E-Graphs` + OOPSLA '26 `Statewalk DP` 提取；
-    - SMT `ProofCert`（Tier 0/1/2）与规则包加载器；
+    - 位向量 `ProofCert`（Tier 0/1/2）与规则包加载器；
     - Lisp 风格 S-expression `Display` 适配器。
 -}
 pub use aegraph.{
@@ -12,6 +12,8 @@ pub use aegraph.{
     AeSubOp,
     CertifiedRuleMask,
     DEFAULT_AE_MAX_NODES,
+    IntegerContext,
+    IntegerSnapshot,
     MAX_REWRITES_PER_NODE,
     REMAT_COST_THRESHOLD,
     bit_width_of_ty,
@@ -74,7 +76,8 @@ pub use magic_div.{
     verify_magic_u32_edges,
     verify_magic_u64_edges,
 }
-pub use proof_cert.{ProofCert, SmtSolverKind, export_rule_smtlib2, verify_bv8_predicate_rule}
+pub use proof_cert.{ProofCert, SmtSolverKind, export_rule_smtlib2, verify_word_rule}
+pub use rule_ir.{RuleBody, RuleExpr, RuleFamily, RuleGuard, RuleInput, decide_word_rule}
 pub use rule_loader.{
     DeclarativeRule,
     RulePackageDescriptor,
@@ -112,23 +115,15 @@ pub use statewalk_dp.{
 }
 pub use superopt_rules.{
     PHASE1_RULE_AARCH64_BIC,
-    PHASE1_RULE_AARCH64_CLZ,
-    PHASE1_RULE_AARCH64_CSEL,
-    PHASE1_RULE_AARCH64_CSINC,
     PHASE1_RULE_AARCH64_EXTR,
     PHASE1_RULE_AARCH64_MADD,
-    PHASE1_RULE_AARCH64_NEON_TBL_JSON_LUT,
-    PHASE1_RULE_AARCH64_RBIT,
     PHASE1_RULE_AARCH64_SBFX,
     PHASE1_RULE_AARCH64_UBFX,
     PHASE1_RULE_BMI1_ANDN,
     PHASE1_RULE_BMI1_BEXTR,
     PHASE1_RULE_BMI1_BLSR,
-    PHASE1_RULE_JSON_STOP_LUT,
     PHASE1_RULE_POW2_REM_MASK,
     PHASE1_RULE_REDUNDANT_MASK,
-    PHASE1_RULE_UTF8_ASCII_MSB,
-    PHASE1_RULE_UTF8_CONT_CMP,
     build_phase1_certified_rule_pool,
     phase1_rule_label,
     try_build_phase1_certified_rule_pool,

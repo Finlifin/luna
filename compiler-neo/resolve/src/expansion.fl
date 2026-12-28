@@ -35,7 +35,8 @@ impl ExpansionRecord {
     pub fn input_current(self, map: *SourceMap, pool: *StringPool, .vfs: ?*vfs_kit.Vfs = null) -> bool {
         let symbol? = self.included_path else { return true; }
         let argument? = self.included_argument else { return false; }
-        let input? = map.slice_bytes(argument.file, argument.start.as(usize), argument.end().as(usize)) else {
+        let input? = map
+            .slice_bytes(argument.file, argument.start.as(usize), argument.end().as(usize)) else {
             return false;
         }
         let caller? = map.name(argument.file) else { return false; }
@@ -119,9 +120,7 @@ fn expand_file(
     for i in 0usize..ast.len() {
         let node = AstId.new(i.as(u32)).unwrap();
         let tag = ast.tag(node).unwrap();
-        continue while tag != .item_macro_call
-            and tag != .expr_macro_call
-            and tag != .item_macro_use;
+        continue while tag != .item_macro_call and tag != .expr_macro_call and tag != .item_macro_use;
         let first = ast.first_token(node).unwrap();
         var last = ast.last_token(node).unwrap();
         if
@@ -287,8 +286,12 @@ fn expand_file(
         var replacement = expanded! {
             err => {
                 if inputs is observed? do {
-                    if included_argument.is_some()
-                        and (err matches .IncludeFileMissing or .InvalidIncludeEncoding or .IncludeTooLarge)
+                    if
+                        included_argument.is_some()
+                            and (err
+                                matches .IncludeFileMissing
+                                or .InvalidIncludeEncoding
+                                or .IncludeTooLarge)
                     {
                         if macros.include_candidate(path, input, vfs) is candidate! do {
                             let (_, requested) = candidate;
@@ -306,10 +309,14 @@ fn expand_file(
         }
 
         output.push_str(source.slice(cursor, start).unwrap());
-        let target = append_output(
-            output.ref, file, replacement.expansion_id, replacement.ref.expanded_source.as_str(),
-            source.slice(consumed, source.len().as(u64)).unwrap(),
-        );
+        let target =
+            append_output(
+                output.ref,
+                file,
+                replacement.expansion_id,
+                replacement.ref.expanded_source.as_str(),
+                source.slice(consumed, source.len().as(u64)).unwrap(),
+            );
         replacements
             .push(
                 Replacement {

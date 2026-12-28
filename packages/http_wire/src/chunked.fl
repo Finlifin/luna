@@ -127,7 +127,11 @@ impl ChunkedCodec {
     }
 }
 
-pub fn write_hex_usize(val: usize, out: *W) -> !W.Err void where W :- ByteWriter {
+pub fn write_hex_usize(val: usize, out: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
+{
     if val == 0usize {
         return out.write_byte(48u8);
     }
@@ -144,7 +148,13 @@ pub fn write_hex_usize(val: usize, out: *W) -> !W.Err void where W :- ByteWriter
     unsafe { out.write_raw_bytes(ptr.addr(), 16usize - pos) }
 }
 
-pub fn encode_chunk(data: Slice<u8>, out: *W) -> !W.Err void where W :- ByteWriter {
+pub fn encode_chunk(data: Slice<u8>, out: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    requires separated(data, out),
+    requires separated(data, W.as(ByteWriter).spare_view(out)),
+    outcomes read(data) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
+{
     let len = data.len();
     write_hex_usize(len, out)!;
     out.write_str("\r\n")!;
@@ -156,11 +166,21 @@ pub fn encode_chunk(data: Slice<u8>, out: *W) -> !W.Err void where W :- ByteWrit
     out.write_str("\r\n")
 }
 
-pub fn encode_final_chunk(out: *W) -> !W.Err void where W :- ByteWriter {
+pub fn encode_final_chunk(out: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
+{
     out.write_str("0\r\n\r\n")
 }
 
-pub fn encode_chunked_stream(payload: Slice<u8>, out: *W, .chunk_size: usize = 4096usize) -> ![ChunkErr, W.Err] void where W :- ByteWriter {
+pub fn encode_chunked_stream(payload: Slice<u8>, out: *W, .chunk_size: usize = 4096usize) -> ![ChunkErr, W.Err] void
+where
+    W :- ByteWriter,
+    requires separated(payload, out),
+    requires separated(payload, W.as(ByteWriter).spare_view(out)),
+    outcomes read(payload) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
+{
     if chunk_size == 0usize {
         return error ChunkErr.InvalidChunkSize;
     }
@@ -179,7 +199,11 @@ pub fn encode_chunked_stream(payload: Slice<u8>, out: *W, .chunk_size: usize = 4
     encode_final_chunk(out)!;
 }
 
-fn write_crlf(out: *W) -> !W.Err void where W :- ByteWriter {
+fn write_crlf(out: *W) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
+{
     out.write_str("\r\n")
 }
 
@@ -301,7 +325,7 @@ where
 
     pub fn feed(*self, input: Slice<u8>) -> ![ChunkErr, WireErr, AllocErr] bool
     where
-        outcomes realloc_effect(self, union_view(self.pending.buffer(), self.decoded.buffer()), alloc) and read(input'cell),
+        outcomes realloc_effect(self, union_view(self.pending.storage_view(), self.decoded.buffer()), alloc) and read(input'cell),
     {
         if input.len() > 0usize {
             self.pending.extend_from_slice(input)!;
@@ -393,7 +417,13 @@ where
         self.chunks_written.*
     }
 
-    pub fn try_write_chunk(*self, payload: Slice<u8>) -> !AllocErr void {
+    pub fn try_write_chunk(*self, payload: Slice<u8>) -> !AllocErr void
+    where
+        requires separated(self, payload),
+        requires separated(self.buf, payload),
+        requires separated(Vec<u8, .A = A, .allocator = alloc>.as(ByteWriter).spare_view(self.buf), payload),
+        outcomes realloc_effect(self, self.buf.buffer(), alloc) and read(payload),
+    {
         if payload.len() == 0usize {
             return;
         }
@@ -401,7 +431,13 @@ where
         self.chunks_written.* = self.chunks_written.*.wrapping_add(1usize);
     }
 
-    pub fn write_chunk(*self, payload: Slice<u8>) -> !DecideAllocErr(alloc) void {
+    pub fn write_chunk(*self, payload: Slice<u8>) -> !DecideAllocErr(alloc) void
+    where
+        requires separated(self, payload),
+        requires separated(self.buf, payload),
+        requires separated(Vec<u8, .A = A, .allocator = alloc>.as(ByteWriter).spare_view(self.buf), payload),
+        outcomes realloc_effect(self, self.buf.buffer(), alloc) and read(payload),
+    {
         deliver_alloc<alloc>(self.try_write_chunk(payload))
     }
 

@@ -760,10 +760,8 @@ where
                 scratch.keep_insts.try_push(true)!;
             }
             var removed_here: u32 = 0u32;
-            while
-                cursor < scratch.dead_copy_blocks.len()
-                    and scratch.dead_copy_blocks[cursor].*.as(usize) == bi
-            {
+            while cursor < scratch.dead_copy_blocks.len()
+                and scratch.dead_copy_blocks[cursor].*.as(usize) == bi {
                 let slot = scratch.dead_copy_slots[cursor].*.as(usize);
                 let dst = scratch.dead_copy_dsts[cursor].*;
                 if slot < inst_len and scratch.keep_insts[slot].* {

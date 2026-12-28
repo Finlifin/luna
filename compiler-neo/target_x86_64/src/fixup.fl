@@ -359,8 +359,10 @@ where
     where
         outcomes self.mutate_outcomes(alloc, self.fixups_view()),
     {
-        deliver_domain_alloc<
-            alloc>(X86EncodeErr, self.try_add_fixup(label, patch_off, next_ip_off, kind, .branch = branch))
+        deliver_domain_alloc<alloc>(
+            X86EncodeErr,
+            self.try_add_fixup(label, patch_off, next_ip_off, kind, .branch = branch),
+        )
     }
 
     pub fn try_add_reloc(

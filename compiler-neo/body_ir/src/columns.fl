@@ -3,7 +3,16 @@
     writers. Hot storage is counted by element stride of each column,
     never by the padded size of its scatter/gather row.
 -}
-use body.{BodyHotRow, BodyIr, BodyWitnessRecord, CompactMatchPlan, LocalMeta, PatHotRow, RuntimeDelivery, RuntimeEnvParam}
+use body.{
+    BodyHotRow,
+    BodyIr,
+    BodyWitnessRecord,
+    CompactMatchPlan,
+    LocalMeta,
+    PatHotRow,
+    RuntimeDelivery,
+    RuntimeEnvParam,
+}
 use body_ids.{MatchPlanIdx, PatId, RawOp, RawPatOp}
 use luna_base.ItemRelSpan;
 use luna_pool.{RuntimeEnvId, TermId}
@@ -116,7 +125,11 @@ impl:columns BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote allo
     -- rollback. The physical SoA block also includes inter-column padding.
     pub fn heap_bytes(*self) -> usize {
         var live = BodyHotRow.soa_block_layout(self.hot.capacity()).unwrap().byte_size_usize().unwrap();
-        live += PatHotRow.soa_block_layout(self.patterns.hot.capacity()).unwrap().byte_size_usize().unwrap();
+        live += PatHotRow
+            .soa_block_layout(self.patterns.hot.capacity())
+            .unwrap()
+            .byte_size_usize()
+            .unwrap();
         live += self.envs.capacity() * Type.size_of(RuntimeEnvId);
         live += self.spans.capacity() * Type.size_of(ItemRelSpan);
         live += self.extra.capacity() * Type.size_of(u32);

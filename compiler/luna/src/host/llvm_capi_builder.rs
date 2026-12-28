@@ -8829,6 +8829,15 @@ mod imp {
                                 | LLVM_DOUBLE_TYPE_KIND
                         )
                     };
+                    // Typed SIMD operands keep their provenance through verification.
+                    // Only raw machine addresses require an integer-to-pointer cast.
+                    let simd_address = |value: LLVMValueRef| unsafe {
+                        if (sym.get_type_kind)((sym.type_of)(value)) == LLVM_POINTER_TYPE_KIND {
+                            value
+                        } else {
+                            (sym.build_int_to_ptr)(builder, value, ptr_ty, c"simd_addr".as_ptr())
+                        }
+                    };
                     let vec_align_bytes = |vty: LLVMTypeRef| -> u32 {
                         let lanes = unsafe { (sym.get_vector_size)(vty) }.max(1);
                         let elem = unsafe { (sym.get_element_type)(vty) };
@@ -8851,9 +8860,7 @@ mod imp {
                     match op {
                         "simd_load_unaligned" | "simd_load_aligned" => {
                             let aligned = op == "simd_load_aligned";
-                            let p = unsafe {
-                                (sym.build_int_to_ptr)(builder, vals[0], ptr_ty, c"svl_p".as_ptr())
-                            };
+                            let p = simd_address(vals[0]);
                             let ld =
                                 unsafe { (sym.build_load2)(builder, ret_llvm, p, c_name.as_ptr()) };
                             let align = if aligned {
@@ -8867,9 +8874,7 @@ mod imp {
                         "simd_store_unaligned" | "simd_store_aligned" => {
                             let aligned = op == "simd_store_aligned";
                             let vty = unsafe { (sym.type_of)(vals[1]) };
-                            let p = unsafe {
-                                (sym.build_int_to_ptr)(builder, vals[0], ptr_ty, c"svs_p".as_ptr())
-                            };
+                            let p = simd_address(vals[0]);
                             let st = unsafe { (sym.build_store)(builder, vals[1], p) };
                             let align = if aligned { vec_align_bytes(vty) } else { 1 };
                             unsafe { (sym.set_alignment)(st, align) };
@@ -8889,9 +8894,7 @@ mod imp {
                             let mask_v = unsafe {
                                 (sym.build_bit_cast)(builder, m_int, mask_vty, c"sml_m".as_ptr())
                             };
-                            let p = unsafe {
-                                (sym.build_int_to_ptr)(builder, vals[0], ptr_ty, c"sml_p".as_ptr())
-                            };
+                            let p = simd_address(vals[0]);
                             let align_c = unsafe { (sym.const_int)(i32_ty, 1, 0) };
                             let mut ov = [ret_llvm, ptr_ty];
                             let mut ca = [p, align_c, mask_v, vals[2]];
@@ -8913,9 +8916,7 @@ mod imp {
                             let mask_v = unsafe {
                                 (sym.build_bit_cast)(builder, m_int, mask_vty, c"sms_m".as_ptr())
                             };
-                            let p = unsafe {
-                                (sym.build_int_to_ptr)(builder, vals[0], ptr_ty, c"sms_p".as_ptr())
-                            };
+                            let p = simd_address(vals[0]);
                             let align_c = unsafe { (sym.const_int)(i32_ty, 1, 0) };
                             let mut ov = [vty, ptr_ty];
                             let mut ca = [vals[2], p, align_c, mask_v];

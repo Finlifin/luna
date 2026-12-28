@@ -1,7 +1,7 @@
 {-
     Encoded variants have no separate discriminant. Walk the named
     positions in source order (MSB first), skipping fixed digits and
-    ignored fields. No byte address exists for a sub-word capture.
+    ignored fields. Only byte-addressable captures can be borrowed.
 -}
 use backend.LlvmBackendErr;
 use emit_fn.Writer;
@@ -75,8 +75,13 @@ impl:discrete Writer {
         for i in 0usize..c.fields.len() {
             let child = self.frame.unit.*.input(c.fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let ty = self.frame.core(child)!;
-            return error LlvmBackendErr.VerificationFailed while pool.tag_of(ty) != .primitive_bitvec;
-            let offset = remaining.ref.consume(pool.data_of(ty)).ok_or(LlvmBackendErr.VerificationFailed)!;
+            return error LlvmBackendErr.VerificationFailed while self.frame.module.*.pool.*.tag_of(ty)
+                != .primitive_bitvec;
+            let offset =
+                remaining
+                    .ref
+                    .consume(self.frame.module.*.pool.*.data_of(ty))
+                    .ok_or(LlvmBackendErr.VerificationFailed)!;
             result = self.ir.put(result, self.visit(child)!, offset, false)!;
         }
         return error LlvmBackendErr.VerificationFailed while not remaining.empty();
@@ -87,7 +92,11 @@ impl:discrete Writer {
         let .integer(bits) = self.frame.module.*.kind(repr.base)! else {
             return error LlvmBackendErr.VerificationFailed;
         }
-        return error LlvmBackendErr.VerificationFailed while not (bits matches 8u32 or 16u32 or 32u32 or 64u32);
+        return error LlvmBackendErr.VerificationFailed while not (bits
+            matches 8u32
+            or 16u32
+            or 32u32
+            or 64u32);
         bits
     }
 
@@ -102,8 +111,10 @@ impl:discrete Writer {
         let done = self.fresh();
         for i in 0usize..count.as(usize) {
             let leaf = repr.leaf(pool, i).ok_or(LlvmBackendErr.VerificationFailed)!;
-            return error LlvmBackendErr.VerificationFailed while leaf.is_range or leaf.var_width == 0u32
-                or leaf.var_width > 128u32 or leaf.var_width % bits != 0u32;
+            return error LlvmBackendErr.VerificationFailed while leaf.is_range
+                or leaf.var_width == 0u32
+                or leaf.var_width > 128u32
+                or leaf.var_width % bits != 0u32;
             let next = self.fresh();
             for j in 0u32..leaf.var_width / bits {
                 let shift = leaf.var_width - (j + 1u32) * bits;
@@ -138,7 +149,8 @@ impl:discrete Writer {
         let leaf = repr.leaf(pool, tag.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!;
         let width = leaf.var_width;
         return error LlvmBackendErr.VerificationFailed while width == 0u32
-            or width > 128u32 or width % bits != 0u32;
+            or width > 128u32
+            or width % bits != 0u32;
         var raw = self.ir.number(.integer(width), 0u64);
         for i in 0u32..width / bits {
             let ptr = self.ir.at_offset(addr_of(address), i * (bits / 8u32));
@@ -162,6 +174,56 @@ impl:discrete Writer {
         tag
     }
 
+    {-
+        A range or wildcard binding occupies the complete base word.
+        For bit captures the decoded record is a value, not the enum's
+        storage. Use the same MSB-first cursor as construction and match.
+        The backend accepts little-endian targets only, so a capture's
+        offset from the low bit also identifies its first storage byte.
+    -}
+    fn encoded_field_offset(
+        *self,
+        repr: EnumRepr,
+        variant: u32,
+        payload: TermId,
+        index: usize,
+    ) -> !LlvmBackendErr u64 {
+        let m = self.frame.module.*;
+        let pool = m.pool.*;
+        return error LlvmBackendErr.UnsupportedIirOp while repr.is_dst(pool);
+        let leaf = repr.leaf(pool, variant.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let record = pool.tag_of(payload) == RawTermTag.record;
+        let count = if record { m.layout(payload)!.fields.len_usize() } else { 1usize }
+        return error LlvmBackendErr.VerificationFailed while index >= count;
+        if leaf.is_range or leaf.captures == 0u128 {
+            let field = if record { m.member(payload, 0usize)! } else { payload }
+            return error LlvmBackendErr.VerificationFailed while count != 1usize or field != repr.base;
+            return 0u64;
+        }
+
+        var remaining = luna_pool.CaptureFields.new(repr, leaf);
+        var result = 0u64;
+        for i in 0usize..count {
+            let field = if record { m.member(payload, i)! } else { payload }
+            return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(field)
+                != .primitive_bitvec;
+            let width = m.pool.*.data_of(field);
+            let offset = remaining.ref.consume(width).ok_or(LlvmBackendErr.VerificationFailed)!;
+            continue while i != index;
+            let layout = m.layout(field)!;
+            let base = m.layout(repr.base)!;
+            -- A pointer store must not overwrite adjacent bits or padding.
+            result = offset.as(u64) / 8u64;
+            return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32
+                or width.as(u64) != layout.size * 8u64
+                or layout.align > base.align
+                or result % layout.align.as(u64) != 0u64
+                or result + layout.size > base.size;
+        }
+        return error LlvmBackendErr.VerificationFailed while not remaining.empty();
+        result
+    }
+
     fn variant_payload(
         *self,
         input: Operand,
@@ -172,7 +234,7 @@ impl:discrete Writer {
         let m = self.frame.module.*;
         let decl = m.nominal(owner).ok_or(LlvmBackendErr.VerificationFailed)!;
         let repr? = decl.encoding else {
-            return self.ir.take(input, m.layout(owner)!.align * 8u32, m.kind(member)!);
+            return self.ir.take(input, m.layout(owner)!.tagged_payload_offset() * 8u32, m.kind(member)!);
         }
         let pool = m.pool.*;
         let leaf = repr.leaf(pool, tag.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -370,9 +432,29 @@ test discrete_range_enum_encodes_and_tags_unit_and_tuple_variants {
                 env,
                 span,
             );
-    let block = u.encode([bind0, bind1, sum].as_slice(), [1u32].as_slice());
+    -- Borrow the range field only on its active leaf, then check the
+    -- same projection on the fixed sentinel returns an absent pointer.
+    let value_ptr = pool.alloc_term(RawTermTag.pointer, TermId.ty_u16.raw_u32());
+    let opt = pool.alloc_term(RawTermTag.optional, value_ptr.raw_u32());
+    let opt_ty = luna_pool.TypeId.from_term(pool.ref, opt).unwrap();
+    let bool_ty = luna_pool.TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let absent = u.append(luna_iir.RawIirOp.optional_absent, 0u64, opt_ty, env, span);
+    var checked = sum;
+    for i in 0usize..2usize {
+        let base = if i == 0usize { ptr0 } else { ptr1 }
+        let p = u.encode([base].as_slice(), [0u32, 1u32].as_slice());
+        let field = u.append(luna_iir.RawIirOp.ptr_field, p, opt_ty, env, span);
+        let op = if i == 0usize { luna_body_ir.RawOp.int_eq } else { luna_body_ir.RawOp.int_ne }
+        let cmp = u.encode([field, absent].as_slice(), [op.code().as(u32), 0u32].as_slice());
+        let ok = u.append(luna_iir.RawIirOp.scalar_cmp, cmp, bool_ty, env, span);
+        let conv = u.encode([ok].as_slice(), [6u32].as_slice());
+        let point = u.append(luna_iir.RawIirOp.unary_conv, conv, u32_ty, env, span);
+        let add = u.encode([checked, point].as_slice(), add_flags.as_slice());
+        checked = u.append(luna_iir.RawIirOp.int_binary, add, u32_ty, env, span);
+    }
+    let block = u.encode([bind0, bind1, checked].as_slice(), [1u32].as_slice());
     u.root = u.append(luna_iir.RawIirOp.block, block, u32_ty, env, span);
-    emit_data.execute(pool.ref, u, 42i32, .info = info.ref);
+    emit_data.execute(pool.ref, u, 44i32, .info = info.ref);
 }
 
 test discrete_range_enum_traps_on_out_of_domain_runtime_payload {
@@ -457,6 +539,48 @@ test discrete_tag_optional_and_struct_niche_runtime_roundtrip {
     std.panic.assert_eq(tests.run(image.as_slice()), 42i32);
 }
 
+fn capture_layouts(pool: *luna_pool.SemanticPool) -> Tuple<EnumRepr, TermId, TermId, TermId> {
+    -- MSB-first fields occupy bytes 2 and 0, separated by a wildcard.
+    let byte = pool.alloc_term(.primitive_bitvec, 8u32);
+    let fields = [2u32, 0u32, byte.raw_u32(), 1u32, byte.raw_u32()];
+    let row = pool.intern(.record, 0u32, fields.as_slice());
+    var table = luna_pool.EncodingTable.new(32u32).unwrap();
+    let siblings = luna_pool.BitEncoding {
+        mask: 0xFF00_0000u128,
+        value: 0xAB00_0000u128,
+        captures: 0x00FF_00FFu128,
+    }
+    std.panic.assert(table.append(siblings));
+    let half = luna_pool.BitEncoding { mask: 0xFFFF_FFF0u128, value: 0u128, captures: 0xFu128 }
+    std.panic.assert(table.append(half));
+    let mid = luna_pool
+        .BitEncoding { mask: 0xFF00_00FFu128, value: 0x0100_0001u128, captures: 0x00FF_FF00u128 }
+    std.panic.assert(table.append(mid));
+    let repr = table.freeze(pool, TermId.ty_u32).unwrap();
+    let nibble = pool.alloc_term(.primitive_bitvec, 4u32);
+    let word = pool.alloc_term(.primitive_bitvec, 16u32);
+    (repr, row, nibble, word)
+}
+
+fn check_capture_offsets(w: *Writer, layouts: Tuple<EnumRepr, TermId, TermId, TermId>) {
+    let (repr, row, nibble, word) = layouts;
+    std.panic.assert_eq(w.encoded_field_offset(repr, 0u32, row, 0usize).unwrap(), 2u64);
+    std.panic.assert_eq(w.encoded_field_offset(repr, 0u32, row, 1usize).unwrap(), 0u64);
+
+    -- A nibble shares its byte. A 16-bit capture at byte 1 lacks alignment.
+    std
+        .panic
+        .assert(
+            w.encoded_field_offset(repr, 1u32, nibble, 0usize)
+                matches error LlvmBackendErr.UnsupportedIirOp,
+        );
+    std
+        .panic
+        .assert(
+            w.encoded_field_offset(repr, 2u32, word, 0usize) matches error LlvmBackendErr.UnsupportedIirOp,
+        );
+}
+
 fn emit_discrete_niche_probe(
     context: *llvm_kit.Context,
     module: *llvm_kit.Module,
@@ -474,6 +598,8 @@ fn emit_discrete_niche_probe(
         fields: Vec<TermId>.new(),
         digest: luna_base.Digest256.ZERO,
     }
+
+    let layouts = capture_layouts(pool.ref);
 
     -- Decl 0: SlotId (u16, at: 0..0xFFFF -> automatic niche sentinel 0xFFFF)
     info.fields.push(TermId.ty_u16);
@@ -536,6 +662,8 @@ fn emit_discrete_niche_probe(
         std.panic.assert_eq(program.kind(opt_pair_core).unwrap(), LlvmTypeKind.aggregate(64u32));
         let f = program.declare("main", .integer(32u32), Slice<LlvmTypeKind>.empty(), .c).unwrap();
         var w = Writer.new(group.units[0usize], program.ref, f, .integer(32u32));
+
+        check_capture_offsets(w.ref, layouts);
 
         -- 1. ?SlotId null -> raw == 0xFFFF and tag_value == 0.
         let slot_none = w.optional_image(opt_slot_core, null).unwrap();

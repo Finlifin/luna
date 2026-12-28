@@ -16,6 +16,7 @@ use luna_body_ir.{
 use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
+use requirements.prove_case;
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -292,12 +293,16 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
 
         var common: ?RawOp = null;
-        let uniform = requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
-            let concrete? = self.proven_scalar(t.core) else { return false; }
-            let op? = scalar_code(fc, symbol, concrete, unary) else { return false; }
-            return false while common.is_some() and common != op;
-            common = op;
-            true
+        let cases = requirements.by_cases<fc>(self.input.*, unit, 0u32)!;
+        let uniform = cases.ref.prove_all()# {
+            prove_case(fact) =>
+                fact.begin<fc>(unit, self.input.*).check(unit) do || -> !ElabErr bool {
+                    let concrete? = self.proven_scalar(t.core) else { return false; }
+                    let op? = scalar_code(fc, symbol, concrete, unary) else { return false; }
+                    return false while common.is_some() and common != op;
+                    common = op;
+                    true
+                },
         }
         return null while not uniform!;
         common
@@ -308,15 +313,22 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     fn allows_scalar_cast(*self, t: TermId, source: bool) -> !ElabErr bool {
         return true while scalar_cast_type(fc, t, source);
         return false while not (fc.pool.tag_of(t)
-            matches .bound or .bound_large or .rigid_type or .associated_type);
+            matches .bound
+            or .bound_large
+            or .rigid_type
+            or .associated_type);
         let unit = self.unit.*;
         if self.proven_scalar(t) is known? do {
             return scalar_cast_type(fc, known, source);
         }
 
-        requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
-            let known? = self.proven_scalar(t) else { return false; }
-            scalar_cast_type(fc, known, source)
+        let cases = requirements.by_cases<fc>(self.input.*, unit, 0u32)!;
+        cases.ref.prove_all()# {
+            prove_case(fact) =>
+                fact.begin<fc>(unit, self.input.*).check(unit) do || -> !ElabErr bool {
+                    let known? = self.proven_scalar(t) else { return false; }
+                    scalar_cast_type(fc, known, source)
+                },
         }
     }
 
@@ -332,7 +344,32 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
     }
 
-    fn apply_binary(*self, n: HirNode, raw_a: ExprId, raw_right: ExprId) -> !ElabErr ExprId {
+    -- Integer and Float have no runtime representation. Once a primitive
+    -- comparison or scalar conversion produces a runtime result, evaluate
+    -- the entire expression in the ordinary comptime frame. Do not narrow
+    -- intermediate values or discard operands from an open expression.
+    fn numeric_result(
+        *self,
+        n: HirNode,
+        mark: luna_body_ir.BodyMark,
+        source: TermId,
+        result: ExprId,
+    ) -> !ElabErr ExprId {
+        return result while (source != TermId.ty_integer and source != TermId.ty_float)
+            or self.phase() != .runtime_phase
+            or self.checking_contract.*;
+        let target = self.value_type(result);
+        return result while target.core == TermId.ty_integer or target.core == TermId.ty_float;
+        self.fold_call(n, result, mark)
+    }
+
+    fn apply_binary(
+        *self,
+        n: HirNode,
+        raw_a: ExprId,
+        raw_right: ExprId,
+        .operands: ?luna_body_ir.BodyMark = null,
+    ) -> !ElabErr ExprId {
         let a = self.value_expression(n, raw_a)!;
         let right = self.value_expression(n, raw_right)!;
         let t = self.value_type(a);
@@ -411,16 +448,23 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
 
         let op = primitive!;
+        let invert = symbol == "!=" and op != RawOp.int_ne;
         let out = symbol match {
             "==" or "!=" or ">" or "<" or "<=" or ">=" => ty(TermId.ty_bool),
             _ => t,
         }
 
-        let e = self.emit(n, op, pack2(a.raw_u32(), b.raw_u32()), out);
-        if symbol == "!=" and op != RawOp.int_ne {
-            return self.emit(n, RawOp.not_op, e.raw_u32().as(u64), out);
+        let args = if op == RawOp.type_equal and self.checking_inline.* and operands.is_some() {
+            let left = self.type_comparison_operand(self.child(n, 0usize)!, a);
+            let right_id = self.type_comparison_operand(self.child(n, 1usize)!, b);
+            pack2(left.raw_u32(), right_id.raw_u32())
+        } else {
+            pack2(a.raw_u32(), b.raw_u32())
         }
-        e
+        let e = self.emit(n, op, args, out);
+        let result = if invert { self.emit(n, RawOp.not_op, e.raw_u32().as(u64), out) } else { e }
+        let mark? = operands else { return result; }
+        self.numeric_result(n, mark, t.core, result)
     }
 
     fn encoded_base(*self, term: TermId) -> ?TermId {
@@ -428,24 +472,9 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let metadata = fc.metadata(d)! {
             _ => return null,
         }
-        if metadata.encoding is repr? do {
-            return repr.base;
-        }
-        return null while metadata.kind != .enumeration or metadata.fields.is_empty();
-        for j in 0usize..metadata.fields.len_usize() {
-            let payload = fc.field_type(d, j)?;
-            return null while payload != TermId.ty_unit;
-        }
-        let scope = self.input.*.for_decl(d)?;
-        var binder = sigs.Binder.open(fc, scope, d)! {
-            _ => return null,
-        }
-        let attrs = infra_attrs.read(binder.ref)! {
-            _ => return null,
-        }
-        let base = attrs.enum_base?;
-        return null while base == TermId.ty_symbol or int_info(fc, base).is_none();
-        base
+        -- A cast uses exactly the representation that was validated
+        -- and frozen by the declaration provider, including mounted enums.
+        metadata.encoding?.base
     }
 
     fn representation(*self, t: TypeRef) -> !ElabErr ?TypeRef {
@@ -459,6 +488,51 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         fc.pool.try_instantiate(TypeRef.with_env(repr, t.env), args.as_slice()).unwrap()
     }
 
+    -- An image contains no source scopes for the consumer. Its public
+    -- representation bit is the only exported conversion permission.
+    fn newtype_access(*self, nt_decl: luna_base.DeclId) -> !ElabErr Tuple<bool, bool, luna_base.SymId> {
+        let def_file? = self.input.*.for_decl(nt_decl) else {
+            let info = fc.metadata(nt_decl)! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+            return error ElabErr.InvalidDeclaration while info.kind != .transparent;
+            return (false, fc.field_is_public(nt_decl, 0usize), info.name);
+        }
+        let nt_owner = def_file.owner(nt_decl).ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidDeclaration while nt_owner.item_tag != .newtype_def;
+        let caller_id = self.source_owner();
+        let caller_file = self.input.*.for_decl(caller_id).ok_or(ElabErr.InvalidDeclaration)!;
+        let caller_owner = caller_file.owner(caller_id).ok_or(ElabErr.InvalidDeclaration)!;
+
+        let same_pkg = def_file.hir.pkg.* == caller_file.hir.pkg.*;
+        var in_defining_mod = same_pkg and nt_owner.module == caller_owner.module;
+        if same_pkg and not in_defining_mod {
+            if def_file.module_name is def_m? do {
+                if caller_file.module_name is call_m? do {
+                    in_defining_mod =
+                        patterns
+                            .module_path_matches(
+                                fc.strings.get(call_m).unwrap_or(""),
+                                fc.strings.get(def_m).unwrap_or(""),
+                                true,
+                            );
+                }
+            }
+        }
+        let in_strategy =
+            caller_owner.template_module.is_some()
+                and caller_file.hir.strategy_pkg.* == def_file.hir.pkg.*
+                and (nt_owner.repr_visibility == .package
+                    or caller_owner.template_module == nt_owner.module);
+        let repr_visible = nt_owner.repr_visibility match {
+            .public => true,
+            .package => same_pkg or in_strategy,
+            .private_vis => in_defining_mod or in_strategy,
+        }
+
+        return (in_defining_mod, repr_visible, nt_owner.name);
+    }
+
     -- Enforce DR-0021 representation visibility and `Linear`/`Drop` safety on
     -- direct `newtype` wrap/unwrap (`Underlying <-> Newtype`):
     -- - `newtype Name = Underlying` keeps representation private to its defining
@@ -467,73 +541,49 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     -- - `Drop` newtypes forbid unwrapping via `.as(Underlying)` in safe code.
     fn check_newtype_repr_access(*self, nt_ty: TypeRef, is_unwrap: bool) -> !ElabErr void {
         let nt_decl? = self.nominal(nt_ty.core) else { return; }
-        let def_file? = self.input.*.for_decl(nt_decl) else { return; }
-        let nt_owner? = def_file.owner(nt_decl) else { return; }
-        return while nt_owner.item_tag != .newtype_def;
-
-        let caller_id = self.source_owner();
-        let caller_file? = self.input.*.for_decl(caller_id) else { return; }
-        let caller_owner? = caller_file.owner(caller_id) else { return; }
-
-        let same_pkg = def_file.hir.pkg.* == caller_file.hir.pkg.*;
-        var in_defining_mod = same_pkg and nt_owner.module == caller_owner.module;
-        if same_pkg and not in_defining_mod {
-            if def_file.module_name is def_m? do {
-                if caller_file.module_name is call_m? do {
-                    in_defining_mod = patterns.module_path_matches(
-                        fc.strings.get(call_m).unwrap_or(""),
-                        fc.strings.get(def_m).unwrap_or(""),
-                        true,
-                    );
-                }
-            }
-        }
-        let in_strategy = caller_owner.template_module.is_some()
-            and caller_file.hir.strategy_pkg.* == def_file.hir.pkg.*
-            and (nt_owner.repr_visibility == .package or caller_owner.template_module == nt_owner.module);
-        let repr_visible = nt_owner.repr_visibility match {
-            .public => true,
-            .package => same_pkg or in_strategy,
-            .private_vis => in_defining_mod or in_strategy,
-        }
-
+        let (in_defining_mod, repr_visible, name) = self.newtype_access(nt_decl)!;
         let u = self.unit.*;
-        var is_linear = false;
-        var has_custom_drop = false;
-        if
-            luna_resolution
-                .classify_resource_traits(
-                    self.pt.*,
-                    nt_ty,
-                    u.overlay,
-                    u.inf,
-                    u.ptc,
-                    .include_sync_markers = false,
-                ) is traits!
-        do {
-            is_linear = traits.is_linear;
-            has_custom_drop = traits.has_custom_drop;
+        let traits = luna_resolution
+            .classify_resource_traits(
+                self.pt.*,
+                nt_ty,
+                u.overlay,
+                u.inf,
+                u.ptc,
+                .include_sync_markers = false,
+            )! {
+            .BudgetExceeded => return error ElabErr.BudgetExhausted,
+            _ => return error ElabErr.UnresolvedMandatoryObligation,
         }
-        let nt_name = fc.strings.get(nt_owner.name).unwrap_or("_");
-        if is_linear and not in_defining_mod {
-            let msg = std.fmt.format(
-                "cannot convert `Linear` newtype `{}` across module boundaries; use its defining module's interface",
-                nt_name,
-            );
+        let nt_name = fc.strings.get(name).unwrap_or("_");
+        if traits.is_linear and not in_defining_mod {
+            let msg =
+                std
+                    .fmt
+                    .format(
+                        "cannot convert `Linear` newtype `{}` across module boundaries; use its defining module's interface",
+                        nt_name,
+                    );
             return error self.reject(.InvalidExpression, luna_base.diag_codes.E2271, msg.as_str());
         }
         if not repr_visible {
-            let msg = std.fmt.format(
-                "representation of newtype `{}` is private to its defining module; declare `= pub ...` to expose transparent `.as(...)` conversion",
-                nt_name,
-            );
+            let msg =
+                std
+                    .fmt
+                    .format(
+                        "representation of newtype `{}` is private to its defining module; declare `= pub ...` to expose transparent `.as(...)` conversion",
+                        nt_name,
+                    );
             return error self.reject(.InvalidExpression, luna_base.diag_codes.E2271, msg.as_str());
         }
-        if is_unwrap and has_custom_drop and not self.unsafe_access() {
-            let msg = std.fmt.format(
-                "cannot unwrap `Drop` newtype `{}` with `.as(...)` in safe code without running `Drop.drop`",
-                nt_name,
-            );
+        if is_unwrap and traits.has_custom_drop and not self.unsafe_access() {
+            let msg =
+                std
+                    .fmt
+                    .format(
+                        "cannot unwrap `Drop` newtype `{}` with `.as(...)` in safe code without running `Drop.drop`",
+                        nt_name,
+                    );
             return error self.reject(.InvalidExpression, luna_base.diag_codes.E2269, msg.as_str());
         }
     }
@@ -619,6 +669,10 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 _ => self.operand_type(want),
             }
 
+            let operands: ?luna_body_ir.BodyMark = sign match {
+                ">" or "<" or "<=" or ">=" or "==" or "!=" => self.unit.*.body.checkpoint(),
+                _ => null,
+            }
             let equality = sign matches "==" or "!=";
             let shorthand_left = equality and self.contextual_shorthand(a);
             let shorthand_right = equality and self.contextual_shorthand(b);
@@ -630,7 +684,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 let numeric = int_info(fc, t.core).is_some() or is_float(t.core) or self.bit_vector(t);
                 let left = self.check(a, if shorthand_left or numeric { t } else { null })!;
 
-                return self.apply_binary(n, left, right);
+                return self.apply_binary(n, left, right, .operands = operands);
             }
             let list_context = if sign == "++" and self.kind(a) == .list_expr {
                 if self.operand_type(want) is expected? do {
@@ -641,11 +695,20 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             } else {
                 null
             }
-            let left_hint = if list_context.is_some() { list_context } else if infer_left { context } else { null }
+            let left_hint = if list_context.is_some() {
+                list_context
+            } else if infer_left {
+                context
+            } else {
+                null
+            }
+            let concat = sign == "++";
+            let conjunction = sign == "and";
+            let short_circuit = conjunction or sign == "or";
             let left = self.check(a, left_hint)!;
             let t = self.value_operand(self.value_type(left)).ok_or(ElabErr.InvalidType)!;
             let hint: ?TypeRef = when {
-                sign == "++" and self.kind(b) == .list_expr and self.list_element(t).is_some() => t,
+                concat and self.kind(b) == .list_expr and self.list_element(t).is_some() => t,
                 shorthand_right or (self.kind(b) matches .null_val or .symbol) => t,
                 infer_right
                     and (self.bit_vector(t) or int_info(fc, t.core).is_some() or is_float(t.core)) => t,
@@ -653,16 +716,17 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
 
             let occ_mark = self.occurrence_facts.len();
-            if sign matches "and" or "or" {
-                infra_contracts.push_occurrence_facts(self, left, sign == "and", 0u32);
+            if short_circuit {
+                infra_contracts.push_occurrence_facts(self, left, conjunction, 0u32);
             }
             let right_res = self.check(b, hint);
             self.occurrence_facts.truncate(occ_mark);
             let right = right_res!;
-            return self.apply_binary(n, left, right);
+            return self.apply_binary(n, left, right, .operands = operands);
         }
 
         if tag == .cast_expr {
+            let mark = self.unit.*.body.checkpoint();
             let value = self.check_place(a)!;
             -- A cast targets the caller's type expression, including its
             -- runtime origins. A shared core does not make two pointer
@@ -748,18 +812,15 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 return self.emit(n, RawOp.unary_conv, pack_sub(6u8, value.raw_u32()), target);
             }
 
-            return self.emit(n, RawOp.unary_conv, pack_sub(6u8, value.raw_u32()), target);
+            let converted = self.emit(n, RawOp.unary_conv, pack_sub(6u8, value.raw_u32()), target);
+            return self.numeric_result(n, mark, src, converted);
         }
         if tag == .refer or tag == .deref {
             return error self.pointer_at_comptime() while self.phase() == .comptime_phase;
 
             let site = self.site.*;
             var fields = Vec<Field>.new();
-            let value = if tag == .refer {
-                self.check_place(a)!
-            } else {
-                self.deref_target(a, fields.ref)!
-            }
+            let value = if tag == .refer { self.check_place(a)! } else { self.deref_target(a, fields.ref)! }
             self.site.* = site;
 
             let source = self.value_type(value);
@@ -923,7 +984,11 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         null
     }
 
-    fn deref_target(*self, id: HirNodeId, fields: *Vec<Field>) -> !ElabErr ExprId {
+    fn deref_target(*self, id: HirNodeId, fields: *Vec<Field>) -> !ElabErr ExprId
+    where
+        requires separated(fields, self.unit.*.trial_state_view()),
+        requires separated(fields, self.input.*.meta_session'reach),
+    {
         return self.check(id, null) while self.kind(id) != .projection;
         let saved = self.site.*;
         self.site.* = id;
@@ -952,11 +1017,14 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let parent = self.value_type(value);
         return item while not self.packed_bit_field(parent);
         let root = self.bit_storage(value, fields);
-        fields.push(Field {
-            index: index.as(usize),
-            decl: self.nominal(parent.core),
-            t: self.value_type(item),
-        });
+        fields
+            .push(
+                Field {
+                    index: index.as(usize),
+                    decl: self.nominal(parent.core),
+                    t: self.value_type(item),
+                }
+            );
         root
     }
 
@@ -975,12 +1043,13 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 and op != RawOp.anon_field
                 and op != RawOp.index;
             let root = self.bit_storage(item, fields.ref);
-            self.emit(
-                place,
-                RawOp.address_of,
-                root.raw_u32().as(u64),
-                self.pointer_to(self.value_type(root)),
-            )
+            self
+                .emit(
+                    place,
+                    RawOp.address_of,
+                    root.raw_u32().as(u64),
+                    self.pointer_to(self.value_type(root)),
+                )
         }
         self.store_address(n, tag, place, address, .fields = fields.as_slice())
     }
@@ -1058,9 +1127,15 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
     fn retires_pointee(*self, target: TypeRef, address: ExprId) -> bool {
         let u = self.unit.*;
-        let needed = luna_resolution.classify_resource_traits(
-            self.pt.*, target, u.overlay, u.inf, u.ptc, .include_sync_markers = false,
-        ) match {
+        let needed = luna_resolution
+            .classify_resource_traits(
+                self.pt.*,
+                target,
+                u.overlay,
+                u.inf,
+                u.ptc,
+                .include_sync_markers = false,
+            ) match {
             traits! => traits.needs_drop or traits.is_linear,
             -- Unresolved projections still need the ownership check
             -- after instantiation. Never assume an unknown type is Copy.
@@ -1101,7 +1176,11 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
         if tag == .assign_op {
             let read = self.read_projection(place, address, owned_fields.as_slice())!;
-            prior = if owned_fields.is_empty() { read } else { self.materialize(place, read)!.append(steps.ref) }
+            prior = if owned_fields.is_empty() {
+                read
+            } else {
+                self.materialize(place, read)!.append(steps.ref)
+            }
         }
         let rhs = self.child(n, 1usize)!;
         let outer = self.inline_store.*;
@@ -1133,7 +1212,13 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 let loc = luna_body_ir.BodyExprView<.body = body> { id: slot }
                 if loc is .local_read(local) do {
                     self.bump_local(local);
-                    return self.emit(n, RawOp.assign_local, pack2(local.raw_u32(), value.raw_u32()), ty(TermId.ty_void));
+                    return self
+                        .emit(
+                            n,
+                            RawOp.assign_local,
+                            pack2(local.raw_u32(), value.raw_u32()),
+                            ty(TermId.ty_void),
+                        );
                 }
             }
 
@@ -1783,6 +1868,27 @@ test reachability_qualified_optional_compares_with_payload {
     }
 }
 
+test comptime_numeric_operands_are_consumed_before_runtime_lowering {
+    var code = 0u16;
+    let defs = "pure comptime fn count() -> Integer { 7 } ";
+    for body in [
+        "fn run() -> bool { count() + 1 == 8 }",
+        "fn run() -> bool { 8 != count() }",
+        "fn run() -> u32 { const n = count(); n.as(u32) }",
+    ] {
+        let text = std.fmt.format("{}{}", defs, body);
+        let ir = expr_tests.program(text.as_str(), code.ref).unwrap();
+        std.panic.assert(expr_tests.contains(ir.ref, RawOp.comptime_value));
+        std.panic.assert(not expr_tests.contains(ir.ref, RawOp.int_eq));
+        std.panic.assert(not expr_tests.contains(ir.ref, RawOp.int_ne));
+        std.panic.assert(not expr_tests.contains(ir.ref, RawOp.unary_conv));
+    }
+    let live = expr_tests.program("fn run(x: i32) -> u32 { x.as(u32) }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(live.ref, RawOp.unary_conv));
+    let bad = std.fmt.format("{}fn run() -> Integer {{ count() }}", defs);
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref).is_err());
+}
+
 test base_type_unit_enum_casts_to_base_and_scalars {
     var code = 0u16;
     let header =
@@ -1952,21 +2058,27 @@ test pointer_casts_distinguish_the_target_runtime_origin {
         "struct Bag where quote q:lift *u32 { value:u32, } "
         "fn use_bag(p:*Bag<q>) -> u32 where quote q:lift *u32 { p.value.* } ";
     var code = 0u16;
-    let same = std.fmt.format(
-        "{}fn read(p:*Bag<r>) -> u32 where quote q:lift *u32, quote r:lift *u32 {{ "
-        "use_bag<r>(p.as(*Bag<r>)) }}",
-        defs,
-    );
+    let same =
+        std
+            .fmt
+            .format(
+                "{}fn read(p:*Bag<r>) -> u32 where quote q:lift *u32, quote r:lift *u32 {{ "
+                "use_bag<r>(p.as(*Bag<r>)) }}",
+                defs,
+            );
     let identity = expr_tests.program(same.as_str(), code.ref)! {
         err => std.panic.panic("identity cast changed origin {} {}", code, err'tag_name),
     }
     std.panic.assert(not expr_tests.contains(identity.ref, RawOp.unary_conv));
 
-    let convert = std.fmt.format(
-        "{}unsafe fn read(p:*u8) -> u32 where quote q:lift *u32, quote r:lift *u32 {{ "
-        "const B = Bag<r>; use_bag<r>(p.as(*B)) }}",
-        defs,
-    );
+    let convert =
+        std
+            .fmt
+            .format(
+                "{}unsafe fn read(p:*u8) -> u32 where quote q:lift *u32, quote r:lift *u32 {{ "
+                "const B = Bag<r>; use_bag<r>(p.as(*B)) }}",
+                defs,
+            );
     let result = expr_tests.program(convert.as_str(), code.ref)! {
         err => std.panic.panic("cast target lost origin {} {}", code, err'tag_name),
     }
@@ -1974,11 +2086,14 @@ test pointer_casts_distinguish_the_target_runtime_origin {
 
     -- The compacted source and target both have a single hole, but
     -- resolving them against different quotes still requires a cast.
-    let wrong = std.fmt.format(
-        "{}fn read(p:*Bag<r>) where quote q:lift *u32, quote r:lift *u32 {{ "
-        "let bad = p.as(*Bag<q>); }}",
-        defs,
-    );
+    let wrong =
+        std
+            .fmt
+            .format(
+                "{}fn read(p:*Bag<r>) where quote q:lift *u32, quote r:lift *u32 {{ "
+                "let bad = p.as(*Bag<q>); }}",
+                defs,
+            );
     code = 0u16;
     std.panic.assert(expr_tests.program(wrong.as_str(), code.ref).is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2263.number);

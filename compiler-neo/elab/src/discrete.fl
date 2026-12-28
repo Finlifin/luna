@@ -94,7 +94,7 @@ fn range_leaf(b: *Binder, id: HirNodeId, width: u32, bound: bool) -> !ElabErr Bi
     }
     let hi_idx = has_lo.select(1usize, 0usize);
     let hi = if hi_idx < range.children.len_usize() {
-        let raw_hi = pattern_unsigned(b, h.child(id, hi_idx).ok_or(ElabErr.InvalidPattern)!)!;
+        let raw_hi = pattern_unsigned(b, b.input.hir.*.child(id, hi_idx).ok_or(ElabErr.InvalidPattern)!)!;
         if inclusive {
             raw_hi
         } else {
@@ -149,25 +149,25 @@ fn bitvec_leaf(
     var result = Pattern { remaining: width, step: step }
     result.ref.digits(token, 2u64)!;
     for i in 0usize..node.children.len_usize() {
-        let edge = h.child(root, i).unwrap();
-        let child = h.node(edge).unwrap();
+        let edge = b.input.hir.*.child(root, i).unwrap();
+        let child = b.input.hir.*.node(edge).unwrap();
         let .pattern(p) = child.element else { return error ElabErr.InvalidPattern; }
-        h.pat_tag(p).ok_or(ElabErr.InvalidPattern)! match {
+        b.input.hir.*.pat_tag(p).ok_or(ElabErr.InvalidPattern)! match {
             .typed_pat => {
                 let field = b.resolve(b.child(edge, 1usize)!)!;
                 return error ElabErr.InvalidPattern while b.fc.*.pool.tag_of(field) != .primitive_bitvec;
                 let seg_width = width_of(b, field)!;
                 result.ref.segment(seg_width, null)!;
-                let key = h.node(b.child(edge, 0usize)!).unwrap();
+                let key = b.input.hir.*.node(b.child(edge, 0usize)!).unwrap();
                 let .pattern(binding) = key.element else { return error ElabErr.InvalidPattern; }
-                if h.pat_tag(binding) == .binding {
+                if b.input.hir.*.pat_tag(binding) == .binding {
                     let bits = BitEncoding.fixed(seg_width, 0u128).unwrap();
                     result.captures += bits.mask.wrapping_shl(result.remaining);
                 }
             },
             .const_pat => {
                 let key = child.token.ok_or(ElabErr.InvalidPattern)!;
-                result.ref.digits(strings.get(key).ok_or(ElabErr.InvalidPattern)!, 0u64)!;
+                result.ref.digits(b.fc.*.strings.get(key).ok_or(ElabErr.InvalidPattern)!, 0u64)!;
             },
             _ => return error ElabErr.InvalidPattern,
         }
@@ -176,13 +176,29 @@ fn bitvec_leaf(
     BitEncoding { mask: result.mask, value: result.value, captures: result.captures }
 }
 
+-- Expression discriminants use the integer domain of the declared
+-- base. Convert a negative value to its bit pattern only after checking
+-- the range, so a truncated code can never alias another leaf.
+fn explicit_code(b: *Binder, id: HirNodeId, width: u32, signed: bool) -> !ElabErr BitEncoding {
+    let term = b.resolve(id)!;
+    let pool = b.fc.*.pool;
+    return error ElabErr.InvalidType while not (pool.tag_of(term) matches .val_int or .val_int_big);
+    let n = flat_numbers.read(pool, term).ok_or(ElabErr.InvalidType)!;
+    return error ElabErr.InvalidPattern while not literals
+        .fits_integer(n.magnitude, n.negative, width, signed);
+    var raw = n.magnitude;
+    if n.negative and raw != 0u128 {
+        let mask = u128.MAX.wrapping_shr(128u32 - width);
+        raw = mask - (raw - 1u128);
+    }
+    BitEncoding.fixed(width, raw).ok_or(ElabErr.InvalidPattern)
+}
+
 fn leaf(b: *Binder, id: HirNodeId, width: u32, base: TermId) -> !ElabErr BitEncoding {
     let h = b.input.hir.*;
     let variant = h.node(id).unwrap();
     let root = h.child(id, 0usize).ok_or(ElabErr.InvalidPattern)!;
-    if variant.flags == 5u16 {
-        return BitEncoding.fixed(width, unsigned(b, root)!).ok_or(ElabErr.InvalidPattern);
-    }
+
     return error ElabErr.InvalidPattern while variant.flags != 4u16;
     let node = h.node(root).unwrap();
     let .pattern(pat) = node.element else { return error ElabErr.InvalidPattern; }
@@ -252,10 +268,10 @@ fn dst_variant_width(b: *Binder, id: HirNodeId) -> !ElabErr u32 {
     }
     var total = digit_bit_count(token, 2u64, step)!;
     for i in 0usize..node.children.len_usize() {
-        let edge = h.child(root, i).unwrap();
-        let child = h.node(edge).unwrap();
+        let edge = b.input.hir.*.child(root, i).unwrap();
+        let child = b.input.hir.*.node(edge).unwrap();
         let .pattern(p) = child.element else { return error ElabErr.InvalidPattern; }
-        h.pat_tag(p).ok_or(ElabErr.InvalidPattern)! match {
+        b.input.hir.*.pat_tag(p).ok_or(ElabErr.InvalidPattern)! match {
             .typed_pat => {
                 let field = b.resolve(b.child(edge, 1usize)!)!;
                 return error ElabErr.InvalidPattern while b.fc.*.pool.tag_of(field) != .primitive_bitvec;
@@ -264,7 +280,8 @@ fn dst_variant_width(b: *Binder, id: HirNodeId) -> !ElabErr u32 {
             },
             .const_pat => {
                 let key = child.token.ok_or(ElabErr.InvalidPattern)!;
-                let part = digit_bit_count(strings.get(key).ok_or(ElabErr.InvalidPattern)!, 0u64, step)!;
+                let part =
+                    digit_bit_count(b.fc.*.strings.get(key).ok_or(ElabErr.InvalidPattern)!, 0u64, step)!;
                 total = total.checked_add(part).ok_or(ElabErr.InvalidPattern)!;
             },
             _ => return error ElabErr.InvalidPattern,
@@ -274,10 +291,53 @@ fn dst_variant_width(b: *Binder, id: HirNodeId) -> !ElabErr u32 {
     total
 }
 
-fn analyze(b: *Binder, base_type: ?TermId, declared_width: ?u32, .is_dst: bool = false) -> !ElabErr EncodingTable {
+-- Source layout queries and published declarations must agree before
+-- and after freezing. An explicit discriminant already selects a physical
+-- code even without the separate discrete_tag marker.
+fn representation(
+    b: *Binder,
+    attrs: *infra_attrs.Attributes,
+    .bad_enum_base: ?*bool = null,
+) -> !ElabErr ?luna_pool.EnumRepr {
+    return null while b.owner.item_tag.* != .enum_def or attrs.enum_base.* == TermId.ty_symbol;
+    let base = if attrs.enum_base.* is t? do {
+        t
+    } else if attrs.enum_width.* is width? do {
+        b.fc.*.pool.alloc_term(RawTermTag.primitive_bitvec, width)
+    } else {
+        return error ElabErr.InvalidType while attrs.discrete.*;
+        return null;
+    }
+    var table =
+        analyze(
+            b,
+            base,
+            attrs.enum_width.*,
+            .is_dst = attrs.enum_dst.*,
+            .allow_ordinal = not attrs.discrete.*,
+            .bad_enum_base = bad_enum_base,
+        )!;
+    table.freeze(b.fc.*.pool, base).ok_or(ElabErr.InvalidType)!
+}
+
+fn analyze(
+    b: *Binder,
+    base_type: ?TermId,
+    declared_width: ?u32,
+    .is_dst: bool = false,
+    .allow_ordinal: bool = false,
+    .bad_enum_base: ?*bool = null,
+) -> !ElabErr EncodingTable {
     let base = base_type.ok_or(ElabErr.InvalidType)!;
-    let width = width_of(b, base)!;
-    return error ElabErr.InvalidType while declared_width.unwrap_or(width) != width;
+    let (width, signed) = if b.fc.*.pool.tag_of(base) == RawTermTag.primitive_bitvec {
+        (b.fc.*.pool.data_of(base), false)
+    } else {
+        literals.int_info(b.fc.*, base).ok_or(ElabErr.InvalidType)!
+    }
+    return error ElabErr.InvalidType while width == 0u32
+        or width > 128u32
+        or declared_width.unwrap_or(width) != width
+        or (signed and is_dst);
     var variants = Vec<HirNodeId>.new();
     infra_headers.leaves(b.input.*, b.owner.node.*, variants.ref, 0u32)!;
     if is_dst {
@@ -303,10 +363,39 @@ fn analyze(b: *Binder, base_type: ?TermId, declared_width: ?u32, .is_dst: bool =
         }
         return table;
     }
-    var table = EncodingTable.new(width).ok_or(ElabErr.InvalidType)!;
+    -- Classify the representation before evaluating discriminants.
+    -- An ordinary data variant has no encoding in this base type.
     for i in 0usize..variants.len() {
-        let item = leaf(b, variants.get(i).unwrap(), width, base)!;
-        return error ElabErr.InvalidPattern while not table.append(item);
+        let item = b.input.hir.*.node(variants.get(i).unwrap()).unwrap();
+        if item.flags != 4u16 and item.flags != 5u16 and not item.children.is_empty() {
+            if bad_enum_base is flag? do {
+                flag.* = true;
+            }
+            return error ElabErr.InvalidDeclaration;
+        }
+    }
+    var table = EncodingTable.new(width).ok_or(ElabErr.InvalidType)!;
+    var encoded = false;
+    for i in 0usize..variants.len() {
+        let id = variants.get(i).unwrap();
+        let item = b.input.hir.*.node(id).unwrap();
+        let explicit = item.flags == 4u16 or item.flags == 5u16;
+        return error ElabErr.InvalidPattern while not explicit and not allow_ordinal;
+        if i == 0usize {
+            encoded = explicit;
+        }
+        return error ElabErr.InvalidPattern while encoded != explicit;
+        let code = if item.flags == 5u16 {
+            explicit_code(b, b.child(id, 0usize)!, width, signed)!
+        } else if item.flags == 4u16 {
+            return error ElabErr.InvalidType while signed;
+            leaf(b, id, width, base)!
+        } else {
+            return error ElabErr.InvalidPattern while not literals
+                .fits_integer(i.as(u128), false, width, signed);
+            BitEncoding.fixed(width, i.as(u128)).ok_or(ElabErr.InvalidPattern)!
+        }
+        return error ElabErr.InvalidPattern while not table.append(code);
     }
     table
 }
@@ -331,6 +420,50 @@ fn inspect(source: str) -> !ElabErr EncodingTable {
     analyze(b.ref, attrs.enum_base, attrs.enum_width)
 }
 
+test explicit_discriminants_share_the_source_and_published_representation {
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let text =
+        "pub pure comptime fn storage(t:Type) -> Object = { __flurry_enum_base_type:t } "
+        "^attrs.storage(u32) enum Format { none = 0, linear = 37, srgb = 43, } "
+        "^attrs.storage(i8) enum SignedCode { first = -128, last = 127, }";
+    let file = expr_tests.frontend(text, fc.ref.strings);
+    var source = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    source.attrs_root = file.module;
+    let format = infra_tests.find(fc.ref, source, "Format");
+    let signed_code = infra_tests.find(fc.ref, source, "SignedCode");
+    let (_, _, early) = infra_headers.source_fields(fc.ref, source, format).unwrap();
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
+        infra_tests.register(source, pt.ref);
+    }
+    let saved = fc.ref.metadata(format).unwrap().encoding.unwrap();
+    std.panic.assert_eq(early.unwrap(), saved);
+    std.panic.assert_eq(saved.width, 32u32);
+    std.panic.assert_eq(saved.leaf(fc.ref.pool, 1usize).unwrap().value, 37u128);
+    std.panic.assert_eq(saved.leaf(fc.ref.pool, 2usize).unwrap().value, 43u128);
+    std.panic.assert(not saved.exhaustive);
+    let signed = fc.ref.metadata(signed_code).unwrap().encoding.unwrap();
+    std.panic.assert_eq(signed.leaf(fc.ref.pool, 0usize).unwrap().value, 128u128);
+    std.panic.assert_eq(signed.leaf(fc.ref.pool, 1usize).unwrap().value, 127u128);
+}
+
+test expression_discriminants_require_disjoint_complete_in_range_codes {
+    let header = "pub pure comptime fn storage(t:Type) -> Object = { __flurry_enum_base_type:t } ";
+    for bad in [
+        "^attrs.storage(u8) enum Code { a = 2, b = 2, }",
+        "^attrs.storage(u8) enum Code { a = 256, }",
+        "^attrs.storage(u8) enum Code { a = -1, }",
+        "^attrs.storage(i8) enum Code { a = -129, }",
+        "^attrs.storage(i8) enum Code { a = 128, }",
+        "^attrs.storage(u8) enum Code { a = 1, b, }",
+        "^attrs.storage(u8) enum Code { a, b = 1, }",
+    ] {
+        var code = 0u16;
+        let text = std.fmt.format("{}{} fn use_code(c: Code) {{}}", header, bad);
+        std.panic.assert(expr_tests.program(text.as_str(), code.ref, .attrs_protocols = true).is_err());
+    }
+}
+
 test representation_preserves_segment_order_and_requires_disjoint_coverage {
     var full = inspect("zero: 0b0 (lo: Bits<7>), one: 0b1 (lo: Bits<7>),").unwrap();
     std.panic.assert(full.exhaustive());
@@ -341,14 +474,13 @@ test representation_preserves_segment_order_and_requires_disjoint_coverage {
     std.panic.assert_eq(data.captures, 0u128);
     std.panic.assert(data.accepts(0x45u128) and data.accepts(0x65u128));
     std.panic.assert(not data.accepts(0x44u128));
-    let invalid =
-        [
-            "bad = 256,",
-            "bad: 0b0 (x:Bits<6>),",
-            "bad: 0b0 (x:Bits<8>),",
-            "reserved = 0xa5, data: 0xA (x:Bits<4>),",
-            "first: 0b0 (x:Bits<7>), second: 0b (x:Bits<7>) 1,",
-        ];
+    let invalid = [
+        "bad = 256,",
+        "bad: 0b0 (x:Bits<6>),",
+        "bad: 0b0 (x:Bits<8>),",
+        "reserved = 0xa5, data: 0xA (x:Bits<4>),",
+        "first: 0b0 (x:Bits<7>), second: 0b (x:Bits<7>) 1,",
+    ];
     for i in 0usize..invalid.len() {
         let _ = inspect(invalid[i].*)! {
             _ => continue,
@@ -394,14 +526,13 @@ test discrete_range_variants_support_hex_bounds_and_reject_overlaps {
         .panic
         .assert(mixed.entries()[4usize].accepts(0x20u128) and mixed.entries()[4usize].accepts(0xFEu128));
 
-    let bad =
-        [
-            "a: (0..=10) as x, b: (10..=20) as y,",
-            "a: 0b0 (x: Bits<7>), b: (100..=200) as y,",
-            "a: (0..0) as x,",
-            "a: (10..5) as x,",
-            "a: 0b0001 (x: Bits<4>) as raw,",
-        ];
+    let bad = [
+        "a: (0..=10) as x, b: (10..=20) as y,",
+        "a: 0b0 (x: Bits<7>), b: (100..=200) as y,",
+        "a: (0..0) as x,",
+        "a: (10..5) as x,",
+        "a: 0b0001 (x: Bits<4>) as raw,",
+    ];
     for i in 0usize..bad.len() {
         let _ = inspect(bad[i].*)! {
             _ => continue,

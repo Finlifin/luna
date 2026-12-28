@@ -9,7 +9,7 @@ use luna_pool.SemanticPool;
 use std.prelude.*;
 use std.sync.{OnceLock, Send, Sync}
 
-pub const LLVM_BACKEND_ABI_VERSION: u32 = 26u32;
+pub const LLVM_BACKEND_ABI_VERSION: u32 = 28u32;
 
 pub enum LlvmBackendErr {
     LlvmInitFailed(LlvmErr),
@@ -61,6 +61,26 @@ impl LlvmBackend {
         let (major, _, _) = owner.version()!;
         owner.llvm_major_version = major;
         owner
+    }
+
+    -- The backend owns partitioning as well as the identity used for
+    -- object reuse. A caller can request a single emission product.
+    pub fn plan(
+        *self,
+        units: Vec<luna_iir.IirUnit>,
+        cfg: CodegenConfig,
+        pool: *SemanticPool,
+        .single_module: bool = false,
+    ) -> &units !LlvmBackendErr luna_iir.CguPlan
+    where
+        outcomes read(self, pool) and kill(units.buffer()) and io_effect(),
+    {
+        let stamp = self.backend_abi_id();
+        return error LlvmBackendErr.LlvmInitFailed(.Unsupported) while stamp == Digest128.ZERO;
+        -- Validate the entire link set before partitioning. Cache hits
+        -- participate in the same evidence table as newly emitted CGUs.
+        emit_effects.validate_effect_keys(units.as_slice(), pool)!;
+        legacy_bucket.bucket_for_llvm(units, cfg, pool, .backend = stamp, .single_module = single_module)
     }
 
     fn api(*self) -> &self !LlvmBackendErr Llvm {

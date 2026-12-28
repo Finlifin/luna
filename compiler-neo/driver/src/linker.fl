@@ -4,11 +4,9 @@
     compiler driver to select crt objects, unwind support and libc.
 -}
 use requests.{DriverErr, SemanticRequest}
-use std.io.Reader;
 use std.path.{Path, join_paths}
 use std.prelude.*;
 use std.process.{Command, ExitStatus, Stdio}
-use std.time.{Duration, Instant}
 
 struct Scratch {
     path: String,
@@ -81,6 +79,30 @@ fn driver_name(req: SemanticRequest, target: luna_base.TargetSpec, thin: bool) -
     error DriverErr.LinkFailed
 }
 
+-- Link one dispatch table per batch. Only the driver-generated ordinal
+-- reaches this shim. The selected wrapper retains the normal entry ABI.
+fn test_dispatcher(tests: Slice<luna_base.DeclId>) -> String {
+    var code = String.new();
+    for i in 0usize..tests.len() {
+        let symbol = luna_iir.CodegenConfig.test_symbol(tests.get(i).unwrap());
+        std.fmt.format_into(code.ref, "extern int {}(void);\n", symbol.as_str());
+    }
+    code.push_str("static int (*const cases[])(void) = {\n");
+    for i in 0usize..tests.len() {
+        let symbol = luna_iir.CodegenConfig.test_symbol(tests.get(i).unwrap());
+        code.push_str(symbol.as_str());
+        code.push_str(",\n");
+    }
+    code.push_str("};\nint main(int argc, char **argv) {\n");
+    code.push_str("  unsigned i = 0, n = sizeof cases / sizeof *cases;\n");
+    code.push_str("  if (argc != 2 || !*argv[1]) return 125;\n");
+    code.push_str("  for (const char *s = argv[1]; *s; ++s) {\n");
+    code.push_str("    if (*s < '0' || *s > '9') return 125;\n");
+    code.push_str("    i = i * 10 + (*s - '0'); if (i >= n) return 125;\n");
+    code.push_str("  }\n  return cases[i]();\n}\n");
+    code
+}
+
 fn link(
     req: SemanticRequest,
     objects: *Vec<Vec<u8>>,
@@ -90,6 +112,7 @@ fn link(
     log: *String,
     .jobs: u16 = 0u16,
     .cache_dir: str = "",
+    .tests: Slice<luna_base.DeclId> = Slice<luna_base.DeclId>.empty(),
 ) -> !DriverErr String {
     let program = driver_name(req, target, thin)! {
         _ => {
@@ -125,6 +148,14 @@ fn link(
 
         let _ = command.arg(path.as_str());
     }
+    if not tests.is_empty() {
+        let path = join_paths(folder, "dispatch.c");
+        let source = test_dispatcher(tests);
+        std.fs.write_slice(path.as_str(), source.as_bytes())! {
+            _ => return error DriverErr.IoFailed,
+        }
+        let _ = command.arg(path.as_str());
+    }
     if target.os matches .linux or .freebsd {
         let _ = command.arg("-lm");
     }
@@ -135,20 +166,23 @@ fn link(
 
     let report = command.output()! {
         _ => {
-            std.fmt.format_into(log, "luna: unable to start {}\n", program.as_str());
+            log.push_str(std.fmt.format("luna: unable to start {}\n", program.as_str()).as_str());
 
             return error DriverErr.LinkFailed;
         },
     }
 
     if not report.status.success() {
-        std
-            .fmt
-            .format_into(
-                log,
-                "luna: {} failed to link (exit {})\n",
-                program.as_str(),
-                exit_code(report.status),
+        log
+            .push_str(
+                std
+                    .fmt
+                    .format(
+                        "luna: {} failed to link (exit {})\n",
+                        program.as_str(),
+                        exit_code(report.status),
+                    )
+                    .as_str()
             );
         log
             .push_str(
@@ -212,78 +246,25 @@ struct TestExecResult {
     stderr: String,
 }
 
-fn drain_pipe(pipe: *R) -> String where R :- Reader {
-    var out = Vec<u8>.new();
-    while true {
-        let n = pipe.read_into(out.ref, 4096usize)! {
-            _ => break,
-        }
-        break while n == 0usize;
-    }
-    String.from_utf8_lossy(out.as_slice())
-}
-
-fn run_test_binary(path: str, timeout_ms: u64) -> !DriverErr TestExecResult {
+fn run_test_binary(path: str, timeout_ms: u64, .ordinal: ?usize = null) -> !DriverErr TestExecResult {
     var command = Command.new(path);
-    if timeout_ms == 0u64 {
-        let report = command.output()! {
-            _ => return error DriverErr.IoFailed,
-        }
-        return TestExecResult {
-            ok: report.status.success(),
-            timed_out: false,
-            signal: report.status.signal(),
-            code: exit_code(report.status),
-            stdout: String.from_utf8_lossy(report.stdout_bytes()),
-            stderr: String.from_utf8_lossy(report.stderr_bytes()),
-        };
+    if ordinal is index? do {
+        let arg = std.fmt.format("{}", index);
+        let _ = command.arg(arg.as_str());
     }
-
-    let _ = command.stdout(Stdio.piped()).stderr(Stdio.piped());
-    var child = command.spawn()! {
+    let _ = command.stdin(Stdio.null_stream()).stdout(Stdio.make_pipe()).stderr(Stdio.make_pipe());
+    let child = command.spawn()! {
         _ => return error DriverErr.IoFailed,
     }
-    let started = Instant.now();
-    var timed_out = false;
-    var final_status: ?ExitStatus = null;
-    while true {
-        let waited = child.try_wait()! {
-            _ => return error DriverErr.IoFailed,
-        }
-        if waited is st? do {
-            final_status = st;
-            break;
-        }
-        if started.elapsed().as_millis().as(u64) >= timeout_ms {
-            timed_out = true;
-            let _ = child.kill();
-            let st = child.wait()! {
-                _ => break,
-            }
-            final_status = st;
-            break;
-        }
-        std.sync.thread.sleep(Duration.from_millis(5u64));
-    }
-    var stdout = String.new();
-    var stderr = String.new();
-    if child.take_stdout() is out_pipe? do {
-        stdout = drain_pipe(out_pipe.ref);
-    }
-    if child.take_stderr() is err_pipe? do {
-        stderr = drain_pipe(err_pipe.ref);
-    }
-    let (ok, sig, code) = if final_status is st? do {
-        (not timed_out and st.success(), st.signal(), exit_code(st))
-    } else {
-        (false, null, 124i32)
+    let report = child.wait_with_output(.timeout_ms = timeout_ms)! {
+        _ => return error DriverErr.IoFailed,
     }
     TestExecResult {
-        ok: ok,
-        timed_out: timed_out,
-        signal: sig,
-        code: code,
-        stdout: stdout,
-        stderr: stderr,
+        ok: not report.timed_out and report.status.success(),
+        timed_out: report.timed_out,
+        signal: report.status.signal(),
+        code: exit_code(report.status),
+        stdout: String.from_utf8_lossy(report.stdout_bytes()),
+        stderr: String.from_utf8_lossy(report.stderr_bytes()),
     }
 }

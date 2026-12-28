@@ -41,6 +41,37 @@ fn contract_origin(b: *sigs.Binder, value: TermId) -> !ElabErr TermId {
     }
 }
 
+-- Recover the type reached by a prefix of inline fields. A load in
+-- the spec, a pointer field or an unknown shape ends the inline prefix.
+-- Crossing it would change which storage the returned view depends on.
+fn inline_owner(fc: *Fcu, root: TermId, path: TermId, depth: u32) -> ?TermId {
+    let pool = fc.pool;
+    return null while depth > 16u32;
+    if pool.tag_of(path) matches .bound or .bound_large {
+        return root;
+    }
+    return null while pool.tag_of(path) != RawTermTag.runtime_field;
+    let slot = pool.extra_word(path, 1usize)?;
+    return null while slot >= u32.MAX - 1u32;
+    let parent = TermId.from_raw(pool.extra_word(path, 0usize)?)?;
+    let owner = inline_owner(fc, root, parent, depth + 1u32)?;
+    let tag = pool.tag_of(owner);
+    if tag == RawTermTag.record {
+        return null while slot >= pool.extra_word(owner, 0usize)?;
+        return TermId.from_raw(pool.extra_word(owner, 2usize + 2usize * slot.as(usize))?);
+    }
+    return null while not (tag matches .nominal or .nominal_nullary);
+    let head = if tag == RawTermTag.nominal { pool.extra_word(owner, 0usize)? } else { pool.data_of(owner) }
+    let field = fc.field_type(DeclId.new(head)?, slot.as(usize))?;
+    return field while tag == RawTermTag.nominal_nullary;
+    var args = Vec<TypeRef>.new();
+    for j in 2usize..pool.extra_slice(owner).len_usize() {
+        let t = TermId.from_raw(pool.extra_word(owner, j)?)?;
+        args.push(TypeRef.pure_core(t));
+    }
+    pool.subst_term(field, args.as_slice()).core
+}
+
 -- Rebase the returned field chain of a single-receiver spec on the
 -- caller's receiver. Never transfer a result from an unrelated formal.
 fn on_receiver(
@@ -48,7 +79,7 @@ fn on_receiver(
     path: TermId,
     receiver: TermId,
     depth: u32,
-    .value_receiver: bool = false,
+    .value_receiver: ?TermId = null,
 ) -> ?TermId {
     if fc.pool.tag_of(path) matches .bound or .bound_large {
         let (_, slot, sort) = fc.pool.bound_parts(path);
@@ -81,15 +112,14 @@ fn on_receiver(
     let base = on_receiver(fc, parent, receiver, depth + 1u32, .value_receiver = value_receiver)?;
     let ordinal = fc.pool.extra_word(path, 1usize)?;
 
-    -- A nominal AsCell receives its argument by value. Only its first
-    -- field is known to project that value. Later steps may follow a
-    -- separate pointer and cannot commute with a load.
-    if
-        value_receiver
-            and ordinal < u32.MAX - 1u32
-            and (fc.pool.tag_of(parent) matches .bound or .bound_large)
-    {
-        return infra_scopes.projected_field(fc.pool, base, ordinal, false);
+    if value_receiver is root? do {
+        if ordinal < u32.MAX - 1u32 {
+            if inline_owner(fc, root, parent, 0u32) is owner? do {
+                if fc.pool.tag_of(owner) matches .nominal or .nominal_nullary or .record {
+                    return infra_scopes.projected_field(fc.pool, base, ordinal, false);
+                }
+            }
+        }
     }
     let pair = [base.raw_u32(), ordinal];
     fc.pool.intern(RawTermTag.runtime_field, 0u32, pair.as_slice())
@@ -146,7 +176,7 @@ fn cell_view_roots(
                 member_roots.get(i).unwrap(),
                 actual,
                 0u32,
-                .value_receiver = nominal,
+                .value_receiver = if nominal { ty } else { null },
             ) else {
                 out.truncate(mark);
                 return false;
@@ -160,14 +190,15 @@ fn cell_view_roots(
     -- raw pointer or the entire receiver. Two invocations of the same
     -- selected spec on the same value do denote the same subset.
     return false while not (fc.pool.tag_of(ty) matches .nominal or .nominal_nullary);
-    let definition? = file.owner(member) else { return false; }
+    let selected_file? = binder.input.*.for_decl(member) else { return false; }
+    let definition? = selected_file.owner(member) else { return false; }
     return false while not definition.modifiers.is_spec;
     let body? = definition.body else { return false; }
-    let root? = single_expression(file, body) else { return false; }
-    let op? = file.hir.node(root) else { return false; }
+    let root? = single_expression(selected_file, body) else { return false; }
+    let op? = selected_file.hir.node(root) else { return false; }
     let .expr(e) = op.element else { return false; }
     let view? = op.view else { return false; }
-    return false while file.hir.expr_tag(e) != .take_view
+    return false while selected_file.hir.expr_tag(e) != .take_view
         or view.kind != .take_ref_cell
         or op.children.len() != 2u32;
     let call =
@@ -195,7 +226,11 @@ pub fn direct_view_root(
     pt: *luna_fcu.PerThread<fc>,
     input: UnitInput,
     decl: DeclId,
-) -> ?TermId where quote fc: *Fcu {
+) -> ?TermId
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
     return null while input.builtin_root.is_none();
     let pool = fc.pool;
     let sig = sigs.function_core(fc, sigs.published_sig(fc, decl)?)?;
@@ -214,7 +249,10 @@ pub fn direct_view_root(
     let operand = h.child(root, 0usize)?;
     let .expr(kind)? = h.element(operand) else { return null; }
     return null while not (h.expr_tag(kind)?
-        matches .self_value or .resolved_param or .projection or .deref);
+        matches .self_value
+        or .resolved_param
+        or .projection
+        or .deref);
     let (actual, ty) = b.reach_path(operand, 0u32)! {
         _ => return null,
     }
@@ -234,14 +272,13 @@ derive Clone, Copy for ViewBinding;
 -- Export a projection only when the other arm is provably empty. Keep
 -- the selected method and the actual payload path together.
 fn optional_view(b: *sigs.Binder, id: HirNodeId) -> ?TermId {
-    let input = b.input.*;
-    let h = input.hir;
+    let h = b.input.hir.*;
     let fc = b.fc.*;
-    let pool = fc.pool;
     return null while h.node(id)?.children.len() != 3u32;
     let (root, ty) = b.reach_path(h.child(id, 0usize)?, 0u32)! {
         _ => return null,
     }
+    let pool = fc.pool;
     return null while pool.tag_of(ty) != RawTermTag.pointer;
     let opt = TermId.from_raw(pool.data_of(ty))?;
     return null while pool.tag_of(opt) != RawTermTag.optional;
@@ -256,35 +293,37 @@ fn optional_view(b: *sigs.Binder, id: HirNodeId) -> ?TermId {
     var seen_null = false;
     var result: ?TermId = null;
     for i in 1usize..3usize {
-        let arm = h.child(id, i)?;
-        return null while h.node(arm)?.children.len() != 2u32;
-        let pat = h.child(arm, 0usize)?;
-        let .pattern(p)? = h.element(pat) else { return null; }
-        let value = single_expression(input, h.child(arm, 1usize)?)?;
-        if h.pat_tag(p) == .opt_null {
+        let input = b.input.*;
+        let hir = input.hir;
+        let arm = hir.child(id, i)?;
+        return null while hir.node(arm)?.children.len() != 2u32;
+        let pat = hir.child(arm, 0usize)?;
+        let .pattern(p)? = hir.element(pat) else { return null; }
+        let value = single_expression(input, hir.child(arm, 1usize)?)?;
+        if hir.pat_tag(p) == .opt_null {
             return null while seen_null or empty_projection(fc, input, value).is_none();
             seen_null = true;
             continue;
         }
-        return null while h.pat_tag(p) != .opt_some or h.node(pat)?.children.len() != 1u32;
-        let local = h.node(h.child(pat, 0usize)?)?;
+        return null while hir.pat_tag(p) != .opt_some or hir.node(pat)?.children.len() != 1u32;
+        let local = hir.node(hir.child(pat, 0usize)?)?;
         let .pattern(q) = local.element else { return null; }
-        return null while h.pat_tag(q) != .binding or not local.children.is_empty();
-        let call = h.node(value)?;
+        return null while hir.pat_tag(q) != .binding or not local.children.is_empty();
+        let call = hir.node(value)?;
         let .expr(e) = call.element else { return null; }
-        return null while h.expr_tag(e) != .call or call.flags != 0u16;
+        return null while hir.expr_tag(e) != .call or call.flags != 0u16;
         let actual = call.children.len() match {
             1u32 => {
-                let head = h.child(value, 0usize)?;
-                let .expr(t)? = h.element(head) else { return null; }
-                return null while h.expr_tag(t) != .projection;
-                h.child(head, 0usize)?
+                let head = hir.child(value, 0usize)?;
+                let .expr(t)? = hir.element(head) else { return null; }
+                return null while hir.expr_tag(t) != .projection;
+                hir.child(head, 0usize)?
             },
-            2u32 => h.child(value, 1usize)?,
+            2u32 => hir.child(value, 1usize)?,
             _ => return null,
         }
-        let .expr(a)? = h.element(actual) else { return null; }
-        return null while h.expr_tag(a) != .resolved_local or h.node(actual)?.name != local.name?;
+        let .expr(a)? = hir.element(actual) else { return null; }
+        return null while hir.expr_tag(a) != .resolved_local or hir.node(actual)?.name != local.name?;
         let binding = ViewBinding { argument: actual, path: path, ty: pointer }
         result = projected_call(b, value, pointer, path, .binding = binding);
     }
@@ -302,13 +341,14 @@ fn projected_call(
     path: TermId,
     .binding: ?ViewBinding = null,
 ) -> ?TermId {
-    let pool = b.fc.*.pool;
-    return null while pool.tag_of(ty) != RawTermTag.pointer;
-    let subject = TermId.from_raw(pool.data_of(ty))?;
-    return null while not (pool.tag_of(subject) matches .bound or .bound_large);
+    let types = b.fc.*.pool;
+    return null while types.tag_of(ty) != RawTermTag.pointer;
+    let subject = TermId.from_raw(types.data_of(ty))?;
+    return null while not (types.tag_of(subject) matches .bound or .bound_large);
     let call = b.recipe(id, true, .view_binding = binding)! {
         _ => return null,
     }
+    let pool = b.fc.*.pool;
     return null while pool.tag_of(call) != RawTermTag.comptime_call
         or pool.extra_word(call, 1usize) != TermId.ty_memory_view.raw_u32()
         or pool.extra_word(call, 2usize) != 1u32
@@ -327,10 +367,10 @@ fn projected_call(
 -- into the caller as if it were an equally numbered local parameter.
 fn free_view_call(b: *sigs.Binder, id: HirNodeId, path: TermId) -> ?TermId {
     let fc = b.fc.*;
-    let pool = fc.pool;
     let call = b.reach(id)! {
         _ => return null,
     }
+    let pool = fc.pool;
     return null while pool.tag_of(call) != RawTermTag.comptime_call
         or pool.extra_word(call, 1usize) != TermId.ty_memory_view.raw_u32()
         or pool.extra_word(call, 2usize) != 0u32
@@ -492,116 +532,259 @@ fn empty_projection(fc: *Fcu, input: UnitInput, expression: HirNodeId) -> ?TermI
     null
 }
 
-fn forwarded_view(
+struct ForwardQuery where quote fc: *Fcu {
     pt: *luna_fcu.PerThread<fc>,
-    input: UnitInput,
-    owner: HirOwnerRecord,
     binder: *sigs.Binder,
-    id: HirNodeId,
-    cell: bool,
-    fuel: u32,
-) -> ?TermId where quote fc: *Fcu {
-    let h = input.hir;
-    let call = h.node(id)?;
-    return null while call.flags != 0u16;
-    let head = h.child(id, 0usize)?;
-    let .expr(e)? = h.element(head) else { return null; }
+}
 
-    if not cell and binder.carried_operand(id).is_some() {
-        return binder.reach(id)! {
+impl ForwardQuery<fc> where quote fc: *Fcu {
+    fn forwarded_view(
+        *self,
+        input: UnitInput,
+        owner: HirOwnerRecord,
+        id: HirNodeId,
+        cell: bool,
+        fuel: u32,
+    ) -> ?TermId {
+        let h = input.hir;
+        let call = h.node(id)?;
+        return null while call.flags != 0u16;
+        let head = h.child(id, 0usize)?;
+        let .expr(e)? = h.element(head) else { return null; }
+
+        -- A plain path cannot encode the distinction between the address
+        -- and the dependencies carried by the loaded value. Use view_decision.
+        return null while not cell and self.binder.*.carried_operand(id).is_some();
+        if not cell and call.children.len() == 1u32 and h.expr_tag(e) == .resolved_def {
+            return empty_projection(fc, input, id);
+        }
+        if not cell and call.children.len() == 1u32 and h.expr_tag(e) == .projection {
+            let member = h.node(head)?;
+            let name = member.name?;
+            let (receiver, ty) = self.binder.*.reach_path(h.child(head, 0usize)?, 0u32)! {
+                _ => return null,
+            }
+            let pool = self.binder.*.fc.*.pool;
+            return null while pool.tag_of(ty) != RawTermTag.pointer;
+            let inner = TermId.from_raw(pool.data_of(ty))?;
+            return null while pool.tag_of(inner) == RawTermTag.pointer;
+            let selected = infra_inherent.lookup(self.binder.*, ty, name, true)! {
+                _ => return null,
+            }
+
+            let context = self.binder.*.fc.*;
+            let sig = sigs.function_core(context, sigs.published_sig(context, selected)?)?;
+            return null while context.pool.extra_word(sig, 1usize) != 1u32;
+            let formal = TermId.from_raw(context.pool.extra_word(sig, 2usize)?)?;
+            return null while context.pool.tag_of(formal) != RawTermTag.pointer;
+            let file = self.binder.*.input.*.for_decl(selected)?;
+            return null while not file.owner(selected)?.modifiers.is_spec;
+            let path = transparent_path(self.pt.*, file, selected, fuel)?;
+            if context.pool.tag_of(path) == RawTermTag.comptime_call {
+                -- Keep the selected declaration's self.binder.* intact. Its symbolic
+                -- projections are relative to this receiver, not to the
+                -- enclosing method's first parameter or type arguments.
+                let args =
+                    [selected.raw_u32(), TermId.ty_memory_view.raw_u32(), 0u32, 1u32, receiver.raw_u32()];
+                return context.pool.intern(RawTermTag.comptime_call, 0u32, args.as_slice());
+            }
+            return on_receiver(self.binder.*.fc.*, path, receiver, 0u32);
+        }
+
+        -- Only an authenticated address reinterpretation or text conversion
+        -- preserves its argument's place. Ordinary wrappers are traced through
+        -- their bodies even when their names coincide with compiler symbols.
+        return null while call.children.len() != 2u32;
+        let actual = h.child(id, 1usize)?;
+        let (path, ty) = self.binder.*.reach_path(actual, 0u32)! {
             _ => return null,
         }
-    }
-    if not cell and call.children.len() == 1u32 and h.expr_tag(e) == .resolved_def {
-        return empty_projection(fc, input, id);
-    }
-    if not cell and call.children.len() == 1u32 and h.expr_tag(e) == .projection {
-        let member = h.node(head)?;
-        let name = member.name?;
-        let (receiver, ty) = binder.reach_path(h.child(head, 0usize)?, 0u32)! {
-            _ => return null,
-        }
-        return null while fc.pool.tag_of(ty) != RawTermTag.pointer;
-        let inner = TermId.from_raw(fc.pool.data_of(ty))?;
-        return null while fc.pool.tag_of(inner) == RawTermTag.pointer;
-        let selected = infra_inherent.lookup(binder, ty, name, true)! {
-            _ => return null,
-        }
-
-        let sig = sigs.function_core(fc, sigs.published_sig(fc, selected)?)?;
-        return null while fc.pool.extra_word(sig, 1usize) != 1u32;
-        let formal = TermId.from_raw(fc.pool.extra_word(sig, 2usize)?)?;
-        return null while fc.pool.tag_of(formal) != RawTermTag.pointer;
-        let file = input.for_decl(selected)?;
-        return null while not file.owner(selected)?.modifiers.is_spec;
-        let path = transparent_path(pt, file, selected, fuel)?;
-        if fc.pool.tag_of(path) == RawTermTag.comptime_call {
-            -- Keep the selected declaration's binder intact. Its symbolic
-            -- projections are relative to this receiver, not to the
-            -- enclosing method's first parameter or type arguments.
-            let args =
-                [selected.raw_u32(), TermId.ty_memory_view.raw_u32(), 0u32, 1u32, receiver.raw_u32()];
-            return fc.pool.intern(RawTermTag.comptime_call, 0u32, args.as_slice());
-        }
-        return on_receiver(fc, path, receiver, 0u32);
-    }
-
-    -- Only an authenticated address reinterpretation or text conversion
-    -- preserves its argument's place. Ordinary wrappers are traced through
-    -- their bodies even when their names coincide with compiler symbols.
-    return null while call.children.len() != 2u32;
-    let actual = h.child(id, 1usize)?;
-    let (path, ty) = binder.reach_path(actual, 0u32)! {
-        _ => return null,
-    }
-    if not cell and h.expr_tag(e) == .projection {
-        if projected_call(binder, id, ty, path) is projection? do {
-            return projection;
-        }
-    }
-    if not cell and fc.pool.tag_of(ty) == RawTermTag.pointer {
-        if h.expr_tag(e) == .projection {
-            if projected_call(binder, id, ty, path) is projection? do {
+        if not cell and self.binder.*.input.hir.*.expr_tag(e) == .projection {
+            if projected_call(self.binder.*, id, ty, path) is projection? do {
                 return projection;
             }
-        } else if free_view_call(binder, id, path) is alias? do {
-            let decl = DeclId.new(fc.pool.extra_word(alias, 0usize)?)?;
-            let child = transparent_path(pt, input.for_decl(decl)?, decl, fuel)?;
-            return alias while fc.pool.tag_of(child) == RawTermTag.comptime_call;
-            return on_receiver(fc, child, path, 0u32);
+        } else if not cell and self.binder.*.fc.*.pool.tag_of(ty) == RawTermTag.pointer {
+            if free_view_call(self.binder.*, id, path) is alias? do {
+                let decl = DeclId.new(self.binder.*.fc.*.pool.extra_word(alias, 0usize)?)?;
+                let child = transparent_path(self.pt.*, self.binder.*.input.*.for_decl(decl)?, decl, fuel)?;
+                return alias while self.binder.*.fc.*.pool.tag_of(child) == RawTermTag.comptime_call;
+                return on_receiver(self.binder.*.fc.*, child, path, 0u32);
+            }
         }
-    }
-    var route = Path { steps: Vec<Step>.new() }
-    let slot = trace(fc, input.ref, owner, id, route.ref)?;
-    var original = Path { steps: Vec<Step>.new() }
-    return null while trace(fc, input.ref, owner, actual, original.ref)? != slot
-        or route.steps.len() != original.steps.len() + 1usize;
-    let first = route.steps.get(0usize)?;
-    if cell and (first matches .address) {
-        -- Match `contracts.fl`: `ptr_from_addr<T>(owner.raw_addr)` on a by-value
-        -- aggregate's raw `usize` address field (e.g. `NonNull.as_cell`,
-        -- `HashMapRefIter.as_cell`) denotes the owning handle rather than only
-        -- its scalar field slot, while pointer-field derefs (`self.raw_addr.*`)
-        -- keep their exact dereferenced path.
-        if
-            ty == TermId.ty_usize
-                and fc.pool.tag_of(path) == RawTermTag.runtime_field
-                and fc.pool.extra_word(path, 1usize).unwrap_or(u32.MAX) < u32.MAX - 1u32
-        {
-            if h.node(actual) is arg_row? do {
-                if arg_row.element is .expr(ae) do {
-                    if h.expr_tag(ae) == .projection {
-                        if TermId.from_raw(fc.pool.extra_word(path, 0usize).unwrap_or(0u32)) is owner_path? do {
-                            return owner_path;
+        var route = Path { steps: Vec<Step>.new() }
+        let source = self.binder.*.input.*;
+        let slot = trace(self.binder.*.fc.*, source.ref, owner, id, route.ref)?;
+        var original = Path { steps: Vec<Step>.new() }
+        return null while trace(self.binder.*.fc.*, source.ref, owner, actual, original.ref)? != slot
+            or route.steps.len() != original.steps.len() + 1usize;
+        let first = route.steps.get(0usize)?;
+        if cell and (first matches .address) {
+            -- Match `contracts.fl`: `ptr_from_addr<T>(owner.raw_addr)` on a by-value
+            -- aggregate's raw `usize` address field (e.g. `NonNull.as_cell`,
+            -- `HashMapRefIter.as_cell`) denotes the owning handle rather than only
+            -- its scalar field slot, while pointer-field derefs (`self.raw_addr.*`)
+            -- keep their exact dereferenced path.
+            if
+                ty == TermId.ty_usize
+                    and self.binder.*.fc.*.pool.tag_of(path) == RawTermTag.runtime_field
+                    and self.binder.*.fc.*.pool.extra_word(path, 1usize).unwrap_or(u32.MAX) < u32.MAX - 1u32
+            {
+                if self.binder.*.input.hir.*.node(actual) is arg_row? do {
+                    if arg_row.element is .expr(ae) do {
+                        if self.binder.*.input.hir.*.expr_tag(ae) == .projection {
+                            if
+                                TermId
+                                    .from_raw(
+                                        self.binder.*.fc.*.pool.extra_word(path, 0usize).unwrap_or(0u32),
+                                    ) is owner_path? do
+                            {
+                                return owner_path;
+                            }
                         }
                     }
                 }
             }
+            return path;
         }
-        return path;
+        return path while not cell and (first matches .text) and ty == TermId.ty_str;
+        null
     }
-    return path while not cell and (first matches .text) and ty == TermId.ty_str;
-    null
+
+    fn index_view_path(
+        *self,
+        id: HirNodeId,
+        fuel: u32,
+        depth: u32,
+    ) -> ?Tuple<TermId, TermId> {
+        return null while fuel == 0u32 or depth >= 64u32;
+        let input = self.binder.*.input.*;
+        let h = input.hir;
+        let row = h.node(id)?;
+        return null while row.children.len() != 2u32;
+        let (base_path, base_ty) = self.reach_view_path(h.child(id, 0usize)?, fuel, depth + 1u32)?;
+        let context = self.binder.*.fc.*;
+        let file = self.binder.*.input.*;
+        let subject = if context.pool.tag_of(base_ty) == RawTermTag.pointer {
+            TermId.from_raw(context.pool.data_of(base_ty))?
+        } else {
+            base_ty
+        }
+        let iface = ingest.builtin_trait(context, file, "Index")?;
+        let view_name = context.strings.lookup("index_view")?;
+        let out_name = context.strings.lookup("Output")?;
+        let decl = self.binder.*.decl.*;
+        var unit = unit_elab.UnitElab.new(decl);
+        ingest.register_protocols<context>(file, unit.ref);
+        infra_contracts.bind<context>(unit.ref, file, decl)! {
+            _ => return null,
+        }
+        var query = IndexQuery<fc> { pt: self.pt.*, binder: self.binder.*, unit: unit.ref }
+        let (outcome, key_ty) =
+            query.ref.select(subject, iface, self.binder.*.input.hir.*.child(id, 1usize)?);
+        let trait_args = [TypeRef.pure_core(key_ty)];
+        let .selected(witness) = outcome else { return null; }
+        let selected = witness.kind match {
+            .frozen_impl(d) or .mounted_named_impl(d) => d,
+            _ => return null,
+        }
+        let member =
+            self.binder.*.member(selected, view_name).or_opt(self.binder.*.member(iface, view_name))?;
+        let view_roots = if self.binder.*.input.*.for_decl(member) is file? do {
+            transparent_view_roots_with_fuel(self.pt.*, file, member, fuel - 1u32)
+        } else {
+            mounted_transparent_view_roots(self.binder.*.fc.*, member)
+        }
+        return null while view_roots.len() != 1usize;
+        let raw_root = view_roots.get(0usize).unwrap();
+        return null while self.binder.*.fc.*.pool.tag_of(raw_root) == RawTermTag.comptime_call;
+        let rebased = on_receiver(self.binder.*.fc.*, raw_root, base_path, 0u32)?;
+
+        var found_assoc: ?u16 = null;
+        if self.binder.*.input.*.for_decl(iface) is iface_file? do {
+            let iface_owner = iface_file.owner(iface)?;
+            let iface_root = iface_file.hir.node(iface_owner.node)?;
+            var assoc_idx = 0u16;
+            for i in 0usize..iface_root.children.len_usize() {
+                let child = iface_file.hir.child(iface_owner.node, i)?;
+                let .item(item) = iface_file.hir.element(child)? else { continue; }
+                let entry = iface_file.hir.owner(item)?;
+                if entry.item_tag == .assoc_decl and entry.name == out_name {
+                    found_assoc = assoc_idx;
+                    break;
+                }
+                assoc_idx += 1u16;
+            }
+        } else {
+            let iface_md = self.binder.*.fc.*.metadata(iface)! {
+                _ => return null,
+            }
+            for i in 0usize..iface_md.associated.len_usize() {
+                let entry = self.binder.*.fc.*.associated(iface, i)! {
+                    _ => return null,
+                }
+                let child_md = self.binder.*.fc.*.metadata(entry)! {
+                    _ => return null,
+                }
+                if child_md.name == out_name {
+                    found_assoc = i.as(u16);
+                    break;
+                }
+            }
+        }
+        let output_idx = found_assoc?;
+        let resolved =
+            luna_resolution
+                .normalize_assoc_type(
+                    self.pt.*,
+                    TypeRef.pure_core(subject),
+                    iface,
+                    output_idx,
+                    .runtime_phase,
+                    unit.ref.overlay,
+                    unit.ref.inf,
+                    unit.ref.ptc,
+                    .trait_args = trait_args.as_slice(),
+                );
+        let elem = resolved match {
+            .normalized(t) or .rigid_projection(t) => t,
+            _ => return null,
+        }
+        return null while elem.has_runtime_env();
+        (rebased, self.binder.*.fc.*.pool.alloc_term(RawTermTag.pointer, elem.core.raw_u32()))
+    }
+
+    fn reach_view_path(
+        *self,
+        id: HirNodeId,
+        fuel: u32,
+        depth: u32,
+    ) -> ?Tuple<TermId, TermId> {
+        return null while depth >= 64u32;
+        let h = self.binder.*.input.*.hir;
+        let row = h.node(id)?;
+        let .expr(e) = row.element else { return null; }
+        let tag = h.expr_tag(e)?;
+        if tag == .index_expr {
+            return self.index_view_path(id, fuel, depth);
+        }
+        if tag == .deref {
+            let (parent, ty) = self.reach_view_path(h.child(id, 0usize)?, fuel, depth + 1u32)?;
+            return null while self.binder.*.fc.*.pool.tag_of(ty) != RawTermTag.pointer;
+            let pointee = TermId.from_raw(self.binder.*.fc.*.pool.data_of(ty))?;
+            let pair = [parent.raw_u32(), u32.MAX];
+            return (
+                self.binder.*.fc.*.pool.intern(RawTermTag.runtime_field, 0u32, pair.as_slice()),
+                pointee,
+            );
+        }
+        if tag == .projection {
+            let (base, declared) = self.reach_view_path(h.child(id, 0usize)?, fuel, depth + 1u32)?;
+            return projected_view_field(self.binder.*, base, declared, row.name?);
+        }
+        self.binder.*.reach_path(id, depth)! {
+            _ => return null,
+        }
+    }
 }
 
 -- Freeze a transparent storage path without evaluating a function body.
@@ -670,7 +853,11 @@ pub fn inherited_view_roots(
     pt: *luna_fcu.PerThread<fc>,
     input: UnitInput,
     member: DeclId,
-) -> Vec<TermId> where quote fc: *Fcu {
+) -> Vec<TermId>
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
     let selected? = inherited_view(pt, input, member) else { return Vec<TermId>.new(); }
     let file? = input.for_decl(selected) else { return Vec<TermId>.new(); }
     transparent_view_roots(pt, file, selected)
@@ -752,9 +939,13 @@ fn inherited_view(
 pub fn view_decision(
     pt: *luna_fcu.PerThread<fc>,
     input: UnitInput,
-    unit: *unit_elab.UnitElab,
-) -> ?ExprId where quote fc: *Fcu {
-    let decl = unit.owner.*;
+    decl: DeclId,
+) -> ?Tuple<BodyIr, ExprId>
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
+
     let owner = input.owner(decl)?;
     return null while not owner.modifiers.is_spec;
     let root = single_expression(input, owner.body?).unwrap_or(owner.body?);
@@ -780,6 +971,24 @@ pub fn view_decision(
     let result = TermId.from_raw(fc.pool.extra_word(sig, 0usize)?)?;
     return null while result != TermId.ty_memory_view and fc.pool.tag_of(result) != RawTermTag.pointer;
 
+    var scratch = unit_elab.UnitElab.new(decl);
+    let checked = check_view_root(pt, input, scratch.ref, root, result)?;
+    (scratch.body.body, checked)
+}
+
+fn check_view_root(
+    pt: *luna_fcu.PerThread<fc>,
+    input: UnitInput,
+    unit: *unit_elab.UnitElab,
+    root: HirNodeId,
+    result: TermId,
+) -> ?ExprId
+where
+    quote fc: *Fcu,
+    requires separated(unit'reach, pt'reach),
+    requires separated(unit'reach, input'reach),
+    requires separated(unit'reach, fc'reach),
+{
     sigs.bind_parameters<fc>(input, unit)! {
         _ => return null,
     }
@@ -793,18 +1002,26 @@ pub fn view_decision(
         site: root,
         frames: Vec<closures.Frame>.new(),
     }
-    state.checking_contract = true;
-    state.spec_depth = 1u32;
-    state.freezing_view = true;
+    finish_view_root(state.ref, root, result)
+}
+
+fn finish_view_root(
+    state: *Expressions<fc, exprs.RuntimeOwner>,
+    root: HirNodeId,
+    result: TermId,
+) -> ?ExprId where quote fc: *Fcu {
+    state.checking_contract.* = true;
+    state.spec_depth.* = 1u32;
+    state.freezing_view.* = true;
     -- First verify the declared result. Adapt that value exactly once
     -- through ordinary target-guided AsCell resolution in spec context.
-    let value = state.ref.check(root, ty(result))! {
+    let value = state.check(root, ty(result))! {
         _ => return null,
     }
     let checked = if result == TermId.ty_memory_view {
         value
     } else {
-        state.ref.adapt_memory_view(state.ref.node(root), value, ty(result))! {
+        state.adapt_memory_view(state.node(root), value, ty(result))! {
             _ => return null,
         }
     }
@@ -819,15 +1036,36 @@ pub fn view_decision(
 pub fn effect_decision(
     pt: *luna_fcu.PerThread<fc>,
     input: UnitInput,
-    unit: *unit_elab.UnitElab,
-) -> ?ExprId where quote fc: *Fcu {
-    let decl = unit.owner.*;
+    decl: DeclId,
+) -> ?Tuple<BodyIr, ExprId>
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
+
     let owner = input.owner(decl)?;
     return null while not owner.modifiers.is_spec;
     let root = owner.body?;
     let sig = sigs.function_core(fc, sigs.published_sig(fc, decl)?)?;
     return null while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_effect.raw_u32();
 
+    var scratch = unit_elab.UnitElab.new(decl);
+    let checked = check_effect_root(pt, input, scratch.ref, root)?;
+    (scratch.body.body, checked)
+}
+
+fn check_effect_root(
+    pt: *luna_fcu.PerThread<fc>,
+    input: UnitInput,
+    unit: *unit_elab.UnitElab,
+    root: HirNodeId,
+) -> ?ExprId
+where
+    quote fc: *Fcu,
+    requires separated(unit'reach, pt'reach),
+    requires separated(unit'reach, input'reach),
+    requires separated(unit'reach, fc'reach),
+{
     sigs.bind_parameters<fc>(input, unit)! {
         _ => return null,
     }
@@ -841,9 +1079,16 @@ pub fn effect_decision(
         site: root,
         frames: Vec<closures.Frame>.new(),
     }
-    state.checking_contract = true;
-    state.spec_depth = 1u32;
-    let checked = infra_contracts.effect_word(state.ref, root, 0u32)! {
+    finish_effect_root(state.ref, root)
+}
+
+fn finish_effect_root(
+    state: *Expressions<fc, exprs.RuntimeOwner>,
+    root: HirNodeId,
+) -> ?ExprId where quote fc: *Fcu {
+    state.checking_contract.* = true;
+    state.spec_depth.* = 1u32;
+    let checked = state.effect_word(root, 0u32)! {
         _ => return null,
     }
     return null while not state.issues.is_empty();
@@ -854,7 +1099,11 @@ pub fn transparent_view_roots(
     pt: *luna_fcu.PerThread<fc>,
     input: UnitInput,
     decl: DeclId,
-) -> Vec<TermId> where quote fc: *Fcu {
+) -> Vec<TermId>
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
     transparent_view_roots_with_fuel(pt, input, decl, 16u32)
 }
 
@@ -968,115 +1217,35 @@ fn projected_view_field(
     null
 }
 
-fn index_view_path(
+struct IndexQuery where quote fc: *Fcu {
     pt: *luna_fcu.PerThread<fc>,
     binder: *sigs.Binder,
-    id: HirNodeId,
-    fuel: u32,
-    depth: u32,
-) -> ?Tuple<TermId, TermId> where quote fc: *Fcu {
-    return null while fuel == 0u32 or depth >= 64u32;
-    let input = binder.input.*;
-    let h = input.hir;
-    let row = h.node(id)?;
-    return null while row.children.len() != 2u32;
-    let (base_path, base_ty) = reach_view_path(pt, binder, h.child(id, 0usize)?, fuel, depth + 1u32)?;
-    let subject = if fc.pool.tag_of(base_ty) == RawTermTag.pointer {
-        TermId.from_raw(fc.pool.data_of(base_ty))?
-    } else {
-        base_ty
-    }
-    let iface = ingest.builtin_trait(fc, input, "Index")?;
-    let view_name = fc.strings.lookup("index_view")?;
-    let out_name = fc.strings.lookup("Output")?;
-    let decl = binder.decl.*;
-    var unit = unit_elab.UnitElab.new(decl);
-    ingest.register_protocols<fc>(input, unit.ref);
-    infra_contracts.bind<fc>(unit.ref, input, decl)! {
-        _ => return null,
-    }
-    let key_ty = index_arg_type(binder, h.child(id, 1usize)?, 0u32);
-    let trait_args = [TypeRef.pure_core(key_ty)];
-    let outcome =
-        luna_resolution
-            .select_trait_impl(
-                pt,
-                TypeRef.pure_core(subject),
-                iface,
-                trait_args.as_slice(),
-                .runtime_phase,
-                unit.ref.overlay,
-                unit.ref.inf,
-                unit.ref.ptc,
-            );
-    let .selected(witness) = outcome else { return null; }
-    let selected = witness.kind match {
-        .frozen_impl(d) or .mounted_named_impl(d) => d,
-        _ => return null,
-    }
-    let member = binder.member(selected, view_name).or_opt(binder.member(iface, view_name))?;
-    let view_roots = if input.for_decl(member) is file? do {
-        transparent_view_roots_with_fuel(pt, file, member, fuel - 1u32)
-    } else {
-        mounted_transparent_view_roots(fc, member)
-    }
-    return null while view_roots.len() != 1usize;
-    let raw_root = view_roots.get(0usize).unwrap();
-    return null while fc.pool.tag_of(raw_root) == RawTermTag.comptime_call;
-    let rebased = on_receiver(fc, raw_root, base_path, 0u32)?;
+    unit: *unit_elab.UnitElab,
+}
 
-    var found_assoc: ?u16 = null;
-    if input.for_decl(iface) is iface_file? do {
-        let iface_owner = iface_file.owner(iface)?;
-        let iface_root = iface_file.hir.node(iface_owner.node)?;
-        var assoc_idx = 0u16;
-        for i in 0usize..iface_root.children.len_usize() {
-            let child = iface_file.hir.child(iface_owner.node, i)?;
-            let .item(item) = iface_file.hir.element(child)? else { continue; }
-            let entry = iface_file.hir.owner(item)?;
-            if entry.item_tag == .assoc_decl and entry.name == out_name {
-                found_assoc = assoc_idx;
-                break;
-            }
-            assoc_idx += 1u16;
-        }
-    } else {
-        let iface_md = fc.metadata(iface)! {
-            _ => return null,
-        }
-        for i in 0usize..iface_md.associated.len_usize() {
-            let entry = fc.associated(iface, i)! {
-                _ => return null,
-            }
-            let child_md = fc.metadata(entry)! {
-                _ => return null,
-            }
-            if child_md.name == out_name {
-                found_assoc = i.as(u16);
-                break;
-            }
-        }
+impl IndexQuery<fc> where quote fc: *Fcu {
+    fn select(
+        *self,
+        subject: TermId,
+        iface: DeclId,
+        argument: HirNodeId,
+    ) -> Tuple<luna_resolution.SelectOutcome, TermId> {
+        let key_ty = index_arg_type(self.binder.*, argument, 0u32);
+        let trait_args = [TypeRef.pure_core(key_ty)];
+        let selection =
+            luna_resolution
+                .select_trait_impl(
+                    self.pt.*,
+                    TypeRef.pure_core(subject),
+                    iface,
+                    trait_args.as_slice(),
+                    .runtime_phase,
+                    self.unit.*.overlay,
+                    self.unit.*.inf,
+                    self.unit.*.ptc,
+                );
+        (selection, key_ty)
     }
-    let output_idx = found_assoc?;
-    let resolved =
-        luna_resolution
-            .normalize_assoc_type(
-                pt,
-                TypeRef.pure_core(subject),
-                iface,
-                output_idx,
-                .runtime_phase,
-                unit.ref.overlay,
-                unit.ref.inf,
-                unit.ref.ptc,
-                .trait_args = trait_args.as_slice(),
-            );
-    let elem = resolved match {
-        .normalized(t) or .rigid_projection(t) => t,
-        _ => return null,
-    }
-    return null while elem.has_runtime_env();
-    (rebased, fc.pool.alloc_term(RawTermTag.pointer, elem.core.raw_u32()))
 }
 
 fn mounted_transparent_view_roots(fc: *Fcu, decl: DeclId) -> Vec<TermId> {
@@ -1153,28 +1322,8 @@ fn reach_view_path(
     fuel: u32,
     depth: u32,
 ) -> ?Tuple<TermId, TermId> where quote fc: *Fcu {
-    return null while depth >= 64u32;
-    let h = binder.input.*.hir;
-    let row = h.node(id)?;
-    let .expr(e) = row.element else { return null; }
-    let tag = h.expr_tag(e)?;
-    if tag == .index_expr {
-        return index_view_path(pt, binder, id, fuel, depth);
-    }
-    if tag == .deref {
-        let (parent, ty) = reach_view_path(pt, binder, h.child(id, 0usize)?, fuel, depth + 1u32)?;
-        return null while fc.pool.tag_of(ty) != RawTermTag.pointer;
-        let pointee = TermId.from_raw(fc.pool.data_of(ty))?;
-        let pair = [parent.raw_u32(), u32.MAX];
-        return (fc.pool.intern(RawTermTag.runtime_field, 0u32, pair.as_slice()), pointee);
-    }
-    if tag == .projection {
-        let (base, declared) = reach_view_path(pt, binder, h.child(id, 0usize)?, fuel, depth + 1u32)?;
-        return projected_view_field(binder, base, declared, row.name?);
-    }
-    binder.reach_path(id, depth)! {
-        _ => return null,
-    }
+    var query = ForwardQuery<fc> { pt: pt, binder: binder }
+    query.ref.reach_view_path(id, fuel, depth)
 }
 
 fn forwarded_method_views(
@@ -1201,7 +1350,13 @@ fn forwarded_method_views(
         _ => return .not_method,
     }
     return .not_method while binder.ref.carried_operand(id).is_some();
-    let (receiver, ty)? = reach_view_path(pt, binder.ref, recv_node, fuel, 0u32) else {
+    let (receiver, ty)? = reach_view_path(
+        pt,
+        binder.ref,
+        recv_node,
+        fuel,
+        0u32,
+    ) else {
         return .not_method;
     }
     return .not_method while fc.pool.tag_of(ty) != RawTermTag.pointer;
@@ -1360,13 +1515,7 @@ fn transparent_paths(
             .block_expr or .return_expr => {},
             .take_view => {
                 let view? = row.view else { return false; }
-                if not cell and view.kind == .take_reach {
-                    let reached = binder.ref.reach(id)! {
-                        _ => return false,
-                    }
-                    out.push(reached);
-                    return true;
-                }
+                -- The typed decision retains the carried bit of a reach view.
                 return false while cell or view.kind != .take_ref_cell;
                 cell = true;
             },
@@ -1376,9 +1525,10 @@ fn transparent_paths(
                 return true;
             },
             .call => {
-                let fwd? = forwarded_view(pt, input, owner, binder.ref, id, cell, fuel - 1u32) else {
-                    return false;
-                }
+                var query = ForwardQuery<fc> { pt: pt, binder: binder.ref }
+                let fwd? = query
+                    .ref
+                    .forwarded_view(input, owner, id, cell, fuel - 1u32) else { return false; }
                 out.push(fwd);
                 return true;
             },
@@ -1573,37 +1723,75 @@ where
     trace(fc, source, owner, source.*.hir.child(id, 0usize)?, path)
 }
 
--- Inherent dispatch uses the instantiated receiver. A field name alone
--- cannot identify the implementation or authorize a trait fallback.
-fn forward(
+-- A specification can read a private address through a transparent
+-- getter. Recover the same projection as a direct field read without
+-- evaluating the receiver twice. Do not infer an origin for computed
+-- addresses, a different receiver, or a dynamically selected body.
+fn address_projection(
     state: *Expressions<fc, OwnerPhase>,
-    n: HirNode,
-    receiver: ExprId,
-    name: SymId,
-    path: *Path,
-) -> !ElabErr ?ExprId where quote fc: *Fcu, OwnerPhase: Type {
-    var subject = state.value_type(receiver);
-    for _ in 0usize..128usize {
-        if state.inherent_member(subject, name, false)! is method? do {
-            let file? = state.input.*.for_decl(method.id) else { return null; }
-            let owner? = file.owner(method.id) else { return null; }
-            return null while not owner.modifiers.is_spec;
-            let root? = owner.body else { return null; }
-            let signature = state.inherent_signature(method.ref, subject)!;
-            let sig = state.callable(signature.core).ok_or(ElabErr.InvalidCall)!;
-            return null while fc.pool.extra_word(sig, 1usize) != 1u32
-                or state.signature_term(sig, 0usize)! != TermId.ty_memory_view;
-            let slot? = trace(fc, file.ref, owner, root, path) else { return null; }
-            return null while slot != 0usize;
-
-            let callee = state.emit(n, RawOp.function, method.id.raw_u32().as(u64), signature);
-            let call = expr_methods.Invocation { callee: callee, receiver: receiver }
-            return state.adapt_receiver(n, call, subject)!.receiver;
+    value: ExprId,
+) -> ?Tuple<ExprId, RawOp, u32> where quote fc: *Fcu, OwnerPhase: Type {
+    return null while state.value_type(value).core != TermId.ty_usize;
+    let body = state.unit.*.body.body;
+    let v = BodyExprView<.body = body> { id: value }
+    return null while not (v matches .call(.simple { ... }) or .call(.general { ... }));
+    let call = invocation(body, value)?;
+    return null while call_arg_count(call) != 1usize;
+    let receiver = argument(body, call, 0usize)?;
+    let subject = state.value_type(receiver);
+    return null while not (fc.pool.tag_of(subject.core) matches .nominal or .nominal_nullary or .record);
+    let raw = sigs.published_sig(fc, call.func)?;
+    let sig = sigs.function_core(fc, raw)?;
+    return null while fc.pool.extra_word(sig, 0usize) != TermId.ty_usize.raw_u32()
+        or fc.pool.extra_word(sig, 1usize) != 1u32;
+    if state.input.*.for_decl(call.func) is file? do {
+        let owner = file.owner(call.func)?;
+        return null while not owner.modifiers.is_pure;
+        let root = single_expression(file, owner.body?)?;
+        let node = file.hir.node(root)?;
+        let .expr(e) = node.element else { return null; }
+        return null while file.hir.expr_tag(e) != .projection or node.children.len() != 1u32;
+        let base = file.hir.node(file.hir.child(root, 0usize)?)?;
+        let .expr(arg) = base.element else { return null; }
+        let tag = file.hir.expr_tag(arg)?;
+        return null while tag != .self_value
+            and (tag != .resolved_param or parameter(file, owner, base.name?) != 0usize);
+        let field = state.field(subject, node.name?, .scope = call.func, .access = root)! {
+            _ => return null,
         }
-        let inner? = state.pointee(subject) else { return null; }
-        subject = inner;
+        return null while field.t.core != TermId.ty_usize;
+        let op = if field.decl.is_some() { RawOp.field } else { RawOp.anon_field }
+        return (receiver, op, field.index.as(u32));
     }
-    error ElabErr.BudgetExhausted
+
+    -- Mounted owners have no local HIR. Inspect only their frozen
+    -- projection; no nested FCU query is needed under the read guard.
+    var head = raw;
+    if fc.pool.tag_of(head) == RawTermTag.type_core {
+        head = TermId.from_raw(fc.pool.extra_word(head, 0usize)?)?;
+    }
+    return null while fc.pool.tag_of(head) != RawTermTag.pure_function;
+    let loaded = fc.body_or_load(call.func)! {
+        _ => return null,
+    }
+    let guard = loaded?;
+    let src = guard.view();
+    let root = mounted_body_root(src)?;
+    let item = BodyExprView<.body = src> { id: root }
+    let .aggregate(.field { op, value: input, index }) = item else { return null; }
+    let base = BodyExprView<.body = src> { id: input }
+    let .local_read(slot) = base else { return null; }
+    return null while slot.index() != 0usize or not src.locals_slice().get(slot.index())?.is_param;
+    (receiver, op, index)
+}
+
+fn address_operand(
+    state: *Expressions<fc, OwnerPhase>,
+    value: ExprId,
+    span: luna_base.ItemRelSpan,
+) -> ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let (receiver, op, index)? = address_projection(state, value) else { return value; }
+    state.unit.*.body.push_expr(op, pack2(receiver.raw_u32(), index), ty(TermId.ty_usize), .span = span)
 }
 
 -- A trait's formal still owns the original local and its source location.
@@ -1706,7 +1894,7 @@ fn applied_spec(
             fc.body_or_load(resolved.func)! {
                 _ => null,
             }
-                .is_some();
+            .is_some();
         (meta.name, has_mounted)
     }
     let caller = state.unit.*.owner.*;
@@ -2025,53 +2213,61 @@ impl MountedReplay {
         self.pat_map.set(idx, created);
         created
     }
+}
 
-    fn clone_expr(
+impl:replay_ops Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn replay_expr(
         *self,
-        state: *Expressions<fc, OwnerPhase>,
+        replay: *MountedReplay,
         id: ExprId,
-    ) -> !ElabErr ?ExprId where quote fc: *Fcu, OwnerPhase: Type {
-        return null while self.depth.* >= 128u32;
+    ) -> !ElabErr ?ExprId
+    where
+        requires separated(replay, self.unit.*.scheduler.state_view()),
+        requires separated(replay, self.fragments.buffer()),
+        requires separated(replay, self.generator_sources.buffer()),
+        requires separated(replay, self.input.*.meta_session'reach),
+    {
+        return null while replay.depth.* >= 128u32;
         let idx = id.index();
-        return null while idx >= self.expr_map.len();
-        if self.expr_map.get(idx).unwrap() is existing? do {
+        return null while idx >= replay.expr_map.len();
+        if replay.expr_map.get(idx).unwrap() is existing? do {
             return existing;
         }
-        let src_ty? = self.src.*.ty_of(id) else { return null; }
-        let out_ty? = self.map_type(fc, src_ty) else { return null; }
-        let span = self.span.*;
-        self.depth.* += 1u32;
+        let src_ty? = replay.src.*.ty_of(id) else { return null; }
+        let out_ty? = replay.map_type(fc, src_ty) else { return null; }
+        let span = replay.span.*;
+        replay.depth.* += 1u32;
         let cloned: !ElabErr ?ExprId = do {
-            let src_view = self.src.*;
+            let src_view = replay.src.*;
             let v = BodyExprView<.body = src_view> { id: id }
             v match {
-                .unit_val => state.unit.*.body.push_expr(RawOp.unit, 0u64, out_ty, .span = span),
+                .unit_val => self.unit.*.body.push_expr(RawOp.unit, 0u64, out_ty, .span = span),
                 .local_read(slot) => {
-                    let meta? = self.src.*.locals_slice().get(slot.index()) else { return null; }
+                    let meta? = replay.src.*.locals_slice().get(slot.index()) else { return null; }
                     if meta.is_env_param {
                         return null;
                     }
                     if meta.is_param {
                         var ord = 0usize;
                         for k in 0usize..slot.index() {
-                            let prev = self.src.*.locals_slice()[k].*;
+                            let prev = replay.src.*.locals_slice()[k].*;
                             if prev.is_param and not prev.is_env_param {
                                 ord += 1usize;
                             }
                         }
-                        return null while ord >= self.param_args.len();
-                        self.param_args[ord].*
+                        return null while ord >= replay.param_args.len();
+                        replay.param_args[ord].*
                     } else {
-                        let mapped? = self.map_local(fc, state.unit.*.body, slot) else { return null; }
-                        state.unit.*.body.local_read(mapped, .span = span)! {
+                        let mapped? = replay.map_local(fc, self.unit.*.body, slot) else { return null; }
+                        self.unit.*.body.local_read(mapped, .span = span)! {
                             _ => return null,
                         }
                     }
                 },
                 .local_write(.bind { local, value }) => {
-                    let mapped? = self.map_local(fc, state.unit.*.body, local) else { return null; }
-                    let val? = self.clone_expr(state, value)! else { return null; }
-                    state
+                    let mapped? = replay.map_local(fc, self.unit.*.body, local) else { return null; }
+                    let val? = self.replay_expr(replay, value)! else { return null; }
+                    self
                         .unit
                         .*
                         .body
@@ -2083,9 +2279,9 @@ impl MountedReplay {
                         )
                 },
                 .local_write(.assign { local, value }) => {
-                    let mapped? = self.map_local(fc, state.unit.*.body, local) else { return null; }
-                    let val? = self.clone_expr(state, value)! else { return null; }
-                    state
+                    let mapped? = replay.map_local(fc, self.unit.*.body, local) else { return null; }
+                    let val? = self.replay_expr(replay, value)! else { return null; }
+                    self
                         .unit
                         .*
                         .body
@@ -2101,7 +2297,7 @@ impl MountedReplay {
                         .boolean(
                             b,
                         ) =>
-                            state
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2109,19 +2305,19 @@ impl MountedReplay {
                         .signed(
                             n,
                         ) =>
-                            state
+                            self
                                 .unit
                                 .*
                                 .body
                                 .push_expr(RawOp.lit_i64, n'bitvec.as(u64), out_ty, .span = span),
-                        .unsigned(n) => state.unit.*.body.push_expr(RawOp.lit_u64, n, out_ty, .span = span),
+                        .unsigned(n) => self.unit.*.body.push_expr(RawOp.lit_u64, n, out_ty, .span = span),
                         .character(
                             ch,
-                        ) => state.unit.*.body.push_expr(RawOp.lit_char, ch.as(u64), out_ty, .span = span),
+                        ) => self.unit.*.body.push_expr(RawOp.lit_char, ch.as(u64), out_ty, .span = span),
                         .text(
                             s,
                         ) =>
-                            state
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2129,7 +2325,7 @@ impl MountedReplay {
                         .symbol(
                             s,
                         ) =>
-                            state
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2137,16 +2333,16 @@ impl MountedReplay {
                         .function(
                             d,
                         ) =>
-                            state
+                            self
                                 .unit
                                 .*
                                 .body
                                 .push_expr(RawOp.function, d.raw_u32().as(u64), out_ty, .span = span),
                         .absent =>
-                            state.unit.*.body.push_expr(RawOp.optional_absent, 0u64, out_ty, .span = span),
+                            self.unit.*.body.push_expr(RawOp.optional_absent, 0u64, out_ty, .span = span),
                         .present(inner) => {
-                            let val? = self.clone_expr(state, inner)! else { return null; }
-                            state
+                            let val? = self.replay_expr(replay, inner)! else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2158,16 +2354,16 @@ impl MountedReplay {
                                 )
                         },
                         .term(t) => {
-                            let mt? = self.map_type(fc, ty(t)) else { return null; }
-                            state
+                            let mt? = replay.map_type(fc, ty(t)) else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
                                 .push_expr(RawOp.lit_term, mt.core.raw_u32().as(u64), out_ty, .span = span)
                         },
                         .type_value(t) => {
-                            let mt? = self.map_type(fc, t) else { return null; }
-                            state
+                            let mt? = replay.map_type(fc, t) else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2179,8 +2375,8 @@ impl MountedReplay {
                                 )
                         },
                         .comptime_value(t) => {
-                            let mt? = self.map_type(fc, t) else { return null; }
-                            state
+                            let mt? = replay.map_type(fc, t) else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2200,7 +2396,7 @@ impl MountedReplay {
                             empty,
                             kind,
                         } =>
-                            state
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2211,8 +2407,9 @@ impl MountedReplay {
                                     .span = span,
                                 ),
                         .unary { kind, operand } => {
-                            let val? = self.clone_expr(state, operand)! else { return null; }
-                            state
+                            let source? = self.replay_expr(replay, operand)! else { return null; }
+                            let val = if kind == 1u8 { address_operand(self, source, span) } else { source }
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2224,14 +2421,14 @@ impl MountedReplay {
                                 )
                         },
                         .cell { target, range } => {
-                            let base? = self.clone_expr(state, target)! else { return null; }
+                            let base? = self.replay_expr(replay, target)! else { return null; }
                             let rng: u32 = if range is r? do {
-                                let cr? = self.clone_expr(state, r)! else { return null; }
+                                let cr? = self.replay_expr(replay, r)! else { return null; }
                                 cr.raw_u32()
                             } else {
                                 u32.MAX
                             }
-                            state
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2245,12 +2442,12 @@ impl MountedReplay {
                         .union_views(xs) => {
                             var items = Vec<BodyOperand>.new();
                             for i in 0usize..xs.len_usize() {
-                                let raw = self.src.*.extra_slice()[xs.start_usize() + i].*;
+                                let raw = replay.src.*.extra_slice()[xs.start_usize() + i].*;
                                 let child? = ExprId.new(raw) else { return null; }
-                                let mapped? = self.clone_expr(state, child)! else { return null; }
+                                let mapped? = self.replay_expr(replay, child)! else { return null; }
                                 items.push(.expr(mapped));
                             }
-                            state
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2266,19 +2463,19 @@ impl MountedReplay {
                         },
                         .atomic_effect { kind, view, target } => {
                             let x: u32 = if view is v? do {
-                                let mv? = self.clone_expr(state, v)! else { return null; }
+                                let mv? = self.replay_expr(replay, v)! else { return null; }
                                 mv.raw_u32()
                             } else {
                                 u32.MAX
                             }
                             let y: u32 = if target is t? do {
-                                let mt? = self.clone_expr(state, t)! else { return null; }
+                                let mt? = self.replay_expr(replay, t)! else { return null; }
                                 mt.raw_u32()
                             } else {
                                 u32.MAX
                             }
                             let words = [BodyOperand.word(x), .word(y)];
-                            state
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2293,18 +2490,18 @@ impl MountedReplay {
                             }
                         },
                         .binary { op, left, right } => {
-                            let l? = self.clone_expr(state, left)! else { return null; }
-                            let r? = self.clone_expr(state, right)! else { return null; }
-                            state
+                            let l? = self.replay_expr(replay, left)! else { return null; }
+                            let r? = self.replay_expr(replay, right)! else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
                                 .push_expr(op, pack2(l.raw_u32(), r.raw_u32()), out_ty, .span = span)
                         },
                         .capability { value, required } => {
-                            let val? = self.clone_expr(state, value)! else { return null; }
+                            let val? = self.replay_expr(replay, value)! else { return null; }
                             let code? = required.code() else { return null; }
-                            state
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2316,8 +2513,8 @@ impl MountedReplay {
                                 )
                         },
                         .repeatable(v) => {
-                            let val? = self.clone_expr(state, v)! else { return null; }
-                            state
+                            let val? = self.replay_expr(replay, v)! else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2329,8 +2526,8 @@ impl MountedReplay {
                                 )
                         },
                         .nonescaping_args(v) => {
-                            let val? = self.clone_expr(state, v)! else { return null; }
-                            state
+                            let val? = self.replay_expr(replay, v)! else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2342,8 +2539,8 @@ impl MountedReplay {
                                 )
                         },
                         .returns_only(v) => {
-                            let val? = self.clone_expr(state, v)! else { return null; }
-                            state
+                            let val? = self.replay_expr(replay, v)! else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2355,8 +2552,8 @@ impl MountedReplay {
                                 )
                         },
                         .reach_static(v) => {
-                            let val? = self.clone_expr(state, v)! else { return null; }
-                            state
+                            let val? = self.replay_expr(replay, v)! else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2368,9 +2565,9 @@ impl MountedReplay {
                                 )
                         },
                         .reach_subset { value, bound } => {
-                            let val? = self.clone_expr(state, value)! else { return null; }
-                            let b? = self.clone_expr(state, bound)! else { return null; }
-                            state
+                            let val? = self.replay_expr(replay, value)! else { return null; }
+                            let b? = self.replay_expr(replay, bound)! else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2382,8 +2579,8 @@ impl MountedReplay {
                                 )
                         },
                         .condition_check { role, condition } => {
-                            let c? = self.clone_expr(state, condition)! else { return null; }
-                            state
+                            let c? = self.replay_expr(replay, condition)! else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2399,10 +2596,10 @@ impl MountedReplay {
                 },
                 .control_flow(cf) => {
                     cf match {
-                        .ret(inner?) => self.clone_expr(state, inner)!,
+                        .ret(inner?) => self.replay_expr(replay, inner)!,
                         .scope { op: .unsafe_scope, child } => {
-                            let c? = self.clone_expr(state, child)! else { return null; }
-                            state
+                            let c? = self.replay_expr(replay, child)! else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2411,32 +2608,32 @@ impl MountedReplay {
                         .block { op: .block, statements, result } => {
                             var stmts = Vec<ExprId>.new();
                             for i in 0usize..statements.len_usize() {
-                                let raw = self.src.*.extra_slice()[statements.start_usize() + i].*;
+                                let raw = replay.src.*.extra_slice()[statements.start_usize() + i].*;
                                 let s? = ExprId.new(raw) else { return null; }
-                                let mapped? = self.clone_expr(state, s)! else { return null; }
+                                let mapped? = self.replay_expr(replay, s)! else { return null; }
                                 stmts.push(mapped);
                             }
                             let tail: ?ExprId = if result is r? do {
-                                let mr? = self.clone_expr(state, r)! else { return null; }
+                                let mr? = self.replay_expr(replay, r)! else { return null; }
                                 mr
                             } else {
                                 null
                             }
-                            state.unit.*.body.block(stmts.as_slice(), tail, out_ty, .span = span)! {
+                            self.unit.*.body.block(stmts.as_slice(), tail, out_ty, .span = span)! {
                                 _ => return null,
                             }
                         },
                         .branch { condition, yes, no } => {
-                            let cond? = self.clone_expr(state, condition)! else { return null; }
-                            let y? = self.clone_expr(state, yes)! else { return null; }
+                            let cond? = self.replay_expr(replay, condition)! else { return null; }
+                            let y? = self.replay_expr(replay, yes)! else { return null; }
                             let n_word: BodyOperand = if no is alt? do {
-                                let na? = self.clone_expr(state, alt)! else { return null; }
+                                let na? = self.replay_expr(replay, alt)! else { return null; }
                                 .expr(na)
                             } else {
                                 .word(u32.MAX)
                             }
                             let items = [BodyOperand.expr(y), n_word];
-                            state
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2451,21 +2648,21 @@ impl MountedReplay {
                             }
                         },
                         .select_arm { scrutinee, plan, ... } => {
-                            let scr? = self.clone_expr(state, scrutinee)! else { return null; }
-                            let src_plan? = self.src.*.plan_of(plan) else { return null; }
-                            let scr_ty? = state.unit.*.body.body.ty_of(scr) else { return null; }
-                            var domains = copy_variant_domains(self.src.*, src_plan);
+                            let scr? = self.replay_expr(replay, scrutinee)! else { return null; }
+                            let src_plan? = replay.src.*.plan_of(plan) else { return null; }
+                            let scr_ty? = self.unit.*.body.body.ty_of(scr) else { return null; }
+                            var domains = copy_variant_domains(replay.src.*, src_plan);
                             var arms = Vec<luna_body_ir.MatchArm>.new();
                             for i in src_plan.arms.start_usize()..src_plan.arms.end_usize() {
-                                let arm = self.src.*.arms_slice()[i].*;
-                                let pat? = self.clone_pat(state, arm.pattern) else { return null; }
+                                let arm = replay.src.*.arms_slice()[i].*;
+                                let pat? = replay.clone_pat(self, arm.pattern) else { return null; }
                                 let guard: ?ExprId = if arm.guard is g? do {
-                                    let cg? = self.clone_expr(state, g)! else { return null; }
+                                    let cg? = self.replay_expr(replay, g)! else { return null; }
                                     cg
                                 } else {
                                     null
                                 }
-                                let ab? = self.clone_expr(state, arm.body)! else { return null; }
+                                let ab? = self.replay_expr(replay, arm.body)! else { return null; }
                                 arms.push(luna_body_ir.MatchArm { pattern: pat, body: ab, guard: guard });
                             }
                             var errs = Vec<TermId>.new();
@@ -2484,7 +2681,7 @@ impl MountedReplay {
                                     }
                                 }
                             }
-                            let new_plan = state
+                            let new_plan = self
                                 .unit
                                 .*
                                 .body
@@ -2496,7 +2693,7 @@ impl MountedReplay {
                                 )! {
                                 _ => return null,
                             }
-                            state.unit.*.body.match_expr(scr, new_plan, out_ty, .span = span)! {
+                            self.unit.*.body.match_expr(scr, new_plan, out_ty, .span = span)! {
                                 _ => return null,
                             }
                         },
@@ -2506,12 +2703,12 @@ impl MountedReplay {
                 .memory(m) => {
                     m match {
                         .unary { op, value } => {
-                            let val? = self.clone_expr(state, value)! else { return null; }
-                            state.unit.*.body.push_expr(op, val.raw_u32().as(u64), out_ty, .span = span)
+                            let val? = self.replay_expr(replay, value)! else { return null; }
+                            self.unit.*.body.push_expr(op, val.raw_u32().as(u64), out_ty, .span = span)
                         },
                         .field { op, pointer, index } => {
-                            let ptr? = self.clone_expr(state, pointer)! else { return null; }
-                            state
+                            let ptr? = self.replay_expr(replay, pointer)! else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2520,14 +2717,14 @@ impl MountedReplay {
                         .address(
                             d,
                         ) =>
-                            state
+                            self
                                 .unit
                                 .*
                                 .body
                                 .push_expr(RawOp.static_address, d.raw_u32().as(u64), out_ty, .span = span),
                         .constant { decl, value } => {
-                            let val? = self.clone_expr(state, value)! else { return null; }
-                            state
+                            let val? = self.replay_expr(replay, value)! else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2539,9 +2736,9 @@ impl MountedReplay {
                                 )
                         },
                         .index { value, index } => {
-                            let val? = self.clone_expr(state, value)! else { return null; }
-                            let idx_e? = self.clone_expr(state, index)! else { return null; }
-                            state
+                            let val? = self.replay_expr(replay, value)! else { return null; }
+                            let idx_e? = self.replay_expr(replay, index)! else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2558,8 +2755,8 @@ impl MountedReplay {
                 .aggregate(a) => {
                     a match {
                         .field { op, value, index } => {
-                            let val? = self.clone_expr(state, value)! else { return null; }
-                            state
+                            let val? = self.replay_expr(replay, value)! else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2569,12 +2766,12 @@ impl MountedReplay {
                             var items = Vec<BodyOperand>.new();
                             items.push(.word(fields.len()));
                             for i in 0usize..fields.len_usize() {
-                                let raw = self.src.*.extra_slice()[fields.start_usize() + i].*;
+                                let raw = replay.src.*.extra_slice()[fields.start_usize() + i].*;
                                 let f? = ExprId.new(raw) else { return null; }
-                                let cf? = self.clone_expr(state, f)! else { return null; }
+                                let cf? = self.replay_expr(replay, f)! else { return null; }
                                 items.push(.expr(cf));
                             }
-                            state
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2591,12 +2788,12 @@ impl MountedReplay {
                         .sequence { op, items } => {
                             var ops = Vec<BodyOperand>.new();
                             for i in 0usize..items.len_usize() {
-                                let raw = self.src.*.extra_slice()[items.start_usize() + i].*;
+                                let raw = replay.src.*.extra_slice()[items.start_usize() + i].*;
                                 let f? = ExprId.new(raw) else { return null; }
-                                let cf? = self.clone_expr(state, f)! else { return null; }
+                                let cf? = self.replay_expr(replay, f)! else { return null; }
                                 ops.push(.expr(cf));
                             }
-                            state
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2616,21 +2813,21 @@ impl MountedReplay {
                 .arithmetic(a) => {
                     a match {
                         .unary { op, value } => {
-                            let val? = self.clone_expr(state, value)! else { return null; }
-                            state.unit.*.body.push_expr(op, val.raw_u32().as(u64), out_ty, .span = span)
+                            let val? = self.replay_expr(replay, value)! else { return null; }
+                            self.unit.*.body.push_expr(op, val.raw_u32().as(u64), out_ty, .span = span)
                         },
                         .binary { op, left, right } => {
-                            let l? = self.clone_expr(state, left)! else { return null; }
-                            let r? = self.clone_expr(state, right)! else { return null; }
-                            state
+                            let l? = self.replay_expr(replay, left)! else { return null; }
+                            let r? = self.replay_expr(replay, right)! else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
                                 .push_expr(op, pack2(l.raw_u32(), r.raw_u32()), out_ty, .span = span)
                         },
                         .convert { conversion, value } => {
-                            let val? = self.clone_expr(state, value)! else { return null; }
-                            state
+                            let val? = self.replay_expr(replay, value)! else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2647,9 +2844,9 @@ impl MountedReplay {
                 .reflection(r) => {
                     r match {
                         .binary { op: .field_ptr, left, right } => {
-                            let l? = self.clone_expr(state, left)! else { return null; }
-                            let r_e? = self.clone_expr(state, right)! else { return null; }
-                            state
+                            let l? = self.replay_expr(replay, left)! else { return null; }
+                            let r_e? = self.replay_expr(replay, right)! else { return null; }
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2661,11 +2858,11 @@ impl MountedReplay {
                                 )
                         },
                         .projection { op: .enum_variant_field_ptr, subject, variant, field } => {
-                            let s? = self.clone_expr(state, subject)! else { return null; }
-                            let var_e? = self.clone_expr(state, variant)! else { return null; }
-                            let fld_e? = self.clone_expr(state, field)! else { return null; }
+                            let s? = self.replay_expr(replay, subject)! else { return null; }
+                            let var_e? = self.replay_expr(replay, variant)! else { return null; }
+                            let fld_e? = self.replay_expr(replay, field)! else { return null; }
                             let items = [BodyOperand.expr(var_e), .expr(fld_e)];
-                            state
+                            self
                                 .unit
                                 .*
                                 .body
@@ -2684,15 +2881,15 @@ impl MountedReplay {
                 },
                 .call(.function { decl, arguments }) => {
                     return null while arguments.runtime != luna_pool.RuntimeEnvId.empty;
-                    let raw_args = expr_methods.type_arguments(self.src.*, arguments.types)!;
+                    let raw_args = expr_methods.type_arguments(replay.src.*, arguments.types)!;
                     var ops = Vec<BodyOperand>.new();
                     ops.push(.word(raw_args.len().as(u32)));
                     ops.push(.word(luna_pool.RuntimeEnvId.empty.raw_u32()));
                     for i in 0usize..raw_args.len() {
-                        let mt? = self.map_type(fc, raw_args.get(i).unwrap()) else { return null; }
+                        let mt? = replay.map_type(fc, raw_args.get(i).unwrap()) else { return null; }
                         ops.push(.ty(mt));
                     }
-                    state
+                    self
                         .unit
                         .*
                         .body
@@ -2707,10 +2904,10 @@ impl MountedReplay {
                     }
                 },
                 .call(.method { member, iface, subject, interface_arguments, method_arguments }) => {
-                    let sub? = self.map_type(fc, subject) else { return null; }
-                    let iargs = expr_methods.type_arguments(self.src.*, interface_arguments)!;
+                    let sub? = replay.map_type(fc, subject) else { return null; }
+                    let iargs = expr_methods.type_arguments(replay.src.*, interface_arguments)!;
                     let margs = if method_arguments is ms? do {
-                        expr_methods.type_arguments(self.src.*, ms)!
+                        expr_methods.type_arguments(replay.src.*, ms)!
                     } else {
                         Vec<TypeRef>.new()
                     }
@@ -2720,14 +2917,14 @@ impl MountedReplay {
                     ops.push(.word(margs.len().as(u32)));
                     ops.push(.ty(sub));
                     for i in 0usize..iargs.len() {
-                        let mt? = self.map_type(fc, iargs.get(i).unwrap()) else { return null; }
+                        let mt? = replay.map_type(fc, iargs.get(i).unwrap()) else { return null; }
                         ops.push(.ty(mt));
                     }
                     for i in 0usize..margs.len() {
-                        let mt? = self.map_type(fc, margs.get(i).unwrap()) else { return null; }
+                        let mt? = replay.map_type(fc, margs.get(i).unwrap()) else { return null; }
                         ops.push(.ty(mt));
                     }
-                    state
+                    self
                         .unit
                         .*
                         .body
@@ -2742,22 +2939,22 @@ impl MountedReplay {
                     }
                 },
                 .call(.simple { callee, arguments }) => {
-                    let head? = self.clone_expr(state, callee)! else { return null; }
+                    let head? = self.replay_expr(replay, callee)! else { return null; }
                     var args = Vec<ExprId>.new();
                     for i in 0usize..arguments.len_usize() {
-                        let raw = self.src.*.extra_slice()[arguments.start_usize() + i].*;
+                        let raw = replay.src.*.extra_slice()[arguments.start_usize() + i].*;
                         let a? = ExprId.new(raw) else { return null; }
-                        let ca? = self.clone_expr(state, a)! else { return null; }
+                        let ca? = self.replay_expr(replay, a)! else { return null; }
                         args.push(ca);
                     }
-                    let emitted = state.unit.*.body.call(head, args.as_slice(), out_ty, .span = span)! {
+                    let emitted = self.unit.*.body.call(head, args.as_slice(), out_ty, .span = span)! {
                         _ => return null,
                     }
-                    expand_replayed_call(state, emitted, self.is_predicate.*)!
+                    expand_replayed_call(self, emitted, replay.is_predicate.*)!
                 },
                 .call(.general { callee, arguments, environments, bindings }) => {
                     return null while not environments.is_empty() or not bindings.is_empty();
-                    let head? = self.clone_expr(state, callee)! else { return null; }
+                    let head? = self.replay_expr(replay, callee)! else { return null; }
                     let count = arguments.len_usize() / 2usize;
                     var ops = Vec<BodyOperand>.new();
                     ops.push(.word(count.as(u32)));
@@ -2765,32 +2962,34 @@ impl MountedReplay {
                     ops.push(.word(0u32));
                     for i in 0usize..count {
                         let pos = arguments.start_usize() + i * 2usize;
-                        let flags = self.src.*.extra_slice()[pos].*;
-                        let a? = ExprId.new(self.src.*.extra_slice()[pos + 1usize].*) else { return null; }
-                        let ca? = self.clone_expr(state, a)! else { return null; }
+                        let flags = replay.src.*.extra_slice()[pos].*;
+                        let a? = ExprId.new(replay.src.*.extra_slice()[pos + 1usize].*) else {
+                            return null;
+                        }
+                        let ca? = self.replay_expr(replay, a)! else { return null; }
                         ops.push(.word(flags));
                         ops.push(.expr(ca));
                     }
-                    let emitted = state
+                    let emitted = self
                         .unit
                         .*
                         .body
                         .packet_expr(RawOp.call, .expr(head), ops.as_slice(), out_ty, .span = span)! {
                         _ => return null,
                     }
-                    expand_replayed_call(state, emitted, self.is_predicate.*)!
+                    expand_replayed_call(self, emitted, replay.is_predicate.*)!
                 },
                 .call_witness(w) => {
                     return null while w.indexed
                         or not w.environments.is_empty()
                         or w.runtime != luna_pool.RuntimeEnvId.empty;
-                    let src_w? = self.src.*.witness_of(w.witness) else { return null; }
+                    let src_w? = replay.src.*.witness_of(w.witness) else { return null; }
                     return null while not src_w.env_deliveries.is_empty();
-                    let sub? = self.map_type(fc, src_w.subject) else { return null; }
-                    let raw_subst = expr_methods.type_arguments(self.src.*, src_w.impl_subst)!;
+                    let sub? = replay.map_type(fc, src_w.subject) else { return null; }
+                    let raw_subst = expr_methods.type_arguments(replay.src.*, src_w.impl_subst)!;
                     var mapped_subst = Vec<TypeRef>.new();
                     for i in 0usize..raw_subst.len() {
-                        let mt? = self.map_type(fc, raw_subst.get(i).unwrap()) else { return null; }
+                        let mt? = replay.map_type(fc, raw_subst.get(i).unwrap()) else { return null; }
                         mapped_subst.push(mt);
                     }
                     var dst_record = src_w;
@@ -2802,20 +3001,20 @@ impl MountedReplay {
                         if
                             luna_body_ir
                                 .WitnessIdx
-                                .new(state.unit.*.body.body.witnesses_slice().len().as(u32)) is next? do
+                                .new(self.unit.*.body.body.witnesses_slice().len().as(u32)) is next? do
                         {
                             let outcome =
                                 luna_resolution
                                     .select_trait_impl(
-                                        state.pt.*,
+                                        self.pt.*,
                                         sub,
                                         src_w.trait_decl,
                                         Slice<TypeRef>.empty(),
                                         src_w.phase,
-                                        state.unit.*.overlay,
-                                        state.unit.*.inf,
-                                        state.unit.*.ptc,
-                                        .builder = state.unit.*.body,
+                                        self.unit.*.overlay,
+                                        self.unit.*.inf,
+                                        self.unit.*.ptc,
+                                        .builder = self.unit.*.body,
                                     );
                             if outcome is .selected(_) do {
                                 slot_opt = next;
@@ -2825,7 +3024,7 @@ impl MountedReplay {
                     let slot = if slot_opt is found? do {
                         found
                     } else {
-                        state
+                        self
                             .unit
                             .*
                             .body
@@ -2839,27 +3038,27 @@ impl MountedReplay {
                     }
                     var args = Vec<ExprId>.new();
                     for i in 0usize..w.arguments.len_usize() {
-                        let raw = self.src.*.extra_slice()[w.arguments.start_usize() + i].*;
+                        let raw = replay.src.*.extra_slice()[w.arguments.start_usize() + i].*;
                         let a? = ExprId.new(raw) else { return null; }
-                        let ca? = self.clone_expr(state, a)! else { return null; }
+                        let ca? = self.replay_expr(replay, a)! else { return null; }
                         args.push(ca);
                     }
-                    let emitted = state
+                    let emitted = self
                         .unit
                         .*
                         .body
                         .call_witness(slot, args.as_slice(), out_ty, .span = span)! {
                         _ => return null,
                     }
-                    expand_replayed_call(state, emitted, self.is_predicate.*)!
+                    expand_replayed_call(self, emitted, replay.is_predicate.*)!
                 },
                 _ => return null,
             }
         }
-        self.depth.* -= 1u32;
+        replay.depth.* -= 1u32;
         let result = cloned!;
         if result is mapped? do {
-            self.expr_map.set(idx, mapped);
+            replay.expr_map.set(idx, mapped);
         }
         result
     }
@@ -2916,129 +3115,131 @@ fn expand_replayed_call(
     emitted
 }
 
-fn replay_mounted_body(
-    state: *Expressions<fc, OwnerPhase>,
-    call: Invocation,
-    decl: DeclId,
-    original: ExprId,
-    bound_to_instance: bool,
-    .is_predicate: bool = false,
-) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
-    return original while not sigs.is_spec_decl(fc, decl) or state.spec_depth.* >= 64u32;
-    let body = state.unit.*.body.body;
+impl:mounted_body_ops Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn replay_mounted_body(
+        *self,
+        call: Invocation,
+        decl: DeclId,
+        original: ExprId,
+        bound_to_instance: bool,
+        .is_predicate: bool = false,
+    ) -> !ElabErr ExprId {
+        return original while not sigs.is_spec_decl(fc, decl) or self.spec_depth.* >= 64u32;
+        let body = self.unit.*.body.body;
 
-    -- Guard generic caller_assumption witnesses identically to same-unit expand_selected.
-    var type_args = Vec<TypeRef>.new();
-    var receiver_subst: ?Tuple<DeclId, TypeRef> = null;
-    let site = BodyExprView<.body = body> { id: original }
-    if not bound_to_instance {
-        if site is .call_witness(w) do {
-            let witness = body.witness_of(w.witness).ok_or(ElabErr.InvalidCall)!;
-            if
-                (witness.kind matches .caller_assumption(_))
-                    and not luna_pool
-                        .closed_identity(fc.pool, witness.subject.core, .env = witness.subject.env)
-            {
-                return original;
-            }
-            type_args = expr_methods.type_arguments(body, witness.impl_subst)!;
-            if witness.subject.core != TermId.ty_void {
-                receiver_subst = (witness.trait_decl, witness.subject);
+        -- Guard generic caller_assumption witnesses identically to same-unit expand_selected.
+        var type_args = Vec<TypeRef>.new();
+        var receiver_subst: ?Tuple<DeclId, TypeRef> = null;
+        let site = BodyExprView<.body = body> { id: original }
+        if not bound_to_instance {
+            if site is .call_witness(w) do {
+                let witness = body.witness_of(w.witness).ok_or(ElabErr.InvalidCall)!;
+                if
+                    (witness.kind matches .caller_assumption(_))
+                        and not luna_pool
+                            .closed_identity(fc.pool, witness.subject.core, .env = witness.subject.env)
+                {
+                    return original;
+                }
+                type_args = expr_methods.type_arguments(body, witness.impl_subst)!;
+                if witness.subject.core != TermId.ty_void {
+                    receiver_subst = (witness.trait_decl, witness.subject);
+                }
             }
         }
-    }
-    let head_view = BodyExprView<.body = body> { id: call.target }
-    head_view match {
-        .call(.function { arguments, ... }) => {
-            return original while arguments.runtime != luna_pool.RuntimeEnvId.empty;
-            let fn_args = expr_methods.type_arguments(body, arguments.types)!;
-            type_args.extend_from_slice(fn_args.as_slice());
-        },
-        .call(.method { iface, subject, interface_arguments, method_arguments, ... }) => {
-            if receiver_subst.is_none() {
-                receiver_subst = (iface, subject);
-            }
-            if type_args.is_empty() {
-                let iargs = expr_methods.type_arguments(body, interface_arguments)!;
-                type_args.extend_from_slice(iargs.as_slice());
-            }
-            if method_arguments is mslice? do {
-                let margs = expr_methods.type_arguments(body, mslice)!;
-                type_args.extend_from_slice(margs.as_slice());
-            }
-        },
-        _ => {},
-    }
-
-    let key = active_spec_key(decl, body, call, type_args.as_slice());
-    return original while spec_is_active(state, key);
-
-    let arg_n = call_arg_count(call);
-    var param_args = Vec<ExprId>.new();
-    for i in 0usize..arg_n {
-        let arg? = argument(body, call, i) else { return original; }
-        param_args.push(arg);
-    }
-
-    -- Snapshot the mounted BodyIr and release the FCU read guard immediately
-    -- so nested mounted spec expansions never re-enter FCU locks.
-    let src_opt: ?BodyIr = do {
-        let loaded = fc.body_or_load(decl)! {
-            _ => return original,
+        let head_view = BodyExprView<.body = body> { id: call.target }
+        head_view match {
+            .call(.function { arguments, ... }) => {
+                return original while arguments.runtime != luna_pool.RuntimeEnvId.empty;
+                let fn_args = expr_methods.type_arguments(body, arguments.types)!;
+                type_args.extend_from_slice(fn_args.as_slice());
+            },
+            .call(.method { iface, subject, interface_arguments, method_arguments, ... }) => {
+                if receiver_subst.is_none() {
+                    receiver_subst = (iface, subject);
+                }
+                if type_args.is_empty() {
+                    let iargs = expr_methods.type_arguments(body, interface_arguments)!;
+                    type_args.extend_from_slice(iargs.as_slice());
+                }
+                if method_arguments is mslice? do {
+                    let margs = expr_methods.type_arguments(body, mslice)!;
+                    type_args.extend_from_slice(margs.as_slice());
+                }
+            },
+            _ => {},
         }
-        let guard? = loaded else { return original; }
-        guard.view().try_snapshot()! {
-            _ => return original,
+
+        let key = active_spec_key(decl, body, call, type_args.as_slice());
+        return original while spec_is_active(self, key);
+
+        let arg_n = call_arg_count(call);
+        var param_args = Vec<ExprId>.new();
+        for i in 0usize..arg_n {
+            let arg? = argument(body, call, i) else { return original; }
+            param_args.push(arg);
         }
-    }
-    let src? = src_opt else { return original; }
-    let root? = src.root else { return original; }
 
-    var local_map = Vec<?luna_body_ir.LocalIdx>.new();
-    for _ in 0usize..src.locals_slice().len() {
-        local_map.push(null);
-    }
-    var expr_map = Vec<?ExprId>.new();
-    for _ in 0usize..src.expr_count() {
-        expr_map.push(null);
-    }
-    var pat_map = Vec<?luna_body_ir.PatId>.new();
-    for _ in 0usize..src.pat_count() {
-        pat_map.push(null);
-    }
+        -- Snapshot the mounted BodyIr and release the FCU read guard immediately
+        -- so nested mounted spec expansions never re-enter FCU locks.
+        let src_opt: ?BodyIr = do {
+            let loaded = fc.body_or_load(decl)! {
+                _ => return original,
+            }
+            let guard? = loaded else { return original; }
+            guard.view().try_snapshot()! {
+                _ => return original,
+            }
+        }
+        let src? = src_opt else { return original; }
+        let root? = src.root else { return original; }
 
-    let checkpoint = state.unit.*.body.checkpoint();
-    let local_checkpoint = state.unit.*.body.body.locals_slice().len();
-    var replay = MountedReplay {
-        src: src.ref,
-        param_args: param_args.as_slice(),
-        type_args: type_args.as_slice(),
-        receiver_subst: receiver_subst,
-        local_map: local_map,
-        expr_map: expr_map,
-        pat_map: pat_map,
-        span: state.node(state.site.*).span,
-        is_predicate: is_predicate,
-        depth: 0u32,
-    }
-    state.spec_active.push(key);
-    state.spec_depth.* += 1u32;
-    let res = replay.ref.clone_expr(state, root);
-    state.spec_depth.* -= 1u32;
-    let _ = state.spec_active.pop();
+        var local_map = Vec<?luna_body_ir.LocalIdx>.new();
+        for _ in 0usize..src.locals_slice().len() {
+            local_map.push(null);
+        }
+        var expr_map = Vec<?ExprId>.new();
+        for _ in 0usize..src.expr_count() {
+            expr_map.push(null);
+        }
+        var pat_map = Vec<?luna_body_ir.PatId>.new();
+        for _ in 0usize..src.pat_count() {
+            pat_map.push(null);
+        }
 
-    let expanded = res! {
-        err => {
-            state.unit.*.body.rollback(checkpoint);
-            return error err;
-        },
+        let checkpoint = self.unit.*.body.checkpoint();
+        let local_checkpoint = self.unit.*.body.body.locals_slice().len();
+        var replay = MountedReplay {
+            src: src.ref,
+            param_args: param_args.as_slice(),
+            type_args: type_args.as_slice(),
+            receiver_subst: receiver_subst,
+            local_map: local_map,
+            expr_map: expr_map,
+            pat_map: pat_map,
+            span: self.node(self.site.*).span,
+            is_predicate: is_predicate,
+            depth: 0u32,
+        }
+        self.spec_active.push(key);
+        self.spec_depth.* += 1u32;
+        let res = self.replay_expr(replay.ref, root);
+        self.spec_depth.* -= 1u32;
+        let _ = self.spec_active.pop();
+
+        let expanded = res! {
+            err => {
+                self.unit.*.body.rollback(checkpoint);
+                return error err;
+            },
+        }
+        if expanded is out? do {
+            return out;
+        }
+        let _ = local_checkpoint;
+        self.unit.*.body.rollback(checkpoint);
+        original
     }
-    if expanded is out? do {
-        return out;
-    }
-    let _ = local_checkpoint;
-    state.unit.*.body.rollback(checkpoint);
-    original
 }
 
 -- The invocation already identifies the selected member, including an
@@ -3065,12 +3266,12 @@ fn effect_result(
                     ty(TermId.ty_memory_effect),
                 );
         }
-        return replay_mounted_body(state, call, call.func, value, bound_to_instance);
+        return state.replay_mounted_body(call, call.func, value, bound_to_instance);
     }
     let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
     return value while not owner.modifiers.is_spec;
     let root? = owner.body else { return value; }
-    expand_selected(state, file, call, root, value, bound_to_instance)
+    expand_selected(state, call, root, value, bound_to_instance)
 }
 
 fn predicate_result(
@@ -3084,12 +3285,12 @@ fn predicate_result(
     var call = base_call;
     call.func = selected_func;
     let file? = state.input.*.for_decl(call.func) else {
-        return replay_mounted_body(state, call, call.func, value, bound_to_instance, .is_predicate = true);
+        return state.replay_mounted_body(call, call.func, value, bound_to_instance, .is_predicate = true);
     }
     let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
     return value while not owner.modifiers.is_spec;
     let root? = owner.body else { return value; }
-    expand_selected(state, file, call, root, value, bound_to_instance, .is_predicate = true)
+    expand_selected(state, call, root, value, bound_to_instance, .is_predicate = true)
 }
 
 -- A compound memory view can invoke another protocol on an impl
@@ -3098,13 +3299,13 @@ fn predicate_result(
 -- substituted directly. Dynamic identities retain the witness call.
 fn expand_selected(
     state: *Expressions<fc, OwnerPhase>,
-    file: UnitInput,
     call: Invocation,
     root: HirNodeId,
     value: ExprId,
     bound_to_instance: bool,
     .is_predicate: bool = false,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let file = state.input.*.for_decl(call.func).ok_or(ElabErr.InvalidDeclaration)!;
     let body = state.unit.*.body.body;
     var impl_frame: ?ImplFrame = null;
     var impl_args = Vec<TypeRef>.new();
@@ -3192,16 +3393,16 @@ fn expand_selected(
             }
         }
     }
-    expand(
-        state,
-        file,
-        call,
-        root,
-        value,
-        .impl_frame = impl_frame,
-        .impl_args = impl_args.as_slice(),
-        .is_predicate = is_predicate,
-    )
+    state
+        .expand_scoped_view(
+            file,
+            call,
+            root,
+            value,
+            .impl_frame = impl_frame,
+            .impl_args = impl_args,
+            .is_predicate = is_predicate,
+        )
 }
 
 fn scalar_observation(pool: *luna_pool.SemanticPool, kind: TermId) -> bool {
@@ -3281,13 +3482,31 @@ fn observation(
     let node = BodyExprView<.body = body> { id: value }
     return value while node matches .call_witness(_);
     return value while call.args.len() != call.indexed.select(2u32, 1u32);
-    let file? = state.input.*.for_decl(call.func) else { return value; }
-    let owner? = file.owner(call.func) else { return value; }
-    return value while not receiver_spec(fc, file, owner);
+    let candidate? = state.input.*.for_decl(call.func) else {
+        -- A mounted observation stays symbolic. Only its checked, single
+        -- receiver signature can participate in a public scalar equation.
+        let list? = state.scalar_specs.* else { return value; }
+        return value while fc.upstream(call.func).is_none();
+        let md = fc.metadata(call.func)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        return value while not md.is_spec
+            or not md.public_member
+            or not md.inherent_member
+            or md.has_quote_params;
+        let sig? = sigs.published_sig(fc, call.func) else { return value; }
+        let core? = sigs.function_core(fc, sig) else { return value; }
+        return value while fc.pool.extra_word(core, 1usize) != 1u32;
+        list.push(call.func);
+        return value;
+    }
+    let owner? = candidate.owner(call.func) else { return value; }
+    return value while not receiver_spec(fc, candidate, owner);
     if state.scalar_specs.* is list? do {
         list.push(call.func);
     }
     return value while state.abstract_scalars.* or state.spec_depth.* >= 64u32;
+    let file? = state.input.*.for_decl(call.func) else { return value; }
     let decl = state.unit.*.owner.*;
     let context? = state.input.*.for_decl(decl) else { return value; }
     let caller? = context.owner(decl) else { return value; }
@@ -3305,7 +3524,7 @@ fn observation(
         let .local_read(receiver) = first else { return value; }
         let local? = body.locals_slice().get(receiver.index()) else { return value; }
         return value while not local.is_param or fc.strings.lookup("self") != local.name;
-        return expand_body(state, file, call, root, value);
+        return state.expand_view_body(file, call, root, value);
     }
     let id? = single_expression(file, root) else { return value; }
     let h = file.hir;
@@ -3322,204 +3541,392 @@ fn observation(
             return value while not (step matches .field(_, _, _) or .deref);
         }
     }
-    expand_body(state, file, call, id, value)
+    state.expand_view_body(file, call, id, value)
 }
 
--- An override can refer to protocols on the implementation's generic
--- parameters. Limit their evidence to the expression that declares it.
-fn expand(
-    state: *Expressions<fc, OwnerPhase>,
-    file: UnitInput,
-    call: Invocation,
-    root: HirNodeId,
-    original: ExprId,
-    .impl_frame: ?ImplFrame = null,
-    .impl_args: Slice<TypeRef> = Slice<TypeRef>.empty(),
-    .is_predicate: bool = false,
-) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
-    let implementation? = call.implementation else {
-        return expand_body(
-            state,
-            file,
-            call,
-            root,
-            original,
-            .impl_frame = impl_frame,
-            .impl_args = impl_args,
-            .is_predicate = is_predicate,
-        );
-    }
-    let unit = state.unit.*;
-    let overlay = unit.overlay.checkpoint();
-    let mark = unit.ptc.checkpoint();
-    let bound = infra_contracts.bind<fc>(unit, file, implementation);
-    let checked = bound match {
-        _! =>
-            expand_body(
-                state,
-                file,
-                call,
-                root,
-                original,
-                .impl_frame = impl_frame,
-                .impl_args = impl_args,
-                .is_predicate = is_predicate,
-            ),
-        error err => error err,
-    }
-    unit.ptc.rollback(mark);
-    unit.overlay.rollback(overlay);
-    checked
-}
+impl:expand_view_body_ops Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    -- Inherent dispatch uses the instantiated receiver. A field name alone
+    -- cannot identify the implementation or authorize a trait fallback.
+    fn forward_spec(
+        *self,
+        n: HirNode,
+        receiver: ExprId,
+        name: SymId,
+        path: *Path,
+    ) -> !ElabErr ?ExprId where requires separated(path, self.unit.*.trial_state_view()) {
+        var subject = self.value_type(receiver);
+        for _ in 0usize..128usize {
+            if self.inherent_member(subject, name, false)! is method? do {
+                let file? = self.input.*.for_decl(method.id) else { return null; }
+                let owner? = file.owner(method.id) else { return null; }
+                return null while not owner.modifiers.is_spec;
+                let root? = owner.body else { return null; }
+                let signature = self.inherent_signature(method.ref, subject)!;
+                let sig = self.callable(signature.core).ok_or(ElabErr.InvalidCall)!;
+                return null while fc.pool.extra_word(sig, 1usize) != 1u32
+                    or self.signature_term(sig, 0usize)! != TermId.ty_memory_view;
+                let source? = self.input.*.for_decl(method.id) else { return null; }
+                let slot? = trace(fc, source.ref, owner, root, path) else { return null; }
+                return null while slot != 0usize;
 
--- Recheck a compound projection in its declaration scope. References
--- point to the caller's checked arguments, even for a forwarded range.
-fn expand_body(
-    state: *Expressions<fc, OwnerPhase>,
-    file: UnitInput,
-    call: Invocation,
-    root: HirNodeId,
-    original: ExprId,
-    .impl_frame: ?ImplFrame = null,
-    .impl_args: Slice<TypeRef> = Slice<TypeRef>.empty(),
-    .is_predicate: bool = false,
-) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
-    var owned_impl_args = Vec<TypeRef>.new();
-    owned_impl_args.extend_from_slice(impl_args);
-    let output = state.value_type(original);
-    let kind = output.core;
-    let scalar = scalar_observation(fc.pool, kind);
-    let pointer = fc.pool.tag_of(kind) == RawTermTag.pointer;
-    return original while not scalar and not pointer and kind != TermId.ty_memory_view and kind != TermId.ty_memory_effect;
-    let h = file.hir;
-    var id = root;
-    for _ in 0usize..128usize {
-        let row = h.node(id).unwrap();
-        let .expr(e) = row.element else { return original; }
-        let tag = h.expr_tag(e).unwrap();
-        if (tag matches .block_expr or .return_expr) and row.children.len() == 1u32 {
-            id = h.child(id, 0usize).unwrap();
-            continue;
+                let callee = self.emit(n, RawOp.function, method.id.raw_u32().as(u64), signature);
+                let call = expr_methods.Invocation { callee: callee, receiver: receiver }
+                return self.adapt_receiver(n, call, subject)!.receiver;
+            }
+            let inner? = self.pointee(subject) else { return null; }
+            subject = inner;
         }
-        if is_predicate and kind == TermId.ty_bool {
-            return original while not (tag
-                matches .call
-                or .binary
-                or .unary
-                or .resolved_param
-                or .self_value
-                or .match_expr
-                or .if_expr
-                or .inline_control
-                or .block_expr
-                or .lit
-                or .matches_expr
-                or .projection
-                or .deref
-                or .take_view);
+        error ElabErr.BudgetExhausted
+    }
+
+    fn replay_projection(
+        *self,
+        n: HirNode,
+        value: ExprId,
+        call: Invocation,
+        root: HirNodeId,
+        bound_to_instance: bool,
+        slot: usize,
+        path: Path,
+    ) -> !ElabErr ExprId {
+        var result = projected_argument(self, call, slot, n)!;
+        let output = self.value_type(value);
+        let mark = self.unit.*.body.checkpoint();
+
+        while path.steps.pop() is step? do {
+            let actual = self.value_type(result);
+            step match {
+                .forward(name) => {
+                    let next? = self.forward_spec(n, result, name, path.ref)! else {
+                        self.unit.*.body.rollback(mark);
+                        return value while path.fuel == 0u32;
+                        return expand_selected(self, call, root, value, bound_to_instance);
+                    }
+                    result = next;
+                },
+                .field(name, scope, access) => {
+                    -- Each forwarding hop retains the scope that spelled the
+                    -- projection. Actual arguments still belong to the caller.
+                    let inner = self.pointee(actual);
+                    let field =
+                        self.field(inner.unwrap_or(actual), name, .scope = scope, .access = access)!;
+                    let op = if inner.is_some() {
+                        if field.decl.is_some() { RawOp.ptr_field } else { RawOp.ptr_anon_field }
+                    } else {
+                        if field.decl.is_some() { RawOp.field } else { RawOp.anon_field }
+                    }
+
+                    let kind = if inner.is_some() { self.pointer_to(field.t) } else { field.t }
+                    result = self.emit(n, op, pack2(result.raw_u32(), field.index.as(u32)), kind);
+                },
+
+                .deref => {
+                    let inner = self.pointee(actual).ok_or(ElabErr.InvalidType)!;
+                    result = self.emit(n, RawOp.read_ptr, result.raw_u32().as(u64), inner);
+                },
+
+                .text => {
+                    return error ElabErr.InvalidType while actual.core != TermId.ty_str;
+                    result =
+                        self
+                            .emit(
+                                n,
+                                RawOp.mem_spec_unary,
+                                pack_sub(2u8, result.raw_u32()),
+                                ty(TermId.ty_memory_view),
+                            );
+                },
+
+                .address => {
+                    -- Only a final address conversion has the declared result
+                    -- type. A later field must be resolved on the intermediate
+                    -- pointee in the declaring scope, with its actual binders.
+                    let cell = output.core == TermId.ty_memory_view;
+                    let terminal = if cell {
+                        path.steps.len() == 1usize and (path.steps.get(0usize) matches .cell?)
+                    } else {
+                        path.steps.is_empty()
+                    }
+                    if not terminal {
+                        self.unit.*.body.rollback(mark);
+                        return expand_selected(self, call, root, value, bound_to_instance);
+                    }
+                    if cell {
+                        let _ = path.steps.pop();
+                    } else {
+                        let carrier = self.value_operand(output).ok_or(ElabErr.InvalidType)!;
+                        return error ElabErr.InvalidType while self.pointee(carrier).is_none();
+                    }
+
+                    let source = address_operand(self, result, n.span);
+                    result = self.emit(n, RawOp.mem_spec_unary, pack_sub(1u8, source.raw_u32()), output);
+                },
+                .cell => {
+                    return error ElabErr.InvalidType while self.pointee(actual).is_none();
+                    result =
+                        self
+                            .emit(
+                                n,
+                                RawOp.mem_ref_cell_view,
+                                pack2(result.raw_u32(), u32.MAX),
+                                ty(TermId.ty_memory_view),
+                            );
+                },
+                .value_cell => {
+                    let body = self.unit.*.body.body;
+                    let expr = BodyExprView<.body = body> { id: result }
+                    if body.op_of(result) == RawOp.ptr_field or body.op_of(result) == RawOp.ptr_anon_field {
+                        result =
+                            self
+                                .emit(
+                                    n,
+                                    RawOp.mem_ref_cell_view,
+                                    pack2(result.raw_u32(), u32.MAX),
+                                    ty(TermId.ty_memory_view),
+                                );
+                    } else if expr is .memory(.unary { op: .read_ptr, value: ptr }) do {
+                        result =
+                            self
+                                .emit(
+                                    n,
+                                    RawOp.mem_ref_cell_view,
+                                    pack2(ptr.raw_u32(), u32.MAX),
+                                    ty(TermId.ty_memory_view),
+                                );
+                    } else {
+                        result =
+                            self
+                                .emit(
+                                    n,
+                                    RawOp.mem_spec_unary,
+                                    pack_sub(0u8, result.raw_u32()),
+                                    ty(TermId.ty_memory_view),
+                                );
+                    }
+                },
+            }
+        }
+
+        -- A transparent return has the same implicit AsCell conversion as
+        -- the checked body. Resolve it on the substituted actual exactly once.
+        return result while self.value_operand(self.value_type(result)) == self.value_operand(output);
+        return error ElabErr.TypeMismatch while output.core != TermId.ty_memory_view;
+        self.coerce_referent(n, result, output)
+    }
+
+    fn coerce_referent(*self, n: HirNode, result: ExprId, output: TypeRef) -> !ElabErr ExprId {
+        return error ElabErr.BudgetExhausted while self.spec_depth.* >= 64u32;
+        self.spec_depth.* += 1u32;
+        let converted = self.coerce(n, result, output);
+        self.spec_depth.* -= 1u32;
+        converted
+    }
+
+    -- An override can refer to protocols on the implementation's generic
+    -- parameters. Limit their evidence to the expression that declares it.
+    fn expand_scoped_view(
+        *self,
+        file: UnitInput,
+        call: Invocation,
+        root: HirNodeId,
+        original: ExprId,
+        .impl_frame: ?ImplFrame = null,
+        .impl_args: Vec<TypeRef> = Vec<TypeRef>.new(),
+        .is_predicate: bool = false,
+    ) -> !ElabErr ExprId {
+        let implementation? = call.implementation else {
+            return self
+                .expand_view_body(
+                    file,
+                    call,
+                    root,
+                    original,
+                    .impl_frame = impl_frame,
+                    .impl_args = impl_args.as_slice(),
+                    .is_predicate = is_predicate,
+                );
+        }
+        let unit = self.unit.*;
+        let overlay = unit.overlay.checkpoint();
+        let mark = unit.ptc.checkpoint();
+        let bound = infra_contracts.bind<fc>(unit, file, implementation);
+        let checked = bound match {
+            _! =>
+                if self.input.*.for_decl(call.func) is scope? do {
+                    self
+                        .expand_view_body(
+                            scope,
+                            call,
+                            root,
+                            original,
+                            .impl_frame = impl_frame,
+                            .impl_args = impl_args.as_slice(),
+                            .is_predicate = is_predicate,
+                        )
+                } else {
+                    error ElabErr.InvalidDeclaration
+                },
+            error err => error err,
+        }
+        self.unit.*.ptc.rollback(mark);
+        self.unit.*.overlay.rollback(overlay);
+        checked
+    }
+
+    -- Recheck a compound projection in its declaration scope. References
+    -- point to the caller's checked arguments, even for a forwarded range.
+    fn expand_view_body(
+        *self,
+        file: UnitInput,
+        call: Invocation,
+        root: HirNodeId,
+        original: ExprId,
+        .impl_frame: ?ImplFrame = null,
+        .impl_args: Slice<TypeRef> = Slice<TypeRef>.empty(),
+        .is_predicate: bool = false,
+    ) -> !ElabErr ExprId {
+        var owned_impl_args = Vec<TypeRef>.new();
+        owned_impl_args.extend_from_slice(impl_args);
+        let output = self.value_type(original);
+        let kind = output.core;
+        let scalar = scalar_observation(fc.pool, kind);
+        let pointer = fc.pool.tag_of(kind) == RawTermTag.pointer;
+        return original while not scalar
+            and not pointer
+            and kind != TermId.ty_memory_view
+            and kind != TermId.ty_memory_effect;
+        let h = file.hir;
+        var id = root;
+        for _ in 0usize..128usize {
+            let row = h.node(id).unwrap();
+            let .expr(e) = row.element else { return original; }
+            let tag = h.expr_tag(e).unwrap();
+            if (tag matches .block_expr or .return_expr) and row.children.len() == 1u32 {
+                id = h.child(id, 0usize).unwrap();
+                continue;
+            }
+            if is_predicate and kind == TermId.ty_bool {
+                return original while not (tag
+                    matches .call
+                    or .binary
+                    or .unary
+                    or .resolved_param
+                    or .self_value
+                    or .match_expr
+                    or .if_expr
+                    or .inline_control
+                    or .block_expr
+                    or .lit
+                    or .matches_expr
+                    or .projection
+                    or .deref
+                    or .take_view);
+                break;
+            }
+            break while scalar and (tag matches .deref or .call or .if_expr or .block_expr);
+            break while pointer and (tag matches .projection or .deref);
+            if kind == TermId.ty_memory_effect {
+                return original while not (tag
+                    matches .call
+                    or .binary
+                    or .resolved_param
+                    or .match_expr
+                    or .if_expr
+                    or .take_view
+                    or .inline_control
+                    or .block_expr);
+                break;
+            }
+
+            -- A receiver-only method can still denote a compound view.
+            -- Replay it in its own scope so selectors and union arms survive
+            -- a forwarding chain even when no single projection exists.
+            if kind == TermId.ty_memory_view and tag == .call and row.children.len() == 1u32 {
+                let head? = h.child(id, 0usize) else { return original; }
+                let .expr(member)? = h.element(head) else { return original; }
+                break while h.expr_tag(member) == .projection;
+            }
+            return original while not (tag == .take_view
+                or (tag == .call and row.children.len() >= 1u32)
+                or tag == .match_expr
+                or tag == .if_expr
+                or tag == .inline_control
+                or tag == .block_expr
+                or tag == .resolved_param
+                or tag == .self_value);
             break;
         }
-        break while scalar and (tag matches .deref or .call or .if_expr or .block_expr);
-        break while pointer and (tag matches .projection or .deref);
+        return error ElabErr.BudgetExhausted while self.spec_depth.* >= 64u32;
+        let active_key =
+            active_spec_key(call.func, self.unit.*.body.body, call, owned_impl_args.as_slice());
+        return original while spec_is_active(self, active_key);
+        let checkpoint = self.unit.*.body.checkpoint();
+        let before = self.unit.*.body.body.expr_count();
+        let bound = self.spec_call.*;
+        let site = self.site.*;
+        let mark = self.scope_start.*;
+        let slots = self.unit.*.slots.len();
+        let unit = self.unit.*;
+        let prev_owner = unit.owner.*;
+        let prev_frame = unit.body.body.impl_frame.*;
+        let prev_instance = unit.spec_instance.*;
+        var prev_subst = Vec<TypeRef>.new();
+        let bind_impl = impl_frame.is_some();
+        if bind_impl {
+            prev_subst.extend_from_slice(unit.subst.as_slice());
+            unit.owner.* = call.func;
+            unit.body.body.impl_frame.* = impl_frame;
+            unit.spec_instance.* = null;
+            unit.subst.clear();
+            unit.subst.extend_from_slice(owned_impl_args.as_slice());
+        }
+        self.spec_active.push(active_key);
+        let previous = self.input.default_owner.*;
+        self.select_input(file);
+        self.input.default_owner.* = call.func;
+        self.scope_start.* = slots;
+        var active = call;
+        active.binds_impl = bind_impl;
+        active.contract_frame = if bound is caller? do { caller.contract_frame } else { prev_frame }
+        self.spec_call.* = active;
+        self.spec_depth.* += 1u32;
+        let result = if is_predicate and kind == TermId.ty_bool {
+            self.predicate_view(id, 0u32)
+        } else if kind == TermId.ty_memory_effect {
+            self.effect_word(id, 0u32)
+        } else if pointer {
+            self.check(id, output)
+        } else {
+            self.check(id, ty(kind))
+        }
+        self.restore_input(previous);
+        self.spec_depth.* -= 1u32;
+        let _ = self.spec_active.pop();
+        self.spec_call.* = bound;
+        self.scope_start.* = mark;
+        self.unit.*.slots.truncate(slots);
+        self.site.* = site;
+        if bind_impl {
+            let unit = self.unit.*;
+            unit.owner.* = prev_owner;
+            unit.body.body.impl_frame.* = prev_frame;
+            unit.spec_instance.* = prev_instance;
+            unit.subst.clear();
+            unit.subst.extend_from_slice(prev_subst.as_slice());
+        }
         if kind == TermId.ty_memory_effect {
-            return original while not (tag
-                matches .call
-                or .binary
-                or .resolved_param
-                or .match_expr
-                or .if_expr
-                or .take_view
-                or .inline_control
-                or .block_expr);
-            break;
-        }
-
-        -- A receiver-only method can still denote a compound view.
-        -- Replay it in its own scope so selectors and union arms survive
-        -- a forwarding chain even when no single projection exists.
-        if kind == TermId.ty_memory_view and tag == .call and row.children.len() == 1u32 {
-            let head? = h.child(id, 0usize) else { return original; }
-            let .expr(member)? = h.element(head) else { return original; }
-            break while h.expr_tag(member) == .projection;
-        }
-        return original while not (tag == .take_view
-            or (tag == .call and row.children.len() >= 1u32)
-            or tag == .match_expr
-            or tag == .if_expr
-            or tag == .inline_control
-            or tag == .block_expr
-            or tag == .resolved_param
-            or tag == .self_value);
-        break;
-    }
-    return error ElabErr.BudgetExhausted while state.spec_depth.* >= 64u32;
-    let active_key = active_spec_key(call.func, state.unit.*.body.body, call, owned_impl_args.as_slice());
-    return original while spec_is_active(state, active_key);
-    let checkpoint = state.unit.*.body.checkpoint();
-    let before = state.unit.*.body.body.expr_count();
-    let previous = state.input.*;
-    let bound = state.spec_call.*;
-    let site = state.site.*;
-    let mark = state.scope_start.*;
-    let slots = state.unit.*.slots.len();
-    let unit = state.unit.*;
-    let prev_owner = unit.owner.*;
-    let prev_frame = unit.body.body.impl_frame.*;
-    let prev_instance = unit.spec_instance.*;
-    var prev_subst = Vec<TypeRef>.new();
-    let bind_impl = impl_frame.is_some();
-    if bind_impl {
-        prev_subst.extend_from_slice(unit.subst.as_slice());
-        unit.owner.* = call.func;
-        unit.body.body.impl_frame.* = impl_frame;
-        unit.spec_instance.* = null;
-        unit.subst.clear();
-        unit.subst.extend_from_slice(owned_impl_args.as_slice());
-    }
-    state.input.* = file;
-    state.input.default_owner.* = call.func;
-    state.scope_start.* = slots;
-    var active = call;
-    active.binds_impl = bind_impl;
-    active.contract_frame = if bound is caller? do { caller.contract_frame } else { prev_frame }
-    state.spec_call.* = active;
-    state.spec_active.push(active_key);
-    state.spec_depth.* += 1u32;
-    let result = if is_predicate and kind == TermId.ty_bool {
-        infra_contracts.predicate_view(state, id, 0u32)
-    } else if kind == TermId.ty_memory_effect {
-        infra_contracts.effect_word(state, id, 0u32)
-    } else if pointer {
-        state.check(id, output)
-    } else {
-        state.check(id, ty(kind))
-    }
-    state.spec_depth.* -= 1u32;
-    let _ = state.spec_active.pop();
-    state.spec_call.* = bound;
-    state.scope_start.* = mark;
-    state.unit.*.slots.truncate(slots);
-    state.input.* = previous;
-    state.site.* = site;
-    if bind_impl {
-        unit.owner.* = prev_owner;
-        unit.body.body.impl_frame.* = prev_frame;
-        unit.spec_instance.* = prev_instance;
-        unit.subst.clear();
-        unit.subst.extend_from_slice(prev_subst.as_slice());
-    }
-    if kind == TermId.ty_memory_effect {
-        if result is _! do {
-            let ops = state.unit.*.body.body.ops_slice();
-            for i in before..ops.len() {
-                if ops[i].* == RawOp.inline_control {
-                    state.unit.*.body.rollback(checkpoint);
-                    return original;
+            if result is _! do {
+                let ops = self.unit.*.body.body.ops_slice();
+                for i in before..ops.len() {
+                    if ops[i].* == RawOp.inline_control {
+                        self.unit.*.body.rollback(checkpoint);
+                        return original;
+                    }
                 }
             }
         }
+        result
     }
-    result
 }
 
 fn referent(
@@ -3533,7 +3940,19 @@ fn referent(
     let selected_func = resolve_concrete_spec_func(fc, body_ref, base_call, value, bound_to_instance);
     var call = base_call;
     call.func = selected_func;
-    let file? = state.input.*.for_decl(call.func) else {
+    -- A default body describes only the selected implementation.
+    -- Preserve an open witness before either the mounted or local
+    -- empty-view fast path, including projections such as receiver.field.
+    if not bound_to_instance {
+        let site = BodyExprView<.body = body_ref> { id: value }
+        if site is .call_witness(w) do {
+            let witness = body_ref.witness_of(w.witness).ok_or(ElabErr.InvalidCall)!;
+            return value while (witness.kind matches .caller_assumption(_))
+                and not luna_pool
+                    .closed_identity(fc.pool, witness.subject.core, .env = witness.subject.env);
+        }
+    }
+    let source? = state.input.*.for_decl(call.func) else {
         if mounted_empty_view(fc, call.func).is_some() {
             return state.emit(n, RawOp.mem_spec_nullary, pack_sub(1u8, 0u32), ty(TermId.ty_memory_view));
         }
@@ -3546,9 +3965,9 @@ fn referent(
                 }
             }
         }
-        return replay_mounted_body(state, call, call.func, value, bound_to_instance);
+        return state.replay_mounted_body(call, call.func, value, bound_to_instance);
     }
-    let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
+    let owner = source.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
     return value while not owner.modifiers.is_spec;
 
     -- An implementation may replace a default spec. At a generic
@@ -3581,142 +4000,19 @@ fn referent(
         }
     }
     let root? = owner.body else { return value; }
-    if single_expression(file, root) is expression? do {
-        if empty_projection(fc, file, expression).is_some() {
+    if single_expression(source, root) is expression? do {
+        if empty_projection(fc, source, expression).is_some() {
             return state.emit(n, RawOp.mem_spec_nullary, pack_sub(1u8, 0u32), ty(TermId.ty_memory_view));
         }
     }
+    let file? = state.input.*.for_decl(call.func) else { return error ElabErr.InvalidDeclaration; }
     var path = Path { steps: Vec<Step>.new() }
     let slot? = trace(fc, file.ref, owner, root, path.ref) else {
         -- Opaque pointer results are values, not transparent projections.
         return value while fc.pool.tag_of(state.value_type(value).core) == RawTermTag.pointer;
-        return expand_selected(state, file, call, root, value, bound_to_instance);
+        return expand_selected(state, call, root, value, bound_to_instance);
     }
-    var result = projected_argument(state, call, slot, n)!;
-    let output = state.value_type(value);
-    let mark = state.unit.*.body.checkpoint();
-
-    while path.steps.pop() is step? do {
-        let actual = state.value_type(result);
-        step match {
-            .forward(name) => {
-                let next? = forward(state, n, result, name, path.ref)! else {
-                    state.unit.*.body.rollback(mark);
-                    return value while path.fuel == 0u32;
-                    return expand_selected(state, file, call, root, value, bound_to_instance);
-                }
-                result = next;
-            },
-            .field(name, scope, access) => {
-                -- Each forwarding hop retains the scope that spelled the
-                -- projection. Actual arguments still belong to the caller.
-                let inner = state.pointee(actual);
-                let field = state.field(inner.unwrap_or(actual), name, .scope = scope, .access = access)!;
-                let op = if inner.is_some() {
-                    if field.decl.is_some() { RawOp.ptr_field } else { RawOp.ptr_anon_field }
-                } else {
-                    if field.decl.is_some() { RawOp.field } else { RawOp.anon_field }
-                }
-
-                let kind = if inner.is_some() { state.pointer_to(field.t) } else { field.t }
-                result = state.emit(n, op, pack2(result.raw_u32(), field.index.as(u32)), kind);
-            },
-
-            .deref => {
-                let inner = state.pointee(actual).ok_or(ElabErr.InvalidType)!;
-                result = state.emit(n, RawOp.read_ptr, result.raw_u32().as(u64), inner);
-            },
-
-            .text => {
-                return error ElabErr.InvalidType while actual.core != TermId.ty_str;
-                result =
-                    state
-                        .emit(
-                            n,
-                            RawOp.mem_spec_unary,
-                            pack_sub(2u8, result.raw_u32()),
-                            ty(TermId.ty_memory_view),
-                        );
-            },
-
-            .address => {
-                -- Only a final address conversion has the declared result
-                -- type. A later field must be resolved on the intermediate
-                -- pointee in the declaring scope, with its actual binders.
-                let cell = output.core == TermId.ty_memory_view;
-                let terminal = if cell {
-                    path.steps.len() == 1usize and (path.steps.get(0usize) matches .cell?)
-                } else {
-                    path.steps.is_empty()
-                }
-                if not terminal {
-                    state.unit.*.body.rollback(mark);
-                    return expand_selected(state, file, call, root, value, bound_to_instance);
-                }
-                if cell {
-                    let _ = path.steps.pop();
-                } else {
-                    let carrier = state.value_operand(output).ok_or(ElabErr.InvalidType)!;
-                    return error ElabErr.InvalidType while state.pointee(carrier).is_none();
-                }
-
-                result = state.emit(n, RawOp.mem_spec_unary, pack_sub(1u8, result.raw_u32()), output);
-            },
-            .cell => {
-                return error ElabErr.InvalidType while state.pointee(actual).is_none();
-                result =
-                    state
-                        .emit(
-                            n,
-                            RawOp.mem_ref_cell_view,
-                            pack2(result.raw_u32(), u32.MAX),
-                            ty(TermId.ty_memory_view),
-                        );
-            },
-            .value_cell => {
-                let body = state.unit.*.body.body;
-                let expr = BodyExprView<.body = body> { id: result }
-                if body.op_of(result) == RawOp.ptr_field or body.op_of(result) == RawOp.ptr_anon_field {
-                    result =
-                        state
-                            .emit(
-                                n,
-                                RawOp.mem_ref_cell_view,
-                                pack2(result.raw_u32(), u32.MAX),
-                                ty(TermId.ty_memory_view),
-                            );
-                } else if expr is .memory(.unary { op: .read_ptr, value: ptr }) do {
-                    result =
-                        state
-                            .emit(
-                                n,
-                                RawOp.mem_ref_cell_view,
-                                pack2(ptr.raw_u32(), u32.MAX),
-                                ty(TermId.ty_memory_view),
-                            );
-                } else {
-                    result =
-                        state
-                            .emit(
-                                n,
-                                RawOp.mem_spec_unary,
-                                pack_sub(0u8, result.raw_u32()),
-                                ty(TermId.ty_memory_view),
-                            );
-                }
-            },
-        }
-    }
-
-    -- A transparent return has the same implicit AsCell conversion as
-    -- the checked body. Resolve it on the substituted actual exactly once.
-    return result while state.value_operand(state.value_type(result)) == state.value_operand(output);
-    return error ElabErr.TypeMismatch while output.core != TermId.ty_memory_view;
-    return error ElabErr.BudgetExhausted while state.spec_depth.* >= 64u32;
-    state.spec_depth.* += 1u32;
-    let converted = state.coerce(n, result, output);
-    state.spec_depth.* -= 1u32;
-    converted
+    state.replay_projection(n, value, call, root, bound_to_instance, slot, path)
 }
 
 test spec_views_follow_bound_addresses_and_fields {
@@ -4176,6 +4472,25 @@ test forwarded_abstract_cells_keep_the_callers_witness {
     std.panic.assert(body.witness_of(call.witness).unwrap().kind matches .caller_assumption(_));
 }
 
+test projected_abstract_receivers_keep_their_witness_over_empty_defaults {
+    var code = 0u16;
+    let source =
+        "pub const empty_mem = .mem_empty_view'builtin; "
+        "pub spec fn empty_view() -> MemoryView { empty_mem() } "
+        "pub trait Source { spec fn region(*self) -> MemoryView { empty_view() } } "
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "struct Outer where T { inner:T, } "
+        "fn inspect(x:*Outer<T>) where T :- Source, outcomes read(T.as(Source).region(x.inner)) {}";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true).unwrap();
+    let facts = body.contracts.outcomes_exprs;
+    let root = ExprId.new(body.extra_slice()[facts.start_usize()].*).unwrap();
+    let item = BodyExprView<.body = body.ref> { id: root }
+    let .spec_op(.atomic_effect { view: cell?, ... }) = item else { std.panic.panic("missing read"); }
+    let view = BodyExprView<.body = body.ref> { id: cell }
+    let .call_witness(call) = view else { std.panic.panic("missing witness"); }
+    std.panic.assert(body.witness_of(call.witness).unwrap().kind matches .caller_assumption(_));
+}
+
 test cell_spec_views_expand_and_trait_default_outcomes_substitute_trait_params {
     var code = 0u16;
     let cell_source =
@@ -4232,12 +4547,10 @@ test cell_spec_views_expand_and_trait_default_outcomes_substitute_trait_params {
     let iface = infra_tests.find(fc.ref, input, "Eq");
     let impl_decl = fc.ref.impl_index.entry(0usize).unwrap().impl_decl;
     let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
-    var unit = unit_elab.UnitElab.new(eq_method);
-    unit.spec_instance = (iface, impl_decl);
-    let checked = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+    let checked = exprs.elaborate_contract(pt.ref, input, eq_method, .spec_instance = (iface, impl_decl))# {
         emit_diag(d) => std.panic.panic("eq contract failed {} {}", d.code.number, d.message.as_str()),
     }
-    checked! {
+    var unit = checked! {
         err => std.panic.panic("eq contract err {}", err'tag_name),
     }
     if not unit.used_spec_override {
@@ -4275,16 +4588,16 @@ test unoverridden_default_spec_fn_marks_used_spec_override_and_expands {
     let iface = infra_tests.find(fc.ref, input, "Eq");
     let impl_decl = fc.ref.impl_index.entry(0usize).unwrap().impl_decl;
     let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
-    var unit = unit_elab.UnitElab.new(eq_method);
-    unit.spec_instance = (iface, impl_decl);
-    let checked = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+    let checked = exprs.elaborate_contract(pt.ref, input, eq_method, .spec_instance = (iface, impl_decl))# {
         emit_diag(
             d,
         ) => std.panic.panic("default eq contract failed {} {}", d.code.number, d.message.as_str()),
     }
-    checked.unwrap();
+    var unit = checked! {
+        err => std.panic.panic("contract error {}", err'tag_name),
+    }
     std.panic.assert(unit.used_spec_override);
-    std.panic.assert(expr_tests.contains(unit.ref.body.body, RawOp.mem_ref_cell_view));
+    std.panic.assert(expr_tests.contains(unit.ref.body, RawOp.mem_ref_cell_view));
 }
 
 test inline_control_and_block_eq_effect_expands_and_preserves_deferred_inline_loops {
@@ -4335,27 +4648,28 @@ test inline_control_and_block_eq_effect_expands_and_preserves_deferred_inline_lo
     let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
 
     let concrete_impl = fc.ref.impl_index.entry(0usize).unwrap().impl_decl;
-    var concrete_unit = unit_elab.UnitElab.new(eq_method);
-    concrete_unit.spec_instance = (iface, concrete_impl);
-    let concrete = exprs.elaborate_contract(pt.ref, input, concrete_unit.ref)# {
+    let concrete = exprs
+        .elaborate_contract(pt.ref, input, eq_method, .spec_instance = (iface, concrete_impl))# {
         emit_diag(
             d,
         ) => std.panic.panic("concrete eq contract failed {} {}", d.code.number, d.message.as_str()),
     }
-    concrete.unwrap();
+    var concrete_unit = concrete! {
+        err => std.panic.panic("contract error {}", err'tag_name),
+    }
     std.panic.assert(concrete_unit.used_spec_override);
-    std.panic.assert(expr_tests.contains(concrete_unit.ref.body.body, RawOp.mem_ref_cell_view));
-    std.panic.assert(not expr_tests.contains(concrete_unit.ref.body.body, RawOp.inline_control));
+    std.panic.assert(expr_tests.contains(concrete_unit.ref.body, RawOp.mem_ref_cell_view));
+    std.panic.assert(not expr_tests.contains(concrete_unit.ref.body, RawOp.inline_control));
 
     let open_impl = fc.ref.impl_index.entry(1usize).unwrap().impl_decl;
-    var open_unit = unit_elab.UnitElab.new(eq_method);
-    open_unit.spec_instance = (iface, open_impl);
-    let open = exprs.elaborate_contract(pt.ref, input, open_unit.ref)# {
+    let open = exprs.elaborate_contract(pt.ref, input, eq_method, .spec_instance = (iface, open_impl))# {
         emit_diag(d) => std.panic.panic("open eq contract failed {} {}", d.code.number, d.message.as_str()),
     }
-    open.unwrap();
+    var open_unit = open! {
+        err => std.panic.panic("contract error {}", err'tag_name),
+    }
     std.panic.assert(open_unit.used_spec_override);
-    std.panic.assert(not expr_tests.contains(open_unit.ref.body.body, RawOp.inline_control));
+    std.panic.assert(not expr_tests.contains(open_unit.ref.body, RawOp.inline_control));
 }
 
 test expanded_spec_eq_effect_resolves_const_type_locals_and_rolls_back_open_inline_for {
@@ -4423,27 +4737,29 @@ test expanded_spec_eq_effect_resolves_const_type_locals_and_rolls_back_open_inli
     -- Flag's eq_effect expands its taken enum branch while observe_type checks
     -- the untaken branch containing `const Elem: Type = Pick(i); Elem.as(Eq)...`.
     let flag_impl = fc.ref.impl_index.entry(1usize).unwrap().impl_decl;
-    var flag_unit = unit_elab.UnitElab.new(eq_method);
-    flag_unit.spec_instance = (iface, flag_impl);
-    let flag_res = exprs.elaborate_contract(pt.ref, input, flag_unit.ref)# {
+    let flag_res = exprs
+        .elaborate_contract(pt.ref, input, eq_method, .spec_instance = (iface, flag_impl))# {
         emit_diag(d) => std.panic.panic("flag eq contract failed {} {}", d.code.number, d.message.as_str()),
     }
-    flag_res.unwrap();
+    var flag_unit = flag_res! {
+        err => std.panic.panic("contract error {}", err'tag_name),
+    }
     std.panic.assert(flag_unit.used_spec_override);
-    std.panic.assert(expr_tests.contains(flag_unit.ref.body.body, RawOp.mem_ref_cell_view));
-    std.panic.assert(not expr_tests.contains(flag_unit.ref.body.body, RawOp.inline_control));
+    std.panic.assert(expr_tests.contains(flag_unit.ref.body, RawOp.mem_ref_cell_view));
+    std.panic.assert(not expr_tests.contains(flag_unit.ref.body, RawOp.inline_control));
 
     -- Open<N>'s eq_effect checks `const Elem: Type = Pick(i); Elem.as(Eq)...`
     -- inside a deferred `inline for` and rolls back to the opaque witness call.
     let open_impl = fc.ref.impl_index.entry(2usize).unwrap().impl_decl;
-    var open_unit = unit_elab.UnitElab.new(eq_method);
-    open_unit.spec_instance = (iface, open_impl);
-    let open_res = exprs.elaborate_contract(pt.ref, input, open_unit.ref)# {
+    let open_res = exprs
+        .elaborate_contract(pt.ref, input, eq_method, .spec_instance = (iface, open_impl))# {
         emit_diag(d) => std.panic.panic("open eq contract failed {} {}", d.code.number, d.message.as_str()),
     }
-    open_res.unwrap();
+    var open_unit = open_res! {
+        err => std.panic.panic("contract error {}", err'tag_name),
+    }
     std.panic.assert(open_unit.used_spec_override);
-    std.panic.assert(not expr_tests.contains(open_unit.ref.body.body, RawOp.inline_control));
+    std.panic.assert(not expr_tests.contains(open_unit.ref.body, RawOp.inline_control));
 }
 
 test expanded_spec_clears_spec_call_for_default_comptime_arguments {
@@ -4518,9 +4834,8 @@ test expanded_spec_clears_spec_call_for_default_comptime_arguments {
     for idx in 0usize..fc.ref.impl_index.len() {
         let entry = fc.ref.impl_index.entry(idx).unwrap();
         continue while entry.inherent or entry.trait_decl != iface or entry.subject == TermId.ty_u32;
-        var unit = unit_elab.UnitElab.new(eq_method);
-        unit.spec_instance = (iface, entry.impl_decl);
-        let res = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+        let res = exprs
+            .elaborate_contract(pt.ref, input, eq_method, .spec_instance = (iface, entry.impl_decl))# {
             emit_diag(
                 d,
             ) =>
@@ -4528,10 +4843,12 @@ test expanded_spec_clears_spec_call_for_default_comptime_arguments {
                     .panic
                     .panic("expanded spec default arg failed {} {}", d.code.number, d.message.as_str()),
         }
-        res.unwrap();
+        let unit = res! {
+            err => std.panic.panic("contract error {}", err'tag_name),
+        }
         std.panic.assert(unit.used_spec_override);
-        std.panic.assert(expr_tests.contains(unit.ref.body.body, RawOp.mem_ref_cell_view));
-        std.panic.assert(not expr_tests.contains(unit.ref.body.body, RawOp.inline_control));
+        std.panic.assert(expr_tests.contains(unit.ref.body, RawOp.mem_ref_cell_view));
+        std.panic.assert(not expr_tests.contains(unit.ref.body, RawOp.inline_control));
         checked += 1usize;
     }
     std.panic.assert_eq(checked, 2usize);
@@ -4590,21 +4907,22 @@ test expanded_block_eq_effect_lowers_nested_protocol_calls_without_call_simple {
     for idx in 0usize..fc.ref.impl_index.len() {
         let entry = fc.ref.impl_index.entry(idx).unwrap();
         continue while entry.inherent or entry.trait_decl != iface or entry.subject == TermId.ty_u32;
-        var unit = unit_elab.UnitElab.new(eq_method);
-        unit.spec_instance = (iface, entry.impl_decl);
-        let res = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+        let res = exprs
+            .elaborate_contract(pt.ref, input, eq_method, .spec_instance = (iface, entry.impl_decl))# {
             emit_diag(
                 d,
             ) =>
                 std.panic.panic("expanded block eq_effect failed {} {}", d.code.number, d.message.as_str()),
         }
-        res.unwrap();
+        let unit = res! {
+            err => std.panic.panic("contract error {}", err'tag_name),
+        }
         std.panic.assert(unit.used_spec_override);
-        std.panic.assert(expr_tests.contains(unit.ref.body.body, RawOp.mem_effect_atomic));
-        std.panic.assert(expr_tests.contains(unit.ref.body.body, RawOp.mem_effect_join));
-        std.panic.assert(not expr_tests.contains(unit.ref.body.body, RawOp.call_simple));
+        std.panic.assert(expr_tests.contains(unit.ref.body, RawOp.mem_effect_atomic));
+        std.panic.assert(expr_tests.contains(unit.ref.body, RawOp.mem_effect_join));
+        std.panic.assert(not expr_tests.contains(unit.ref.body, RawOp.call_simple));
         var atomic_count = 0usize;
-        let ops = unit.ref.body.body.ops_slice();
+        let ops = unit.ref.body.ops_slice();
         for k in 0usize..ops.len() {
             if ops[k].* == RawOp.mem_effect_atomic {
                 atomic_count += 1usize;
@@ -4687,9 +5005,8 @@ test nested_parameterized_impl_eq_effect_binds_witness_impl_subst {
     for idx in 0usize..fc.ref.impl_index.len() {
         let entry = fc.ref.impl_index.entry(idx).unwrap();
         continue while entry.inherent or entry.trait_decl != iface or entry.subject == TermId.ty_u8;
-        var unit = unit_elab.UnitElab.new(eq_method);
-        unit.spec_instance = (iface, entry.impl_decl);
-        let res = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+        let res = exprs
+            .elaborate_contract(pt.ref, input, eq_method, .spec_instance = (iface, entry.impl_decl))# {
             emit_diag(
                 d,
             ) =>
@@ -4701,9 +5018,11 @@ test nested_parameterized_impl_eq_effect_binds_witness_impl_subst {
                         d.message.as_str(),
                     ),
         }
-        res.unwrap();
+        let unit = res! {
+            err => std.panic.panic("contract error {}", err'tag_name),
+        }
         std.panic.assert(unit.used_spec_override);
-        let body = unit.ref.body.body;
+        let body = unit.ref.body;
         var work = Vec<ExprId>.new();
         let roots = body.contracts.outcomes_exprs;
         let extra = body.extra_slice();
@@ -5253,11 +5572,11 @@ test replayed_spec_method_resolves_trait_subject_in_callers_frame {
         "spec fn observe(*self, value:*G) -> MemoryEffect where G :- Source "
         "{ read(G.as(Source).region(value)) } "
         "fn run(*self, arg:*B) where B :- Source, outcomes self.observe(arg) {} }";
-    let body = expr_tests.program(source, code.ref, .builtin_protocols = true, .nested_owner = true).unwrap();
+    let body =
+        expr_tests.program(source, code.ref, .builtin_protocols = true, .nested_owner = true).unwrap();
     std.panic.assert_eq(code, 0u16);
     std.panic.assert(not body.contracts.outcomes_exprs.is_empty());
 }
-
 
 test replayed_spec_method_uses_impl_quote_in_generic_caller {
     var code = 0u16;
@@ -5269,7 +5588,8 @@ test replayed_spec_method_uses_impl_quote_in_generic_caller {
         "spec fn observe(*self, cell:MemoryView) -> MemoryEffect "
         "{ read(A.as(Source).region(a), cell) } "
         "fn run(*self, arg:*B) where B :- Source, outcomes self.observe(arg'cell) {} }";
-    let body = expr_tests.program(source, code.ref, .builtin_protocols = true, .nested_owner = true).unwrap();
+    let body =
+        expr_tests.program(source, code.ref, .builtin_protocols = true, .nested_owner = true).unwrap();
     std.panic.assert_eq(code, 0u16);
     std.panic.assert(not body.contracts.outcomes_exprs.is_empty());
 
@@ -5298,14 +5618,13 @@ test replayed_spec_method_uses_impl_quote_in_generic_caller {
             caller = id;
         }
     }
-    var unit = unit_elab.UnitElab.new(caller.unwrap());
-    let checked = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+    let checked = exprs.elaborate_contract(pt.ref, input, caller.unwrap())# {
         emit_diag(d) => std.panic.panic("contract {}", d.code.number),
     }
-    checked! {
+    var unit = checked! {
         err => std.panic.panic("contract failed {}", err'tag_name),
     }
-    let contract = unit.ref.body.body;
+    let contract = unit.ref.body;
     var found = false;
     for i in 0usize..contract.expr_count() {
         let expr = ExprId.new(i.as(u32)).unwrap();
@@ -5319,4 +5638,22 @@ test replayed_spec_method_uses_impl_quote_in_generic_caller {
         found = true;
     }
     std.panic.assert(found);
+}
+
+test value_receiver_projects_nested_storage_only_through_inline_fields {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+    let formal = pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let receiver = pool.try_bound(0u32, 2u32, 2u32).unwrap();
+    let load = pool.intern(RawTermTag.runtime_field, 0u32, [receiver.raw_u32(), u32.MAX].as_slice());
+    let first = infra_scopes.projected_field(pool, formal, 0u32, false);
+    let path = infra_scopes.projected_field(pool, first, 0u32, false);
+    let inner = pool.intern(RawTermTag.record, 0u32, [1u32, 0u32, TermId.ty_u8.raw_u32()].as_slice());
+    let pointer = pool.alloc_term(RawTermTag.pointer, inner.raw_u32());
+    let a = infra_scopes.projected_field(pool, load, 0u32, false);
+    for field in [inner, pointer] {
+        let root = pool.intern(RawTermTag.record, 0u32, [1u32, 0u32, field.raw_u32()].as_slice());
+        let mapped = on_receiver(fc.ref, path, load, 0u32, .value_receiver = root).unwrap();
+        std.panic.assert_eq(mapped, infra_scopes.projected_field(pool, a, 0u32, field == pointer));
+    }
 }

@@ -280,22 +280,20 @@ fn find(sections: Sections, address: u64) -> ?Site {
 }
 
 test dwarf_kit_lines_respect_end_sequence {
-    let rows =
-        [
-            Line { address: 4096u64, number: 211u32, column: 3u32 },
-            Line { address: 4352u64, number: 2u32, column: 2u32 },
-        ];
+    let rows = [
+        Line { address: 4096u64, number: 211u32, column: 3u32 },
+        Line { address: 4352u64, number: 2u32, column: 2u32 },
+    ];
     let ty = dwarf_kit.BaseType { name: "i32", encoding: .signed, bytes: 4u8 }
-    let routines =
-        [
-            dwarf_kit.Routine {
-                name: "sum",
-                start: 4096u64,
-                end: 4380u64,
-                result: ty,
-                rows: rows.as_slice(),
-            },
-        ];
+    let routines = [
+        dwarf_kit.Routine {
+            name: "sum",
+            start: 4096u64,
+            end: 4380u64,
+            result: ty,
+            rows: rows.as_slice(),
+        },
+    ];
     let unit = dwarf_kit.DebugUnit { source: "sum.fl", routines: routines.as_slice() }
     let buf = Array<u8, 256>.from_repeat(0u8);
     let n = unit.write_lines(buf.as_slice())! {

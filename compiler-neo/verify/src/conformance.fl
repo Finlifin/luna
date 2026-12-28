@@ -172,6 +172,36 @@ fn receiver_input(fc: *Fcu, member: DeclId) -> !VerifyErr bool {
     parent.value_receiver
 }
 
+-- Only a method whose complete effect is a single selected trait
+-- projection can justify a delegated implementation call. Independent
+-- effects on the same signature must still be checked concretely.
+fn delegated_member(
+    fc: *Fcu,
+    body: *luna_body_ir.BodyIr,
+    site: calls.Call,
+    concrete: DeclId,
+) -> !VerifyErr ?Fact {
+    let slot? = site.witness else { return null; }
+    let record? = body.witness_of(slot) else { return null; }
+    let owner = record.kind match {
+        .frozen_impl(d) or .mounted_named_impl(d) => d,
+        _ => return null,
+    }
+    let selected? = member_for(fc, owner, record.trait_decl, concrete)! else { return null; }
+    return null while site.callee != selected and site.callee != concrete;
+    let contract = fc.contract_words(selected)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    let words? = contract else { return null; }
+    return null while words.len() != Fact.WIDTH;
+    let f = Fact.decode(words.as_slice(), 0usize).ok_or(VerifyErr.CfgMalformed)!;
+    return null while f.action != .trait_effect
+        or f.place.root != .param
+        or f.target.root != .global
+        or f.place.ordinal.as(usize) >= site.count();
+    f
+}
+
 fn has_trait_effect_contract(fc: *Fcu, required: DeclId) -> !VerifyErr bool {
     let contract = fc.contract_words(required)! {
         _ => return error VerifyErr.CfgMalformed,
@@ -258,15 +288,17 @@ fn check_method(
                         let eff_body = owned.ref;
                         if eff_body.root.* is eff_root? do {
                             var collected = Vec<Fact>.new();
-                            let ok = contracts.collect(
-                                fc.pool,
-                                eff_body,
-                                eff_root,
-                                collected.ref,
-                                0u32,
-                                false,
-                                .fc = fc,
-                            );
+                            let ok =
+                                contracts
+                                    .collect(
+                                        fc.pool,
+                                        eff_body,
+                                        eff_root,
+                                        collected.ref,
+                                        0u32,
+                                        false,
+                                        .fc = fc,
+                                    );
                             if ok is _! do {
                                 for j in 0usize..collected.len() {
                                     let ef = collected.get(j).unwrap();
@@ -288,7 +320,14 @@ fn check_method(
         }
     }
     resources.requirement.* = required;
-    check_bounds(resources, contract.ref, root, .explicit_return = explicit_return, .fc = fc, .body = body)!;
+    check_bounds(
+        resources,
+        contract.ref,
+        root,
+        .explicit_return = explicit_return,
+        .fc = fc,
+        .body = body,
+    )!;
     let value_receiver = receiver_input(fc, required)!;
     if interface_pure or value_receiver {
         let sig = signatures.Signature.read(fc, member)!;
@@ -380,12 +419,24 @@ fn check_bounds(
             -- by its trait, or step through a raw storage handle when
             -- using automatic element transport.
             if explicit_return or body.is_some() {
-                continue while graphs.indirect_return_allowed(
-                    required, explicit_return, access.place, root, fc, body,
-                )!
-                    or graphs.struct_fields_return_allowed(
-                        required, explicit_return, access.place, root, fc, body,
-                    )!;
+                continue while graphs
+                    .indirect_return_allowed(
+                        required,
+                        explicit_return,
+                        access.place,
+                        root,
+                        fc,
+                        body,
+                    )!
+                    or graphs
+                        .struct_fields_return_allowed(
+                            required,
+                            explicit_return,
+                            access.place,
+                            root,
+                            fc,
+                            body,
+                        )!;
             }
         } else {
             -- The signature default permits a read or mutation of the
@@ -403,7 +454,9 @@ fn check_bounds(
                     fact: access,
                     declaration: resources.requirement.*,
                 },
-            ) while not access.permits_bound(required);
+            ) while not access.permits_bound(required)
+            and not resources
+                    .permitted_delegation(resources.sites.get(i).unwrap_or(root), access, required);
     }
 }
 
@@ -476,7 +529,9 @@ test trait_indirect_result_covers_only_projected_views_of_the_declared_input {
     for p in [view, field, other.project(1u32, id).unwrap().pointee(id).unwrap()] {
         var resources = ResourceGraph {}
         resources.record(Fact { action: .returned, place: p }, id).unwrap();
-        std.panic.assert(check_bounds(resources.ref, allowed.ref, id) matches error VerifyErr.TraitContract(_));
+        std
+            .panic
+            .assert(check_bounds(resources.ref, allowed.ref, id) matches error VerifyErr.TraitContract(_));
         let checked = check_bounds(resources.ref, allowed.ref, id, .explicit_return = true);
         if p == view {
             checked.unwrap();
@@ -484,4 +539,43 @@ test trait_indirect_result_covers_only_projected_views_of_the_declared_input {
             std.panic.assert(checked matches error VerifyErr.TraitContract(_));
         }
     }
+}
+
+test delegated_effect_is_specific_to_projection_receiver_and_call {
+    let site = ExprId.new(1u32).unwrap();
+    let direct = ExprId.new(2u32).unwrap();
+    let owner = Place { root: .param, ordinal: 0u32 }
+    let value = owner.project(1u32, site).unwrap().project(0u32, site).unwrap();
+    let unrelated = owner.project(2u32, site).unwrap();
+    let member = Place { root: .global, ordinal: 11u32 }
+    let other = Place { root: .global, ordinal: 12u32 }
+    let system_call = Fact { action: .system_event, place: Place.EXTERNAL }
+    let write = Fact { action: .write, place: value }
+    var bound = Draft.seed();
+    bound.facts.push(Fact { action: .trait_effect, place: value, target: member });
+    var g = ResourceGraph {}
+    var origins = Vec<Place>.new();
+    origins.push(value);
+    g.remember_delegation(site, member, origins.ref).unwrap();
+    g.record(write, site).unwrap();
+    g.record(system_call, site).unwrap();
+    check_bounds(g.ref, bound.ref, site).unwrap();
+    std.panic.assert(g.facts.as_slice().contains(write.ref));
+    std.panic.assert(g.facts.as_slice().contains(system_call.ref));
+
+    -- A concrete occurrence of the same effect must not disappear
+    -- behind a previously visited delegated call in the fact index.
+    g.record(system_call, direct).unwrap();
+    std.panic.assert(check_bounds(g.ref, bound.ref, site) matches error VerifyErr.TraitContract(_));
+
+    var wrong = ResourceGraph {}
+    wrong.remember_delegation(site, other, origins.ref).unwrap();
+    wrong.record(system_call, site).unwrap();
+    std.panic.assert(check_bounds(wrong.ref, bound.ref, site) matches error VerifyErr.TraitContract(_));
+
+    var mixed = ResourceGraph {}
+    origins.push(unrelated);
+    mixed.remember_delegation(site, member, origins.ref).unwrap();
+    mixed.record(system_call, site).unwrap();
+    std.panic.assert(check_bounds(mixed.ref, bound.ref, site) matches error VerifyErr.TraitContract(_));
 }

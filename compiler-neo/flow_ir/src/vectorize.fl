@@ -603,7 +603,10 @@ where
             if graph.packet_val_in(pkt, vi) is fv? do {
                 if fv.raw_u32() == target {
                     return false while not slice_contains_nid(mask_nodes, nid)
-                        and (vi != 0usize or (not is_cmov and not is_pure_select_gamma and not bitmask.is_shift(reductions, nid)));
+                        and (vi != 0usize
+                            or (not is_cmov
+                                and not is_pure_select_gamma
+                                and not bitmask.is_shift(reductions, nid)));
                     mask_uses += 1u32;
                 }
             }
@@ -695,7 +698,16 @@ where
     return null while fbits != expected_bits;
     let cc = FlowCmpKind.from_code(graph.packet_aux(cmp_pkt, 0usize)?)?;
     return null while not (cc
-        matches .slt or .ult or .sle or .ule or .sgt or .ugt or .sge or .uge or .eq or .ne);
+        matches .slt
+        or .ult
+        or .sle
+        or .ule
+        or .sgt
+        or .ugt
+        or .sge
+        or .uge
+        or .eq
+        or .ne);
     let lhs = graph.packet_val_in(cmp_pkt, 0usize)?;
     let rhs = graph.packet_val_in(cmp_pkt, 1usize)?;
     (cc, lhs, rhs, cmp_nid)
@@ -1850,12 +1862,11 @@ where
             if FlowNodeId.from_index(scalar_val.slot_index()) is cnid? do {
                 if graph.region_of(cnid) is crid? do {
                     let in_orig =
-                        crid == orig_body_rid
-                            or (if graph.region_row(crid) is crow? do {
-                                crow.parent == orig_body_rid
-                            } else {
-                                false
-                            });
+                        crid == orig_body_rid or (if graph.region_row(crid) is crow? do {
+                            crow.parent == orig_body_rid
+                        } else {
+                            false
+                        });
                     if in_orig {
                         let cty = graph.result_ty_of(cnid).unwrap_or(vec_ty);
                         src_scalar = try_emit_const_int(graph, preheader_rid, cty, imm, preheader_nodes)!;
@@ -1868,12 +1879,11 @@ where
             if FlowNodeId.from_index(scalar_val.slot_index()) is cnid? do {
                 if graph.region_of(cnid) is crid? do {
                     let in_orig =
-                        crid == orig_body_rid
-                            or (if graph.region_row(crid) is crow? do {
-                                crow.parent == orig_body_rid
-                            } else {
-                                false
-                            });
+                        crid == orig_body_rid or (if graph.region_row(crid) is crow? do {
+                            crow.parent == orig_body_rid
+                        } else {
+                            false
+                        });
                     if in_orig {
                         src_scalar =
                             try_emit_const_float(graph, preheader_rid, fty, fbits, preheader_nodes)!;
@@ -1977,7 +1987,10 @@ where
         let mut_ptr? = graph.packet_val_in(pkt, 0usize) else { continue; }
         if not mut_ptr.is_region_arg() {
             if FlowNodeId.from_index(mut_ptr.slot_index()) is pn? do {
-                if slice_contains_nid(body_nodes.as_slice(), pn) and not slice_contains_nid(cand.as_slice(), pn) {
+                if
+                    slice_contains_nid(body_nodes.as_slice(), pn)
+                        and not slice_contains_nid(cand.as_slice(), pn)
+                {
                     cand.try_push(pn)!;
                 }
 
@@ -2454,12 +2467,24 @@ where
     while end > 0usize {
         end -= 1usize;
         let id = mask_nodes[end].*;
-        if not only_mask_uses(graph, body_nodes.as_slice(), body_row, id, reductions.as_slice(), mask_nodes.as_slice()) {
+        if
+            not only_mask_uses(
+                graph,
+                body_nodes.as_slice(),
+                body_row,
+                id,
+                reductions.as_slice(),
+                mask_nodes.as_slice(),
+            )
+        {
             let _ = mask_nodes.remove(end);
         }
     }
     for r in reductions.as_slice() {
-        if r.*.kind == .bitmask and not predicate_masks.is_mask(graph, info, r.*.lane_val, mask_nodes.as_slice()) {
+        if
+            r.*.kind == .bitmask
+                and not predicate_masks.is_mask(graph, info, r.*.lane_val, mask_nodes.as_slice())
+        {
             report.skipped_unsupported_op.* += 1u32;
             return false;
         }
@@ -2734,7 +2759,16 @@ where
                 }
             },
             .scalar_cmp => {
-                if not only_mask_uses(graph, body_nodes.as_slice(), body_row, nid, reductions.as_slice(), mask_nodes.as_slice()) {
+                if
+                    not only_mask_uses(
+                        graph,
+                        body_nodes.as_slice(),
+                        body_row,
+                        nid,
+                        reductions.as_slice(),
+                        mask_nodes.as_slice(),
+                    )
+                {
                     report.skipped_unsupported_op.* += 1u32;
                     return false;
                 }
@@ -3196,7 +3230,17 @@ where
         if slice_contains_nid(mask_nodes.as_slice(), nid) {
             let result =
                 predicate_masks
-                    .emit(graph, vec_body_rid, vec_ty, lane_bits, lanes, pkt, vec_keys.as_slice(), vec_vals.as_slice(), vec_body_nodes.ref)!;
+                    .emit(
+                        graph,
+                        vec_body_rid,
+                        vec_ty,
+                        lane_bits,
+                        lanes,
+                        pkt,
+                        vec_keys.as_slice(),
+                        vec_vals.as_slice(),
+                        vec_body_nodes.ref,
+                    )!;
             vec_keys.try_push(old_out.raw_u32())!;
             vec_vals.try_push(result)!;
             continue;
@@ -4258,8 +4302,10 @@ where
     quote alloc: lift *A,
     outcomes graph.mutate_outcomes(alloc),
 {
-    deliver_domain_alloc<
-        alloc>(FlowErr, try_vectorize_loop(graph, theta_nid, width_bytes, .config = config))
+    deliver_domain_alloc<alloc>(
+        FlowErr,
+        try_vectorize_loop(graph, theta_nid, width_bytes, .config = config),
+    )
 }
 
 -- 整图扫描：对所有符合 HO-DOSL `separated` 条件的单步计数 `theta_loop` 执行自动向量化

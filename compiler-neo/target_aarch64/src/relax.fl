@@ -17,32 +17,36 @@ use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
 pure fn patch_imm26(word: u32, delta_bytes: i64) -> !Aarch64EncodeErr u32 {
-    return error Aarch64EncodeErr.BranchDisplacementOutOfRange
-        while not FixupKind.imm26.fits_byte_delta(delta_bytes);
+    return error Aarch64EncodeErr.BranchDisplacementOutOfRange while not FixupKind
+        .imm26
+        .fits_byte_delta(delta_bytes);
     let imm26 = (delta_bytes / 4i64)'bitvec[0..26].as(u32);
     let cleared = builtin.math.bit_and(word, 0xFC00_0000u32);
     builtin.math.bit_or(cleared, imm26)
 }
 
 pure fn patch_imm19(word: u32, delta_bytes: i64) -> !Aarch64EncodeErr u32 {
-    return error Aarch64EncodeErr.BranchDisplacementOutOfRange
-        while not FixupKind.imm19.fits_byte_delta(delta_bytes);
+    return error Aarch64EncodeErr.BranchDisplacementOutOfRange while not FixupKind
+        .imm19
+        .fits_byte_delta(delta_bytes);
     let imm19 = (delta_bytes / 4i64)'bitvec[0..19].as(u32);
     let cleared = builtin.math.bit_and(word, 0xFF00_001Fu32);
     builtin.math.bit_or(cleared, imm19.wrapping_shl(5u32))
 }
 
 pure fn patch_imm14(word: u32, delta_bytes: i64) -> !Aarch64EncodeErr u32 {
-    return error Aarch64EncodeErr.BranchDisplacementOutOfRange
-        while not FixupKind.imm14.fits_byte_delta(delta_bytes);
+    return error Aarch64EncodeErr.BranchDisplacementOutOfRange while not FixupKind
+        .imm14
+        .fits_byte_delta(delta_bytes);
     let imm14 = (delta_bytes / 4i64)'bitvec[0..14].as(u32);
     let cleared = builtin.math.bit_and(word, 0xFFF8_001Fu32);
     builtin.math.bit_or(cleared, imm14.wrapping_shl(5u32))
 }
 
 pure fn patch_adr21(word: u32, delta_bytes: i64) -> !Aarch64EncodeErr u32 {
-    return error Aarch64EncodeErr.BranchDisplacementOutOfRange
-        while not FixupKind.adr21.fits_byte_delta(delta_bytes);
+    return error Aarch64EncodeErr.BranchDisplacementOutOfRange while not FixupKind
+        .adr21
+        .fits_byte_delta(delta_bytes);
     let bv = delta_bytes'bitvec[0..21];
     let immlo = bv[0..2].as(u32);
     let immhi = bv[2..21].as(u32);
@@ -70,7 +74,7 @@ where
 {
     pub fn try_relax_and_resolve_fixups(*self) -> ![AllocErr, Aarch64EncodeErr] void
     where
-        outcomes self.emit_fixup_outcomes(alloc),
+        outcomes self.emit_fixup_outcomes(alloc) and kill(self.bytes.live_view()),
     {
         let fixup_count = self.fixups.fixup_count();
         return while fixup_count == 0usize;
@@ -112,8 +116,12 @@ where
                 for j in 0usize..sites.len() {
                     continue while not widened.get(j).unwrap();
                     let woff = sites[j].*.inst_off;
-                    if woff < src_off { src_shift += 4u32; }
-                    if woff < tgt_off { tgt_shift += 4u32; }
+                    if woff < src_off {
+                        src_shift += 4u32;
+                    }
+                    if woff < tgt_off {
+                        tgt_shift += 4u32;
+                    }
                 }
                 let delta = (tgt_off + tgt_shift).as(i64) - (src_off + src_shift).as(i64);
                 if not fx.kind.fits_byte_delta(delta) {
@@ -131,7 +139,9 @@ where
             orig.try_extend_from_slice(self.bytes.as_slice())!;
             var extra_bytes = 0usize;
             for i in 0usize..fixup_count {
-                if widened.get(i).unwrap() { extra_bytes += 4usize; }
+                if widened.get(i).unwrap() {
+                    extra_bytes += 4usize;
+                }
             }
 
             -- Collect widened fixup offsets sorted ascending (fixups are emitted monotonically,
@@ -192,7 +202,9 @@ where
                 if labels[i].*.bound_offset is bo? do {
                     var shift = 0u32;
                     for k in 0usize..w_offs.len() {
-                        if w_offs.get(k).unwrap() < bo.raw_u32() { shift += 4u32; }
+                        if w_offs.get(k).unwrap() < bo.raw_u32() {
+                            shift += 4u32;
+                        }
                     }
                     let new_off? = CodeOffset.new(bo.raw_u32() + shift) else {
                         return error Aarch64EncodeErr.CodeBufferOverflow;
@@ -205,7 +217,9 @@ where
                 let old_off = sites[i].*.inst_off;
                 var shift = 0u32;
                 for k in 0usize..w_offs.len() {
-                    if w_offs.get(k).unwrap() < old_off { shift += 4u32; }
+                    if w_offs.get(k).unwrap() < old_off {
+                        shift += 4u32;
+                    }
                 }
                 if widened.get(i).unwrap() {
                     -- Now points at the second instruction (`B imm26`) at `old_off + shift + 4`.
@@ -221,7 +235,9 @@ where
                 let old_off = relocs[i].*.offset;
                 var shift = 0u32;
                 for k in 0usize..w_offs.len() {
-                    if w_offs.get(k).unwrap() < old_off { shift += 4u32; }
+                    if w_offs.get(k).unwrap() < old_off {
+                        shift += 4u32;
+                    }
                 }
                 relocs[i].offset.* = old_off + shift;
             }

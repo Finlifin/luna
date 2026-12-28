@@ -212,8 +212,12 @@ fn transport_slot(pool: *SemanticPool, layout: *FastHasher128, value: TypeRef) -
     if pool.is_thin_pointer(t) {
         return false while not luna_pool.all_closed(pool, [t].as_slice());
         let child? = TermId.from_raw(pool.data_of(t)) else { return false; }
-        return false while pool.tag_of(child) matches .associated_type or .associated_type_call
-            or .field_type or .variant_field_type or .comptime_call;
+        return false while pool.tag_of(child)
+            matches .associated_type
+            or .associated_type_call
+            or .field_type
+            or .variant_field_type
+            or .comptime_call;
         layout.write_str("address");
         return true;
     }
@@ -232,11 +236,15 @@ fn transport_layout(
 ) -> ?Digest128 {
     let pool = fc.pool;
     let flags = body.flags.*;
-    return null while not body.witnesses_slice().is_empty() or flags.has_inline_control
-        or flags.has_residual_comptime or flags.has_async_effect or flags.has_capturing_effect;
+    return null while not body.witnesses_slice().is_empty()
+        or flags.has_inline_control
+        or flags.has_residual_comptime
+        or flags.has_async_effect
+        or flags.has_capturing_effect;
     var pointer = false;
     for i in 0usize..args.len() {
-        return null while args[i].*.has_runtime_env() or not luna_pool.all_closed(pool, [args[i].core.*].as_slice());
+        return null while args[i].*.has_runtime_env()
+            or not luna_pool.all_closed(pool, [args[i].core.*].as_slice());
         pointer = pointer or pool.is_thin_pointer(args[i].core.*);
     }
     var layout = FastHasher128.new();
@@ -251,7 +259,9 @@ fn transport_layout(
     -- The declared result can differ from the type of a diverging root.
     -- Inspect its formal core separately, without introducing a binder
     -- by substituting the complete function as a nested signature.
-    let declared = fc.signature(body.owner.*)! { _ => return null, }
+    let declared = fc.signature(body.owner.*)! {
+        _ => return null,
+    }
     layout.write_u32(declared.is_some().select(1u32, 0u32));
     if declared is signature? do {
         let function = pool.function_core(signature.term())?;
@@ -278,8 +288,13 @@ fn transport_layout(
             .local_write(.bind { local: _, value: _ } or .assign { local: _, value: _ }) => {},
             .control_flow(.select_arm { scrutinee: _, plan: _, arms: _ }) => return null,
             .control_flow(_) => {},
-            .constant(.boolean(_) or .character(_) or .signed(_) or .unsigned(_)
-                or .float_bits { op: _, bits: _ }) => {},
+            .constant(
+                .boolean(_)
+                    or .character(_)
+                    or .signed(_)
+                    or .unsigned(_)
+                    or .float_bits { op: _, bits: _ },
+            ) => {},
             _ => return null,
         }
         let concrete = body.instance_type(pool, body.ty_of(id)?, args)?;
@@ -611,10 +626,18 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         .carriers: ?Slice<TypeRef> = null,
         .origins: ?*Vec<RuntimeAtom> = null,
     ) -> !MonoErr Instance {
-        let instance = self.intern_instance(
-            body, inputs, env, .caller = caller, .parent = parent, .receiver = receiver,
-            .carriers = carriers, .origins = origins,
-        )!;
+        let instance =
+            self
+                .intern_instance(
+                    body,
+                    inputs,
+                    env,
+                    .caller = caller,
+                    .parent = parent,
+                    .receiver = receiver,
+                    .carriers = carriers,
+                    .origins = origins,
+                )!;
         let child? = self.seen.get(instance.key) else { return instance; }
         while self.caller_heads.len() <= child {
             self.caller_heads.push(null);
@@ -715,7 +738,9 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             }
         }
         let recv_has_env = if receiver is r? do { not r.subject.env.is_empty() } else { false }
-        if not any_input_env and not recv_has_env and env.is_empty() and body.env_params_slice().is_empty() {
+        if
+            not any_input_env and not recv_has_env and env.is_empty() and body.env_params_slice().is_empty()
+        {
             for i in 0usize..inputs.len() {
                 let core = inputs[i].core.*;
                 if not core.is_preinterned() {
@@ -915,7 +940,8 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         } else {
             (compute_decl_mono_facts(fc.pool, body), true)
         }
-        let (phys, transport) = physical_with_facts(fc, body, shape.ref, args.as_slice(), runtime, normalized, facts);
+        let (phys, transport) =
+            physical_with_facts(fc, body, shape.ref, args.as_slice(), runtime, normalized, facts);
         if store_facts {
             let _ = self.body_facts.insert(decl, facts);
         }
@@ -1241,12 +1267,15 @@ test mono_folds_globals_without_reordering_dynamic_carriers {
     -- The physical proof must also cover the instance's payload slots.
     let other = pool.alloc_term(.pointer, TermId.ty_u64.raw_u32());
     let wider = [TypeRef.pure_core(other), TypeRef.pure_core(TermId.ty_u32)];
-    let z = q.enqueue(
-        body.ref,
-        [TypeRef.with_env(after, dynamic_env)].as_slice(),
-        RuntimeEnvId.empty,
-        .carriers = wider.as_slice(),
-    ).unwrap();
+    let z =
+        q
+            .enqueue(
+                body.ref,
+                [TypeRef.with_env(after, dynamic_env)].as_slice(),
+                RuntimeEnvId.empty,
+                .carriers = wider.as_slice(),
+            )
+            .unwrap();
     std.panic.assert(x.key != z.key and x.physical != z.physical);
 }
 
@@ -1265,10 +1294,19 @@ test instantiated_storage_controls_pointer_erasure {
     for i in 0usize..cases.len() {
         let id = f.ref.decls.add();
         var builder = luna_body_ir.BodyIrBuilder.new(id);
-        let slot = builder.push_local(luna_body_ir.LocalMeta {
-            name: luna_base.SymId.empty, ty: TypeRef.pure_core(cases[i].*),
-            is_mutable: false, is_env_param: false, is_comptime: false, is_param: true,
-        }).unwrap();
+        let slot =
+            builder
+                .push_local(
+                    luna_body_ir.LocalMeta {
+                        name: luna_base.SymId.empty,
+                        ty: TypeRef.pure_core(cases[i].*),
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                        is_param: true,
+                    }
+                )
+                .unwrap();
         let read = builder.local_read(slot).unwrap();
         let body = builder.finish(read).unwrap();
         let x = queue.enqueue(body.ref, small.as_slice(), RuntimeEnvId.empty).unwrap();
@@ -1291,7 +1329,9 @@ test physical_dispatch_includes_instantiated_destructors_and_repairs_backedges {
     ir.bind_callee(body, provisional);
     let subject = TypeRef.pure_core(TermId.ty_u32);
     var task = lower_drop.InstanceDrop {
-        method: DeclId.new(2u32).unwrap(), subject: subject, type_args: ExtraSlice.EMPTY,
+        method: DeclId.new(2u32).unwrap(),
+        subject: subject,
+        type_args: ExtraSlice.EMPTY,
     }
     ir.instance_drops.push(task);
     let key = ir.resolved_physical_key(pool.ref, false).unwrap();

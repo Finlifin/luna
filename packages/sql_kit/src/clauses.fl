@@ -37,7 +37,11 @@ impl VariadicCollector for Ordering {
         var sorts = Vec<Order>.new();
         inline if Type.predicates.is_tuple(S) {
             inline for (_idx, item) in args'tuple_indexed {
-                sorts.push(item);
+                inline if item'type == Order {
+                    sorts.push(item);
+                } else {
+                    meta.compilation.err("order_by expects SQL sort keys")
+                }
             }
         }
         Ordering { items: sorts }
@@ -78,7 +82,8 @@ impl VariadicCollector for Options {
                             o.sorts.push(item);
                         } else {
                             inline if item'type == Ordering {
-                                o.sorts.extend_from_slice(item.items.as_slice());
+                                var src = item.items;
+                                o.sorts.append(src.ref);
                             } else {
                                 meta.compilation.err("unsupported SQL clause")
                             }
@@ -89,4 +94,13 @@ impl VariadicCollector for Options {
         }
         o
     }
+}
+
+test order_by_preserves_direction_and_argument_order {
+    let clauses = order_by(desc(.created), asc(.id));
+    std.panic.assert_eq(clauses.items.len(), 2usize);
+    std.panic.assert(clauses.items[0usize].descending.*);
+    std.panic.assert(not clauses.items[1usize].descending.*);
+    std.panic.assert_eq(clauses.items[0usize].key.*, "created");
+    std.panic.assert_eq(clauses.items[1usize].key.*, "id");
 }

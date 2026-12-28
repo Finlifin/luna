@@ -150,10 +150,29 @@ fn present_test(body: *BodyIr, id: ExprId, result: LocalIdx) -> bool {
     return (y matches .constant(.boolean(true))) and (n matches .constant(.boolean(false)));
 }
 
+-- A defining module can reason about its own representation. Every other
+-- caller, including a mounted import without source HIR, gets only the
+-- relocated public observation.
+fn exit_rule(fc: *Fcu, body: *BodyIr, target: DeclId) -> ?Rule {
+    if fc.decls.source(target) is callee? do {
+        let caller = fc.decls.source(body.owner.*)?;
+        if caller.pkg == callee.pkg and caller.owner.module == callee.owner.module {
+            let words = fc.decls.proven_exit(target)?;
+            return Rule.decode(words.as_slice(), 0usize);
+        }
+    }
+    let visible = fc.public_exit(target)! {
+        _ => return null,
+    }
+    let words? = visible else { return null; }
+    Rule.decode(words.as_slice(), 0usize)
+}
+
 struct Context {
     fc: *Fcu,
     body: *BodyIr,
     methods: Slice<DeclId>,
+    immutable_locals: bool = false,
 }
 
 impl Context {
@@ -177,6 +196,17 @@ impl Context {
             and ty != TermId.ty_isize
             and fc.pool.integer_shape(ty).is_none();
         let node = BodyExprView<.body = body> { id: id }
+        if node is .local_read(slot) do {
+            let row = body.locals_slice().get(slot.index())?;
+            if self.immutable_locals.* and not row.is_param and not row.is_mutable {
+                for i in 0usize..id.index() {
+                    let stmt = BodyExprView<.body = body> { id: ExprId.new(i.as(u32))? }
+                    if stmt is .local_write(.bind { local, value }) do {
+                        return self.scalar(value, depth + 1u32) while local == slot;
+                    }
+                }
+            }
+        }
         if node is .arithmetic(.convert { value, ... }) do {
             let original = self.scalar(value, depth + 1u32)?;
             return null while original.origin.is_some() or self.bits(original.ty)? > self.bits(ty)?;
@@ -235,11 +265,7 @@ impl Context {
         let site? = checked else { return null; }
         return null while site.dynamic or site.witness.is_some() or not site.environments.is_empty();
         let target = site.callee?;
-        let words = fc.decls.proven_exit(target)?;
-        let caller = fc.decls.source(body.owner.*)?;
-        let callee = fc.decls.source(target)?;
-        let local = caller.pkg == callee.pkg and caller.owner.module == callee.owner.module;
-        let rule = Rule.decode(words.as_slice(), local.select(0usize, Rule.WIDTH))?;
+        let rule = exit_rule(fc, body, target)?;
         let left = self.substitute(site, rule.left, depth)?;
         let right = if rule.mask == 0u8 { left } else { self.substitute(site, rule.right, depth)? }
         Rule { mask: rule.mask, left: left, right: right }
@@ -270,8 +296,9 @@ impl Context {
         let v = BodyExprView<.body = body> { id: id }
         let .arithmetic(.binary { op, left, right }) = v else { return null; }
         return null while not (op matches .int_eq or .scalar_eq);
-        if is_result(body, left, slot) {
-            let value = self.scalar(right, 0u32)?;
+        if is_result(body, left, slot) or is_result(body, right, slot) {
+            let other = if is_result(body, left, slot) { right } else { left }
+            let value = self.scalar(other, 0u32)?;
             return Rule { mask: 0u8, left: value, right: value }
         }
         return null while not present_test(body, left, slot);
@@ -284,22 +311,29 @@ impl Context {
         let body = self.body.*;
         let v = BodyExprView<.body = body> { id: id }
         v match {
-            .control_flow(.ret(value?)) => self.proves(value, rule, domain, depth + 1u32),
+            .control_flow(.ret(value?))
+            or .control_flow(.scope { child: value, ... }) => self
+                .proves(value, rule, domain, depth + 1u32),
             .control_flow(.block { statements, result, ... }) => {
-                if statements.is_empty() {
-                    return self.proves(result?, rule, domain, depth + 1u32);
+                var remaining = domain;
+                for i in 0usize..statements.len_usize() {
+                    let step = contracts.extra_expr(body, statements, i)! {
+                        _ => return null,
+                    }
+                    let stmt = BodyExprView<.body = body> { id: step }
+                    continue while stmt matches .local_write(.bind { ... });
+                    if stmt matches .control_flow(.ret(_)) {
+                        return self.proves(step, rule, remaining, depth + 1u32);
+                    }
+                    let .control_flow(.branch { condition, yes, no: null }) = stmt else { return null; }
+                    return null while body.ty_of(yes)?.core != TermId.ty_noreturn;
+                    let guard = self.comparison(condition)?;
+                    let mask = guard.relative(rule)?;
+                    let taken = builtin.math.bit_and(remaining, mask);
+                    return false while not self.proves(yes, rule, taken, depth + 1u32)?;
+                    remaining = builtin.math.bit_and(remaining, 7u8 - mask);
                 }
-                return null while statements.len() != 1u32;
-                let first = contracts.extra_expr(body, statements, 0usize)! {
-                    _ => return null,
-                }
-                let stmt = BodyExprView<.body = body> { id: first }
-                if stmt matches .control_flow(.ret(_)) {
-                    return self.proves(first, rule, domain, depth + 1u32);
-                }
-                let .control_flow(.branch { condition, yes, no: null }) = stmt else { return null; }
-                return null while body.ty_of(yes)?.core != TermId.ty_noreturn;
-                self.both(condition, yes, result?, rule, domain, depth)
+                self.proves(result?, rule, remaining, depth + 1u32)
             },
             .control_flow(
                 .branch { condition, yes, no: no? },
@@ -338,7 +372,10 @@ fn outer_exit(graph: *cfg.Cfg, body: *BodyIr, id: ExprId) -> bool {
         let view = BodyExprView<.body = body> { id: parent }
         view match {
             .control_flow(.branch { yes, no, ... }) => return false while child != yes and no != child,
-            .control_flow(.block { ... }) => {},
+            .control_flow(.block { ... })
+            or .control_flow(.scope { ... })
+            or .control_flow(.select_arm { ... })
+            or .control_flow(.cycle { ... }) => {},
             _ => return false,
         }
         child = parent;
@@ -370,6 +407,17 @@ fn transparent(fc: *Fcu, body: *BodyIr, graph: *cfg.Cfg) -> bool {
             return false while not outer_exit(graph, body, id);
             continue;
         }
+        if view is .local_write(.bind { local, ... }) do {
+            let row? = locals.get(local.index()) else { return false; }
+            let ty = row.ty.core;
+            return false while row.is_mutable
+                or (fc.pool.tag_of(ty) != .pointer
+                    and ty != TermId.ty_bool
+                    and ty != TermId.ty_usize
+                    and ty != TermId.ty_isize
+                    and fc.pool.integer_shape(ty).is_none());
+            continue;
+        }
         return false while view matches .local_write(_);
         if view matches .aggregate(_) {
             continue;
@@ -382,10 +430,81 @@ fn transparent(fc: *Fcu, body: *BodyIr, graph: *cfg.Cfg) -> bool {
             let decl? = call.callee else { return false; }
             return false while call.witness.is_some()
                 or call.dynamic
-                or fc.decls.proven_exit(decl).is_none();
+                or exit_rule(fc, body, decl).is_none();
         }
     }
     true
+}
+
+-- Arithmetic obligations and reusable relations are separate. A proof
+-- based on a local branch or a precondition need not export an equation.
+-- Only a transparent implementation can publish a reusable observation.
+fn check_exits(
+    fc: *Fcu,
+    body: *BodyIr,
+    symbolic: *BodyIr,
+    methods: Slice<DeclId>,
+    defer_missing: bool,
+) -> !VerifyErr ?Vec<u32> {
+    let all = body.contracts.ensures_exprs.*;
+    let exported = symbolic.contracts.ensures_exprs.*;
+    return error VerifyErr.CfgMalformed while all.is_empty() or all.len() != exported.len();
+    let root = body.root.*.ok_or(VerifyErr.CfgMalformed)!;
+    let graph = cfg.build_cfg(body)!;
+    let stable = transparent(fc, body, graph.ref);
+    let public_context = Context { fc: fc, body: symbolic, methods: methods }
+    let context = Context { fc: fc, body: body, methods: methods, immutable_locals: stable }
+    -- Do not credit a proof from a partial traversal when an explicit
+    -- return is nested in a handler or another unsupported construct.
+    var complete = true;
+    for i in 0usize..body.expr_count() {
+        continue while body.ops_slice()[i].* != RawOp.return_op;
+        let site = ExprId.new(i.as(u32)).unwrap();
+        if graph.ref.reachable(site) and not outer_exit(graph.ref, body, site) {
+            complete = false;
+            break;
+        }
+    }
+    let scalar = scalar_flow.prove_normal_exits(fc, body)!;
+    var words = Vec<u32>.new();
+    var missing: ?ExprId = null;
+    for i in 0usize..all.len_usize() {
+        let id = contracts.extra_expr(body, all, i)!;
+        let status = scalar.get(i).ok_or(VerifyErr.CfgMalformed)!;
+        return error VerifyErr.UnprovedAssertion(id) while status == false;
+        let candidate = if stable { context.ref.claim(id) } else { null }
+        if candidate is rule? do {
+            let proof = context.ref.proves(root, rule, 7u8, 0u32);
+            if proof == true {
+                -- The compact table exposes at most one local equation
+                -- and its matching public projection. Verify all other
+                -- clauses before handing any words to the publisher.
+                if words.len() <= Rule.WIDTH {
+                    let abstract_id = contracts.extra_expr(symbolic, exported, i)!;
+                    let exposed = public_context.ref.claim(abstract_id);
+                    if exposed is visible? do {
+                        if visible.left.visible(fc) and visible.right.visible(fc) {
+                            words.clear();
+                            rule.encode(words.ref);
+                            visible.encode(words.ref);
+                        }
+                    }
+                    if words.is_empty() {
+                        rule.encode(words.ref);
+                    }
+                }
+                continue;
+            }
+        }
+        if (not complete or status != true) and missing.is_none() {
+            missing = id;
+        }
+    }
+    if missing is id? do {
+        return null while defer_missing;
+        return error VerifyErr.UnprovedAssertion(id);
+    }
+    words
 }
 
 pub fn prove_exit(
@@ -394,32 +513,14 @@ pub fn prove_exit(
     symbolic: *BodyIr,
     methods: Slice<DeclId>,
     hir: *luna_hir.FileHir,
+    .defer_missing: bool = false,
 ) -> #emit_diag !VerifyErr ?Vec<u32>
 where
     outcomes read(fc, body, symbolic, methods, hir) and io_effect(),
 {
-    let all = body.contracts.ensures_exprs.*;
-    let exported = symbolic.contracts.ensures_exprs.*;
-    return null while all.len() != 1u32 or exported.len() != 1u32;
-    let id = contracts.extra_expr(body, all, 0usize)!;
-    let abstract_id = contracts.extra_expr(symbolic, exported, 0usize)!;
-    let public_context = Context { fc: fc, body: symbolic, methods: methods }
-    let context = Context { fc: fc, body: body, methods: methods }
-    let root? = body.root.* else { return null; }
-    let graph = cfg.build_cfg(body)!;
-    return null while not transparent(fc, body, graph.ref);
-    let rule? = context.ref.claim(id) else { return null; }
-    let public_rule? = public_context.ref.claim(abstract_id) else { return null; }
-    let proved? = context.ref.proves(root, rule, 7u8, 0u32) else { return null; }
-    if not proved {
-        return error verify_diagnostics.diagnostic(fc, body, .UnprovedAssertion(id), hir)#;
+    check_exits(fc, body, symbolic, methods, defer_missing)! {
+        err => return error verify_diagnostics.diagnostic(fc, body, err, hir)#,
     }
-    var words = Vec<u32>.new();
-    rule.encode(words.ref);
-    if public_rule.left.visible(fc) and public_rule.right.visible(fc) {
-        public_rule.encode(words.ref);
-    }
-    words
 }
 
 -- A tag observation may exclude the first outcome only on its actual
@@ -433,7 +534,9 @@ fn rejected_guard(fc: *Fcu, body: *BodyIr, graph: *cfg.Cfg) -> ?ExprId {
         _ => return null,
     }
     let stmt = BodyExprView<.body = body> { id: first }
-    let .local_write(.pattern { pattern, value, guard: null, otherwise: fallback? }) = stmt else {
+    let .local_write(
+        .pattern { pattern, value, guard: null, otherwise: fallback? },
+    ) = stmt else {
         return null;
     }
     return null while not present(body, pattern);
@@ -487,4 +590,139 @@ fn rejected_guard(fc: *Fcu, body: *BodyIr, graph: *cfg.Cfg) -> ?ExprId {
     let mask = upper.relative(rule)?;
     return fallback while builtin.math.bit_and(mask, rule.mask) == mask;
     null
+}
+
+test normal_exits_check_all_clauses_before_publishing_a_relation {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let number = luna_pool.TypeRef.pure_core(TermId.ty_u32);
+    let flag = luna_pool.TypeRef.pure_core(TermId.ty_bool);
+    let nothing = luna_pool.TypeRef.pure_core(TermId.ty_void);
+    let never = luna_pool.TypeRef.pure_core(TermId.ty_noreturn);
+    for mode in 0u32..4u32 {
+        var b = luna_body_ir.BodyIrBuilder.new(fc.decls.add());
+        var meta = luna_body_ir.LocalMeta {
+            name: luna_base.SymId.empty,
+            ty: number,
+            is_param: true,
+            is_env_param: false,
+            is_comptime: false,
+            is_mutable: false,
+        }
+        let x = b.push_local(meta).unwrap();
+        meta.ty = flag;
+        let early = b.push_local(meta).unwrap();
+        meta.ty = number;
+        meta.is_param = false;
+        let old = b.push_local(meta).unwrap();
+        let result = b.push_local(meta).unwrap();
+        let temp = b.push_local(meta).unwrap();
+        let at_entry = b.local_read(x).unwrap();
+        let snapshot =
+            b
+                .push_expr(
+                    RawOp.let_op,
+                    luna_body_ir.pack2(old.raw_u32(), at_entry.raw_u32()),
+                    nothing,
+                );
+        let output = b.local_read(result).unwrap();
+        let current = b.local_read(x).unwrap();
+        let eq = b.binary(RawOp.int_eq, output, current, flag).unwrap();
+        let earlier = b.local_read(old).unwrap();
+        let other = b.local_read(result).unwrap();
+        let claim = if mode == 3u32 {
+            b.push_expr(RawOp.lit_bool, 0u64, flag)
+        } else {
+            b.binary(RawOp.int_eq, earlier, other, flag).unwrap()
+        }
+        var clauses = luna_body_ir.BodyContracts.EMPTY;
+        clauses.result_local = result;
+        clauses.entry_snapshots = b.push_exprs([snapshot].as_slice()).unwrap();
+        clauses.ensures_exprs = b.push_exprs([eq, claim].as_slice()).unwrap();
+        b.set_contracts(clauses).unwrap();
+
+        let arg = b.local_read(x).unwrap();
+        let bind = b.push_expr(RawOp.let_op, luna_body_ir.pack2(temp.raw_u32(), arg.raw_u32()), nothing);
+        let cond = b.local_read(early).unwrap();
+        let first = if mode == 1u32 {
+            b.push_expr(RawOp.lit_u64, 0u64, number)
+        } else {
+            b.local_read(temp).unwrap()
+        }
+        let ret = b.push_expr(RawOp.return_op, first.raw_u32().as(u64), never);
+        let last = if mode == 2u32 {
+            b.push_expr(RawOp.lit_u64, 0u64, number)
+        } else {
+            b.local_read(temp).unwrap()
+        }
+        let arms = [luna_body_ir.BodyOperand.expr(ret), .expr(last)];
+        let branch = b.packet_expr(RawOp.if_op, .expr(cond), arms.as_slice(), number).unwrap();
+        let root = b.block([bind].as_slice(), branch, number).unwrap();
+        let body = b.finish(root).unwrap();
+        let findings = check_exits(fc, body.ref, body.ref, Slice<DeclId>.empty(), false);
+        let ok = findings match {
+            error VerifyErr.UnprovedAssertion(at) =>
+                if mode == 3u32 { at == claim } else { mode != 0u32 and at == eq },
+            error _ => false,
+            proof! => mode == 0u32 and proof.is_some(),
+        }
+        std.panic.assert(ok);
+    }
+}
+
+test signed_abs_result_stays_related_to_its_snapshot_without_assuming_nonnegative {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let signed = luna_pool.TypeRef.pure_core(fc.pool.try_bound(0u32, 0u32, 0u32).unwrap());
+    let flag = luna_pool.TypeRef.pure_core(TermId.ty_bool);
+    for both in [true, false] {
+        let owner = fc.decls.add();
+        var b = luna_body_ir.BodyIrBuilder.new(owner);
+        var meta = luna_body_ir.LocalMeta {
+            name: luna_base.SymId.empty,
+            ty: signed,
+            is_param: true,
+            is_env_param: false,
+            is_comptime: false,
+            is_mutable: false,
+        }
+        let x = b.push_local(meta).unwrap();
+        meta.is_param = false;
+        let old = b.push_local(meta).unwrap();
+        let result = b.push_local(meta).unwrap();
+        let entry = b.local_read(x).unwrap();
+        let init =
+            b
+                .push_expr(
+                    RawOp.let_op,
+                    luna_body_ir.pack2(old.raw_u32(), entry.raw_u32()),
+                    luna_pool.TypeRef.pure_core(TermId.ty_void),
+                );
+        let left = b.local_read(result).unwrap();
+        let start = b.local_read(old).unwrap();
+        let positive = b.binary(RawOp.int_eq, left, start, flag).unwrap();
+        let right = b.local_read(result).unwrap();
+        let before = b.local_read(old).unwrap();
+        let negated = b.push_expr(RawOp.int_neg, before.raw_u32().as(u64), signed);
+        let negative = b.binary(RawOp.int_eq, right, negated, flag).unwrap();
+        let claim = if both { b.binary(RawOp.or_op, positive, negative, flag).unwrap() } else { positive }
+        var clauses = luna_body_ir.BodyContracts.EMPTY;
+        clauses.result_local = result;
+        clauses.entry_snapshots = b.push_exprs([init].as_slice()).unwrap();
+        clauses.ensures_exprs = b.push_exprs([claim].as_slice()).unwrap();
+        b.set_contracts(clauses).unwrap();
+        let arg = b.local_read(x).unwrap();
+        let packet = [luna_body_ir.BodyOperand.decl(owner), .word(0u32), .word(1u32), .expr(arg)];
+        let code = luna_body_ir.IntrinsicOperation.scalar_abs.code();
+        let abs = b.packet_expr(RawOp.intrinsic_op, .word(code), packet.as_slice(), signed).unwrap();
+        let root = b.push_expr(RawOp.unsafe_scope, abs.raw_u32().as(u64), signed);
+        let body = b.finish(root).unwrap();
+        let verdict = check_exits(fc, body.ref, body.ref, Slice<DeclId>.empty(), false);
+        let ok = verdict match {
+            error VerifyErr.UnprovedAssertion(id) => not both and claim == id,
+            error _ => false,
+            words! => both and words.is_some(),
+        }
+        std.panic.assert(ok);
+    }
 }

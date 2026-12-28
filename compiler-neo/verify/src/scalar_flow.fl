@@ -157,10 +157,7 @@ fn interval_compare(op: RawOp, a: Interval, a_nz: bool, b: Interval, b_nz: bool)
     let a_exact = a.as_exact();
     let b_exact = b.as_exact();
     let disjoint =
-        a.hi.lt(b.lo)
-            or b.hi.lt(a.lo)
-            or (a_nz and b_exact == 0i128)
-            or (b_nz and a_exact == 0i128);
+        a.hi.lt(b.lo) or b.hi.lt(a.lo) or (a_nz and b_exact == 0i128) or (b_nz and a_exact == 0i128);
     op match {
         .int_eq or .int_ne or .scalar_eq => {
             return op == RawOp.int_ne while disjoint;
@@ -252,8 +249,8 @@ fn reference_root(body: *BodyIr, site: Call, index: usize) -> ?u32 {
 fn callee_known_pure(fc: ?*Fcu, callee: ?DeclId) -> bool {
     let unit? = fc else { return false; }
     let target? = callee else { return false; }
-    if signatures.Signature.declared(unit, target) is sig! do {
-        return sig.pure_call;
+    if signatures.Signature.declared_shape(unit, target) is sig! do {
+        return sig.info.pure_call;
     }
     false
 }
@@ -310,8 +307,12 @@ fn scan_locals_in_expr(
             },
             .local_write(.pattern { pattern: _, value, guard, otherwise }) => {
                 stack.push(value);
-                if guard is g? do { stack.push(g); }
-                if otherwise is o? do { stack.push(o); }
+                if guard is g? do {
+                    stack.push(g);
+                }
+                if otherwise is o? do {
+                    stack.push(o);
+                }
             },
             .memory(.store_field { local, field: _, value }) => {
                 push_unique_u32(modified, local.raw_u32());
@@ -339,7 +340,9 @@ fn scan_locals_in_expr(
                 stack.push(value);
                 stack.push(index);
             },
-            .arithmetic(.unary { value, ... }) or .arithmetic(.convert { value, ... }) or .arithmetic(.slice_bits { value, ... }) => stack.push(value),
+            .arithmetic(.unary { value, ... })
+            or .arithmetic(.convert { value, ... })
+            or .arithmetic(.slice_bits { value, ... }) => stack.push(value),
             .arithmetic(.binary { left, right, ... }) => {
                 stack.push(left);
                 stack.push(right);
@@ -349,7 +352,8 @@ fn scan_locals_in_expr(
                 stack.push(start);
                 stack.push(end);
             },
-            .arithmetic(.store_bits { local, value, ... }) or .arithmetic(.update_bits { local, value, ... }) => {
+            .arithmetic(.store_bits { local, value, ... })
+            or .arithmetic(.update_bits { local, value, ... }) => {
                 push_unique_u32(modified, local.raw_u32());
                 stack.push(value);
             },
@@ -359,14 +363,20 @@ fn scan_locals_in_expr(
             },
             .control_flow(.block { statements, result, ... }) => {
                 for i in 0usize..statements.len_usize() {
-                    if extra_expr(body, statements, i) is s! do { stack.push(s); }
+                    if extra_expr(body, statements, i) is s! do {
+                        stack.push(s);
+                    }
                 }
-                if result is r? do { stack.push(r); }
+                if result is r? do {
+                    stack.push(r);
+                }
             },
             .control_flow(.branch { condition, yes, no }) => {
                 stack.push(condition);
                 stack.push(yes);
-                if no is n? do { stack.push(n); }
+                if no is n? do {
+                    stack.push(n);
+                }
             },
             .control_flow(.cycle { body: inner, ... }) => stack.push(inner),
             .control_flow(.leave { value: v?, ... }) => stack.push(v),
@@ -384,7 +394,11 @@ fn scan_locals_in_expr(
                 }
             },
             .spec_op(.condition_check { condition, ... }) => stack.push(condition),
-            .constant(.present(x)) or .error_op(.propagate(x)) or .error_op(.convert { value: x, ... }) or .take_view(x) or .residual(x) => stack.push(x),
+            .constant(.present(x))
+            or .error_op(.propagate(x))
+            or .error_op(.convert { value: x, ... })
+            or .take_view(x)
+            or .residual(x) => stack.push(x),
             .call(.simple { callee, arguments }) => {
                 stack.push(callee);
                 if arguments.len_usize() > 0usize {
@@ -402,13 +416,19 @@ fn scan_locals_in_expr(
                     }
                 }
                 for i in 0usize..arguments.len_usize() {
-                    if extra_expr(body, arguments, i) is a! do { stack.push(a); }
+                    if extra_expr(body, arguments, i) is a! do {
+                        stack.push(a);
+                    }
                 }
             },
             .call(.general { ... }) or .call_witness(_) or .call(.dyn_call { ... }) => {
                 let site? = Call.read(body, id).ok().unwrap_or(null) else { continue; }
-                if site.function is f? do { stack.push(f); }
-                if site.receiver is r? do { stack.push(r); }
+                if site.function is f? do {
+                    stack.push(f);
+                }
+                if site.receiver is r? do {
+                    stack.push(r);
+                }
                 if not site.indexed and site.count() > 0usize {
                     if site.argument(body, 0usize) is a0! do {
                         record_comptime_receiver_mutation(
@@ -435,7 +455,9 @@ fn scan_locals_in_expr(
                     }
                 }
                 for i in 0usize..site.environments.len_usize() {
-                    if extra_expr(body, site.environments, i) is a! do { stack.push(a); }
+                    if extra_expr(body, site.environments, i) is a! do {
+                        stack.push(a);
+                    }
                 }
             },
             .call(.planned { decl, has_plan: _, arguments }) => {
@@ -454,7 +476,9 @@ fn scan_locals_in_expr(
                     }
                 }
                 for i in 0usize..arguments.len_usize() {
-                    if extra_expr(body, arguments, i) is a! do { stack.push(a); }
+                    if extra_expr(body, arguments, i) is a! do {
+                        stack.push(a);
+                    }
                 }
             },
             .call(.intrinsic { inputs, ... }) => {
@@ -473,17 +497,23 @@ fn scan_locals_in_expr(
                     }
                 }
                 for i in 0usize..inputs.len_usize() {
-                    if extra_expr(body, inputs, i) is a! do { stack.push(a); }
+                    if extra_expr(body, inputs, i) is a! do {
+                        stack.push(a);
+                    }
                 }
             },
             .aggregate(.sequence { items, ... }) => {
                 for i in 0usize..items.len_usize() {
-                    if extra_expr(body, items, i) is a! do { stack.push(a); }
+                    if extra_expr(body, items, i) is a! do {
+                        stack.push(a);
+                    }
                 }
             },
             .aggregate(.record { fields, ... }) or .aggregate(.variant { fields, ... }) => {
                 for i in 0usize..fields.len_usize() {
-                    if extra_expr(body, fields, i) is a! do { stack.push(a); }
+                    if extra_expr(body, fields, i) is a! do {
+                        stack.push(a);
+                    }
                 }
             },
             .aggregate(.field { value, ... }) or .aggregate(.named { value, ... }) => stack.push(value),
@@ -604,13 +634,18 @@ fn extract_ghost_linexpr(
                 .unsigned(n) => LinExpr.constant(n.as(i128)),
                 .boolean(b) => LinExpr.constant(b.select(1i128, 0i128)),
                 .term(t) => LinExpr.constant(decode_comptime_scalar(pool, t)?),
-                .comptime_value(tr) if tr.env.is_empty() => LinExpr.constant(decode_comptime_scalar(pool, tr.core)?),
+                .comptime_value(tr)
+                    if tr.env.is_empty() => LinExpr.constant(decode_comptime_scalar(pool, tr.core)?),
                 _ => null,
             },
         .local_read(local) => {
             if param_base is base? do {
                 let locals = body.locals_slice();
-                if local.index() < locals.len() and locals[local.index()].is_param.* and not locals[local.index()].is_env_param.* {
+                if
+                    local.index() < locals.len()
+                        and locals[local.index()].is_param.*
+                        and not locals[local.index()].is_env_param.*
+                {
                     var ord = 0u32;
                     for k in 0usize..local.index() {
                         if locals[k].is_param.* and not locals[k].is_env_param.* {
@@ -624,12 +659,15 @@ fn extract_ghost_linexpr(
             LinExpr.variable(local.raw_u32())
         },
         .arithmetic(.unary { op: .int_neg, value }) => {
-            let inner = extract_ghost_linexpr(pool, body, value, .param_base = param_base, .depth = depth + 1u32)?;
+            let inner =
+                extract_ghost_linexpr(pool, body, value, .param_base = param_base, .depth = depth + 1u32)?;
             inner.ref.neg()
         },
         .arithmetic(.binary { op, left, right }) => {
-            let l = extract_ghost_linexpr(pool, body, left, .param_base = param_base, .depth = depth + 1u32)?;
-            let r = extract_ghost_linexpr(pool, body, right, .param_base = param_base, .depth = depth + 1u32)?;
+            let l =
+                extract_ghost_linexpr(pool, body, left, .param_base = param_base, .depth = depth + 1u32)?;
+            let r =
+                extract_ghost_linexpr(pool, body, right, .param_base = param_base, .depth = depth + 1u32)?;
             op match {
                 .int_add => l.ref.add(r.ref),
                 .int_sub => l.ref.sub(r.ref),
@@ -645,7 +683,8 @@ fn extract_ghost_linexpr(
                 _ => null,
             }
         },
-        .control_flow(.block { statements, result: r?, ... }) if statements.is_empty() =>
+        .control_flow(.block { statements, result: r?, ... })
+            if statements.is_empty() =>
             extract_ghost_linexpr(pool, body, r, .param_base = param_base, .depth = depth + 1u32),
         .control_flow(.scope { child, ... }) =>
             extract_ghost_linexpr(pool, body, child, .param_base = param_base, .depth = depth + 1u32),
@@ -718,34 +757,77 @@ fn eval_bool_predicate(
             null
         },
         .arithmetic(.unary { op: .not_op, value }) => {
-            let inner = eval_bool_predicate(pool, body, env, value, .param_base = param_base, .depth = depth + 1u32)?;
+            let inner =
+                eval_bool_predicate(
+                    pool,
+                    body,
+                    env,
+                    value,
+                    .param_base = param_base,
+                    .depth = depth + 1u32,
+                )?;
             not inner
         },
         .arithmetic(.binary { op: .and_op, left, right }) => {
-            let l = eval_bool_predicate(pool, body, env, left, .param_base = param_base, .depth = depth + 1u32);
+            let l =
+                eval_bool_predicate(pool, body, env, left, .param_base = param_base, .depth = depth + 1u32);
             return false while l == false;
-            let r = eval_bool_predicate(pool, body, env, right, .param_base = param_base, .depth = depth + 1u32);
+            let r =
+                eval_bool_predicate(
+                    pool,
+                    body,
+                    env,
+                    right,
+                    .param_base = param_base,
+                    .depth = depth + 1u32,
+                );
             return false while r == false;
             return true while l == true and r == true;
             null
         },
         .arithmetic(.binary { op: .or_op, left, right }) => {
-            let l = eval_bool_predicate(pool, body, env, left, .param_base = param_base, .depth = depth + 1u32);
+            let l =
+                eval_bool_predicate(pool, body, env, left, .param_base = param_base, .depth = depth + 1u32);
             return true while l == true;
-            let r = eval_bool_predicate(pool, body, env, right, .param_base = param_base, .depth = depth + 1u32);
+            let r =
+                eval_bool_predicate(
+                    pool,
+                    body,
+                    env,
+                    right,
+                    .param_base = param_base,
+                    .depth = depth + 1u32,
+                );
             return true while r == true;
             return false while l == false and r == false;
             null
         },
         .arithmetic(.binary { op, left, right }) => {
-            if extract_ghost_linexpr(pool, body, left, .param_base = param_base, .depth = depth + 1u32) is lhs? do {
-                if extract_ghost_linexpr(pool, body, right, .param_base = param_base, .depth = depth + 1u32) is rhs? do {
+            if
+                extract_ghost_linexpr(
+                    pool,
+                    body,
+                    left,
+                    .param_base = param_base,
+                    .depth = depth + 1u32,
+                ) is lhs? do
+            {
+                if
+                    extract_ghost_linexpr(
+                        pool,
+                        body,
+                        right,
+                        .param_base = param_base,
+                        .depth = depth + 1u32,
+                    ) is rhs? do
+                {
                     return env.eval_cmp_linexpr(op, lhs.ref, rhs.ref);
                 }
             }
             null
         },
-        .control_flow(.block { statements, result: r?, ... }) if statements.is_empty() =>
+        .control_flow(.block { statements, result: r?, ... })
+            if statements.is_empty() =>
             eval_bool_predicate(pool, body, env, r, .param_base = param_base, .depth = depth + 1u32),
         .control_flow(.scope { child, ... }) =>
             eval_bool_predicate(pool, body, env, child, .param_base = param_base, .depth = depth + 1u32),
@@ -793,7 +875,8 @@ fn refine_env_with_expr(
                 }
             }
         },
-        .control_flow(.block { statements, result: r?, ... }) if statements.is_empty() =>
+        .control_flow(.block { statements, result: r?, ... })
+            if statements.is_empty() =>
             refine_env_with_expr(pool, body, env, r, yes, .depth = depth + 1u32),
         .control_flow(.scope { child, ... }) =>
             refine_env_with_expr(pool, body, env, child, yes, .depth = depth + 1u32),
@@ -819,9 +902,14 @@ struct Prover {
     has_self_recursion: bool = false,
     has_unproven_self_recursion: bool = false,
     address_taken: Vec<u32> = Vec<u32>.new(),
+    -- A speculative walk cannot publish jumps into its caller's loop frames.
+    loop_floor: usize = 0usize,
     loop_stack: Vec<LoopFrame> = Vec<LoopFrame>.new(),
     self_dec_param_measures: ?Vec<LinExpr> = null,
     self_dec_entry_measures: ?Vec<LinExpr> = null,
+    -- Only the normal exits of the enclosing function contribute.
+    -- False dominates unknown, which dominates a proof on one path.
+    exit_conditions: Vec<?bool> = Vec<?bool>.new(),
 }
 
 impl Prover {
@@ -911,7 +999,13 @@ impl Prover {
             }
             continue while is_non_arith_precondition(callee_body, cond);
             let verdict =
-                eval_bool_predicate(self.pool.*, callee_body, eval_env.ref, cond, .param_base = CALLEE_PARAM_BASE);
+                eval_bool_predicate(
+                    self.pool.*,
+                    callee_body,
+                    eval_env.ref,
+                    cond,
+                    .param_base = CALLEE_PARAM_BASE,
+                );
             if verdict == false {
                 -- Statically false callee `requires` fails with E7504 in ALL functions!
                 self.unproved[call_id.index()].* = true;
@@ -1010,13 +1104,14 @@ impl Prover {
         label: LocalIdx,
         start_env: ArithEnv,
         stmts: Slice<ExprId>,
-    ) -> Vec<ArithEnv> {
+    ) -> Vec<ArithEnv>
+    where
+        requires separated(self, stmts),
+    {
         let saved_probe = self.in_probe.*;
         self.in_probe.* = true;
-        var saved_loops = Vec<LoopFrame>.new();
-        -- Move complete frames as a block. The probe cannot see enclosing
-        -- loop targets and restoration preserves their original order.
-        saved_loops.append(self.loop_stack);
+        let saved_floor = self.loop_floor.*;
+        self.loop_floor.* = self.loop_stack.len();
         self.loop_stack.push(LoopFrame { label: label });
 
         var env = start_env;
@@ -1038,12 +1133,15 @@ impl Prover {
             back_edges.push(env);
         }
 
-        self.loop_stack.append(saved_loops.ref);
+        self.loop_floor.* = saved_floor;
         self.in_probe.* = saved_probe;
         back_edges
     }
 
-    fn verify_loop(*self, env: *ArithEnv, loop_id: ExprId, label: LocalIdx, loop_body: ExprId) -> ValInfo {
+    fn verify_loop(*self, env: *ArithEnv, loop_id: ExprId, label: LocalIdx, loop_body: ExprId) -> ValInfo
+    where
+        requires separated(self.loop_stack, env),
+    {
         let entry_env = env.copy();
         var modified = Vec<u32>.new();
         var loop_addr = Vec<u32>.new();
@@ -1079,7 +1177,7 @@ impl Prover {
                 }
             }
             env.* = exit_env;
-            return ValInfo {}
+            return ValInfo {};
         }
 
         self.has_loop.* = true;
@@ -1160,7 +1258,13 @@ impl Prover {
                         var all_hold = true;
                         for j in 0usize..back_edges.len() {
                             var be_g = back_edges[j].copy();
-                            refine_env_with_expr(self.pool.*, self.body.*, be_g.ref, guard_cond, cont_truth);
+                            refine_env_with_expr(
+                                self.pool.*,
+                                self.body.*,
+                                be_g.ref,
+                                guard_cond,
+                                cont_truth,
+                            );
                             if eval_bool_predicate(self.pool.*, self.body.*, be_g.ref, cond) != true {
                                 all_hold = false;
                                 break;
@@ -1341,12 +1445,11 @@ impl Prover {
         let is_int_cmp = op matches .int_eq or .int_ne or .int_lt or .int_le or .int_gt or .int_ge;
         let ptr_sized_int = left_ty == TermId.ty_usize or left_ty == TermId.ty_isize;
         let is_cmp =
-            is_int_cmp
-                or (op matches .scalar_eq or .scalar_le or .scalar_lt or .scalar_gt or .scalar_ge);
+            is_int_cmp or (op matches .scalar_eq or .scalar_le or .scalar_lt or .scalar_gt or .scalar_ge);
 
         if is_cmp {
             if int_domain(pool, left_ty).is_none() and not (is_int_cmp and ptr_sized_int) {
-                return ValInfo {}
+                return ValInfo {};
             }
             -- First try DBM relational comparison on linear expressions!
             if a.lin is al? and b.lin is bl? do {
@@ -1376,9 +1479,7 @@ impl Prover {
             let is_safe = b_nz and not may_min_div_neg1;
             let b_zero = b.iv.as_exact() == 0i128;
             let exact_min_neg1 =
-                a.iv.as_exact().is_some()
-                    and b.iv.as_exact() == -1i128
-                    and range.lo == a.iv.lo.*;
+                a.iv.as_exact().is_some() and b.iv.as_exact() == -1i128 and range.lo == a.iv.lo.*;
             let is_invalid = b_zero or exact_min_neg1;
             self.record_check(id, is_safe, is_invalid);
             if a.iv.as_exact() is av? and b.iv.as_exact() is bv? do {
@@ -1435,8 +1536,7 @@ impl Prover {
             }
         }
         let is_safe = not math_iv.is_empty() and math_iv.is_subset_of(range);
-        let is_invalid =
-            not math_iv.is_empty() and (math_iv.lo.gt(range.hi) or math_iv.hi.lt(range.lo));
+        let is_invalid = not math_iv.is_empty() and (math_iv.lo.gt(range.hi) or math_iv.hi.lt(range.lo));
         self.record_check(id, is_safe, is_invalid);
         if is_safe {
             return ValInfo {
@@ -1475,8 +1575,7 @@ impl Prover {
             return ValInfo { iv: range }
         }
         let is_safe = not math_iv.is_empty() and math_iv.is_subset_of(range);
-        let is_invalid =
-            not math_iv.is_empty() and (math_iv.lo.gt(range.hi) or math_iv.hi.lt(range.lo));
+        let is_invalid = not math_iv.is_empty() and (math_iv.lo.gt(range.hi) or math_iv.hi.lt(range.lo));
         self.record_check(id, is_safe, is_invalid);
         if is_safe {
             return ValInfo { iv: math_iv, lin: null, nonzero: math_iv.is_proven_nonzero() }
@@ -1484,7 +1583,148 @@ impl Prover {
         ValInfo { iv: range }
     }
 
-    fn walk_expr(*self, env: *ArithEnv, id: ExprId) -> ValInfo {
+    fn branch_states(*self, env: *ArithEnv, condition: ExprId) -> Tuple<ArithEnv, ArithEnv>
+    where
+        requires separated(self.loop_stack, env),
+    {
+        let cv = self.walk_expr(env, condition);
+        let pool = self.pool.*;
+        let body = self.body.*;
+        let exact = cv.iv.as_exact();
+        var yes_env = env.copy();
+        var no_env = env.copy();
+        if exact == 0i128 {
+            yes_env.unreachable = true;
+        } else if exact.is_some() or cv.is_nonzero() {
+            no_env.unreachable = true;
+        } else {
+            refine_env_with_expr(pool, body, yes_env.ref, condition, true);
+            refine_env_with_expr(pool, body, no_env.ref, condition, false);
+        }
+        (yes_env, no_env)
+    }
+
+    fn normal_exit(*self, env: *ArithEnv, result: *ValInfo) {
+        return while env.unreachable.* or self.in_probe.*;
+        let body = self.body.*;
+        var output = env.copy();
+        if body.contracts.result_local.* is slot? do {
+            let lin: ?*LinExpr = if result.lin is l? do { l } else { null }
+            output
+                .ref
+                .assign_val(
+                    slot.raw_u32(),
+                    result.iv.*,
+                    lin,
+                    result.nonzero.*,
+                    result.tag.*,
+                    result.length.*,
+                );
+        }
+        let claims = body.contracts.ensures_exprs.*;
+        for i in 0usize..claims.len_usize() {
+            continue while self.exit_conditions[i].* == false;
+            let value = if extra_expr(body, claims, i) is claim! do {
+                eval_bool_predicate(self.pool.*, body, output.ref, claim)
+            } else {
+                null
+            }
+            if value != true {
+                self.exit_conditions[i].* = value;
+            }
+        }
+    }
+
+    -- A join can discard the equation that identifies the return value.
+    -- Check each tail branch against its own environment before joining.
+    fn walk_exit(*self, env: *ArithEnv, id: ExprId)
+    where
+        requires separated(self.loop_stack, env),
+    {
+        return while env.unreachable.*;
+        let body = self.body.*;
+        let node = BodyExprView<.body = body> { id: id }
+        node match {
+            .control_flow(.block { statements, result, ... }) => {
+                for i in 0usize..statements.len_usize() {
+                    return while env.unreachable.*;
+                    if extra_expr(self.body.*, statements, i) is stmt! do {
+                        let _ = self.walk_expr(env, stmt);
+                    }
+                }
+                if result is tail? do {
+                    self.walk_exit(env, tail);
+                } else {
+                    let unit = ValInfo {}
+                    self.normal_exit(env, unit.ref);
+                }
+            },
+            .control_flow(.scope { child, ... }) => self.walk_exit(env, child),
+            .control_flow(.branch { condition, yes, no }) => {
+                let (yes_env, no_env) = self.branch_states(env, condition);
+                self.walk_exit(yes_env.ref, yes);
+                if no is other? do {
+                    self.walk_exit(no_env.ref, other);
+                } else {
+                    let unit = ValInfo {}
+                    self.normal_exit(no_env.ref, unit.ref);
+                }
+            },
+            .control_flow(.select_arm { scrutinee, plan, ... }) => {
+                let value = self.walk_expr(env, scrutinee);
+                let p = self.body.*.plan_of(plan).unwrap();
+                for i in p.arms.start_usize()..p.arms.end_usize() {
+                    let arm = self.body.*.arms_slice()[i].*;
+                    continue while not arm.reachable;
+                    if value.tag is known? and discriminant(self.body.*, i.as(u32)) is expected? do {
+                        continue while known != expected;
+                    }
+                    var branch = env.copy();
+                    if arm.guard is guard? do {
+                        let checked = self.walk_expr(branch.ref, guard);
+                        continue while checked.iv.as_exact() == 0i128;
+                        refine_env_with_expr(self.pool.*, self.body.*, branch.ref, guard, true);
+                    }
+                    self.walk_exit(branch.ref, arm.body);
+                }
+            },
+            .error_op(.convert { conversion: 1u8, value }) => {
+                -- An injected error is not a normal result.
+                let _ = self.walk_expr(env, value);
+            },
+            .error_op(.convert { conversion: 0u8, value }) => self.walk_exit(env, value),
+            .call(.intrinsic { checked_op, inputs, ... })
+                if checked_op == luna_body_ir.IntrinsicOperation.scalar_abs.code()
+                    and inputs.len() == 1u32 => {
+                let input = extra_expr(self.body.*, inputs, 0usize).unwrap();
+                let original = self.walk_expr(env, input);
+                if self.body.*.ty_of(input) != self.body.*.ty_of(id) {
+                    let unknown = ValInfo {}
+                    self.normal_exit(env, unknown.ref);
+                    return;
+                }
+                -- Integer abs can deliver the operand or its negation.
+                -- Keep the operand case even at the minimum signed value,
+                -- where wrapping abs is negative. No nonnegative bound is
+                -- inferred from the operation itself.
+                self.normal_exit(env, original.ref);
+                if not original.iv.lo.ge(.finite(0i128)) {
+                    let opposite = ValInfo { lin: if original.ref.lin is x? do { x.neg() } else { null } }
+                    self.normal_exit(env, opposite.ref);
+                }
+            },
+            _ => {
+                let result = self.walk_expr(env, id);
+                return while self.body.*.ty_of(id).unwrap().core == TermId.ty_noreturn;
+                self.normal_exit(env, result.ref);
+            },
+        }
+    }
+
+    fn walk_expr(*self, env: *ArithEnv, id: ExprId) -> ValInfo
+    where
+        requires separated(self.loop_stack, env),
+    {
         return ValInfo {} while env.unreachable.* or id.index() >= self.body.*.expr_count();
         let body = self.body.*;
         let pool = self.pool.*;
@@ -1503,13 +1743,14 @@ impl Prover {
                     },
                     .absent => ValInfo { iv: range, tag: 0u32 },
                     .term(t) =>
-                        if decode_comptime_scalar(pool, t) is exact? do {
+                        if decode_comptime_scalar(self.pool.*, t) is exact? do {
                             ValInfo.exact(exact)
                         } else {
                             ValInfo { iv: range }
                         },
-                    .comptime_value(tr) if tr.env.is_empty() =>
-                        if decode_comptime_scalar(pool, tr.core) is exact? do {
+                    .comptime_value(tr)
+                        if tr.env.is_empty() =>
+                        if decode_comptime_scalar(self.pool.*, tr.core) is exact? do {
                             ValInfo.exact(exact)
                         } else {
                             ValInfo { iv: range }
@@ -1557,7 +1798,7 @@ impl Prover {
             .control_flow(.block { op: _, statements, result }) => {
                 for i in 0usize..statements.len_usize() {
                     break while env.unreachable.*;
-                    if extra_expr(body, statements, i) is stmt! do {
+                    if extra_expr(self.body.*, statements, i) is stmt! do {
                         let _ = self.walk_expr(env, stmt);
                     }
                 }
@@ -1572,30 +1813,14 @@ impl Prover {
             .control_flow(.scope { op: _, child }) => self.walk_expr(env, child),
 
             .control_flow(.branch { condition, yes, no }) => {
-                let cv = self.walk_expr(env, condition);
-                let exact = cv.iv.as_exact();
-                var yes_env = env.copy();
-                var no_env = env.copy();
-                if exact == 0i128 {
-                    yes_env.unreachable = true;
-                } else if exact.is_some() or cv.is_nonzero() {
-                    no_env.unreachable = true;
-                } else {
-                    refine_env_with_expr(pool, body, yes_env.ref, condition, true);
-                    refine_env_with_expr(pool, body, no_env.ref, condition, false);
-                }
-
+                let (yes_env, no_env) = self.branch_states(env, condition);
                 let yes_val = if not yes_env.unreachable {
                     self.walk_expr(yes_env.ref, yes)
                 } else {
                     ValInfo { iv: Interval.TOP }
                 }
                 let no_val = if not no_env.unreachable {
-                    if no is n? do {
-                        self.walk_expr(no_env.ref, n)
-                    } else {
-                        ValInfo { iv: range }
-                    }
+                    if no is n? do { self.walk_expr(no_env.ref, n) } else { ValInfo { iv: range } }
                 } else {
                     ValInfo { iv: Interval.TOP }
                 }
@@ -1617,15 +1842,15 @@ impl Prover {
 
             .control_flow(.select_arm { scrutinee, plan, ... }) => {
                 let sv = self.walk_expr(env, scrutinee);
-                let p? = body.plan_of(plan) else { return ValInfo { iv: range }; }
+                let p? = self.body.*.plan_of(plan) else { return ValInfo { iv: range }; }
                 var joined = ArithEnv.unreachable_env();
                 var out_iv: ?Interval = null;
                 var all_nz = true;
                 for i in p.arms.start_usize()..p.arms.end_usize() {
-                    let arm = body.arms_slice()[i].*;
+                    let arm = self.body.*.arms_slice()[i].*;
                     continue while not arm.reachable;
                     if sv.tag is known_tag? do {
-                        if discriminant(body, i.as(u32)) is required? do {
+                        if discriminant(self.body.*, i.as(u32)) is required? do {
                             continue while known_tag != required;
                         }
                     }
@@ -1641,19 +1866,20 @@ impl Prover {
                 ValInfo { iv: out_iv.unwrap_or(range), nonzero: all_nz and out_iv.is_some() }
             },
 
-            .control_flow(.cycle { label, body: loop_body }) =>
-                self.verify_loop(env, id, label, loop_body),
+            .control_flow(.cycle { label, body: loop_body }) => self.verify_loop(env, id, label, loop_body),
 
             .control_flow(.leave { label, value }) => {
                 if value is v? do {
                     let _ = self.walk_expr(env, v);
                 }
                 var k = self.loop_stack.len();
-                while k > 0usize {
+                while k > self.loop_floor.* {
                     k -= 1usize;
                     if self.loop_stack[k].label.* == label {
-                        self.loop_stack[k].break_envs.push(env.copy());
-                        break;
+                        let edge = env.copy();
+                        env.unreachable.* = true;
+                        self.loop_stack[k].break_envs.push(edge);
+                        return ValInfo {};
                     }
                 }
                 env.unreachable.* = true;
@@ -1662,11 +1888,13 @@ impl Prover {
 
             .control_flow(.repeat(label)) => {
                 var k = self.loop_stack.len();
-                while k > 0usize {
+                while k > self.loop_floor.* {
                     k -= 1usize;
                     if self.loop_stack[k].label.* == label {
-                        self.loop_stack[k].continue_envs.push(env.copy());
-                        break;
+                        let edge = env.copy();
+                        env.unreachable.* = true;
+                        self.loop_stack[k].continue_envs.push(edge);
+                        return ValInfo {};
                     }
                 }
                 env.unreachable.* = true;
@@ -1674,7 +1902,14 @@ impl Prover {
             },
 
             .control_flow(.ret(value)) => {
-                if value is v? do {
+                if not self.in_probe.* and not self.exit_conditions.is_empty() {
+                    if value is v? do {
+                        self.walk_exit(env, v);
+                    } else {
+                        let unit = ValInfo {}
+                        self.normal_exit(env, unit.ref);
+                    }
+                } else if value is v? do {
                     let _ = self.walk_expr(env, v);
                 }
                 env.unreachable.* = true;
@@ -1683,7 +1918,7 @@ impl Prover {
 
             .aggregate(.sequence { op: _, items }) => {
                 for i in 0usize..items.len_usize() {
-                    if extra_expr(body, items, i) is item! do {
+                    if extra_expr(self.body.*, items, i) is item! do {
                         let _ = self.walk_expr(env, item);
                     }
                 }
@@ -1692,7 +1927,7 @@ impl Prover {
 
             .aggregate(.variant { decl: _, index, fields }) => {
                 for i in 0usize..fields.len_usize() {
-                    if extra_expr(body, fields, i) is f! do {
+                    if extra_expr(self.body.*, fields, i) is f! do {
                         let _ = self.walk_expr(env, f);
                     }
                 }
@@ -1701,7 +1936,7 @@ impl Prover {
 
             .aggregate(.record { decl: _, fields }) => {
                 for i in 0usize..fields.len_usize() {
-                    if extra_expr(body, fields, i) is f! do {
+                    if extra_expr(self.body.*, fields, i) is f! do {
                         let _ = self.walk_expr(env, f);
                     }
                 }
@@ -1728,15 +1963,20 @@ impl Prover {
                         let _ = self.walk_expr(env, value);
                         let s = self.walk_expr(env, start);
                         let e = self.walk_expr(env, end);
-                        let src_ty = body.ty_of(value).unwrap().core;
-                        if pool.tag_of(src_ty) == RawTermTag.primitive_bitvec {
-                            let width = pool.data_of(src_ty).as(i128);
-                            let start_le_end =
-                                if s.ref.lin is sl? and e.ref.lin is el? do {
-                                    env.eval_cmp_linexpr(RawOp.int_le, sl, el)
-                                } else {
-                                    interval_compare(RawOp.int_le, s.iv, s.ref.is_nonzero(), e.iv, e.ref.is_nonzero())
-                                }
+                        let src_ty = self.body.*.ty_of(value).unwrap().core;
+                        if self.pool.*.tag_of(src_ty) == RawTermTag.primitive_bitvec {
+                            let width = self.pool.*.data_of(src_ty).as(i128);
+                            let start_le_end = if s.ref.lin is sl? and e.ref.lin is el? do {
+                                env.eval_cmp_linexpr(RawOp.int_le, sl, el)
+                            } else {
+                                interval_compare(
+                                    RawOp.int_le,
+                                    s.iv,
+                                    s.ref.is_nonzero(),
+                                    e.iv,
+                                    e.ref.is_nonzero(),
+                                )
+                            }
                             let is_safe =
                                 s.iv.lo.ge(.finite(0i128))
                                     and e.iv.hi.le(.finite(width))
@@ -1809,9 +2049,12 @@ impl Prover {
 
             .spec_op(.condition_check { role, condition }) => {
                 let cv = self.walk_expr(env, condition);
-                let proven_true = cv.is_nonzero() or eval_bool_predicate(pool, body, env, condition) == true;
+                let proven_true =
+                    cv.is_nonzero()
+                        or eval_bool_predicate(self.pool.*, self.body.*, env, condition) == true;
                 let proven_false =
-                    cv.iv.as_exact() == 0i128 or eval_bool_predicate(pool, body, env, condition) == false;
+                    cv.iv.as_exact() == 0i128
+                        or eval_bool_predicate(self.pool.*, self.body.*, env, condition) == false;
                 if not self.in_probe.* {
                     role match {
                         .assertion => {
@@ -1835,26 +2078,32 @@ impl Prover {
                     }
                 }
                 if role matches .assertion or .assumption or .checked or .loop_invariant {
-                    refine_env_with_expr(pool, body, env, condition, true);
+                    refine_env_with_expr(self.pool.*, self.body.*, env, condition, true);
                 }
                 ValInfo { iv: range }
             },
 
             .call(_) or .call_witness(_) => {
-                if Call.read(body, id) is found! do {
+                if Call.read(self.body.*, id) is found! do {
                     if found is site? do {
                         if site.function is fexpr? do {
                             let _ = self.walk_expr(env, fexpr);
                         }
                         var arg_vals = Vec<ValInfo>.with_capacity(site.count());
                         for k in 0usize..site.count() {
-                            if site.argument(body, k) is aexpr! do {
+                            if site.argument(self.body.*, k) is aexpr! do {
                                 arg_vals.push(self.walk_expr(env, aexpr));
                             }
                         }
                         if site.callee is callee_decl? do {
-                            if callee_decl == body.owner.* {
-                                self.check_callee_requires_in_body(env, id, body, arg_vals.as_slice());
+                            if callee_decl == self.body.*.owner.* {
+                                self
+                                    .check_callee_requires_in_body(
+                                        env,
+                                        id,
+                                        self.body.*,
+                                        arg_vals.as_slice(),
+                                    );
                                 self.check_self_recursion(env, id, arg_vals.as_slice());
                             } else if self.fc.* is unit? do {
                                 if unit.upstream(callee_decl).is_none() {
@@ -1874,7 +2123,7 @@ impl Prover {
                         -- Only after that point can a receiver have been rebound.
                         if site.indexed {
                             for j in 0usize..site.arguments.len_usize() / 2usize {
-                                if reference_root(body, site, j) is local? do {
+                                if reference_root(self.body.*, site, j) is local? do {
                                     env.havoc_var(local);
                                 }
                             }
@@ -1886,7 +2135,7 @@ impl Prover {
                 -- Intrinsic / other call forms: walk inputs conservatively.
                 if view is .call(.intrinsic { inputs, ... }) do {
                     for i in 0usize..inputs.len_usize() {
-                        if extra_expr(body, inputs, i) is a! do {
+                        if extra_expr(self.body.*, inputs, i) is a! do {
                             let _ = self.walk_expr(env, a);
                         }
                     }
@@ -1895,8 +2144,10 @@ impl Prover {
                 ValInfo { iv: range }
             },
 
-            .error_op(.propagate(x)) or .error_op(.convert { value: x, ... }) or .take_view(x) or .residual(x) =>
-                self.walk_expr(env, x),
+            .error_op(.propagate(x))
+            or .error_op(.convert { value: x, ... })
+            or .take_view(x)
+            or .residual(x) => self.walk_expr(env, x),
 
             .error_op(.handle { value, before, after, ... }) => {
                 let vres = self.walk_expr(env, value);
@@ -1919,7 +2170,7 @@ impl Prover {
 
             .effect_op(.request { arguments, ... }) => {
                 for i in 0usize..arguments.len_usize() {
-                    if extra_expr(body, arguments, i) is a! do {
+                    if extra_expr(self.body.*, arguments, i) is a! do {
                         let _ = self.walk_expr(env, a);
                     }
                 }
@@ -1932,19 +2183,18 @@ impl Prover {
     }
 }
 
-pub fn verify_scalar_flow(
+fn prepare(
     pool: *SemanticPool,
     body: *BodyIr,
-    graph: *Cfg,
-    .require_static_assertions: bool = true,
-    .is_verified: bool = false,
-    .fc: ?*Fcu = null,
-) -> !VerifyErr ScalarFlow {
+    require_static_assertions: bool,
+    is_verified: bool,
+    fc: ?*Fcu,
+) -> Prover {
     let n = body.expr_count();
     var is_comptime_body = false;
     if fc is unit? do {
-        if signatures.Signature.declared(unit, body.owner.*) is decl_sig! do {
-            is_comptime_body = decl_sig.comptime_phase;
+        if signatures.Signature.declared_shape(unit, body.owner.*) is decl_sig! do {
+            is_comptime_body = decl_sig.info.comptime_phase;
         }
     }
     var p = Prover {
@@ -2009,6 +2259,43 @@ pub fn verify_scalar_flow(
         }
     }
 
+    p
+}
+
+fn prove_normal_exits(fc: *Fcu, body: *BodyIr) -> !VerifyErr Vec<?bool>
+where
+    outcomes read(fc, body) and io_effect(),
+{
+    let root = body.root.*.ok_or(VerifyErr.CfgMalformed)!;
+    var p = prepare(fc.pool, body, false, false, fc);
+    var env = ArithEnv.new();
+    p.ref.seed_entry_env(env.ref);
+    let snapshots = body.contracts.entry_snapshots.*;
+    for i in 0usize..snapshots.len_usize() {
+        let id = extra_expr(body, snapshots, i)!;
+        let node = BodyExprView<.body = body> { id: id }
+        let .local_write(.bind { local, value }) = node else { return error VerifyErr.CfgMalformed; }
+        let original = BodyExprView<.body = body> { id: value }
+        let .local_read(source) = original else { return error VerifyErr.CfgMalformed; }
+        env.ref.bind_snapshot(local.raw_u32(), source.raw_u32());
+    }
+    for _ in 0usize..body.contracts.ensures_exprs.len_usize() {
+        p.exit_conditions.push(true);
+    }
+    p.ref.walk_exit(env.ref, root);
+    p.exit_conditions
+}
+
+pub fn verify_scalar_flow(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    graph: *Cfg,
+    .require_static_assertions: bool = true,
+    .is_verified: bool = false,
+    .fc: ?*Fcu = null,
+) -> !VerifyErr ScalarFlow {
+    let n = body.expr_count();
+    var p = prepare(pool, body, require_static_assertions, is_verified, fc);
     -- Walk each region (main body + nested closure regions).
     for r in 0usize..graph.regions.len() {
         var env = ArithEnv.new();
@@ -2200,24 +2487,87 @@ test snd03_verified_fn_rejects_unproven_overflow_div_oob_requires_and_loop {
     -- 1. Unproven overflow `a + b` in `verified fn` MUST fail E7504; in safe fn it succeeds (unelided).
     if true {
         var b = BodyIrBuilder.new(DeclId.new(10u32).unwrap());
-        let a = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
-        let c = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+        let a =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: u32_ty,
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
+        let c =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: u32_ty,
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
         let ra = b.local_read(a).unwrap();
         let rc = b.local_read(c).unwrap();
         let add = b.binary(RawOp.int_add, ra, rc, u32_ty).unwrap();
         let body = b.finish(add).unwrap();
         let g = build_cfg(body.ref).unwrap();
-        let safe_res = verify_scalar_flow(pool.ref, body.ref, g.ref, .require_static_assertions = false, .is_verified = false).unwrap();
+        let safe_res =
+            verify_scalar_flow(
+                pool.ref,
+                body.ref,
+                g.ref,
+                .require_static_assertions = false,
+                .is_verified = false,
+            )
+                .unwrap();
         std.panic.assert(not safe_res.proven(add));
-        let ver_res = verify_scalar_flow(pool.ref, body.ref, g.ref, .require_static_assertions = true, .is_verified = true);
+        let ver_res =
+            verify_scalar_flow(
+                pool.ref,
+                body.ref,
+                g.ref,
+                .require_static_assertions = true,
+                .is_verified = true,
+            );
         std.panic.assert(ver_res matches error (VerifyErr.UnprovedAssertion(at) if at == add));
     }
 
     -- 2. Proven overflow-free `a + b` with `requires a <= 100 and b <= 100` PASSES in `verified fn`!
     if true {
         var b = BodyIrBuilder.new(DeclId.new(11u32).unwrap());
-        let a = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
-        let c = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+        let a =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: u32_ty,
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
+        let c =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: u32_ty,
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
         let ra0 = b.local_read(a).unwrap();
         let rc0 = b.local_read(c).unwrap();
         let lim1 = b.push_expr(RawOp.lit_u64, 100u64, u32_ty);
@@ -2232,28 +2582,79 @@ test snd03_verified_fn_rejects_unproven_overflow_div_oob_requires_and_loop {
         let add = b.binary(RawOp.int_add, ra, rc, u32_ty).unwrap();
         let body = b.finish(add).unwrap();
         let g = build_cfg(body.ref).unwrap();
-        let flow = verify_scalar_flow(pool.ref, body.ref, g.ref, .require_static_assertions = true, .is_verified = true).unwrap();
+        let flow =
+            verify_scalar_flow(
+                pool.ref,
+                body.ref,
+                g.ref,
+                .require_static_assertions = true,
+                .is_verified = true,
+            )
+                .unwrap();
         std.panic.assert(flow.proven(add));
     }
 
     -- 3. Unproven division by zero in `verified fn` MUST fail E7504.
     if true {
         var b = BodyIrBuilder.new(DeclId.new(12u32).unwrap());
-        let d = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+        let d =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: u32_ty,
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
         let ten = b.push_expr(RawOp.lit_u64, 10u64, u32_ty);
         let rd = b.local_read(d).unwrap();
         let div = b.binary(RawOp.int_div_trunc, ten, rd, u32_ty).unwrap();
         let body = b.finish(div).unwrap();
         let g = build_cfg(body.ref).unwrap();
-        let ver_res = verify_scalar_flow(pool.ref, body.ref, g.ref, .require_static_assertions = true, .is_verified = true);
+        let ver_res =
+            verify_scalar_flow(
+                pool.ref,
+                body.ref,
+                g.ref,
+                .require_static_assertions = true,
+                .is_verified = true,
+            );
         std.panic.assert(ver_res matches error (VerifyErr.UnprovedAssertion(at) if at == div));
     }
 
     -- 4. Relational DBM proof: `if i < j and j < 8 { assert(i < 8); bv8[i] }` PASSES in `verified fn`!
     if true {
         var b = BodyIrBuilder.new(DeclId.new(13u32).unwrap());
-        let i_loc = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
-        let j_loc = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+        let i_loc =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: u32_ty,
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
+        let j_loc =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: u32_ty,
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
         let ri0 = b.local_read(i_loc).unwrap();
         let rj0 = b.local_read(j_loc).unwrap();
         let c1 = b.binary(RawOp.int_lt, ri0, rj0, bool_ty).unwrap();
@@ -2265,16 +2666,38 @@ test snd03_verified_fn_rejects_unproven_overflow_div_oob_requires_and_loop {
         let ri1 = b.local_read(i_loc).unwrap();
         let eight2 = b.push_expr(RawOp.lit_u64, 8u64, u32_ty);
         let claim = b.binary(RawOp.int_lt, ri1, eight2, bool_ty).unwrap();
-        let assert_e = b.push_expr(RawOp.predicate_op, luna_body_ir.pack_sub(PredicateRole.assertion.code(), claim.raw_u32()), void_ty);
+        let assert_e =
+            b
+                .push_expr(
+                    RawOp.predicate_op,
+                    luna_body_ir.pack_sub(PredicateRole.assertion.code(), claim.raw_u32()),
+                    void_ty,
+                );
         let bv = b.push_expr(RawOp.lit_u64, 0u64, TypeRef.pure_core(TermId.ty_bv8));
         let ri2 = b.local_read(i_loc).unwrap();
         let bidx = b.binary(RawOp.bit_index, bv, ri2, bool_ty).unwrap();
         let yes_blk = b.block([assert_e].as_slice(), bidx, bool_ty).unwrap();
         let no_val = b.push_expr(RawOp.lit_bool, 0u64, bool_ty);
-        let root = b.packet_expr(RawOp.if_op, .expr(cond), [BodyOperand.expr(yes_blk), BodyOperand.expr(no_val)].as_slice(), bool_ty).unwrap();
+        let root =
+            b
+                .packet_expr(
+                    RawOp.if_op,
+                    .expr(cond),
+                    [BodyOperand.expr(yes_blk), BodyOperand.expr(no_val)].as_slice(),
+                    bool_ty,
+                )
+                .unwrap();
         let body = b.finish(root).unwrap();
         let g = build_cfg(body.ref).unwrap();
-        let flow = verify_scalar_flow(pool.ref, body.ref, g.ref, .require_static_assertions = true, .is_verified = true).unwrap();
+        let flow =
+            verify_scalar_flow(
+                pool.ref,
+                body.ref,
+                g.ref,
+                .require_static_assertions = true,
+                .is_verified = true,
+            )
+                .unwrap();
         std.panic.assert(flow.proven(assert_e));
         std.panic.assert(flow.proven(bidx));
     }
@@ -2283,26 +2706,71 @@ test snd03_verified_fn_rejects_unproven_overflow_div_oob_requires_and_loop {
     --    Same loop WITHOUT `decreases` is REJECTED in `verified fn`!
     for with_dec in 0usize..2usize {
         var b = BodyIrBuilder.new(DeclId.new(14u32 + with_dec.as(u32)).unwrap());
-        let n_loc = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: true, is_env_param: false, is_comptime: false }).unwrap();
-        let lbl = b.push_local(LocalMeta { name: SymId.empty, ty: void_ty, is_param: false, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+        let n_loc =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: u32_ty,
+                        is_param: true,
+                        is_mutable: true,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
+        let lbl =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: void_ty,
+                        is_param: false,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
 
         let rn0 = b.local_read(n_loc).unwrap();
         let zero = b.push_expr(RawOp.lit_u64, 0u64, u32_ty);
         let eq0 = b.binary(RawOp.int_eq, rn0, zero, bool_ty).unwrap();
-        let brk = b.push_expr(RawOp.break_op, luna_body_ir.pack2(lbl.raw_u32(), 0u32), TypeRef.pure_core(TermId.ty_noreturn));
+        let brk =
+            b
+                .push_expr(
+                    RawOp.break_op,
+                    luna_body_ir.pack2(lbl.raw_u32(), 0u32),
+                    TypeRef.pure_core(TermId.ty_noreturn),
+                );
         let nop = b.push_expr(RawOp.unit, 0u64, void_ty);
-        let guard = b.packet_expr(RawOp.if_op, .expr(eq0), [BodyOperand.expr(brk), BodyOperand.expr(nop)].as_slice(), void_ty).unwrap();
+        let guard =
+            b
+                .packet_expr(
+                    RawOp.if_op,
+                    .expr(eq0),
+                    [BodyOperand.expr(brk), BodyOperand.expr(nop)].as_slice(),
+                    void_ty,
+                )
+                .unwrap();
 
         let rn1 = b.local_read(n_loc).unwrap();
         let one = b.push_expr(RawOp.lit_u64, 1u64, u32_ty);
         let sub = b.binary(RawOp.int_sub, rn1, one, u32_ty).unwrap();
-        let assign = b.push_expr(RawOp.assign_local, luna_body_ir.pack2(n_loc.raw_u32(), sub.raw_u32()), void_ty);
+        let assign =
+            b.push_expr(RawOp.assign_local, luna_body_ir.pack2(n_loc.raw_u32(), sub.raw_u32()), void_ty);
 
         var stmts = Vec<ExprId>.new();
         stmts.push(guard);
         if with_dec != 0usize {
             let rn_m = b.local_read(n_loc).unwrap();
-            let dec = b.push_expr(RawOp.predicate_op, luna_body_ir.pack_sub(PredicateRole.loop_decreases.code(), rn_m.raw_u32()), void_ty);
+            let dec =
+                b
+                    .push_expr(
+                        RawOp.predicate_op,
+                        luna_body_ir.pack_sub(PredicateRole.loop_decreases.code(), rn_m.raw_u32()),
+                        void_ty,
+                    );
             stmts.push(dec);
         }
         stmts.push(assign);
@@ -2310,7 +2778,14 @@ test snd03_verified_fn_rejects_unproven_overflow_div_oob_requires_and_loop {
         let lp = b.push_expr(RawOp.loop_op, luna_body_ir.pack2(lbl.raw_u32(), lbody.raw_u32()), void_ty);
         let body = b.finish(lp).unwrap();
         let g = build_cfg(body.ref).unwrap();
-        let res = verify_scalar_flow(pool.ref, body.ref, g.ref, .require_static_assertions = true, .is_verified = true);
+        let res =
+            verify_scalar_flow(
+                pool.ref,
+                body.ref,
+                g.ref,
+                .require_static_assertions = true,
+                .is_verified = true,
+            );
         if with_dec != 0usize {
             let flow = res.unwrap();
             std.panic.assert(flow.loop_terminates(lp));
@@ -2330,10 +2805,30 @@ test cmp_callsite_requires_and_self_recursion_decreases {
 
     -- Callee `fn need_pos(x: u32) -> u32 where requires x > 0`
     let callee_decl = fc.decls.add(.exported = true);
-    let callee_sig = pool.intern(RawTermTag.function, 0u32, [TermId.ty_u32.raw_u32(), 1u32, TermId.ty_u32.raw_u32()].as_slice());
-    std.panic.assert(fc.decls.set_signature(callee_decl, luna_pool.TypeId.from_term(pool, callee_sig).unwrap()));
+    let callee_sig =
+        pool
+            .intern(
+                RawTermTag.function,
+                0u32,
+                [TermId.ty_u32.raw_u32(), 1u32, TermId.ty_u32.raw_u32()].as_slice(),
+            );
+    std
+        .panic
+        .assert(fc.decls.set_signature(callee_decl, luna_pool.TypeId.from_term(pool, callee_sig).unwrap()));
     var cb = BodyIrBuilder.new(callee_decl);
-    let cx = cb.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+    let cx =
+        cb
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: u32_ty,
+                    is_param: true,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
     let crx = cb.local_read(cx).unwrap();
     let czero = cb.push_expr(RawOp.lit_u64, 0u64, u32_ty);
     let cpre = cb.binary(RawOp.int_gt, crx, czero, bool_ty).unwrap();
@@ -2346,33 +2841,68 @@ test cmp_callsite_requires_and_self_recursion_decreases {
     -- Caller 1 (negative): calls `need_pos(0)` -> statically FALSE `requires` rejected in BOTH safe & verified!
     if true {
         var b = BodyIrBuilder.new(fc.decls.add());
-        let fref = b.push_expr(RawOp.function, callee_decl.raw_u32().as(u64), TypeRef.pure_core(callee_sig));
+        let fref =
+            b.push_expr(RawOp.function, callee_decl.raw_u32().as(u64), TypeRef.pure_core(callee_sig));
         let arg0 = b.push_expr(RawOp.lit_u64, 0u64, u32_ty);
         let call = b.call(fref, [arg0].as_slice(), u32_ty).unwrap();
         let body = b.finish(call).unwrap();
         let g = build_cfg(body.ref).unwrap();
-        let res = verify_scalar_flow(pool, body.ref, g.ref, .require_static_assertions = false, .is_verified = false, .fc = fc);
+        let res =
+            verify_scalar_flow(
+                pool,
+                body.ref,
+                g.ref,
+                .require_static_assertions = false,
+                .is_verified = false,
+                .fc = fc,
+            );
         std.panic.assert(res matches error (VerifyErr.UnprovedAssertion(at) if at == call));
     }
 
     -- Caller 2 (positive): calls `need_pos(5)` -> proven in `verified fn`!
     if true {
         var b = BodyIrBuilder.new(fc.decls.add());
-        let fref = b.push_expr(RawOp.function, callee_decl.raw_u32().as(u64), TypeRef.pure_core(callee_sig));
+        let fref =
+            b.push_expr(RawOp.function, callee_decl.raw_u32().as(u64), TypeRef.pure_core(callee_sig));
         let arg5 = b.push_expr(RawOp.lit_u64, 5u64, u32_ty);
         let call = b.call(fref, [arg5].as_slice(), u32_ty).unwrap();
         let body = b.finish(call).unwrap();
         let g = build_cfg(body.ref).unwrap();
-        let _ = verify_scalar_flow(pool, body.ref, g.ref, .require_static_assertions = true, .is_verified = true, .fc = fc).unwrap();
+        let _ =
+            verify_scalar_flow(
+                pool,
+                body.ref,
+                g.ref,
+                .require_static_assertions = true,
+                .is_verified = true,
+                .fc = fc,
+            )
+                .unwrap();
     }
 
     -- Direct self-recursion `fn countdown(n: u32) -> u32 where decreases n`:
     -- `if n == 0 { 0 } else { countdown(n - 1) }` -> proves `self_recursion_terminates()`!
     if true {
         let rec_decl = fc.decls.add();
-        std.panic.assert(fc.decls.set_signature(rec_decl, luna_pool.TypeId.from_term(pool, callee_sig).unwrap()));
+        std
+            .panic
+            .assert(
+                fc.decls.set_signature(rec_decl, luna_pool.TypeId.from_term(pool, callee_sig).unwrap()),
+            );
         var b = BodyIrBuilder.new(rec_decl);
-        let n = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+        let n =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: u32_ty,
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                    },
+                )
+                .unwrap();
         let dec_m = b.local_read(n).unwrap();
         var rcontracts = luna_body_ir.BodyContracts.EMPTY;
         rcontracts.decreases_expr = dec_m;
@@ -2387,10 +2917,27 @@ test cmp_callsite_requires_and_self_recursion_decreases {
         let next_n = b.binary(RawOp.int_sub, rn1, one, u32_ty).unwrap();
         let fref = b.push_expr(RawOp.function, rec_decl.raw_u32().as(u64), TypeRef.pure_core(callee_sig));
         let rec_call = b.call(fref, [next_n].as_slice(), u32_ty).unwrap();
-        let root = b.packet_expr(RawOp.if_op, .expr(eq0), [BodyOperand.expr(base_ret), BodyOperand.expr(rec_call)].as_slice(), u32_ty).unwrap();
+        let root =
+            b
+                .packet_expr(
+                    RawOp.if_op,
+                    .expr(eq0),
+                    [BodyOperand.expr(base_ret), BodyOperand.expr(rec_call)].as_slice(),
+                    u32_ty,
+                )
+                .unwrap();
         let body = b.finish(root).unwrap();
         let g = build_cfg(body.ref).unwrap();
-        let flow = verify_scalar_flow(pool, body.ref, g.ref, .require_static_assertions = true, .is_verified = true, .fc = fc).unwrap();
+        let flow =
+            verify_scalar_flow(
+                pool,
+                body.ref,
+                g.ref,
+                .require_static_assertions = true,
+                .is_verified = true,
+                .fc = fc,
+            )
+                .unwrap();
         std.panic.assert(flow.has_self_recursion);
         std.panic.assert(flow.self_recursion_terminates());
     }
@@ -2402,14 +2949,30 @@ test comptime_reference_invalidates_only_after_the_call_and_only_for_its_root {
     let v = TypeRef.pure_core(TermId.ty_void);
     for by_ref in [false, true] {
         var b = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
-        let slot = b.push_local(LocalMeta {
-            name: SymId.empty, ty: u, is_param: false, is_mutable: true, is_env_param: false, is_comptime: true,
-        }).unwrap();
+        let slot =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: u,
+                        is_param: false,
+                        is_mutable: true,
+                        is_env_param: false,
+                        is_comptime: true,
+                    }
+                )
+                .unwrap();
         let zero = b.push_expr(RawOp.lit_u64, 0u64, u);
         let init = b.push_expr(RawOp.let_op, luna_body_ir.pack2(slot.raw_u32(), zero.raw_u32()), v);
         let f = b.push_expr(RawOp.function, 2u64, v);
         let arg = b.local_read(slot).unwrap();
-        let packet = [BodyOperand.word(1u32), .word(0u32), .word(0u32), .word(by_ref.select(1u32, 0u32)), .expr(arg)];
+        let packet = [
+            BodyOperand.word(1u32),
+            .word(0u32),
+            .word(0u32),
+            .word(by_ref.select(1u32, 0u32)),
+            .expr(arg),
+        ];
         let call = b.packet_expr(RawOp.call, .expr(f), packet.as_slice(), v).unwrap();
         let one = b.push_expr(RawOp.lit_u64, 1u64, u);
         let after = b.local_read(slot).unwrap();

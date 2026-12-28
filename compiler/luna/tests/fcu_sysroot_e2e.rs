@@ -443,3 +443,37 @@ fn isolated_test_directories_clean_up_on_unwind() {
     assert!(!path.exists());
     assert_eq!(fs::read(sentinel).unwrap(), b"other case");
 }
+
+#[test]
+fn direct_sysroot_entries_keep_their_identity_and_upstream_dependencies() {
+    let sysroot = repo_root().join("library");
+    let work = make_temp_dir("direct_sysroot");
+    let cache = work.join("cache");
+    let layers = ["attrs", "verification", "builtin", "meta", "build", "std"];
+    for (index, name) in layers.into_iter().enumerate() {
+        let entry = sysroot.join(name).join(".").join("lib.fl");
+        for _ in 0..2 {
+            let report = check_path_fcu(&entry, &sysroot, &cache, 2).unwrap();
+            assert_eq!(report.primary_package, name);
+            assert_eq!(report.total_packages, layers.len());
+            for &upstream in &layers[..index] {
+                assert!(
+                    report
+                        .mounted_flimg_packages
+                        .iter()
+                        .chain(&report.compiled_source_packages)
+                        .any(|pkg| pkg == upstream)
+                );
+            }
+            assert_eq!(report.error_count, 0, "{name}: {:?}", report.diagnostics);
+            assert!(!report.mounted_flimg_packages.iter().any(|pkg| pkg == name));
+        }
+    }
+
+    let user = work.join("lib.fl");
+    fs::write(&user, "pub fn value() -> usize { 1usize }").unwrap();
+    let report = check_path_fcu(&user, &sysroot, &cache, 2).unwrap();
+    assert_eq!(report.primary_package, "lib");
+    assert_eq!(report.total_packages, layers.len() + 1);
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+}

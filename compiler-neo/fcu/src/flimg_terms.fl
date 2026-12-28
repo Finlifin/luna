@@ -62,6 +62,7 @@ struct TermPlan {
     symbols: OrderedMap<u32, u32>,
     local_base: u32,
     discovering: bool = false,
+    local_count: ?usize = null,
 }
 
 fn push_child(stack: *Vec<Pending>, raw: u32) -> !FlimgErr void {
@@ -378,9 +379,11 @@ impl TermPlan {
         outcomes modify(self) and kill(self.decls.buffer(), self.decls.positions_view()) and heap_effect(),
     {
         if raw >= self.local_base.* {
-            let handle? = DiskHandle.local_at(raw - self.local_base.*) else {
-                return error FlimgErr.InvalidHandle;
+            let index = raw - self.local_base.*;
+            if self.local_count.* is limit? do {
+                return error FlimgErr.InvalidHandle while index.as(usize) >= limit;
             }
+            let handle? = DiskHandle.local_at(index) else { return error FlimgErr.InvalidHandle; }
             return handle.to_u32();
         }
         if self.decls.get(raw) is saved? do {
@@ -400,6 +403,7 @@ impl TermPlan {
         pool: *SemanticPool<.A = A, .allocator = alloc>,
     ) -> !FlimgErr Tuple<Self, Section> where A :- Allocator, quote alloc: lift *A {
         var plan = self;
+        plan.local_count = decl_count;
         let n = plan.order.len();
         var rows = Vec<Info>.with_capacity(n);
         var total_extra = 0usize;

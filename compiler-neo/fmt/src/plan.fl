@@ -371,9 +371,7 @@ fn arm_plan(
 
         if count > 0usize {
             let body = tree.child(id, count - 1usize).unwrap();
-            mark
-                .arm_end
-                .* = if tree.tag(body) == .expr_block {
+            mark.arm_end.* = if tree.tag(body) == .expr_block {
                 tree.first_token(body).unwrap().index()
             } else {
                 end.index()
@@ -422,15 +420,11 @@ fn suffix_plan(
                 let k = marks.get(pos).unwrap().kind;
                 when {
                     k
-                        matches .punct_lparen
-                        or .punct_lbracket
-                        or .punct_lbrace
-                        or .punct_lt => depth += 1usize,
+                        matches .punct_lparen or .punct_lbracket or .punct_lbrace or .punct_lt =>
+                        depth += 1usize,
                     k
-                        matches .punct_rparen
-                        or .punct_rbracket
-                        or .punct_rbrace
-                        or .punct_gt => depth = depth.saturating_sub(1usize),
+                        matches .punct_rparen or .punct_rbracket or .punct_rbrace or .punct_gt =>
+                        depth = depth.saturating_sub(1usize),
                     k == TokenKind.punct_pipe and depth == 0usize => {
                         if pos > start.index() + 1usize {
                             let head = marks.get_ref(start.index()).unwrap();

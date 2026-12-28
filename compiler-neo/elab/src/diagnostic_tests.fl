@@ -250,13 +250,12 @@ test type_printer_reconstructs_owner_bound_names_and_rows {
     let input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
     var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
-    let want =
-        [
-            "fn(a: Field) -> &a.ptr *i32",
-            "fn(x: ?u32) -> ![AllocErr, IoErr] usize",
-            "fn() -> #read bool",
-            "comptime fn() -> <x: u32 |- u32>",
-        ];
+    let want = [
+        "fn(a: Field) -> &a.ptr *i32",
+        "fn(x: ?u32) -> ![AllocErr, IoErr] usize",
+        "fn() -> #read bool",
+        "comptime fn() -> <x: u32 |- u32>",
+    ];
     for i in 0usize..want.len() {
         let decl = input.decl(i + 4usize).unwrap();
         let printer = type_display.TypePrinter { fc: fc.ref, input: input, owner: decl }
@@ -283,12 +282,11 @@ test union_initialization_and_reads_have_separate_safety_rules {
 }
 
 test default_parameters_detect_direct_and_mutual_recursion {
-    let fixtures =
-        [
-            "fn first() -> u32 { first() } fn f(n:u32 = first()) -> u32 { n }",
-            "fn first() -> u32 { next() } fn next() -> u32 { first() } fn f(n:u32 = first()) -> u32 { n }",
-            "fn first() -> u32 { 1u32 } fn f(n:u32 = first()) -> u32 { n }",
-        ];
+    let fixtures = [
+        "fn first() -> u32 { first() } fn f(n:u32 = first()) -> u32 { n }",
+        "fn first() -> u32 { next() } fn next() -> u32 { first() } fn f(n:u32 = first()) -> u32 { n }",
+        "fn first() -> u32 { 1u32 } fn f(n:u32 = first()) -> u32 { n }",
+    ];
     for i in 0usize..fixtures.len() {
         var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let hir = expr_tests.frontend(fixtures[i].*, fc.ref.strings);
@@ -312,14 +310,13 @@ test default_parameters_detect_direct_and_mutual_recursion {
 }
 
 test repeated_member_or_discriminant_reports_both_declarations {
-    let fixtures =
-        [
-            "struct Bad { n:u32, n:u64 }",
-            "enum Bad { first, first }",
-            "enum Bad { first = 0x10, next = 16 }",
-            "enum Bad { first = .same, next = .same }",
-            "enum Bad { first = -3, next = -3 }",
-        ];
+    let fixtures = [
+        "struct Bad { n:u32, n:u64 }",
+        "enum Bad { first, first }",
+        "enum Bad { first = 0x10, next = 16 }",
+        "enum Bad { first = .same, next = .same }",
+        "enum Bad { first = -3, next = -3 }",
+    ];
     let codes = [diag_codes.E2103, diag_codes.E2104, diag_codes.E2105, diag_codes.E2105, diag_codes.E2105];
     for i in 0usize..fixtures.len() {
         var fc = Fcu.new(TargetSpec.host_x86_64_linux());
@@ -340,12 +337,11 @@ test repeated_member_or_discriminant_reports_both_declarations {
 }
 
 test nominal_layout_rejects_only_recursive_value_edges_and_invalid_bit_fields {
-    let fixtures =
-        [
-            "struct Head { nested:Tail } struct Tail { item:Head }",
-            "pub const small = { __flurry_packed_mode: .bit } ^attrs.packed.small struct Mask { yes:*u8 }",
-            "struct Head { nested:Tail } struct Tail { item:*Head }",
-        ];
+    let fixtures = [
+        "struct Head { nested:Tail } struct Tail { item:Head }",
+        "pub const small = { __flurry_packed_mode: .bit } ^attrs.packed.small struct Mask { yes:*u8 }",
+        "struct Head { nested:Tail } struct Tail { item:*Head }",
+    ];
     for i in 0usize..fixtures.len() {
         var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let hir = expr_tests.frontend(fixtures[i].*, fc.ref.strings);
@@ -440,14 +436,13 @@ test mismatched_runtime_quotations_print_both_source_names {
 }
 
 test grouped_variant_names_are_scoped_but_discriminants_are_enum_wide {
-    let fixtures =
-        [
-            "enum Ops { emit, left.{ emit, nested.{ emit, }, }, right.{ emit, nested.{ emit, }, }, }",
-            "enum Ops { left.{ emit, nested.{ emit, emit, }, }, right.{ emit, }, }",
-            "enum Ops { left.{ emit = 1 }, right.{ emit = 1 } }",
-            "enum Ops { left.{ emit = .send }, right.{ receive = .send } }",
-            "enum Ops { left.{ emit = 1 }, right.{ emit = 2 } }",
-        ];
+    let fixtures = [
+        "enum Ops { emit, left.{ emit, nested.{ emit, }, }, right.{ emit, nested.{ emit, }, }, }",
+        "enum Ops { left.{ emit, nested.{ emit, emit, }, }, right.{ emit, }, }",
+        "enum Ops { left.{ emit = 1 }, right.{ emit = 1 } }",
+        "enum Ops { left.{ emit = .send }, right.{ receive = .send } }",
+        "enum Ops { left.{ emit = 1 }, right.{ emit = 2 } }",
+    ];
     for i in 0usize..fixtures.len() {
         var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let hir = expr_tests.frontend(fixtures[i].*, fc.ref.strings);

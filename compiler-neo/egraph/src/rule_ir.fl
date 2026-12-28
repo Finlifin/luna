@@ -1,0 +1,386 @@
+{-
+    Tier-0 word rules. The grammar is closed over the expressions for which
+    the optimizer has a matcher. Leaves denote variables, parameters and
+    one-step subexpressions. No callback or textual formula is trusted.
+    All operands denote words of the same width. Field positions and
+    power exponents are unsigned indices, not truncated word immediates.
+-}
+use aegraph.AeSubOp;
+use builtin.math.bit_and;
+use errors.RulePkgErr;
+use luna_base.{Blake3Hasher, Digest256, SymId}
+use luna_pipeline.IsaFeatureMask;
+use std.prelude.*;
+
+pub enum RuleGuard {
+    total,
+    mask_covers_x, -- x & ~mask == 0
+    pow2,          -- d = 2^k, 0 <= k < W
+    field,         -- 0 <= start, 0 < len <= W - start
+    rotation,      -- 0 < start < W
+}
+
+derive Clone, Copy, Eq, Debug for RuleGuard;
+
+pub enum RuleInput {
+    none,
+    x,
+    y,
+    z,
+    mask,
+    pow2,
+    pow2_minus_one,
+    predecessor_x,
+    not_x,
+    product_xy,
+    field_control,
+    shifted_right_x, -- x >> start
+    low_mask,        -- 2^len - 1
+    shifted_field_x, -- x << (W - start - len)
+    sign_distance,   -- W - len
+    shifted_wrap_x,  -- x << (W - start)
+    start,
+}
+
+derive Clone, Copy, Eq, Debug for RuleInput;
+
+pub struct RuleExpr {
+    pub op: AeSubOp,
+    pub a: RuleInput,
+    pub b: RuleInput = .none,
+    pub c: RuleInput = .none,
+}
+
+derive Clone, Copy, Eq, Debug for RuleExpr;
+
+pub struct RuleBody {
+    pub rule_name: SymId,
+    pub guard: RuleGuard,
+    pub lhs: RuleExpr,
+    pub rhs: RuleExpr,
+    pub cost_delta: i16,
+}
+
+derive Clone, Copy, Eq, Debug for RuleBody;
+
+pub enum RuleFamily {
+    pow2_rem_mask,
+    redundant_mask,
+    blsr,
+    andn,
+    bextr,
+    sbfx,
+    extr,
+    madd,
+}
+
+derive Clone, Copy, Eq, Debug for RuleFamily;
+
+impl RuleFamily {
+    pure fn lane(self) -> u32 {
+        self match {
+            .pow2_rem_mask => 0u32,
+            .redundant_mask => 8u32,
+            .blsr => 16u32,
+            .andn => 24u32,
+            .bextr => 32u32,
+            .sbfx => 40u32,
+            .extr => 48u32,
+            .madd => 56u32,
+        }
+    }
+
+    pure fn supported(self, target: IsaFeatureMask) -> bool {
+        self match {
+            .pow2_rem_mask or .redundant_mask => true,
+            .blsr => target.bmi1,
+            .andn or .bextr => target.bmi1 or target.neon,
+            .sbfx or .extr or .madd => target.neon,
+        }
+    }
+
+    pub pure fn body(self, name: SymId, cost_delta: i16) -> RuleBody {
+        let (guard, lhs, rhs) = self match {
+            .pow2_rem_mask =>
+                (
+                    RuleGuard.pow2,
+                    RuleExpr { op: .int_urem, a: .x, b: .pow2 },
+                    RuleExpr { op: .bit_and, a: .x, b: .pow2_minus_one },
+                ),
+            .redundant_mask =>
+                (
+                    RuleGuard.mask_covers_x,
+                    RuleExpr { op: .bit_and, a: .x, b: .mask },
+                    RuleExpr { op: .none, a: .x },
+                ),
+            .blsr =>
+                (
+                    RuleGuard.total,
+                    RuleExpr { op: .bit_and, a: .x, b: .predecessor_x },
+                    RuleExpr { op: .bit_blsr, a: .x },
+                ),
+            .andn =>
+                (
+                    RuleGuard.total,
+                    RuleExpr { op: .bit_and, a: .not_x, b: .y },
+                    RuleExpr { op: .bit_andn, a: .x, b: .y },
+                ),
+            .bextr =>
+                (
+                    RuleGuard.field,
+                    RuleExpr { op: .bit_and, a: .shifted_right_x, b: .low_mask },
+                    RuleExpr { op: .bit_bextr, a: .x, b: .field_control },
+                ),
+            .sbfx =>
+                (
+                    RuleGuard.field,
+                    RuleExpr { op: .bit_sar, a: .shifted_field_x, b: .sign_distance },
+                    RuleExpr { op: .bit_sbfx, a: .x, b: .field_control },
+                ),
+            .extr =>
+                (
+                    RuleGuard.rotation,
+                    RuleExpr { op: .bit_or, a: .shifted_right_x, b: .shifted_wrap_x },
+                    RuleExpr { op: .bit_extr, a: .x, b: .start },
+                ),
+            .madd =>
+                (
+                    RuleGuard.total,
+                    RuleExpr { op: .int_add, a: .product_xy, b: .z },
+                    RuleExpr { op: .int_madd, a: .x, b: .y, c: .z },
+                ),
+        }
+        RuleBody { rule_name: name, guard: guard, lhs: lhs, rhs: rhs, cost_delta: cost_delta }
+    }
+}
+
+impl RuleExpr {
+    pure fn matches_expr(self, other: RuleExpr) -> bool {
+        self.op == other.op and self.a == other.a and self.b == other.b and self.c == other.c
+    }
+}
+
+impl RuleBody {
+    -- The dispatch slot is determined by the whole pattern, including
+    -- operand order, binding, guard and the nested operation.
+    pub pure fn family(self) -> ?RuleFamily {
+        let family_id: RuleFamily = self.rhs.op match {
+            .bit_and => .pow2_rem_mask,
+            .none => .redundant_mask,
+            .bit_blsr => .blsr,
+            .bit_andn => .andn,
+            .bit_bextr => .bextr,
+            .bit_sbfx => .sbfx,
+            .bit_extr => .extr,
+            .int_madd => .madd,
+            _ => return null,
+        }
+        let exact = family_id.body(self.rule_name, self.cost_delta);
+        return null while self.guard != exact.guard
+            or not self.lhs.matches_expr(exact.lhs)
+            or not self.rhs.matches_expr(exact.rhs);
+        family_id
+    }
+
+    fn digest(self) -> Digest256 {
+        var h = Blake3Hasher.new();
+        h.write_str("FLRULE2.word");
+        h.write_u32(self.rule_name.raw_u32());
+        let condition = self.guard'tag_name;
+        h.write_u32(condition.len().as(u32));
+        h.write_str(condition);
+        for expr in [self.lhs, self.rhs] {
+            h.write_u32(expr.op.code().as(u32));
+            for input in [expr.a, expr.b, expr.c] {
+                let label = input'tag_name;
+                h.write_u32(label.len().as(u32));
+                h.write_str(label);
+            }
+        }
+        h.write_u32(self.cost_delta'bitvec.as(u16).as(u32));
+        h.finish_256()
+    }
+}
+
+-- A bit of x - 1 borrows exactly when the less significant prefix is
+-- zero. This one state bit, the operand bits and the mask bit are a
+-- complete local model for the Boolean fragment at every width.
+struct BitState {
+    x: bool,
+    y: bool,
+    lower_nonzero: bool,
+    selected: bool,
+}
+
+derive Clone, Copy for BitState;
+
+impl BitState {
+    pure fn get(self, arg: RuleInput, guard: RuleGuard) -> ?bool {
+        arg match {
+            .x => self.x,
+            .y => self.y,
+            .not_x => not self.x,
+            .predecessor_x => self.x == self.lower_nonzero,
+            .mask => self.selected,
+            .pow2_minus_one => if guard == .pow2 { self.selected } else { null },
+            _ => null,
+        }
+    }
+
+    pure fn eval(self, expr: RuleExpr, guard: RuleGuard) -> ?bool {
+        return null while expr.c != .none;
+        if expr.op == .bit_blsr and expr.a == .x and expr.b == .none {
+            return self.x and self.lower_nonzero;
+        }
+        if expr.op == .int_urem and expr.a == .x and expr.b == .pow2 and guard == .pow2 {
+            -- Euclidean division by 2^k retains precisely the bits i < k.
+            return if self.selected { self.x } else { false }
+        }
+        let a = self.get(expr.a, guard)?;
+        return a while expr.op == .none and expr.b == .none;
+        let b = self.get(expr.b, guard)?;
+        expr.op match {
+            .bit_and => a and b,
+            .bit_andn => not a and b,
+            .bit_xor => a != b,
+            .bit_or => a or b,
+            _ => null,
+        }
+    }
+}
+
+-- The Boolean cube is an interpolation basis for multi-affine
+-- polynomials over Z/(2^W). Each coefficient is a finite difference
+-- with unit diagonal, even when 2 is not invertible.
+pure fn polynomial(expr: RuleExpr, x: u32, y: u32, z: u32) -> ?u32 {
+    if expr.op == .int_madd {
+        return null while expr.a != .x or expr.b != .y;
+        let c = variable_value(expr.c, x, y, z)?;
+        return x * y + c;
+    }
+    return null while expr.op != .int_add or expr.c != .none;
+    let a = if expr.a == .product_xy { x * y } else { variable_value(expr.a, x, y, z)? }
+    a + variable_value(expr.b, x, y, z)?
+}
+
+pure fn variable_value(input: RuleInput, x: u32, y: u32, z: u32) -> ?u32 {
+    input match {
+        .x => x,
+        .y => y,
+        .z => z,
+        _ => null
+    }
+}
+
+-- A projection maps each output bit to a source bit (one-based) or
+-- zero. Null denotes an ill-formed or unsupported expression.
+pure fn origin(expr: RuleExpr, guard: RuleGuard, w: u32, start: u32, len: u32, i: u32) -> ?u32 {
+    return null while expr.c != .none;
+    return i + 1u32 while expr.op == .none and expr.a == .x and expr.b == .none;
+    if guard == .rotation {
+        if expr.op == .bit_or and expr.a == .shifted_right_x and expr.b == .shifted_wrap_x {
+            let right = if i + start < w { i + start + 1u32 } else { 0u32 }
+            let left = if i >= w - start { i - (w - start) + 1u32 } else { 0u32 }
+            return right + left;
+        }
+        if expr.op == .bit_extr and expr.a == .x and expr.b == .start {
+            return (start + i) % w + 1u32;
+        }
+        return null;
+    }
+    return null while guard != .field;
+    if expr.op == .bit_and and expr.a == .shifted_right_x and expr.b == .low_mask {
+        return if i < len and i + start < w { i + start + 1u32 } else { 0u32 }
+    }
+    if expr.op == .bit_sar and expr.a == .shifted_field_x and expr.b == .sign_distance {
+        let left = w - start - len;
+        let right = w - len;
+        let shifted = if i + right >= w { w - 1u32 } else { i + right }
+        return shifted - left + 1u32;
+    }
+    return null while expr.a != .x or expr.b != .field_control;
+    expr.op match {
+        .bit_bextr => if i < len { start + i + 1u32 } else { 0u32 },
+        .bit_sbfx => if i < len { start + i + 1u32 } else { start + len },
+        _ => null,
+    }
+}
+
+-- On i < len and i >= len separately, each admitted origin function
+-- is affine in (i, start, len). Equality on the endpoints of each
+-- nested interval therefore proves equality everywhere, without a
+-- sample of data words. Rotation uses the boundary len = w - start.
+pure fn decide_projection(body: RuleBody, w: u32) -> !RulePkgErr void {
+    for v in 0u32..3u32 {
+        let len = v match {
+            0u32 => 1u32,
+            1u32 => w - 1u32,
+            _ => w
+        }
+        continue while len == 0u32 or (body.guard == .rotation and len == w);
+        for edge in 0u32..2u32 {
+            let start = if edge == 0u32 { 0u32 } else { w - len }
+            continue while body.guard == .rotation and start != w - len;
+            for corner in 0u32..4u32 {
+                let i = corner match {
+                    0u32 => 0u32,
+                    1u32 => len - 1u32,
+                    2u32 => len,
+                    _ => w - 1u32
+                }
+                continue while i == w;
+                let l? = origin(body.lhs, body.guard, w, start, len, i) else {
+                    return error RulePkgErr.SolverUnknown;
+                }
+                let r? = origin(body.rhs, body.guard, w, start, len, i) else {
+                    return error RulePkgErr.SolverUnknown;
+                }
+                if l != r {
+                    let state = ((w * 256u32 + start) * 256u32 + len) * 256u32 + i;
+                    return error RulePkgErr.CounterexampleFound { witness: state.as(u64) }
+                }
+            }
+        }
+    }
+}
+
+pub pure fn decide_word_rule(body: RuleBody, max_bits: u16) -> !RulePkgErr void {
+    return error RulePkgErr.InvalidProofCert while max_bits == 0u16 or max_bits > 128u16;
+    if body.guard == .field or body.guard == .rotation {
+        return error RulePkgErr.SolverUnknown while body.guard == .rotation and max_bits < 2u16;
+        for w in 1u32..max_bits.as(u32) + 1u32 {
+            decide_projection(body, w)!;
+        }
+        return;
+    }
+    if body.lhs.op == .int_add or body.rhs.op == .int_madd {
+        return error RulePkgErr.SolverUnknown while body.guard != .total;
+        let mask = if max_bits == 1u16 { 1u32 } else { u32.MAX }
+        for row in 0u32..8u32 {
+            let x = bit_and(row, 1u32);
+            let y = bit_and(row.wrapping_shr(1u32), 1u32);
+            let z = row.wrapping_shr(2u32);
+            let l? = polynomial(body.lhs, x, y, z) else { return error RulePkgErr.SolverUnknown; }
+            let r? = polynomial(body.rhs, x, y, z) else { return error RulePkgErr.SolverUnknown; }
+            return error RulePkgErr
+                .CounterexampleFound { witness: row.as(u64) } while bit_and(l, mask) != bit_and(r, mask);
+        }
+        return;
+    }
+    for row in 0u32..16u32 {
+        let state = BitState {
+            x: bit_and(row, 1u32) != 0u32,
+            y: bit_and(row, 2u32) != 0u32,
+            lower_nonzero: bit_and(row, 4u32) != 0u32,
+            selected: bit_and(row, 8u32) != 0u32,
+        }
+        continue while max_bits == 1u16 and state.lower_nonzero;
+        continue while body.guard == .mask_covers_x and state.x and not state.selected;
+        continue while body.guard == .pow2
+            and state.selected
+            and (max_bits == 1u16 or (max_bits == 2u16 and state.lower_nonzero));
+        let l? = state.eval(body.lhs, body.guard) else { return error RulePkgErr.SolverUnknown; }
+        let r? = state.eval(body.rhs, body.guard) else { return error RulePkgErr.SolverUnknown; }
+        return error RulePkgErr.CounterexampleFound { witness: row.as(u64) } while l != r;
+    }
+}

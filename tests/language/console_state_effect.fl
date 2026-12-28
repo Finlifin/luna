@@ -1,0 +1,30 @@
+use std.fmt.ConsoleSink;
+use std.io.IoErr;
+use std.prelude.*;
+
+struct Capture {
+    stdout: usize,
+    stderr: usize,
+}
+
+impl ConsoleSink for Capture {
+    fn write_stdout(*self, bytes: Slice<u8>) -> !IoErr void {
+        self.stdout.* += bytes.len();
+    }
+    fn write_stderr(*self, bytes: Slice<u8>) -> !IoErr void {
+        self.stderr.* += bytes.len();
+    }
+}
+
+test console_line_writer_retains_only_the_selected_sink_state {
+    var capture = Capture { stdout: 0usize, stderr: 0usize }
+    std.fmt.println<.C = Capture, .console = capture.ref>("ok")! {
+        _ => std.panic.assert(false),
+    }
+    std.fmt.eprintln<.C = Capture, .console = capture.ref>("{}!", 14u8)! {
+        _ => std.panic.assert(false),
+    }
+    std.panic.assert_eq(capture.stdout, 3usize);
+    std.panic.assert_eq(capture.stderr, 4usize);
+    std.fmt.eprint("");
+}

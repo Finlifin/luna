@@ -212,7 +212,8 @@ fn read_included(path: str, vfs: ?*Vfs) -> !MacroErr Vec<u8> {
     let overlay = fs.overlay_size(path);
     if std.fs.metadata(path) is meta! do {
         return error MacroErr.IncludeFileMissing while not meta.is_file();
-        return error MacroErr.IncludeTooLarge while overlay.is_none() and meta.len() > MAX_INCLUDE_BYTES.as(u64);
+        return error MacroErr.IncludeTooLarge while overlay.is_none()
+            and meta.len() > MAX_INCLUDE_BYTES.as(u64);
     } else {
         return error MacroErr.IncludeFileMissing while overlay.is_none();
     }
@@ -279,11 +280,9 @@ fn align_raw(text: str) -> String {
             }
 
             var n = 0usize;
-            while
-                n < common
-                    and start + n < prefix
-                    and text.byte((start + n).as(u64)) == text.byte((anchor + n).as(u64))
-            {
+            while n < common
+                and start + n < prefix
+                and text.byte((start + n).as(u64)) == text.byte((anchor + n).as(u64)) {
                 n += 1usize;
             }
 
@@ -308,11 +307,9 @@ fn align_raw(text: str) -> String {
 
         break while end == text.len() and at == end;
         var width = 0usize;
-        while
-            width < common
-                and start + width < at
-                and text.byte((start + width).as(u64)) == text.byte((anchor + width).as(u64))
-        {
+        while width < common
+            and start + width < at
+            and text.byte((start + width).as(u64)) == text.byte((anchor + width).as(u64)) {
             width += 1usize;
         }
 

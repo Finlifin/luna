@@ -104,9 +104,10 @@ impl Slot {
         let scope = self.life.scope;
         let owner = graph.parent(scope).ok_or(VerifyErr.CfgMalformed)!;
         return while flow_slots.is_in_subtree(graph, at, scope, owner);
-        error VerifyErr.UseAfterMove(
-            OwnershipIssue { id: at, local: self.local, kind: .move_while_borrowed },
-        )
+        error VerifyErr
+            .UseAfterMove(
+                OwnershipIssue { id: at, local: self.local, kind: .move_while_borrowed },
+            )
     }
 
     fn incoming(self, id: ExprId, outgoing: State, edge: cfg.EdgeKind) -> State {
@@ -243,9 +244,8 @@ impl CleanupPlan {
         -- its value ends the old lifetime inside this invocation.
         return while not slot.drop or (slot.life.capture and not replacement);
         let kind = when {
-            slot
-                .field
-                .is_some() => CleanupKind.drop_field { local: slot.local, field_idx: slot.field.unwrap() },
+            slot.field.is_some() =>
+                CleanupKind.drop_field { local: slot.local, field_idx: slot.field.unwrap() },
             slot.dynamic => CleanupKind.drop_trait_object(slot.local),
             else => CleanupKind.drop_local(slot.local),
         }
@@ -688,6 +688,10 @@ impl Machine {
 
             let edges = graph.outgoing(id);
             for j in 0usize..edges.len() {
+                -- Dispatch enters the arm before this request produces a
+                -- result. A pending argument from an earlier instruction
+                -- is still live, but the request's own temporary is not.
+                continue while id == item.id and edges[j].kind.* matches .handler(_);
                 let target = edges[j].to.*;
                 continue while target == consume or self.cells[target.index()].epoch.* == self.epoch.*;
                 self.cells[target.index()].* = FlowCell { epoch: self.epoch.*, state: State.live }
@@ -765,7 +769,13 @@ impl Evidence {
             return prior;
         }
         let report = resource_report(
-            pt, ty, overlay, self.inf, self.ptc.*, .include_sync_markers = false, .frame = self.frame.*,
+            pt,
+            ty,
+            overlay,
+            self.inf,
+            self.ptc.*,
+            .include_sync_markers = false,
+            .frame = self.frame.*,
         )! {
             _ => return error VerifyErr.MissingWitness,
         }
@@ -1237,8 +1247,8 @@ fn check_locals(
                         for j in p.arms.start_usize()..p.arms.end_usize() {
                             let arm = body.arms_slice()[j].*;
                             continue while not arm.reachable;
-                            continue while is_local_select_scrut
-                                and not program.arm_consumes.get(j).map(|a| a.whole).unwrap_or(false);
+                            continue while is_local_select_scrut and not program.arm_consumes.get(j).map(|a|
+                                a.whole).unwrap_or(false);
                             continue while is_empty_effect_abort(fc, body, arm.body);
                             m
                                 .plan
@@ -1812,11 +1822,10 @@ test wave26d_arm_scoped_match_emits_conditional_drop_and_allows_non_consuming_ar
     let some_x1 = b1.push_pattern(RawPatOp.optional_present, bind_x1.raw_u32().as(u64));
     let arm0_body1 = b1.push_expr(RawOp.optional_absent, 0u64, opt);
     let arm1_body1 = b1.local_read(opt1).unwrap();
-    let arms1 =
-        [
-            luna_body_ir.MatchArm { pattern: some_x1, body: arm0_body1 },
-            luna_body_ir.MatchArm { pattern: wild1, body: arm1_body1 },
-        ];
+    let arms1 = [
+        luna_body_ir.MatchArm { pattern: some_x1, body: arm0_body1 },
+        luna_body_ir.MatchArm { pattern: wild1, body: arm1_body1 },
+    ];
     let pi1 = b1.compile_match(opt, arms1.as_slice()).unwrap();
     let root1 = b1.match_expr(scrut1, pi1, opt).unwrap();
     let body1 = b1.finish(root1).unwrap();
@@ -1883,11 +1892,10 @@ test wave26d_arm_scoped_match_emits_conditional_drop_and_allows_non_consuming_ar
     let some_x2 = b2.push_pattern(RawPatOp.optional_present, bind_x2.raw_u32().as(u64));
     let u0 = b2.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
     let u1 = b2.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
-    let arms2 =
-        [
-            luna_body_ir.MatchArm { pattern: some_x2, body: u0 },
-            luna_body_ir.MatchArm { pattern: wild2, body: u1 },
-        ];
+    let arms2 = [
+        luna_body_ir.MatchArm { pattern: some_x2, body: u0 },
+        luna_body_ir.MatchArm { pattern: wild2, body: u1 },
+    ];
     let pi2 = b2.compile_match(opt, arms2.as_slice()).unwrap();
     let root2 = b2.match_expr(scrut2, pi2, TypeRef.pure_core(TermId.ty_unit)).unwrap();
     let body2 = b2.finish(root2).unwrap();
@@ -2048,11 +2056,10 @@ test wave26d_guarded_consuming_arm_preserves_scrutinee_on_guard_miss {
     let guard = b.push_expr(RawOp.lit_bool, 0u64, TypeRef.pure_core(TermId.ty_bool));
     let arm0_body = b.local_read(arm_local).unwrap();
     let arm1_body = b.local_read(slot).unwrap();
-    let arms =
-        [
-            luna_body_ir.MatchArm { pattern: bind_arm, guard: guard, body: arm0_body },
-            luna_body_ir.MatchArm { pattern: wild, body: arm1_body },
-        ];
+    let arms = [
+        luna_body_ir.MatchArm { pattern: bind_arm, guard: guard, body: arm0_body },
+        luna_body_ir.MatchArm { pattern: wild, body: arm1_body },
+    ];
     let pi = b.compile_match(token, arms.as_slice()).unwrap();
     let root = b.match_expr(scrut, pi, token).unwrap();
     let body = b.finish(root).unwrap();
@@ -2159,11 +2166,10 @@ test wave26d_or_pattern_inline_guards_and_copy_struct_opt_match {
     let some_rec = b1.push_pattern(RawPatOp.optional_present, rec_pat.raw_u32().as(u64));
     let u0 = b1.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
     let u1 = b1.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
-    let arms1 =
-        [
-            luna_body_ir.MatchArm { pattern: some_rec, body: u0 },
-            luna_body_ir.MatchArm { pattern: wild1, body: u1 },
-        ];
+    let arms1 = [
+        luna_body_ir.MatchArm { pattern: some_rec, body: u0 },
+        luna_body_ir.MatchArm { pattern: wild1, body: u1 },
+    ];
     let pi1 = b1.compile_match(opt_outer, arms1.as_slice()).unwrap();
     let root1 = b1.match_expr(scrut1, pi1, TypeRef.pure_core(TermId.ty_unit)).unwrap();
     let body1 = b1.finish(root1).unwrap();
@@ -2229,11 +2235,10 @@ test wave26d_or_pattern_inline_guards_and_copy_struct_opt_match {
     let or_pat = b2.or_pattern([gp1, gp2].as_slice()).unwrap();
     let arm0 = b2.local_read(x2).unwrap();
     let arm1 = b2.local_read(slot2).unwrap();
-    let arms2 =
-        [
-            luna_body_ir.MatchArm { pattern: or_pat, body: arm0 },
-            luna_body_ir.MatchArm { pattern: wild2, body: arm1 },
-        ];
+    let arms2 = [
+        luna_body_ir.MatchArm { pattern: or_pat, body: arm0 },
+        luna_body_ir.MatchArm { pattern: wild2, body: arm1 },
+    ];
     let pi2 = b2.compile_match(probe_ty, arms2.as_slice()).unwrap();
     let root2 = b2.match_expr(scrut2, pi2, probe_ty).unwrap();
     let body2 = b2.finish(root2).unwrap();
@@ -2324,11 +2329,10 @@ test wave26d_null_arm_vacates_optional_payload_without_spurious_drop {
     let none1 = b1.push_pattern(RawPatOp.optional_absent, 0u64);
     let arm0_1 = b1.local_read(v1).unwrap();
     let arm1_1 = b1.local_read(q1).unwrap();
-    let arms1 =
-        [
-            luna_body_ir.MatchArm { pattern: some_v1, body: arm0_1 },
-            luna_body_ir.MatchArm { pattern: none1, body: arm1_1 },
-        ];
+    let arms1 = [
+        luna_body_ir.MatchArm { pattern: some_v1, body: arm0_1 },
+        luna_body_ir.MatchArm { pattern: none1, body: arm1_1 },
+    ];
     let pi1 = b1.compile_match(opt, arms1.as_slice()).unwrap();
     let root1 = b1.match_expr(scrut1, pi1, token).unwrap();
     let body1 = b1.finish(root1).unwrap();
@@ -2400,11 +2404,10 @@ test wave26d_null_arm_vacates_optional_payload_without_spurious_drop {
     let v2_read = b2.local_read(v2).unwrap();
     let arm0_2 = b2.push_expr(RawOp.optional_present, v2_read.raw_u32().as(u64), opt);
     let arm1_2 = b2.local_read(p2).unwrap();
-    let arms2 =
-        [
-            luna_body_ir.MatchArm { pattern: some_v2, body: arm0_2 },
-            luna_body_ir.MatchArm { pattern: none2, body: arm1_2 },
-        ];
+    let arms2 = [
+        luna_body_ir.MatchArm { pattern: some_v2, body: arm0_2 },
+        luna_body_ir.MatchArm { pattern: none2, body: arm1_2 },
+    ];
     let pi2 = b2.compile_match(opt, arms2.as_slice()).unwrap();
     let root2 = b2.match_expr(scrut2, pi2, opt).unwrap();
     let body2 = b2.finish(root2).unwrap();

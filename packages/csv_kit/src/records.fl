@@ -1,5 +1,5 @@
 use builtin.fmt.{ByteWriter, Display}
-use cursor.{CsvCursor, CsvOptions}
+use cursor.{CsvCursor, CsvOptions, ScannedField}
 use errors.CsvErr;
 use std.prelude.*;
 use writer.{CsvWriter, QuoteMode, write_quote_runs}
@@ -53,15 +53,26 @@ pub struct Rows where T {
     done: bool,
 }
 
-fn unescape(cursor: *CsvCursor, scratch: *String) -> &(cursor, scratch) !RecordErr Tuple<str, bool> {
+fn read_field(cursor: *CsvCursor, scratch: *String) -> !RecordErr ScannedField
+where
+    outcomes modify(cursor, scratch) and kill(scratch.live_view(), scratch.buffer()) and heap_effect(),
+{
     let field = cursor.scan_field()! { e => return error RecordErr.Syntax(e), }
-    let text = cursor.input.*.slice(field.start.as(u64), field.end.as(u64)).unwrap();
-    return (text, field.row_done) while not field.escaped;
-    scratch.clear();
-    write_quote_runs(text, cursor.options.quote_char.*, QuoteMode.unescape, scratch)! {
-        _ => builtin.control.runtime_abort(),
+    if field.escaped {
+        let text = cursor.input.*.slice(field.start.as(u64), field.end.as(u64)).unwrap();
+        scratch.clear();
+        write_quote_runs(text, cursor.options.quote_char.*, QuoteMode.unescape, scratch)! {
+            _ => builtin.control.runtime_abort(),
+        }
     }
-    return (scratch.as_str(), field.row_done);
+    field
+}
+
+fn field_text(field: ScannedField, input: str, scratch: *String) -> &(input, scratch.buffer()) str
+where outcomes read(input, scratch) and system()
+{
+    return scratch.as_str() while field.escaped;
+    input.slice(field.start.as(u64), field.end.as(u64)).unwrap()
 }
 
 pub fn rows(comptime T: Type, input: str, .options: CsvOptions = CsvOptions.new()) -> &input !RecordErr Rows<T> {
@@ -74,7 +85,9 @@ pub fn rows(comptime T: Type, input: str, .options: CsvOptions = CsvOptions.new(
         return error RecordErr.MissingHeader while not cursor.ref.begin_row();
         var header = Vec<String>.new();
         while true {
-            let (text, last) = unescape(cursor.ref, scratch.ref)!;
+            let field = read_field(cursor.ref, scratch.ref)!;
+            let last = field.row_done;
+            let text = field_text(field, cursor.input, scratch.ref);
             for j in 0usize..header.len() {
                 return error RecordErr.DuplicateHeader while header[j].as_str() == text;
             }
@@ -102,8 +115,8 @@ pub fn rows(comptime T: Type, input: str, .options: CsvOptions = CsvOptions.new(
 }
 
 impl Rows<T> where T {
-    pub fn next(*self) -> !RecordErr ?T
-    where outcomes modify(self) and kill(self.scratch.buffer()) and heap_effect()
+    pub fn next(*self) -> &empty_view() !RecordErr ?T
+    where outcomes modify(self) and kill(self.scratch.live_view(), self.scratch.buffer()) and heap_effect()
     {
         return null while self.done.* or not self.cursor.begin_row();
         self.done.* = true;
@@ -112,11 +125,14 @@ impl Rows<T> where T {
         var record = meta.StructInit<T>.new();
         var col = 0usize;
         while true {
-            let (text, last) = unescape(self.cursor, self.scratch)!;
+            let field = read_field(self.cursor, self.scratch)!;
+            let last = field.row_done;
+            let text = field_text(field, self.cursor.input.*, self.scratch);
             inline for i in 0..fields.len() {
                 const f = field_at(fields, i);
                 if self.columns[i.as(usize)].* == col {
-                    let value? = parse(f.Type(), text) else { return error RecordErr.InvalidValue(line, col + 1usize); }
+                    const Field = f.Type();
+                    let value? = parse(Field, text) else { return error RecordErr.InvalidValue(line, col + 1usize); }
                     record.put(f, value);
                 }
             }
@@ -130,7 +146,7 @@ impl Rows<T> where T {
     }
 }
 
-pub fn from_str(comptime T: Type, input: str, .options: CsvOptions = CsvOptions.new()) -> &input !RecordErr Vec<T> {
+pub fn from_str(comptime T: Type, input: str, .options: CsvOptions = CsvOptions.new()) -> &empty_view() !RecordErr Vec<T> {
     var reader = rows(T, input, .options = options)!;
     var result = Vec<T>.new();
     while (reader.ref.next()!) is item? do { result.push(item); }
@@ -162,7 +178,7 @@ impl WriteCell for T where T :- Display, requires not Type.predicates.is_optiona
 
 impl:record_writer CsvWriter {
     pub fn write_header(*self, comptime T: Type, out: *W) -> !W.Err void
-    where W :- ByteWriter, outcomes modify(self, out) and heap_effect()
+    where W :- ByteWriter, outcomes modify(self) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out)
     {
         const fields = T.fields();
         inline for i in 0..fields.len() {
@@ -173,7 +189,7 @@ impl:record_writer CsvWriter {
     }
 
     pub fn write_row(*self, row: *T, out: *W) -> !W.Err void
-    where T, W :- ByteWriter, outcomes modify(self, out, row) and heap_effect()
+    where T, W :- ByteWriter, outcomes modify(self, row) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out)
     {
         const fields = T.fields();
         var scratch = String.new();

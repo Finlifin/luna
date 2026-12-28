@@ -4753,6 +4753,62 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn wide_simd_optional_preserves_all_lanes() {
+    build_and_run_ok(
+        "wide_simd_optional",
+        r#"
+use std.simd.Simd;
+
+pub fn main() {
+    var vec = Simd<u64, 16>.splat(0u64);
+    for lane in 0usize..16usize {
+        vec = vec.with(lane, lane.as(u64) + 1u64).unwrap();
+    }
+    for lane in 0usize..16usize {
+        let expected = lane.as(u64) + 1u64;
+        std.panic.assert(vec.get(lane).unwrap() == expected);
+        std.panic.assert(vec.eq(Simd<u64, 16>.splat(expected)).to_bitmask() == 1u64.wrapping_shl(lane.as(u32)));
+    }
+    std.panic.assert(vec.with(16usize, 0u64) matches null);
+    std.panic.assert(Type.size_of(?Simd<u64, 16>) == 2usize * Type.size_of(Simd<u64, 16>));
+}
+"#,
+    );
+}
+
+#[test]
+fn runtime_env_for_optional_niche_drop_discriminator() {
+    build_and_run_ok(
+        "option_case_drop_env",
+        r#"
+use std.mem.{Allocator, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+use std.string.CompactStr;
+
+fn consume(value: ?CompactStr<.A = A, .allocator = alloc>)
+where A :- Allocator, quote alloc: lift *A
+{
+    let _ = value;
+}
+
+pub fn main() {
+    var bytes = Array<u8, 128>.from_repeat(0u8);
+    let layout = Layout.array(u8, 128u64).unwrap();
+    var fixed = unsafe { FixedBufferAllocator.from_raw_block(RawBlock.from_ptr(bytes.as_mut_ptr(), layout)) }
+    let text: ?CompactStr<.A = FixedBufferAllocator, .allocator = fixed.ref> =
+        CompactStr<.A = FixedBufferAllocator, .allocator = fixed.ref>.try_from_str("an owned value requiring more than 23 bytes").unwrap();
+    std.panic.assert(fixed.live_allocations() == 1usize);
+    consume(text);
+    std.panic.assert(fixed.live_allocations() == 0usize);
+    let none: ?CompactStr<.A = FixedBufferAllocator, .allocator = fixed.ref> = null;
+    consume(none);
+    std.panic.assert(fixed.live_allocations() == 0usize);
+}
+"#,
+    );
+}
+
+#[test]
 fn runtime_env_for_nested_elements_and_value_quotes() {
     build_and_run_ok(
         "runtime_env_carriers",

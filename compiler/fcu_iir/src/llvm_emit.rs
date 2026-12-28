@@ -2238,18 +2238,13 @@ pub fn physical_type_size_align_for_target(
             (stride.saturating_mul(*len), ea.max(1))
         }
         PhysicalLlvmType::Vector { elem, len } => {
-            let (es, ea) = physical_type_size_align_for_target(elem, target);
-            let total = es.saturating_mul(*len as u64);
-            let align = if total == 0 {
-                ea.max(1)
-            } else {
-                total
-                    .checked_next_power_of_two()
-                    .unwrap_or(64)
-                    .clamp(ea.max(1), 64)
-            };
-            let size = total.div_ceil(align) * align;
-            (size, align)
+            let (size, align) = physical_type_size_align_for_target(elem, target);
+            let layout = semantic_pool::layout::fixed_vector_layout(
+                semantic_pool::layout::TypeLayout { size, align },
+                u64::from(*len),
+            )
+            .expect("physical vector width fits the layout domain");
+            (layout.size, layout.align)
         }
         PhysicalLlvmType::Struct { fields, packed } => {
             if fields.is_empty() {

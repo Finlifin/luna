@@ -4,6 +4,39 @@ use luna_pool.{RawTermTag, SemanticPool, TermId}
 use std.prelude.*;
 use val.ComptimeVal;
 
+test staged_type_references_require_an_earlier_same_owner_definition {
+    var pool = SemanticPool.new();
+    var arena = ComptimeArena.new();
+    let edge = pool.alloc_term(RawTermTag.rigid_type, 0x8000_0000u32);
+    let wrapped = pool.alloc_term(RawTermTag.optional, edge.raw_u32());
+    let v = ComptimeVal.from_term_id(wrapped);
+    std.panic.assert(arena.freeze_to_term(pool.ref, v, TermId.ty_type) matches error .EscapingReference);
+    var entries = Vec<reflection.Staged>.new();
+    let key = luna_fcu.SynthDeclKey {
+        owner_unit_id: 7u32,
+        site_seq: 0u32,
+        kind: .structure,
+        canonical_hash: luna_base.Digest128.hash_str("field"),
+    }
+    let def = luna_fcu.SynthDefinition { key: key, packet: TermId.val_unit }
+    entries
+        .push(
+            reflection.Staged {
+                key: ComptimeVal.from_abstract_param(0u32),
+                payload: ComptimeVal.UNIT,
+                definition: def,
+            },
+        );
+    var active = reflection.Predecessors { entries: entries.ref, owner: 7u32, before: 0usize }
+    std.panic.assert(arena.audited_descriptor(pool.ref, wrapped, active) matches error .EscapingReference);
+    active.before = 1usize;
+    active.owner = 8u32;
+    std.panic.assert(arena.audited_descriptor(pool.ref, wrapped, active) matches error .EscapingReference);
+    active.owner = 7u32;
+    std.panic.assert_eq(arena.audited_descriptor(pool.ref, wrapped, active).unwrap(), wrapped);
+    std.panic.assert(arena.freeze_to_term(pool.ref, v, TermId.ty_type) matches error .EscapingReference);
+}
+
 test slot_cow_and_budget {
     var pool = SemanticPool.new();
     var arena = ComptimeArena.new();
@@ -58,13 +91,12 @@ test boundary_rejects_nested_handles_before_any_child_is_interned {
     let handle = pool.intern(RawTermTag.val_store_handle, 1u32, data.as_slice());
     let packet = [TermId.ty_any.raw_u32(), u32.MAX, 1u32, handle.raw_u32()];
     let hidden = pool.intern(RawTermTag.val_nominal, 0u32, packet.as_slice());
-    let unsafe_values =
-        [
-            ComptimeVal.from_slot_ref(3u32),
-            ComptimeVal.from_code(2u32),
-            ComptimeVal.from_term_id(hidden),
-            ComptimeVal.from_abstract_param(0u32),
-        ];
+    let unsafe_values = [
+        ComptimeVal.from_slot_ref(3u32),
+        ComptimeVal.from_code(2u32),
+        ComptimeVal.from_term_id(hidden),
+        ComptimeVal.from_abstract_param(0u32),
+    ];
     let before = pool.local_term_count();
     let first = arena.signed(71171i64, TermId.ty_i32).unwrap();
     for j in 0usize..unsafe_values.len() {
@@ -109,7 +141,8 @@ test arena_compact_reclaims_dead_lists_and_preserves_snapshots {
     let e0 = arena.signed(10i64, TermId.ty_i64).unwrap();
     let e1 = arena.signed(20i64, TermId.ty_i64).unwrap();
     let snapshot_elems = [e0, e1];
-    var snapshot = arena.aggregate(ArenaObjKind.LIST, TermId.ty_any, u32.MAX, snapshot_elems.as_slice()).unwrap();
+    var snapshot =
+        arena.aggregate(ArenaObjKind.LIST, TermId.ty_any, u32.MAX, snapshot_elems.as_slice()).unwrap();
     var current = snapshot;
 
     for step in 0usize..80usize {
@@ -197,11 +230,30 @@ test gc_list_concat_loop_stays_within_tight_arena_budget_in_both_tiers {
     let limit = b.push_expr(luna_body_ir.RawOp.lit_i64, 120u64, i_ty);
     let seed = b.push_expr(luna_body_ir.RawOp.lit_i64, 77u64, i_ty);
     let seed_ops = [luna_body_ir.BodyOperand.expr(seed)];
-    let init_list = b.packet_expr(luna_body_ir.RawOp.array, .word(1u32), seed_ops.as_slice(), l_ty).unwrap();
-    let init_count = b.push_expr(luna_body_ir.RawOp.let_op, luna_body_ir.pack2(count_loc.raw_u32(), zero.raw_u32()), u_ty);
-    let init_l = b.push_expr(luna_body_ir.RawOp.let_op, luna_body_ir.pack2(list_loc.raw_u32(), init_list.raw_u32()), u_ty);
+    let init_list =
+        b.packet_expr(luna_body_ir.RawOp.array, .word(1u32), seed_ops.as_slice(), l_ty).unwrap();
+    let init_count =
+        b
+            .push_expr(
+                luna_body_ir.RawOp.let_op,
+                luna_body_ir.pack2(count_loc.raw_u32(), zero.raw_u32()),
+                u_ty,
+            );
+    let init_l =
+        b
+            .push_expr(
+                luna_body_ir.RawOp.let_op,
+                luna_body_ir.pack2(list_loc.raw_u32(), init_list.raw_u32()),
+                u_ty,
+            );
     let read_init_l = b.local_read(list_loc).unwrap();
-    let init_snap = b.push_expr(luna_body_ir.RawOp.let_op, luna_body_ir.pack2(snap_loc.raw_u32(), read_init_l.raw_u32()), u_ty);
+    let init_snap =
+        b
+            .push_expr(
+                luna_body_ir.RawOp.let_op,
+                luna_body_ir.pack2(snap_loc.raw_u32(), read_init_l.raw_u32()),
+                u_ty,
+            );
 
     let rc = b.local_read(count_loc).unwrap();
     let cond = b.binary(luna_body_ir.RawOp.int_lt, rc, limit, b_ty).unwrap();
@@ -211,9 +263,21 @@ test gc_list_concat_loop_stays_within_tight_arena_budget_in_both_tiers {
     let c2 = b.binary(luna_body_ir.RawOp.list_concat, s1, s1, l_ty).unwrap();
     let c4 = b.binary(luna_body_ir.RawOp.list_concat, c2, c2, l_ty).unwrap();
     let c8 = b.binary(luna_body_ir.RawOp.list_concat, c4, c4, l_ty).unwrap();
-    let store_l = b.push_expr(luna_body_ir.RawOp.assign_local, luna_body_ir.pack2(list_loc.raw_u32(), c8.raw_u32()), u_ty);
+    let store_l =
+        b
+            .push_expr(
+                luna_body_ir.RawOp.assign_local,
+                luna_body_ir.pack2(list_loc.raw_u32(), c8.raw_u32()),
+                u_ty,
+            );
     let next_c = b.binary(luna_body_ir.RawOp.int_add, rc, one, i_ty).unwrap();
-    let store_c = b.push_expr(luna_body_ir.RawOp.assign_local, luna_body_ir.pack2(count_loc.raw_u32(), next_c.raw_u32()), u_ty);
+    let store_c =
+        b
+            .push_expr(
+                luna_body_ir.RawOp.assign_local,
+                luna_body_ir.pack2(count_loc.raw_u32(), next_c.raw_u32()),
+                u_ty,
+            );
     let step_stmts = [store_l, store_c];
     let step_blk = b.block(step_stmts.as_slice(), zero, i_ty).unwrap();
     let if_ops = [luna_body_ir.BodyOperand.expr(step_blk), .expr(brk)];

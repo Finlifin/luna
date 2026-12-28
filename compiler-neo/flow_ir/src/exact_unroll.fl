@@ -8,27 +8,39 @@ use luna_base.ExtraSlice;
 use luna_pool.TermId;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
-use unroll.{CountedThetaInfo, flow_const_int_of, lookup_val_remap, try_clone_flat_node_remapped,
-    try_emit_const_int, try_encode_packet_raw_tys, try_insert_nodes_before}
+use unroll.{
+    CountedThetaInfo,
+    flow_const_int_of,
+    lookup_val_remap,
+    try_clone_flat_node_remapped,
+    try_emit_const_int,
+    try_encode_packet_raw_tys,
+    try_insert_nodes_before,
+}
 
 fn is_guard(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, id: FlowNodeId, body: FlowRegionId,
-) -> bool
-where A: Type, requires A :- Allocator, quote alloc: lift *A
-{
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    id: FlowNodeId,
+    body: FlowRegionId,
+) -> bool where A: Type, requires A :- Allocator, quote alloc: lift *A {
     let pkt? = graph.decode_packet(id) else { return false; }
     return false while pkt.aux.len() != 2u32 or pkt.val_in.len() != 1u32 or not pkt.val_out_tys.is_empty();
     var traps = 0usize;
     for i in 0usize..2usize {
         let rid? = FlowRegionId.new(graph.packet_aux(pkt, i).unwrap()) else { return false; }
         let arm? = graph.region_row(rid) else { return false; }
-        return false while arm.parent != body or arm.owner_node != id or arm.kind != .gamma
-            or not arm.args.is_empty() or not arm.results.is_empty();
+        return false while arm.parent != body
+            or arm.owner_node != id
+            or arm.kind != .gamma
+            or not arm.args.is_empty()
+            or not arm.results.is_empty();
         for j in arm.nodes.start_usize()..arm.nodes.end_usize() {
             let node = FlowNodeId.new(graph.extra_word(j).unwrap()).unwrap();
             let hot = graph.hot_row(node).unwrap();
             continue while hot.flags.is_dead;
-            return false while hot.op != .runtime_trap or hot.flags.is_volatile or hot.flags.has_dialect_ext;
+            return false while hot.op != .runtime_trap
+                or hot.flags.is_volatile
+                or hot.flags.has_dialect_ext;
             let trap? = graph.decode_packet(node) else { return false; }
             return false while not trap.val_in.is_empty();
             traps += 1usize;
@@ -38,15 +50,17 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
 }
 
 fn trip_count(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, info: CountedThetaInfo, cap: u32,
-) -> ?u32
-where A: Type, requires A :- Allocator, quote alloc: lift *A
-{
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    info: CountedThetaInfo,
+    cap: u32,
+) -> ?u32 where A: Type, requires A :- Allocator, quote alloc: lift *A {
     let t = info.iv_ty.term();
-    return null while info.is_signed or (t != TermId.ty_u32 and t != TermId.ty_u64 and t != TermId.ty_usize);
+    return null while info.is_signed
+        or (t != TermId.ty_u32 and t != TermId.ty_u64 and t != TermId.ty_usize);
     let packet = graph.decode_packet(info.theta_nid)?;
     let row = graph.region_row(info.body_rid)?;
-    return null while row.owner_node != info.theta_nid or row.parent != info.parent_rid
+    return null while row.owner_node != info.theta_nid
+        or row.parent != info.parent_rid
         or packet.val_out_tys.len_usize() != info.n_carried;
     let start = flow_const_int_of(graph, info.iv_init)?;
     let bound = flow_const_int_of(graph, info.limit_val)?;
@@ -65,10 +79,9 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
 }
 
 fn duplicate_guard(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, copy: FlowNodeId,
-) -> ![AllocErr, FlowErr] void
-where A: Type, requires A :- Allocator, quote alloc: lift *A
-{
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    copy: FlowNodeId,
+) -> ![AllocErr, FlowErr] void where A: Type, requires A :- Allocator, quote alloc: lift *A {
     var hot = graph.hot_row(copy).unwrap();
     let packet = graph.decode_packet(copy).unwrap();
     var arms = Vec<u32, .A = A, .allocator = alloc>.new();
@@ -82,7 +95,14 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         for j in row.nodes.start_usize()..row.nodes.end_usize() {
             let id = FlowNodeId.new(graph.extra_word(j).unwrap()).unwrap();
             continue while graph.hot_row(id).unwrap().flags.is_dead;
-            let trap = try_clone_flat_node_remapped(graph, id, fresh, Slice<u32>.empty(), Slice<FlowValId>.empty())!;
+            let trap =
+                try_clone_flat_node_remapped(
+                    graph,
+                    id,
+                    fresh,
+                    Slice<u32>.empty(),
+                    Slice<FlowValId>.empty(),
+                )!;
             nodes.try_push(trap.raw_u32())!;
         }
         row.nodes = graph.try_push_extra_words(nodes.as_slice())!;
@@ -90,20 +110,32 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     }
     var inputs = Vec<StateChainId, .A = A, .allocator = alloc>.new();
     var outputs = Vec<StateChainId, .A = A, .allocator = alloc>.new();
-    for i in 0usize..packet.state_in.len_usize() { inputs.try_push(graph.packet_state_in(packet, i).unwrap())!; }
-    for i in 0usize..packet.state_out.len_usize() { outputs.try_push(graph.packet_state_out(packet, i).unwrap())!; }
+    for i in 0usize..packet.state_in.len_usize() {
+        inputs.try_push(graph.packet_state_in(packet, i).unwrap())!;
+    }
+    for i in 0usize..packet.state_out.len_usize() {
+        outputs.try_push(graph.packet_state_out(packet, i).unwrap())!;
+    }
     let pred = graph.packet_val_in(packet, 0usize).unwrap();
-    hot.data = try_encode_packet_raw_tys(graph, [pred].as_slice(), inputs.as_slice(), Slice<u32>.empty(),
-        outputs.as_slice(), arms.as_slice())!;
+    hot.data =
+        try_encode_packet_raw_tys(
+            graph,
+            [pred].as_slice(),
+            inputs.as_slice(),
+            Slice<u32>.empty(),
+            outputs.as_slice(),
+            arms.as_slice(),
+        )!;
     graph.try_update_hot_row(copy, hot)!;
 }
 
 fn expand(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, info: CountedThetaInfo, trips: u32,
-    inputs: Slice<StateChainId>, outputs: Slice<StateChainId>,
-) -> ![AllocErr, FlowErr] void
-where A: Type, requires A :- Allocator, quote alloc: lift *A
-{
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    info: CountedThetaInfo,
+    trips: u32,
+    inputs: Slice<StateChainId>,
+    outputs: Slice<StateChainId>,
+) -> ![AllocErr, FlowErr] void where A: Type, requires A :- Allocator, quote alloc: lift *A {
     var owner = graph.hot_row(info.theta_nid).unwrap();
     var row = graph.region_row(info.body_rid).unwrap();
     let packet = graph.decode_packet(info.theta_nid).unwrap();
@@ -138,12 +170,23 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
                         let arg = graph.packet_val_in(pkt, i).unwrap();
                         args.try_push(lookup_val_remap(keys.as_slice(), values.as_slice(), arg))!;
                     }
-                    if not args.is_empty() { graph.try_replace_packet_inputs(source, args.as_slice())!; }
+                    if not args.is_empty() {
+                        graph.try_replace_packet_inputs(source, args.as_slice())!;
+                    }
                 }
                 nodes.try_push(source.raw_u32())!;
             } else {
-                let copy = try_clone_flat_node_remapped(graph, source, info.body_rid, keys.as_slice(), values.as_slice())!;
-                if hot.op == .gamma_branch { duplicate_guard(graph, copy)!; }
+                let copy =
+                    try_clone_flat_node_remapped(
+                        graph,
+                        source,
+                        info.body_rid,
+                        keys.as_slice(),
+                        values.as_slice(),
+                    )!;
+                if hot.op == .gamma_branch {
+                    duplicate_guard(graph, copy)!;
+                }
                 nodes.try_push(copy.raw_u32())!;
                 keys.try_push(FlowValId.out_at(source.raw_u32()).unwrap().raw_u32())!;
                 values.try_push(FlowValId.out_at(copy.raw_u32()).unwrap())!;
@@ -151,7 +194,8 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         }
         for k in 0usize..info.n_carried {
             let word = graph.extra_word(row.results.start_usize() + 1usize + k).unwrap();
-            current.set(k, lookup_val_remap(keys.as_slice(), values.as_slice(), FlowValId.new(word).unwrap()));
+            current
+                .set(k, lookup_val_remap(keys.as_slice(), values.as_slice(), FlowValId.new(word).unwrap()));
         }
     }
 
@@ -161,7 +205,9 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     row.args = ExtraSlice.EMPTY;
     row.nodes = graph.try_push_extra_words(nodes.as_slice())!;
     var results = Vec<u32, .A = A, .allocator = alloc>.new();
-    for k in 0usize..info.n_carried { results.try_push(current[k].*.raw_u32())!; }
+    for k in 0usize..info.n_carried {
+        results.try_push(current[k].*.raw_u32())!;
+    }
     row.results = graph.try_push_extra_words(results.as_slice())!;
     graph.try_update_region_row(info.body_rid, row)!;
     var skip = row;
@@ -171,8 +217,15 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     var prefix = Vec<u32, .A = A, .allocator = alloc>.new();
     let yes = try_emit_const_int(graph, info.parent_rid, info.cmp_ty, 1u64, prefix.ref)!;
     owner.op = .gamma_branch;
-    owner.data = try_encode_packet_raw_tys(graph, [yes].as_slice(), inputs, types.as_slice(), outputs,
-        [info.body_rid.raw_u32(), other.raw_u32()].as_slice())!;
+    owner.data =
+        try_encode_packet_raw_tys(
+            graph,
+            [yes].as_slice(),
+            inputs,
+            types.as_slice(),
+            outputs,
+            [info.body_rid.raw_u32(), other.raw_u32()].as_slice(),
+        )!;
     graph.try_update_hot_row(info.theta_nid, owner)!;
     try_insert_nodes_before(graph, info.parent_rid, info.theta_nid, prefix.as_slice())!;
 }

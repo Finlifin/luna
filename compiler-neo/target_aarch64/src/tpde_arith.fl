@@ -33,8 +33,11 @@ fn infer_int_width_and_signed(ty_opt: ?TypeId) -> Tuple<u32, bool> {
     when {
         t == TermId.ty_u32 => (32u32, false),
         t == TermId.ty_i32 => (32u32, true),
-        t == TermId.ty_u8 or t == TermId.ty_u16 or t == TermId.ty_u64 or t == TermId.ty_usize or t == TermId.ty_bool =>
-            (64u32, false),
+        t == TermId.ty_u8
+            or t == TermId.ty_u16
+            or t == TermId.ty_u64
+            or t == TermId.ty_usize
+            or t == TermId.ty_bool => (64u32, false),
         else => (64u32, true),
     }
 }
@@ -76,7 +79,10 @@ where
         }
     }
 
-    fn try_emit_cmov_body(*self, dst: Gpr64, cr: Gpr64, tr: Gpr64, fr: Gpr64) -> ![AllocErr, Aarch64CodegenErr] void {
+    fn try_emit_cmov_body(*self, dst: Gpr64, cr: Gpr64, tr: Gpr64, fr: Gpr64) -> ![
+        AllocErr,
+        Aarch64CodegenErr,
+    ] void {
         map_enc(self.code.try_cmp_imm(RegWidth.w64, cr.as_sp(), 0u16))!;
         self.code.try_csel(RegWidth.w64, dst.as_zr(), tr.as_zr(), fr.as_zr(), CondCode.ne)!;
     }
@@ -157,7 +163,17 @@ where
                 map_enc(self.code.try_cmp_imm(RegWidth.w64, Gpr64.x17.as_sp(), 64u16))!;
                 map_enc(self.code.try_b_cond_label(CondCode.hs, done_lbl))!;
                 self.code.try_neg_reg(RegWidth.w64, Gpr64.x17.as_zr(), Gpr64.x17.as_zr())!;
-                map_enc(self.code.try_add_imm(RegWidth.w64, Gpr64.x17.as_sp(), Gpr64.x17.as_sp(), 64u16, Shift12.lsl0))!;
+                map_enc(
+                    self
+                        .code
+                        .try_add_imm(
+                            RegWidth.w64,
+                            Gpr64.x17.as_sp(),
+                            Gpr64.x17.as_sp(),
+                            64u16,
+                            Shift12.lsl0,
+                        ),
+                )!;
                 self.code.try_lslv(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
                 self.code.try_lsrv(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
                 map_enc_only(self.code.bind_label(done_lbl))!;
@@ -183,9 +199,13 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
-        let lhs_v? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let lhs_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error Aarch64CodegenErr.MalformedFlowGraph;
+        }
         let op_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
-        let bin_op? = FlowIntBinOp.from_code(op_raw) else { return error Aarch64CodegenErr.UnsupportedFlowOp; }
+        let bin_op? = FlowIntBinOp.from_code(op_raw) else {
+            return error Aarch64CodegenErr.UnsupportedFlowOp;
+        }
         let ovf_raw = graph.packet_aux(pkt, 1usize).unwrap_or(OverflowMode.wrapping.code());
         let ovf = OverflowMode.decode(ovf_raw).unwrap_or(OverflowMode.wrapping);
         let (inf_bits, inf_signed) = infer_int_width_and_signed(graph.result_ty_of(nid));
@@ -214,8 +234,12 @@ where
         }
 
         if bin_op == .cmov_select {
-            let t_v? = graph.packet_val_in(pkt, 1usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
-            let f_v? = graph.packet_val_in(pkt, 2usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+            let t_v? = graph.packet_val_in(pkt, 1usize) else {
+                return error Aarch64CodegenErr.MalformedFlowGraph;
+            }
+            let f_v? = graph.packet_val_in(pkt, 2usize) else {
+                return error Aarch64CodegenErr.MalformedFlowGraph;
+            }
             let c_g = self.try_load_val(self.val_slot_of(lhs_v))!;
             let t_g = self.try_load_val(self.val_slot_of(t_v)) match {
                 g! => g,
@@ -256,7 +280,9 @@ where
             return;
         }
 
-        let rhs_v? = graph.packet_val_in(pkt, 1usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
+            return error Aarch64CodegenErr.MalformedFlowGraph;
+        }
         let l_g = self.try_load_val(self.val_slot_of(lhs_v))!;
         let r_g = self.try_load_val(self.val_slot_of(rhs_v)) match {
             g! => g,
@@ -285,7 +311,10 @@ where
         self.last_written_slot.* = out_slot;
     }
 
-    fn try_emit_int_unary_body(*self, sub_op: u32, dst: Gpr64, sr: Gpr64) -> ![AllocErr, Aarch64CodegenErr] void {
+    fn try_emit_int_unary_body(*self, sub_op: u32, dst: Gpr64, sr: Gpr64) -> ![
+        AllocErr,
+        Aarch64CodegenErr,
+    ] void {
         sub_op match {
             0u32 => self.code.try_neg_reg(RegWidth.w64, dst.as_zr(), sr.as_zr())!,
             1u32 => self.code.try_mvn_reg(RegWidth.w64, dst.as_zr(), sr.as_zr())!,
@@ -297,7 +326,9 @@ where
             },
             5u32 => self.code.try_rev(RegWidth.w64, dst.as_zr(), sr.as_zr())!,
             6u32 => {
-                map_enc(self.code.try_sub_imm(RegWidth.w64, Gpr64.x16.as_sp(), sr.as_sp(), 1u16, Shift12.lsl0))!;
+                map_enc(
+                    self.code.try_sub_imm(RegWidth.w64, Gpr64.x16.as_sp(), sr.as_sp(), 1u16, Shift12.lsl0),
+                )!;
                 self.code.try_and_reg(RegWidth.w64, dst.as_zr(), sr.as_zr(), Gpr64.x16.as_zr())!;
             },
             7u32 => self.code.try_rbit(RegWidth.w64, dst.as_zr(), sr.as_zr())!,
@@ -317,7 +348,9 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
-        let src_v? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let src_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error Aarch64CodegenErr.MalformedFlowGraph;
+        }
         let sub_op = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         let s_g = self.try_load_val(self.val_slot_of(src_v))!;
         let dst = self.try_acquire_gpr() match {
@@ -378,10 +411,16 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
-        let lhs_v? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
-        let rhs_v? = graph.packet_val_in(pkt, 1usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let lhs_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error Aarch64CodegenErr.MalformedFlowGraph;
+        }
+        let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
+            return error Aarch64CodegenErr.MalformedFlowGraph;
+        }
         let op_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
-        let fop? = FlowFloatBinOp.from_code(op_raw) else { return error Aarch64CodegenErr.UnsupportedFlowOp; }
+        let fop? = FlowFloatBinOp.from_code(op_raw) else {
+            return error Aarch64CodegenErr.UnsupportedFlowOp;
+        }
         let bits = graph.packet_aux(pkt, 1usize).unwrap_or(64u32);
         let fw = if bits == 32u32 { FloatWidth.f32 } else { FloatWidth.f64 }
 
@@ -444,9 +483,13 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
-        let src_v? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let src_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error Aarch64CodegenErr.MalformedFlowGraph;
+        }
         let op_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
-        let uop? = FlowFloatUnOp.from_code(op_raw) else { return error Aarch64CodegenErr.UnsupportedFlowOp; }
+        let uop? = FlowFloatUnOp.from_code(op_raw) else {
+            return error Aarch64CodegenErr.UnsupportedFlowOp;
+        }
         let bits = graph.packet_aux(pkt, 1usize).unwrap_or(64u32);
         let fw = if bits == 32u32 { FloatWidth.f32 } else { FloatWidth.f64 }
 
@@ -510,13 +553,21 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
-        let lhs_v? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
-        let rhs_v? = graph.packet_val_in(pkt, 1usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let lhs_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error Aarch64CodegenErr.MalformedFlowGraph;
+        }
+        let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
+            return error Aarch64CodegenErr.MalformedFlowGraph;
+        }
         let cmp_raw = graph.packet_aux(pkt, 0usize).unwrap_or(FlowCmpKind.eq.code());
         let cmp = FlowCmpKind.from_code(cmp_raw).unwrap_or(FlowCmpKind.eq);
         let aux1 = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
         let is_float = aux1 != 0u32;
-        let bits = if aux1 == 32u32 or aux1 == 64u32 { aux1 } else { graph.packet_aux(pkt, 2usize).unwrap_or(64u32) }
+        let bits = if aux1 == 32u32 or aux1 == 64u32 {
+            aux1
+        } else {
+            graph.packet_aux(pkt, 2usize).unwrap_or(64u32)
+        }
 
         let l_g = self.try_load_val(self.val_slot_of(lhs_v))!;
         let r_g = self.try_load_val(self.val_slot_of(rhs_v)) match {
@@ -551,7 +602,10 @@ where
         self.code.try_cset(RegWidth.w64, dst.as_zr(), CondCode.eq)!;
     }
 
-    fn try_emit_bool_bin_body(*self, op: u32, dst: Gpr64, lr: Gpr64, rr: Gpr64) -> ![AllocErr, Aarch64CodegenErr] void {
+    fn try_emit_bool_bin_body(*self, op: u32, dst: Gpr64, lr: Gpr64, rr: Gpr64) -> ![
+        AllocErr,
+        Aarch64CodegenErr,
+    ] void {
         op match {
             1u32 => self.code.try_and_reg(RegWidth.w64, dst.as_zr(), lr.as_zr(), rr.as_zr())!,
             2u32 => self.code.try_orr_reg(RegWidth.w64, dst.as_zr(), lr.as_zr(), rr.as_zr())!,
@@ -571,7 +625,9 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
-        let lhs_v? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let lhs_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error Aarch64CodegenErr.MalformedFlowGraph;
+        }
         let op = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         let l_g = self.try_load_val(self.val_slot_of(lhs_v))!;
         let lr = preg_to_gpr(l_g.preg).unwrap();
@@ -686,11 +742,15 @@ where
                 if conv == .f32_to_u8_sat {
                     self.code.try_mov_imm64(Gpr64.x16, 255u64)!;
                     self.code.try_cmp_reg(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr())!;
-                    self.code.try_csel(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr(), dst.as_zr(), CondCode.hi)!;
+                    self
+                        .code
+                        .try_csel(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr(), dst.as_zr(), CondCode.hi)!;
                 } else if conv == .f32_to_u16_sat {
                     self.code.try_mov_imm64(Gpr64.x16, 65535u64)!;
                     self.code.try_cmp_reg(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr())!;
-                    self.code.try_csel(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr(), dst.as_zr(), CondCode.hi)!;
+                    self
+                        .code
+                        .try_csel(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr(), dst.as_zr(), CondCode.hi)!;
                 }
             },
             .f64_to_u8_sat or .f64_to_u16_sat or .f64_to_u32_sat => {
@@ -699,11 +759,15 @@ where
                 if conv == .f64_to_u8_sat {
                     self.code.try_mov_imm64(Gpr64.x16, 255u64)!;
                     self.code.try_cmp_reg(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr())!;
-                    self.code.try_csel(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr(), dst.as_zr(), CondCode.hi)!;
+                    self
+                        .code
+                        .try_csel(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr(), dst.as_zr(), CondCode.hi)!;
                 } else if conv == .f64_to_u16_sat {
                     self.code.try_mov_imm64(Gpr64.x16, 65535u64)!;
                     self.code.try_cmp_reg(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr())!;
-                    self.code.try_csel(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr(), dst.as_zr(), CondCode.hi)!;
+                    self
+                        .code
+                        .try_csel(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr(), dst.as_zr(), CondCode.hi)!;
                 }
             },
         }
@@ -722,7 +786,9 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
-        let src_v? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let src_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error Aarch64CodegenErr.MalformedFlowGraph;
+        }
         let conv_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         let conv = FlowScalarConvKind.from_code(conv_raw).unwrap_or(FlowScalarConvKind.identity);
 
@@ -774,15 +840,34 @@ where
                     let hi_v = graph.packet_val_in(pkt, 2usize).unwrap();
                     self.try_materialize_slot_into(self.val_slot_of(lo_v), Gpr64.x16)!;
                     self.try_materialize_slot_into(self.val_slot_of(hi_v), Gpr64.x17)!;
-                    self.code.try_sub_reg(RegWidth.w64, Gpr64.x17.as_zr(), Gpr64.x17.as_zr(), Gpr64.x16.as_zr())!;
+                    self
+                        .code
+                        .try_sub_reg(
+                            RegWidth.w64,
+                            Gpr64.x17.as_zr(),
+                            Gpr64.x17.as_zr(),
+                            Gpr64.x16.as_zr(),
+                        )!;
                     self.code.try_lsrv(RegWidth.w64, dst.as_zr(), r0.as_zr(), Gpr64.x16.as_zr())!;
                     -- mask = (1 << w) - 1 (for w < 64; for w >= 64 leave all 64 bits)
                     let full_lbl = map_enc(self.code.try_alloc_label())!;
                     map_enc(self.code.try_cmp_imm(RegWidth.w64, Gpr64.x17.as_sp(), 64u16))!;
                     map_enc(self.code.try_b_cond_label(CondCode.hs, full_lbl))!;
                     self.code.try_movz(RegWidth.w64, Gpr64.x16.as_zr(), 1u16, 0u8)!;
-                    self.code.try_lslv(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
-                    map_enc(self.code.try_sub_imm(RegWidth.w64, Gpr64.x16.as_sp(), Gpr64.x16.as_sp(), 1u16, Shift12.lsl0))!;
+                    self
+                        .code
+                        .try_lslv(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
+                    map_enc(
+                        self
+                            .code
+                            .try_sub_imm(
+                                RegWidth.w64,
+                                Gpr64.x16.as_sp(),
+                                Gpr64.x16.as_sp(),
+                                1u16,
+                                Shift12.lsl0,
+                            ),
+                    )!;
                     self.code.try_and_reg(RegWidth.w64, dst.as_zr(), dst.as_zr(), Gpr64.x16.as_zr())!;
                     map_enc_only(self.code.bind_label(full_lbl))!;
                 } else {
@@ -828,8 +913,21 @@ where
                 if lo_bits == 0u8 {
                     self.code.try_mov_reg(RegWidth.w64, dst.as_zr(), r0.as_zr())!;
                 } else {
-                    map_enc(self.code.try_ubfx(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x16.as_zr(), 0u8, lo_bits))!;
-                    self.code.try_orr_reg(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr(), r0.as_zr(), .shift = .lsl, .amount = lo_bits)!;
+                    map_enc(
+                        self
+                            .code
+                            .try_ubfx(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x16.as_zr(), 0u8, lo_bits),
+                    )!;
+                    self
+                        .code
+                        .try_orr_reg(
+                            RegWidth.w64,
+                            dst.as_zr(),
+                            Gpr64.x16.as_zr(),
+                            r0.as_zr(),
+                            .shift = .lsl,
+                            .amount = lo_bits,
+                        )!;
                 }
             },
             .bit_update => {
@@ -838,7 +936,8 @@ where
                     return error Aarch64CodegenErr.MalformedFlowGraph;
                 }
                 let start_bits = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).min(63u32);
-                let width_bits = graph.packet_aux(pkt, 1usize).unwrap_or(64u32 - start_bits).min(64u32 - start_bits);
+                let width_bits =
+                    graph.packet_aux(pkt, 1usize).unwrap_or(64u32 - start_bits).min(64u32 - start_bits);
                 if width_bits == 0u32 {
                     self.code.try_mov_reg(RegWidth.w64, dst.as_zr(), r0.as_zr())!;
                 } else if width_bits >= 64u32 {
@@ -849,8 +948,27 @@ where
                     self.try_materialize_slot_into(self.val_slot_of(v1), Gpr64.x17)!;
                     self.code.try_mov_imm64(Gpr64.x16, field_mask)!;
                     self.code.try_bic_reg(RegWidth.w64, dst.as_zr(), r0.as_zr(), Gpr64.x16.as_zr())!;
-                    map_enc(self.code.try_ubfx(RegWidth.w64, Gpr64.x17.as_zr(), Gpr64.x17.as_zr(), 0u8, width_bits.as(u8)))!;
-                    self.code.try_orr_reg(RegWidth.w64, dst.as_zr(), dst.as_zr(), Gpr64.x17.as_zr(), .shift = .lsl, .amount = start_bits.as(u8))!;
+                    map_enc(
+                        self
+                            .code
+                            .try_ubfx(
+                                RegWidth.w64,
+                                Gpr64.x17.as_zr(),
+                                Gpr64.x17.as_zr(),
+                                0u8,
+                                width_bits.as(u8),
+                            ),
+                    )!;
+                    self
+                        .code
+                        .try_orr_reg(
+                            RegWidth.w64,
+                            dst.as_zr(),
+                            dst.as_zr(),
+                            Gpr64.x17.as_zr(),
+                            .shift = .lsl,
+                            .amount = start_bits.as(u8),
+                        )!;
                 }
             },
             _ => self.code.try_mov_reg(RegWidth.w64, dst.as_zr(), r0.as_zr())!,
@@ -870,7 +988,9 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
-        let v0? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let v0? = graph.packet_val_in(pkt, 0usize) else {
+            return error Aarch64CodegenErr.MalformedFlowGraph;
+        }
         let g0 = self.try_load_val(self.val_slot_of(v0))!;
         let r0 = preg_to_gpr(g0.preg).unwrap();
         let dst = self.try_acquire_gpr() match {

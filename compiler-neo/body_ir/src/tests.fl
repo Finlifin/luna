@@ -437,7 +437,7 @@ test word_layout_and_relocations {
     body.write_words(out.ref).unwrap();
     let words = out.words.as_slice();
     std.panic.assert_eq(words.len(), body.word_count());
-    std.panic.assert_eq(words[0usize].*, 0x42495236u32);
+    std.panic.assert_eq(words[0usize].*, 0x42495237u32);
     std.panic.assert_eq(words[1usize].*, 20_001u32);
     std.panic.assert_eq(words[2usize].*, root.raw_u32());
     std.panic.assert_eq(words[6usize].*, 2u32);
@@ -493,12 +493,11 @@ test stable_tag_is_remembered_across_different_projection_orders {
     let first = [wild, a];
     let next = [yes, a];
     let last = [wild, c];
-    let rows =
-        [
-            MatchArm { pattern: b.tuple_pattern(first.as_slice()).unwrap(), body: one },
-            MatchArm { pattern: b.tuple_pattern(next.as_slice()).unwrap(), body: one },
-            MatchArm { pattern: b.tuple_pattern(last.as_slice()).unwrap(), body: one },
-        ];
+    let rows = [
+        MatchArm { pattern: b.tuple_pattern(first.as_slice()).unwrap(), body: one },
+        MatchArm { pattern: b.tuple_pattern(next.as_slice()).unwrap(), body: one },
+        MatchArm { pattern: b.tuple_pattern(last.as_slice()).unwrap(), body: one },
+    ];
     let slot = b.push_witness(implementation()).unwrap();
     let domain = [VariantDomain { decl: owner(), tag_count: 2u32, witness: slot }];
     let index = b.compile_match(num(), rows.as_slice(), .domains = domain.as_slice()).unwrap();
@@ -531,14 +530,13 @@ test typed_packets_validate_ids_and_relocate_cold_references {
                 matches error BodyErr.InvalidExpression,
         );
     std.panic.assert(b.checkpoint() == before);
-    let args =
-        [
-            BodyOperand.decl(owner()),
-            BodyOperand.word(0u32),
-            BodyOperand.ty(open_ty()),
-            BodyOperand.word(1u32),
-            BodyOperand.expr(value),
-        ];
+    let args = [
+        BodyOperand.decl(owner()),
+        BodyOperand.word(0u32),
+        BodyOperand.ty(open_ty()),
+        BodyOperand.word(1u32),
+        BodyOperand.expr(value),
+    ];
     let request = b.packet_expr(RawOp.effect_request, .word(2u32), args.as_slice(), num()).unwrap();
     let pattern = [BodyOperand.word(1u32), BodyOperand.pat(b.push_pattern(RawPatOp.wild, 0u64))];
     let _ = b.packet_pattern(RawPatOp.record, .decl(owner()), pattern.as_slice()).unwrap();
@@ -591,12 +589,11 @@ test constructor_payloads_have_disjoint_columns {
     let a = [yes];
     let z = [integer];
     let rest = [wild];
-    let arms =
-        [
-            MatchArm { pattern: b.variant_pattern(owner(), 0u32, a.as_slice()).unwrap(), body: x },
-            MatchArm { pattern: b.variant_pattern(owner(), 1u32, z.as_slice()).unwrap(), body: x },
-            MatchArm { pattern: b.variant_pattern(owner(), 1u32, rest.as_slice()).unwrap(), body: x },
-        ];
+    let arms = [
+        MatchArm { pattern: b.variant_pattern(owner(), 0u32, a.as_slice()).unwrap(), body: x },
+        MatchArm { pattern: b.variant_pattern(owner(), 1u32, z.as_slice()).unwrap(), body: x },
+        MatchArm { pattern: b.variant_pattern(owner(), 1u32, rest.as_slice()).unwrap(), body: x },
+    ];
     let domains = [VariantDomain { decl: owner(), tag_count: 2u32 }];
     let id = b.compile_match(num(), arms.as_slice(), .domains = domains.as_slice()).unwrap();
     let plan = b.body.plan_of(id).unwrap();
@@ -670,11 +667,10 @@ test dispatch_uses_only_remaining_rows_and_follows_hidden_keys {
     let domains = [VariantDomain { decl: owner(), tag_count: 2u32 }];
     let aa = [yes, a];
     let zz = [no, z];
-    let arms =
-        [
-            MatchArm { pattern: b.tuple_pattern(aa.as_slice()).unwrap(), body: x },
-            MatchArm { pattern: b.tuple_pattern(zz.as_slice()).unwrap(), body: x },
-        ];
+    let arms = [
+        MatchArm { pattern: b.tuple_pattern(aa.as_slice()).unwrap(), body: x },
+        MatchArm { pattern: b.tuple_pattern(zz.as_slice()).unwrap(), body: x },
+    ];
     let id = b.compile_match(num(), arms.as_slice(), .domains = domains.as_slice()).unwrap();
     let plan = b.body.plan_of(id).unwrap();
     std.panic.assert(not plan.is_exhaustive);
@@ -691,12 +687,11 @@ test dispatch_uses_only_remaining_rows_and_follows_hidden_keys {
 
     let first = [any, a];
     let second = [yes, z];
-    let hidden =
-        [
-            MatchArm { pattern: b.tuple_pattern(first.as_slice()).unwrap(), body: x },
-            MatchArm { pattern: b.tuple_pattern(second.as_slice()).unwrap(), body: x },
-            arms[1usize].*,
-        ];
+    let hidden = [
+        MatchArm { pattern: b.tuple_pattern(first.as_slice()).unwrap(), body: x },
+        MatchArm { pattern: b.tuple_pattern(second.as_slice()).unwrap(), body: x },
+        arms[1usize].*,
+    ];
     let full = b.compile_match(num(), hidden.as_slice(), .domains = domains.as_slice()).unwrap();
     let result = b.body.plan_of(full).unwrap();
     std.panic.assert(result.is_exhaustive);
@@ -732,13 +727,12 @@ test symbol_relocations_cover_empty_and_nonempty_body_names {
 test direct_passing_does_not_require_a_captured_continuation {
     for abi in 0u32..4u32 {
         var b = BodyIrBuilder.new(owner());
-        let args =
-            [
-                BodyOperand.decl(owner()),
-                BodyOperand.word(0u32),
-                BodyOperand.ty(num()),
-                BodyOperand.word(0u32),
-            ];
+        let args = [
+            BodyOperand.decl(owner()),
+            BodyOperand.word(0u32),
+            BodyOperand.ty(num()),
+            BodyOperand.word(0u32),
+        ];
         let req = b.packet_expr(RawOp.effect_request, .word(abi), args.as_slice(), num()).unwrap();
         let body = b.finish(req).unwrap();
         std.panic.assert_eq(body.flags.has_capturing_effect, abi == 2u32 or abi == 3u32);
@@ -1436,13 +1430,11 @@ fn check_guard(b: *BodyIrBuilder, pat: PatId, domains: Slice<VariantDomain>, run
 test integer_guards_require_direct_immutable_bindings_and_pure_operands {
     var b = BodyIrBuilder.new(owner());
     let empty = Slice<VariantDomain>.empty();
-    for
-        (
-            mutable,
-            call,
-            choice,
-        ) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)]
-    {
+    for (
+        mutable,
+        call,
+        choice,
+    ) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
         let guarded = guarded_u8(b.ref, mutable, call, choice);
         check_guard(b.ref, guarded, empty, mutable or call or choice);
     }
@@ -1697,12 +1689,11 @@ test matrix_int_u8_full_range_and_gaps {
     let lit0 = b.push_pattern(RawPatOp.lit_inline, pack_sub(6u8, 0u32));
     let p_mid = make_int_range_pat(b.ref, u8_ty, c1, c254, true);
     let lit255 = b.push_pattern(RawPatOp.lit_inline, pack_sub(6u8, 255u32));
-    let mix_arms =
-        [
-            MatchArm { pattern: lit0, body: e0 },
-            MatchArm { pattern: p_mid, body: e1 },
-            MatchArm { pattern: lit255, body: e2 },
-        ];
+    let mix_arms = [
+        MatchArm { pattern: lit0, body: e0 },
+        MatchArm { pattern: p_mid, body: e1 },
+        MatchArm { pattern: lit255, body: e2 },
+    ];
     let mix_idx = b.compile_match(u8_ty, mix_arms.as_slice()).unwrap();
     let mix_plan = b.body.plan_of(mix_idx).unwrap();
     std.panic.assert(mix_plan.is_exhaustive);
@@ -1750,13 +1741,12 @@ test matrix_int_i8_signed_ranges_and_overlapping_unreachable {
     -- Overlapping unreachable middle arm (-10..=-1 covered by -128..=0) and trailing arm (50..=100 covered by 1..=127)
     let p_dead_mid = make_int_range_pat(b.ref, i8_ty, neg10, neg1, true);
     let p_dead_end = make_int_range_pat(b.ref, i8_ty, pos50, pos100, true);
-    let ov_arms =
-        [
-            MatchArm { pattern: p_neg, body: e0 },
-            MatchArm { pattern: p_dead_mid, body: e1 },
-            MatchArm { pattern: p_pos, body: e2 },
-            MatchArm { pattern: p_dead_end, body: e3 },
-        ];
+    let ov_arms = [
+        MatchArm { pattern: p_neg, body: e0 },
+        MatchArm { pattern: p_dead_mid, body: e1 },
+        MatchArm { pattern: p_pos, body: e2 },
+        MatchArm { pattern: p_dead_end, body: e3 },
+    ];
     let ov_idx = b.compile_match(i8_ty, ov_arms.as_slice()).unwrap();
     let ov_plan = b.body.plan_of(ov_idx).unwrap();
     std.panic.assert(ov_plan.is_exhaustive);
@@ -1773,12 +1763,11 @@ test matrix_int_i8_signed_ranges_and_overlapping_unreachable {
     std.panic.assert(not b.body.plan_of(g_idx).unwrap().is_exhaustive);
 
     -- Adding unguarded fallback for -128..=0 completes exhaustiveness
-    let guarded_full =
-        [
-            MatchArm { pattern: p_neg, body: e0, guard: guard_e },
-            MatchArm { pattern: p_pos, body: e1 },
-            MatchArm { pattern: p_neg, body: e2 },
-        ];
+    let guarded_full = [
+        MatchArm { pattern: p_neg, body: e0, guard: guard_e },
+        MatchArm { pattern: p_pos, body: e1 },
+        MatchArm { pattern: p_neg, body: e2 },
+    ];
     let gf_idx = b.compile_match(i8_ty, guarded_full.as_slice()).unwrap();
     let gf_plan = b.body.plan_of(gf_idx).unwrap();
     std.panic.assert(gf_plan.is_exhaustive);
@@ -1823,13 +1812,12 @@ test signed_literal_magnitudes_preserve_guard_gaps {
         let next = b.push_expr(RawOp.lit_i64, 4294967296u64, ty);
         let below = make_int_range_pat(b.ref, ty, null, cut, false);
         let above = make_int_range_pat(b.ref, ty, next, null, true);
-        let rows =
-            [
-                MatchArm { pattern: minus_one, body: cut },
-                MatchArm { pattern: below, body: next },
-                MatchArm { pattern: above, body: next },
-                MatchArm { pattern: large, body: cut },
-            ];
+        let rows = [
+            MatchArm { pattern: minus_one, body: cut },
+            MatchArm { pattern: below, body: next },
+            MatchArm { pattern: above, body: next },
+            MatchArm { pattern: large, body: cut },
+        ];
         let partial =
             b
                 .compile_match(
@@ -1974,13 +1962,12 @@ test matrix_bitvec_exhaustive_and_unreachable_bit_patterns {
     let p3 = make_bit_slice_pat(b.ref, bv4_ty, s3.as_slice());
 
     let ev = try_extract_domain_evidence(b.body.ref, pool.ref, bv4_term).unwrap();
-    let full_arms =
-        [
-            MatchArm { pattern: p0, body: e0 },
-            MatchArm { pattern: p1, body: e1 },
-            MatchArm { pattern: p2, body: e2 },
-            MatchArm { pattern: p3, body: e3 },
-        ];
+    let full_arms = [
+        MatchArm { pattern: p0, body: e0 },
+        MatchArm { pattern: p1, body: e1 },
+        MatchArm { pattern: p2, body: e2 },
+        MatchArm { pattern: p3, body: e3 },
+    ];
     let full_idx =
         b.compile_match(bv4_ty, full_arms.as_slice(), .domain_evidence = ev.as_evidence()).unwrap();
     let full_plan = b.body.plan_of(full_idx).unwrap();

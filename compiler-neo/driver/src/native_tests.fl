@@ -99,6 +99,8 @@ test native_moves_and_aborts_preserve_exact_destructor_order {
     native("aggregate.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root, .trace = "213");
     native("transfer.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root, .trace = "654321|132|21");
     native("capture.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root, .trace = "123");
+    -- Both the aborted and resumed stacks must finish before their owner.
+    native("captured_error.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = "library", .trace = "1212");
     native("unwind.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root, .trace = "21");
     native("nested.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root, .trace = "123");
 }
@@ -312,15 +314,14 @@ test invalid_optional_witnesses_cannot_reach_llvm {
         path: path.as_str(),
         sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
     }
-    let cases =
-        [
-            "use builtin.OptionCase; newtype X = u32; impl OptionCase for X { pure fn "
-            "option_case_is_some(*self) -> bool { self.*.as(u32) != 7u32 } unsafe fn "
-            "option_case_null() -> Self { 7u32.as(X) } }",
-            "use builtin.OptionCase; newtype X = u32; unsafe impl OptionCase for X { pure fn "
-            "option_case_is_some(*self) -> bool { self.*.as(u32) != 7u32 } unsafe fn "
-            "option_case_null() -> u32 { 7u32 } }",
-        ];
+    let cases = [
+        "use builtin.OptionCase; newtype X = u32; impl OptionCase for X { pure fn "
+        "option_case_is_some(*self) -> bool { self.*.as(u32) != 7u32 } unsafe fn "
+        "option_case_null() -> Self { 7u32.as(X) } }",
+        "use builtin.OptionCase; newtype X = u32; unsafe impl OptionCase for X { pure fn "
+        "option_case_is_some(*self) -> bool { self.*.as(u32) != 7u32 } unsafe fn "
+        "option_case_null() -> u32 { 7u32 } }",
+    ];
 
     -- A malformed trait declaration must fail before optional lowering,
     -- even when no LLVM generation has been requested.
@@ -399,12 +400,11 @@ test native_c_variadic_calls_preserve_the_fixed_prefix {
         sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
     }
     var engine = DriverEngine.new(SessionOptions.default_options());
-    let invalid =
-        [
-            "use builtin.Any; ^attrs.abi(.c) fn send(n:i32, ...xs:Any); fn run() { send(); }",
-            "use builtin.Any; ^attrs.abi(.c) fn send(...xs:Any, n:i32);",
-            "^attrs.abi(.c) fn send(n:i32, ...xs:u32);",
-        ];
+    let invalid = [
+        "use builtin.Any; ^attrs.abi(.c) fn send(n:i32, ...xs:Any); fn run() { send(); }",
+        "use builtin.Any; ^attrs.abi(.c) fn send(...xs:Any, n:i32);",
+        "^attrs.abi(.c) fn send(n:i32, ...xs:u32);",
+    ];
     for i in 0usize..invalid.len() {
         engine.set_overlay(req.path, invalid[i].*).unwrap();
         let bad = engine.execute_semantic(.check_cmd, req).unwrap();
@@ -456,6 +456,10 @@ test impl_quote_captures_preserve_aliases_and_global_identities {
     native("impl_frame.fl", 42i32, .fixtures = dir);
     native("impl_method.fl", 42i32, .fixtures = dir);
     native("impl_infer.fl", 42i32, .fixtures = dir);
+}
+
+test closure_deliveries_keep_local_addresses_and_projected_origins {
+    native("capture_delivery.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
 }
 
 test nominal_fields_keep_the_source_of_each_runtime_argument {
@@ -758,5 +762,14 @@ test optional_discriminators_receive_their_own_runtime_environment {
         42i32,
         .fixtures = "compiler-neo/driver/fixtures/wave7",
         .sysroot = "library",
+    );
+}
+
+test thread_creation_can_name_its_shared_id_effect {
+    native(
+        "thread_effect.fl",
+        42i32,
+        .sysroot = "library",
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
     );
 }
