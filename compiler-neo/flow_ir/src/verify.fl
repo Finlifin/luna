@@ -206,6 +206,8 @@ fn types_compatible(expected_term: TermId, actual_opt: ?luna_pool.TypeId) -> boo
     }
     if
         actual_term == TermId.ty_noreturn
+            or actual_term == TermId.ty_unit
+            or actual_term == TermId.ty_void
             or expected_term == TermId.ty_unit
             or expected_term == TermId.ty_void
     {
