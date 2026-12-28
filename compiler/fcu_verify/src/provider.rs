@@ -176,8 +176,12 @@ impl CalleeContractView {
                     | SignatureGuarantee::DropOutcomesParam(..)
             )
         });
-        let has_trait_effect = SignatureGuarantee::decode(guarantees)
-            .any(|g| matches!(g, SignatureGuarantee::TraitEffect(_)));
+        let has_trait_effect = SignatureGuarantee::decode(guarantees).any(|g| {
+            matches!(
+                g,
+                SignatureGuarantee::TraitEffect(_) | SignatureGuarantee::BoundTraitEffect(..)
+            )
+        });
         let precise_accesses = abstract_views
             || has_poly_outcomes
             || SignatureGuarantee::decode(guarantees).any(|g| {
@@ -242,7 +246,11 @@ impl CalleeContractView {
                 disposition,
                 ptr_attrs,
             });
-            if is_ptr && !precise_accesses {
+            // A bound hook may additionally mutate the operands it receives.
+            let hook_input = has_trait_effect && SignatureGuarantee::decode(guarantees).any(|g| {
+                matches!(g, SignatureGuarantee::BoundTraitEffect(_, _, slots) if slots.contains(&(i as u32)))
+            });
+            if is_ptr && (!precise_accesses || hook_input) {
                 footprint.push(FootprintEntry {
                     kind: FootprintKind::Read,
                     root_kind: FootprintRootKind::Param,

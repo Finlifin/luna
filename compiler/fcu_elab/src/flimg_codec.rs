@@ -43,9 +43,9 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// Earlier images do not retain the mapping from an associated effect
-/// to the enclosing method parameters used in delegated calls.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4B38; // "FCU_FLK8"
+/// Bound effect hooks use the capability index, member ordinal and ordered
+/// argument slots. Older images cannot preserve these delegated effects.
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4B39; // "FCU_FLK9"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM8`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.

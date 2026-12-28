@@ -1461,3 +1461,73 @@ where
     );
     assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
 }
+
+#[test]
+fn delegated_trait_effects_follow_another_trait_bound() {
+    let source = r#"pub trait Sink {
+    spec fn usage(*self) -> MemoryEffect {
+        modify(self) and io_effect()
+    }
+    fn put(*self, byte: u8) -> void
+    where outcomes Self.as(Sink).usage(self);
+}
+
+pub trait Emit {
+    fn emit(*self, out: *W) -> void
+    where
+        W :- Sink,
+        outcomes read(self) and modify(out) and W.as(Sink).usage(out);
+}
+
+pub trait Encode {
+    fn encode(*self, out: *W, other: *W, flags: u32) -> void
+    where
+        W :- Sink,
+        outcomes read(self) and modify(out, other) and W.as(Sink).usage(out);
+}
+
+impl Encode for T where T :- Emit {
+    fn encode(*self, out: *W, other: *W, flags: u32) -> void
+    where
+        W :- Sink,
+        outcomes read(self) and modify(out, other) and W.as(Sink).usage(out),
+    {
+        self.as(Emit).emit(out);
+    }
+}
+"#;
+    let ok = check_source("bound_direct", source);
+    assert_eq!(ok.error_count, 0, "{:?}", ok.diagnostics);
+    let inherited = check_source(
+        "bound_inherited",
+        &source.replace(
+            "        outcomes read(self) and modify(out, other) and W.as(Sink).usage(out),\n",
+            "",
+        ),
+    );
+    assert_eq!(inherited.error_count, 0, "{:?}", inherited.diagnostics);
+    for (name, input) in [
+        (
+            "sibling",
+            source.replace("self.as(Emit).emit(out)", "self.as(Emit).emit(other)"),
+        ),
+        (
+            "extra_system",
+            source.replacen("usage(out);", "usage(out) and system();", 1),
+        ),
+        (
+            "extra_read",
+            source.replace("read(self) and modify(out, other)", "modify(out, other)"),
+        ),
+    ] {
+        let result = check_source(name, &input);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("E7301") || d.contains("E7308")),
+            "{name}: {:?}",
+            result.diagnostics
+        );
+    }
+}

@@ -12660,12 +12660,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let delegated_trait_effect_call = ground_trait_effect.is_none()
             && private_comptime_contract.is_none()
             && !self.body.header.flags.contains(BodyFlags::PURE)
-            && self.matches_declared_symbolic_trait_effect(
-                state,
-                callee_expr,
-                callee_decl,
-                arg_deps,
-            );
+            && (self.forwards_bound_effect(state, callee_expr, callee_decl, arg_exprs, arg_deps)
+                || self.matches_declared_symbolic_trait_effect(
+                    state,
+                    callee_expr,
+                    callee_decl,
+                    arg_deps,
+                ));
         let mut contract = ground_trait_effect
             .or(private_comptime_contract)
             .unwrap_or(contract);
@@ -22338,6 +22339,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             return None;
         }
         let sig_data = self.provider.resolve_decl_sig(self.pt, callee_decl)?;
+        // Refining a Self hook must not discard an independent bound hook.
+        if SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig_data.result_guarantees))
+            .any(|g| matches!(g, SignatureGuarantee::BoundTraitEffect(..)))
+        {
+            return None;
+        }
         let trait_effect_ord =
             SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig_data.result_guarantees))
                 .find_map(|g| match g {
@@ -24668,6 +24675,122 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         true
     }
 
+    // Compare only a single, unguarded effect hook with a directly forwarded
+    // receiver. All non-hook effects remain visible through the signature.
+    fn forwards_bound_effect(
+        &self,
+        state: &TwoGraphState,
+        callee_expr: ExprId,
+        callee: DeclId,
+        args: &[ExprId],
+        deps: &[DepSet],
+    ) -> bool {
+        if callee_expr.is_none() || callee_expr.index() >= self.body.node_count() {
+            return false;
+        }
+        use SignatureGuarantee::*;
+        let fcu = self.pt.fcu;
+        let Some(sig) = fcu.decls.sigs.get(callee.0) else {
+            return false;
+        };
+        let words = fcu.pool.extra_slice(sig.result_guarantees);
+        let mut hooks = SignatureGuarantee::decode(words).filter(|g| {
+            matches!(
+                g,
+                TraitEffect(_)
+                    | BoundTraitEffect(..)
+                    | System
+                    | DropOutcomesParam(..)
+                    | CallOutcomesParam(..)
+            )
+        });
+        let bound_decl = |sig: &fcu::DeclSigData, cap: u32| match fcu_tyres::decode_clauses(
+            &fcu.pool,
+            sig.capabilities,
+        )
+        .get(cap as usize)?
+        {
+            fcu_tyres::ClauseItem::TraitBound {
+                trait_id,
+                trait_args,
+                ..
+            } if trait_args.is_empty() => Some(*trait_id),
+            _ => None,
+        };
+        let (trait_id, ordinal, slots) = match hooks.next() {
+            Some(BoundTraitEffect(cap, member, slots)) => {
+                let Some(id) = bound_decl(sig, cap) else {
+                    return false;
+                };
+                (id, member, slots)
+            }
+            Some(TraitEffect(member)) => {
+                let semantic_pool::TermData::Pointer(inner) = (match args.first() {
+                    Some(e) if e.is_some() => fcu.pool.view(self.body.ty(*e).core),
+                    _ => return false,
+                }) else {
+                    return false;
+                };
+                let ExprView::TraitMethod {
+                    interface, subject, ..
+                } = self.body.expr_view(callee_expr)
+                else {
+                    return false;
+                };
+                let Some(slots) = trait_effect_slots(words, member) else {
+                    return false;
+                };
+                if inner != subject.core || slots.first() != Some(&0) {
+                    return false;
+                }
+                (interface, member, slots)
+            }
+            _ => return false,
+        };
+        if hooks.next().is_some() {
+            return false;
+        }
+        let direct_argument = |(&actual, &formal): (&u32, &u32)| {
+            let i = actual as usize;
+            let Some(&expr) = args.get(i) else {
+                return false;
+            };
+            expr.is_some()
+                && matches!(self.body.expr_view(expr), ExprView::Local(l) if l.0 == formal)
+                && deps.get(i).is_some_and(|d| {
+                    self.dep_origins_covered_by_spec(state, d, &[SpecViewOrigin::Param(formal)], 0)
+                })
+        };
+        let allows = |decl: DeclId| {
+            let Some(sig) = fcu.decls.sigs.get(decl.0) else {
+                return false;
+            };
+            SignatureGuarantee::decode(fcu.pool.extra_slice(sig.result_guarantees)).any(|g| {
+                let BoundTraitEffect(cap, member, expected) = g else {
+                    return false;
+                };
+                member == ordinal
+                    && bound_decl(sig, cap) == Some(trait_id)
+                    && slots.len() == expected.len()
+                    && !expected.is_empty()
+                    && slots.iter().zip(expected).all(direct_argument)
+            })
+        };
+        let caller = self.body.header.decl;
+        // A trait implementation may narrow its own bound. Both interfaces
+        // must admit the forwarded hook whenever both are present.
+        if let Some(member) = crate::flow_behavior::resolve_impl_trait_member(fcu, caller)
+            && fcu
+                .decls
+                .contracts
+                .get(member.0)
+                .is_some_and(|c| !c.outcomes.is_empty())
+        {
+            return allows(member) && (self.body.contracts.outcomes.is_none() || allows(caller));
+        }
+        allows(caller)
+    }
+
     fn matches_declared_symbolic_trait_effect(
         &self,
         state: &TwoGraphState,
@@ -24709,7 +24832,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             .filter(|g| {
                 matches!(
                     g,
-                    SignatureGuarantee::TraitEffect(_) | SignatureGuarantee::System
+                    SignatureGuarantee::TraitEffect(_)
+                        | SignatureGuarantee::BoundTraitEffect(..)
+                        | SignatureGuarantee::System
                 )
             })
             .count()

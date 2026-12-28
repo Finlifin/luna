@@ -682,6 +682,10 @@ pub enum SignatureGuarantee<'a> {
     /// Direct positional arguments for a trait effect, in the enclosing method's
     /// parameter slots. Absent for nested expressions with no direct slot.
     TraitEffectArgs(u32, &'a [u32]),
+    /// An effect on a generic receiver. The first two indices identify
+    /// a trait capability and a member of that trait, so this record
+    /// needs no process-local DeclId. Arguments are direct parameter slots.
+    BoundTraitEffect(u32, u32, &'a [u32]),
 }
 
 impl<'a> SignatureGuarantee<'a> {
@@ -714,6 +718,10 @@ impl<'a> SignatureGuarantee<'a> {
             }
             Self::DropOutcomesParam(slot) => out.extend([40, slot]),
             Self::TraitEffect(member_ordinal) => out.extend([41, member_ordinal]),
+            Self::BoundTraitEffect(capability, member, slots) => {
+                out.extend([47, capability, member, slots.len() as u32]);
+                out.extend_from_slice(slots);
+            }
             Self::TraitEffectArgs(member, slots) => {
                 out.extend([46, member, slots.len() as u32]);
                 out.extend_from_slice(slots);
@@ -818,6 +826,11 @@ impl<'a> SignatureGuarantee<'a> {
                         }
                         40 => Self::DropOutcomesParam(slot),
                         41 => Self::TraitEffect(slot),
+                        47 => {
+                            let member = *words.split_off_first()?;
+                            let n = *words.split_off_first()? as usize;
+                            Self::BoundTraitEffect(slot, member, words.split_off(..n)?)
+                        }
                         46 => {
                             let n = *words.split_off_first()? as usize;
                             Self::TraitEffectArgs(slot, words.split_off(..n)?)
@@ -1372,6 +1385,7 @@ fn trait_effect_arguments_preserve_parameter_order_and_arity() {
         Read(1, &[]),
         TraitEffect(5),
         TraitEffectArgs(5, &[]),
+        BoundTraitEffect(2, 7, &[1, 3]),
         System,
     ];
     let mut words = Vec::new();
@@ -1381,6 +1395,11 @@ fn trait_effect_arguments_preserve_parameter_order_and_arity() {
     assert_eq!(
         SignatureGuarantee::decode(&words).collect::<Vec<_>>(),
         facts
+    );
+    assert!(
+        SignatureGuarantee::decode(&[47, 4, 1, 2, 0])
+            .next()
+            .is_none()
     );
     assert!(SignatureGuarantee::decode(&[46, 4, 2, 0]).next().is_none());
 }
