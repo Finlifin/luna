@@ -357,8 +357,12 @@ impl RawOp {
     /// HO-DOSL view containment relation `sub_view(a, b)` (`a ⊆ b`).
     pub const MEM_SUB_VIEW: Self = Self(0xA3);
 
+    /// A template member lookup that must resolve on re-elaboration. The
+    /// operands have CALL_SIMPLE layout, so independent checks still see them.
+    pub const PENDING_MEMBER_CALL: Self = Self(0xA4);
+
     /// Highest defined opcode tag.
-    pub const MAX_DEFINED: u8 = 0xA3;
+    pub const MAX_DEFINED: u8 = 0xA4;
 
     /// Returns `true` if `self` is a valid defined opcode tag.
     #[inline]
@@ -430,6 +434,7 @@ impl RawOp {
             Self::UNSAFE_SCOPE => "unsafe-scope",
             Self::CALL => "call",
             Self::CALL_SIMPLE => "call-simple",
+            Self::PENDING_MEMBER_CALL => "pending-member-call",
             Self::INTRINSIC => "intrinsic",
             Self::DYN_CAST => "dyn-cast",
             Self::DYN_CALL => "dyn-call",
@@ -4061,7 +4066,7 @@ pub fn decode_expr<'a>(op: RawOp, data: u64, extra: &'a [u32]) -> ExprView<'a> {
                 parameter_bindings: LocalSlice::new(&extra[b_start..b_start + bind_len]),
             }
         }
-        RawOp::CALL_SIMPLE => {
+        RawOp::CALL_SIMPLE | RawOp::PENDING_MEMBER_CALL => {
             let (callee, idx) = unpack2(data);
             let base = idx as usize;
             let len = extra[base] as usize;

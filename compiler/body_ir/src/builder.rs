@@ -1024,6 +1024,18 @@ impl BodyIrBuilder {
         }
     }
 
+    pub fn emit_pending_member_call(
+        &mut self,
+        callee: ExprId,
+        arguments: &[ExprId],
+        ty: TypeRef,
+        span: SourceRange,
+    ) -> ExprId {
+        let id = self.emit_call_simple(callee, arguments, ty, span);
+        self.ops[id.index()] = RawOp::PENDING_MEMBER_CALL;
+        id
+    }
+
     pub fn emit_call_simple(
         &mut self,
         callee: ExprId,
@@ -2985,7 +2997,11 @@ impl BodyIrBuilder {
                 }
                 ExprView::CallSimple { callee, arguments } => {
                     let args: Vec<ExprId> = arguments.iter().map(map_expr).collect();
-                    self.emit_call_simple(map_expr(callee), &args, ty, span);
+                    if src.ops[ei] == RawOp::PENDING_MEMBER_CALL {
+                        self.emit_pending_member_call(map_expr(callee), &args, ty, span);
+                    } else {
+                        self.emit_call_simple(map_expr(callee), &args, ty, span);
+                    }
                 }
                 ExprView::Intrinsic {
                     family,

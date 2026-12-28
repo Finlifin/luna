@@ -15461,6 +15461,18 @@ fn elaborate_call_expr(
             }
         }
     }
+    // A type-dependent projection in a derivation template is not a
+    // function value. Its dispatch, receiver adaptation and effects must
+    // be resolved together when the template gets a concrete Self.
+    let pending_member = caller_is_runtime_indirect
+        && callee_ty.core == TermId::ANY_TYPE
+        && matches!(elab.body.expr_view(callee_e), body_ir::ExprView::NamedField { .. })
+        && elab.clause_scope.first().is_some_and(|&(_, _, token, _)| {
+            matches!(elab.pool().view(token),
+                TermData::Rigid { decl, sort: Sort::Type }
+                    if elab.pt.fcu.decls.meta(decl).is_some_and(|m| m.kind == DeclKind::CodeGenerator)
+                        && elab.pt.fcu.decls.meta(elab.owner_decl).and_then(|m| m.parent.get()) == Some(decl))
+        });
     let hoist_callee = !matches!(
         elab.body.expr_view(callee_e),
         body_ir::ExprView::Function { .. } | body_ir::ExprView::TraitMethod { .. }
@@ -15478,9 +15490,13 @@ fn elaborate_call_expr(
         let stmts = hoist_partial_eval_operands(elab, &mut arg_exprs, range);
         (callee_e, stmts)
     };
-    let e = elab
-        .body
-        .emit_call_simple(callee_e, &arg_exprs, final_ret, range);
+    let e = if pending_member {
+        elab.body
+            .emit_pending_member_call(callee_e, &arg_exprs, final_ret, range)
+    } else {
+        elab.body
+            .emit_call_simple(callee_e, &arg_exprs, final_ret, range)
+    };
     elab.invalidate_mutable_aliases_and_effects();
     let e = wrap_call_prep_if_needed(elab, &prep_stmts, e, final_ret, range);
     Ok((e, final_ret))

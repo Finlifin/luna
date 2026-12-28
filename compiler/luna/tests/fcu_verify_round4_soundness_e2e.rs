@@ -4930,3 +4930,144 @@ fn run(log: *Log, counter: *Counter<u64>) {
         );
     }
 }
+
+#[test]
+fn deferred_derive_calls_check_known_effects_and_replay_dispatch() {
+    let dir = fresh_temp_dir("deferred-member");
+    let input = r#"
+trait Visit {
+    fn touch(*self, dst: *u8)
+    where outcomes read(self) and read(dst);
+}
+
+struct Cell {
+    value: u8,
+}
+
+impl Cell {
+    fn copy_to(*self, dst: *u8)
+    where outcomes read(self) and write(dst),
+    {
+        dst.* = self.value.*;
+    }
+}
+
+pub derive fn fields for Visit {
+    fn touch(*self, dst: *u8)
+    where outcomes read(self) and read(dst),
+    {
+        self.a.copy_to(dst);
+    }
+}
+
+struct Record {
+    a: Cell,
+}
+derive Visit.use(fields) for Record;
+fn instantiate(row: *Record, dst: *u8) {
+    row.touch(dst);
+}
+"#;
+    let ok = input.replace("and read(dst)", "and write(dst)");
+    let (errors, diagnostics) = check_case(&dir, "writer", &ok);
+    assert_eq!(errors, 0, "{diagnostics}");
+
+    let (errors, diagnostics) = check_case(&dir, "missing_write", input);
+    assert!(
+        errors > 0 && diagnostics.contains("E7301") && diagnostics.contains("write(dst)"),
+        "{diagnostics}"
+    );
+
+    // No instantiation, but an independent store in the template is still invalid.
+    let generated = input.split("fn instantiate").next().unwrap();
+    let (errors, diagnostics) = check_case(&dir, "generated", generated);
+    assert!(
+        errors > 0 && diagnostics.contains("E7301") && diagnostics.contains("write(dst)"),
+        "{diagnostics}"
+    );
+
+    let uncalled = input.split("struct Record").next().unwrap();
+    let (errors, diagnostics) = check_case(&dir, "template", uncalled);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let bad = uncalled.replace("self.a.copy_to(dst);", "self.a.copy_to(dst); dst.* = 0u8;");
+    let (errors, diagnostics) = check_case(&dir, "store", &bad);
+    assert!(
+        errors > 0 && diagnostics.contains("E7301") && diagnostics.contains("write(dst)"),
+        "{diagnostics}"
+    );
+
+    // Ordinary indirect calls in the very same template stay opaque.
+    let callback = uncalled
+        .replace(
+            "touch(*self, dst: *u8)",
+            "touch(*self, dst: *u8, run: fn(*u8) -> void)",
+        )
+        .replace("self.a.copy_to(dst);", "self.a.copy_to(dst); run(dst);");
+    let (errors, diagnostics) = check_case(&dir, "callback", &callback);
+    assert!(
+        errors > 0 && diagnostics.contains("E7301") && diagnostics.contains("system()"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn derived_byte_writer_forwards_a_bound_effect_through_field_reflection() {
+    let dir = fresh_temp_dir("deferred-writer");
+    let (errors, diagnostics) = check_case(
+        &dir,
+        "emit",
+        r#"
+use builtin.fmt.ByteWriter;
+use std.collections.Vec;
+
+trait Encode {
+    fn emit(*self, writer: *W) -> !W.Err void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(writer) and heap_effect() and W.as(ByteWriter).sink_effect(writer);
+}
+
+impl Encode for u8 {
+    fn emit(*self, writer: *W) -> !W.Err void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(writer) and heap_effect() and W.as(ByteWriter).sink_effect(writer),
+    {
+        writer.write_byte(self.*)
+    }
+}
+
+pub pure comptime fn field_at(fields: meta.List<meta.FieldOf<S>>, idx: Integer) -> meta.FieldOf<S> where S: Type {
+    fields[idx]
+}
+
+pub derive fn fields for Encode {
+    fn emit(*self, writer: *W) -> !W.Err void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(writer) and heap_effect() and W.as(ByteWriter).sink_effect(writer),
+    {
+        const all = Self.fields(.include_private = true);
+        inline for i in 0..all.len() {
+            const f = field_at(all, i);
+            f.ptr(self).emit(writer)!;
+        }
+    }
+}
+
+struct Pair {
+    a: u8,
+    b: u8,
+}
+
+derive Encode.use(fields) for Pair;
+
+fn invoke() {
+    let p = Pair { a: 1u8, b: 2u8 };
+    var sink = Vec<u8>.new();
+    let _ = p.emit(sink.ref);
+}
+"#,
+    );
+    assert_eq!(errors, 0, "{diagnostics}");
+}

@@ -595,7 +595,7 @@ pub(crate) fn verify_body_with_oracle(
     );
 
     // Sub-Verifier 3: Flow / Check-Elision, Stack Bound, Text Provenance & LLVM Behavior
-    verify_flow_and_certify_summary(
+    let (mut draft, error) = verify_flow_and_certify_summary(
         pt,
         unit,
         file,
@@ -609,7 +609,24 @@ pub(crate) fn verify_body_with_oracle(
         mem,
         provider,
         oracle,
-    )
+    );
+    if body.ops.contains(&body_ir::RawOp::PENDING_MEMBER_CALL) {
+        // The inferred footprint omits dispatch obligations. Even a private
+        // caller can rely only on the declared interface until replay.
+        let interface = CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract);
+        draft.flags = interface.flags;
+        draft.purity_tier = interface.purity_tier;
+        draft.memory_effect = interface.memory_effect;
+        draft.footprint = interface.footprint;
+        draft.reachability = interface.reachability;
+        draft.param_contracts = interface.param_contracts;
+        draft.separated_pairs = interface.separated_pairs;
+        draft.stack_bytes = interface.stack_bytes;
+        draft.stack_bound_kind = interface.stack_bound_kind;
+        draft.flow_elisions = Default::default();
+        draft.callsite_behaviors.clear();
+    }
+    (draft, error)
 }
 
 /// Standard single-flight oracle used for acyclic & interface-boundary verification.

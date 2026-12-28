@@ -871,6 +871,12 @@ impl<'a> UnitLowerer<'a> {
     }
 
     fn lower(&mut self) -> Result<IirUnit, DiagId> {
+        if self.body.ops.contains(&body_ir::RawOp::PENDING_MEMBER_CALL) {
+            return Err(self.emit_lower_error(
+                self.body.header.body_span,
+                "member dispatch must be resolved in the specialized body before lowering",
+            ));
+        }
         if self
             .body
             .header

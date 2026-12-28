@@ -1557,6 +1557,11 @@ pub trait VerifyBodyProvider: Sync {
     /// Returns `true` iff `key`'s body is an opaque runtime body eligible for immediate streaming
     /// drop after `FnVerify` succeeds in `check_mode`.
     fn is_opaque_body(&self, fcu: &Fcu, key: VerifyKey, body: &BodyIr) -> bool {
+        // The generation pass needs the dispatch obligations even for an
+        // uncalled, otherwise opaque template.
+        if body.ops.contains(&body_ir::RawOp::PENDING_MEMBER_CALL) {
+            return false;
+        }
         if body.header.flags.contains(BodyFlags::TRANSPARENT_BODY) {
             return false;
         }

@@ -207,9 +207,10 @@ pub fn elaborate_and_check_fcu_with_executor(
     drive_wave(wave_type_headers);
     drive_wave(wave_nominal_and_fn_sigs);
     drive_wave(wave_layouts);
-    verify_trait_impls_and_coherence(fcu, exec, roots);
+    let mut generated = Vec::new();
+    verify_trait_impls_and_coherence(fcu, exec, roots, &mut generated);
     drive_wave(body_wave);
-    elaborate_called_derive_specializations(fcu, exec);
+    elaborate_called_derive_specializations(fcu, exec, generated);
 
     // A factory can publish a method after package roots have been collected, and calls to
     // open / comptime-parameterized runtime functions can specialize `OpenInstance` bodies
@@ -441,10 +442,34 @@ fn estimate_unit_weight(fcu: &Fcu, unit: AnalUnit) -> u32 {
 /// referenced by elaborated user bodies during `check`, so body-level errors in called
 /// derives (e.g. `E2211` misaligned packed-field pointers in `derive Eq/Clone/Debug`,
 /// `#0219`) are reported at `luna check` time rather than slipping through to codegen.
-fn elaborate_called_derive_specializations(fcu: &Fcu, exec: &FcuElabExecutor) {
+fn elaborate_called_derive_specializations(
+    fcu: &Fcu,
+    exec: &FcuElabExecutor,
+    generated: Vec<(DeclId, Vec<fcu::TermId>)>,
+) {
     let mut seen: rustc_hash::FxHashSet<(DeclId, Vec<fcu::TermId>)> =
         rustc_hash::FxHashSet::default();
     let mut pt = fcu.per_thread(ThreadId::MAIN);
+    // A concrete derive with no callers can still owe dispatch checks.
+    // Use the actual residual in the template, not the method name or
+    // an assumption that every generated implementation deferred lookup.
+    for (decl, args) in generated {
+        let mut handle = fcu.decls.bodies.get(decl.0);
+        if handle != fcu::BodyIrHandle::DROPPED && !handle.is_live() {
+            let Ok(h) = pt.ensure_fn_body(decl, exec) else {
+                continue;
+            };
+            handle = h;
+        }
+        if handle.is_live()
+            && fcu
+                .body_store
+                .get(handle)
+                .is_some_and(|body| body.ops.contains(&body_ir::RawOp::PENDING_MEMBER_CALL))
+        {
+            exec.record_called_derive(decl, args);
+        }
+    }
     loop {
         let pending = exec.take_pending_called_derives();
         if pending.is_empty() {
@@ -454,7 +479,13 @@ fn elaborate_called_derive_specializations(fcu: &Fcu, exec: &FcuElabExecutor) {
         for (decl, args) in pending {
             if seen.insert((decl, args.clone())) {
                 any = true;
-                let _ = exec.elaborate_specialized_fn_body(&mut pt, decl, &args, false);
+                if let Ok(Some(body)) =
+                    exec.elaborate_specialized_fn_body(&mut pt, decl, &args, false)
+                {
+                    // A generated implementation owes the same verification
+                    // as a handwritten one, including at check time.
+                    exec.verify_specialized_body(&mut pt, decl, &body);
+                }
             }
         }
         if !any {
@@ -465,7 +496,12 @@ fn elaborate_called_derive_specializations(fcu: &Fcu, exec: &FcuElabExecutor) {
 
 /// Eagerly verify trait impl coherence (overlap), supertrait requirements, method signature
 /// conformance, and associated value types for all `ImplHeader` roots after header/sig waves.
-fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[AnalUnit]) {
+fn verify_trait_impls_and_coherence(
+    fcu: &Fcu,
+    exec: &FcuElabExecutor,
+    roots: &[AnalUnit],
+    generated: &mut Vec<(DeclId, Vec<fcu::TermId>)>,
+) {
     use fcu::{FileId, Severity, SourceSpan, TermId, TypeRef};
     use fcu_ptc::{FcuPtcWorld, LocalPtcStack};
     use fcu_tyres::{
@@ -1488,6 +1524,20 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                             .copied()
                             .unwrap_or(TermId::ANY_TYPE),
                     );
+                }
+                // The strategy may be unused by any caller in this package.
+                // Discharge the generated body's obligations as soon as every
+                // input is supplied, using the same queue as concrete calls.
+                if !im_meta
+                    .flags
+                    .intersects(fcu::DeclFlags::IS_SPEC | fcu::DeclFlags::IS_COMPTIME)
+                    && decode_param_decls(&fcu.pool, im_sig.type_params).len()
+                        == strategy_args.len()
+                    && strategy_args.iter().all(|&ty| {
+                        ty != TermId::ANY_TYPE && !fcu_tyres::contains_symbolic_param(&fcu.pool, ty)
+                    })
+                {
+                    generated.push((im, strategy_args.to_vec()));
                 }
                 // Strategy preconditions are checked at construction. Only
                 // requirements declared by the generated method are callable

@@ -1239,7 +1239,11 @@ fn fmt_expr(
             f.write_str(")")
         }
         ExprView::CallSimple { callee, arguments } => {
-            f.write_str("(call ")?;
+            if b.ops[id.index()] == crate::RawOp::PENDING_MEMBER_CALL {
+                f.write_str("(pending-member-call ")?;
+            } else {
+                f.write_str("(call ")?;
+            }
             fmt_expr(b, pool, decls, callee, f)?;
             for a in arguments.iter() {
                 f.write_str(" ")?;

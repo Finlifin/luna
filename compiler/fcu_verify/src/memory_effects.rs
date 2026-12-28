@@ -9270,6 +9270,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 call_deps
             }
 
+            ExprView::CallSimple { callee, arguments }
+                if self.body.ops[expr.index()] == body_ir::RawOp::PENDING_MEMBER_CALL =>
+            {
+                // Verify evaluation and liveness here. There is no function
+                // pointer to invoke: specialization owes the call itself.
+                let receiver = self.eval_expr(state, callee);
+                for dep in &receiver {
+                    self.check_dep_valid(state, dep, expr);
+                }
+                for arg in arguments.iter() {
+                    let deps = self.eval_product(state, arg);
+                    for dep in &deps {
+                        self.check_dep_valid(state, dep, expr);
+                    }
+                }
+                self.mark_comp_may_suspend();
+                DepSet::new()
+            }
             ExprView::CallSimple { callee, arguments } => {
                 let mut arg_deps: SmallVec<[DepSet; 6]> = SmallVec::new();
                 let mut arg_exprs: SmallVec<[ExprId; 6]> = SmallVec::new();
