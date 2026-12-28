@@ -1413,6 +1413,102 @@ test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
     std.panic.assert_eq(run_built_elf(bin_path.as_str()), 89i32);
 }
 
+test p13_hotpatch_rejects_private_and_package_summary_drift {
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let proj_dir = join_paths(scratch.path.as_str(), "hp_sound");
+    let src_dir = join_paths(proj_dir.as_str(), "src");
+    let cache_dir = join_paths(scratch.path.as_str(), "hp_cache");
+    let bin_path = join_paths(scratch.path.as_str(), "hp_app");
+    let hp_path = std.fmt.format("{}.flpatch", bin_path.as_str());
+    std.fs.create_dir_all(src_dir.as_str()).unwrap();
+    std.fs.create_dir_all(cache_dir.as_str()).unwrap();
+
+    std
+        .fs
+        .write_str(
+            join_paths(proj_dir.as_str(), "package.fl").as_str(),
+            "pub const PACKAGE = {\n    name: \"hp_sound\",\n    version: \"0.1.0\",\n    entry: \"src/main.fl\",\n}\n",
+        )
+        .unwrap();
+    let mod_a_path = join_paths(src_dir.as_str(), "mod_a.fl");
+    let mod_a_ok =
+        "private fn inspect_priv(p: *u32) -> u32 { p.* }\n"
+        "pub fn run_priv(p: *u32) -> u32 where outcomes read(p) { inspect_priv(p) }\n";
+    std.fs.write_str(mod_a_path.as_str(), mod_a_ok).unwrap();
+
+    let mod_b_path = join_paths(src_dir.as_str(), "mod_b.fl");
+    let mod_b_ok = "fn inspect_pkg(p: *u32) -> u32 { p.* }\n";
+    std.fs.write_str(mod_b_path.as_str(), mod_b_ok).unwrap();
+
+    std
+        .fs
+        .write_str(
+            join_paths(src_dir.as_str(), "main.fl").as_str(),
+            "mod mod_a;\n"
+            "mod mod_b;\n"
+            "pub fn run_pkg(p: *u32) -> u32 where outcomes read(p) { mod_b.inspect_pkg(p) }\n"
+            "pub fn main() -> i32 {\n"
+            "    var a: u32 = 20u32;\n"
+            "    var b: u32 = 22u32;\n"
+            "    (mod_a.run_priv(a.ref) + run_pkg(b.ref)).as(i32)\n"
+            "}\n",
+        )
+        .unwrap();
+
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+    opts.no_cache = false;
+    opts.backend = BackendKind.tpde;
+    opts.opt_level = 0u8;
+    opts.hydrate_mode = HydrateMode.hotpatch;
+    var engine = DriverEngine.new(opts);
+    let req = SemanticRequest {
+        path: proj_dir.as_str(),
+        output: bin_path.as_str(),
+        cache_dir: cache_dir.as_str(),
+    }
+
+    let cold = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
+    std.panic.assert_eq(cold.exit_code, 0i32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 42i32);
+
+    -- 1. Edit ONLY module-private `inspect_priv` in `mod_a.fl` to write through `p`:
+    --    must verify sibling `run_priv` via full `semantic.compile_resolved`, reject fast
+    --    hotpatch with ZERO ELF writes, and fail full compilation with E7301!
+    std
+        .fs
+        .write_str(
+            mod_a_path.as_str(),
+            "private fn inspect_priv(p: *u32) -> u32 { p.* = 1u32; p.* }\n"
+            "pub fn run_priv(p: *u32) -> u32 where outcomes read(p) { inspect_priv(p) }\n",
+        )
+        .unwrap();
+    std.panic.assert(not matches_disk_build(req, opts));
+    let bad_priv = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
+    std.panic.assert(bad_priv.exit_code != 0i32);
+    std.panic.assert(not bad_priv.diagnostics.is_empty());
+    std.panic.assert_eq(bad_priv.diagnostics[0usize].code.number.*, 7301u16);
+    std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 0u32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 42i32);
+    std.fs.write_str(mod_a_path.as_str(), mod_a_ok).unwrap();
+
+    -- 2. Edit package-visible `fn inspect_pkg` in `mod_b.fl` to write through `p`:
+    --    cross-module caller `run_pkg` in `main.fl` relies on its private summary, so
+    --    isolated hotpatch MUST reject `.package` visibility and full compilation must fail!
+    std
+        .fs
+        .write_str(mod_b_path.as_str(), "fn inspect_pkg(p: *u32) -> u32 { p.* = 1u32; p.* }\n")
+        .unwrap();
+    std.panic.assert(not matches_disk_build(req, opts));
+    let bad_pkg = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
+    std.panic.assert(bad_pkg.exit_code != 0i32);
+    std.panic.assert(not bad_pkg.diagnostics.is_empty());
+    std.panic.assert_eq(bad_pkg.diagnostics[0usize].code.number.*, 7301u16);
+    std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 0u32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 42i32);
+}
+
 fn assert_native_tpde_and_max_opt_exit(
     tag: str,
     source: str,

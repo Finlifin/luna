@@ -20,9 +20,11 @@
       `backend == .tpde`, `opt_level == 0`, `hydrate_mode == .hotpatch`) construct an
       in-memory minimal `PackageSources` preserving the exact package name and module
       path (`<pkg_name>.<submod>`), diffing all HIR owners BEFORE elaboration and
-      surgically elaborating/verifying/lowering ONLY the changed leaf `fn_def`(s)
-      when the file contains only plain top-level functions (falling back to full
-      single-file `semantic.compile_resolved` when non-`fn_def` items are present).
+      running the full real `semantic.compile_resolved` elaboration/verification
+      pipeline on the dirty module (so sibling verification, derivations, impl
+      coherence, and diagnostics are never bypassed). Non-boundary package-visible
+      functions (`Visibility.package`), attributed/configured functions, and any
+      non-leaf changes fall back to full project compilation.
     - Every HIR owner in every dirty file is checked for identical count, `item_tag`,
       `name`, `visibility`, all 12 `FnModifiers` bits, `lexical_parent`, `header_hash`,
       `pos_indep_abi_hash`, and `augment_hash`. Any change to non-`fn_def` items
@@ -39,18 +41,14 @@ use luna_base.{
     DiagSpan,
     Digest128,
     Digest256,
-    ExtraSlice,
     FastHasher128,
     PackageId,
     StringPool,
     SymId,
     diag_codes,
-    emit_diag,
     str_as_bytes,
 }
-use luna_comptime.ComptimeMemo;
-use luna_elab.{BuildInputs, LanguageItems, SourceNames, UnitInput, ingest_file, prepare_literals}
-use luna_fcu.{Fcu, FrozenImplIndex, PerThread, compiler_abi_hash}
+use luna_fcu.{Fcu, compiler_abi_hash}
 use luna_hir.HirOwnerRecord;
 use luna_hydrate.{
     DirtyCguPatch,
@@ -69,7 +67,7 @@ use luna_iir.IirUnit;
 use luna_pipeline.{CguAtomKey, CguProduct, CompactReloc}
 use luna_pool.SemanticPool;
 use luna_resolve.PackageSources;
-use project.{Project, link_owners, lower_inputs, resolve_inputs}
+use project.{Project, lower_inputs, resolve_inputs}
 use requests.{BackendKind, DriverCommand, DriverErr, HydrateMode, SemanticRequest, SessionOptions}
 use source_map.{FileId, SourceMap}
 use std.path.{Path, join_paths}
@@ -2115,224 +2113,6 @@ fn build_dirty_module_project(
     MiniModuleBuild { proj: mini_proj, target_fid: target_fid }
 }
 
-struct SurgicalElabResult {
-    decls: Vec<DeclId>,
-    bindings: codegen.Bindings,
-}
-
-{-
-    Surgically elaborate and verify ONLY `changed_ords` inside `files[target_file_idx]`
-    when every owner in the dirty file is a plain top-level non-inline/non-comptime
-    `fn_def`. Preserves exact full-pipeline signature, contract, body, verification,
-    protocol overlay, and source-binding invariants without elaborating unchanged siblings.
--}
-fn surgical_elaborate_leaf_subset(
-    fc: *Fcu,
-    proj: *Project,
-    scope: *luna_resolve.ResolvedPackageSet,
-    lowered: Vec<luna_hir.FileHir>,
-    target_file_idx: usize,
-    changed_ords: Vec<usize>,
-    fuel: u64,
-) -> ?SurgicalElabResult
-where
-    requires separated(proj, fc.pool),
-    requires separated(proj'reach, fc.pool),
-{
-    var files = Vec<luna_hir.FileHir>.new();
-    files.append(lowered.ref);
-    let build_mode = proj.build_mode.*;
-    let features = native_attrs.target_feature_names(proj.target_features.*);
-
-    var names = Vec<SymId>.with_capacity(proj.packages.len());
-    for i in 0usize..proj.packages.len() {
-        names.push(proj.packages[i].name.*);
-    }
-    let paths = semantic.module_paths<scope>(fc)! {
-        _ => return null,
-    }
-    semantic.bind_module_identities<scope>(fc, proj, paths.as_slice())! {
-        _ => return null,
-    }
-
-    var links = Vec<?DeclId>.new();
-    var ranges = Vec<ExtraSlice>.with_capacity(files.len());
-    var memo = ComptimeMemo.new();
-    var items = LanguageItems.new();
-    for i in 0usize..files.len() {
-        let range = ingest_file(fc, files[i]);
-        let input = UnitInput.new(files[i], range)?;
-        link_owners(input, links.ref)! {
-            _ => return null,
-        }
-        prepare_literals(fc, input);
-        ranges.push(range);
-    }
-
-    let snapshot = BuildInputs.capture(fc, build_mode, .enabled = features.as_slice())! {
-        _ => return null,
-    }
-    let source_names = SourceNames.collect(files.as_slice(), ranges.as_slice());
-    fc.impl_index.* = FrozenImplIndex.new();
-
-    var changed_decls = Vec<DeclId>.with_capacity(changed_ords.len());
-    var bindings = codegen.Bindings {}
-    let packages = luna_elab.NameColumn { values: names }
-    let modules = luna_elab.NameColumn { values: paths }
-    var ok = true;
-    do {
-        var target: ?UnitInput = null;
-        var inputs = Vec<UnitInput>.with_capacity(files.len());
-        for i in 0usize..files.len() {
-            var input = UnitInput.new(files[i], ranges[i].*).unwrap();
-            input.build_inputs = snapshot;
-            input.source_names = source_names.ref;
-            input.links = links.ref;
-            input.memo = memo.ref;
-            input.files = files.as_slice();
-            input.ranges = ranges.as_slice();
-            input.sysroot_count = 0usize;
-            input.builtin_root = null;
-            input.attrs_root = null;
-            input.package_names = packages.ref;
-            input.module_names = modules.ref;
-            input.package_name = packages.values.get(files[i].pkg.*.index());
-            input.module_name = modules.values.get(files[i].module.*.index());
-            if i == 0usize {
-                items = LanguageItems.collect(fc, input);
-            }
-            input.language_items = items.ref;
-            if i == target_file_idx {
-                target = input;
-            }
-            inputs.push(input);
-        }
-
-        let target_input = target?;
-        let target_mod = target_input.hir.module.*.index();
-        var pt = PerThread<fc>.new(0u16);
-        var checks = luna_verify.CallbackChecks.new();
-        var exits = Vec<jobs.Pending>.new();
-        var had_private = false;
-
-        for ci in 0usize..changed_ords.len() {
-            let ord = changed_ords[ci].*;
-            let mdecl? = target_input.decl(ord) else {
-                ok = false;
-                break;
-            }
-            changed_decls.push(mdecl);
-
-            let _ = providers.ensure_decl_sig(pt.ref, target_input, mdecl)! {
-                _ => {
-                    ok = false;
-                    break;
-                },
-            }
-            verify_units.register(pt.ref, target_input, mdecl)! {
-                _ => {
-                    ok = false;
-                    break;
-                },
-            }
-            if verify_units.exit_candidate(target_input, mdecl) {
-                exits.push(jobs.Pending { source: target_file_idx, module: target_mod, decl: mdecl });
-            }
-        }
-
-        if ok and not exits.is_empty() {
-            verify_units.certify_exits(pt.ref, inputs.as_slice(), exits.ref)! {
-                _ => ok = false,
-            }
-        }
-
-        if ok {
-            for ci in 0usize..changed_decls.len() {
-                let mdecl = changed_decls.get(ci).unwrap();
-                pt.finalize_declaration(mdecl)! {
-                    _ => {
-                        ok = false;
-                        break;
-                    },
-                }
-                let _ = providers.ensure_fn_body(pt.ref, target_input, mdecl)! {
-                    _ => {
-                        ok = false;
-                        break;
-                    },
-                }
-                if not fc.decls.has_cached_body(mdecl) {
-                    ok = false;
-                    break;
-                }
-                let batch = [jobs.Pending { source: target_file_idx, module: target_mod, decl: mdecl }];
-                if not luna_verify.boundary(fc, mdecl) {
-                    had_private = true;
-                    verify_units
-                        .publish(
-                            pt.ref,
-                            inputs.as_slice(),
-                            batch.as_slice(),
-                            true,
-                            false,
-                            .checks = checks.ref,
-                        )! {
-                        _ => {
-                            ok = false;
-                            break;
-                        },
-                    }
-                } else {
-                    verify_units.publish(pt.ref, inputs.as_slice(), batch.as_slice(), false, false)! {
-                        _ => {
-                            ok = false;
-                            break;
-                        },
-                    }
-                }
-            }
-        }
-
-        if ok and had_private {
-            var chk_diags = Vec<CompilerDiag>.new();
-            let fin = checks.finish(fc)# {
-                emit_diag(d) => frontend.record(chk_diags.ref, d),
-            }
-            if not chk_diags.is_empty() {
-                ok = false;
-            } else {
-                fin! {
-                    _ => ok = false,
-                }
-            }
-        }
-
-        if ok and not inputs.is_empty() {
-            bindings.world = luna_elab.protocol_overlay<fc>(inputs.get(0usize).unwrap());
-        }
-    }
-    return null while not ok;
-
-    bindings.pipeline.sources =
-        pipeline_session
-            .Sources
-            .take(
-                files,
-                ranges,
-                links,
-                packages.values,
-                modules.values,
-                source_names,
-                items,
-                snapshot,
-                null,
-                null,
-                0usize,
-                fuel,
-            );
-    SurgicalElabResult { decls: changed_decls, bindings: bindings }
-}
-
 fn compile_dirty_file_patches(
     snap: *HotpatchSnapshot,
     snap_bytes: Slice<u8>,
@@ -2383,7 +2163,7 @@ fn compile_dirty_file_patches(
     )! {
         _ => return false,
     }
-    return false while frontend.has_errors(mini_diags.ref);
+    return false while not mini_diags.is_empty();
 
     var target_file_idx_opt: ?usize = null;
     for i in 0usize..lowered.len() {
@@ -2406,7 +2186,6 @@ fn compile_dirty_file_patches(
     -- `snap_bytes` directly and decode `SnapOwner` + `FlpatchEntryView` ONLY for changed owners.
     var changed_ords = Vec<usize>.new();
     var changed_meta = Vec<ChangedLeafMeta>.new();
-    var all_plain_top_fns = true;
 
     for ord in 0usize..o_count {
         let snap_oi = o_start + ord;
@@ -2417,12 +2196,11 @@ fn compile_dirty_file_patches(
 
         -- Any structural/signature/modifier/visibility/attribute/order drift -> full compile!
         return false while not d128_eq_slice_at(snap_bytes, ooff + SNAP_OWNER_OFF_META_DIGEST, mmeta);
-        if not is_plain_patchable_owner(mowner) {
-            all_plain_top_fns = false;
-        }
         continue while d128_eq_slice_at(snap_bytes, ooff + SNAP_OWNER_OFF_BODY_HASH, mowner.body_hash);
 
         -- Body changed: MUST be a plain, non-entry, self-contained patchable leaf `fn_def`!
+        -- Reject `Visibility.package` (bare `fn`) because callers in other modules may
+        -- rely on its inferred private verification summary (`luna_verify.boundary` is false).
         let so? = read_snap_owner_at(snap_bytes, ooff) else { return false; }
         let is_plain = bit_and(so.flags, OWNER_FLAG_IS_PLAIN_FN) != 0u8;
         let is_leaf = bit_and(so.flags, OWNER_FLAG_PATCHABLE_LEAF) != 0u8;
@@ -2431,6 +2209,9 @@ fn compile_dirty_file_patches(
             or not is_leaf
             or is_entry
             or not is_plain_patchable_owner(mowner)
+            or mowner.visibility == .package
+            or not mowner.attrs.is_empty()
+            or not mowner.configs.is_empty()
             or so.cgu_idx == u32.MAX;
 
         let si = so.cgu_idx.as(usize);
@@ -2461,71 +2242,51 @@ fn compile_dirty_file_patches(
     -- Comment / whitespace-only edit inside the dirty file: zero `Fcu.new`, elaboration, or ELF writes!
     return true while changed_ords.is_empty();
 
-    -- Defer `Fcu.new` (`SemanticPool` 128 lanes / 64 shards) until a real code body changed!
-    var mini_fc = Fcu.with_strings(opts.target, mini_strings).unwrap();
-
-    var mini_bindings = codegen.Bindings {}
-    var changed_decls = Vec<DeclId>.with_capacity(changed_ords.len());
-
-    if all_plain_top_fns {
-        let elab_out? = surgical_elaborate_leaf_subset(
-            mini_fc.ref,
+    -- Defer `Fcu` allocation until a real code body changed, then unconditionally route
+    -- through the real `semantic.compile_resolved` elaboration and verification pipeline.
+    var fc = Fcu.with_strings(opts.target, mini_strings).unwrap();
+    var bindings = codegen.Bindings {}
+    let _sel = semantic
+        .compile_resolved(
+            fc.ref,
             mini_proj.ref,
+            mini_sources.ref,
+            mini_diags.ref,
+            1u16,
+            req.fuel,
+            "",
+            false,
+            bindings.ref,
             scope.ref,
             lowered,
-            target_file_idx,
-            changed_ords,
-            req.fuel,
-        ) else {
-            return false;
-        }
-        changed_decls = elab_out.decls;
-        mini_bindings = elab_out.bindings;
-    } else {
-        let _sel = semantic
-            .compile_resolved(
-                mini_fc.ref,
-                mini_proj.ref,
-                mini_sources.ref,
-                mini_diags.ref,
-                1u16,
-                req.fuel,
-                "",
-                false,
-                mini_bindings.ref,
-                scope.ref,
-                lowered,
-                .keep_sources = true,
-            )! {
-            _ => return false,
-        }
-        return false while frontend.has_errors(mini_diags.ref);
-        var mini_decls = Vec<DeclId>.with_capacity(o_count);
-        for k in 0usize..mini_fc.decls.len() {
-            let decl = DeclId.new(mini_fc.decls.first_local() + k.as(u32)).unwrap();
-            let src? = mini_fc.decls.source(decl) else { continue; }
-            continue while src.file != target_fid;
-            mini_decls.push(decl);
-        }
-        return false while mini_decls.len() != o_count;
-        for ci in 0usize..changed_ords.len() {
-            changed_decls.push(mini_decls.get(changed_ords.get(ci).unwrap()).unwrap());
-        }
+            .keep_sources = true,
+        )! {
+        _ => return false,
     }
-
-    let fc_diags = mini_fc.ref.take_diagnostics().sorted(mini_sources.ref);
+    return false while not mini_diags.is_empty();
+    let fc_diags = fc.ref.take_diagnostics().sorted(mini_sources.ref);
     return false while not fc_diags.is_empty();
+
+    var target_decls = Vec<DeclId>.with_capacity(o_count);
+    for k in 0usize..fc.decls.len() {
+        let decl = DeclId.new(fc.decls.first_local() + k.as(u32)).unwrap();
+        let src? = fc.decls.source(decl) else { continue; }
+        continue while src.file != target_fid;
+        target_decls.push(decl);
+    }
+    return false while target_decls.len() != o_count;
 
     for ci in 0usize..changed_meta.len() {
         let cm = changed_meta.get(ci).unwrap();
-        let mdecl = changed_decls.get(ci).unwrap();
+        let mdecl = target_decls.get(changed_ords.get(ci).unwrap()).unwrap();
+        return false while bindings.pipeline.needs_arguments(mdecl);
 
         let compiled_opt = native_pipeline_lower
-            .compile_single_leaf_for_hotpatch<mini_fc.ref>(
+            .compile_single_leaf_for_hotpatch<fc.ref>(
                 mini_proj.primary,
                 mdecl,
                 mini_opts,
-                mini_bindings.ref,
+                bindings.ref,
             )! {
             _ => return false,
         }
