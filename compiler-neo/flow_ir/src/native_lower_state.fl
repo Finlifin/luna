@@ -1043,7 +1043,7 @@ impl:state FlowLowerer {
             let i = n - 1usize - step;
             return i while self.loops.get(i).unwrap().label == label;
         }
-        n - 1usize
+        null
     }
 
     fn region_is_stateful(*self, rid: FlowRegionId) -> bool {
