@@ -16,6 +16,11 @@ use fcu::{
 
 use crate::executor::FcuElabExecutor;
 
+// Debug builds keep substantially larger frames across nested expression,
+// trait and verification queries. Reserve the same stack for the serial
+// worker and its parallel peers. Only touched pages contribute to RSS.
+const ELAB_STACK_BYTES: usize = if cfg!(debug_assertions) { 64 } else { 16 } * 1024 * 1024;
+
 /// Deterministic summary report returned by [`elaborate_and_check_fcu`].
 #[derive(Clone, Debug)]
 pub struct ElabReport {
@@ -132,7 +137,7 @@ pub fn elaborate_and_check_fcu_with_executor(
             let stats = std::thread::scope(|s| {
                 std::thread::Builder::new()
                     .name("fcu-elab-0".to_string())
-                    .stack_size(16 * 1024 * 1024)
+                    .stack_size(ELAB_STACK_BYTES)
                     .spawn_scoped(s, move || {
                         let mut pt = fcu.per_thread(ThreadId::MAIN);
                         for wu in sorted {
@@ -159,7 +164,7 @@ pub fn elaborate_and_check_fcu_with_executor(
                     let tid = ThreadId(raw_tid as u16);
                     let h = std::thread::Builder::new()
                         .name(format!("fcu-elab-{raw_tid}"))
-                        .stack_size(16 * 1024 * 1024)
+                        .stack_size(ELAB_STACK_BYTES)
                         .spawn_scoped(s, move || {
                             let mut pt = fcu.per_thread(tid);
                             if !allow_steal {
