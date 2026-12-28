@@ -1,0 +1,30 @@
+use std.prelude.*;
+use std.sync.{Arc, AtomicUsize, MpmcSender, Send, mpmc_channel}
+
+struct Receipt {
+    count: Arc<AtomicUsize>,
+}
+
+derive Send for Receipt;
+
+impl Drop for Receipt {
+    fn drop(*self) {
+        let _ = self.count.as_ref().fetch_add(1usize, .acq_rel);
+    }
+}
+
+fn deliver(tx: *MpmcSender<Receipt>, count: *Arc<AtomicUsize>) {
+    let _ = tx.send(Receipt { count: Arc<AtomicUsize>.as(Clone).clone(count) });
+}
+
+test discarded_send_drops_only_the_returned_payload {
+    let count = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+    let (tx, rx) = mpmc_channel<Receipt>(2usize);
+    deliver(tx.ref, count.ref);
+    std.panic.assert_eq(count.as_ref().load(.acquire), 0usize);
+    builtin.mem.drop(rx.recv().unwrap());
+    std.panic.assert_eq(count.as_ref().load(.acquire), 1usize);
+    builtin.mem.drop(rx);
+    deliver(tx.ref, count.ref);
+    std.panic.assert_eq(count.as_ref().load(.acquire), 2usize);
+}

@@ -64,10 +64,9 @@ fn drop_member(fc: *Fcu, owner: TypeRef, index: u32) -> ?TypeRef {
         .unwrap()
 }
 
--- Verification paths start at the declared type. IIR locals and
--- temporaries start at value_core, where signature-only qualifiers
--- have already been erased. Retain all actual storage projections,
--- including the zero that selects an optional payload.
+-- Resource classification already peels reach annotations before
+-- expanding fields. Only erase a path component for a wrapper that
+-- still contributed a field to the verification certificate.
 fn runtime_site(
     pool: *luna_pool.SemanticPool,
     source: TermId,
@@ -79,6 +78,12 @@ fn runtime_site(
     var current = source;
     var site = original;
     while current != value {
+        if pool.callback_predicate(current).is_none() {
+            -- value_core crossed a reach annotation. The first component
+            -- already selects physical storage, including a nonzero error arm.
+            current = lower_rows.item(pool, current, 0usize)!;
+            continue;
+        }
         if not site.path.is_empty() {
             let start = site.path.start_usize();
             return error IirVerifyErr.InvalidControlTarget while site.path.end_usize() > words.len()
@@ -303,23 +308,37 @@ test runtime_cleanup_projects_from_the_erased_value_and_preserves_storage_guards
         runs_on_unwind: true,
         conditional: true,
     }
-    let drop = runtime_site(pool.ref, qualified, source, path.as_slice()).unwrap();
+    let native_site = runtime_site(pool.ref, qualified, source, path.as_slice()).unwrap();
+    std.panic.assert_eq(native_site, source);
+    let error_path = [1u32, 0u32, 7u32, 0u32];
+    let row = [TermId.ty_unit.raw_u32(), 1u32, value.raw_u32()];
+    let result = pool.intern(RawTermTag.error_qualified, 0u32, row.as_slice());
+    let outer_terms = [result.raw_u32(), TermId.ty_reachability.raw_u32(), TermId.val_true.raw_u32()];
+    let reachable = pool.intern(RawTermTag.refinement, 0u32, outer_terms.as_slice());
+    std.panic.assert_eq(runtime_site(pool.ref, reachable, source, error_path.as_slice()).unwrap(), source);
+
+    let selector = luna_pool.CallbackPredicate.nonescaping_args.selector();
+    let guard = pool.alloc_term(RawTermTag.val_int, selector);
+    let predicate_terms = [value.raw_u32(), guard.raw_u32()];
+    let wrapped = pool.intern(RawTermTag.refinement, 0u32, predicate_terms.as_slice());
+    let drop = runtime_site(pool.ref, wrapped, source, path.as_slice()).unwrap();
     std.panic.assert_eq(drop.path, ExtraSlice.new(1u32, 3u32).unwrap());
     std.panic.assert(drop.conditional and drop.runs_on_unwind);
     std.panic.assert_eq(runtime_site(pool.ref, refined, source, path.as_slice()).unwrap(), source);
     std
         .panic
         .assert(
-            runtime_site(pool.ref, qualified, source, [1u32, 0u32, 7u32, 0u32].as_slice())
+            runtime_site(pool.ref, wrapped, source, [1u32, 0u32, 7u32, 0u32].as_slice())
                 matches error IirVerifyErr.InvalidControlTarget,
         );
 
     source.kind = .drop_field { local: local, field_idx: 0u16 }
     source.path = ExtraSlice.new(0u32, 2u32).unwrap();
-    let payload = runtime_site(pool.ref, qualified, source, path.as_slice()).unwrap();
+    let payload = runtime_site(pool.ref, wrapped, source, path.as_slice()).unwrap();
     std.panic.assert_eq(payload.kind, source.kind);
     std.panic.assert(payload.path.is_empty());
     source.path = ExtraSlice.EMPTY;
-    let whole = runtime_site(pool.ref, qualified, source, path.as_slice()).unwrap();
+    std.panic.assert_eq(runtime_site(pool.ref, qualified, source, path.as_slice()).unwrap(), source);
+    let whole = runtime_site(pool.ref, wrapped, source, path.as_slice()).unwrap();
     std.panic.assert_eq(whole.kind, luna_verify.CleanupKind.drop_local(local));
 }
