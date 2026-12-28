@@ -39,6 +39,7 @@ use luna_flow_ir.{
     SccpConfig,
     SlpConfig,
     TargetArch,
+    TargetVecPolicy,
     TcoConfig,
     UnrollConfig,
     VectorizeConfig,
@@ -545,7 +546,7 @@ fn optimize_flow_midend(
 
     -- Number memory reads after address canonicalization and before
     -- the second path-sensitive pass consumes equivalent predicates.
-    if profile == .max_opt {
+    if profile == .max_opt or profile == .release_safe {
         rotated = rotate_pretested_loops(graph)! {
             e => return error fail_midend(fc, decl, "max-opt loop rotation", e'tag_name),
         }
@@ -600,26 +601,24 @@ fn optimize_flow_midend(
             bounds_hoisted: _hoist.bounds_guards_hoisted,
             invariants: _hoist.total_hoisted(),
         }
-        if active_features.avx2 or target.arch == .aarch64 {
-            let flow_feats = FlowIsaMask { bits: active_features.bits() }
-            let vec_cfg = VectorizeConfig.for_target(target, flow_feats);
+        let flow_feats = FlowIsaMask { bits: active_features.bits() }
+        let vec_policy = TargetVecPolicy.for_target(target, flow_feats);
+        let simd_enabled =
+            vec_policy.preferred_vec_bytes >= 16u32
+                and (target.arch match {
+                    .x86_64 => active_features.avx2 or active_features.sse2,
+                    .aarch64 => active_features.neon,
+                    .wasm32 => active_features.wasm_simd128,
+                    _ => false,
+                });
+        let vec_cfg = VectorizeConfig.for_policy(vec_policy);
+        if simd_enabled {
             let _vloop = auto_vectorize_loops(graph, .config = vec_cfg)! {
                 e => {
                     let dmsg = std.fmt.format("auto_vectorize_loops failed: {}", e'tag_name);
                     return error fail_midend(fc, decl, "max-opt loop_vec", dmsg.as_str());
                 },
             }
-            let slp_cfg = SlpConfig {
-                max_tree_depth: SlpConfig.DEFAULT.max_tree_depth,
-                prefer_width_bytes: vec_cfg.width_bytes,
-            }
-            let _slp = slp_vectorize_graph(graph, .config = slp_cfg)! {
-                e => {
-                    let dmsg = std.fmt.format("slp_vectorize_graph failed: {}", e'tag_name);
-                    return error fail_midend(fc, decl, "max-opt slp_vec", dmsg.as_str());
-                },
-            }
-            counters.slp = _slp.bundles_emitted;
             counters.loops = _vloop.loops_vectorized;
             counters.scans = _vloop.scan_loops_lifted;
             counters.scanned = _vloop.loops_scanned;
@@ -640,13 +639,26 @@ fn optimize_flow_midend(
                 return error fail_midend(fc, decl, "max-opt unroll", dmsg.as_str());
             },
         }
-        if _unroll.fully_expanded != 0u32 {
+        if _unroll.fully_expanded != 0u32 or _unroll.loops_unrolled != 0u32 {
             let _ = run_flow_sccp_and_copy_prop(graph, SccpConfig.DEFAULT)! {
                 e => return error fail_midend(fc, decl, "max-opt expansion folding", e'tag_name),
             }
             let _ = eliminate_local_redundancies(graph)! {
                 e => return error fail_midend(fc, decl, "max-opt expansion cse", e'tag_name),
             }
+        }
+        if simd_enabled {
+            let slp_cfg = SlpConfig {
+                max_tree_depth: SlpConfig.DEFAULT.max_tree_depth,
+                prefer_width_bytes: vec_cfg.width_bytes,
+            }
+            let _slp = slp_vectorize_graph(graph, .config = slp_cfg)! {
+                e => {
+                    let dmsg = std.fmt.format("slp_vectorize_graph failed: {}", e'tag_name);
+                    return error fail_midend(fc, decl, "max-opt slp_vec", dmsg.as_str());
+                },
+            }
+            counters.slp = _slp.bundles_emitted;
         }
         if graph.region_count() > 1usize {
             counters.reduced =

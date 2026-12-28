@@ -492,3 +492,117 @@ test manifest_rejects_unsupported_items_and_suffixes_at_their_source {
     std.panic.assert_eq(valid.opt_level, 2u8);
     std.panic.assert(issue.ref.path.is_empty());
 }
+
+test resolve_syntax_cache_incremental_reparse_matches_full_parse {
+    use luna_base.emit_diag;
+    use luna_syntax.{AstId, dump_ast_sexpr, parse_file}
+
+    var strings = luna_base.StringPool.new();
+    var old_map = source_map.SourceMap.new();
+    var new_map = source_map.SourceMap.new();
+
+    -- Add an untouched file at index 0 so our edited file exercises non-zero FileId = 1.
+    let prefix_src = "pub const P: u32 = 1u32;\n";
+    let f0_old = old_map.add("prefix.fl", prefix_src);
+    let _ = new_map.add("prefix.fl", prefix_src);
+
+    let before_src =
+        "pub const HEADER: u32 = 10u32;\n"
+        "pub fn compute(x: u32) -> u32 {\n"
+        "    let y = x + HEADER;\n"
+        "    y * 2u32\n"
+        "}\n"
+        "pub fn tail(v: u32) -> u32 {\n"
+        "    compute(v) + 1u32\n"
+        "}\n";
+    let after_src =
+        "pub const HEADER: u32 = 10u32;\n"
+        "pub fn compute(x: u32) -> u32 {\n"
+        "    let y = x + HEADER + 7u32;\n"
+        "    y * 2u32\n"
+        "}\n"
+        "pub fn tail(v: u32) -> u32 {\n"
+        "    compute(v) + 1u32\n"
+        "}\n";
+
+    let f1_old = old_map.add("demo.fl", before_src);
+    let f1_new = new_map.add("demo.fl", after_src);
+    std.panic.assert_eq(f1_old, f1_new);
+
+    var cache = ast_cache.SyntaxCache.new();
+    let budget = 1_048_576usize;
+    cache.remember(f0_old, saved_tree<old_map.ref, f0_old>(strings.ref), budget, .source_text = prefix_src);
+    cache.remember(f1_old, saved_tree<old_map.ref, f1_old>(strings.ref), budget, .source_text = before_src);
+    std.panic.assert(cache.bytes > 0usize);
+
+    -- Unchanged file 0 takes the exact-match restore fast path (not incremental reparse).
+    let restored0 = cache.restore<new_map.ref, f0_old>(strings.ref).unwrap();
+    std.panic.assert_eq(restored0.reused_count(), 1usize);
+    std.panic.assert_eq(cache.incremental_reparses, 0usize);
+
+    -- Single-line body edit on file 1 uses `reparse_top_level_range` and reuses both neighbors.
+    let inc_tree = cache.restore<new_map.ref, f1_new>(strings.ref).unwrap();
+    std.panic.assert_eq(cache.incremental_reparses, 1usize);
+    std.panic.assert_eq(inc_tree.reused_count(), 2usize);
+    std.panic.assert_eq(cache.bytes, 0usize);
+
+    -- Full clean parse of `after_src` must be 100% identical (structure, spans, hashes, S-expr).
+    let new_tokens = luna_lex.tokenize_file<new_map.ref, f1_new>(strings.ref)# {
+        emit_diag(_) => std.panic.panic("lex error"),
+    }.unwrap();
+    let full_tree = parse_file(new_tokens.ref, strings.ref)# {
+        emit_diag(_) => std.panic.panic("parse error"),
+    }
+
+    std.panic.assert_eq(inc_tree.len(), full_tree.len());
+    std.panic.assert_eq(inc_tree.top_levels().len(), full_tree.top_levels().len());
+    for i in 0usize..inc_tree.top_levels().len() {
+        std.panic.assert_eq(inc_tree.top_levels()[i].*, full_tree.top_levels()[i].*);
+    }
+    for idx in 0usize..inc_tree.len() {
+        let id = AstId.new(idx.as(u32)).unwrap();
+        std.panic.assert_eq(inc_tree.tag(id), full_tree.tag(id));
+        std.panic.assert_eq(inc_tree.rel_span(id), full_tree.rel_span(id));
+        std.panic.assert_eq(inc_tree.first_token(id), full_tree.first_token(id));
+        std.panic.assert_eq(inc_tree.last_token(id), full_tree.last_token(id));
+    }
+    var inc_sexpr = String.new();
+    var full_sexpr = String.new();
+    dump_ast_sexpr(inc_tree.ref, new_tokens.ref, strings.ref, inc_sexpr.ref).unwrap();
+    dump_ast_sexpr(full_tree.ref, new_tokens.ref, strings.ref, full_sexpr.ref).unwrap();
+    std.panic.assert_eq(inc_sexpr.as_str(), full_sexpr.as_str());
+
+    -- Syntax error edit cleanly falls back to `null` for full diagnostic parse.
+    var err_map = source_map.SourceMap.new();
+    let _ = err_map.add("prefix.fl", prefix_src);
+    let err_src =
+        "pub const HEADER: u32 = 10u32;\n"
+        "pub fn compute(x: u32) -> u32 {\n"
+        "    let y = ;\n"
+        "}\n"
+        "pub fn tail(v: u32) -> u32 {\n"
+        "    compute(v) + 1u32\n"
+        "}\n";
+    let f1_err = err_map.add("demo.fl", err_src);
+    var err_cache = ast_cache.SyntaxCache.new();
+    err_cache.remember(f1_old, saved_tree<old_map.ref, f1_old>(strings.ref), budget, .source_text = before_src);
+    std.panic.assert(err_cache.restore<err_map.ref, f1_err>(strings.ref).is_none());
+    std.panic.assert_eq(err_cache.incremental_reparses, 0usize);
+    std.panic.assert_eq(err_cache.bytes, 0usize);
+
+    -- Template macro introduction cleanly falls back to `null` so template expansion runs.
+    var mac_map = source_map.SourceMap.new();
+    let _ = mac_map.add("prefix.fl", prefix_src);
+    let mac_src =
+        "pub const HEADER: u32 = 10u32;\n"
+        "define k 1 { pub const \$0 = 1u32; }\n"
+        "pub fn tail(v: u32) -> u32 {\n"
+        "    compute(v) + 1u32\n"
+        "}\n";
+    let f1_mac = mac_map.add("demo.fl", mac_src);
+    var mac_cache = ast_cache.SyntaxCache.new();
+    mac_cache.remember(f1_old, saved_tree<old_map.ref, f1_old>(strings.ref), budget, .source_text = before_src);
+    std.panic.assert(mac_cache.restore<mac_map.ref, f1_mac>(strings.ref).is_none());
+    std.panic.assert_eq(mac_cache.incremental_reparses, 0usize);
+    std.panic.assert_eq(mac_cache.bytes, 0usize);
+}

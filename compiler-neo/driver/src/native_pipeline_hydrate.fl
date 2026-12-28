@@ -53,6 +53,10 @@ use requests.{BackendKind, DriverErr, HydrateMode, SessionOptions}
 use std.mem.DefaultAllocator;
 use std.path.Path;
 use std.prelude.*;
+use std.sync.AtomicU64;
+use std.sync.atomics.static_atomic_u64;
+
+static PUBLISH_TMP_SEQ: AtomicU64 = static_atomic_u64(0u64);
 
 pure fn is_text_section_kind(kind: SectionKind) -> bool =
     kind matches .text_hot or .text_normal or .text_cold;
@@ -130,7 +134,8 @@ fn publish_file_atomic(
 ) -> !DriverErr void {
     let parent = Path.new(output_path).parent().unwrap_or(Path.new("."));
     let parent_str = if parent.is_empty() { "." } else { parent.as_str() }
-    let tmp = std.fmt.format("{}/.luna-p13-{}.tmp", parent_str, std.process.id());
+    let seq = PUBLISH_TMP_SEQ.fetch_add(1u64, .relaxed);
+    let tmp = std.fmt.format("{}/.luna-p13-{}-{}.tmp", parent_str, std.process.id(), seq);
     atomic_publish_file(
         output_path,
         tmp.as_str(),

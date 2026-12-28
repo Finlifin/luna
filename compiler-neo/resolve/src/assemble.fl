@@ -548,10 +548,11 @@ impl Builder {
         -- Syntax snapshots currently have no registry key. Never reuse
         -- tokens across a possible change of macro input mode.
         let cacheable = depth == 0usize and bindings.is_empty();
+        let inc_before = previous.incremental_reparses.*;
         let restored = if cacheable { previous.restore<map, file>(strings) } else { null }
         var reused = false;
         var ast = if restored is prior? do {
-            reused = true;
+            reused = previous.incremental_reparses.* == inc_before;
             prior
         } else {
             let submodule = depth == 0usize and not self.tree.get(module).unwrap().is_pkg_root;

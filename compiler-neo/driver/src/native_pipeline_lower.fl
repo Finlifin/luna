@@ -62,7 +62,10 @@ use luna_pool.{PoolLayoutWorld, RuntimeEnvId, TermId, TypeId}
 use native_attrs.{
     HydrateGroupTable,
     domain_for_backend,
+    effective_isa_features_for,
     intern_str,
+    profile_enables_aggressive_opts,
+    profile_enables_inlining,
     profile_for_options,
     resolve_item_attrs,
 }
@@ -910,14 +913,15 @@ where
         )!;
     let layout_spec =
         target_backend.layout_spec_for_target(opts.target, .domain = domain, .domain_sym = domain_sym);
-    let req_features = target_backend.features_for_target(backend, opts.target, opts.target_cpu);
+    let req_features = effective_isa_features_for(backend, opts);
     var midend_rules = MidendRules.new(req_features);
     let flow_features = FlowIsaMask { bits: req_features.bits() }
     var groups = HydrateGroupTable.new();
 
-    let run_inlining = backend != .tpde or opts.opt_level > 0u8;
+    let default_profile = profile_for_options(backend, opts);
+    let run_inlining = backend != .tpde or profile_enables_inlining(default_profile);
     var default_plan = AugmentPlan.new();
-    default_plan.profile = profile_for_options(backend, opts);
+    default_plan.profile = default_profile;
     default_plan.route_domain = domain_for_backend(backend);
     let default_aug_hash = default_plan.compute_augment_hash(fc.strings);
     let build_digest = target_backend.atom_build(opts, backend);
@@ -1004,9 +1008,10 @@ where
         -- the original first-use order for effect specialization.
         continue while atom_set.len() == before;
         let physical = plans.len();
+        let unit_profile = plan.profile.unwrap_or(default_profile);
         if
             backend == .max_opt
-                and opts.opt_level >= 3u8
+                and profile_enables_aggressive_opts(unit_profile)
                 and not is_entry_or_test
                 and plan_hash == default_aug_hash
                 and is_flurry_fast_call_conv(u)
@@ -1034,7 +1039,7 @@ where
         -- be called without first publishing the enclosing evidence.
         if
             backend == .max_opt
-                and opts.opt_level >= 3u8
+                and profile_enables_aggressive_opts(unit_profile)
                 and not is_entry_or_test
                 and plan_hash == default_aug_hash
                 and is_flurry_fast_call_conv(u)
@@ -1689,7 +1694,7 @@ where
         )!;
     }
 
-    if backend == .max_opt and opts.opt_level >= 3u8 {
+    if backend == .max_opt and profile_enables_aggressive_opts(synth_prof) {
         var pre_arg_lens = Vec<u32>.with_capacity(lowered.len());
         for li in 0usize..lowered.len() {
             let fg = lowered[li].flow;
@@ -1811,7 +1816,7 @@ where
     let layout_spec =
         target_backend
             .layout_spec_for_target(opts.target, .domain = DomainId.HOST_NATIVE, .domain_sym = domain_sym);
-    let req_features = target_backend.features_for_target(.tpde, opts.target, opts.target_cpu);
+    let req_features = effective_isa_features_for(.tpde, opts);
     var midend_rules = MidendRules.new(req_features);
     var groups = HydrateGroupTable.new();
 
@@ -2244,7 +2249,7 @@ where
     let layout_spec =
         target_backend
             .layout_spec_for_target(opts.target, .domain = DomainId.HOST_NATIVE, .domain_sym = domain_sym);
-    let req_features = target_backend.features_for_target(backend, opts.target, opts.target_cpu);
+    let req_features = effective_isa_features_for(backend, opts);
     var midend_rules = MidendRules.new(req_features);
     let feat_superset = req_features.bits();
     var groups = HydrateGroupTable.new();

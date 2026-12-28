@@ -73,7 +73,13 @@ use luna_target_x86_64.{
     x86_post_ra_desc,
     x86_pre_ra_latency,
 }
-use native_attrs.{aarch64_features_for, x86_features_for}
+use native_attrs.{
+    effective_aarch64_features,
+    effective_x86_features,
+    profile_enables_full_ra_sched,
+    profile_enables_pre_ra_sched,
+    profile_for_options,
+}
 use native_pipeline_lower.{LoweredFlowUnit, LoweredSession}
 use native_rt.{
     CompiledUserMeta,
@@ -217,9 +223,10 @@ fn compile_flow_to_allocated_mach_x86(
 ) -> !DriverErr MachFunc {
     let decl = unit.key.decl.*;
     let cc = x86_calling_conv_for(unit);
+    let profile = plan.profile.*.unwrap_or(profile_for_options(.max_opt, opts));
     let isel_cfg = IselConfig {
         call_conv: cc,
-        features: x86_features_for(opts.target_cpu),
+        features: effective_x86_features(opts),
         certified_max_frame: plan.max_frame_bytes.*,
     }
     var mfunc = lower_flow_to_mach_x86(flow, isel_cfg)! {
@@ -259,21 +266,23 @@ fn compile_flow_to_allocated_mach_x86(
         _ => return error fail_mach_stage(fc, decl, "max-opt frame address placement", "mach CFG"),
     }
     mark_immediate_remats(mfunc.ref, .recipes = true);
-    var scratch = BlockOrderScratch.new();
-    for bi in 0usize..mfunc.block_count() {
-        let bid = MachBlockId.from_index(bi).unwrap();
-        continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-        let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, x86_pre_ra_latency)! {
-            e => {
-                let dmsg = std.fmt.format("schedule_pre_ra failed: {}", e'tag_name);
-                return error fail_mach_stage(fc, decl, "max-opt pre_ra_sched", dmsg.as_str());
-            },
-        }
-        apply_block_order(mfunc.ref, bid, pre.order.as_slice(), scratch.ref)! {
-            e => {
-                let dmsg = std.fmt.format("apply_block_order failed: {}", e'tag_name);
-                return error fail_mach_stage(fc, decl, "max-opt apply_order", dmsg.as_str());
-            },
+    if profile_enables_pre_ra_sched(profile) {
+        var scratch = BlockOrderScratch.new();
+        for bi in 0usize..mfunc.block_count() {
+            let bid = MachBlockId.from_index(bi).unwrap();
+            continue while mfunc.block_inst_slice(bid).len() <= 1usize;
+            let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, x86_pre_ra_latency)! {
+                e => {
+                    let dmsg = std.fmt.format("schedule_pre_ra failed: {}", e'tag_name);
+                    return error fail_mach_stage(fc, decl, "max-opt pre_ra_sched", dmsg.as_str());
+                },
+            }
+            apply_block_order(mfunc.ref, bid, pre.order.as_slice(), scratch.ref)! {
+                e => {
+                    let dmsg = std.fmt.format("apply_block_order failed: {}", e'tag_name);
+                    return error fail_mach_stage(fc, decl, "max-opt apply_order", dmsg.as_str());
+                },
+            }
         }
     }
 
@@ -281,7 +290,12 @@ fn compile_flow_to_allocated_mach_x86(
     -- verifies its final solution internally, including any Unison edits.
     let uarch = microarch_for_target(opts.target, opts.target_cpu);
     let verify_ra = timings.verify_ra_enabled();
-    let ra_mode = plan.joint_ra_sched.*.unwrap_or(.auto_select);
+    let default_ra = if profile_enables_full_ra_sched(profile) {
+        luna_pipeline.JointRaSchedMode.auto_select
+    } else {
+        luna_pipeline.JointRaSchedMode.ssa_chordal
+    }
+    let ra_mode = plan.joint_ra_sched.*.unwrap_or(default_ra);
     if ra_mode == .ssa_chordal {
         let _ch = allocate_chordal(mfunc.ref, reg_target)! {
             e => {
@@ -324,17 +338,19 @@ fn compile_flow_to_allocated_mach_x86(
         }
     }
 
-    -- Post-RA 64-cycle reservation-table scheduling + redundant move elision + optional re-verification.
-    for bi in 0usize..mfunc.block_count() {
-        let bid = MachBlockId.from_index(bi).unwrap();
-        continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-        let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, reg_target)! {
-            e => {
-                let dmsg = std.fmt.format("schedule_post_ra failed: {}", e'tag_name);
-                return error fail_mach_stage(fc, decl, "max-opt post_ra_sched", dmsg.as_str());
-            },
+    -- Post-RA 64-cycle reservation-table scheduling (full max-opt profile only) + redundant move elision.
+    if profile_enables_full_ra_sched(profile) {
+        for bi in 0usize..mfunc.block_count() {
+            let bid = MachBlockId.from_index(bi).unwrap();
+            continue while mfunc.block_inst_slice(bid).len() <= 1usize;
+            let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, reg_target)! {
+                e => {
+                    let dmsg = std.fmt.format("schedule_post_ra failed: {}", e'tag_name);
+                    return error fail_mach_stage(fc, decl, "max-opt post_ra_sched", dmsg.as_str());
+                },
+            }
+            apply_post_ra_schedule(mfunc.ref, bid, post.ref);
         }
-        apply_post_ra_schedule(mfunc.ref, bid, post.ref);
     }
     let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, reg_target);
     if verify_ra {
@@ -394,7 +410,7 @@ fn compile_leaf_tpde_x86(
     plan: *AugmentPlan,
     opts: SessionOptions,
 ) -> ?CguProduct {
-    let x86_feats = x86_features_for(opts.target_cpu);
+    let x86_feats = effective_x86_features(opts);
     let tcfg = TpdeConfig {
         key: atom_key,
         hydrate_group: plan.hydrate_group.*,
@@ -504,13 +520,13 @@ impl Task for EmitJob {
     fn run(self, worker: usize) -> Control {
         let result = self.opts.target.arch match {
             .aarch64 => {
-                let features = aarch64_features_for(self.opts.target_cpu);
+                let features = effective_aarch64_features(self.opts);
                 emit_user_aarch64(null, self.unit, self.item, self.backend, self.opts, features)! {
                     _ => return Control.proceed,
                 }
             },
             _ => {
-                let features = x86_features_for(self.opts.target_cpu);
+                let features = effective_x86_features(self.opts);
                 emit_user_x86(null, self.unit, self.item, self.backend, self.opts, features)! {
                     _ => return Control.proceed,
                 }
@@ -645,40 +661,52 @@ fn compile_x86_synth_unit(
         _ => return error codegen.failure(fc, decl, "synth frame address placement", sname),
     }
     mark_immediate_remats(mfunc.ref, .recipes = true);
-    var scratch = BlockOrderScratch.new();
-    for bi in 0usize..mfunc.block_count() {
-        let bid = MachBlockId.from_index(bi).unwrap();
-        continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-        let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, x86_pre_ra_latency)! {
-            _ => return error codegen.failure(fc, decl, "synth pre_ra_sched", sname),
-        }
-        apply_block_order(mfunc.ref, bid, pre.order.as_slice(), scratch.ref)! {
-            _ => return error codegen.failure(fc, decl, "synth apply_order", sname),
+    let profile = profile_for_options(backend, opts);
+    if profile_enables_pre_ra_sched(profile) {
+        var scratch = BlockOrderScratch.new();
+        for bi in 0usize..mfunc.block_count() {
+            let bid = MachBlockId.from_index(bi).unwrap();
+            continue while mfunc.block_inst_slice(bid).len() <= 1usize;
+            let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, x86_pre_ra_latency)! {
+                _ => return error codegen.failure(fc, decl, "synth pre_ra_sched", sname),
+            }
+            apply_block_order(mfunc.ref, bid, pre.order.as_slice(), scratch.ref)! {
+                _ => return error codegen.failure(fc, decl, "synth apply_order", sname),
+            }
         }
     }
     let uarch = microarch_for_target(opts.target, opts.target_cpu);
     let verify_ra = timings.verify_ra_enabled();
-    let _hyb = allocate_hybrid_3tier(
-        mfunc.ref,
-        reg_target,
-        uarch,
-        x86_post_ra_desc,
-        .spl_cfg = SplDpConfig {},
-        .auto_select = true,
-        .verify = true,
-    )! {
-        e => {
-            let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
-            return error codegen.failure(fc, decl, "synth hybrid_ra", dmsg.as_str());
-        },
-    }
-    for bi in 0usize..mfunc.block_count() {
-        let bid = MachBlockId.from_index(bi).unwrap();
-        continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-        let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, reg_target)! {
-            _ => return error codegen.failure(fc, decl, "synth post_ra_sched", sname),
+    if profile_enables_full_ra_sched(profile) {
+        let _hyb = allocate_hybrid_3tier(
+            mfunc.ref,
+            reg_target,
+            uarch,
+            x86_post_ra_desc,
+            .spl_cfg = SplDpConfig {},
+            .auto_select = true,
+            .verify = true,
+        )! {
+            e => {
+                let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
+                return error codegen.failure(fc, decl, "synth hybrid_ra", dmsg.as_str());
+            },
         }
-        apply_post_ra_schedule(mfunc.ref, bid, post.ref);
+        for bi in 0usize..mfunc.block_count() {
+            let bid = MachBlockId.from_index(bi).unwrap();
+            continue while mfunc.block_inst_slice(bid).len() <= 1usize;
+            let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, reg_target)! {
+                _ => return error codegen.failure(fc, decl, "synth post_ra_sched", sname),
+            }
+            apply_post_ra_schedule(mfunc.ref, bid, post.ref);
+        }
+    } else {
+        let _ch = allocate_chordal(mfunc.ref, reg_target)! {
+            e => {
+                let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
+                return error codegen.failure(fc, decl, "synth chordal_ra", dmsg.as_str());
+            },
+        }
     }
     let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, reg_target);
     if verify_ra {
@@ -734,9 +762,10 @@ fn compile_flow_to_allocated_mach_aarch64(
 ) -> !DriverErr MachFunc {
     let decl = unit.key.decl.*;
     let cc = aarch64_calling_conv_for(unit, opts.target);
+    let profile = plan.profile.*.unwrap_or(profile_for_options(.max_opt, opts));
     let isel_cfg = Aarch64IselConfig {
         call_conv: cc,
-        features: aarch64_features_for(opts.target_cpu),
+        features: effective_aarch64_features(opts),
         certified_max_frame: plan.max_frame_bytes.*,
     }
     var mfunc = lower_flow_to_mach_aarch64(flow, isel_cfg)! {
@@ -761,27 +790,34 @@ fn compile_flow_to_allocated_mach_aarch64(
     let _dce_pre = eliminate_dead_mach_insts(mfunc.ref);
     aarch64_mark_immediate_remats(mfunc.ref);
 
-    var scratch = BlockOrderScratch.new();
-    for bi in 0usize..mfunc.block_count() {
-        let bid = MachBlockId.from_index(bi).unwrap();
-        continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-        let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, aarch64_pre_ra_latency)! {
-            e => {
-                let dmsg = std.fmt.format("schedule_pre_ra failed: {}", e'tag_name);
-                return error fail_mach_stage(fc, decl, "AArch64 max-opt pre_ra_sched", dmsg.as_str());
-            },
-        }
-        apply_block_order(mfunc.ref, bid, pre.order.as_slice(), scratch.ref)! {
-            e => {
-                let dmsg = std.fmt.format("apply_block_order failed: {}", e'tag_name);
-                return error fail_mach_stage(fc, decl, "AArch64 max-opt apply_order", dmsg.as_str());
-            },
+    if profile_enables_pre_ra_sched(profile) {
+        var scratch = BlockOrderScratch.new();
+        for bi in 0usize..mfunc.block_count() {
+            let bid = MachBlockId.from_index(bi).unwrap();
+            continue while mfunc.block_inst_slice(bid).len() <= 1usize;
+            let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, aarch64_pre_ra_latency)! {
+                e => {
+                    let dmsg = std.fmt.format("schedule_pre_ra failed: {}", e'tag_name);
+                    return error fail_mach_stage(fc, decl, "AArch64 max-opt pre_ra_sched", dmsg.as_str());
+                },
+            }
+            apply_block_order(mfunc.ref, bid, pre.order.as_slice(), scratch.ref)! {
+                e => {
+                    let dmsg = std.fmt.format("apply_block_order failed: {}", e'tag_name);
+                    return error fail_mach_stage(fc, decl, "AArch64 max-opt apply_order", dmsg.as_str());
+                },
+            }
         }
     }
 
     let uarch = microarch_for_target(opts.target, opts.target_cpu);
     let verify_ra = timings.verify_ra_enabled();
-    let ra_mode = plan.joint_ra_sched.*.unwrap_or(.auto_select);
+    let default_ra = if profile_enables_full_ra_sched(profile) {
+        luna_pipeline.JointRaSchedMode.auto_select
+    } else {
+        luna_pipeline.JointRaSchedMode.ssa_chordal
+    }
+    let ra_mode = plan.joint_ra_sched.*.unwrap_or(default_ra);
     if ra_mode == .ssa_chordal {
         let _ch = allocate_chordal(mfunc.ref, reg_target)! {
             e => {
@@ -824,23 +860,25 @@ fn compile_flow_to_allocated_mach_aarch64(
         }
     }
 
-    for bi in 0usize..mfunc.block_count() {
-        let bid = MachBlockId.from_index(bi).unwrap();
-        continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-        let post = schedule_post_ra(
-            mfunc.ref,
-            bid,
-            uarch,
-            aarch64_post_ra_desc,
-            reg_target,
-            .macro_fuse_hook = aarch64_macro_fuse_hook,
-        )! {
-            e => {
-                let dmsg = std.fmt.format("schedule_post_ra failed: {}", e'tag_name);
-                return error fail_mach_stage(fc, decl, "AArch64 max-opt post_ra_sched", dmsg.as_str());
-            },
+    if profile_enables_full_ra_sched(profile) {
+        for bi in 0usize..mfunc.block_count() {
+            let bid = MachBlockId.from_index(bi).unwrap();
+            continue while mfunc.block_inst_slice(bid).len() <= 1usize;
+            let post = schedule_post_ra(
+                mfunc.ref,
+                bid,
+                uarch,
+                aarch64_post_ra_desc,
+                reg_target,
+                .macro_fuse_hook = aarch64_macro_fuse_hook,
+            )! {
+                e => {
+                    let dmsg = std.fmt.format("schedule_post_ra failed: {}", e'tag_name);
+                    return error fail_mach_stage(fc, decl, "AArch64 max-opt post_ra_sched", dmsg.as_str());
+                },
+            }
+            apply_post_ra_schedule(mfunc.ref, bid, post.ref);
         }
-        apply_post_ra_schedule(mfunc.ref, bid, post.ref);
     }
     let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, reg_target);
     if verify_ra {
@@ -862,7 +900,7 @@ fn compile_leaf_tpde_aarch64(
     plan: *AugmentPlan,
     opts: SessionOptions,
 ) -> ?CguProduct {
-    let feats = aarch64_features_for(opts.target_cpu);
+    let feats = effective_aarch64_features(opts);
     let tcfg = Aarch64TpdeConfig {
         key: atom_key,
         hydrate_group: plan.hydrate_group.*,
@@ -1031,47 +1069,59 @@ fn compile_aarch64_synth_unit(
     }
     let _dce_pre = eliminate_dead_mach_insts(mfunc.ref);
     aarch64_mark_immediate_remats(mfunc.ref);
-    var scratch = BlockOrderScratch.new();
-    for bi in 0usize..mfunc.block_count() {
-        let bid = MachBlockId.from_index(bi).unwrap();
-        continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-        let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, aarch64_pre_ra_latency)! {
-            _ => return error codegen.failure(fc, decl, "AArch64 synth pre_ra_sched", sname),
-        }
-        apply_block_order(mfunc.ref, bid, pre.order.as_slice(), scratch.ref)! {
-            _ => return error codegen.failure(fc, decl, "AArch64 synth apply_order", sname),
+    let profile = profile_for_options(backend, opts);
+    if profile_enables_pre_ra_sched(profile) {
+        var scratch = BlockOrderScratch.new();
+        for bi in 0usize..mfunc.block_count() {
+            let bid = MachBlockId.from_index(bi).unwrap();
+            continue while mfunc.block_inst_slice(bid).len() <= 1usize;
+            let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, aarch64_pre_ra_latency)! {
+                _ => return error codegen.failure(fc, decl, "AArch64 synth pre_ra_sched", sname),
+            }
+            apply_block_order(mfunc.ref, bid, pre.order.as_slice(), scratch.ref)! {
+                _ => return error codegen.failure(fc, decl, "AArch64 synth apply_order", sname),
+            }
         }
     }
     let uarch = microarch_for_target(opts.target, opts.target_cpu);
     let verify_ra = timings.verify_ra_enabled();
-    let _hyb = allocate_hybrid_3tier(
-        mfunc.ref,
-        reg_target,
-        uarch,
-        aarch64_post_ra_desc,
-        .spl_cfg = SplDpConfig {},
-        .auto_select = true,
-        .verify = true,
-    )! {
-        e => {
-            let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
-            return error codegen.failure(fc, decl, "AArch64 synth hybrid_ra", dmsg.as_str());
-        },
-    }
-    for bi in 0usize..mfunc.block_count() {
-        let bid = MachBlockId.from_index(bi).unwrap();
-        continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-        let post = schedule_post_ra(
+    if profile_enables_full_ra_sched(profile) {
+        let _hyb = allocate_hybrid_3tier(
             mfunc.ref,
-            bid,
+            reg_target,
             uarch,
             aarch64_post_ra_desc,
-            reg_target,
-            .macro_fuse_hook = aarch64_macro_fuse_hook,
+            .spl_cfg = SplDpConfig {},
+            .auto_select = true,
+            .verify = true,
         )! {
-            _ => return error codegen.failure(fc, decl, "AArch64 synth post_ra_sched", sname),
+            e => {
+                let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
+                return error codegen.failure(fc, decl, "AArch64 synth hybrid_ra", dmsg.as_str());
+            },
         }
-        apply_post_ra_schedule(mfunc.ref, bid, post.ref);
+        for bi in 0usize..mfunc.block_count() {
+            let bid = MachBlockId.from_index(bi).unwrap();
+            continue while mfunc.block_inst_slice(bid).len() <= 1usize;
+            let post = schedule_post_ra(
+                mfunc.ref,
+                bid,
+                uarch,
+                aarch64_post_ra_desc,
+                reg_target,
+                .macro_fuse_hook = aarch64_macro_fuse_hook,
+            )! {
+                _ => return error codegen.failure(fc, decl, "AArch64 synth post_ra_sched", sname),
+            }
+            apply_post_ra_schedule(mfunc.ref, bid, post.ref);
+        }
+    } else {
+        let _ch = allocate_chordal(mfunc.ref, reg_target)! {
+            e => {
+                let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
+                return error codegen.failure(fc, decl, "AArch64 synth chordal_ra", dmsg.as_str());
+            },
+        }
     }
     let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, reg_target);
     if verify_ra {
@@ -1143,7 +1193,7 @@ where
         Vec<CguProduct>.with_capacity(session.lowered.len() + session.synth_helpers.len() + 4usize);
     var user_metas = Vec<CompiledUserMeta>.with_capacity(session.lowered.len());
     var synth_rt = Vec<PulledRtSummary>.with_capacity(session.synth_helpers.len());
-    let aarch64_feats = aarch64_features_for(opts.target_cpu);
+    let aarch64_feats = effective_aarch64_features(opts);
     let feat_superset = aarch64_feats.to_u64();
 
     session.emissions.* = Vec<?Emission>.with_capacity(session.lowered.len());
@@ -1306,7 +1356,7 @@ where
         Vec<CguProduct>.with_capacity(session.lowered.len() + session.synth_helpers.len() + 4usize);
     var user_metas = Vec<CompiledUserMeta>.with_capacity(session.lowered.len());
     var synth_rt = Vec<PulledRtSummary>.with_capacity(session.synth_helpers.len());
-    let x86_feats = x86_features_for(opts.target_cpu);
+    let x86_feats = effective_x86_features(opts);
     let feat_superset = x86_feats.to_u64();
 
     -- Join before mutating the interner. Merge in unit order, including

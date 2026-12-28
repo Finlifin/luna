@@ -353,6 +353,16 @@ fn codegen(args: *Arguments, plan: *Request) -> bool {
     if args.value("backend") is b? do {
         let kind? = parse_backend(b) else { return false; }
         plan.opts.backend.* = kind;
+    } else if
+        plan.opts.target.arch.* == .wasm32
+            and not (plan.command.*
+                matches .dump_cmd(.llvm)
+                or .dump_cmd(.asm)
+                or .build_cmd(.llvm_ir_text)
+                or .build_cmd(.target_asm)
+                or .build_cmd(.thinlto_bitcode))
+    {
+        plan.opts.backend.* = .wasm;
     }
 
     if args.value("hydrate-mode") is mode? do {

@@ -2,8 +2,9 @@
     Each slot owns detached syntax columns. The slot remains available
     after a mismatched probe and can be dropped after the source map.
 -}
-use luna_base.{ModuleId, StringPool}
-use luna_syntax.{AstSnapshot, AstTree, RetainedTokens, RetainedTree}
+use luna_base.{ModuleId, StringPool, emit_diag, str_as_bytes}
+use luna_lex.{TokenKind, TokenStream, tokenize_file}
+use luna_syntax.{AstSnapshot, AstTree, RetainedTokens, RetainedTree, reparse_top_level_range}
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use source_map.{FileId, SourceMap}
 use std.mem.Box;
@@ -91,8 +92,31 @@ impl ParsedAstCache {
 -- Revision state holds source-independent columns, never pointers
 -- into a previous SourceMap. Moving an entry consumes it exactly once.
 enum Snapshot {
-    columns(RetainedTree),
+    columns(RetainedTree, ?String),
     tokens(RetainedTokens),
+}
+
+-- Compute the minimal dirty byte span `(dirty_start, dirty_end)` in `old_text`
+-- coordinates covering all byte differences between `old_text` and `new_text`.
+-- Returns `null` when texts are identical, exceed u32 span coordinates, or share
+-- neither prefix nor suffix (full-file replacement).
+pub fn compute_edit_span(old_text: str, new_text: str) -> ?Tuple<u32, u32> {
+    let ob = str_as_bytes(old_text);
+    let nb = str_as_bytes(new_text);
+    return null while ob.len() > u32.MAX.as(usize) or nb.len() > u32.MAX.as(usize);
+    let min_len = ob.len().min(nb.len());
+    var prefix = 0usize;
+    while prefix < min_len and ob[prefix].* == nb[prefix].* {
+        prefix += 1usize;
+    }
+    return null while prefix == ob.len() and prefix == nb.len();
+    let max_suffix = min_len - prefix;
+    var suffix = 0usize;
+    while suffix < max_suffix and ob[ob.len() - 1usize - suffix].* == nb[nb.len() - 1usize - suffix].* {
+        suffix += 1usize;
+    }
+    return null while prefix == 0usize and suffix == 0usize;
+    (prefix.as(u32), (ob.len() - suffix).as(u32))
 }
 
 pub struct SyntaxCache {
@@ -102,6 +126,7 @@ pub struct SyntaxCache {
     full_end: usize = 0usize,
     replay_tail: bool = false,
     pub bytes: usize = 0usize,
+    pub incremental_reparses: usize = 0usize,
 }
 
 use std.sync.{Arc, Mutex, Send}
@@ -140,6 +165,36 @@ impl Task for Replay {
     }
 }
 
+fn reparse_incremental(
+    tree: RetainedTree,
+    tokens: *TokenStream<map, file>,
+    strings: *StringPool,
+    dirty_start: u32,
+    dirty_end: u32,
+) -> ?AstTree<map, file>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    quote old_map: *SourceMap,
+{
+    let prev_ast? = tree.restore<old_map, file>() else { return null; }
+    return null while prev_ast.top_levels().len() <= 1usize;
+    var had_diag = false;
+    let reparsed = reparse_top_level_range(
+        prev_ast.ref,
+        tokens,
+        strings,
+        dirty_start,
+        dirty_end,
+    )# {
+        emit_diag(_) => {
+            had_diag = true;
+        },
+    }
+    return null while had_diag or reparsed.reused_count() == 0usize;
+    reparsed
+}
+
 impl SyntaxCache {
     -- Only the incoming cache is consumed. The transient columns replace
     -- the same trees that serial resolution would build in ParsedAstCache.
@@ -167,7 +222,7 @@ impl SyntaxCache {
                 at += 1usize;
                 let row? = self.trees[i].take() else { continue; }
                 row match {
-                    .columns(tree) => self.trees[i].* = Snapshot.columns(tree),
+                    .columns(tree, src) => self.trees[i].* = Snapshot.columns(tree, src),
                     .tokens(tokens) => {
                         self.bytes.* -= tokens.ref.storage_bytes();
                         tasks
@@ -192,7 +247,7 @@ impl SyntaxCache {
             var ready = finished.into_inner();
             while ready.pop() is row? do {
                 self.bytes.* += row.ref.tree.storage_bytes();
-                self.trees[row.file.index()].* = Snapshot.columns(row.tree);
+                self.trees[row.file.index()].* = Snapshot.columns(row.tree, null);
             }
         }
     }
@@ -205,8 +260,11 @@ impl SyntaxCache {
             let index = self.full_end.*;
             let slot? = self.trees[index].take() else { continue; }
             slot match {
-                .columns(tree) => {
+                .columns(tree, src) => {
                     self.bytes.* -= tree.ref.storage_bytes();
+                    if src is dropped? do {
+                        self.bytes.* -= dropped.as_str().len();
+                    }
                     let replay = RetainedTokens.take(tree);
                     self.bytes.* += replay.ref.storage_bytes();
                     self.trees[index].* = Snapshot.tokens(replay);
@@ -216,11 +274,11 @@ impl SyntaxCache {
         }
     }
 
-    pub fn remember(*self, file: FileId, tree: RetainedTree, budget: usize)
+    pub fn remember(*self, file: FileId, tree: RetainedTree, budget: usize, .source_text: ?str = null)
     where
         outcomes
             modify(self)
-                and read(tree'cell)
+                and read(tree'cell, source_text)
                 and kill(self.trees.buffer())
                 and connect(tree'cell, self)
                 and io_effect(),
@@ -234,7 +292,15 @@ impl SyntaxCache {
             if self.full_end.* <= index {
                 self.full_end.* = index + 1usize;
             }
-            Snapshot.columns(tree)
+            var retained_src: ?String = null;
+            if source_text is text? do {
+                let src_bytes = text.len();
+                if src_bytes <= budget - self.bytes.* {
+                    self.bytes.* += src_bytes;
+                    retained_src = String.from_str(text);
+                }
+            }
+            Snapshot.columns(tree, retained_src)
         } else {
             let replay = RetainedTokens.take(tree);
             let small = replay.ref.storage_bytes();
@@ -267,11 +333,49 @@ impl SyntaxCache {
         quote map: *SourceMap,
         quote file: FileId,
     {
-        let row? = self.trees.get_ref(file.index()) else { return null; }
+        let idx = file.index();
+        let row? = self.trees.get_ref(idx) else { return null; }
         let slot? = row.take() else { return null; }
         slot match {
-            .columns(tree) => {
+            .columns(tree, saved_src) => {
                 self.bytes.* -= tree.ref.storage_bytes();
+                if saved_src is text? do {
+                    self.bytes.* -= text.as_str().len();
+                    let new_text? = map.text(file) else { return null; }
+                    let old_text = text.as_str();
+                    if old_text == new_text {
+                        return tree.restore<map, file>();
+                    }
+                    let (dirty_start, dirty_end)? = compute_edit_span(old_text, new_text) else { return null; }
+                    var had_diag = false;
+                    let lex_res = tokenize_file<map, file>(strings)# {
+                        emit_diag(_) => {
+                            had_diag = true;
+                        },
+                    }
+                    return null while had_diag;
+                    let tokens = lex_res! {
+                        _ => return null,
+                    }
+                    let kinds = tokens.kinds_slice();
+                    for i in 0usize..kinds.len() {
+                        let k = kinds[i].*;
+                        return null while k == TokenKind.kw_define or k == TokenKind.punct_dollar;
+                    }
+                    var old_map = SourceMap.new(.first_file = file);
+                    let _ = old_map.add("", old_text);
+                    let reparsed? = reparse_incremental<map, file, old_map.ref>(
+                        tree,
+                        tokens.ref,
+                        strings,
+                        dirty_start,
+                        dirty_end,
+                    ) else {
+                        return null;
+                    }
+                    self.incremental_reparses.* += 1usize;
+                    return reparsed;
+                }
                 tree.restore<map, file>()
             },
             .tokens(replay) => {

@@ -307,7 +307,7 @@ fn publish_upstream_cache(
         }
     }
 
-    let features = native_attrs.target_feature_names(project.target_features.*);
+    let features = native_attrs.effective_feature_names(project.isa_features.*, project.target_features.*);
     let snapshot = luna_elab
         .BuildInputs
         .capture(up_fc.ref, project.build_mode.*, .enabled = features.as_slice())! {
@@ -899,7 +899,7 @@ where
     for i in 0usize..project.packages.len() {
         names.push(project.packages[i].name.*);
     }
-    let features = native_attrs.target_feature_names(project.target_features.*);
+    let features = native_attrs.effective_feature_names(project.isa_features.*, project.target_features.*);
     let snapshot = luna_elab
         .BuildInputs
         .capture(fc, project.build_mode.*, .enabled = features.as_slice())! {
@@ -1324,7 +1324,7 @@ where
     }
 
     let build_mode = project.build_mode.*;
-    let features = native_attrs.target_feature_names(project.target_features.*);
+    let features = native_attrs.effective_feature_names(project.isa_features.*, project.target_features.*);
     let primary = project.primary.*;
     let upstream_key = project.upstream_key.*;
     var names = Vec<SymId>.new();
@@ -1922,7 +1922,16 @@ fn process_request(
     let native =
         p13_dump
             or (cmd matches .build_cmd(_) or .run_cmd or .test_cmd or .dump_cmd(.llvm) or .dump_cmd(.asm));
-    let use_p13_stack = p13_dump or (native and opts.backend != .llvm);
+    let llvm_only_cmd =
+        cmd
+            matches .dump_cmd(.llvm)
+            or .dump_cmd(.asm)
+            or .build_cmd(.llvm_ir_text)
+            or .build_cmd(.target_asm)
+            or .build_cmd(.thinlto_bitcode);
+    let use_p13_stack =
+        p13_dump
+            or (native and (opts.backend != .llvm or (opts.target.arch == .wasm32 and not llvm_only_cmd)));
     -- Automatic roots need the original binders for omitted arguments.
     let keep_codegen_sources = use_p13_stack or (entry.is_empty() and native_build.emits_module(cmd, req));
     var bindings = codegen.Bindings {}

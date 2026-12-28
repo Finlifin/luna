@@ -39,6 +39,7 @@ struct Project {
     analysis: requests.AnalysisProgress = requests.AnalysisProgress {},
     build_mode: luna_base.BuildMode,
     target_features: ?luna_target_x86_64.IsaFeatureMask,
+    isa_features: luna_pipeline.IsaFeatureMask = luna_pipeline.IsaFeatureMask.EMPTY,
     primary: PackageId,
     roots: Vec<PackageId>,
     sysroot_count: usize,
@@ -983,9 +984,18 @@ where
     upstream_hash.write_str("semantic-upstream/v3");
 
     -- Compile-time feature queries can affect every tier, including the
-    -- sysroot itself. Hash the same ordered set passed to elaboration.
+    -- sysroot itself. Hash the same unified effective ISA feature set passed
+    -- to elaboration, FlowIR vectorization, and native/LLVM codegen.
+    let isa = native_attrs.effective_isa_features(
+        opts.target,
+        opts.target_cpu,
+        opts.feature_enable_mask,
+        opts.feature_disable_mask,
+    );
+    hash.write_u64(isa.bits());
+    sysroot_hash.write_u64(isa.bits());
     let mask = native_attrs.target_feature_mask(opts);
-    let target_features = native_attrs.target_feature_names(mask);
+    let target_features = native_attrs.effective_feature_names(isa, mask);
     for i in 0usize..target_features.len() {
         let feature = target_features[i].*;
         feed(hash.ref, feature);
@@ -997,7 +1007,7 @@ where
     var name = String.new();
 
     var root_ranges = Vec<Tuple<usize, usize, usize>>.new();
-    let disk_cache = inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    let disk_cache = inline if build.target.is_linux() or build.target.is_macos() {
         vfs.is_none()
             and req.expression.is_empty()
             and not opts.no_cache
@@ -1197,6 +1207,7 @@ where
         },
         build_mode: opts.build_mode,
         target_features: mask,
+        isa_features: isa,
         configuration: configuration,
         sysroot_key: sysroot_key,
         upstream_key: upstream_key,
@@ -1330,6 +1341,7 @@ fn lower_all(
     cancel: ?*cancellation.Token,
 ) -> !DriverErr void
 where
+    requires separated(revision'reach, sources),
     requires separated(union_view(revision'reach, navigation'reach), diags),
     requires separated(project.asts, pool),
 {
@@ -1436,7 +1448,7 @@ where
                 saved.ref.try_compact()! {
                     _ => {},
                 }
-                edit.syntax.remember(file, saved, edit.syntax_budget.*);
+                edit.syntax.remember(file, saved, edit.syntax_budget.*, .source_text = sources.text(file));
             }
         }
     }

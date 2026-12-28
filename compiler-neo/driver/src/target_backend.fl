@@ -44,7 +44,12 @@ use luna_target_aarch64.{
     compute_canonical_section_digest as aarch64_compute_canonical_section_digest,
 }
 use luna_target_x86_64.{compute_canonical_section_digest, x86_opcode_mnemonic}
-use native_attrs.{aarch64_features_for, pipeline_features_for_target, x86_features_for}
+use native_attrs.{
+    effective_aarch64_features,
+    effective_isa_features_for,
+    effective_x86_features,
+    pipeline_features_for_target,
+}
 use native_pipeline_codegen.{
     Emission,
     compile_aarch64_products,
@@ -170,7 +175,7 @@ fn atom_build(opts: SessionOptions, backend: BackendKind) -> luna_base.Digest128
     let input = luna_pipeline.AtomBuild {
         target: opts.target,
         mode: opts.build_mode,
-        features: features_for_target(backend, opts.target, opts.target_cpu),
+        features: effective_isa_features_for(backend, opts),
         relocation: if opts.target.is_macos() { .pie } else { .fixed },
         code_model: .small,
         backend: backend'tag_name,
@@ -283,11 +288,11 @@ fn emit_user_for_target(
 ) -> !DriverErr Emission {
     opts.target.arch match {
         .x86_64 => {
-            let x86_feats = x86_features_for(opts.target_cpu);
+            let x86_feats = effective_x86_features(opts);
             emit_user_x86(fc, u, item, backend, opts, x86_feats)
         },
         .aarch64 => {
-            let aarch64_feats = aarch64_features_for(opts.target_cpu);
+            let aarch64_feats = effective_aarch64_features(opts);
             emit_user_aarch64(fc, u, item, backend, opts, aarch64_feats)
         },
         _ => error fail_unsupported_mach_target(fc, u.key.decl.*, "native codegen", opts.target),
@@ -305,11 +310,11 @@ fn compile_synth_unit_for_target(
 ) -> !DriverErr Tuple<CguProduct, PulledRtSummary> {
     opts.target.arch match {
         .x86_64 => {
-            let x86_feats = x86_features_for(opts.target_cpu);
+            let x86_feats = effective_x86_features(opts);
             compile_x86_synth_unit(fc, su, diag_decl, backend, opts, x86_feats, feat_superset, extern_c)
         },
         .aarch64 => {
-            let aarch64_feats = aarch64_features_for(opts.target_cpu);
+            let aarch64_feats = effective_aarch64_features(opts);
             compile_aarch64_synth_unit(
                 fc,
                 su,
@@ -401,7 +406,7 @@ where
     let first = products.len();
     let summary = opts.target.arch match {
         .x86_64 => {
-            let x86_feats = x86_features_for(opts.target_cpu);
+            let x86_feats = effective_x86_features(opts);
             pull_required_rt_cgus_x86_64(
                 fc,
                 products,
@@ -584,4 +589,18 @@ test atom_build_tracks_active_target_features_build_mode_and_backend {
     std.panic.assert(base != atom_build(opts, .max_opt));
     opts.target = TargetSpec.aarch64_apple_darwin();
     std.panic.assert(base != atom_build(opts, .tpde));
+
+    -- `--build-feature` enable/disable masks must invalidate atom_build digests.
+    var feat_opts = SessionOptions.default_options();
+    feat_opts.target = TargetSpec.host_x86_64_linux();
+    feat_opts.target_cpu = .baseline;
+    let base_digest = atom_build(feat_opts, .max_opt);
+    feat_opts.feature_enable_mask = native_attrs.feature_bit_for_name("avx2").unwrap();
+    std.panic.assert(base_digest != atom_build(feat_opts, .max_opt));
+
+    feat_opts.target_cpu = .x86_64_v3;
+    feat_opts.feature_enable_mask = 0u32;
+    let v3_digest = atom_build(feat_opts, .max_opt);
+    feat_opts.feature_disable_mask = native_attrs.feature_bit_for_name("avx2").unwrap();
+    std.panic.assert(v3_digest != atom_build(feat_opts, .max_opt));
 }

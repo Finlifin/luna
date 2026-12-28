@@ -149,11 +149,15 @@ impl Watch {
     fn begin(*self, opts: requests.SessionOptions, req: SemanticRequest) {
         return while not self.enabled.*;
         self.enabled.* = false;
-        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        inline if build.target.is_linux() or build.target.is_macos() {
             return while not req.expression.is_empty() or req.path.is_empty();
             let now? = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).ok() else { return; }
             self.before_sec.* = now.as_secs().as(i64);
-            self.before_nsec.* = now.subsec_nanos().as(i64);
+            self.before_nsec.* = inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+                now.subsec_nanos().as(i64)
+            } else {
+                0i64
+            }
             let key? = graph_key(req) else { return; }
             self.key.* = key;
             self.opts.* = opts;

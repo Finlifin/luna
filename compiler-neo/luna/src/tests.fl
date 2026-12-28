@@ -725,3 +725,31 @@ test route_boundaries_and_literal_arguments {
     std.panic.assert(invalid(["serve"]));
     std.panic.assert(invalid(["query", "def", "a.fl:1:1", "dir", "extra"]));
 }
+
+test wasm32_target_defaults_to_wasm_backend_and_features_parse {
+    let wasm_unknown = command(["build", "a.fl", "--target", "wasm32-unknown-unknown"]);
+    let wasm_plan = common.request(wasm_unknown.ref).unwrap();
+    std.panic.assert_eq(wasm_plan.opts.target.arch, .wasm32);
+    std.panic.assert_eq(wasm_plan.opts.backend, .wasm);
+
+    let wasm_wasi = command(["build", "a.fl", "--target=wasm32-unknown-wasi"]);
+    let wasi_plan = common.request(wasm_wasi.ref).unwrap();
+    std.panic.assert_eq(wasi_plan.opts.target.arch, .wasm32);
+    std.panic.assert_eq(wasi_plan.opts.backend, .wasm);
+
+    let wasm_llvm = command(["build", "a.fl", "--target=wasm32-unknown-unknown", "--backend=llvm"]);
+    std.panic.assert_eq(common.request(wasm_llvm.ref).unwrap().opts.backend, .llvm);
+
+    let wasm_dump_llvm = command(["dump", "llvm", "a.fl", "--target=wasm32-unknown-unknown"]);
+    std.panic.assert_eq(common.request(wasm_dump_llvm.ref).unwrap().opts.backend, .llvm);
+
+    let arm_feat = command(["build", "a.fl", "--target=aarch64-unknown-linux-gnu", "--build-feature=+lse,-sve"]);
+    let arm_plan = common.request(arm_feat.ref).unwrap();
+    std.panic.assert(arm_plan.opts.feature_enable_mask != 0u32);
+    std.panic.assert(arm_plan.opts.feature_disable_mask != 0u32);
+
+    let wasm_feat = command(["build", "a.fl", "--target=wasm32-unknown-unknown", "--build-feature=-simd128"]);
+    let wasm_feat_plan = common.request(wasm_feat.ref).unwrap();
+    std.panic.assert_eq(wasm_feat_plan.opts.backend, .wasm);
+    std.panic.assert(wasm_feat_plan.opts.feature_disable_mask != 0u32);
+}
