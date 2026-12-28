@@ -781,7 +781,9 @@ test unary_type_constructors_evaluate_the_operand_in_both_tiers {
     for i in 0usize..2usize {
         std.panic.assert_eq(eval(pool.ref, body.ref, i == 1usize, budget).unwrap(), expected);
         std.panic.assert_eq(eval(pool.ref, bv.ref, i == 1usize, budget).unwrap(), bits);
-        std.panic.assert(eval(pool.ref, bad.ref, i == 1usize, budget) matches error ComptimeErr.InvalidValue);
+        std
+            .panic
+            .assert(eval(pool.ref, bad.ref, i == 1usize, budget) matches error ComptimeErr.InvalidValue);
     }
 }
 

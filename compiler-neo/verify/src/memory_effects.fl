@@ -305,8 +305,15 @@ fn quoted_pointer_target(fc: *Fcu, body: *BodyIr, id: ExprId, formal: Place, sou
         return meta.kind == .structure and not meta.fields.is_empty();
     }
     pool.integer_shape(pointee).is_some()
-        or (pointee matches .ty_bool or .ty_char or .ty_usize or .ty_isize
-            or .ty_f16 or .ty_f32 or .ty_f64 or .ty_bf16)
+        or (pointee
+            matches .ty_bool
+            or .ty_char
+            or .ty_usize
+            or .ty_isize
+            or .ty_f16
+            or .ty_f32
+            or .ty_f64
+            or .ty_bf16)
         or (tag matches .pointer or .function or .optional or .primitive_bitvec)
 }
 
@@ -906,8 +913,11 @@ impl Analysis {
     -- directly retains this same immutable pointer, with no synthesized
     -- initializer, field projection, or indirect origin.
     fn forwards_capture(*self, actual: ExprId, direct: Place) -> bool {
-        return false while direct.root != .env_param or direct.indirect != 0u32
-            or direct.depth != 0u32 or direct.projection.is_some() or direct.carried;
+        return false while direct.root != .env_param
+            or direct.indirect != 0u32
+            or direct.depth != 0u32
+            or direct.projection.is_some()
+            or direct.carried;
         let body = self.body.*;
         let view = BodyExprView<.body = body> { id: actual }
         let .closure(c) = view else { return false; }
@@ -1038,8 +1048,10 @@ impl Analysis {
         direct: Place,
         other: Place,
     ) -> bool {
-        return false while direct.root != .stack or direct.depth != 0u32
-            or direct.projection.is_some() or not isolated_direct_disjoint(other, direct.ordinal);
+        return false while direct.root != .stack
+            or direct.depth != 0u32
+            or direct.projection.is_some()
+            or not isolated_direct_disjoint(other, direct.ordinal);
         let body = self.body.*;
         var ptr = actual;
         for _ in 0u32..Place.MAX_DEPTH {
@@ -2233,7 +2245,8 @@ impl Analysis {
             let ir = self.body.*;
             let actual = site.argument(ir, f.place.ordinal.as(usize))!;
             let ty = ir.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
-            return while element_origins.dependency_free(self.fc.*, ty, .transported = true, .addresses = true);
+            return while element_origins
+                .dependency_free(self.fc.*, ty, .transported = true, .addresses = true);
         }
 
         -- A recursive return may still lack its draft origins. Once the
@@ -2288,14 +2301,13 @@ impl Analysis {
                 if f.action == .separated {
                     let formal = if p.indirect == 0u32 { f.place } else { f.target }
                     let direct_capture =
-                        formal.root == .param
-                            and formal.depth == 0u32
-                            and formal.projection.is_none()
+                        formal.root == .param and formal.depth == 0u32 and formal.projection.is_none()
                             and (not formal.carried
-                                or self.forwards_capture(
-                                    site.argument(self.body.*, formal.ordinal.as(usize))!,
-                                    if p.indirect == 0u32 { p } else { t },
-                                ));
+                                or self
+                                    .forwards_capture(
+                                        site.argument(self.body.*, formal.ordinal.as(usize))!,
+                                        if p.indirect == 0u32 { p } else { t },
+                                    ));
                     let isolated_sep =
                         not p.overlaps(t)
                             and ((graph.is_isolated_indirect(p) and isolated_disjoint(t, p.ordinal))

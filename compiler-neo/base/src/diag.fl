@@ -161,12 +161,13 @@ where
         }
         for i in 0usize..self.suggestions.len() {
             let fix = self.suggestions[i];
-            item.try_add_suggestion(
-                fix.span.*,
-                fix.replacement.as_str(),
-                fix.message.as_str(),
-                .applicability = fix.applicability.as_str(),
-            )!;
+            item
+                .try_add_suggestion(
+                    fix.span.*,
+                    fix.replacement.as_str(),
+                    fix.message.as_str(),
+                    .applicability = fix.applicability.as_str(),
+                )!;
         }
         item
     }

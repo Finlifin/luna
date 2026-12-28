@@ -2012,7 +2012,6 @@ where
     0u32
 }
 
-
 -- An inverted use list turns a change in a child class or range into a
 -- delta of parent matches. Edges out of non-roots become unreachable
 -- after a union. Newly canonicalized rows install edges on the new root.
@@ -2060,7 +2059,8 @@ where
 
     fn try_edge(*self, nid: ENodeId, child: ?EClassId) -> !AllocErr void
     where
-        outcomes realloc_effect(self, union_view(self.users.storage_view(), self.heads.storage_view()), alloc),
+        outcomes
+            realloc_effect(self, union_view(self.users.storage_view(), self.heads.storage_view()), alloc),
     {
         let c? = child else { return; }
         let head = self.heads.get(c.index()).unwrap();
@@ -2070,7 +2070,12 @@ where
 
     fn try_enqueue(*self, nid: ENodeId, stamp: u16) -> !AllocErr bool
     where
-        outcomes realloc_effect(self, union_view(self.rows.storage_view(), self.seen_rows.storage_view()), alloc),
+        outcomes
+            realloc_effect(
+            self,
+            union_view(self.rows.storage_view(), self.seen_rows.storage_view()),
+            alloc,
+        ),
     {
         return false while self.seen_rows.get(nid.index()) == stamp;
         self.seen_rows.set(nid.index(), stamp);
@@ -2161,7 +2166,14 @@ where
     let l_root = eg.find(lc);
     if row.rhs_class.is_none() and row.extra_class.is_none() {
         if row.sub_op.code() == AeSubOp.bit_not.code() {
-            rewrites += try_saturate_unary_not(eg, db, pc, p_app, row.ty, AppliedId { class_id: l_root, slots: row.lhs_slots })!;
+            rewrites += try_saturate_unary_not(
+                eg,
+                db,
+                pc,
+                p_app,
+                row.ty,
+                AppliedId { class_id: l_root, slots: row.lhs_slots },
+            )!;
         } else if
             row.sub_op.code() == AeSubOp.int_neg.code()
                 or row.sub_op.code() == AeSubOp.scalar_conv.code()
@@ -2181,10 +2193,7 @@ where
             let x_root = eg.find(xc);
             let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
             let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
-            if
-                l_root.raw_u32() == r_root.raw_u32()
-                    and eg.slot_maps_eq(row.lhs_slots, row.rhs_slots)
-            {
+            if l_root.raw_u32() == r_root.raw_u32() and eg.slot_maps_eq(row.lhs_slots, row.rhs_slots) {
                 rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!;
             } else if resolve_effective_const(eg, db, x_root) is cv? do {
                 let target = if cv == 0u64 { r_app } else { l_app }
@@ -2209,17 +2218,13 @@ where
     }
 
     -- float_binary / simd_op：仅精确恒等 hashcons CSE，绝不触发不安全浮点重写！
-    if
-        row.sub_op.code() == AeSubOp.float_binary.code()
-            or row.sub_op.code() == AeSubOp.simd_op.code()
-    {
+    if row.sub_op.code() == AeSubOp.float_binary.code() or row.sub_op.code() == AeSubOp.simd_op.code() {
         return (rewrites, pool_fired);
     }
 
     let eff_l = resolve_effective_const(eg, db, l_root);
     let eff_r = resolve_effective_const(eg, db, r_root);
-    let (folded, fold_rw) =
-        try_saturate_const_fold(eg, db, pc, p_app, row.sub_op, row.ty, eff_l, eff_r)!;
+    let (folded, fold_rw) = try_saturate_const_fold(eg, db, pc, p_app, row.sub_op, row.ty, eff_l, eff_r)!;
     rewrites += fold_rw;
     return (rewrites, pool_fired) while folded;
 
@@ -2265,8 +2270,7 @@ where
             rewrites += rw;
             pool_fired += pf;
         },
-        .int_sdiv
-        or .int_srem => rewrites += try_saturate_sdiv_srem(eg, pc, p_app, row, l_root, eff_r)!,
+        .int_sdiv or .int_srem => rewrites += try_saturate_sdiv_srem(eg, pc, p_app, row, l_root, eff_r)!,
         .bit_and => {
             let (rw, pf) =
                 try_saturate_bit_and(
@@ -2286,7 +2290,15 @@ where
         },
         .bit_sar => {
             if active_rules.allows(.sbfx, eg.integers.*.width(row.ty)) {
-                let u = try_saturate_bit_sbfx(eg, pc, p_app, row.ty, AppliedId { class_id: l_root, slots: row.lhs_slots }, eff_r)!;
+                let u =
+                    try_saturate_bit_sbfx(
+                        eg,
+                        pc,
+                        p_app,
+                        row.ty,
+                        AppliedId { class_id: l_root, slots: row.lhs_slots },
+                        eff_r,
+                    )!;
                 rewrites += u;
                 pool_fired += u;
             }
@@ -2370,14 +2382,12 @@ where
                 pool_fired += u1 + u2;
             }
         },
-        .int_sub =>
-            rewrites += try_saturate_add_sub(eg, pc, p_app, row, l_root, r_root, eff_l, eff_r)!,
+        .int_sub => rewrites += try_saturate_add_sub(eg, pc, p_app, row, l_root, r_root, eff_l, eff_r)!,
         .bit_xor => {
             let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
             let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
             when {
-                l_root.raw_u32() == r_root.raw_u32()
-                    and eg.slot_maps_eq(row.lhs_slots, row.rhs_slots) => {
+                l_root.raw_u32() == r_root.raw_u32() and eg.slot_maps_eq(row.lhs_slots, row.rhs_slots) => {
                     let zero_app = eg.try_add_const(row.ty, 0u64)!;
                     rewrites += try_union_if_distinct(eg, pc, p_app, zero_app)!;
                 },
@@ -2432,12 +2442,16 @@ where
     var fuel: u32 = 0u32;
     var hit_budget = false;
     var saturated = false;
-    let active_rules = budget.rule_mask.unwrap_or(CertifiedRuleMask.EMPTY).for_target(budget.active_features);
+    let active_rules =
+        budget.rule_mask.unwrap_or(CertifiedRuleMask.EMPTY).for_target(budget.active_features);
 
     var agenda = MatchAgenda<.A = A, .allocator = alloc>.new();
     var rebuilt = eg.pending.*;
     while iters < budget.max_iters {
-        if eg.node_count() >= budget.max_nodes.as(usize) or eg.class_count() >= budget.max_classes.as(usize) {
+        if
+            eg.node_count() >= budget.max_nodes.as(usize)
+                or eg.class_count() >= budget.max_classes.as(usize)
+        {
             hit_budget = true;
             break;
         }
@@ -2453,8 +2467,10 @@ where
         let snapshot_nodes = eg.node_count();
         eg.completed_iters.* = iters + 1u16;
         for i in 0usize..agenda.rows.len() {
-            if fuel >= budget.fuel_limit or eg.node_count() >= budget.max_nodes.as(usize)
-                or eg.class_count() >= budget.max_classes.as(usize)
+            if
+                fuel >= budget.fuel_limit
+                    or eg.node_count() >= budget.max_nodes.as(usize)
+                    or eg.class_count() >= budget.max_classes.as(usize)
             {
                 hit_budget = true;
                 break;
@@ -2476,7 +2492,9 @@ where
         }
         rebuilt = eg.pending.*;
         rewrites += eg.try_rebuild()!;
-        if rebuilt { db.try_canonicalize_and_merge(eg)!; }
+        if rebuilt {
+            db.try_canonicalize_and_merge(eg)!;
+        }
         iters += 1u16;
         break while hit_budget;
         if not rebuilt and eg.node_count() == snapshot_nodes and agenda.changed.len() == 0usize {
@@ -2484,7 +2502,9 @@ where
             break;
         }
     }
-    if not saturated { hit_budget = true; }
+    if not saturated {
+        hit_budget = true;
+    }
 
     SaturationReport {
         completed_iters: iters,

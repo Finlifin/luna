@@ -85,7 +85,16 @@ where
         continue while bound.facts.get(i).unwrap().action != .drop_outcomes;
         let graph = cfg.build_cfg(body, .pool = fc.pool)!;
         let sources = aliases(body, graph.ref);
-        let allowed = permission(fc, body, graph.ref, site, cleanup_paths.as_slice(), sources.as_slice(), site.site_expr)!;
+        let allowed =
+            permission(
+                fc,
+                body,
+                graph.ref,
+                site,
+                cleanup_paths.as_slice(),
+                sources.as_slice(),
+                site.site_expr,
+            )!;
         return allowed.is_some();
     }
     false

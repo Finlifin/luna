@@ -1262,7 +1262,10 @@ where
                         if loc.as_reg() is reg? do {
                             let bank = reg.bank_bits().as(usize);
                             let bit = 1u32.wrapping_shl(reg.hw_index().as(u32));
-                            return error RegAllocErr.InvalidSsaForm while builtin.math.bit_and(inst_def_mask[bank].*, bit) != 0u32;
+                            return error RegAllocErr.InvalidSsaForm while builtin
+                                .math
+                                .bit_and(inst_def_mask[bank].*, bit)
+                                != 0u32;
                             inst_def_mask[bank].* = builtin.math.bit_or(inst_def_mask[bank].*, bit);
                         }
                     }
@@ -1321,7 +1324,12 @@ where
                 let dv_split_forbid =
                     loop_split_forbid_mask(loop_splits.ref, loop_map.ref, func, live, bi, dv, bk);
                 let dv_clobber_forbid =
-                    builtin.math.bit_or(vreg_forbidden.get(dv.index()).unwrap()[bk].*, builtin.math.bit_or(dv_split_forbid, sibling_mask));
+                    builtin
+                        .math
+                        .bit_or(
+                            vreg_forbidden.get(dv.index()).unwrap()[bk].*,
+                            builtin.math.bit_or(dv_split_forbid, sibling_mask),
+                        );
                 let forbid = builtin.math.bit_or(live_forbid, dv_clobber_forbid);
                 let alloc_mask = target.allocable_mask(bk);
 

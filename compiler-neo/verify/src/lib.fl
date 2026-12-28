@@ -20,11 +20,11 @@ use view_relations;
 use volatile_attrs;
 pub use conformance.requirement;
 pub use contracts.{
-    effect_decision_words,
     append_view_decision,
     boundary,
     checked_contract_data,
     checked_public_contract,
+    effect_decision_words,
     public_contract,
 }
 pub use drop_effects.{LateDropEffect, drop_method, projected_cleanup}

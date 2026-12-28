@@ -1745,12 +1745,27 @@ fn expand_witness_effect(
     var ready = Vec<Fact>.new();
     for i in 0usize..draft.facts.len() {
         let f = draft.facts.get(i).unwrap();
-        return false while not (f.action matches .read or .write or .kill or .move or .connect
-            or .system_event or .empty);
+        return false while not (f.action
+            matches .read
+            or .write
+            or .kill
+            or .move
+            or .connect
+            or .system_event
+            or .empty);
         let place? = instantiate_effect_place(fc, body, site, id, bindings, f.place)! else { return false; }
         var target = f.target;
         if f.action == .connect {
-            let mapped? = instantiate_effect_place(fc, body, site, id, bindings, target)! else { return false; }
+            let mapped? = instantiate_effect_place(
+                fc,
+                body,
+                site,
+                id,
+                bindings,
+                target,
+            )! else {
+                return false;
+            }
             target = mapped;
         }
         return error VerifyErr.MemoryBudgetExceeded(id) while out.len() + ready.len() >= 65536usize;

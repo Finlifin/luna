@@ -243,16 +243,15 @@ test borrowed_dyn_view_cannot_return_a_local_environment_frame {
         let address = b.local_read(arg).unwrap();
         let cast = if captured {
             let literal = b.push_expr(RawOp.lit_u64, 7u64, subject);
-            let packet =
-                [
-                    BodyOperand.decl(iface),
-                    .word(1u32),
-                    .ty(subject),
-                    .word(1u32),
-                    .word(1u32),
-                    .expr(literal),
-                    .word(TermId.ty_u32.raw_u32()),
-                ];
+            let packet = [
+                BodyOperand.decl(iface),
+                .word(1u32),
+                .ty(subject),
+                .word(1u32),
+                .word(1u32),
+                .expr(literal),
+                .word(TermId.ty_u32.raw_u32()),
+            ];
             b.packet_expr(RawOp.dyn_cast, .expr(address), packet.as_slice(), view).unwrap()
         } else {
             let packet = [BodyOperand.decl(iface), .word(1u32), .ty(subject), .word(1u32), .word(0u32)];
@@ -13050,7 +13049,9 @@ test wave37a_alloc_root_quote_forward_cycle_open_target_and_by_value_direct_slot
         readonly.record(Fact { action: .read, place: inline_part }, site, .fc = fc).unwrap();
         for action in [places.Action.write, .move, .kill] {
             let mutation = Fact { action: action, place: inline_part }
-            std.panic.assert(readonly.record(mutation, site, .fc = fc) matches error VerifyErr.ReadOnlyWrite(_));
+            std
+                .panic
+                .assert(readonly.record(mutation, site, .fc = fc) matches error VerifyErr.ReadOnlyWrite(_));
         }
     }
     std.panic.assert(readonly.facts.is_empty());
@@ -15793,7 +15794,8 @@ test witness_method_preserves_lexical_safety_of_both_signatures {
             var b = BodyIrBuilder.new(fc.decls.add());
             let slot = b.push_witness(witness_rec(num, iface)).unwrap();
             let packet = [BodyOperand.decl(iface), .word(0u32), .word(0u32), .ty(num)];
-            let head = b.packet_expr(RawOp.trait_method, .decl(member), packet.as_slice(), ty(applied)).unwrap();
+            let head =
+                b.packet_expr(RawOp.trait_method, .decl(member), packet.as_slice(), ty(applied)).unwrap();
             let value = b.push_expr(RawOp.lit_u64, 1u64, num);
             let call = b.call_witness(slot, [head, value].as_slice(), num).unwrap();
             let root = if grant == 1u32 {

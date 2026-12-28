@@ -1638,11 +1638,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires
-        separated(
-            union_view(index, exclusive_slots),
-            union_view(cross_fixups.buffer(), pending_tables.buffer(), pending_call_patches.buffer()),
-        ),
+    requires separated(
+        union_view(index, exclusive_slots),
+        union_view(cross_fixups.buffer(), pending_tables.buffer(), pending_call_patches.buffer()),
+    ),
 {
     let inst_slice = func.block_inst_slice(b_id);
     let n_inst = inst_slice.len();
@@ -3104,8 +3103,9 @@ where
     let realigned = layout.realign_bytes != 0u32;
     code.realigned_frame = realigned;
     cold_code.realigned_frame = realigned;
-    let needs_stack_probe = layout.realign_bytes >= 4096u32
-        or (aligned_below_rbp > saved_bytes and (aligned_below_rbp - saved_bytes) >= 4096u32);
+    let needs_stack_probe =
+        layout.realign_bytes >= 4096u32
+            or (aligned_below_rbp > saved_bytes and (aligned_below_rbp - saved_bytes) >= 4096u32);
     if aligned_below_rbp > saved_bytes {
         -- This includes all pushes following MOV RBP, RSP. The prologue
         -- push patches are unpaired and cannot be removed by IPRA.

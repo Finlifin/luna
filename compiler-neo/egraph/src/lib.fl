@@ -76,8 +76,8 @@ pub use magic_div.{
     verify_magic_u32_edges,
     verify_magic_u64_edges,
 }
-pub use rule_ir.{RuleBody, RuleExpr, RuleFamily, RuleGuard, RuleInput, decide_word_rule}
 pub use proof_cert.{ProofCert, SmtSolverKind, export_rule_smtlib2, verify_word_rule}
+pub use rule_ir.{RuleBody, RuleExpr, RuleFamily, RuleGuard, RuleInput, decide_word_rule}
 pub use rule_loader.{
     DeclarativeRule,
     RulePackageDescriptor,

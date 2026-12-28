@@ -118,7 +118,8 @@ where
     c: Type.vars.Closure,
     requires repeatable(invoke_thunk),
     requires nonescaping_args(invoke_thunk),
-    outcomes modify(ctx, .external) and read(head, stop) and connect(head'cell, ctx.cleanup_head) and system(),
+    outcomes
+        modify(ctx, .external) and read(head, stop) and connect(head'cell, ctx.cleanup_head) and system(),
 {
     ctx.cleanup_head.* = head;
     var executed: usize = 0usize;

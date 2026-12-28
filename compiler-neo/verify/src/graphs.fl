@@ -211,8 +211,13 @@ fn immutable_data(fc: *luna_fcu.Fcu, root: luna_pool.TermId) -> bool {
             continue;
         }
         return false while not (tag
-            matches .record or .optional or .lift_op or .refinement or .effect_qualified
-            or .error_qualified or .error_row);
+            matches .record
+            or .optional
+            or .lift_op
+            or .refinement
+            or .effect_qualified
+            or .error_qualified
+            or .error_row);
         let fields = element_origins.fields(fc, ty)! {
             _ => return false,
         }
@@ -1150,7 +1155,9 @@ impl DependencyGraph {
 
     ^attrs.compilation.inline_always
     fn clear_isolated_place(*self, p: Place) {
-        if p.root == .stack { self.isolated.set(p.ordinal, false); }
+        if p.root == .stack {
+            self.isolated.set(p.ordinal, false);
+        }
     }
 
     ^attrs.compilation.inline_always
@@ -1160,7 +1167,9 @@ impl DependencyGraph {
 
     ^attrs.compilation.inline_always
     fn clear_unescaped_addr(*self, p: Place) {
-        if p.root == .stack { self.escaped.set(p.ordinal, true); }
+        if p.root == .stack {
+            self.escaped.set(p.ordinal, true);
+        }
     }
 
     ^attrs.compilation.inline_always

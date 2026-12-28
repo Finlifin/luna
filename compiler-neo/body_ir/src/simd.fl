@@ -142,12 +142,12 @@ impl SimdSignature {
         let lane = TypeRef.pure_core(v.lane);
         let unit = TypeRef.pure_core(TermId.ty_void);
 
-        let memory = first == address or (
-            not first.has_runtime_env()
-                and pool.contains(first.core)
-                and pool.tag_of(first.core) == RawTermTag.pointer
-                and pool.data_of(first.core) == v.lane.raw_u32()
-        );
+        let memory =
+            first == address
+                or (not first.has_runtime_env()
+                    and pool.contains(first.core)
+                    and pool.tag_of(first.core) == RawTermTag.pointer
+                    and pool.data_of(first.core) == v.lane.raw_u32());
         self match {
             .load => memory,
             .store => memory and output == unit,

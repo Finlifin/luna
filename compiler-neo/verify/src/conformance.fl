@@ -195,8 +195,10 @@ fn delegated_member(
     let words? = contract else { return null; }
     return null while words.len() != Fact.WIDTH;
     let f = Fact.decode(words.as_slice(), 0usize).ok_or(VerifyErr.CfgMalformed)!;
-    return null while f.action != .trait_effect or f.place.root != .param
-        or f.target.root != .global or f.place.ordinal.as(usize) >= site.count();
+    return null while f.action != .trait_effect
+        or f.place.root != .param
+        or f.target.root != .global
+        or f.place.ordinal.as(usize) >= site.count();
     f
 }
 
@@ -453,7 +455,8 @@ fn check_bounds(
                     declaration: resources.requirement.*,
                 },
             ) while not access.permits_bound(required)
-            and not resources.permitted_delegation(resources.sites.get(i).unwrap_or(root), access, required);
+            and not resources
+                    .permitted_delegation(resources.sites.get(i).unwrap_or(root), access, required);
     }
 }
 

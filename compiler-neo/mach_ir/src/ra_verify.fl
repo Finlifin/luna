@@ -130,10 +130,11 @@ fn validate_edits(
     -- skips out-of-range entries, which would otherwise conceal them.
     for i in 0usize..func.edits.len() {
         let e = func.edits.get(i).unwrap();
-        if e.block.index() >= func.block_count()
-            or e.pos_in_block.as(usize) >= func.block_inst_slice(e.block).len()
-            or not valid_location(func, target, e.src, e.reg_class, false)
-            or not valid_location(func, target, e.dst, e.reg_class, true)
+        if
+            e.block.index() >= func.block_count()
+                or e.pos_in_block.as(usize) >= func.block_inst_slice(e.block).len()
+                or not valid_location(func, target, e.src, e.reg_class, false)
+                or not valid_location(func, target, e.dst, e.reg_class, true)
         {
             return error VerifyAllocErr.InvalidEdit { block: e.block.raw_u32(), position: e.pos_in_block }
         }
@@ -141,11 +142,14 @@ fn validate_edits(
     for i in 0usize..func.edge_copies.len() {
         let e = func.edge_copies.get(i).unwrap();
         let succs = func.block_succ_slice(e.from_block);
-        if e.succ_pos.as(usize) >= succs.len() or succs[e.succ_pos.as(usize)].* != e.to_block
-            or not valid_location(func, target, e.src, e.reg_class, false)
-            or not valid_location(func, target, e.dst, e.reg_class, true)
+        if
+            e.succ_pos.as(usize) >= succs.len()
+                or succs[e.succ_pos.as(usize)].* != e.to_block
+                or not valid_location(func, target, e.src, e.reg_class, false)
+                or not valid_location(func, target, e.dst, e.reg_class, true)
         {
-            return error VerifyAllocErr.InvalidEdgeCopy { from_block: e.from_block.raw_u32(), succ_pos: e.succ_pos }
+            return error VerifyAllocErr
+                .InvalidEdgeCopy { from_block: e.from_block.raw_u32(), succ_pos: e.succ_pos }
         }
     }
 }
@@ -155,14 +159,14 @@ fn check_vreg(
     target: RegTargetConfig,
     v: VReg,
 ) -> !VerifyAllocErr PhysLoc where A :- Allocator, quote alloc: lift *A {
-    let cls? = func.vreg_class(v) else {
-        return error VerifyAllocErr.UnassignedVReg { vreg: v.raw_u32() }
-    }
+    let cls? = func.vreg_class(v) else { return error VerifyAllocErr.UnassignedVReg { vreg: v.raw_u32() } }
     let loc? = func.assigned_loc(v) else {
         return error VerifyAllocErr.UnassignedVReg { vreg: v.raw_u32() }
     }
-    if not valid_location(func, target, loc, cls, false)
-        or (loc.is_remat() and loc.remat_token() != func.vreg_remat_const.get(v.index()).unwrap_or(null))
+    if
+        not valid_location(func, target, loc, cls, false)
+            or (loc.is_remat()
+                and loc.remat_token() != func.vreg_remat_const.get(v.index()).unwrap_or(null))
     {
         return error VerifyAllocErr.InvalidAssignment { vreg: v.raw_u32() }
     }
@@ -181,8 +185,10 @@ fn validate_rows(
         let params = func.block_param_slice(bid);
         let instructions = func.block_inst_slice(bid);
         let succs = func.block_succ_slice(bid);
-        if params.len() != row.params.len_usize() or instructions.len() != row.insts.len_usize()
-            or succs.len() != row.succs.len_usize()
+        if
+            params.len() != row.params.len_usize()
+                or instructions.len() != row.insts.len_usize()
+                or succs.len() != row.succs.len_usize()
         {
             return error VerifyAllocErr.InvalidBlock { block: bi.as(u32) }
         }
@@ -208,7 +214,13 @@ fn validate_rows(
                 let op = ops[oi].*;
                 if op.role matches .fixed_use or .fixed_def or .clobber_preg {
                     let reg? = op.as_fixed_preg() else { return error bad; }
-                    return error bad while not valid_location(func, target, PhysLoc.from_reg(reg), op.reg_class, true);
+                    return error bad while not valid_location(
+                        func,
+                        target,
+                        PhysLoc.from_reg(reg),
+                        op.reg_class,
+                        true,
+                    );
                 }
                 if op.role == .mem_slot {
                     return error bad while op.payload.as(usize) >= func.spill_slot_count();
@@ -219,12 +231,14 @@ fn validate_rows(
                 continue while not op.is_use() and not op.is_def();
                 let v? = op.as_vreg() else { return error bad; }
                 let loc = check_vreg(func, target, v)!;
-                return error bad while op.reg_class.bank_index() != func.vreg_class(v).unwrap().bank_index();
+                return error bad while op.reg_class.bank_index()
+                    != func.vreg_class(v).unwrap().bank_index();
                 continue while not op.is_def() or loc.is_remat();
                 for j in 0usize..oi {
                     let other = ops[j].*;
                     if other.is_def() and func.assigned_loc(other.as_vreg().unwrap()) == loc {
-                        return error VerifyAllocErr.OverlappingDefinitions { block: bi.as(u32), inst: iid.raw_u32() }
+                        return error VerifyAllocErr
+                            .OverlappingDefinitions { block: bi.as(u32), inst: iid.raw_u32() }
                     }
                 }
             }
@@ -331,7 +345,9 @@ where
 
     -- Reachable but undefined is different from an unvisited predecessor.
     -- The latter is neutral at joins and must never erase an undefined path.
-    for i in 0usize..total_locs { entry_states.set(i, .unknown); }
+    for i in 0usize..total_locs {
+        entry_states.set(i, .unknown);
+    }
 
     -- Seed block 0 entry sentinels for callee-saved PRegs before binding entry params.
     for hw in 0u8..32u8 {

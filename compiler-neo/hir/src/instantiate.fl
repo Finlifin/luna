@@ -419,11 +419,12 @@ impl Derivation {
             continue while row.tag != .resolved_def;
             let old = DeclId.new(row.data.as(u32)).ok_or(DeriveErr.InvalidTemplate)!;
             if ids.get(old) is id? do {
-                return error DeriveErr.InvalidTemplate while not file.exprs.col_set(.data, i, id.raw_u32().as(u64));
+                return error DeriveErr.InvalidTemplate while not file
+                    .exprs
+                    .col_set(.data, i, id.raw_u32().as(u64));
             }
         }
     }
-
 
     pub fn instantiate(self, site: *FileHir, strategy_source: *FileHir, start: u32) -> !DeriveErr FileHir {
         let origin = site.diag_span(self.trait_head).ok_or(DeriveErr.InvalidTemplate)!;
@@ -898,7 +899,9 @@ test parameterized_derive_instantiation_binds_args_defaults_and_rejects_bad_call
         let expected = if local { raw + 700u64 } else { raw }
         std.panic.assert_eq(mounted.ref.expr_raw_data(expr).unwrap(), expected);
     }
-    std.panic.assert(Derivation.rebase_generated(mounted.ref, u32.MAX) matches error DeriveErr.LimitExceeded);
+    std
+        .panic
+        .assert(Derivation.rebase_generated(mounted.ref, u32.MAX) matches error DeriveErr.LimitExceeded);
 
     -- 2. Named binding of non-optional param with omitted optional defaults (`wrap = null`).
     let app1 = derives.get(1usize).unwrap();

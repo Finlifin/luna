@@ -141,6 +141,7 @@ enum EdgeRule {
     tied,
     transfer(u64),
 }
+
 derive Clone, Copy for EdgeRule;
 
 struct DpLink {
@@ -148,6 +149,7 @@ struct DpLink {
     rule: EdgeRule,
     next: ?usize,
 }
+
 derive Clone, Copy for DpLink;
 
 struct DpVertex {
@@ -162,6 +164,7 @@ struct DpVertex {
     remat: ?u32 = null,
     weight: u64 = 1u64,
 }
+
 derive Clone, Copy for DpVertex;
 
 struct SplGraph {
@@ -217,7 +220,6 @@ impl SplGraph {
         }
     }
 
-
     fn introduce(*self, v: VReg, weight: u64) {
         let vi = v.index();
         return while self.vertices[vi].step.*.is_some();
@@ -237,7 +239,9 @@ impl SplGraph {
             self.complete.* = false;
             return;
         }
-        if rule matches .transfer(_) { self.transfers.* = true; }
+        if rule matches .transfer(_) {
+            self.transfers.* = true;
+        }
         let swap = lhs.step.unwrap() > rhs.step.unwrap();
         let earlier = if swap { b } else { a }
         let later = if swap { a } else { b }
@@ -259,6 +263,7 @@ enum SplVisit {
     block(MachBlockId, u64),
     node(SplNodeId, u8, u64),
 }
+
 derive Clone, Copy for SplVisit;
 
 fn introduce_spl(
@@ -273,7 +278,9 @@ fn introduce_spl(
     var weights = Vec<u64>.with_capacity(func.block_count());
     var pending = Vec<SplVisit>.new();
     var max_boundary = 0usize;
-    for _ in 0usize..func.spl_nodes.len() { visited.push(false); }
+    for _ in 0usize..func.spl_nodes.len() {
+        visited.push(false);
+    }
     -- Push any blocks not covered by the root below the SPL worklist.
     for i in 0usize..func.block_count() {
         weights.push(0u64);
@@ -308,14 +315,18 @@ fn introduce_spl(
                 }
             },
             .node(id, depth, factor) => {
-                let kind? = func.spl_nodes.get(id.index()) else { return error SplFallbackReason.no_spl_root; }
+                let kind? = func.spl_nodes.get(id.index()) else {
+                    return error SplFallbackReason.no_spl_root;
+                }
                 return error SplFallbackReason.break_depth_exceeded while depth > cfg.max_break_depth;
                 continue while visited.get(id.index()).unwrap();
                 visited.set(id.index(), true);
                 kind match {
-                    .leaf_block(b) or .early_exit { block: b, is_error_ret: _ } => pending.push(.block(b, factor)),
+                    .leaf_block(b)
+                    or .early_exit { block: b, is_error_ret: _ } => pending.push(.block(b, factor)),
                     .break_edge(b) or .continue_edge(b) => {
-                        return error SplFallbackReason.break_depth_exceeded while depth >= cfg.max_break_depth;
+                        return error SplFallbackReason.break_depth_exceeded while depth
+                            >= cfg.max_break_depth;
                         pending.push(.block(b, factor));
                     },
                     .seq_pair { first, second } => {
@@ -323,7 +334,9 @@ fn introduce_spl(
                         pending.push(.node(first, depth, factor));
                     },
                     .gamma_branch { header, then_node, else_node, merge } => {
-                        if merge is m? do { pending.push(.block(m, factor)); }
+                        if merge is m? do {
+                            pending.push(.block(m, factor));
+                        }
                         pending.push(.node(else_node, depth, factor));
                         pending.push(.node(then_node, depth, factor));
                         pending.push(.block(header, factor));
@@ -376,12 +389,16 @@ fn build_graph(
             remat = func.vreg_remat_const.get(vi).unwrap();
         }
         graph.distinguished[bank].* = builtin.math.bit_or(graph.distinguished[bank].*, avoid);
-        graph.vertices.push(DpVertex {
-            anchor: vi,
-            bank: bank,
-            domain: builtin.math.bit_and(domain, builtin.math.bit_xor(avoid, u32.MAX)),
-            remat: remat,
-        });
+        graph
+            .vertices
+            .push(
+                DpVertex {
+                    anchor: vi,
+                    bank: bank,
+                    domain: builtin.math.bit_and(domain, builtin.math.bit_xor(avoid, u32.MAX)),
+                    remat: remat,
+                }
+            );
     }
 
     let weights = introduce_spl(func, live, root, cfg, target, graph.ref)!;
@@ -390,7 +407,9 @@ fn build_graph(
         let weight = weights.get(bi).unwrap();
         active.values.clear();
         let outs = live.live_out_slice(bi);
-        for i in 0usize..outs.len() { active.ref.add(outs[i].*.as(usize)); }
+        for i in 0usize..outs.len() {
+            active.ref.add(outs[i].*.as(usize));
+        }
         let succs = func.block_succ_slice(bid);
         for si in 0usize..succs.len() {
             let args = func.block_edge_args_for_succ(bid, si);
@@ -446,7 +465,9 @@ fn build_graph(
             active.ref.add(vi);
         }
     }
-    if graph.transfers { graph.ref.fuse_transfers(); }
+    if graph.transfers {
+        graph.ref.fuse_transfers();
+    }
     graph
 }
 
@@ -460,6 +481,7 @@ struct DpState {
     parent: usize = 0usize,
     selected: u8 = u8.MAX,
 }
+
 derive Clone, Copy for DpState;
 
 struct Frontier {
@@ -512,7 +534,8 @@ impl Frontier {
                         next.coalesced += 1u32;
                     } else {
                         return while self.coalesce_all.*;
-                        next.cost = next.cost.checked_add(weight).ok_or(SplFallbackReason.dp_budget_exceeded)!;
+                        next.cost =
+                            next.cost.checked_add(weight).ok_or(SplFallbackReason.dp_budget_exceeded)!;
                     }
                 },
             }
@@ -525,7 +548,8 @@ impl Frontier {
             }
         }
         if self.retain(vertex, step) {
-            return error SplFallbackReason.boundary_too_wide while written >= 16usize or written >= cfg.max_boundary_live;
+            return error SplFallbackReason.boundary_too_wide while written >= 16usize
+                or written >= cfg.max_boundary_live;
             next.colors[written].* = selected;
             written += 1usize;
         }
@@ -575,7 +599,9 @@ impl Frontier {
 
     fn solve(*self, graph: *SplGraph, cfg: SplDpConfig) -> !SplFallbackReason DpState {
         self.rows.push(DpState {});
-        for _ in 0usize..graph.vertices.len() { self.positions.push(0usize); }
+        for _ in 0usize..graph.vertices.len() {
+            self.positions.push(0usize);
+        }
         for step in 0usize..graph.order.len() {
             let vi = graph.order.get(step).unwrap();
             let vertex = graph.vertices.get(vi).unwrap();
@@ -600,13 +626,15 @@ impl Frontier {
                     } else {
                         let raw = old.colors[self.positions.get(vertex.anchor).unwrap()].*;
                         let reg = PReg.from_raw(raw).unwrap();
-                        available = builtin.math.bit_and(available, 1u32.wrapping_shl(reg.hw_index().as(u32)));
+                        available =
+                            builtin.math.bit_and(available, 1u32.wrapping_shl(reg.hw_index().as(u32)));
                     }
                 }
                 let fresh = builtin.math.bit_and(available, builtin.math.bit_xor(named, u32.MAX));
                 var options = builtin.math.bit_and(available, named);
                 if fresh != 0u32 {
-                    options = builtin.math.bit_or(options, 1u32.wrapping_shl(fresh.trailing_zeros().as(u32)));
+                    options =
+                        builtin.math.bit_or(options, 1u32.wrapping_shl(fresh.trailing_zeros().as(u32)));
                 }
                 while options != 0u32 {
                     let hw = options.trailing_zeros().as(u8);

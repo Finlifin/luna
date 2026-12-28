@@ -2050,9 +2050,11 @@ impl Prover {
             .spec_op(.condition_check { role, condition }) => {
                 let cv = self.walk_expr(env, condition);
                 let proven_true =
-                    cv.is_nonzero() or eval_bool_predicate(self.pool.*, self.body.*, env, condition) == true;
+                    cv.is_nonzero()
+                        or eval_bool_predicate(self.pool.*, self.body.*, env, condition) == true;
                 let proven_false =
-                    cv.iv.as_exact() == 0i128 or eval_bool_predicate(self.pool.*, self.body.*, env, condition) == false;
+                    cv.iv.as_exact() == 0i128
+                        or eval_bool_predicate(self.pool.*, self.body.*, env, condition) == false;
                 if not self.in_probe.* {
                     role match {
                         .assertion => {
@@ -2095,7 +2097,13 @@ impl Prover {
                         }
                         if site.callee is callee_decl? do {
                             if callee_decl == self.body.*.owner.* {
-                                self.check_callee_requires_in_body(env, id, self.body.*, arg_vals.as_slice());
+                                self
+                                    .check_callee_requires_in_body(
+                                        env,
+                                        id,
+                                        self.body.*,
+                                        arg_vals.as_slice(),
+                                    );
                                 self.check_self_recursion(env, id, arg_vals.as_slice());
                             } else if self.fc.* is unit? do {
                                 if unit.upstream(callee_decl).is_none() {

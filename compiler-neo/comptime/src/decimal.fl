@@ -165,9 +165,10 @@ impl DecimalValue {
         .local: ?*luna_pool.PoolLocal = null,
     ) -> !ComptimeErr TermId
     where
-        outcomes pool.intern_local_outcomes(std.mem.DefaultAllocator.default, local)
-            and std.mem.realloc_effect(strings, strings.meta_view(), std.mem.DefaultAllocator.default)
-            and read(self),
+        outcomes
+            pool.intern_local_outcomes(std.mem.DefaultAllocator.default, local)
+                and std.mem.realloc_effect(strings, strings.meta_view(), std.mem.DefaultAllocator.default)
+                and read(self),
     {
         let (flags, len) = self.frozen_header()!;
         let sym = strings.intern_generated(self.digits())! {

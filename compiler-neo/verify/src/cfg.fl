@@ -2042,21 +2042,19 @@ test nested_closures_precede_their_callers_without_reordering_siblings {
     std.panic.assert_eq(Type.size_of(?RegionId), 4usize);
 }
 
-
 test cfg_dispatches_before_a_return_without_reaching_other_installed_slots {
     let owner = DeclId.new(1u32).unwrap();
     let num = TypeRef.pure_core(TermId.ty_u32);
     for indirect in [false, true] {
         var b = BodyIrBuilder.new(owner);
-        let request =
-            if indirect {
-                let callee = b.push_expr(.lit_u64, 0u64, num);
-                let slots = [BodyOperand.word(1u32), .word(0u32)];
-                b.packet_expr(.effect_run, .expr(callee), slots.as_slice(), num).unwrap()
-            } else {
-                let req = [BodyOperand.decl(owner), .word(0u32), .ty(num), .word(0u32)];
-                b.packet_expr(.effect_request, .word(3u32), req.as_slice(), num).unwrap()
-            }
+        let request = if indirect {
+            let callee = b.push_expr(.lit_u64, 0u64, num);
+            let slots = [BodyOperand.word(1u32), .word(0u32)];
+            b.packet_expr(.effect_run, .expr(callee), slots.as_slice(), num).unwrap()
+        } else {
+            let req = [BodyOperand.decl(owner), .word(0u32), .ty(num), .word(0u32)];
+            b.packet_expr(.effect_request, .word(3u32), req.as_slice(), num).unwrap()
+        }
         let ret = b.push_expr(.return_op, request.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_noreturn));
         let row = [BodyOperand.word(1u32), .decl(owner), .word(0u32)];
         let comp = b.packet_expr(.effect_computation, .expr(ret), row.as_slice(), num).unwrap();

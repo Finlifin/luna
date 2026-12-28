@@ -16,9 +16,9 @@ use ra_chordal.{
     compute_vreg_affinities,
 }
 use sched.{MicroArchProfile, ReservationTable, SchedInstDesc}
-use tx.MachTx;
 use std.mem.Allocator;
 use std.prelude.*;
+use tx.MachTx;
 
 pub struct UnisonConfig {
     pub max_insts: usize = 64usize,
@@ -176,7 +176,8 @@ fn search_destinations(
             }
         }
         while choices != 0u32 {
-            return while state.fuel_exhausted.* or (state.has_incumbent.* and lower_bound >= state.best_makespan.*);
+            return while state.fuel_exhausted.*
+                or (state.has_incumbent.* and lower_bound >= state.best_makespan.*);
             state.nodes_explored.* += 1u64;
             if state.nodes_explored.* > cfg.max_search_nodes {
                 state.fuel_exhausted.* = true;
@@ -196,17 +197,48 @@ fn search_destinations(
                 live[bk].* = builtin.math.bit_or(live[bk].*, bit);
             }
             search_destinations(
-                func, insts, ddg, target, affinity, cfg, step, cur_order, colors,
-                rem_in, rem_uses, ready_cyc, live, table, makespan, state,
-                input_mask, defs, oi + 1usize, lower_bound,
+                func,
+                insts,
+                ddg,
+                target,
+                affinity,
+                cfg,
+                step,
+                cur_order,
+                colors,
+                rem_in,
+                rem_uses,
+                ready_cyc,
+                live,
+                table,
+                makespan,
+                state,
+                input_mask,
+                defs,
+                oi + 1usize,
+                lower_bound,
             );
             colors.set(di, previous);
         }
         return;
     }
     search_joint(
-        func, insts, ddg, target, affinity, cfg, step + 1usize, cur_order, colors,
-        rem_in, rem_uses, ready_cyc, used, table.*, makespan, state,
+        func,
+        insts,
+        ddg,
+        target,
+        affinity,
+        cfg,
+        step + 1usize,
+        cur_order,
+        colors,
+        rem_in,
+        rem_uses,
+        ready_cyc,
+        used,
+        table.*,
+        makespan,
+        state,
     );
 }
 
@@ -351,9 +383,26 @@ fn search_joint(
 
             let next_mk = if finish_cyc > cur_makespan { finish_cyc } else { cur_makespan }
             search_destinations(
-                func, insts, ddg, target, vreg_affinity, cfg, step, cur_order, cur_vreg_reg,
-                rem_in, rem_uses, ready_cyc, bank_used, next_table.ref, next_mk, state,
-                input_mask, Array<u32, 4usize>.from_repeat(0u32), 0usize, lb.max(next_mk),
+                func,
+                insts,
+                ddg,
+                target,
+                vreg_affinity,
+                cfg,
+                step,
+                cur_order,
+                cur_vreg_reg,
+                rem_in,
+                rem_uses,
+                ready_cyc,
+                bank_used,
+                next_table.ref,
+                next_mk,
+                state,
+                input_mask,
+                Array<u32, 4usize>.from_repeat(0u32),
+                0usize,
+                lb.max(next_mk),
             );
 
             -- Undo DDG successor updates.

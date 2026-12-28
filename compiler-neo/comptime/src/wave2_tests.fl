@@ -240,7 +240,9 @@ test decimal_machine_casts_truncate_before_saturation_in_both_tiers {
         let same = b.binary(RawOp.scalar_eq, cast, want, ty(TermId.ty_bool)).unwrap();
         let body = b.finish(same).unwrap();
         for tier in [false, true] {
-            std.panic.assert_eq(eval_with_text(strings.ref, pool.ref, body.ref, tier).unwrap(), TermId.val_true);
+            std
+                .panic
+                .assert_eq(eval_with_text(strings.ref, pool.ref, body.ref, tier).unwrap(), TermId.val_true);
         }
     }
 }
@@ -260,7 +262,9 @@ test primitive_float_cast_handles_non_finite_values_in_both_tiers {
         let same = b.binary(RawOp.scalar_eq, cast, want, ty(TermId.ty_bool)).unwrap();
         let body = b.finish(same).unwrap();
         for tier in [false, true] {
-            std.panic.assert_eq(eval_with_text(strings.ref, pool.ref, body.ref, tier).unwrap(), TermId.val_true);
+            std
+                .panic
+                .assert_eq(eval_with_text(strings.ref, pool.ref, body.ref, tier).unwrap(), TermId.val_true);
         }
     }
 }

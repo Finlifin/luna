@@ -2121,7 +2121,10 @@ fn resolve_place_storage(
                     -- through an indirect step. Keep walking its inline fields
                     -- before interpreting any nested allocation as a buffer.
                     return false while step + 1u32 >= place.depth
-                        or builtin.math.bit_and(place.indirect.wrapping_shr(place.depth - 2u32 - step), 1u32) != 0u32
+                        or builtin
+                                .math
+                                .bit_and(place.indirect.wrapping_shr(place.depth - 2u32 - step), 1u32)
+                            != 0u32
                         or not (pool.tag_of(r_in) matches .nominal or .nominal_nullary or .record);
                     cur = r_in;
                     if rep_in {
@@ -3381,20 +3384,19 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
         -- a type with a log field without overlapping its storage.
         -- Keep the full ownership walk for carried or projected views.
         continue while captured and direct_capture;
-        return false while
-            container_owns_buffer_of_elem(
-                fc,
-                rt_owner.core,
-                e_p,
-                empty,
-                0u32,
-                .body = body,
-                .ty_env = sq.ty_env,
-                .directional = true,
-                .drop_trait = drop_trait,
-                .non_owning_only = skip_param_owning,
-                .target_env = p_elem_env,
-            );
+        return false while container_owns_buffer_of_elem(
+            fc,
+            rt_owner.core,
+            e_p,
+            empty,
+            0u32,
+            .body = body,
+            .ty_env = sq.ty_env,
+            .directional = true,
+            .drop_trait = drop_trait,
+            .non_owning_only = skip_param_owning,
+            .target_env = p_elem_env,
+        );
     }
     true
 }
@@ -3676,7 +3678,12 @@ fn owned_element_chain(
         if offset != 0u32 {
             let element = storage.elems.get(0usize).unwrap();
             var args = Vec<TermId>.new();
-            return false while not resolve_nominal_args(fc.pool, owner, storage.elem_env.as_slice(), args.ref)
+            return false while not resolve_nominal_args(
+                fc.pool,
+                owner,
+                storage.elem_env.as_slice(),
+                args.ref,
+            )
                 or payload_suffix(fc, owner, nested, offset, element, args.as_slice()) != 0u32;
         }
     }
@@ -4979,8 +4986,7 @@ fn check_payload_projection(direct: bool) {
     let target = payload.project(1u32, site).unwrap().project(0u32, site).unwrap().pointee(site).unwrap();
     var storage = PlaceStorage {}
     std.panic.assert(not projected_owned_storage(fc, body.ref, target, drop, null, storage.ref));
-    let outer =
-        Place { root: .param, ordinal: 3u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
+    let outer = Place { root: .param, ordinal: 3u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
     let chain = target.rebase(outer, site).unwrap();
     std.panic.assert(not owned_element_chain(fc, body.ref, chain, drop, null));
     var whole = Vec<u32>.new();

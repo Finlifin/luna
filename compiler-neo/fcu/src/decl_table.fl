@@ -253,9 +253,7 @@ impl DenseDeclTable {
         modify(self) and kill(self.storage) and io_effect();
 
     spec fn header_outcomes(*self, changed: MemoryView) -> MemoryEffect =
-        modify(self)
-            and kill(self.storage.payload().publication_buffers(), changed)
-            and io_effect();
+        modify(self) and kill(self.storage.payload().publication_buffers(), changed) and io_effect();
 
     pub spec fn body_outcomes(*self, body: MemoryView) -> MemoryEffect =
         self.mutate_outcomes() and modify(body) and connect(body, self);
@@ -564,7 +562,8 @@ impl DenseDeclTable {
         .has_quote_params: bool = false,
     ) -> bool
     where
-        outcomes self.header_outcomes(self.storage.payload().field_buffers())
+        outcomes
+            self.header_outcomes(self.storage.payload().field_buffers())
                 and read(fields, names, public_fields, field_alignments),
     {
         let guard = self.storage.write();
@@ -659,7 +658,11 @@ impl DenseDeclTable {
 
     pub fn try_append_extra(*self, words: Slice<u32>) -> !AllocErr ExtraSlice
     where
-        outcomes modify(self) and kill(self.storage.payload().summary_extra.buffer()) and read(words) and io_effect(),
+        outcomes
+            modify(self)
+                and kill(self.storage.payload().summary_extra.buffer())
+                and read(words)
+                and io_effect(),
     {
         let guard = self.storage.write();
         guard.as_ptr().append_extra(words)
@@ -667,7 +670,11 @@ impl DenseDeclTable {
 
     pub fn append_extra(*self, words: Slice<u32>) -> ExtraSlice
     where
-        outcomes modify(self) and kill(self.storage.payload().summary_extra.buffer()) and read(words) and io_effect(),
+        outcomes
+            modify(self)
+                and kill(self.storage.payload().summary_extra.buffer())
+                and read(words)
+                and io_effect(),
     {
         deliver_alloc<DefaultAllocator.default>(self.try_append_extra(words))
     }
@@ -702,8 +709,7 @@ impl DenseDeclTable {
         unsafe { guard.as_ptr() }.cached_body_slot(id).is_some()
     }
 
-    spec fn retain_body_outcomes(*self) -> MemoryEffect =
-        modify(self.storage, .external) and heap_effect();
+    spec fn retain_body_outcomes(*self) -> MemoryEffect = modify(self.storage, .external) and heap_effect();
 
     pub fn body_source(*self, id: DeclId) -> ?BodySource
     where

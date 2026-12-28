@@ -1023,8 +1023,10 @@ impl:synth_products DenseDeclTable {
     ) -> ?TermId
     where
         requires separated(self.storage, pool),
-        outcomes self.mutate_outcomes() and pool.intern_outcomes(std.mem.DefaultAllocator.default)
-            and read(keys, offsets.buffer()),
+        outcomes
+            self.mutate_outcomes()
+                and pool.intern_outcomes(std.mem.DefaultAllocator.default)
+                and read(keys, offsets.buffer()),
     {
         return null while index >= keys.len();
         let def = keys[index].*;
@@ -1052,8 +1054,10 @@ impl:synth_products DenseDeclTable {
     ) -> ?TermId
     where
         requires separated(self.storage, pool),
-        outcomes self.mutate_outcomes() and pool.intern_outcomes(std.mem.DefaultAllocator.default)
-            and read(keys),
+        outcomes
+            self.mutate_outcomes()
+                and pool.intern_outcomes(std.mem.DefaultAllocator.default)
+                and read(keys),
     {
         return null while index >= keys.len();
         let def = keys[index].*;
@@ -1098,8 +1102,10 @@ impl:synth_products DenseDeclTable {
     ) -> ?TermId
     where
         requires separated(self.storage, pool),
-        outcomes self.mutate_outcomes() and pool.intern_outcomes(std.mem.DefaultAllocator.default)
-            and read(keys),
+        outcomes
+            self.mutate_outcomes()
+                and pool.intern_outcomes(std.mem.DefaultAllocator.default)
+                and read(keys),
     {
         return null while index >= keys.len();
         let def = keys[index].*;
@@ -1142,8 +1148,10 @@ impl:synth_products DenseDeclTable {
     ) -> ?TermId
     where
         requires separated(self.storage, pool),
-        outcomes self.mutate_outcomes() and pool.intern_outcomes(std.mem.DefaultAllocator.default)
-            and read(keys),
+        outcomes
+            self.mutate_outcomes()
+                and pool.intern_outcomes(std.mem.DefaultAllocator.default)
+                and read(keys),
     {
         return null while index >= keys.len();
         let def = keys[index].*;
@@ -1186,8 +1194,10 @@ impl:synth_products DenseDeclTable {
     ) -> ?TermId
     where
         requires separated(self.storage, pool),
-        outcomes self.mutate_outcomes() and pool.intern_outcomes(std.mem.DefaultAllocator.default)
-            and read(keys),
+        outcomes
+            self.mutate_outcomes()
+                and pool.intern_outcomes(std.mem.DefaultAllocator.default)
+                and read(keys),
     {
         return null while index >= keys.len();
         let def = keys[index].*;

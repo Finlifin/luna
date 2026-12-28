@@ -399,8 +399,7 @@ impl:verified_products DenseDeclTable {
         c.direct_view.*
     }
 
-    pub spec fn proven_exit_buffer(*self) -> MemoryView =
-        self.storage.payload().contract_extra.buffer();
+    pub spec fn proven_exit_buffer(*self) -> MemoryView = self.storage.payload().contract_extra.buffer();
 
     pub fn set_proven_exit(*self, id: DeclId, words: Slice<u32>) -> bool
     where

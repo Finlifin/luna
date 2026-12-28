@@ -700,9 +700,13 @@ where
 {
     let n = eg.class_count();
     var chosen = Vec<?ENodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
-    for _ in 0usize..n { chosen.try_push(null)!; }
+    for _ in 0usize..n {
+        chosen.try_push(null)!;
+    }
     var todo = Vec<EClassId, .A = A, .allocator = alloc>.new();
-    for i in 0usize..roots.len() { todo.try_push(roots[i].*)!; }
+    for i in 0usize..roots.len() {
+        todo.try_push(roots[i].*)!;
+    }
     var cost = 0u64;
     var frame = 0u32;
     while todo.pop() is cid? do {
@@ -718,7 +722,9 @@ where
                 let row = eg.node_row(candidate).unwrap();
                 cur = row.next_in_class;
                 continue while not can_materialize(eg, row);
-                if first is prior? do { continue while prior.index() < candidate.index(); }
+                if first is prior? do {
+                    continue while prior.index() < candidate.index();
+                }
                 first = candidate;
             }
             id = first.ok_or(EGraphErr.InvalidSlotId)!;
@@ -731,9 +737,15 @@ where
         if cfg.certified_frame_headroom is limit? do {
             return error EGraphErr.FrameBoundExceeded while frame > limit;
         }
-        if row.lhs_class is c? do { todo.try_push(c)!; }
-        if row.rhs_class is c? do { todo.try_push(c)!; }
-        if row.extra_class is c? do { todo.try_push(c)!; }
+        if row.lhs_class is c? do {
+            todo.try_push(c)!;
+        }
+        if row.rhs_class is c? do {
+            todo.try_push(c)!;
+        }
+        if row.extra_class is c? do {
+            todo.try_push(c)!;
+        }
     }
     verify_effectful_extraction_multi(eg, chosen.as_slice(), roots)!;
     ExtractionPlan<.A = A, .allocator = alloc> {
@@ -878,7 +890,13 @@ derive Clone, Copy for FrontierState;
 
 impl FrontierState {
     const EMPTY: Self = Self {
-        cost: 0u64, frame: 0u32, trace: 0usize, start: 0usize, len: 0usize, bucket: 0usize, prev: 0usize,
+        cost: 0u64,
+        frame: 0u32,
+        trace: 0usize,
+        start: 0usize,
+        len: 0usize,
+        bucket: 0usize,
+        prev: 0usize,
     }
 }
 
@@ -908,7 +926,11 @@ where
         var hi = self.items.len();
         while lo < hi {
             let mid = lo + (hi - lo) / 2usize;
-            if self.items.get(mid).unwrap().rank < rank { lo = mid + 1usize; } else { hi = mid; }
+            if self.items.get(mid).unwrap().rank < rank {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
         }
         lo
     }
@@ -933,7 +955,9 @@ where
         var mask = 0u32;
         for i in 0usize..self.items.len() {
             let item = self.items.get(i).unwrap();
-            if item.choice.is_none() { mask = bit_or(mask, item.mask); }
+            if item.choice.is_none() {
+                mask = bit_or(mask, item.mask);
+            }
         }
         mask
     }
@@ -998,7 +1022,9 @@ where
 {
     fn try_new() -> !AllocErr Self {
         var buckets = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(1024usize)!;
-        for _ in 0usize..1024usize { buckets.try_push(0usize)!; }
+        for _ in 0usize..1024usize {
+            buckets.try_push(0usize)!;
+        }
         Self {
             states: Vec<FrontierState, .A = A, .allocator = alloc>.new(),
             points: Vec<Point, .A = A, .allocator = alloc>.new(),
@@ -1035,12 +1061,18 @@ where
     ) -> !AllocErr bool {
         var state = incoming;
         var hash = key.len();
-        if cfg.certified_frame_headroom.is_some() { hash = state.frame.as(usize); }
+        if cfg.certified_frame_headroom.is_some() {
+            hash = state.frame.as(usize);
+        }
         for i in 0usize..key.len() {
             let p = key[i].*;
             hash = hash.wrapping_mul(31usize).wrapping_add(p.rank);
-            if p.consumed { hash = hash.wrapping_add(11usize); }
-            if p.choice is nid? do { hash = hash.wrapping_mul(13usize).wrapping_add(nid.index()); }
+            if p.consumed {
+                hash = hash.wrapping_add(11usize);
+            }
+            if p.choice is nid? do {
+                hash = hash.wrapping_mul(13usize).wrapping_add(nid.index());
+            }
         }
         let bucket = hash % self.buckets.len();
         let head = self.buckets.get(bucket).unwrap();
@@ -1051,7 +1083,8 @@ where
             prev = old.prev;
             continue while cfg.certified_frame_headroom.is_some() and state.frame != old.frame;
             continue while not self.same_key(old, key);
-            return true while old.cost < state.cost or (old.cost == state.cost and old.frame <= state.frame);
+            return true while old.cost < state.cost
+                or (old.cost == state.cost and old.frame <= state.frame);
             if decision is id? do {
                 trace.try_push((id, state.trace))!;
                 state.trace = trace.len();
@@ -1106,7 +1139,9 @@ where
         var cursor = start;
         while cursor <= end {
             let extent = order.ends.get(cursor).unwrap();
-            if extent > end { end = extent; }
+            if extent > end {
+                end = extent;
+            }
             cursor += 1usize;
         }
         let cyclic = end > start;
@@ -1129,7 +1164,9 @@ where
                     }
                 }
                 let width = input.active_mask().count_ones().as(usize);
-                if width > observed { observed = width; }
+                if width > observed {
+                    observed = width;
+                }
                 if width > cfg.max_width {
                     return try_reference_multi(eg, roots, cfg, observed, explored)!;
                 }
@@ -1143,7 +1180,9 @@ where
                     continue while cyclic and not input.acyclic(eg, order.ref, pos);
                     let key = input.items.as_slice().subslice_from(pos).unwrap();
                     let fits = next.try_relax(key, state, null, trace.ref, cfg)!;
-                    if not fits { return try_reference_multi(eg, roots, cfg, observed, explored)!; }
+                    if not fits {
+                        return try_reference_multi(eg, roots, cfg, observed, explored)!;
+                    }
                     continue;
                 }
 
@@ -1177,7 +1216,10 @@ where
                     for ci in 0usize..3usize {
                         let c? = children[ci].* else { continue; }
                         let child = eg.find(c);
-                        if child == cid { valid = false; break; }
+                        if child == cid {
+                            valid = false;
+                            break;
+                        }
                         let rank = order.ranks.get(child.index()).unwrap();
                         let cls = eg.class_row(child).unwrap();
                         let ref_row = eg.node_row(cls.ref_node).unwrap();
@@ -1187,7 +1229,9 @@ where
                     }
                     continue while not valid;
                     let fits = next.try_relax(work.items.as_slice(), trial, nid, trace.ref, cfg)!;
-                    if not fits { return try_reference_multi(eg, roots, cfg, observed, explored)!; }
+                    if not fits {
+                        return try_reference_multi(eg, roots, cfg, observed, explored)!;
+                    }
                 }
             }
             if next.states.len() == 0usize {
@@ -1210,7 +1254,9 @@ where
         }
     }
     var chosen = Vec<?ENodeId, .A = A, .allocator = alloc>.try_with_capacity(eg.class_count())!;
-    for _ in 0usize..eg.class_count() { chosen.try_push(null)!; }
+    for _ in 0usize..eg.class_count() {
+        chosen.try_push(null)!;
+    }
     var step = best.trace;
     while step != 0usize {
         let (nid, previous) = trace.get(step - 1usize).unwrap();

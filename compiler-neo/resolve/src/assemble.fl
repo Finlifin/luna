@@ -652,7 +652,9 @@ impl Builder {
         -- only after all names have been installed successfully.
         self.register_file_ast(ast.ref, module)#!;
         if self.retain_asts.* {
-            self.asts.insert<map, file>(module, ast, .cacheable = cacheable and not diagnosed, .reused = reused);
+            self
+                .asts
+                .insert<map, file>(module, ast, .cacheable = cacheable and not diagnosed, .reused = reused);
         }
         null
     }

@@ -261,7 +261,12 @@ test arm64_reg_target_config_masks_and_for_target {
     std.panic.assert_eq(RegTargetConfig.for_target(.aarch64, true).unwrap(), aapcs);
     std.panic.assert_eq(RegTargetConfig.for_target(.aarch64, false).unwrap(), fast);
     std.panic.assert_eq(RegTargetConfig.for_target(.x86_64, true).unwrap(), RegTargetConfig.x86_64_sysv());
-    std.panic.assert_eq(RegTargetConfig.for_target(.x86_64, false).unwrap(), RegTargetConfig.x86_64_flurry_fast());
+    std
+        .panic
+        .assert_eq(
+            RegTargetConfig.for_target(.x86_64, false).unwrap(),
+            RegTargetConfig.x86_64_flurry_fast(),
+        );
 
     std.panic.assert_eq(aapcs.arch, TargetArch.aarch64);
     std.panic.assert_eq(aapcs.allocable_count(0usize), 26usize);
@@ -744,12 +749,27 @@ test tpde_core_arm64_32reg_cache_loop_pins_frame_and_plan {
 
 test frame_alignment_tracks_slot_bases_and_reserves_dynamic_padding {
     var f = MachFunc.new(SymId.empty);
-    let a = f.add_spill_slot(SpillSlotDesc {
-        kind: .local_var, size_bytes: 3u32, align_bytes: 8u32,
-    }).unwrap();
-    let b = f.add_spill_slot(SpillSlotDesc {
-        kind: .local_var, size_bytes: 9u32, align_bytes: 16u32, hot_group: 1u16,
-    }).unwrap();
+    let a =
+        f
+            .add_spill_slot(
+                SpillSlotDesc {
+                    kind: .local_var,
+                    size_bytes: 3u32,
+                    align_bytes: 8u32,
+                }
+            )
+            .unwrap();
+    let b =
+        f
+            .add_spill_slot(
+                SpillSlotDesc {
+                    kind: .local_var,
+                    size_bytes: 9u32,
+                    align_bytes: 16u32,
+                    hot_group: 1u16,
+                }
+            )
+            .unwrap();
     let x86 = RegTargetConfig.x86_64_sysv();
     let arm = RegTargetConfig.aarch64_flurry_fast();
     let fixed = compute_frame_layout(f.ref, x86).unwrap();
@@ -760,9 +780,17 @@ test frame_alignment_tracks_slot_bases_and_reserves_dynamic_padding {
     std.panic.assert_eq(fast.alloc_slot(3u32, 8u32), -8i32);
     std.panic.assert_eq(fast.alloc_slot(9u32, 16u32), -32i32);
 
-    let over = f.add_spill_slot(SpillSlotDesc {
-        kind: .local_var, size_bytes: 17u32, align_bytes: 64u32, hot_group: 2u16,
-    }).unwrap();
+    let over =
+        f
+            .add_spill_slot(
+                SpillSlotDesc {
+                    kind: .local_var,
+                    size_bytes: 17u32,
+                    align_bytes: 64u32,
+                    hot_group: 2u16,
+                }
+            )
+            .unwrap();
     for target in [x86, arm] {
         let layout = compute_frame_layout(f.ref, target).unwrap();
         std.panic.assert_eq(layout.frame_alignment, 64u32);
@@ -771,16 +799,25 @@ test frame_alignment_tracks_slot_bases_and_reserves_dynamic_padding {
         std.panic.assert_eq(layout.total_frame_bytes, fixed_size + layout.realign_bytes);
         std.panic.assert_eq(layout.realign_bytes, (target.arch == arm.arch).select(48u32, 80u32));
         f.budget.certified_max_bytes = layout.total_frame_bytes - 1u32;
-        std.panic.assert(compute_frame_layout(f.ref, target) matches error MachErr.FrameBoundExceeded { ... });
+        std
+            .panic
+            .assert(compute_frame_layout(f.ref, target) matches error MachErr.FrameBoundExceeded { ... });
         f.budget.certified_max_bytes = null;
     }
 }
 
 test frame_probe_threshold_and_displacement_overflow {
     var f = MachFunc.new(SymId.empty);
-    let slot = f.add_spill_slot(SpillSlotDesc {
-        kind: .local_var, size_bytes: 4080u32, align_bytes: 8u32,
-    }).unwrap();
+    let slot =
+        f
+            .add_spill_slot(
+                SpillSlotDesc {
+                    kind: .local_var,
+                    size_bytes: 4080u32,
+                    align_bytes: 8u32,
+                }
+            )
+            .unwrap();
     let arm = RegTargetConfig.aarch64_flurry_fast();
     let layout = compute_frame_layout(f.ref, arm).unwrap();
     std.panic.assert_eq(layout.total_frame_bytes, 4096u32);
@@ -794,20 +831,30 @@ test frame_probe_threshold_and_displacement_overflow {
 
 test spill_owner_with_a_larger_alignment_may_have_an_incompatible_offset {
     var f = MachFunc.new(SymId.empty);
-    let owner = f.add_spill_slot(SpillSlotDesc {
-        size_bytes: 16u32,
-        align_bytes: 8u32,
-        kind: .spill,
-        live_start: 1u32,
-        live_end: 2u32,
-    }).unwrap();
-    let second = f.add_spill_slot(SpillSlotDesc {
-        size_bytes: 8u32,
-        align_bytes: 3u32,
-        kind: .spill,
-        live_start: 3u32,
-        live_end: 4u32,
-    }).unwrap();
+    let owner =
+        f
+            .add_spill_slot(
+                SpillSlotDesc {
+                    size_bytes: 16u32,
+                    align_bytes: 8u32,
+                    kind: .spill,
+                    live_start: 1u32,
+                    live_end: 2u32,
+                }
+            )
+            .unwrap();
+    let second =
+        f
+            .add_spill_slot(
+                SpillSlotDesc {
+                    size_bytes: 8u32,
+                    align_bytes: 3u32,
+                    kind: .spill,
+                    live_start: 3u32,
+                    live_end: 4u32,
+                }
+            )
+            .unwrap();
     let frame = compute_frame_layout(f.ref, RegTargetConfig.x86_64_flurry_fast()).unwrap();
     std.panic.assert_eq(frame.reused_spill_slots, 0u32);
     std.panic.assert_eq(f.spill_slots.get(owner.index()).unwrap().rbp_offset, -16i32);

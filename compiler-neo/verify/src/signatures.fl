@@ -1150,10 +1150,24 @@ test direct_view_tracks_nested_inline_fields_without_erasing_loads {
     let value = loaded.project(3u32, site).unwrap().project(2u32, site).unwrap();
     std.panic.assert(direct_projection(loaded, nested).unwrap());
     std.panic.assert(direct_projection(nested, value).unwrap());
-    std.panic.assert(direct_projection(nested, header.pointee(site).unwrap().project(2u32, site).unwrap()).unwrap());
+    std
+        .panic
+        .assert(
+            direct_projection(nested, header.pointee(site).unwrap().project(2u32, site).unwrap()).unwrap(),
+        );
     std.panic.assert(not direct_projection(loaded, bytes).unwrap());
-    std.panic.assert(not direct_projection(nested, loaded.project(3u32, site).unwrap().project(1u32, site).unwrap()).unwrap());
-    std.panic.assert(not direct_projection(nested, loaded.project(3u32, site).unwrap().pointee(site).unwrap()).unwrap());
+    std
+        .panic
+        .assert(
+            not direct_projection(nested, loaded.project(3u32, site).unwrap().project(1u32, site).unwrap())
+                .unwrap(),
+        );
+    std
+        .panic
+        .assert(
+            not direct_projection(nested, loaded.project(3u32, site).unwrap().pointee(site).unwrap())
+                .unwrap(),
+        );
     var other = nested;
     other.path += 1u64;
     std.panic.assert(not direct_projection(loaded, other).unwrap());

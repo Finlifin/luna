@@ -208,12 +208,13 @@ fn complete(
 -- logs can grow or be rolled back. The frozen inputs stay in place.
 spec fn session_invalidations(session: ?*meta_session.MetaSession) -> MemoryView {
     session match {
-        active? => union_view(
-            active.artifacts.buffer(),
-            active.fragments.buffer(),
-            active.bindings.buffer(),
-            active.steps.buffer(),
-        ),
+        active? =>
+            union_view(
+                active.artifacts.buffer(),
+                active.fragments.buffer(),
+                active.bindings.buffer(),
+                active.steps.buffer(),
+            ),
         null => empty_view(),
     }
 }
@@ -238,10 +239,11 @@ pub fn eval_tier0(
 where
     A :- Allocator,
     quote a: lift *A,
-    outcomes read(body, args, scoped_types)
-        and modify(pool, budget, workspace'reach, session'reach, generated'reach, local'reach)
-        and kill(session_invalidations(session))
-        and io_effect(),
+    outcomes
+        read(body, args, scoped_types)
+            and modify(pool, budget, workspace'reach, session'reach, generated'reach, local'reach)
+            and kill(session_invalidations(session))
+            and io_effect(),
 {
     let root? = (if expression.is_some() { expression } else { body.root.* }) else {
         return error ComptimeErr.InvalidBody;
@@ -300,10 +302,11 @@ pub fn eval_bytecode(
     .local: ?*PoolLocal = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId
 where
-    outcomes read(bc, args)
-        and modify(pool, budget, workspace'reach, session'reach, generated'reach, local'reach)
-        and kill(session_invalidations(session))
-        and io_effect(),
+    outcomes
+        read(bc, args)
+            and modify(pool, budget, workspace'reach, session'reach, generated'reach, local'reach)
+            and kill(session_invalidations(session))
+            and io_effect(),
 {
     let mut_args = values(args);
     let ty = bc.consts.get(0usize).ok_or(ComptimeErr.InvalidBody)!;
@@ -337,10 +340,11 @@ pub fn eval_body_comptime(
 where
     A :- Allocator,
     quote a: lift *A,
-    outcomes read(body, args)
-        and modify(pool, budget, workspace'reach, session'reach, generated'reach, local'reach)
-        and kill(session_invalidations(session))
-        and io_effect(),
+    outcomes
+        read(body, args)
+            and modify(pool, budget, workspace'reach, session'reach, generated'reach, local'reach)
+            and kill(session_invalidations(session))
+            and io_effect(),
 {
     let flags = body.flags.*;
     if flags.has_loops or body.expr_count() > 64usize {

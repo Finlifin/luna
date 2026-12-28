@@ -784,7 +784,9 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
             let ops = self.inst_operands(id);
             for j in 0usize..ops.len() {
                 continue while ops[j].*.as_block() != to;
-                while pos < succs.len() and succs[pos].* != to { pos += 1usize; }
+                while pos < succs.len() and succs[pos].* != to {
+                    pos += 1usize;
+                }
                 return null while pos == succs.len();
                 return pos.as(u32) while id == branch;
                 pos += 1usize;
@@ -837,9 +839,15 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
 
     pub fn try_set_vreg_orig_alias(*self, temp_v: VReg, orig_v: VReg) -> !AllocErr void
     where
-        outcomes self.mutate_view_outcomes(alloc, union_view(
-            self.vreg_orig_alias.at_view(temp_v.index()), self.undo_log.storage_view(),
-        )),
+        outcomes
+            self
+            .mutate_view_outcomes(
+                alloc,
+                union_view(
+                    self.vreg_orig_alias.at_view(temp_v.index()),
+                    self.undo_log.storage_view(),
+                )
+            ),
     {
         let i = temp_v.index();
         if i < self.vreg_orig_alias.len() {
@@ -853,9 +861,15 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
 
     pub fn set_vreg_orig_alias(*self, temp_v: VReg, orig_v: VReg) -> !DecideAllocErr(alloc) void
     where
-        outcomes self.mutate_view_outcomes(alloc, union_view(
-            self.vreg_orig_alias.at_view(temp_v.index()), self.undo_log.storage_view(),
-        )),
+        outcomes
+            self
+            .mutate_view_outcomes(
+                alloc,
+                union_view(
+                    self.vreg_orig_alias.at_view(temp_v.index()),
+                    self.undo_log.storage_view(),
+                )
+            ),
     {
         deliver_alloc<alloc>(self.try_set_vreg_orig_alias(temp_v, orig_v))
     }
@@ -1023,7 +1037,14 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         )
     }
 
-    fn reserve_block_edges(*self, block: MachBlockId, params: usize, succs: usize, preds: usize, args: usize) -> !AllocErr void
+    fn reserve_block_edges(
+        *self,
+        block: MachBlockId,
+        params: usize,
+        succs: usize,
+        preds: usize,
+        args: usize,
+    ) -> !AllocErr void
     where
         outcomes self.mutate_outcomes(alloc),
     {
@@ -1160,7 +1181,8 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     }
 
     fn try_replace_operand(*self, i: usize, value: MachOperand) -> !AllocErr void
-    where outcomes self.mutate_outcomes(alloc)
+    where
+        outcomes self.mutate_outcomes(alloc)
     {
         if i < self.undo_boundary.operands.* {
             let prev = self.operands.get(i).unwrap();
@@ -1170,7 +1192,8 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     }
 
     fn try_replace_inst(*self, i: usize, value: MachInstId) -> !AllocErr void
-    where outcomes self.mutate_outcomes(alloc)
+    where
+        outcomes self.mutate_outcomes(alloc)
     {
         let prev = self.block_insts.get(i).unwrap();
         return while prev == value;
@@ -1181,7 +1204,8 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     }
 
     fn try_replace_assignment(*self, i: usize, value: ?PhysLoc) -> !AllocErr void
-    where outcomes self.mutate_outcomes(alloc)
+    where
+        outcomes self.mutate_outcomes(alloc)
     {
         let prev = self.vreg_assigned.get(i).unwrap();
         return while prev == value;
@@ -1194,7 +1218,8 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     -- Repacking can touch every prior slot, including the offsets of
     -- aliases not listed in the physical order. Save exactly that prefix.
     fn try_save_slots(*self) -> !AllocErr void
-    where outcomes self.mutate_outcomes(alloc)
+    where
+        outcomes self.mutate_outcomes(alloc)
     {
         let count = self.undo_boundary.slots.*;
         self.undo_log.try_reserve(count)!;
@@ -1205,7 +1230,8 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     }
 
     fn try_save_edits(*self) -> !AllocErr void
-    where outcomes self.mutate_outcomes(alloc)
+    where
+        outcomes self.mutate_outcomes(alloc)
     {
         let count = self.undo_boundary.edits.*;
         self.undo_log.try_reserve(count)!;

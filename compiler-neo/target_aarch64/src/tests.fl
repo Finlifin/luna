@@ -3373,23 +3373,36 @@ test patch_ranges_reject_short_and_wrapping_offsets_without_writing {
 test over_aligned_frame_preserves_original_sp {
     var f = luna_mach_ir.MachFunc.new(SymId.empty, .call_conv = .c_abi);
     let entry = f.add_block().unwrap();
-    let _ = f.add_spill_slot(luna_mach_ir.SpillSlotDesc {
-        size_bytes: 17u32,
-        align_bytes: 64u32,
-        kind: .local_var,
-    }).unwrap();
+    let _ =
+        f
+            .add_spill_slot(
+                luna_mach_ir.SpillSlotDesc {
+                    size_bytes: 17u32,
+                    align_bytes: 64u32,
+                    kind: .local_var,
+                }
+            )
+            .unwrap();
     var flags = luna_mach_ir.MachInstFlags.empty();
     flags.is_terminator = true;
-    let ret = f.push_inst(Aarch64MachOp.ret.code(), Slice<luna_mach_ir.MachOperand>.empty(), .flags = flags).unwrap();
+    let ret =
+        f
+            .push_inst(Aarch64MachOp.ret.code(), Slice<luna_mach_ir.MachOperand>.empty(), .flags = flags)
+            .unwrap();
     let regs = Slice<luna_mach_ir.VReg>.empty();
     let blocks = Slice<MachBlockId>.empty();
     f.set_block_contents(entry, [ret].as_slice(), regs, blocks, blocks, regs).unwrap();
-    let em = emit_mach_func_aarch64(f.ref, EmitMachConfig {
-        key: test_atom_key(503u32),
-        hydrate_group: HydrateGroupId.primary,
-        target: RegTargetConfig.aarch64_aapcs64(),
-        features: IsaFeatureMask.armv8_2_lse(),
-    }).unwrap();
+    let em =
+        emit_mach_func_aarch64(
+            f.ref,
+            EmitMachConfig {
+                key: test_atom_key(503u32),
+                hydrate_group: HydrateGroupId.primary,
+                target: RegTargetConfig.aarch64_aapcs64(),
+                features: IsaFeatureMask.armv8_2_lse(),
+            }
+        )
+            .unwrap();
     let b = em.code.as_slice();
     std.panic.assert(code_has_masked(b, u32.MAX, 0x9100_03F1u32)); -- mov x17, sp
     std.panic.assert(code_has_masked(b, u32.MAX, 0xF900_0BF1u32)); -- str x17, [sp, #16]

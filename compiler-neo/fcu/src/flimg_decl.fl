@@ -77,13 +77,16 @@ fn alignment_words(count: u32) -> !FlimgErr u32 {
 
 fn check_roles(raw_attributes: u32, flags: u32, abi_sym: u32, fields: u32) -> !FlimgErr void {
     let roles = raw_attributes % ALIGNMENT;
-    return error FlimgErr.InvalidRecord while roles >= 2u32 * INHERENT_MEMBER or raw_attributes >= 2u32 * ALIGNMENT;
+    return error FlimgErr.InvalidRecord while roles >= 2u32 * INHERENT_MEMBER
+        or raw_attributes >= 2u32 * ALIGNMENT;
     let attributes = roles % INHERENT_MEMBER;
     return error FlimgErr.InvalidRecord while roles >= INHERENT_MEMBER and flags % 2u32 == 1u32;
     if raw_attributes >= ALIGNMENT {
         let code = attributes % PACKAGE_SOURCE;
         return error FlimgErr.InvalidRecord while roles >= INHERENT_MEMBER
-            or (code != ENCODED_ENUM and code != role(.enumeration) and code != role(.transparent)
+            or (code != ENCODED_ENUM
+                and code != role(.enumeration)
+                and code != role(.transparent)
                 and (code != role(.structure) or attributes < STRUCT_DECL));
     }
     return error FlimgErr.InvalidRecord while flags >= 128u32;
@@ -339,7 +342,8 @@ fn declarations(
                 .checked_add(row.fields.len().checked_mul(FIELD_WORDS).ok_or(FlimgErr.ImageTooLarge)!)
                 .ok_or(FlimgErr.ImageTooLarge)!;
         if row.minimum_alignment != 1u32 or row.has_field_alignment {
-            field_end = field_end.checked_add(alignment_words(row.fields.len())!).ok_or(FlimgErr.ImageTooLarge)!;
+            field_end =
+                field_end.checked_add(alignment_words(row.fields.len())!).ok_or(FlimgErr.ImageTooLarge)!;
         }
         assoc_len = assoc_len.checked_add(row.associated.len()).ok_or(FlimgErr.ImageTooLarge)!;
 
@@ -1201,7 +1205,8 @@ impl:decl_access MappedFlimg {
         return error FlimgErr.InvalidRecord while pair > count or count > (end - first) / 2usize;
         let pos = first + count * 2usize;
         return error FlimgErr.InvalidRecord while count >= (end - pos) / 2usize;
-        let bytes = self.section(.decl_table).entry_count.as(usize) * STRIDE + (pos + pair * 2usize) * 4usize;
+        let bytes =
+            self.section(.decl_table).entry_count.as(usize) * STRIDE + (pos + pair * 2usize) * 4usize;
         let alignment = self.word(.decl_table, bytes)!;
         let flag = self.word(.decl_table, bytes + 4usize)!;
         return error FlimgErr.InvalidRecord while not luna_pool.valid_minimum_alignment(alignment);
@@ -1395,11 +1400,33 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
             let cols = guard.as_ptr();
             cols.meta[cols.local_index(aligned).unwrap()].is_struct.* = true;
         }
-        std.panic.assert(not upstream.ref.decls.set_fields(aligned, fields.as_slice(),
-            .kind = .packed_byte, .minimum_alignment = 32u32));
-        std.panic.assert(upstream.ref.decls.set_fields(aligned, [TermId.ty_u8, TermId.ty_u16].as_slice(),
-            .kind = .structure, .minimum_alignment = 32u32,
-            .field_alignments = [1u32, 16u32].as_slice()));
+        std
+            .panic
+            .assert(
+                not upstream
+                    .ref
+                    .decls
+                    .set_fields(
+                        aligned,
+                        fields.as_slice(),
+                        .kind = .packed_byte,
+                        .minimum_alignment = 32u32,
+                    ),
+            );
+        std
+            .panic
+            .assert(
+                upstream
+                    .ref
+                    .decls
+                    .set_fields(
+                        aligned,
+                        [TermId.ty_u8, TermId.ty_u16].as_slice(),
+                        .kind = .structure,
+                        .minimum_alignment = 32u32,
+                        .field_alignments = [1u32, 16u32].as_slice(),
+                    ),
+            );
         upstream.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
     }
     var fc = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());

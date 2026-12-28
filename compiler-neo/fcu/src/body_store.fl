@@ -42,8 +42,7 @@ enum StoredBody {
 impl StoredBody {
     -- Stored handles are immutable for their entire lifetime. Readers
     -- retain a strong reference without invalidating another reader.
-    spec fn retain_outcomes(*self) -> MemoryEffect =
-        read(self) and modify(.external) and heap_effect();
+    spec fn retain_outcomes(*self) -> MemoryEffect = read(self) and modify(.external) and heap_effect();
 
     fn snapshot(*self) -> Self
     where
@@ -100,8 +99,9 @@ impl StoredBody {
     {
         self match {
             .resident(body) => FrozenArc<BodyIr>.as(Clone).clone(body),
-            .archived { owner, image: handle, ... } => { FrozenArc<BodyIr>
-                .new(Self.decode_archive(owner.*, handle)) },
+            .archived { owner, image: handle, ... } => {
+                FrozenArc<BodyIr>.new(Self.decode_archive(owner.*, handle))
+            },
         }
     }
 
@@ -121,8 +121,11 @@ impl StoredBody {
         let image = unsafe { Mapping.file(sink.ref.file, 0u64, sink.size) }! {
             _ => return null,
         }
-        StoredBody
-            .archived { owner: body.owner.*, count: body.expr_count(), image: FrozenArc<Mapping>.new(image) }
+        StoredBody.archived {
+            owner: body.owner.*,
+            count: body.expr_count(),
+            image: FrozenArc<Mapping>.new(image),
+        }
     }
 }
 

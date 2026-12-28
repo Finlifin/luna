@@ -11,7 +11,7 @@ use luna_hir.{FileHir, HirOwnerRecord}
 use luna_pool.{NominalKind, TermId, TypeLayout}
 use std.mem.{AllocErr, Allocator, Box}
 use std.prelude.*;
-use std.sync.{FrozenArc, AtomicUsize, Send, Sync}
+use std.sync.{AtomicUsize, FrozenArc, Send, Sync}
 use synth.SynthDefinition;
 use verify_summary.FnVerificationSummary;
 
@@ -433,7 +433,8 @@ impl DeclColumns {
         .has_quote_params: bool = false,
     ) -> bool
     where
-        outcomes self.mutate_heap(self.field_buffers()) and read(fields, names, public_fields, field_alignments),
+        outcomes
+            self.mutate_heap(self.field_buffers()) and read(fields, names, public_fields, field_alignments),
     {
         let i? = self.local_index(id) else { return false; }
         return false while not public_fields.is_empty() and public_fields.len() != fields.len();
@@ -569,7 +570,10 @@ impl DeclColumns {
 
     fn body(*self, id: DeclId) -> ?FrozenArc<BodyIr>
     where
-        outcomes read(self, self.body_indices.buffer(), self.bodies.buffer()) and modify(.external) and heap_effect(),
+        outcomes
+            read(self, self.body_indices.buffer(), self.bodies.buffer())
+                and modify(.external)
+                and heap_effect(),
     {
         let i? = self.local_index(id) else { return null; }
         let slot? = self.body_indices.get(i)? else { return null; }
@@ -737,9 +741,7 @@ impl DeclColumns {
     fn cache_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr FrozenArc<BodyIr>
     where
         outcomes
-            self.mutate_io(self.mounted_body_buffers())
-                and modify(body'cell)
-                and connect(body'cell, self),
+            self.mutate_io(self.mounted_body_buffers()) and modify(body'cell) and connect(body'cell, self),
     {
         return error AllocErr.OutOfMemory while id.raw_u32() >= self.base.* or body.owner != id;
         let i = id.index();

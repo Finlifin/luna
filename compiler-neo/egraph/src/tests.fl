@@ -71,7 +71,6 @@ use statewalk_dp.{
 use std.mem.{AllocErr, ArenaAllocator}
 use std.prelude.*;
 use superopt_rules.{
-
     build_phase1_certified_rule_pool,
     phase1_rule_label,
 }
@@ -666,7 +665,13 @@ test proof_cert_tier0_rule_binding_and_package_gates {
     std.panic.assert(pool_avx2.admit_rule(copied).contains_err(RulePkgErr.InvalidProofCert));
     var edited = cert;
     edited.verified_bitwidth_max = 64u16;
-    std.panic.assert(pool_avx2.admit_rule(DeclarativeRule { body: body, cert: edited }).contains_err(RulePkgErr.InvalidProofCert));
+    std
+        .panic
+        .assert(
+            pool_avx2
+                .admit_rule(DeclarativeRule { body: body, cert: edited })
+                .contains_err(RulePkgErr.InvalidProofCert),
+        );
     pool_avx2.admit_rule(DeclarativeRule { body: body, cert: cert }).unwrap();
     std.panic.assert(not pool_avx2.allows_rewrite(.pow2_rem_mask, 16u32));
 
@@ -706,25 +711,33 @@ test proof_cert_tier0_rule_binding_and_package_gates {
     std
         .panic
         .assert(pool_avx2.load_package(t1_desc, over_fuel).contains_err(RulePkgErr.SandboxFuelExceeded));
-    std.panic.assert(pool_avx2.load_package(t1_desc, null).contains_err(RulePkgErr.MissingSandboxTelemetry));
+    std
+        .panic
+        .assert(pool_avx2.load_package(t1_desc, null).contains_err(RulePkgErr.MissingSandboxTelemetry));
     var sample = SandboxRunTelemetry {
         fuel_used: 1000u64,
         peak_linear_mem_bytes: 65537u32,
         elapsed_ms: 500u32,
     }
-    std.panic.assert(pool_avx2.load_package(t1_desc, sample).contains_err(RulePkgErr.SandboxMemoryExceeded));
+    std
+        .panic
+        .assert(pool_avx2.load_package(t1_desc, sample).contains_err(RulePkgErr.SandboxMemoryExceeded));
     sample.peak_linear_mem_bytes = 65536u32;
     sample.elapsed_ms = 501u32;
     std.panic.assert(pool_avx2.load_package(t1_desc, sample).contains_err(RulePkgErr.SolverTimeout));
     sample.elapsed_ms = 500u32;
     var no_timeout = t1_desc;
     no_timeout.limits.wall_timeout_ms = 0u32;
-    std.panic.assert(pool_avx2.load_package(no_timeout, sample).contains_err(RulePkgErr.InvalidSandboxLimits));
+    std
+        .panic
+        .assert(pool_avx2.load_package(no_timeout, sample).contains_err(RulePkgErr.InvalidSandboxLimits));
     var oversized = t1_desc;
     oversized.limits.fuel_budget = u64.MAX;
     var excess = sample;
     excess.fuel_used = SandboxLimits.standard().fuel_budget + 1u64;
-    std.panic.assert(pool_avx2.load_package(oversized, excess).contains_err(RulePkgErr.SandboxFuelExceeded));
+    std
+        .panic
+        .assert(pool_avx2.load_package(oversized, excess).contains_err(RulePkgErr.SandboxFuelExceeded));
     std.panic.assert_eq(pool_avx2.package_count(), 0usize);
     pool_avx2.load_package(t1_desc, sample).unwrap();
     std.panic.assert_eq(pool_avx2.package_count(), 1usize);
@@ -746,9 +759,24 @@ test proof_cert_tier0_rule_binding_and_package_gates {
         var db = EgglogRelDb.new();
         let y = ok_eg(eg.try_add_slot_var(ty, 1u8));
         let divisor = ok_eg(eg.try_add_const(ty, 4u64));
-        let _ = ok_eg(
-            eg.try_add_node(.int_binary, .int_urem, ty, y, divisor, null, 0u64, 0u32, .p5, false, false, Digest128.ZERO),
-        );
+        let _ =
+            ok_eg(
+                eg
+                    .try_add_node(
+                        .int_binary,
+                        .int_urem,
+                        ty,
+                        y,
+                        divisor,
+                        null,
+                        0u64,
+                        0u32,
+                        .p5,
+                        false,
+                        false,
+                        Digest128.ZERO,
+                    ),
+            );
         var budget = SaturationBudget.DEFAULT;
         budget.active_features = avx2_features();
         budget.rule_mask = mask;
@@ -809,7 +837,13 @@ test phase1_bmi_bitvec_and_pow2_superopt_rewrites {
 
     -- 1. -O1 AeGraph (启用 BMI1): pow2 mul/udiv/urem, BMI1 blsr/andn/bextr, 64-bit rotl
     let certified = build_phase1_certified_rule_pool(bmi1_mask).unwrap();
-    var ae = AeGraph.new(.max_nodes = 256u32, .active_features = bmi1_mask, .rule_mask = certified.activation_mask());
+    var ae =
+        AeGraph
+            .new(
+                .max_nodes = 256u32,
+                .active_features = bmi1_mask,
+                .rule_mask = certified.activation_mask(),
+            );
     ae.try_push_scope().unwrap();
     let x = ok_eg(ae.try_add_param(u64_ty, 1u64));
     let y = ok_eg(ae.try_add_param(u64_ty, 2u64));
@@ -984,7 +1018,8 @@ test phase1_bmi_bitvec_and_pow2_superopt_rewrites {
     std.panic.assert_eq(eg.find(m_outer.class_id).raw_u32(), eg.find(m_inner.class_id).raw_u32());
 
     let roots = [e_rem.class_id, wrap32.class_id];
-    let plan = ok_eg(try_extract_statewalk_dp_multi(eg.ref, roots.as_slice(), StatewalkExtractorConfig.DEFAULT));
+    let plan =
+        ok_eg(try_extract_statewalk_dp_multi(eg.ref, roots.as_slice(), StatewalkExtractorConfig.DEFAULT));
     let best_rem = plan.chosen_nodes.get(eg.find(e_rem.class_id).index()).unwrap().unwrap();
     std.panic.assert_eq(eg.node_row(best_rem).unwrap().sub_op.code(), AeSubOp.bit_and.code());
     let best_wrap = plan.chosen_nodes.get(eg.find(wrap32.class_id).index()).unwrap().unwrap();
@@ -2959,7 +2994,8 @@ test wave5_egglog_magic_div_movsxd_sext_and_redundant_ext_elision {
                             Slice<StateChainId>.empty(),
                             [i32_ty].as_slice(),
                             Slice<StateChainId>.empty(),
-                            [luna_flow_ir.FlowIntBinOp.int_mulhi_s32.code(), OverflowMode.wrapping.code()].as_slice(),
+                            [luna_flow_ir.FlowIntBinOp.int_mulhi_s32.code(), OverflowMode.wrapping.code()]
+                                .as_slice(),
                         ),
                 },
                 FlowNodeColdRow {
@@ -6715,7 +6751,6 @@ test wide_integer_masks_do_not_turn_a_low_word_into_an_identity {
     std.panic.assert(eg.find(y.class_id) != eg.find(both.class_id));
 }
 
-
 test word_decider_checks_all_variables_guards_and_field_origins {
     let name = SymId.new(1u32).unwrap();
     let arch = IsaFeatureMask.AARCH64_BASELINE;
@@ -6729,20 +6764,44 @@ test word_decider_checks_all_variables_guards_and_field_origins {
     }
     std.panic.assert(decide_word_rule(correct, 0u16).contains_err(RulePkgErr.InvalidProofCert));
     std.panic.assert(decide_word_rule(correct, 129u16).contains_err(RulePkgErr.InvalidProofCert));
-    std.panic.assert(verify_word_rule(correct, IsaFeatureMask.EMPTY).contains_err(RulePkgErr.TargetFeatureUnsupported));
+    std
+        .panic
+        .assert(
+            verify_word_rule(correct, IsaFeatureMask.EMPTY)
+                .contains_err(RulePkgErr.TargetFeatureUnsupported),
+        );
     var swapped = correct;
     swapped.rhs.a = .y;
     swapped.rhs.b = .x;
-    std.panic.assert(decide_word_rule(swapped, 128u16).contains_err(RulePkgErr.CounterexampleFound { witness: 1u64 }));
+    std
+        .panic
+        .assert(
+            decide_word_rule(swapped, 128u16)
+                .contains_err(RulePkgErr.CounterexampleFound { witness: 1u64 }),
+        );
     var lost_z = RuleFamily.madd.body(name, -1i16);
     lost_z.rhs.c = .x;
-    std.panic.assert(decide_word_rule(lost_z, 128u16).contains_err(RulePkgErr.CounterexampleFound { witness: 1u64 }));
+    std
+        .panic
+        .assert(
+            decide_word_rule(lost_z, 128u16).contains_err(RulePkgErr.CounterexampleFound { witness: 1u64 }),
+        );
     var no_guard = RuleFamily.redundant_mask.body(name, -1i16);
     no_guard.guard = .total;
-    std.panic.assert(decide_word_rule(no_guard, 128u16).contains_err(RulePkgErr.CounterexampleFound { witness: 1u64 }));
+    std
+        .panic
+        .assert(
+            decide_word_rule(no_guard, 128u16)
+                .contains_err(RulePkgErr.CounterexampleFound { witness: 1u64 }),
+        );
     var wrong_extension = RuleFamily.bextr.body(name, -1i16);
     wrong_extension.rhs.op = .bit_sbfx;
-    std.panic.assert(decide_word_rule(wrong_extension, 128u16).contains_err(RulePkgErr.CounterexampleFound { witness: 33554689u64 }));
+    std
+        .panic
+        .assert(
+            decide_word_rule(wrong_extension, 128u16)
+                .contains_err(RulePkgErr.CounterexampleFound { witness: 33554689u64 }),
+        );
     var invalid = correct;
     invalid.rhs = RuleExpr { op: .int_udiv, a: .x, b: .y }
     std.panic.assert(verify_word_rule(invalid, arch).contains_err(RulePkgErr.SolverUnknown));
@@ -6752,9 +6811,24 @@ test slot_maps_preserve_ternary_binding_and_spilled_identifiers {
     var pool = SemanticPool.new();
     let ty = ty_i32(pool.ref);
     var eg = SlottedEGraph.new();
-    let stack = ok_eg(
-        eg.try_add_node(.stack_slot, .none, ty, null, null, null, 0u64, 0u32, .p5, false, false, Digest128.ZERO),
-    );
+    let stack =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .stack_slot,
+                    .none,
+                    ty,
+                    null,
+                    null,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
     let x = ok_eg(eg.try_add_slot_var(ty, 0u8));
     let y = ok_eg(eg.try_add_slot_var(ty, 1u8));
     let z = ok_eg(eg.try_add_slot_var_id(ty, SlotId.new(65534u16).unwrap()));
@@ -6763,12 +6837,42 @@ test slot_maps_preserve_ternary_binding_and_spilled_identifiers {
     std.panic.assert_eq(eg.slot_at(z.slots, 0usize).unwrap(), 65534u16);
     let high = ok_eg(eg.try_add_slot_var(ty, 254u8));
     std.panic.assert_eq(eg.slot_at(high.slots, 0usize).unwrap(), 254u16);
-    let xyz = ok_eg(
-        eg.try_add_ternary_node(.int_binary, .int_madd, ty, x, y, z, 0u64, 0u32, .p5, false, false, Digest128.ZERO),
-    );
-    let xyx = ok_eg(
-        eg.try_add_ternary_node(.int_binary, .int_madd, ty, x, y, x, 0u64, 0u32, .p5, false, false, Digest128.ZERO),
-    );
+    let xyz =
+        ok_eg(
+            eg
+                .try_add_ternary_node(
+                    .int_binary,
+                    .int_madd,
+                    ty,
+                    x,
+                    y,
+                    z,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let xyx =
+        ok_eg(
+            eg
+                .try_add_ternary_node(
+                    .int_binary,
+                    .int_madd,
+                    ty,
+                    x,
+                    y,
+                    x,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
     std.panic.assert(xyz.class_id != xyx.class_id);
     std.panic.assert_eq(xyz.slots.len_usize(), 3usize);
     let row = eg.node_row(eg.class_row(xyz.class_id).unwrap().ref_node).unwrap();
@@ -6776,14 +6880,19 @@ test slot_maps_preserve_ternary_binding_and_spilled_identifiers {
     std.panic.assert(eg.slot_maps_eq(third, z.slots));
     let wide = ok_eg(eg.try_identity_slot_map(17usize));
     var reverse = Vec<SlotId>.new();
-    for i in 0u16..17u16 { reverse.push(SlotId.new(16u16 - i).unwrap()); }
+    for i in 0u16..17u16 {
+        reverse.push(SlotId.new(16u16 - i).unwrap());
+    }
     let reversed = ok_eg(eg.try_slot_map(reverse.as_slice()));
     let combined = ok_eg(eg.try_compose_slots(reversed, reversed));
     std.panic.assert_eq(combined.len_usize(), 17usize);
     std.panic.assert(eg.slot_maps_eq(combined, wide));
     var invalid_slot = false;
     let _ = eg.try_compose_slots(x.slots, wide)! {
-        EGraphErr.InvalidSlotId => { invalid_slot = true; SmallSlotMap.EMPTY },
+        EGraphErr.InvalidSlotId => {
+            invalid_slot = true;
+            SmallSlotMap.EMPTY
+        },
         _ => std.panic.panic("unexpected composition failure"),
     }
     std.panic.assert(invalid_slot);
@@ -6814,9 +6923,24 @@ test slot_permutation_and_parent_shrink_survive_rebuild_and_rollback {
     let z = ok_eg(eg.try_add_slot_var(ty, 9u8));
     let diff = slot_binary(eg.ref, ty, .int_sub, x, y);
     let reverse = slot_binary(eg.ref, ty, .int_sub, y, x);
-    let negated = ok_eg(
-        eg.try_add_node(.int_unary, .int_neg, ty, reverse, null, null, 0u64, 0u32, .p5, false, false, Digest128.ZERO),
-    );
+    let negated =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_unary,
+                    .int_neg,
+                    ty,
+                    reverse,
+                    null,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
     let p = slot_binary(eg.ref, ty, .int_mul, negated, z);
     let q = slot_binary(eg.ref, ty, .int_mul, diff, z);
     let zero = ok_eg(eg.try_add_const(ty, 0u64));
@@ -6955,14 +7079,31 @@ test saturation_revisits_a_late_range_user_without_rescanning_unrelated_rows {
     for i in 100usize..260usize {
         let _ = ok_eg(eg.try_add_const(ty, i.as(u64)));
     }
-    let x = ok_eg(eg.try_add_node(.stack_slot, .none, ty, null, null, null, 1u64, 0u32, .p5, false, false, z));
-    let y = ok_eg(eg.try_add_node(.stack_slot, .none, ty, null, null, null, 2u64, 0u32, .p5, false, false, z));
+    let x =
+        ok_eg(eg.try_add_node(.stack_slot, .none, ty, null, null, null, 1u64, 0u32, .p5, false, false, z));
+    let y =
+        ok_eg(eg.try_add_node(.stack_slot, .none, ty, null, null, null, 2u64, 0u32, .p5, false, false, z));
     let bound = ok_eg(eg.try_add_const(ty, 16u64));
     let yes = ok_eg(eg.try_add_const(flag, 1u64));
     -- The comparison precedes the only producer of the range fact.
-    let test_lt = ok_eg(eg.try_add_node(
-        .scalar_cmp, .scalar_cmp, flag, y, bound, null, FlowCmpKind.ult.code().as(u64), 0u32, .p5, false, false, z,
-    ));
+    let test_lt =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .scalar_cmp,
+                    .scalar_cmp,
+                    flag,
+                    y,
+                    bound,
+                    null,
+                    FlowCmpKind.ult.code().as(u64),
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    z,
+                )
+        );
     let mask = ok_eg(eg.try_add_const(ty, 15u64));
     let masked = slot_binary(eg.ref, ty, .bit_and, x, mask);
     let _ = ok_eg(eg.try_union_applied(y, masked));
@@ -6991,26 +7132,50 @@ test pattern_domains_have_consistent_enum_identities_across_a_union {
     let x = ok_eg(eg.try_add_const(ty, 1u64));
     let y = ok_eg(eg.try_add_const(ty, 2u64));
     let sum = slot_binary(eg.ref, ty, .int_add, x, x);
-    let empty = db.try_assert_pattern_domain(PatternDomainFact {
-        class_id: x.class_id, enum_decl_raw: 3u32, active_variant_mask: 0u64,
-    }) match {
+    let empty = db
+        .try_assert_pattern_domain(
+            PatternDomainFact {
+                class_id: x.class_id,
+                enum_decl_raw: 3u32,
+                active_variant_mask: 0u64,
+            }
+        ) match {
         error EGraphErr.LatticeContradiction => true,
         _ => false,
     }
     std.panic.assert(empty);
-    ok_eg(db.try_assert_pattern_domain(PatternDomainFact {
-        class_id: sum.class_id, enum_decl_raw: 3u32, active_variant_mask: 0b110u64,
-    }));
-    ok_eg(db.try_assert_pattern_domain(PatternDomainFact {
-        class_id: y.class_id, enum_decl_raw: 3u32, active_variant_mask: 0b011u64,
-    }));
+    ok_eg(
+        db
+            .try_assert_pattern_domain(
+                PatternDomainFact {
+                    class_id: sum.class_id,
+                    enum_decl_raw: 3u32,
+                    active_variant_mask: 0b110u64,
+                }
+            )
+    );
+    ok_eg(
+        db
+            .try_assert_pattern_domain(
+                PatternDomainFact {
+                    class_id: y.class_id,
+                    enum_decl_raw: 3u32,
+                    active_variant_mask: 0b011u64,
+                }
+            )
+    );
     let _ = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
     let root = eg.find(sum.class_id);
     std.panic.assert_eq(eg.find(y.class_id), root);
     std.panic.assert_eq(db.lookup_pattern_domain(root).unwrap().active_variant_mask, 0b010u64);
-    let refused = db.try_assert_pattern_domain(PatternDomainFact {
-        class_id: root, enum_decl_raw: 4u32, active_variant_mask: 0b010u64,
-    }) match {
+    let refused = db
+        .try_assert_pattern_domain(
+            PatternDomainFact {
+                class_id: root,
+                enum_decl_raw: 4u32,
+                active_variant_mask: 0b010u64,
+            }
+        ) match {
         error EGraphErr.LatticeContradiction => true,
         _ => false,
     }
@@ -7023,9 +7188,12 @@ test barrier_occurrences_are_unique_and_consume_state_even_without_an_effect_fla
     var eg = SlottedEGraph.new();
     var db = EgglogRelDb.new();
     let z = Digest128.ZERO;
-    let origin = ok_eg(eg.try_add_node(.seq_node, .none, ty, null, null, null, 0u64, 0u32, .p1, false, true, z));
-    let a = ok_eg(eg.try_add_node(.seq_node, .none, ty, null, origin, null, 1u64, 0u32, .p1, false, true, z));
-    let b = ok_eg(eg.try_add_node(.seq_node, .none, ty, null, origin, null, 1u64, 0u32, .p1, false, true, z));
+    let origin =
+        ok_eg(eg.try_add_node(.seq_node, .none, ty, null, null, null, 0u64, 0u32, .p1, false, true, z));
+    let a =
+        ok_eg(eg.try_add_node(.seq_node, .none, ty, null, origin, null, 1u64, 0u32, .p1, false, true, z));
+    let b =
+        ok_eg(eg.try_add_node(.seq_node, .none, ty, null, origin, null, 1u64, 0u32, .p1, false, true, z));
     std.panic.assert(a.class_id != b.class_id);
     let invalid_union = eg.try_union_applied(a, b) match {
         error EGraphErr.InvalidStateInterleaving => true,
@@ -7058,7 +7226,23 @@ test barrier_occurrences_are_unique_and_consume_state_even_without_an_effect_fla
 }
 
 fn dp_leaf(eg: *SlottedEGraph, ty: TypeId, id: u64) -> AppliedId {
-    ok_eg(eg.try_add_node(.stack_slot, .none, ty, null, null, null, id, 0u32, .p5, false, false, Digest128.ZERO))
+    ok_eg(
+        eg
+            .try_add_node(
+                .stack_slot,
+                .none,
+                ty,
+                null,
+                null,
+                null,
+                id,
+                0u32,
+                .p5,
+                false,
+                false,
+                Digest128.ZERO,
+            ),
+    )
 }
 
 test frontier_requires_two_simultaneous_switches_to_make_sharing_profitable {
@@ -7092,9 +7276,24 @@ test frontier_requires_two_simultaneous_switches_to_make_sharing_profitable {
     std.panic.assert_eq(eg.node_row(r).unwrap().sub_op, AeSubOp.bit_xor);
     -- An unreachable, over-wide and over-bound state must not poison
     -- even the fallback for the two requested roots.
-    let unused = ok_eg(eg.try_add_node(
-        .osdc_drop_node, .none, ty, null, null, null, 0u64, 0xFFFFu32, .p1, true, true, Digest128.ZERO,
-    ));
+    let unused =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .osdc_drop_node,
+                    .none,
+                    ty,
+                    null,
+                    null,
+                    null,
+                    0u64,
+                    0xFFFFu32,
+                    .p1,
+                    true,
+                    true,
+                    Digest128.ZERO,
+                )
+        );
     var tight = StatewalkExtractorConfig.DEFAULT;
     tight.max_frontier_states = 1u32;
     tight.certified_frame_headroom = 0u32;
@@ -7118,9 +7317,24 @@ test frontier_budget_bounds_live_states_not_program_length_or_unrelated_chains {
     var roots = Vec<EClassId>.new();
     roots.push(acc.class_id);
     for i in 0u32..12u32 {
-        let event = ok_eg(eg.try_add_node(
-            .mem_store, .none, ty, null, null, null, i.as(u64), 1u32.wrapping_shl(i), .p1, true, false, Digest128.ZERO,
-        ));
+        let event =
+            ok_eg(
+                eg
+                    .try_add_node(
+                        .mem_store,
+                        .none,
+                        ty,
+                        null,
+                        null,
+                        null,
+                        i.as(u64),
+                        1u32.wrapping_shl(i),
+                        .p1,
+                        true,
+                        false,
+                        Digest128.ZERO,
+                    )
+            );
         roots.push(event.class_id);
     }
     var cfg = StatewalkExtractorConfig.DEFAULT;
@@ -7141,8 +7355,26 @@ test cyclic_frontier_discards_a_cheaper_backedge_and_retains_the_base_expression
     let y = dp_leaf(eg.ref, ty, 2u64);
     let quotient = slot_binary(eg.ref, ty, .int_udiv, x, y);
     let z = Digest128.ZERO;
-    let neg = ok_eg(eg.try_add_node(.int_unary, .int_neg, ty, quotient, null, null, 0u64, 0u32, .p5, false, false, z));
-    let twice = ok_eg(eg.try_add_node(.int_unary, .int_neg, ty, neg, null, null, 0u64, 0u32, .p5, false, false, z));
+    let neg =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_unary,
+                    .int_neg,
+                    ty,
+                    quotient,
+                    null,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    z,
+                ),
+        );
+    let twice =
+        ok_eg(eg.try_add_node(.int_unary, .int_neg, ty, neg, null, null, 0u64, 0u32, .p5, false, false, z));
     let root = ok_eg(eg.try_union_applied(twice, quotient));
     let _ = ok_eg(eg.try_rebuild());
     let plan = ok_eg(try_extract_statewalk_dp(eg.ref, neg.class_id, StatewalkExtractorConfig.DEFAULT));

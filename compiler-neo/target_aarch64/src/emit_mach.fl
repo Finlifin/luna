@@ -1076,7 +1076,9 @@ where
 {
     for i in 0usize..func.edge_copies.len() {
         let ec = func.edge_copies.get(i).unwrap();
-        return true while ec.from_block == from_b and ec.to_block == to_b and ec.src != ec.dst
+        return true while ec.from_block == from_b
+            and ec.to_block == to_b
+            and ec.src != ec.dst
             and func.branch_successor(from_b, to_b, branch) == ec.succ_pos;
     }
     false
@@ -1100,8 +1102,12 @@ where
     scratch_moves.clear();
     for i in 0usize..func.edge_copies.len() {
         let ec = func.edge_copies.get(i).unwrap();
-        if ec.from_block == from_b and ec.to_block == to_b and ec.src != ec.dst
-            and func.branch_successor(from_b, to_b, branch) == ec.succ_pos {
+        if
+            ec.from_block == from_b
+                and ec.to_block == to_b
+                and ec.src != ec.dst
+                and func.branch_successor(from_b, to_b, branch) == ec.succ_pos
+        {
             scratch_moves.try_push(ResolvedEdit { src: ec.src, dst: ec.dst, reg_class: ec.reg_class })!;
         }
     }

@@ -550,7 +550,11 @@ fn safety(fc: *Fcu, body: *BodyIr, graph: *Cfg, sig: *Signature) -> !VerifyErr v
     let ops = body.ops_slice();
     for i in 0usize..ops.len() {
         continue while not (ops[i].*
-            matches .intrinsic_op or .call_simple or .call or .call_trait_witness or .dyn_call);
+            matches .intrinsic_op
+            or .call_simple
+            or .call
+            or .call_trait_witness
+            or .dyn_call);
         let id = ExprId.new(i.as(u32)).unwrap();
         continue while not graph.reachable_including_closures(id);
 

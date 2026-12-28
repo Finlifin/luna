@@ -646,7 +646,8 @@ where
         }
         let alignment = func.spill_slots.get(i).unwrap().align_bytes;
         if alignment > policy.stack_align_bytes {
-            return error MachErr.UnsupportedTargetOp while builtin.math.bit_and(alignment, alignment - 1u32) != 0u32;
+            return error MachErr.UnsupportedTargetOp while builtin.math.bit_and(alignment, alignment - 1u32)
+                != 0u32;
             frame_alignment = frame_alignment.max(alignment);
         }
         order.push(i);
@@ -676,11 +677,7 @@ where
     -- A realigned AAPCS64 frame stores its incoming SP immediately after
     -- the saved FP/LR pair. Leave that word outside the packing windows.
     let base_reserved = policy.frame_record_bytes + implicit_callee_reserve + realigned.select(8u32, 0u32);
-    var cursor = if policy.positive_offsets {
-        base_reserved
-    } else {
-        implicit_callee_reserve
-    }
+    var cursor = if policy.positive_offsets { base_reserved } else { implicit_callee_reserve }
     var callee_save_bytes = implicit_callee_reserve;
     var locals_bytes = 0u32;
     var spill_bytes = 0u32;

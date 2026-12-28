@@ -39,7 +39,6 @@ fn loc_in_pending(pending: *Vec<ParallelMove>, loc: PhysLoc) -> bool {
     false
 }
 
-
 -- Sources stop being live after their last transfer. Completed destinations
 -- (including self-copies) retain their values until the edge is taken.
 fn free_scratch(
@@ -66,11 +65,15 @@ fn select_scratch(
     vector2: ?PReg,
 ) -> ?PReg {
     if cls.bank_index() == 1usize {
-        if free_scratch(moves, pending, vector) is r? do { return r; }
+        if free_scratch(moves, pending, vector) is r? do {
+            return r;
+        }
         return free_scratch(moves, pending, vector2);
     }
     return null while cls.bank_index() != 0usize;
-    if free_scratch(moves, pending, primary) is r? do { return r; }
+    if free_scratch(moves, pending, primary) is r? do {
+        return r;
+    }
     free_scratch(moves, pending, secondary)
 }
 
@@ -114,7 +117,16 @@ pub fn lower_parallel_moves(
             }
             if not dst_is_read {
                 if (cand.src.is_stack() or cand.src.as_recipe().is_some()) and cand.dst.is_stack() {
-                    transit = select_scratch(moves, pending.ref, cand.reg_class, gpr_scratch, gpr_scratch2, vec_scratch, vec_scratch2);
+                    transit =
+                        select_scratch(
+                            moves,
+                            pending.ref,
+                            cand.reg_class,
+                            gpr_scratch,
+                            gpr_scratch2,
+                            vec_scratch,
+                            vec_scratch2,
+                        );
                     if transit.is_none() {
                         -- An independent move may release a scratch source.
                         blocked_transfer = true;
@@ -146,7 +158,16 @@ pub fn lower_parallel_moves(
 
         -- 2. All remaining moves form disjoint permutation cycles; break the first cycle.
         let head = pending.get(0usize).unwrap();
-        let scratch_opt = select_scratch(moves, pending.ref, head.reg_class, gpr_scratch, gpr_scratch2, vec_scratch, vec_scratch2);
+        let scratch_opt =
+            select_scratch(
+                moves,
+                pending.ref,
+                head.reg_class,
+                gpr_scratch,
+                gpr_scratch2,
+                vec_scratch,
+                vec_scratch2,
+            );
 
         if scratch_opt is scratch? do {
             let s_loc = PhysLoc.from_reg(scratch);
@@ -767,13 +788,14 @@ where
             }
             continue while pmoves.is_empty();
 
-            let seq = lower_parallel_moves(
-                pmoves.as_slice(),
-                target.gpr_scratch,
-                target.vec_scratch,
-                .gpr_scratch2 = target.gpr_scratch2,
-                .vec_scratch2 = target.vec_scratch2,
-            )!;
+            let seq =
+                lower_parallel_moves(
+                    pmoves.as_slice(),
+                    target.gpr_scratch,
+                    target.vec_scratch,
+                    .gpr_scratch2 = target.gpr_scratch2,
+                    .vec_scratch2 = target.vec_scratch2,
+                )!;
             for mi in 0usize..seq.len() {
                 let sm = seq.get(mi).unwrap();
                 sm match {
@@ -798,11 +820,14 @@ where
                         let lb = PhysLoc.from_reg(b);
                         -- A swap was requested precisely because both scratch
                         -- registers are live or absent. Use private stack space.
-                        let slot = func.try_add_spill_slot(SpillSlotDesc {
-                            size_bytes: 8u32,
-                            align_bytes: 8u32,
-                            kind: .parmov_scratch,
-                        })! {
+                        let slot = func
+                            .try_add_spill_slot(
+                                SpillSlotDesc {
+                                    size_bytes: 8u32,
+                                    align_bytes: 8u32,
+                                    kind: .parmov_scratch,
+                                }
+                            )! {
                             _ => return error RegAllocErr.NoAllocatableRegister,
                         }
                         let scratch_loc = PhysLoc.from_stack(slot.raw_u32()).unwrap();

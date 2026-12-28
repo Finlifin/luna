@@ -22,31 +22,48 @@ use tests.{assert_bytes_eq, make_test_cgu_key}
 test drop_anchor_defines_the_address_of_the_reserved_cleanup_node {
     var f = MachFunc.new(SymId.empty);
     let entry = f.add_block().unwrap();
-    let slot = f.add_spill_slot(SpillSlotDesc {
-        size_bytes: 32u32,
-        align_bytes: 8u32,
-        kind: .osdc_drop_node,
-    }).unwrap();
+    let slot =
+        f
+            .add_spill_slot(
+                SpillSlotDesc {
+                    size_bytes: 32u32,
+                    align_bytes: 8u32,
+                    kind: .osdc_drop_node,
+                }
+            )
+            .unwrap();
     let node = f.new_vreg(.gpr64).unwrap();
     f.assign_vreg(node, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
     var flags = MachInstFlags.empty();
     flags.has_side_effect = true;
-    let anchor_inst = f.push_inst(X86MachOp.osdc_drop_anchor.code(), [
-        MachOperand.def_reg(node, .gpr64),
-        MachOperand.slot_ref(slot, .gpr64),
-    ].as_slice(), .flags = flags).unwrap();
+    let anchor_inst =
+        f
+            .push_inst(
+                X86MachOp.osdc_drop_anchor.code(),
+                [
+                    MachOperand.def_reg(node, .gpr64),
+                    MachOperand.slot_ref(slot, .gpr64),
+                ].as_slice(),
+                .flags = flags
+            )
+            .unwrap();
     flags = MachInstFlags.empty();
     flags.is_terminator = true;
     let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = flags).unwrap();
     let regs = Slice<VReg>.empty();
     let blocks = Slice<MachBlockId>.empty();
     f.set_block_contents(entry, [anchor_inst, ret].as_slice(), regs, blocks, blocks, regs).unwrap();
-    let out = emit_mach_func_x86(f.ref, EmitMachConfig {
-        key: make_test_cgu_key(),
-        hydrate_group: HydrateGroupId.primary,
-        target: RegTargetConfig.x86_64_flurry_fast(),
-        features: IsaFeatureMask.x86_64_v3(),
-    }).unwrap();
+    let out =
+        emit_mach_func_x86(
+            f.ref,
+            EmitMachConfig {
+                key: make_test_cgu_key(),
+                hydrate_group: HydrateGroupId.primary,
+                target: RegTargetConfig.x86_64_flurry_fast(),
+                features: IsaFeatureMask.x86_64_v3(),
+            }
+        )
+            .unwrap();
     let head = out.product.header.bb_layout.get(entry.index()).unwrap();
     let .native_sections { sections, ... } = out.product.payload.ref else {
         std.panic.panic("expected native code");
@@ -221,29 +238,45 @@ test fixed_frame_addresses_include_saved_register_pushes_and_reject_stack_change
 test realigned_frame_loads_the_first_stack_argument_from_the_original_frame {
     var f = MachFunc.new(SymId.empty);
     let entry = f.add_block().unwrap();
-    let _ = f.add_spill_slot(SpillSlotDesc {
-        size_bytes: 17u32,
-        align_bytes: 64u32,
-        kind: .local_var,
-    }).unwrap();
+    let _ =
+        f
+            .add_spill_slot(
+                SpillSlotDesc {
+                    size_bytes: 17u32,
+                    align_bytes: 64u32,
+                    kind: .local_var,
+                }
+            )
+            .unwrap();
     let a = f.new_vreg(.gpr64).unwrap();
     f.assign_vreg(a, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
-    let load = f.push_inst(X86MachOp.load_stack_arg.code(), [
-        MachOperand.def_reg(a, .gpr64),
-        MachOperand.imm_i32(0i32),
-    ].as_slice()).unwrap();
+    let load =
+        f
+            .push_inst(
+                X86MachOp.load_stack_arg.code(),
+                [
+                    MachOperand.def_reg(a, .gpr64),
+                    MachOperand.imm_i32(0i32),
+                ].as_slice()
+            )
+            .unwrap();
     var flags = MachInstFlags.empty();
     flags.is_terminator = true;
     let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = flags).unwrap();
     let regs = Slice<VReg>.empty();
     let blocks = Slice<MachBlockId>.empty();
     f.set_block_contents(entry, [load, ret].as_slice(), regs, blocks, blocks, regs).unwrap();
-    let out = emit_mach_func_x86(f.ref, EmitMachConfig {
-        key: make_test_cgu_key(),
-        hydrate_group: HydrateGroupId.primary,
-        target: RegTargetConfig.x86_64_flurry_fast(),
-        features: IsaFeatureMask.x86_64_v3(),
-    }).unwrap();
+    let out =
+        emit_mach_func_x86(
+            f.ref,
+            EmitMachConfig {
+                key: make_test_cgu_key(),
+                hydrate_group: HydrateGroupId.primary,
+                target: RegTargetConfig.x86_64_flurry_fast(),
+                features: IsaFeatureMask.x86_64_v3(),
+            }
+        )
+            .unwrap();
     let head = out.product.header.bb_layout.get(entry.index()).unwrap();
     let .native_sections { sections, ... } = out.product.payload.ref else {
         std.panic.panic("expected native code");
@@ -251,12 +284,29 @@ test realigned_frame_loads_the_first_stack_argument_from_the_original_frame {
     let bytes = sections[0usize].bytes.as_slice();
     let p = head.rel_offset.as(usize);
     -- The two loads recover the original frame, then fetch the stack argument.
-    assert_bytes_eq(bytes.slice(p, p + 8usize).unwrap(), [
-        0x48u8, 0x8Bu8, 0x45u8, 0x10u8,
-        0x48u8, 0x8Bu8, 0x40u8, 0x10u8,
-    ].as_slice());
+    assert_bytes_eq(
+        bytes.slice(p, p + 8usize).unwrap(),
+        [
+            0x48u8,
+            0x8Bu8,
+            0x45u8,
+            0x10u8,
+            0x48u8,
+            0x8Bu8,
+            0x40u8,
+            0x10u8,
+        ].as_slice()
+    );
     -- mov rsp, [rbp+16]; pop rbp; ret
-    assert_bytes_eq(bytes.slice(p + 11usize, p + 17usize).unwrap(), [
-        0x48u8, 0x8Bu8, 0x65u8, 0x10u8, 0x5Du8, 0xC3u8,
-    ].as_slice());
+    assert_bytes_eq(
+        bytes.slice(p + 11usize, p + 17usize).unwrap(),
+        [
+            0x48u8,
+            0x8Bu8,
+            0x65u8,
+            0x10u8,
+            0x5Du8,
+            0xC3u8,
+        ].as_slice()
+    );
 }

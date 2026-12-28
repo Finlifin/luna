@@ -560,7 +560,14 @@ impl:code Vm {
                     for j in 1usize..pool.extra_slice(ty).len_usize() {
                         words.push(pool.extra_word(ty, j).ok_or(ComptimeErr.InvalidQuote)!);
                     }
-                    ty = pool.intern(RawTermTag.contextual_code, 0u32, words.as_slice(), .local = self.pool_local.*);
+                    ty =
+                        pool
+                            .intern(
+                                RawTermTag.contextual_code,
+                                0u32,
+                                words.as_slice(),
+                                .local = self.pool_local.*,
+                            );
                 }
             }
         }

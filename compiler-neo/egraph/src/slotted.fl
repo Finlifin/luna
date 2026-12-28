@@ -97,8 +97,6 @@ impl SmallSlotMap {
         return null while not self.extra.is_empty() or i >= self.len.as(usize);
         self.slots[i].*
     }
-
-
 }
 
 pub struct AppliedId {
@@ -311,7 +309,9 @@ impl EGraphTx {
             if entry.node_idx < mark.node_len {
                 std.panic.assert(eg.nodes.col_set(.parent_class, entry.node_idx, entry.prev.parent_class));
                 std.panic.assert(eg.nodes.col_set(.parent_slots, entry.node_idx, entry.prev.parent_slots));
-                std.panic.assert(eg.nodes.col_set(.next_in_class, entry.node_idx, entry.prev.next_in_class));
+                std
+                    .panic
+                    .assert(eg.nodes.col_set(.next_in_class, entry.node_idx, entry.prev.next_in_class));
                 std.panic.assert(eg.nodes.col_set(.lhs_class, entry.node_idx, entry.prev.lhs_class));
                 std.panic.assert(eg.nodes.col_set(.rhs_class, entry.node_idx, entry.prev.rhs_class));
                 std.panic.assert(eg.nodes.col_set(.extra_class, entry.node_idx, entry.prev.extra_class));
@@ -382,7 +382,6 @@ where
 
     pub spec fn node_undo_view(*self) -> MemoryView = self.node_undo.storage_view();
 
-
     pub spec fn hashcons_view(*self) -> MemoryView = self.hashcons_buckets.storage_view();
 
     pub spec fn hashcons_next_view(*self) -> MemoryView = self.hashcons_next.storage_view();
@@ -450,12 +449,12 @@ where
     pub fn class_count(*self) -> usize
     where
         outcomes read(self),
-    = self.classes.len();
+        = self.classes.len();
 
     pub fn node_count(*self) -> usize
     where
         outcomes read(self),
-    = self.nodes.len();
+        = self.nodes.len();
 
     pub fn extra_slots_len(*self) -> usize = self.extra_slots.len();
 
@@ -530,7 +529,8 @@ where
             }
         }
         let start = self.extra_slots.len();
-        return error EGraphErr.SlotArityOverflow while n > SLOT_BOUND_U16.as(usize) or start > u32.MAX.as(usize) - n;
+        return error EGraphErr.SlotArityOverflow while n > SLOT_BOUND_U16.as(usize)
+            or start > u32.MAX.as(usize) - n;
         let slice_meta = ExtraSlice.new(start.as(u32), n.as(u32)).ok_or(EGraphErr.SlotArityOverflow)!;
         self.extra_slots.try_reserve(n)!;
         for i in 0usize..n {
@@ -575,7 +575,10 @@ where
 
     -- A slot map indexes its enclosing scope. Composition substitutes
     -- outer[inner[i]] and preserves captured slots at every depth.
-    pub fn try_compose_slots(*self, outer: SmallSlotMap, inner: SmallSlotMap) -> ![AllocErr, EGraphErr] SmallSlotMap
+    pub fn try_compose_slots(*self, outer: SmallSlotMap, inner: SmallSlotMap) -> ![
+        AllocErr,
+        EGraphErr,
+    ] SmallSlotMap
     where
         outcomes self.mutate_view_outcomes(alloc, self.classes_view()),
     {
@@ -623,7 +626,6 @@ where
             cur.slots = self.try_compose_slots(cur.slots, edge)!;
             cur.class_id = EClassId.new(parent).ok_or(EGraphErr.InvalidClassId)!;
             hops += 1usize;
-
         }
         error EGraphErr.CycleDetected
     }
@@ -691,7 +693,8 @@ where
     {
         return null while source.is_effectful or source.is_barrier or source.bound_slot.is_some();
         let outer = self.try_resolve(parent)!;
-        let from = self.try_resolve(AppliedId { class_id: source.parent_class, slots: source.parent_slots })!;
+        let from =
+            self.try_resolve(AppliedId { class_id: source.parent_class, slots: source.parent_slots })!;
         return null while outer.class_id != from.class_id;
         var row = source;
         row.parent_class = outer.class_id;
@@ -731,13 +734,20 @@ where
     {
         let bound = if binder is id? do { id.raw_u16() } else { SLOT_BOUND_U16 }
         let length = left.len_usize() + right.len_usize() + third.len_usize();
-        let small = length <= MAX_INLINE_SLOTS and not left.is_spilled()
-            and not right.is_spilled() and not third.is_spilled();
+        let small =
+            length <= MAX_INLINE_SLOTS
+                and not left.is_spilled()
+                and not right.is_spilled()
+                and not third.is_spilled();
         var free = SmallSlotMap.EMPTY;
         var order = Vec<u16, .A = A, .allocator = alloc>.new();
         var maps = [SmallSlotMap.EMPTY, SmallSlotMap.EMPTY, SmallSlotMap.EMPTY];
         for pos in 0usize..3usize {
-            let slots = pos match { 0usize => left, 1usize => right, _ => third }
+            let slots = pos match {
+                0usize => left,
+                1usize => right,
+                _ => third
+            }
             continue while slots.is_empty();
             var inline_map = SmallSlotMap.EMPTY;
             var wide_map = Vec<u16, .A = A, .allocator = alloc>.new();
@@ -765,7 +775,11 @@ where
                     }
                 }
                 if small {
-                    inline_map.slots[i].* = if index == SLOT_BOUND_U16 { SLOT_BOUND_U8 } else { index.as(u8) }
+                    inline_map.slots[i].* = if index == SLOT_BOUND_U16 {
+                        SLOT_BOUND_U8
+                    } else {
+                        index.as(u8)
+                    }
                     inline_map.len += 1u8;
                 } else {
                     wide_map.try_push(index)!;
@@ -773,7 +787,9 @@ where
             }
             maps[pos].* = if small { inline_map } else { self.try_build_slot_map(wide_map)! }
         }
-        if not small { free = self.try_build_slot_map(order)!; }
+        if not small {
+            free = self.try_build_slot_map(order)!;
+        }
         (free, maps[0usize].*, maps[1usize].*, maps[2usize].*)
     }
 
@@ -1019,15 +1035,21 @@ where
         let l_slots = if lhs is app? do { app.slots } else { SmallSlotMap.EMPTY }
         let r_slots = if rhs is app? do { app.slots } else { SmallSlotMap.EMPTY }
         let x_slots = if extra is app? do { app.slots } else { SmallSlotMap.EMPTY }
-        let (order, norm_l, norm_r, norm_x) = self.try_normalize_slots(l_slots, r_slots, x_slots, bound_slot)!;
+        let (order, norm_l, norm_r, norm_x) = self
+            .try_normalize_slots(l_slots, r_slots, x_slots, bound_slot)!;
         let free_order = if sub_op == .slot_var { SmallSlotMap.identity(1u8) } else { order }
         let n_free = free_order.len_usize();
         var lc = if lhs is l? do { self.find(l.class_id) } else { null }
         var rc = if rhs is r? do { self.find(r.class_id) } else { null }
         let xc = if extra is ex? do { self.find(ex.class_id) } else { null }
         var eff_imm = imm;
-        let dependent = is_effectful or is_barrier or state_mask != 0u32
-            or self.state_child(lc).is_some() or self.state_child(rc).is_some() or self.state_child(xc).is_some();
+        let dependent =
+            is_effectful
+                or is_barrier
+                or state_mask != 0u32
+                or self.state_child(lc).is_some()
+                or self.state_child(rc).is_some()
+                or self.state_child(xc).is_some();
 
         -- 闭合纯可交换整数/位运算与整数比较规范化（仅在 0 自由槽位下执行，100% 保持 Slotted α-等价对称性！）
         if
@@ -1259,9 +1281,23 @@ where
     {
         -- Keep physical stack locations and alpha-renamable leaves in
         -- distinct hashcons namespaces, including physical location 0.
-        let base = self.try_add_node_impl(
-            .stack_slot, .slot_var, ty, null, null, null, null, 0u64, 0u32, .p5, false, false, Digest128.ZERO,
-        )!;
+        let base =
+            self
+                .try_add_node_impl(
+                    .stack_slot,
+                    .slot_var,
+                    ty,
+                    null,
+                    null,
+                    null,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                )!;
         return base while base.slots.is_empty();
         let raw = slot.raw_u16();
         if raw < SLOT_BOUND_U8.as(u16) {
@@ -1349,17 +1385,21 @@ where
     where
         outcomes
             self
-                .mutate_view_outcomes(
-                    alloc,
-                    union_view(self.uf_parent.at_view(child), self.uf_undo_view()),
-                ),
+            .mutate_view_outcomes(
+                alloc,
+                union_view(self.uf_parent.at_view(child), self.uf_undo_view()),
+            ),
     {
         if self.tx_depth.* > 0u32 {
-            self.uf_undo.try_push(UfUndoEntry {
-                child: child,
-                prev_parent: self.uf_parent.get(child).unwrap(),
-                prev_projection: self.classes.col_get(.canonical_slots, child).unwrap(),
-            })!;
+            self
+                .uf_undo
+                .try_push(
+                    UfUndoEntry {
+                        child: child,
+                        prev_parent: self.uf_parent.get(child).unwrap(),
+                        prev_projection: self.classes.col_get(.canonical_slots, child).unwrap(),
+                    }
+                )!;
         }
         self.uf_parent.set(child, parent.raw_u32());
         std.panic.assert(self.classes.col_set(.canonical_slots, child, projection));
@@ -1480,10 +1520,13 @@ where
         let left_ty = self.node_row(row_a.ref_node).unwrap().ty;
         let right_ty = self.node_row(row_b.ref_node).unwrap().ty;
         return error EGraphErr.InvalidClassId while left_ty != right_ty;
-        return error EGraphErr.InvalidSlotId while not self.injective(lhs.slots) or not self.injective(rhs.slots);
+        return error EGraphErr.InvalidSlotId while not self.injective(lhs.slots)
+            or not self.injective(rhs.slots);
         return ra while ra == rb and self.slot_maps_eq(lhs.slots, rhs.slots);
         return error EGraphErr.InvalidStateInterleaving while not self.preserves_state(ra, rb);
-        if ra == rb { return self.try_identify_instances(lhs, rhs)!; }
+        if ra == rb {
+            return self.try_identify_instances(lhs, rhs)!;
+        }
         let (keep, projection) = self.try_overlap(lhs.slots, rhs.slots)!;
         let root = self.try_prune(ra, keep)!;
         let original = self.class_row(root).unwrap();
@@ -1545,7 +1588,8 @@ where
             for i in 0usize..n_nodes {
                 let nid = ENodeId.from_index(i).unwrap();
                 let row = self.node_row(nid).unwrap();
-                let parent = self.try_resolve(AppliedId { class_id: row.parent_class, slots: row.parent_slots })!;
+                let parent =
+                    self.try_resolve(AppliedId { class_id: row.parent_class, slots: row.parent_slots })!;
                 let l_app = self.try_resolve_child(row.lhs_class, row.lhs_slots)!;
                 let r_app = self.try_resolve_child(row.rhs_class, row.rhs_slots)!;
                 let x_app = self.try_resolve_child(row.extra_class, row.third_slots)!;
@@ -1555,7 +1599,8 @@ where
                 let l_slots = if l_app is a? do { a.slots } else { SmallSlotMap.EMPTY }
                 let r_slots = if r_app is a? do { a.slots } else { SmallSlotMap.EMPTY }
                 let x_slots = if x_app is a? do { a.slots } else { SmallSlotMap.EMPTY }
-                let (order, norm_l, norm_r, norm_x) = self.try_normalize_slots(l_slots, r_slots, x_slots, null)!;
+                let (order, norm_l, norm_r, norm_x) =
+                    self.try_normalize_slots(l_slots, r_slots, x_slots, null)!;
                 let free = if row.sub_op == .slot_var { SmallSlotMap.identity(1u8) } else { order }
                 let (keep, mapping) = self.try_overlap(parent.slots, free)!;
                 let new_p = self.try_prune(parent.class_id, keep)!;
@@ -1590,12 +1635,16 @@ where
                     }
                 }
 
-                let changed = row.parent_class != new_p or row.lhs_class != new_l
-                    or row.rhs_class != new_r or row.extra_class != new_x
-                    or row.imm != new_imm or not self.slot_maps_eq(row.parent_slots, mapping)
-                    or not self.slot_maps_eq(row.lhs_slots, norm_l)
-                    or not self.slot_maps_eq(row.rhs_slots, norm_r)
-                    or not self.slot_maps_eq(row.third_slots, norm_x);
+                let changed =
+                    row.parent_class != new_p
+                        or row.lhs_class != new_l
+                        or row.rhs_class != new_r
+                        or row.extra_class != new_x
+                        or row.imm != new_imm
+                        or not self.slot_maps_eq(row.parent_slots, mapping)
+                        or not self.slot_maps_eq(row.lhs_slots, norm_l)
+                        or not self.slot_maps_eq(row.rhs_slots, norm_r)
+                        or not self.slot_maps_eq(row.third_slots, norm_x);
                 if changed {
                     self.try_log_node(i, row)!;
                     std.panic.assert(self.nodes.col_set(.parent_class, i, new_p));
@@ -1704,5 +1753,4 @@ where
         let out_slots = self.try_build_slot_map(out_vals)!;
         AppliedId { class_id: body.class_id, slots: out_slots }
     }
-
 }
