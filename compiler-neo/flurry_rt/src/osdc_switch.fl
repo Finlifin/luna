@@ -358,8 +358,11 @@ pub pure fn flurry_osdc_drop_noop_x86_64_bytes() -> Array<u8, 1usize> {
     `+0x10 frame`, `+0x18 live_mask:u32`, `+0x1C kind:u32`) until reaching `0`, `stop_addr`, or
     `CLEANUP_BOUNDARY (1)`. Traps (`ud2`) if a `CLEANUP_BARRIER (2)` or unknown node kind is crossed.
     Unlinks `ctx.cleanup_head = node.prev` and clears `node.live_mask = 0` BEFORE invoking
-    `thunk(rdi=frame, rsi=live_mask, rdx=ctx)` with 16B-aligned `%rsp` (5 callee-saved pushes = 40B + 8B
+    `thunk(rdi=frame, esi=live_mask, rdx=ctx)` with 16B-aligned `%rsp` (5 callee-saved pushes = 40B + 8B
     retaddr = 48B, matching `RT_PRIMITIVE_SPECS["flurry_osdc_unwind"].min_frame_bytes == 48`).
+    All live unwind state stays in SysV C callee-saved registers (`rbx, r12..r15`), so both SysV C thunks
+    and x86-64 LLVM `coldcc` thunks (identical `(rdi, esi, rdx)` argument regs, superset callee-saves)
+    are invoked safely with zero ABI mismatch. Matches `backend_llvm/src/cont_rt.fl::flurry_osdc_unwind`.
     Returns the number of invoked cleanup thunks in `rax`. Zero TLS, zero external relocations.
 -}
 pub pure fn flurry_osdc_unwind_x86_64_bytes() -> Array<u8, 107usize> {
@@ -462,6 +465,129 @@ pub pure fn flurry_osdc_unwind_x86_64_bytes() -> Array<u8, 107usize> {
         0x0Fu8,
         0x0Bu8, -- ud2
         -- .done:
+        0x4Cu8,
+        0x89u8,
+        0xE8u8, -- mov rax, r13
+        0x41u8,
+        0x5Fu8, -- pop r15
+        0x41u8,
+        0x5Eu8, -- pop r14
+        0x41u8,
+        0x5Du8, -- pop r13
+        0x41u8,
+        0x5Cu8, -- pop r12
+        0x5Bu8, -- pop rbx
+        0xC3u8, -- ret
+    ]
+}
+
+{-
+    Exact 104-byte x86-64 machine code for 3-arg range unwind
+    `flurry_osdc_unwind_range(rdi=ctx:*TaskContext, rsi=head:?*DropNode, rdx=stop:?*DropNode) -> rax:usize`:
+    Matches `backend_llvm/src/rt_unwind.fl::build_flurry_osdc_unwind` / `flurry_osdc_unwind_range`:
+    walks an explicit detached cleanup chain starting at `head` until `node == stop` or
+    `CLEANUP_BOUNDARY (1)`, traps (`ud2`) if `node == null` before reaching `stop` or on
+    `CLEANUP_BARRIER (2)` / unknown kind, clears `node.live_mask = 0` before calling
+    `thunk(rdi=frame, esi=live_mask, rdx=ctx)` (SysV C & x86-64 `coldcc` compatible),
+    and returns the number of invoked thunks in `rax`. Does not clobber `ctx.cleanup_head`.
+-}
+pub pure fn flurry_osdc_unwind_range_x86_64_bytes() -> Array<u8, 104usize> {
+    [
+        0x53u8, -- push rbx
+        0x41u8,
+        0x54u8, -- push r12
+        0x41u8,
+        0x55u8, -- push r13
+        0x41u8,
+        0x56u8, -- push r14
+        0x41u8,
+        0x57u8, -- push r15
+        0x48u8,
+        0x89u8,
+        0xFBu8, -- mov rbx, rdi        ; rbx = ctx
+        0x49u8,
+        0x89u8,
+        0xF6u8, -- mov r14, rsi        ; r14 = head
+        0x49u8,
+        0x89u8,
+        0xD4u8, -- mov r12, rdx        ; r12 = stop
+        0x45u8,
+        0x31u8,
+        0xEDu8, -- xor r13d, r13d      ; r13 = executed_count
+        -- .loop (0x15):
+        0x4Du8,
+        0x39u8,
+        0xE6u8, -- cmp r14, r12        ; node == stop?
+        0x74u8,
+        0x41u8, -- je .done (0x5b)
+        0x4Du8,
+        0x85u8,
+        0xF6u8, -- test r14, r14       ; missing stop node?
+        0x74u8,
+        0x3Au8, -- je .barrier_trap (0x59)
+        0x41u8,
+        0x8Bu8,
+        0x46u8,
+        0x1Cu8, -- mov eax, [r14+0x1c] ; kind
+        0x83u8,
+        0xF8u8,
+        0x01u8, -- cmp eax, 1          ; CLEANUP_BOUNDARY
+        0x74u8,
+        0x33u8, -- je .done (0x5b)
+        0x85u8,
+        0xC0u8, -- test eax, eax       ; CLEANUP_DROP == 0
+        0x75u8,
+        0x2Du8, -- jne .barrier_trap (0x59)
+        0x4Du8,
+        0x8Bu8,
+        0x3Eu8, -- mov r15, [r14]      ; r15 = node.prev
+        0x41u8,
+        0x8Bu8,
+        0x76u8,
+        0x18u8, -- mov esi, [r14+0x18] ; esi = live_mask
+        0x41u8,
+        0xC7u8,
+        0x46u8,
+        0x18u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8, -- mov dword ptr [r14+0x18], 0
+        0x85u8,
+        0xF6u8, -- test esi, esi
+        0x74u8,
+        0x15u8, -- je .next (0x54)
+        0x49u8,
+        0x8Bu8,
+        0x46u8,
+        0x08u8, -- mov rax, [r14+0x08] ; thunk
+        0x48u8,
+        0x85u8,
+        0xC0u8, -- test rax, rax
+        0x74u8,
+        0x0Cu8, -- je .next (0x54)
+        0x49u8,
+        0x8Bu8,
+        0x7Eu8,
+        0x10u8, -- mov rdi, [r14+0x10] ; frame
+        0x48u8,
+        0x89u8,
+        0xDAu8, -- mov rdx, rbx        ; ctx
+        0xFFu8,
+        0xD0u8, -- call rax
+        0x49u8,
+        0xFFu8,
+        0xC5u8, -- inc r13
+        -- .next (0x54):
+        0x4Du8,
+        0x89u8,
+        0xFEu8, -- mov r14, r15
+        0xEBu8,
+        0xBCu8, -- jmp .loop (0x15)
+        -- .barrier_trap (0x59):
+        0x0Fu8,
+        0x0Bu8, -- ud2
+        -- .done (0x5b):
         0x4Cu8,
         0x89u8,
         0xE8u8, -- mov rax, r13

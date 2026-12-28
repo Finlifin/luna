@@ -27,10 +27,53 @@ pub const ABORT_MASK: u32 = 4u32;
 -- This is neither task cancellation nor a continuation abort.
 pub const DIRECT_RETURN_MASK: u32 = 65536u32;
 
-pub const FRAME_RESERVE: usize = 256usize;
+pub const FRAME_RESERVE: usize = 320usize;
 pub const STACK_MARGIN: usize = 512usize;
 pub const DEFAULT_STACK_BYTES: usize = 262144usize;
 pub const STACK_ALIGN_BYTES: usize = 16usize;
+
+-- Canonical Proposal 0004 / `backend_llvm/src/runtime_abi.fl` struct sizes and field
+-- byte offsets (64-bit natural LLVM struct layout). Single source of truth verified by
+-- unit tests on both `flurry_rt` and `backend_llvm`.
+pub const STACK_POOL_VTABLE_BYTES: usize = 24usize;
+pub const STACK_RECEIPT_BYTES: usize = 24usize;
+pub const DROP_NODE_BYTES: usize = 32usize;
+pub const EVIDENCE_BINDING_BYTES: usize = 48usize;
+pub const ANCESTOR_EV_LINK_BYTES: usize = 24usize;
+pub const TASK_CONTEXT_BYTES: usize = 80usize;
+pub const CONT_FRAME_BYTES: usize = 296usize;
+
+pub const CTX_OFF_CLEANUP_HEAD: usize = 0x00usize;
+pub const CTX_OFF_ACTIVE_CONT: usize = 0x08usize;
+pub const CTX_OFF_POOL: usize = 0x10usize;
+pub const CTX_OFF_STATE_FLAGS: usize = 0x18usize;
+pub const CTX_OFF_GENERATION: usize = 0x1Cusize;
+pub const CTX_OFF_ABORT_PAYLOAD: usize = 0x20usize;
+pub const CTX_OFF_TASK_ID: usize = 0x28usize;
+pub const CTX_OFF_EVIDENCE_HEAD: usize = 0x30usize;
+pub const CTX_OFF_ANCESTOR: usize = 0x38usize;
+pub const CTX_OFF_DIRECT_EXIT: usize = 0x40usize;
+pub const CTX_OFF_CALLER_HEAD: usize = 0x48usize;
+
+pub const CF_OFF_SAVED_SP: usize = 0x00usize;
+pub const CF_OFF_PARENT_SP: usize = 0x08usize;
+pub const CF_OFF_ENTRY: usize = 0x10usize;
+pub const CF_OFF_ENV: usize = 0x18usize;
+pub const CF_OFF_OUTPUT: usize = 0x20usize;
+pub const CF_OFF_OUTPUT_BYTES: usize = 0x28usize;
+pub const CF_OFF_STACK_BASE: usize = 0x30usize;
+pub const CF_OFF_STACK_BYTES: usize = 0x38usize;
+pub const CF_OFF_POOL: usize = 0x40usize;
+pub const CF_OFF_INNER: usize = 0x58usize;
+pub const CF_OFF_STATE: usize = 0xA8usize;
+pub const CF_OFF_ARGS: usize = 0xB0usize;
+pub const CF_OFF_ANSWER: usize = 0xB8usize;
+pub const CF_OFF_ANSWER_BYTES: usize = 0xC0usize;
+pub const CF_OFF_OPERATION: usize = 0xC8usize;
+pub const CF_OFF_CHILD: usize = 0xD0usize;
+pub const CF_OFF_RECEIPT: usize = 0xD8usize;
+pub const CF_OFF_ORIGIN_THREAD: usize = 0xF0usize;
+pub const CF_OFF_INHERITED: usize = 0xF8usize;
 
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
@@ -194,8 +237,27 @@ impl EvidenceBinding {
 }
 
 {-
-    Zero-TLS task execution context (`64B` natural layout on 64-bit targets, passed explicitly
+    Immutable three-word ancestor evidence snapshot supplied by `ev_swap_ancestor`
+    (`24B`: continuation, head, parent). Matches `runtime_abi.AncestorEvLink`.
+-}
+pub struct AncestorEvLink {
+    pub continuation: ?NonNull<ContFrame>,
+    pub head: ?NonNull<EvidenceBinding>,
+    pub parent: ?NonNull<AncestorEvLink>,
+}
+
+derive Clone, Copy, Eq, Debug for AncestorEvLink;
+
+impl AncestorEvLink {
+    pub pure fn zeroed() -> Self {
+        Self { continuation: null, head: null, parent: null }
+    }
+}
+
+{-
+    Zero-TLS task execution context (`80B` natural layout on 64-bit targets, passed explicitly
     in register through effectful call chains — zero `%fs` / TLS consumption).
+    Field order and byte offsets match `backend_llvm/src/runtime_abi.fl::ExecCtx` exactly.
 -}
 pub struct TaskContext {
     pub cleanup_head: ?NonNull<DropNode>,
@@ -206,7 +268,9 @@ pub struct TaskContext {
     pub abort_payload: usize,
     pub task_id: u64,
     pub evidence_head: ?NonNull<EvidenceBinding>,
-    pub ancestor: ?NonNull<TaskContext>,
+    pub ancestor: ?NonNull<AncestorEvLink>,
+    pub direct_exit: usize,
+    pub caller_head: ?NonNull<EvidenceBinding>,
 }
 
 unsafe impl Send for TaskContext {}
@@ -225,6 +289,8 @@ impl TaskContext {
             task_id: 0u64,
             evidence_head: null,
             ancestor: null,
+            direct_exit: 0usize,
+            caller_head: null,
         }
     }
 
@@ -238,8 +304,9 @@ impl TaskContext {
 }
 
 {-
-    Continuation control block placed inside the top `FRAME_RESERVE` (256B) of a
-    continuation stack. Field order matches `runtime_abi.ContFrame` exactly.
+    Continuation control block placed inside the top `FRAME_RESERVE` (320B) of a
+    continuation stack. Field order and byte offsets match `runtime_abi.ContFrame`
+    (`296B`) exactly.
 -}
 pub struct ContFrame {
     pub saved_sp: usize,
@@ -261,6 +328,7 @@ pub struct ContFrame {
     pub child: ?NonNull<ContFrame>,
     pub receipt: StackReceipt,
     pub origin_thread: u64,
+    pub inherited: EvidenceBinding,
 }
 
 unsafe impl Send for ContFrame {}
@@ -289,6 +357,7 @@ impl ContFrame {
             child: null,
             receipt: StackReceipt.zeroed(),
             origin_thread: 0u64,
+            inherited: EvidenceBinding.zeroed(),
         }
     }
 

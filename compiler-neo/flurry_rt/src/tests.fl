@@ -9,19 +9,58 @@
       7. 128-bit stripe-locked atomic load/store/exchange/cmpxchg/fetch_add
 -}
 use abi_types.{
+    ANCESTOR_EV_LINK_BYTES,
+    AncestorEvLink,
+    CF_OFF_ANSWER,
+    CF_OFF_ANSWER_BYTES,
+    CF_OFF_ARGS,
+    CF_OFF_CHILD,
+    CF_OFF_ENTRY,
+    CF_OFF_ENV,
+    CF_OFF_INHERITED,
+    CF_OFF_INNER,
+    CF_OFF_OPERATION,
+    CF_OFF_ORIGIN_THREAD,
+    CF_OFF_OUTPUT,
+    CF_OFF_OUTPUT_BYTES,
+    CF_OFF_PARENT_SP,
+    CF_OFF_POOL,
+    CF_OFF_RECEIPT,
+    CF_OFF_SAVED_SP,
+    CF_OFF_STACK_BASE,
+    CF_OFF_STACK_BYTES,
+    CF_OFF_STATE,
     CLEANUP_BARRIER,
     CLEANUP_BOUNDARY,
     CLEANUP_DROP,
+    CONT_FRAME_BYTES,
+    CTX_OFF_ABORT_PAYLOAD,
+    CTX_OFF_ACTIVE_CONT,
+    CTX_OFF_ANCESTOR,
+    CTX_OFF_CALLER_HEAD,
+    CTX_OFF_CLEANUP_HEAD,
+    CTX_OFF_DIRECT_EXIT,
+    CTX_OFF_EVIDENCE_HEAD,
+    CTX_OFF_GENERATION,
+    CTX_OFF_POOL,
+    CTX_OFF_STATE_FLAGS,
+    CTX_OFF_TASK_ID,
     ContFrame,
     ContState,
     DEFAULT_STACK_BYTES,
+    DROP_NODE_BYTES,
     DropNode,
+    EVIDENCE_BINDING_BYTES,
     EvidenceBinding,
+    FRAME_RESERVE,
     RtErr,
     RtTargetArch,
     RtTargetOs,
+    STACK_POOL_VTABLE_BYTES,
+    STACK_RECEIPT_BYTES,
     StackPoolVtable,
     StackReceipt,
+    TASK_CONTEXT_BYTES,
     TaskContext,
     rt_primitive_min_frame_bytes,
     rt_primitive_specs_for_arch,
@@ -87,6 +126,7 @@ use osdc_stack.{
     flurry_certified_slab_release_x86_64_bytes,
     flurry_cont_swap_pool,
     flurry_current_thread_id,
+    flurry_os_page_size,
     flurry_system_stack_acquire,
     flurry_system_stack_drain_cache,
     flurry_system_stack_release,
@@ -111,6 +151,7 @@ use osdc_switch.{
     flurry_ctx_switch_x86_64_bytes,
     flurry_ctx_trampoline_x86_64_bytes,
     flurry_osdc_drop_noop_x86_64_bytes,
+    flurry_osdc_unwind_range_x86_64_bytes,
     flurry_osdc_unwind_x86_64_bytes,
     switch_frame_bytes_for_arch,
 }
@@ -129,6 +170,8 @@ use osdc_switch_aarch64.{
     flurry_osdc_drop_noop_bytes_for_arch,
     flurry_osdc_unwind_aarch64_bytes,
     flurry_osdc_unwind_bytes_for_arch,
+    flurry_osdc_unwind_range_aarch64_bytes,
+    flurry_osdc_unwind_range_bytes_for_arch,
 }
 use osdc_unwind.{
     AARCH64_OSDC_UNWIND_FRAME_BYTES,
@@ -306,17 +349,23 @@ test abi_struct_sizes_match_proposal_0004 {
     std.panic.assert_eq(Type.size_of(?NonNull<DropNode>), 8usize);
     std.panic.assert_eq(Type.size_of(?NonNull<TaskContext>), 8usize);
     std.panic.assert_eq(Type.size_of(?NonNull<EvidenceBinding>), 8usize);
+    std.panic.assert_eq(Type.size_of(?NonNull<AncestorEvLink>), 8usize);
     std.panic.assert_eq(Type.size_of(?NonNull<ContFrame>), 8usize);
     std.panic.assert_eq(Type.size_of(?NonNull<StackPoolVtable>), 8usize);
     std.panic.assert_eq(Type.size_of(SwitchFrame64), AMD64_SWITCH_FRAME_BYTES);
-    std.panic.assert_eq(Type.size_of(StackPoolVtable), 24usize);
-    std.panic.assert_eq(Type.size_of(?StackPoolVtable), 24usize);
+    std.panic.assert_eq(Type.size_of(StackPoolVtable), STACK_POOL_VTABLE_BYTES);
+    std.panic.assert_eq(Type.size_of(?StackPoolVtable), STACK_POOL_VTABLE_BYTES);
     std.panic.assert(Type.has_niche(StackPoolVtable));
-    std.panic.assert_eq(Type.size_of(StackReceipt), 24usize);
-    std.panic.assert_eq(Type.size_of(DropNode), 32usize);
-    std.panic.assert_eq(Type.size_of(EvidenceBinding), 48usize);
-    std.panic.assert_eq(Type.size_of(TaskContext), 64usize);
-    std.panic.assert_eq(Type.size_of(ContFrame), 232usize);
+    std.panic.assert_eq(Type.size_of(StackReceipt), STACK_RECEIPT_BYTES);
+    std.panic.assert_eq(Type.size_of(DropNode), DROP_NODE_BYTES);
+    std.panic.assert_eq(Type.size_of(EvidenceBinding), EVIDENCE_BINDING_BYTES);
+    std.panic.assert_eq(Type.size_of(AncestorEvLink), ANCESTOR_EV_LINK_BYTES);
+    std.panic.assert_eq(Type.size_of(TaskContext), TASK_CONTEXT_BYTES);
+    std.panic.assert_eq(TASK_CONTEXT_BYTES, 80usize);
+    std.panic.assert_eq(Type.size_of(ContFrame), CONT_FRAME_BYTES);
+    std.panic.assert_eq(CONT_FRAME_BYTES, 296usize);
+    std.panic.assert(Type.size_of(ContFrame) <= FRAME_RESERVE);
+    std.panic.assert_eq(FRAME_RESERVE, 320usize);
     std.panic.assert_eq(Type.size_of(UnwindStep), 32usize);
     std.panic.assert_eq(Type.size_of(PaddedStripeLock), 64usize);
     std.panic.assert_eq(flurry_start_stub_bytes().len(), 36usize);
@@ -335,22 +384,28 @@ test abi_struct_sizes_match_proposal_0004 {
     std.panic.assert_eq(some_vt.unwrap().owner(), 0x3000usize);
     std.panic.assert(ContFrame.zeroed().pool.is_none());
 
-    -- Verify exact field byte offsets across all OSDC ABI structs matching osdc_switch.fl & runtime_abi.fl
+    -- Verify exact field byte offsets across all OSDC ABI structs matching `backend_llvm/src/runtime_abi.fl`
     std.panic.assert_eq(Type.field_offset_of(DropNode, .prev), 0x00usize);
     std.panic.assert_eq(Type.field_offset_of(DropNode, .thunk), 0x08usize);
     std.panic.assert_eq(Type.field_offset_of(DropNode, .frame), 0x10usize);
     std.panic.assert_eq(Type.field_offset_of(DropNode, .live_mask), 0x18usize);
     std.panic.assert_eq(Type.field_offset_of(DropNode, .kind), 0x1Cusize);
 
-    std.panic.assert_eq(Type.field_offset_of(TaskContext, .cleanup_head), 0x00usize);
-    std.panic.assert_eq(Type.field_offset_of(TaskContext, .active_cont), 0x08usize);
-    std.panic.assert_eq(Type.field_offset_of(TaskContext, .pool), 0x10usize);
-    std.panic.assert_eq(Type.field_offset_of(TaskContext, .state_flags), 0x18usize);
-    std.panic.assert_eq(Type.field_offset_of(TaskContext, .generation), 0x1Cusize);
-    std.panic.assert_eq(Type.field_offset_of(TaskContext, .abort_payload), 0x20usize);
-    std.panic.assert_eq(Type.field_offset_of(TaskContext, .task_id), 0x28usize);
-    std.panic.assert_eq(Type.field_offset_of(TaskContext, .evidence_head), 0x30usize);
-    std.panic.assert_eq(Type.field_offset_of(TaskContext, .ancestor), 0x38usize);
+    std.panic.assert_eq(Type.field_offset_of(AncestorEvLink, .continuation), 0x00usize);
+    std.panic.assert_eq(Type.field_offset_of(AncestorEvLink, .head), 0x08usize);
+    std.panic.assert_eq(Type.field_offset_of(AncestorEvLink, .parent), 0x10usize);
+
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .cleanup_head), CTX_OFF_CLEANUP_HEAD);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .active_cont), CTX_OFF_ACTIVE_CONT);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .pool), CTX_OFF_POOL);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .state_flags), CTX_OFF_STATE_FLAGS);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .generation), CTX_OFF_GENERATION);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .abort_payload), CTX_OFF_ABORT_PAYLOAD);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .task_id), CTX_OFF_TASK_ID);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .evidence_head), CTX_OFF_EVIDENCE_HEAD);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .ancestor), CTX_OFF_ANCESTOR);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .direct_exit), CTX_OFF_DIRECT_EXIT);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .caller_head), CTX_OFF_CALLER_HEAD);
 
     std.panic.assert_eq(Type.field_offset_of(EvidenceBinding, .next), 0x00usize);
     std.panic.assert_eq(Type.field_offset_of(EvidenceBinding, .key), 0x08usize);
@@ -359,24 +414,25 @@ test abi_struct_sizes_match_proposal_0004 {
     std.panic.assert_eq(Type.field_offset_of(EvidenceBinding, .prev), 0x20usize);
     std.panic.assert_eq(Type.field_offset_of(EvidenceBinding, .owner), 0x28usize);
 
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .saved_sp), 0x00usize);
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .parent_sp), 0x08usize);
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .entry), 0x10usize);
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .env), 0x18usize);
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .output), 0x20usize);
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .output_bytes), 0x28usize);
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .stack_base), 0x30usize);
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .stack_bytes), 0x38usize);
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .pool), 0x40usize);
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .inner), 0x58usize);
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .state), 0x98usize);
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .args), 0xA0usize);
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .answer), 0xA8usize);
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .answer_bytes), 0xB0usize);
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .operation), 0xB8usize);
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .child), 0xC0usize);
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .receipt), 0xC8usize);
-    std.panic.assert_eq(Type.field_offset_of(ContFrame, .origin_thread), 0xE0usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .saved_sp), CF_OFF_SAVED_SP);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .parent_sp), CF_OFF_PARENT_SP);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .entry), CF_OFF_ENTRY);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .env), CF_OFF_ENV);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .output), CF_OFF_OUTPUT);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .output_bytes), CF_OFF_OUTPUT_BYTES);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .stack_base), CF_OFF_STACK_BASE);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .stack_bytes), CF_OFF_STACK_BYTES);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .pool), CF_OFF_POOL);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .inner), CF_OFF_INNER);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .state), CF_OFF_STATE);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .args), CF_OFF_ARGS);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .answer), CF_OFF_ANSWER);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .answer_bytes), CF_OFF_ANSWER_BYTES);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .operation), CF_OFF_OPERATION);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .child), CF_OFF_CHILD);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .receipt), CF_OFF_RECEIPT);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .origin_thread), CF_OFF_ORIGIN_THREAD);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .inherited), CF_OFF_INHERITED);
 
     std.panic.assert_eq(Type.field_offset_of(UnwindStep, .thunk), 0x00usize);
     std.panic.assert_eq(Type.field_offset_of(UnwindStep, .frame), 0x08usize);
@@ -814,7 +870,10 @@ test soft_arith_128_f16_bf16_and_wide_bitvec {
 
 test certified_stack_reserves_aligned_output_and_executable_bytes {
     let receipt = StackReceipt.zeroed();
-    for (arch, limit) in [(RtTargetArch.x86_64, 696usize), (RtTargetArch.aarch64, 704usize)] {
+    -- With unified `FRAME_RESERVE = 320B` (matching `backend_llvm/src/rt_start.fl`) and 64B output,
+    -- a 1024B slot leaves `1024 - 320 - 64 = 640B` (`632B` on x86-64 with 8B call return address,
+    -- `640B` on AArch64).
+    for (arch, limit) in [(RtTargetArch.x86_64, 632usize), (RtTargetArch.aarch64, 640usize)] {
         let exact =
             compute_cont_stack_layout_for_arch(
                 arch,
@@ -827,7 +886,7 @@ test certified_stack_reserves_aligned_output_and_executable_bytes {
                 .is_certified = true,
             )
                 .unwrap();
-        std.panic.assert_eq(exact.output_addr, 0x16C0usize);
+        std.panic.assert_eq(exact.output_addr, 0x1680usize);
         for (need, output) in [
             (limit + 1usize, 64usize),
             (896usize, 64usize),
@@ -888,7 +947,7 @@ test certified_stack_reserves_aligned_output_and_executable_bytes {
     var pool = unsafe { CertifiedSlabPool.new(512usize, .slab_bytes = 65536usize) }.unwrap();
     std.panic.assert(pool.acquire_for_frame(512usize, 0usize) matches error RtErr.StackTooSmall);
     std.panic.assert_eq(pool.active_slots(), 0usize);
-    let slot = pool.acquire_for_frame(128usize, 64usize).unwrap();
+    let slot = pool.acquire_for_frame(120usize, 64usize, .arch = .x86_64).unwrap();
     unsafe {
         pool.release(slot);
     }
@@ -1769,14 +1828,14 @@ test aarch64_switch_frame_osdc_contracts_and_slab_budget {
     }
     let base_addr = unsafe { backing.as_slice().ptr().addr() }
 
-    -- A stack of 900B fits x86-64 (256 + 512 + 64 = 832B) but MUST fail ARM64 (256 + 512 + 176 = 944B)!
+    -- A stack of 960B fits x86-64 (320 + 512 + 64 = 896B) but MUST fail ARM64 (320 + 512 + 176 = 1008B)!
     std
         .panic
         .assert(
             validate_stack_capacity_for_arch(
                 .x86_64,
                 base_addr,
-                900usize,
+                960usize,
                 0usize,
                 0usize,
                 false,
@@ -1790,7 +1849,7 @@ test aarch64_switch_frame_osdc_contracts_and_slab_budget {
             validate_stack_capacity_for_arch(
                 .aarch64,
                 base_addr,
-                900usize,
+                960usize,
                 0usize,
                 0usize,
                 false,
@@ -1837,21 +1896,21 @@ test aarch64_switch_frame_osdc_contracts_and_slab_budget {
     std.panic.assert_eq(seeded.fpsr, AARCH64_DEFAULT_FPSR);
 
     -- 3. Verify `CertifiedSlabPool` rejects under-provisioned ARM64 slot budgets
-    std.panic.assert_eq(min_certified_slot_bytes(64usize), 320usize);
-    std.panic.assert_eq(min_certified_slot_bytes(176usize), 432usize);
-    std.panic.assert_eq(min_certified_slot_bytes_for_arch(.aarch64), 432usize);
+    std.panic.assert_eq(min_certified_slot_bytes(64usize), 384usize);
+    std.panic.assert_eq(min_certified_slot_bytes(176usize), 496usize);
+    std.panic.assert_eq(min_certified_slot_bytes_for_arch(.aarch64), 496usize);
     std
         .panic
         .assert(
             unsafe {
-                CertifiedSlabPool.new(320usize, .slab_bytes = 65536usize, .switch_frame_bytes = 176usize)
+                CertifiedSlabPool.new(384usize, .slab_bytes = 65536usize, .switch_frame_bytes = 176usize)
             } matches error RtErr.StackTooSmall,
         );
     std
         .panic
         .assert(
             unsafe {
-                CertifiedSlabPool.new(416usize, .slab_bytes = 65536usize, .switch_frame_bytes = 176usize)
+                CertifiedSlabPool.new(480usize, .slab_bytes = 65536usize, .switch_frame_bytes = 176usize)
             } matches error RtErr.StackTooSmall,
         );
     var arm_pool =
@@ -2364,4 +2423,71 @@ test darwin_arm64_and_x86_64_startup_and_syscall_stubs {
     std.panic.assert_eq(start_darwin.flurry_sys_exit_bytes_for_target(.x86_64, .macos).len(), 9usize);
     std.panic.assert_eq(start_darwin.flurry_sys_gettid_bytes_for_target(.aarch64, .macos).len(), 20usize);
     std.panic.assert_eq(start_darwin.flurry_sys_gettid_bytes_for_target(.x86_64, .macos).len(), 13usize);
+}
+
+test osdc_unwind_range_stubs_and_cross_platform_stack_cache {
+    -- 1. Verify 3-arg `flurry_osdc_unwind_range` stubs for x86-64 and AArch64
+    let range_x64 = flurry_osdc_unwind_range_x86_64_bytes();
+    std.panic.assert_eq(range_x64.len(), 104usize);
+    std.panic.assert_eq(range_x64[0usize].*, 0x53u8); -- push rbx
+    std.panic.assert_eq(range_x64[89usize].*, 0x0Fu8); -- ud2
+    std.panic.assert_eq(range_x64[90usize].*, 0x0Bu8);
+    std.panic.assert_eq(range_x64[103usize].*, 0xC3u8); -- ret
+    std.panic.assert_eq(flurry_osdc_unwind_range_bytes_for_arch(.x86_64).len(), 104usize);
+
+    let range_arm = flurry_osdc_unwind_range_aarch64_bytes();
+    std.panic.assert_eq(range_arm.len(), 140usize);
+    std.panic.assert_eq(read_u32_le(range_arm.as_slice(), 0usize), 0xA9BC_7BFDu32); -- stp x29, x30, [sp, #-64]!
+    std.panic.assert_eq(read_u32_le(range_arm.as_slice(), 112usize), 0xD420_0020u32); -- brk #1
+    std.panic.assert_eq(read_u32_le(range_arm.as_slice(), 136usize), 0xD65F_03C0u32); -- ret
+    std.panic.assert_eq(flurry_osdc_unwind_range_bytes_for_arch(.aarch64).len(), 140usize);
+
+    -- 2. Verify target-dispatched `flurry_os_page_size()` and `flurry_current_thread_id()`
+    let ps = flurry_os_page_size();
+    std.panic.assert(ps >= 4096usize);
+    std.panic.assert_eq(builtin.math.bit_and(ps, ps - 1usize), 0usize);
+    let tid = flurry_current_thread_id();
+    std.panic.assert(tid > 0u64);
+    inline if build.target.is_linux() {
+        std.panic.assert_eq(tid, linux.gettid().as(u64));
+    }
+
+    -- 3. Verify concurrent multi-threaded push/pop on atomic `global_stack_cache`
+    let _ = unsafe { flurry_system_stack_drain_cache() }
+    var barrier = std.sync.Barrier.new(4usize);
+    let gate = barrier.ref;
+    var workers = Vec<std.sync.thread.ThreadJoinHandle<usize>>.with_capacity(4usize);
+    for _ in 0usize..4usize {
+        let h = unsafe {
+            std
+                .sync
+                .thread
+                .spawn_unchecked(|| -> usize {
+                    let _ = gate.wait();
+                    var ok: usize = 0usize;
+                    for iter in 0usize..16usize {
+                        var got: usize = 0usize;
+                        let lo = flurry_system_stack_acquire(0usize, got.ref).unwrap();
+                        std.panic.assert_eq(got, DEFAULT_STACK_BYTES);
+                        let marker = ((iter % 251usize) + 1usize).as(u8);
+                        unsafe {
+                            builtin.mem.raw_write(lo, marker);
+                            std.panic.assert_eq(builtin.mem.raw_read(u8, lo), marker);
+                            flurry_system_stack_release(lo, got);
+                        }
+                        ok += 1usize;
+                    }
+                    ok
+                })
+        }
+        .unwrap();
+        workers.push(h);
+    }
+    var total_ops: usize = 0usize;
+    while workers.pop() is h? do {
+        total_ops += h.join().unwrap();
+    }
+    std.panic.assert_eq(total_ops, 64usize);
+    let drained = unsafe { flurry_system_stack_drain_cache() }
+    std.panic.assert(drained <= 16usize);
 }

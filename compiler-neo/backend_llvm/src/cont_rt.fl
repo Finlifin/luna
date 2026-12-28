@@ -85,9 +85,214 @@ fn runtime_api(t: RuntimeTypes, m: *Module) -> &(t, m) !LlvmErr RuntimeApi {
         cont_crosses_c_frame: declare(m, "flurry_cont_crosses_c_frame", t.i1, [t.ptr].as_slice())!,
         c_barrier_push: declare(m, "flurry_c_barrier_push", null, [t.ptr, t.ptr].as_slice())!,
         c_barrier_pop: declare(m, "flurry_c_barrier_pop", null, [t.ptr, t.ptr].as_slice())!,
-        pthread_self: declare(m, "pthread_self", t.i64, Slice<Ty>.empty())!,
+        -- Unified kernel thread-ID symbol (`SYS_gettid` on Linux, `SYS_thread_selfid` on Darwin)
+        -- matching `flurry_rt.osdc_stack.flurry_current_thread_id` (field retained as `pthread_self`
+        -- for internal probe harness compatibility).
+        pthread_self: declare(m, "flurry_current_thread_id", t.i64, Slice<Ty>.empty())!,
         trap_fn: declare(m, "llvm.trap", null, Slice<Ty>.empty(), .cold = true, .noreturn = true)!,
     }
+}
+
+fn thread_id_asm(macos_macho: bool, amd: bool) -> str {
+    when {
+        macos_macho and amd => @builtin.str.raw {
+    .text
+    .p2align 4
+    .globl _flurry_current_thread_id
+    _flurry_current_thread_id:
+    movl $0x02000174,%eax
+    syscall
+    jnc 1f
+    movl $1,%eax
+    retq
+    1:
+    testq %rax,%rax
+    jne 2f
+    movl $1,%eax
+    2:
+    retq
+    },
+        macos_macho => @builtin.str.raw {
+    .text
+    .p2align 4
+    .globl _flurry_current_thread_id
+    _flurry_current_thread_id:
+    mov x16,#372
+    svc #0x80
+    b.cc 1f
+    mov x0,#1
+    ret
+    1:
+    cbnz x0,2f
+    mov x0,#1
+    2:
+    ret
+    },
+        amd => @builtin.str.raw {
+    .text
+    .p2align 4
+    .globl flurry_current_thread_id
+    .type flurry_current_thread_id,@function
+    flurry_current_thread_id:
+    movl $186,%eax
+    syscall
+    testq %rax,%rax
+    jg 1f
+    movl $1,%eax
+    1:
+    retq
+    .size flurry_current_thread_id,.-flurry_current_thread_id
+    },
+        else => @builtin.str.raw {
+    .text
+    .p2align 4
+    .globl flurry_current_thread_id
+    .type flurry_current_thread_id,%function
+    flurry_current_thread_id:
+    mov x8,#178
+    svc #0
+    cmp x0,#0
+    b.gt 1f
+    mov x0,#1
+    1:
+    ret
+    .size flurry_current_thread_id,.-flurry_current_thread_id
+    },
+    }
+}
+
+{-
+    Canonical 2-arg `flurry_osdc_unwind(ctx: *ExecCtx, stop: *CleanupNode) -> i64`
+    matching `flurry_rt/src/osdc_switch.fl::flurry_osdc_unwind_x86_64_bytes` and
+    `osdc_switch_aarch64.fl::flurry_osdc_unwind_aarch64_bytes` byte-for-byte in ABI
+    and semantics: unlinks `ctx.cleanup_head` and clears `live_mask` before invoking
+    each cleanup thunk with C ABI (which is safely compatible with both x86-64 LLVM
+    `coldcc` drop thunks and SysV C / AAPCS64 thunks).
+-}
+fn build_flurry_osdc_unwind_canonical(
+    t: RuntimeTypes,
+    f: Function,
+    drop_cc: llvm_kit.CallingConvention,
+    trap_fn: Function,
+) -> !LlvmErr void {
+    let v_ctx = f.parameter(0u32)!;
+    let v_stop = f.parameter(1u32)!;
+
+    let bb_entry = f.entry();
+    let bb_step = f.block();
+    let bb_read = f.block();
+    let bb_normal = f.block();
+    let bb_check_thunk = f.block();
+    let bb_invoke = f.block();
+    let bb_next = f.block();
+    let bb_barrier = f.block();
+    let bb_finish = f.block();
+
+    let null_ptr = f.zero(t.ptr)!;
+    let zero_i64 = f.constant_of(t.i64, 0u64)!;
+    let one_i64 = f.constant_of(t.i64, 1u64)!;
+    let zero_i32 = f.constant_of(t.i32, 0u64)!;
+
+    let b_entry = bb_entry.builder();
+    let v_head = b_entry.load(t.exec_ctx(b_entry.ref, v_ctx)!.cleanup_head()!)!;
+    b_entry.branch(bb_step)!;
+
+    let b_step = bb_step.builder();
+    let v_node = b_step.phi([v_head].as_slice(), [bb_entry].as_slice())!;
+    let v_count = b_step.phi([zero_i64].as_slice(), [bb_entry].as_slice())!;
+    let v_is_null = b_step.compare(.eq, v_node, null_ptr)!;
+    let v_is_stop = b_step.compare(.eq, v_node, v_stop)!;
+    let v_done = b_step.arithmetic(.bit_or, v_is_null, v_is_stop)!;
+    b_step.cond_branch(v_done, bb_finish, bb_read)!;
+
+    let b_read = bb_read.builder();
+    let v_prev = b_read.load(t.cleanup_node(b_read.ref, v_node)!.prev()!)!;
+    let v_kind = b_read.load(t.cleanup_node(b_read.ref, v_node)!.kind()!)!;
+    let cases = [
+        f.constant_of(t.i32, runtime_abi.CLEANUP_DROP)!,
+        f.constant_of(t.i32, runtime_abi.CLEANUP_BOUNDARY)!,
+    ];
+    let targets = [bb_normal, bb_finish];
+    b_read.switch(v_kind, bb_barrier, cases.as_slice(), targets.as_slice())!;
+
+    let b_normal = bb_normal.builder();
+    b_normal.store(t.exec_ctx(b_normal.ref, v_ctx)!.cleanup_head()!, v_prev)!;
+    let v_mp = t.cleanup_node(b_normal.ref, v_node)!.live_mask()!;
+    let v_mask = b_normal.load(v_mp)!;
+    b_normal.store(v_mp, zero_i32)!;
+    let v_live = b_normal.compare(.ne, v_mask, zero_i32)!;
+    b_normal.cond_branch(v_live, bb_check_thunk, bb_next)!;
+
+    let b_check = bb_check_thunk.builder();
+    let v_thunk = b_check.load(t.cleanup_node(b_check.ref, v_node)!.thunk()!)!;
+    let v_has_thunk = b_check.compare(.ne, v_thunk, null_ptr)!;
+    b_check.cond_branch(v_has_thunk, bb_invoke, bb_next)!;
+
+    let b_invoke = bb_invoke.builder();
+    let v_frame = b_invoke.load(t.cleanup_node(b_invoke.ref, v_node)!.frame()!)!;
+    let invoke_args = [v_frame, v_mask, v_ctx];
+    unsafe { b_invoke.call_indirect_void(v_thunk, invoke_args.as_slice(), drop_cc) }!;
+    let v_count_inc = b_invoke.arithmetic(.add, v_count, one_i64)!;
+    b_invoke.branch(bb_next)!;
+
+    let b_next = bb_next.builder();
+    let v_count_next =
+        b_next
+            .phi(
+                [v_count, v_count, v_count_inc].as_slice(),
+                [bb_normal, bb_check_thunk, bb_invoke].as_slice(),
+            )!;
+    b_next.branch(bb_step)!;
+
+    let b_barrier = bb_barrier.builder();
+    b_barrier.call_void(trap_fn, Slice<llvm_kit.Value>.empty())!;
+    b_barrier.unreachable()!;
+
+    let b_finish = bb_finish.builder();
+    b_finish.ret(v_count)!;
+
+    b_step.incoming(v_node, bb_next, v_prev)!;
+    b_step.incoming(v_count, bb_next, v_count_next)!;
+}
+
+{-
+    Canonical 4-arg `flurry_ctx_seed_with_trampoline(sp, k, entry, trampoline)` matching
+    `flurry_rt/src/osdc_switch.fl::flurry_ctx_seed(sp, k, entry, trampoline)`.
+    Seeds the switch frame via internal 3-arg `flurry_ctx_seed(sp, k, entry)` and, when
+    `trampoline != null`, writes `trampoline` into the saved return address slot
+    (`+56` `rip` on x86-64, `+88` `x30` on AArch64).
+-}
+fn build_flurry_ctx_seed_with_trampoline(
+    t: RuntimeTypes,
+    f: Function,
+    fn_ctx_seed: Function,
+    amd: bool,
+) -> !LlvmErr void {
+    let v_sp = f.parameter(0u32)!;
+    let v_k = f.parameter(1u32)!;
+    let v_entry = f.parameter(2u32)!;
+    let v_tramp = f.parameter(3u32)!;
+
+    let bb_entry = f.entry();
+    let bb_override = f.block();
+    let bb_done = f.block();
+
+    let b_entry = bb_entry.builder();
+    b_entry.call_void(fn_ctx_seed, [v_sp, v_k, v_entry].as_slice())!;
+    let v_has_tramp = b_entry.compare(.ne, v_tramp, f.zero(t.ptr)!)!;
+    b_entry.cond_branch(v_has_tramp, bb_override, bb_done)!;
+
+    let b_override = bb_override.builder();
+    let ret_off = if amd { 56u64 } else { 88u64 }
+    let v_slot =
+        b_override
+            .gep(unsafe { b_override.indirect(v_sp, t.i8) }!, f.constant_of(t.i64, ret_off)!)!
+            .address();
+    b_override.store(unsafe { b_override.indirect(v_slot, t.ptr) }!, v_tramp)!;
+    b_override.branch(bb_done)!;
+
+    let b_done = bb_done.builder();
+    b_done.ret_void()!;
 }
 
 fn runtime(ctx: *Context, m: *Module, target: TargetSpec) -> !LlvmErr void {
@@ -104,8 +309,15 @@ fn runtime(ctx: *Context, m: *Module, target: TargetSpec) -> !LlvmErr void {
         amd => rt_switch.switch_amd64(),
         else => rt_switch.switch_aarch64(),
     }
-    m.set_inline_asm(asm_src);
-    let drop_cc = if amd { llvm_kit.CallingConvention.cold } else { llvm_kit.CallingConvention.c }
+    var full_asm = String.from_str(asm_src);
+    full_asm.push_str("\n");
+    full_asm.push_str(thread_id_asm(macos_macho, amd));
+    m.set_inline_asm(full_asm.as_str());
+    -- Use C calling convention at the indirect cleanup-thunk call site inside unwind:
+    -- on x86-64, LLVM `coldcc` drop thunks accept identical `(rdi, esi, rdx)` argument
+    -- registers while preserving a strict superset of SysV C callee-saved registers, so
+    -- `.c` invokes both `coldcc` LLVM drop thunks and SysV C `flurry_rt` thunks safely.
+    let drop_cc = llvm_kit.CallingConvention.c;
 
     let t = RuntimeTypes.new(ctx)!;
     let api = runtime_api(t, m)!;
@@ -113,12 +325,28 @@ fn runtime(ctx: *Context, m: *Module, target: TargetSpec) -> !LlvmErr void {
         declare(m, "flurry_ctx_switch", null, [t.ptr, t.ptr].as_slice(), .visibility = .hidden)!;
     let fn_ctx_seed =
         declare(m, "flurry_ctx_seed", null, [t.ptr, t.ptr, t.ptr].as_slice(), .visibility = .hidden)!;
+    let fn_ctx_seed_with_trampoline =
+        declare(
+            m,
+            "flurry_ctx_seed_with_trampoline",
+            null,
+            [t.ptr, t.ptr, t.ptr, t.ptr].as_slice(),
+        )!;
 
     let copy_bytes = declare(m, "llvm.memcpy.p0.p0.i64", null, [t.ptr, t.ptr, t.i64, t.i1].as_slice())!;
     let fill_bytes = declare(m, "llvm.memset.p0.i64", null, [t.ptr, t.i8, t.i64, t.i1].as_slice())!;
 
     let fn_osdc_unwind =
-        declare(m, "flurry_osdc_unwind", null, [t.ptr, t.ptr, t.ptr].as_slice(), .cold = true)!;
+        declare(m, "flurry_osdc_unwind", t.i64, [t.ptr, t.ptr].as_slice(), .cold = true)!;
+    let fn_osdc_unwind_range =
+        declare(
+            m,
+            "flurry_osdc_unwind_range",
+            null,
+            [t.ptr, t.ptr, t.ptr].as_slice(),
+            .visibility = .hidden,
+            .cold = true,
+        )!;
 
     let fn_retire = declare(m, "retire", null, [t.ptr].as_slice(), .visibility = .local)!;
     let fn_cont_entry =
@@ -148,7 +376,9 @@ fn runtime(ctx: *Context, m: *Module, target: TargetSpec) -> !LlvmErr void {
 
     rt_unwind.build_flurry_c_barrier_push(t, api.c_barrier_push)!;
     rt_unwind.build_flurry_c_barrier_pop(t, api.c_barrier_pop, api.trap_fn)!;
-    rt_unwind.build_flurry_osdc_unwind(t, fn_osdc_unwind, drop_cc, api.trap_fn)!;
+    build_flurry_osdc_unwind_canonical(t, fn_osdc_unwind, drop_cc, api.trap_fn)!;
+    rt_unwind.build_flurry_osdc_unwind(t, fn_osdc_unwind_range, drop_cc, api.trap_fn)!;
+    build_flurry_ctx_seed_with_trampoline(t, fn_ctx_seed_with_trampoline, fn_ctx_seed, amd)!;
     rt_yield.build_retire(t, fn_retire, fn_stack_release)!;
     rt_yield.build_flurry_cont_entry(t, fn_cont_entry, fn_ctx_switch)!;
     rt_yield.build_flurry_cont_yield(t, api.cont_yield, api.trap_fn, fn_ctx_switch)!;
@@ -159,9 +389,9 @@ fn runtime(ctx: *Context, m: *Module, target: TargetSpec) -> !LlvmErr void {
     rt_cancel
         .build_check_owner(t, fn_check_owner, api.cont_origin_thread_id, api.pthread_self, api.trap_fn)!;
     rt_cancel.build_claim(t, fn_claim, fn_check_owner, api.trap_fn)!;
-    rt_cancel.build_cancel(t, fn_cancel, fn_cancel, fn_osdc_unwind, fn_retire)!;
+    rt_cancel.build_cancel(t, fn_cancel, fn_cancel, fn_osdc_unwind_range, fn_retire)!;
     rt_cancel.build_flurry_cont_abort(t, api.cont_abort, fn_claim, fn_cancel)!;
-    rt_cancel.build_flurry_abort_enter(t, fn_abort_enter, fn_ctx_switch, fn_osdc_unwind, api.trap_fn)!;
+    rt_cancel.build_flurry_abort_enter(t, fn_abort_enter, fn_ctx_switch, fn_osdc_unwind_range, api.trap_fn)!;
     rt_resume
         .build_drive(
             t,

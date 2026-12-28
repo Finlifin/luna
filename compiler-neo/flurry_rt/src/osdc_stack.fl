@@ -1,9 +1,11 @@
 {-
-    `flurry_rt.osdc_stack` — Zero-libc Linux x86-64 guarded continuation stack pool
-    with a 16-slot lock-free cache and custom `StackPoolVtable` delegation.
+    `flurry_rt.osdc_stack` — Cross-platform guarded continuation stack pool
+    with a 16-slot lock-free atomic cache and custom `StackPoolVtable` delegation.
 
-    Replaces `backend_llvm/src/rt_stack.fl`'s libc calls (`getpagesize`/`mmap`/
-    `mprotect`/`munmap`/`pthread_self`) with direct `std.platform.linux` syscalls.
+    Dispatches page size, thread identity, and anonymous virtual memory mapping cleanly
+    through `build.target` / `std.hal`:
+      - Linux x86-64 & Linux AArch64: zero-libc direct kernel syscalls (`std.hal.linux`).
+      - macOS / Darwin & POSIX Unix: `pthread_threadid_np` / `mmap` / `mprotect` / `munmap`.
 -}
 use abi_types.{
     DEFAULT_STACK_BYTES,
@@ -17,42 +19,153 @@ use abi_types.{
 }
 use builtin.mem.NonNull;
 use osdc_switch.switch_frame_bytes_for_arch;
-use start_linux_x86_64.flurry_page_size;
-use std.os.linux;
+use std.hal;
+use std.hal.flags.{MemProt, MmapFlags}
+use std.hal.linux as hal_linux;
 use std.prelude.*;
-use std.sync.{AtomicOrdering, AtomicUsize, Send, Sync}
+use std.sync.{AtomicOrdering, AtomicU64, AtomicUsize, Send, Sync}
+use std.sync.atomics.static_atomic_u64;
 
 pub const CACHE_SLOTS: usize = 16usize;
 
-const ATOMIC_RELAXED: u8 = 0u8;
-const ATOMIC_ACQUIRE: u8 = 1u8;
-const ATOMIC_RELEASE: u8 = 2u8;
-
-static var global_stack_cache: Array<usize, 16usize> = [
-    0usize,
-    0usize,
-    0usize,
-    0usize,
-    0usize,
-    0usize,
-    0usize,
-    0usize,
-    0usize,
-    0usize,
-    0usize,
-    0usize,
-    0usize,
-    0usize,
-    0usize,
-    0usize,
+static global_stack_cache: Array<AtomicU64, 16usize> = [
+    static_atomic_u64(0u64),
+    static_atomic_u64(0u64),
+    static_atomic_u64(0u64),
+    static_atomic_u64(0u64),
+    static_atomic_u64(0u64),
+    static_atomic_u64(0u64),
+    static_atomic_u64(0u64),
+    static_atomic_u64(0u64),
+    static_atomic_u64(0u64),
+    static_atomic_u64(0u64),
+    static_atomic_u64(0u64),
+    static_atomic_u64(0u64),
+    static_atomic_u64(0u64),
+    static_atomic_u64(0u64),
+    static_atomic_u64(0u64),
+    static_atomic_u64(0u64),
 ];
 
+mod stack_pal {
+    ^attrs.abi(.c)
+    pub unsafe fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> usize;
+
+    ^attrs.abi(.c)
+    pub unsafe fn mprotect(addr: usize, len: usize, prot: i32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn munmap(addr: usize, len: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn pthread_threadid_np(thread: usize, thread_id: *u64) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn pthread_self() -> u64;
+}
+
 {-
-    Zero-libc thread identity using Linux `SYS_gettid` (replacing `pthread_self`).
+    Target-dispatched OS virtual memory page size via `std.hal`:
+      - Linux x86-64 / AArch64: probes `AT_PAGESZ` from `/proc/self/auxv` (4 KiB / 16 KiB / 64 KiB)
+      - macOS / Darwin ARM64: 16 KiB (`16384`), Darwin x86-64: 4 KiB (`4096`)
+-}
+pub fn flurry_os_page_size() -> usize {
+    hal.runtime_page_size()
+}
+
+{-
+    Target-dispatched canonical thread identity matching `backend_llvm/src/cont_rt.fl`:
+      - Linux x86-64 & AArch64: zero-libc `SYS_gettid` (`186` / `178`)
+      - macOS / Darwin: `pthread_threadid_np` (identical to BSD `SYS_thread_selfid = 372`)
+      - Other Unix: `pthread_self()`
 -}
 pub fn flurry_current_thread_id() -> u64 {
-    let tid = linux.gettid();
-    if tid > 0i64 { tid.as(u64) } else { 1u64 }
+    inline if hal_linux.is_linux_native_arch() {
+        let tid = hal_linux.sys_gettid();
+        if tid > 0i64 { tid.as(u64) } else { 1u64 }
+    } else if build.target.is_macos() {
+        var tid: u64 = 0u64;
+        let rc = unsafe { stack_pal.pthread_threadid_np(0usize, tid.ref) }
+        if rc == 0i32 and tid != 0u64 { tid } else { 1u64 }
+    } else if build.target.is_unix() {
+        let tid = unsafe { stack_pal.pthread_self() }
+        if tid != 0u64 { tid } else { 1u64 }
+    } else {
+        1u64
+    }
+}
+
+unsafe fn os_mmap_rw(len: usize) -> !RtErr usize {
+    inline if hal_linux.is_linux_native_arch() {
+        let res =
+            hal_linux
+                .sys_mmap(
+                    0usize,
+                    len,
+                    MemProt.READ_WRITE.to_linux_bits(),
+                    MmapFlags.PRIVATE_ANON.to_linux_bits(),
+                    -1i32,
+                    0i64,
+                );
+        return error RtErr.StackAllocationFailed while hal_linux.is_syscall_err(res) or res == 0i64;
+        res'bitvec.as(u64).as(usize)
+    } else if build.target.is_unix() {
+        let addr =
+            stack_pal
+                .mmap(
+                    0usize,
+                    len,
+                    MemProt.READ_WRITE.to_posix_bits(),
+                    MmapFlags.PRIVATE_ANON.to_posix_bits(),
+                    -1i32,
+                    0i64,
+                );
+        return error RtErr.StackAllocationFailed while addr == 0usize or addr == usize.MAX;
+        addr
+    } else {
+        let _ = len;
+        error RtErr.StackAllocationFailed
+    }
+}
+
+unsafe fn os_mprotect_none(addr: usize, len: usize) -> !RtErr void {
+    inline if hal_linux.is_linux_native_arch() {
+        let rc = hal_linux.sys_mprotect(addr, len, MemProt.NONE.to_linux_bits());
+        return error RtErr.StackAllocationFailed while hal_linux.is_syscall_err(rc);
+    } else if build.target.is_unix() {
+        let rc = stack_pal.mprotect(addr, len, MemProt.NONE.to_posix_bits());
+        return error RtErr.StackAllocationFailed while rc != 0i32;
+    } else {
+        let _ = addr;
+        let _ = len;
+        error RtErr.StackAllocationFailed
+    }
+}
+
+unsafe fn os_munmap(addr: usize, len: usize) {
+    return while addr == 0usize or len == 0usize;
+    inline if hal_linux.is_linux_native_arch() {
+        let _ = hal_linux.sys_munmap(addr, len);
+    } else if build.target.is_unix() {
+        let _ = stack_pal.munmap(addr, len);
+    } else {
+        let _ = addr;
+        let _ = len;
+    }
+}
+
+unsafe fn os_madvise_slab(addr: usize, bytes: usize, slot_sz: usize) {
+    inline if hal_linux.is_linux_native_arch() {
+        if slot_sz <= 4096usize and bytes >= 2_097_152usize {
+            let _ = hal_linux.sys_madvise(addr, bytes, hal_linux.MADV_HUGEPAGE);
+        } else if slot_sz > 4096usize {
+            let _ = hal_linux.sys_madvise(addr, bytes, hal_linux.MADV_NOHUGEPAGE);
+        }
+    } else {
+        let _ = addr;
+        let _ = bytes;
+        let _ = slot_sz;
+    }
 }
 
 {-
@@ -152,8 +265,9 @@ pub pure fn validate_stack_capacity_for_arch(
 
 {-
     Minimum certified slab slot size for a target architecture's switch frame budget.
-    Guarantees every slot fits `FRAME_RESERVE` (256B `ContFrame`) plus `switch_frame_bytes`,
-    rounded up to 16-byte stack alignment (320B on x86-64, 432B on AArch64).
+    Guarantees every slot fits `FRAME_RESERVE` (320B `ContFrame` reserve) plus
+    `switch_frame_bytes`, rounded up to 16-byte stack alignment (384B on x86-64,
+    496B on AArch64).
 -}
 pub pure fn min_certified_slot_bytes(switch_frame_bytes: usize) -> usize {
     let raw? = FRAME_RESERVE.checked_add(switch_frame_bytes) else { return usize.MAX; }
@@ -194,7 +308,7 @@ impl LockFreeStackCache {
         for i in 0usize..CACHE_SLOTS {
             let slot = self.slots[i];
             slot
-                .compare_exchange_weak(
+                .compare_exchange(
                     0usize,
                     stack_addr,
                     AtomicOrdering.release,
@@ -210,40 +324,37 @@ impl LockFreeStackCache {
 
 fn global_cache_try_pop() -> ?usize {
     for i in 0usize..CACHE_SLOTS {
-        let prev = unsafe { builtin.atomics.atomic_swap(global_stack_cache[i], 0usize, ATOMIC_ACQUIRE) }
-        return prev while prev != 0usize;
+        let prev = global_stack_cache[i].swap(0u64, AtomicOrdering.acquire);
+        return prev.as(usize) while prev != 0u64;
     }
     null
 }
 
 fn global_cache_try_push(stack_addr: usize) -> bool {
     return false while stack_addr == 0usize;
+    let encoded = stack_addr.as(u64);
     for i in 0usize..CACHE_SLOTS {
-        var expected: usize = 0usize;
-        let ok = unsafe {
-            builtin
-                .atomics
-                .atomic_cmpxchg_weak(
-                    global_stack_cache[i],
-                    expected.ref,
-                    stack_addr,
-                    ATOMIC_RELEASE,
-                    ATOMIC_RELAXED,
-                )
+        global_stack_cache[i]
+            .compare_exchange(
+                0u64,
+                encoded,
+                AtomicOrdering.release,
+                AtomicOrdering.relaxed,
+            ) match {
+            _! => return true,
+            error _ => {},
         }
-        return true while ok;
     }
     false
 }
 
 {-
     Allocate a guarded OS continuation stack (`[low guard PROT_NONE | usable RW]`) using
-    direct Linux `SYS_mmap(RW)` + `SYS_mprotect(PROT_NONE)` (2 VMAs instead of 3, matching
-    x86-64 downward stack growth), recycling `DEFAULT_STACK_BYTES` stacks through the
-    16-slot lock-free cache.
+    target-dispatched virtual memory mapping (2 VMAs instead of 3, matching downward stack
+    growth), recycling `DEFAULT_STACK_BYTES` stacks through the 16-slot lock-free atomic cache.
 -}
 pub fn flurry_system_stack_acquire(request_bytes: usize, out_size: *usize) -> !RtErr usize {
-    let page_size = flurry_page_size();
+    let page_size = flurry_os_page_size();
     let size? = round_stack_size(request_bytes, page_size) else { return error RtErr.StackTooSmall; }
     out_size.* = size;
 
@@ -254,22 +365,20 @@ pub fn flurry_system_stack_acquire(request_bytes: usize, out_size: *usize) -> !R
     }
 
     let total_len? = size.checked_add(page_size) else { return error RtErr.StackAllocationFailed; }
-    let map_flags = builtin.math.bit_or(linux.MAP_PRIVATE, linux.MAP_ANONYMOUS);
-    let rw_prot = builtin.math.bit_or(linux.PROT_READ, linux.PROT_WRITE);
-    let base_res = unsafe { linux.mmap(0usize, total_len, rw_prot, map_flags, -1i32, 0i64) }
-    return error RtErr.StackAllocationFailed while linux.is_syscall_err(base_res) or base_res == 0i64;
+    let base_addr = unsafe { os_mmap_rw(total_len) }!;
 
-    let base_addr = base_res.as(usize);
-    let prot_res = unsafe { linux.mprotect(base_addr, page_size, linux.PROT_NONE) }
-    if linux.is_syscall_err(prot_res) {
-        let _ = unsafe { linux.munmap(base_addr, total_len) }
+    let prot_res = unsafe { os_mprotect_none(base_addr, page_size) }
+    if prot_res.is_err() {
+        unsafe {
+            os_munmap(base_addr, total_len);
+        }
         return error RtErr.StackAllocationFailed;
     }
     builtin.math.wrapping_add(base_addr, page_size)
 }
 
 {-
-    Return a system-allocated continuation stack to the 16-slot cache or `SYS_munmap` it
+    Return a system-allocated continuation stack to the 16-slot atomic cache or unmap it
     together with its single low guard page.
 -}
 pub unsafe fn flurry_system_stack_release(stack_lo: usize, size: usize) {
@@ -277,10 +386,10 @@ pub unsafe fn flurry_system_stack_release(stack_lo: usize, size: usize) {
     if size == DEFAULT_STACK_BYTES and global_cache_try_push(stack_lo) {
         return;
     }
-    let page_size = flurry_page_size();
+    let page_size = flurry_os_page_size();
     let base_addr = builtin.math.wrapping_sub(stack_lo, page_size);
     let total_len = size + page_size;
-    let _ = linux.munmap(base_addr, total_len);
+    os_munmap(base_addr, total_len);
 }
 
 {-
@@ -288,11 +397,11 @@ pub unsafe fn flurry_system_stack_release(stack_lo: usize, size: usize) {
 -}
 pub unsafe fn flurry_system_stack_drain_cache() -> usize {
     var drained: usize = 0usize;
-    let page_size = flurry_page_size();
+    let page_size = flurry_os_page_size();
     let total_len = DEFAULT_STACK_BYTES + page_size;
     while global_cache_try_pop() is stack_lo? do {
         let base_addr = builtin.math.wrapping_sub(stack_lo, page_size);
-        let _ = linux.munmap(base_addr, total_len);
+        os_munmap(base_addr, total_len);
         drained += 1usize;
     }
     drained
@@ -345,7 +454,7 @@ impl CertifiedSlabPool {
         return error RtErr.StackTooSmall while switch_frame_bytes == 0usize;
         let min_slot = min_certified_slot_bytes(switch_frame_bytes);
         return error RtErr.StackTooSmall while slot_bytes < min_slot or (slot_bytes % 16usize) != 0usize;
-        let ps = flurry_page_size();
+        let ps = flurry_os_page_size();
         let min_slab = slot_bytes + ps;
         let raw_slab = if slab_bytes < min_slab { min_slab } else { slab_bytes }
         let aligned_slab? = round_stack_size(
@@ -402,20 +511,14 @@ impl CertifiedSlabPool {
 
     fn grow_slab(*self) -> !RtErr void {
         let bytes = self.slab_bytes.*;
-        let map_flags = builtin.math.bit_or(linux.MAP_PRIVATE, linux.MAP_ANONYMOUS);
-        let rw_prot = builtin.math.bit_or(linux.PROT_READ, linux.PROT_WRITE);
-        let res = unsafe { linux.mmap(0usize, bytes, rw_prot, map_flags, -1i32, 0i64) }
-        return error RtErr.StackAllocationFailed while linux.is_syscall_err(res) or res == 0i64;
-        let base = res.as(usize);
+        let base = unsafe { os_mmap_rw(bytes) }!;
 
         let slot_sz = self.slot_bytes.*;
-        if slot_sz <= 4096usize and bytes >= 2_097_152usize {
-            let _ = unsafe { linux.madvise(base, bytes, linux.MADV_HUGEPAGE) }
-        } else if slot_sz > 4096usize {
-            let _ = unsafe { linux.madvise(base, bytes, linux.MADV_NOHUGEPAGE) }
+        unsafe {
+            os_madvise_slab(base, bytes, slot_sz);
         }
 
-        let ps = flurry_page_size();
+        let ps = flurry_os_page_size();
         let header_stride = if slot_sz >= ps { slot_sz } else { ps }
         unsafe {
             builtin
@@ -494,7 +597,9 @@ impl Drop for CertifiedSlabPool {
         while cur != 0usize {
             let hdr = unsafe { builtin.mem.raw_read(CertifiedSlabHeader, cur) }
             let next = hdr.prev_slab;
-            let _ = unsafe { linux.munmap(cur, hdr.slab_bytes) }
+            unsafe {
+                os_munmap(cur, hdr.slab_bytes);
+            }
             cur = next;
         }
     }

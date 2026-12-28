@@ -66,7 +66,9 @@ pub unsafe fn flurry_find_operation(ctx: *TaskContext, key: u64) -> !RtErr *Evid
     var cur = ctx.evidence_head.*;
     while cur is node? do {
         let binding = builtin.mem.raw_ptr(EvidenceBinding, node.addr());
-        return binding while binding.key.* == key;
+        -- Skip continuation boundary sentinel records (`owner == null && entry == 0`).
+        let is_boundary = binding.owner.*.is_none() and binding.entry.* == 0usize;
+        return binding while not is_boundary and binding.key.* == key;
         cur = binding.next.*;
     }
     error RtErr.MissingOperationEvidence
@@ -157,7 +159,10 @@ unsafe fn init_cont_frame_record(
     frame.origin_thread.* = flurry_current_thread_id();
     frame.inner.active_cont.* = NonNull<ContFrame>.from_addr(layout.frame_addr);
     frame.inner.task_id.* = parent_ctx.task_id.*;
-    frame.inner.evidence_head.* = parent_ctx.evidence_head.*;
+    -- Maintain the stable continuation evidence boundary record matching `rt_start.fl::inherit_context`.
+    frame.inherited.next.* = parent_ctx.evidence_head.*;
+    frame.inner.evidence_head.* = NonNull<EvidenceBinding>.from_addr(builtin.mem.ptr_addr(frame.inherited));
+    frame.inner.ancestor.* = parent_ctx.ancestor.*;
     if custom_pool is pool_vt? do {
         frame.receipt.* = receipt;
         frame.pool.* = pool_vt;

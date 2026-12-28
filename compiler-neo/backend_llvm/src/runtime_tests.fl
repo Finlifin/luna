@@ -353,3 +353,271 @@ fn compile_scope(program: Program, ir: *IirUnit) {
         );
     w.finish(result);
 }
+
+fn build_osdc_abi_layout_module(ctx: *llvm_kit.Context, m: *llvm_kit.Module) {
+    let t = runtime_abi.RuntimeTypes.new(ctx).unwrap();
+    let main = m.declare("main", t.i32, Slice<llvm_kit.Type>.empty()).unwrap();
+    let b = main.entry().builder();
+
+    let pool_slot = main.stack_slot(t.pool).unwrap();
+    let receipt_slot = main.stack_slot(t.receipt).unwrap();
+    let node_slot = main.stack_slot(t.node).unwrap();
+    let binding_slot = main.stack_slot(t.binding).unwrap();
+    let ancestor_slot = main.stack_slot(t.ancestor_link).unwrap();
+    let ctx_slot = main.stack_slot(t.ctx).unwrap();
+    let cont_slot = main.stack_slot(t.cont).unwrap();
+
+    var fail_code = main.zero(t.i32).unwrap();
+    let one64 = main.constant_of(t.i64, 1u64).unwrap();
+
+    -- 1. Verify exact struct sizes matching `flurry_rt/src/abi_types.fl`
+    let size_checks = [
+        (pool_slot, runtime_abi.STACK_POOL_VTABLE_BYTES, 1u64),
+        (receipt_slot, runtime_abi.RECEIPT_BYTES, 2u64),
+        (node_slot, runtime_abi.CLEANUP_NODE_BYTES, 3u64),
+        (binding_slot, runtime_abi.EVIDENCE_BINDING_BYTES, 4u64),
+        (ancestor_slot, runtime_abi.ANCESTOR_EV_LINK_BYTES, 5u64),
+        (ctx_slot, runtime_abi.EXEC_CTX_BYTES, 6u64),
+        (cont_slot, runtime_abi.CONT_FRAME_BYTES, 7u64),
+    ];
+    for i in 0usize..size_checks.len() {
+        let (slot, expected, code) = size_checks[i].*;
+        let base_int = b.cast(.ptrtoint, slot.address(), t.i64).unwrap();
+        let end_ptr = b.gep(slot, one64).unwrap().address();
+        let end_int = b.cast(.ptrtoint, end_ptr, t.i64).unwrap();
+        let size = b.arithmetic(.sub, end_int, base_int).unwrap();
+        let ok = b.compare(.eq, size, main.constant_of(t.i64, expected).unwrap()).unwrap();
+        fail_code = b.select(ok, fail_code, main.constant_of(t.i32, code).unwrap()).unwrap();
+    }
+
+    -- 2. Verify all 11 fields of `ExecCtx` (`TaskContext`, 80B)
+    let ctx_base = b.cast(.ptrtoint, ctx_slot.address(), t.i64).unwrap();
+    let exec = t.exec_ctx(b.ref, ctx_slot.address()).unwrap();
+    let ctx_fields = [
+        (exec.cleanup_head().unwrap(), runtime_abi.EXEC_CTX_OFF_CLEANUP_HEAD, 10u64),
+        (exec.active_cont().unwrap(), runtime_abi.EXEC_CTX_OFF_ACTIVE_CONT, 11u64),
+        (exec.pool().unwrap(), runtime_abi.EXEC_CTX_OFF_POOL, 12u64),
+        (exec.state_flags().unwrap(), runtime_abi.EXEC_CTX_OFF_STATE_FLAGS, 13u64),
+        (exec.generation().unwrap(), runtime_abi.EXEC_CTX_OFF_GENERATION, 14u64),
+        (exec.abort_payload().unwrap(), runtime_abi.EXEC_CTX_OFF_ABORT_PAYLOAD, 15u64),
+        (exec.task_id().unwrap(), runtime_abi.EXEC_CTX_OFF_TASK_ID, 16u64),
+        (exec.evidence_head().unwrap(), runtime_abi.EXEC_CTX_OFF_EVIDENCE_HEAD, 17u64),
+        (exec.ancestor().unwrap(), runtime_abi.EXEC_CTX_OFF_ANCESTOR, 18u64),
+        (exec.direct_exit().unwrap(), runtime_abi.EXEC_CTX_OFF_DIRECT_EXIT, 19u64),
+        (exec.caller_head().unwrap(), runtime_abi.EXEC_CTX_OFF_CALLER_HEAD, 20u64),
+    ];
+    for i in 0usize..ctx_fields.len() {
+        let (field, expected, code) = ctx_fields[i].*;
+        let field_int = b.cast(.ptrtoint, field.address(), t.i64).unwrap();
+        let off = b.arithmetic(.sub, field_int, ctx_base).unwrap();
+        let ok = b.compare(.eq, off, main.constant_of(t.i64, expected).unwrap()).unwrap();
+        fail_code = b.select(ok, fail_code, main.constant_of(t.i32, code).unwrap()).unwrap();
+    }
+
+    -- 3. Verify all 19 fields of `ContFrame` (296B <= FRAME_RESERVE 320B)
+    let cont_base = b.cast(.ptrtoint, cont_slot.address(), t.i64).unwrap();
+    let cf = t.cont_frame(b.ref, cont_slot.address()).unwrap();
+    let cont_fields = [
+        (cf.saved_sp().unwrap(), runtime_abi.CONT_FRAME_OFF_SAVED_SP, 30u64),
+        (cf.parent_sp().unwrap(), runtime_abi.CONT_FRAME_OFF_PARENT_SP, 31u64),
+        (cf.entry().unwrap(), runtime_abi.CONT_FRAME_OFF_ENTRY, 32u64),
+        (cf.env().unwrap(), runtime_abi.CONT_FRAME_OFF_ENV, 33u64),
+        (cf.output().unwrap(), runtime_abi.CONT_FRAME_OFF_OUTPUT, 34u64),
+        (cf.output_bytes().unwrap(), runtime_abi.CONT_FRAME_OFF_OUTPUT_BYTES, 35u64),
+        (cf.stack_base().unwrap(), runtime_abi.CONT_FRAME_OFF_STACK_BASE, 36u64),
+        (cf.stack_bytes().unwrap(), runtime_abi.CONT_FRAME_OFF_STACK_BYTES, 37u64),
+        (cf.pool().unwrap(), runtime_abi.CONT_FRAME_OFF_POOL, 38u64),
+        (cf.inner().unwrap(), runtime_abi.CONT_FRAME_OFF_INNER, 39u64),
+        (cf.state().unwrap(), runtime_abi.CONT_FRAME_OFF_STATE, 40u64),
+        (cf.args().unwrap(), runtime_abi.CONT_FRAME_OFF_ARGS, 41u64),
+        (cf.answer().unwrap(), runtime_abi.CONT_FRAME_OFF_ANSWER, 42u64),
+        (cf.answer_bytes().unwrap(), runtime_abi.CONT_FRAME_OFF_ANSWER_BYTES, 43u64),
+        (cf.operation().unwrap(), runtime_abi.CONT_FRAME_OFF_OPERATION, 44u64),
+        (cf.child().unwrap(), runtime_abi.CONT_FRAME_OFF_CHILD, 45u64),
+        (cf.receipt().unwrap(), runtime_abi.CONT_FRAME_OFF_RECEIPT, 46u64),
+        (cf.origin_thread().unwrap(), runtime_abi.CONT_FRAME_OFF_ORIGIN_THREAD, 47u64),
+        (cf.inherited().unwrap(), runtime_abi.CONT_FRAME_OFF_INHERITED, 48u64),
+    ];
+    for i in 0usize..cont_fields.len() {
+        let (field, expected, code) = cont_fields[i].*;
+        let field_int = b.cast(.ptrtoint, field.address(), t.i64).unwrap();
+        let off = b.arithmetic(.sub, field_int, cont_base).unwrap();
+        let ok = b.compare(.eq, off, main.constant_of(t.i64, expected).unwrap()).unwrap();
+        fail_code = b.select(ok, fail_code, main.constant_of(t.i32, code).unwrap()).unwrap();
+    }
+
+    b.ret(fail_code).unwrap();
+}
+
+test osdc_abi_layout_matches_flurry_rt_byte_for_byte {
+    let backend = LlvmBackend.open().unwrap();
+    let api = backend.api().unwrap();
+    let ctx = llvm_kit.Context.new(api.ref);
+    let m = ctx.module("osdc_abi_layout").unwrap();
+    build_osdc_abi_layout_module(ctx.ref, m.ref);
+    let cfg = config(2u8, .native_object);
+    let obj = session.compile(api.ref, m, cfg.ref).unwrap();
+    std.panic.assert_eq(run(obj.as_slice()), 0i32);
+    std.panic.assert(runtime_abi.CONT_FRAME_BYTES <= runtime_abi.FRAME_RESERVE_BYTES);
+}
+
+fn build_osdc_unified_abi_module(
+    ctx: *llvm_kit.Context,
+    m: *llvm_kit.Module,
+    target: luna_base.TargetSpec,
+) {
+    cont_rt.runtime(ctx, m, target).unwrap();
+    let t = runtime_abi.RuntimeTypes.new(ctx).unwrap();
+    let fn_tid =
+        cont_rt.declare(m, "flurry_current_thread_id", t.i64, Slice<llvm_kit.Type>.empty()).unwrap();
+    let fn_unwind =
+        cont_rt
+            .declare(m, "flurry_osdc_unwind", t.i64, [t.ptr, t.ptr].as_slice(), .cold = true)
+            .unwrap();
+    let fn_seed4 =
+        cont_rt
+            .declare(
+                m,
+                "flurry_ctx_seed_with_trampoline",
+                null,
+                [t.ptr, t.ptr, t.ptr, t.ptr].as_slice(),
+            )
+            .unwrap();
+
+    let g_trace = m.global_variable(fn_tid.zero(t.i64).unwrap()).unwrap();
+
+    -- Build one SysV C drop thunk and one x86-64 `coldcc` drop thunk: both MUST be
+    -- invoked cleanly by canonical 2-arg `flurry_osdc_unwind(ctx, stop) -> i64`.
+    let cold_cc = if target.arch == .x86_64 {
+        llvm_kit.CallingConvention.cold
+    } else {
+        llvm_kit.CallingConvention.c
+    }
+    let fn_thunk_c =
+        m.procedure("thunk_c", [t.ptr, t.i32, t.ptr].as_slice(), .convention = .c, .reuse = true).unwrap();
+    do {
+        let b = fn_thunk_c.entry().builder();
+        let frame_val = b.load(unsafe { b.indirect(fn_thunk_c.parameter(0u32).unwrap(), t.i64) }.unwrap()).unwrap();
+        let tr_slot = unsafe { b.indirect(fn_thunk_c.global_address(g_trace).unwrap(), t.i64) }.unwrap();
+        let cur = b.load(tr_slot).unwrap();
+        let next = b.arithmetic(.add, b.arithmetic(.mul, cur, fn_thunk_c.constant_of(t.i64, 10u64).unwrap()).unwrap(), frame_val).unwrap();
+        b.store(tr_slot, next).unwrap();
+        b.ret_void().unwrap();
+    };
+    let fn_thunk_cold =
+        m
+            .procedure("thunk_cold", [t.ptr, t.i32, t.ptr].as_slice(), .convention = cold_cc, .reuse = true)
+            .unwrap();
+    do {
+        let b = fn_thunk_cold.entry().builder();
+        let frame_val = b.load(unsafe { b.indirect(fn_thunk_cold.parameter(0u32).unwrap(), t.i64) }.unwrap()).unwrap();
+        let tr_slot = unsafe { b.indirect(fn_thunk_cold.global_address(g_trace).unwrap(), t.i64) }.unwrap();
+        let cur = b.load(tr_slot).unwrap();
+        let next = b.arithmetic(.add, b.arithmetic(.mul, cur, fn_thunk_cold.constant_of(t.i64, 10u64).unwrap()).unwrap(), frame_val).unwrap();
+        b.store(tr_slot, next).unwrap();
+        b.ret_void().unwrap();
+    };
+
+    let main = m.declare("main", t.i32, Slice<llvm_kit.Type>.empty()).unwrap();
+    let b = main.entry().builder();
+
+    -- 1. Thread ID consistency: two calls return identical non-zero kernel TID
+    let tid1 = b.call(fn_tid, Slice<llvm_kit.Value>.empty()).unwrap();
+    let tid2 = b.call(fn_tid, Slice<llvm_kit.Value>.empty()).unwrap();
+    let tid_ok =
+        b
+            .arithmetic(
+                .bit_and,
+                b.compare(.ne, tid1, main.zero(t.i64).unwrap()).unwrap(),
+                b.compare(.eq, tid1, tid2).unwrap(),
+            )
+            .unwrap();
+
+    -- 2. Canonical 2-arg `flurry_osdc_unwind(ctx, null) -> i64` across coldcc + C thunks
+    let exec_slot = main.stack_slot(t.ctx).unwrap();
+    b.store(exec_slot, main.zero(t.ctx).unwrap()).unwrap();
+    let val1 = main.stack_slot(t.i64).unwrap();
+    let val2 = main.stack_slot(t.i64).unwrap();
+    b.store(val1, main.constant_of(t.i64, 1u64).unwrap()).unwrap();
+    b.store(val2, main.constant_of(t.i64, 2u64).unwrap()).unwrap();
+
+    let n_bound = main.stack_slot(t.node).unwrap();
+    let n1 = main.stack_slot(t.node).unwrap();
+    let n2 = main.stack_slot(t.node).unwrap();
+    b.store(n_bound, main.zero(t.node).unwrap()).unwrap();
+    b.store(t.cleanup_node(b.ref, n_bound.address()).unwrap().kind().unwrap(), main.constant_of(t.i32, runtime_abi.CLEANUP_BOUNDARY).unwrap()).unwrap();
+
+    b.store(n1, main.zero(t.node).unwrap()).unwrap();
+    let cn1 = t.cleanup_node(b.ref, n1.address()).unwrap();
+    b.store(cn1.prev().unwrap(), n_bound.address()).unwrap();
+    b.store(cn1.thunk().unwrap(), main.function_address(fn_thunk_c).unwrap()).unwrap();
+    b.store(cn1.frame().unwrap(), val1.address()).unwrap();
+    b.store(cn1.live_mask().unwrap(), main.constant_of(t.i32, 1u64).unwrap()).unwrap();
+
+    b.store(n2, main.zero(t.node).unwrap()).unwrap();
+    let cn2 = t.cleanup_node(b.ref, n2.address()).unwrap();
+    b.store(cn2.prev().unwrap(), n1.address()).unwrap();
+    b.store(cn2.thunk().unwrap(), main.function_address(fn_thunk_cold).unwrap()).unwrap();
+    b.store(cn2.frame().unwrap(), val2.address()).unwrap();
+    b.store(cn2.live_mask().unwrap(), main.constant_of(t.i32, 1u64).unwrap()).unwrap();
+
+    b.store(t.exec_ctx(b.ref, exec_slot.address()).unwrap().cleanup_head().unwrap(), n2.address()).unwrap();
+    let unw_count = b.call(fn_unwind, [exec_slot.address(), main.zero(t.ptr).unwrap()].as_slice()).unwrap();
+    let head_after = b.load(t.exec_ctx(b.ref, exec_slot.address()).unwrap().cleanup_head().unwrap()).unwrap();
+    let trace_val = b.load(unsafe { b.indirect(main.global_address(g_trace).unwrap(), t.i64) }.unwrap()).unwrap();
+    let unw_ok =
+        b
+            .arithmetic(
+                .bit_and,
+                b.compare(.eq, unw_count, main.constant_of(t.i64, 2u64).unwrap()).unwrap(),
+                b
+                    .arithmetic(
+                        .bit_and,
+                        b.compare(.eq, head_after, n_bound.address()).unwrap(),
+                        b.compare(.eq, trace_val, main.constant_of(t.i64, 21u64).unwrap()).unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+
+    -- 3. Canonical 4-arg `flurry_ctx_seed_with_trampoline(sp, k, entry, trampoline)`
+    let frame_buf = main.stack_slot(ctx.array(t.i64, 22u64).unwrap()).unwrap();
+    let k_sent = b.cast(.inttoptr, main.constant_of(t.i64, 0x11223344u64).unwrap(), t.ptr).unwrap();
+    let e_sent = b.cast(.inttoptr, main.constant_of(t.i64, 0x55667788u64).unwrap(), t.ptr).unwrap();
+    let t_sent = b.cast(.inttoptr, main.constant_of(t.i64, 0x99AABBCCu64).unwrap(), t.ptr).unwrap();
+    b.call_void(fn_seed4, [frame_buf.address(), k_sent, e_sent, t_sent].as_slice()).unwrap();
+    let k_off = if target.arch == .x86_64 { 3u64 } else { 0u64 }
+    let e_off = if target.arch == .x86_64 { 4u64 } else { 1u64 }
+    let t_off = if target.arch == .x86_64 { 7u64 } else { 11u64 }
+    let got_k = b.load(b.gep(unsafe { b.indirect(frame_buf.address(), t.i64) }.unwrap(), main.constant_of(t.i64, k_off).unwrap()).unwrap()).unwrap();
+    let got_e = b.load(b.gep(unsafe { b.indirect(frame_buf.address(), t.i64) }.unwrap(), main.constant_of(t.i64, e_off).unwrap()).unwrap()).unwrap();
+    let got_t = b.load(b.gep(unsafe { b.indirect(frame_buf.address(), t.i64) }.unwrap(), main.constant_of(t.i64, t_off).unwrap()).unwrap()).unwrap();
+    let seed_ok =
+        b
+            .arithmetic(
+                .bit_and,
+                b.compare(.eq, got_k, main.constant_of(t.i64, 0x11223344u64).unwrap()).unwrap(),
+                b
+                    .arithmetic(
+                        .bit_and,
+                        b.compare(.eq, got_e, main.constant_of(t.i64, 0x55667788u64).unwrap()).unwrap(),
+                        b.compare(.eq, got_t, main.constant_of(t.i64, 0x99AABBCCu64).unwrap()).unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+
+    let all_ok = b.arithmetic(.bit_and, tid_ok, b.arithmetic(.bit_and, unw_ok, seed_ok).unwrap()).unwrap();
+    b.ret(b.select(all_ok, main.zero(t.i32).unwrap(), main.constant_of(t.i32, 1u64).unwrap()).unwrap()).unwrap();
+}
+
+test osdc_unified_unwind_seed_and_thread_id_abi {
+    let backend = LlvmBackend.open().unwrap();
+    let api = backend.api().unwrap();
+    let cfg = config(2u8, .native_object);
+    let ctx = llvm_kit.Context.new(api.ref);
+    let m = ctx.module("osdc_unified_abi").unwrap();
+    build_osdc_unified_abi_module(ctx.ref, m.ref, cfg.target);
+    let obj = session.compile(api.ref, m, cfg.ref).unwrap();
+    std.panic.assert_eq(run(obj.as_slice()), 0i32);
+}

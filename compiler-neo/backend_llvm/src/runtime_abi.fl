@@ -20,6 +20,49 @@ const CANCEL_MASK: u64 = 2u64;
 const KEEP_NON_CANCEL: u64 = u64.MAX - CANCEL_MASK;
 const ABORT_MASK: u64 = 4u64;
 
+-- Canonical 64-bit natural layout sizes and offsets mirroring `flurry_rt/src/abi_types.fl`
+-- byte-for-byte. Verified against compiled LLVM GEP offsets in `runtime_tests.fl`.
+const STACK_POOL_VTABLE_BYTES: u64 = 24u64;
+const RECEIPT_BYTES: u64 = 24u64;
+const CLEANUP_NODE_BYTES: u64 = 32u64;
+const EVIDENCE_BINDING_BYTES: u64 = 48u64;
+const ANCESTOR_EV_LINK_BYTES: u64 = 24u64;
+const EXEC_CTX_BYTES: u64 = 80u64;
+const CONT_FRAME_BYTES: u64 = 296u64;
+const FRAME_RESERVE_BYTES: u64 = 320u64;
+
+const EXEC_CTX_OFF_CLEANUP_HEAD: u64 = 0x00u64;
+const EXEC_CTX_OFF_ACTIVE_CONT: u64 = 0x08u64;
+const EXEC_CTX_OFF_POOL: u64 = 0x10u64;
+const EXEC_CTX_OFF_STATE_FLAGS: u64 = 0x18u64;
+const EXEC_CTX_OFF_GENERATION: u64 = 0x1Cu64;
+const EXEC_CTX_OFF_ABORT_PAYLOAD: u64 = 0x20u64;
+const EXEC_CTX_OFF_TASK_ID: u64 = 0x28u64;
+const EXEC_CTX_OFF_EVIDENCE_HEAD: u64 = 0x30u64;
+const EXEC_CTX_OFF_ANCESTOR: u64 = 0x38u64;
+const EXEC_CTX_OFF_DIRECT_EXIT: u64 = 0x40u64;
+const EXEC_CTX_OFF_CALLER_HEAD: u64 = 0x48u64;
+
+const CONT_FRAME_OFF_SAVED_SP: u64 = 0x00u64;
+const CONT_FRAME_OFF_PARENT_SP: u64 = 0x08u64;
+const CONT_FRAME_OFF_ENTRY: u64 = 0x10u64;
+const CONT_FRAME_OFF_ENV: u64 = 0x18u64;
+const CONT_FRAME_OFF_OUTPUT: u64 = 0x20u64;
+const CONT_FRAME_OFF_OUTPUT_BYTES: u64 = 0x28u64;
+const CONT_FRAME_OFF_STACK_BASE: u64 = 0x30u64;
+const CONT_FRAME_OFF_STACK_BYTES: u64 = 0x38u64;
+const CONT_FRAME_OFF_POOL: u64 = 0x40u64;
+const CONT_FRAME_OFF_INNER: u64 = 0x58u64;
+const CONT_FRAME_OFF_STATE: u64 = 0xA8u64;
+const CONT_FRAME_OFF_ARGS: u64 = 0xB0u64;
+const CONT_FRAME_OFF_ANSWER: u64 = 0xB8u64;
+const CONT_FRAME_OFF_ANSWER_BYTES: u64 = 0xC0u64;
+const CONT_FRAME_OFF_OPERATION: u64 = 0xC8u64;
+const CONT_FRAME_OFF_CHILD: u64 = 0xD0u64;
+const CONT_FRAME_OFF_RECEIPT: u64 = 0xD8u64;
+const CONT_FRAME_OFF_ORIGIN_THREAD: u64 = 0xF0u64;
+const CONT_FRAME_OFF_INHERITED: u64 = 0xF8u64;
+
 struct RuntimeTypes {
     i1: Ty,
     i8: Ty,
@@ -173,10 +216,10 @@ impl ExecCtx {
     fn abort_payload(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 5u32);
     fn task_id(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 6u32);
     fn evidence_head(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 7u32);
+    fn ancestor(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 8u32);
     -- Pending direct transfers are independent of cancellation and
     -- continuation aborts. Zeroed in a fresh root or suspended context.
     fn direct_exit(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 9u32);
-    fn ancestor(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 8u32);
     fn caller_head(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 10u32);
 }
 
