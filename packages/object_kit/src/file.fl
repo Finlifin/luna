@@ -52,10 +52,22 @@ impl AsCell for Section {
 }
 
 impl Section {
-    pub fn name(self) -> &self Name = self.name;
-    pub fn data(self) -> &self Slice<u8> = self.payload.data;
-    pub fn size(self) -> usize = self.size;
-    pub fn index(self) -> usize = self.index;
+    pub fn name(self) -> &self Name
+    where
+        outcomes read(self) =
+        self.name;
+    pub fn data(self) -> &self Slice<u8>
+    where
+        outcomes read(self) =
+        self.payload.data;
+    pub fn size(self) -> usize
+    where
+        outcomes read(self) =
+        self.size;
+    pub fn index(self) -> usize
+    where
+        outcomes read(self) =
+        self.index;
 }
 
 pub struct ObjectSymbol {
@@ -73,15 +85,33 @@ impl AsCell for ObjectSymbol {
 }
 
 impl ObjectSymbol {
-    pub fn name(self) -> &self Name = self.name;
-    pub fn value(self) -> u64 = self.value;
-    pub fn index(self) -> usize = self.index;
-    pub fn section_index(self) -> ?usize = self.section;
-    pub fn next_index(self) -> usize = self.next;
+    pub fn name(self) -> &self Name
+    where
+        outcomes read(self) =
+        self.name;
+    pub fn value(self) -> u64
+    where
+        outcomes read(self) =
+        self.value;
+    pub fn index(self) -> usize
+    where
+        outcomes read(self) =
+        self.index;
+    pub fn section_index(self) -> ?usize
+    where
+        outcomes read(self) =
+        self.section;
+    pub fn next_index(self) -> usize
+    where
+        outcomes read(self) =
+        self.next;
 }
 
 impl ObjectFile {
-    pub fn parse(input: Slice<u8>) -> &input !ObjectErr Self {
+    pub fn parse(input: Slice<u8>) -> &input !ObjectErr Self
+    where
+        outcomes read(input) and system(),
+    {
         let bytes = Bytes { data: input }
         let magic = bytes.read(0usize, 4usize)!;
         return read_elf(bytes) while magic == 0x464c457fu64;
@@ -91,10 +121,22 @@ impl ObjectFile {
         error ObjectErr.Unsupported
     }
 
-    pub fn format(self) -> Format = self.format;
-    pub fn architecture(self) -> Architecture = self.arch;
-    pub fn section_count(self) -> usize = self.sections.count;
-    pub fn symbol_slots(self) -> usize = self.symbols.count;
+    pub fn format(self) -> Format
+    where
+        outcomes read(self) =
+        self.format;
+    pub fn architecture(self) -> Architecture
+    where
+        outcomes read(self) =
+        self.arch;
+    pub fn section_count(self) -> usize
+    where
+        outcomes read(self) =
+        self.sections.count;
+    pub fn symbol_slots(self) -> usize
+    where
+        outcomes read(self) =
+        self.symbols.count;
 
     fn coff_name(self, row: Bytes) -> !ObjectErr Name {
         return row.name(0usize, .width = 8usize) while row.read(0usize, 1usize)! != 47u64;
@@ -109,7 +151,10 @@ impl ObjectFile {
         self.section_names.name(offset)
     }
 
-    pub fn section(self, index: usize) -> &self !ObjectErr Section {
+    pub fn section(self, index: usize) -> &self !ObjectErr Section
+    where
+        outcomes read(self) and system(),
+    {
         let row = self.sections.row(index)!;
         let (name, offset, size, zero) = self.format match {
             .elf64 =>
@@ -147,7 +192,10 @@ impl ObjectFile {
     }
 
     -- COFF symbol indexes include auxiliary slots. Use next_index to skip them.
-    pub fn symbol(self, index: usize) -> &self !ObjectErr ObjectSymbol {
+    pub fn symbol(self, index: usize) -> &self !ObjectErr ObjectSymbol
+    where
+        outcomes read(self) and system(),
+    {
         let row = self.symbols.row(index)!;
         let (name, value, section, aux) = self.format match {
             .elf64 => (self.symbol_names.name(row.size(0usize, 4usize)!)!, row.read(8usize, 8usize)!, row.size(6usize, 2usize)!, 0usize),
@@ -183,7 +231,10 @@ impl ObjectFile {
 }
 
 impl ObjectFile {
-    pub fn relocations(self, index: usize) -> &self !ObjectErr Relocations {
+    pub fn relocations(self, index: usize) -> &self !ObjectErr Relocations
+    where
+        outcomes read(self) and system(),
+    {
         let section = self.sections.row(index)!;
         let rows = self.format match {
             .elf64 => {
