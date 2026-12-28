@@ -30,8 +30,8 @@ use crate::mono::MonoKey;
 use crate::unit::{IirId, IirInstView, IirUnit};
 
 /// Default compiler codegen ABI version bumped on LLVM lowering ABI changes.
-/// Wide vector payloads use their full storage alignment in aggregates.
-pub const COMPILER_CODEGEN_ABI_VERSION: u32 = 27;
+/// Atomic stores dispatch on the requested ordering and trap on invalid tags.
+pub const COMPILER_CODEGEN_ABI_VERSION: u32 = 28;
 
 /// Optimization tier for CGU codegen & artifact selection.
 #[repr(u8)]

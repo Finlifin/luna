@@ -14261,7 +14261,8 @@ fn elaborate_call_expr(
     // 1.5. Target intrinsic or direct builtin op call:
     // `target.Scalar.bit_and'intrinsic(a, b)` or `.enum_variant_index'builtin(ptr)`.
     if let OwnedExprKind::TakeIntrinsic(intr_expr) = &file.expr(actual_callee).kind {
-        let canon_name = resolve_intrinsic_canonical_name(file, *intr_expr)
+        let canon_name = resolved_intrinsic_variant(elab.pt, file, *intr_expr)
+            .or_else(|| resolve_intrinsic_canonical_name(file, *intr_expr))
             .unwrap_or_else(|| format!("expr_{}", intr_expr.0));
         if !is_in_unsafe_or_exempt(elab) {
             if elab.undo.in_speculative_probe() {
@@ -31316,6 +31317,39 @@ fn try_eval_comptime_u64(
             }
         }
     }
+}
+
+/// Use the defining module and enum, not the spelling at an import site.
+/// Keep the syntax-only helper below for pre-elaboration scans and targets
+/// whose labels have no source declaration.
+fn resolved_intrinsic_variant(
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    expr_id: OwnedExprId,
+) -> Option<String> {
+    if expr_id.is_none() {
+        return None;
+    }
+    let (decl, variant) = match &file.expr(expr_id).kind {
+        OwnedExprKind::Projection(base, variant) => {
+            (resolve_expr_to_decl(pt, file, *base)?, variant.as_str())
+        }
+        OwnedExprKind::Path { segments, .. } if segments.len() >= 2 => {
+            let (variant, path) = segments.split_last()?;
+            (
+                crate::sigs::resolve_path_in_fcu(pt, file, path)?,
+                variant.name.as_str(),
+            )
+        }
+        _ => return None,
+    };
+    let meta = pt.fcu.decls.meta(decl)?;
+    if !matches!(meta.kind, DeclKind::Enum | DeclKind::SyntheticEnum) {
+        return None;
+    }
+    let module = pt.fcu.modules.module_path(meta.module, &pt.fcu.pool);
+    let name = pt.fcu.pool.sym_str(meta.name);
+    Some(format!("{module}.{name}.{variant}"))
 }
 
 pub(crate) fn resolve_intrinsic_canonical_name(

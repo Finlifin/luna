@@ -1632,8 +1632,8 @@ pub fn main() -> i32 {
     let d = ATOMIC_CELL.fetch_add(1u64, AtomicOrdering.seq_cst).as(i32);
     let e = ATOMIC_WRAP.cnt.fetch_add(1u64, AtomicOrdering.seq_cst).as(i32);
     let u = unsafe {
-        builtin.atomics.atomic_store(USER_CELL.raw.ref, 4u64, 5u8);
-        builtin.atomics.atomic_load(USER_CELL.raw.ref, 5u8).as(i32)
+        builtin.atomics.atomic_store(USER_CELL.raw.ref, 4u64, 4u8);
+        builtin.atomics.atomic_load(USER_CELL.raw.ref, 4u8).as(i32)
     };
     let f = VOL_REG.bits.as(i32);
     -- 42 + 3 + 6 + 7 + 9 + 4 + 11 = 82
@@ -1689,4 +1689,191 @@ pub fn main() -> i32 {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn atomic_store_dispatches_legal_orders_and_widens_bool() {
+    let src = r#"
+use std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};
+
+static CELL: AtomicU64 = static_atomic_u64(7u64);
+
+^attrs.abi(.c)
+pub fn release_cell(x: u64) {
+    CELL.store(x, AtomicOrdering.release);
+}
+
+^attrs.abi(.c)
+pub fn strong_cell(x: u64) {
+    CELL.store(x, AtomicOrdering.seq_cst);
+}
+
+^attrs.abi(.c)
+pub fn relaxed_cell(x: u64) {
+    CELL.store(x, AtomicOrdering.relaxed);
+}
+
+^attrs.abi(.c)
+pub fn dynamic_cell(p: *u64, x: u64, order: u8) {
+    unsafe { builtin.atomics.atomic_store(p, x, order); }
+}
+
+pub fn main() -> i32 {
+    relaxed_cell(8u64);
+    let r = CELL.load(AtomicOrdering.relaxed);
+    release_cell(10u64);
+    let a = CELL.load(AtomicOrdering.acquire);
+    strong_cell(12u64);
+    let s = CELL.load(AtomicOrdering.seq_cst);
+    var b = false;
+    unsafe { builtin.atomics.atomic_store(b.ref, true, 2u8); }
+    var d = 77u64;
+    dynamic_cell(d.ref, 4u64, 2u8);
+    if b and r == 8u64 and a == 10u64 and s == 12u64 and d == 4u64 { 0i32 } else { 1i32 }
+}
+"#;
+    let ir = emit_llvm_ir("atomic_store_order", src, OptimizationLevel::O0);
+    for (storage, align) in [("i64", std::mem::align_of::<u64>()), ("i8", 1)] {
+        for ordering in ["monotonic", "release", "seq_cst"] {
+            assert!(
+                ir.lines()
+                    .any(|line| line.contains(&format!("store atomic {storage} "))
+                        && line.contains(&format!(" {ordering}, align {align}"))),
+                "missing {ordering} store for {storage}"
+            );
+        }
+    }
+    assert!(!ir.contains("store atomic i1 "));
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("atomic_store_order", src, opt);
+        assert_eq!(out.status.code(), Some(0), "{opt:?}: {:?}", out.status);
+    }
+}
+
+#[test]
+fn atomic_store_rejects_illegal_runtime_orders() {
+    for tag in [1u8, 3, 5, 255] {
+        let src = format!(
+            r#"
+pub fn main() -> i32 {{
+    var cell = 0u64;
+    unsafe {{ builtin.atomics.atomic_store(cell.ref, 7u64, {tag}u8); }}
+    0i32
+}}
+"#
+        );
+        let out = build_and_run("bad_raw_store", &src, OptimizationLevel::O2);
+        assert_store_trap(&out, &src);
+    }
+    for order in ["consume", "acquire", "acq_rel"] {
+        let src = format!(
+            r#"
+use std.sync.atomics.{{AtomicU64, AtomicOrdering, static_atomic_u64}};
+static CELL: AtomicU64 = static_atomic_u64(0u64);
+pub fn main() -> i32 {{
+    CELL.store(7u64, AtomicOrdering.{order});
+    0i32
+}}
+"#
+        );
+        let out = build_and_run("bad_checked_store", &src, OptimizationLevel::O2);
+        assert_store_trap(&out, &src);
+    }
+}
+
+fn assert_store_trap(out: &Output, src: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert!(
+            matches!(out.status.signal(), Some(4 | 5 | 6)),
+            "expected an atomic order trap, got {:?} for {src}",
+            out.status
+        );
+    }
+    #[cfg(not(unix))]
+    assert!(
+        !out.status.success(),
+        "expected an atomic order trap for {src}"
+    );
+}
+
+#[test]
+fn atomic_store_resolves_public_intrinsic_and_rejects_other_enums() {
+    let good = r#"
+pub fn main() -> i32 {
+    var cell = 0u64;
+    unsafe { builtin.atomics.target.Atomic.store'intrinsic(cell.ref, 19u64, 2u8); }
+    cell.as(i32)
+}
+"#;
+    let out = build_and_run("qualified_atomic_store", good, OptimizationLevel::O2);
+    assert_eq!(out.status.code(), Some(19));
+
+    let fake = r#"
+pub mod unrelated {
+    ^attrs.compilation.intrinsic_enum
+    pub enum Atomic { store, }
+}
+
+pub fn main() -> i32 {
+    var cell = 0u64;
+    unsafe { unrelated.Atomic.store'intrinsic(cell.ref, 19u64, 2u8); }
+    cell.as(i32)
+}
+"#;
+    assert_rejected_store(fake, "unsupported runtime intrinsic");
+}
+
+#[test]
+fn atomic_store_rejects_malformed_intrinsic_shapes() {
+    for (args, expected) in [
+        ("cell.ref, 1u64", "three operands"),
+        ("cell.ref, 1u32, 2u8", "(*T, T, u8)"),
+        ("cell.ref, 1u64, 2i8", "(*T, T, u8)"),
+        ("1u64, 1u64, 2u8", "(*T, T, u8)"),
+        ("pair.ref, pair, 2u8", "scalar memory representation"),
+    ] {
+        let src = format!(
+            r#"
+pub fn main() -> i32 {{
+    var cell = 0u64;
+    var pair = (4u64, 5u64);
+    unsafe {{ builtin.atomics.target.Atomic.store'intrinsic({args}); }}
+    0i32
+}}
+"#
+        );
+        assert_rejected_store(&src, expected);
+    }
+    let bad_result = r#"
+pub fn main() -> i32 {
+    var cell = 0u64;
+    unsafe { builtin.atomics.target.Atomic.store'intrinsic(cell.ref, 1u64, 2u8).as(i32) }
+}
+"#;
+    assert_rejected_store(bad_result, "cannot return a value");
+}
+
+fn assert_rejected_store(src: &str, expected: &str) {
+    let case = TempCase::new("malformed_atomic_store");
+    let entry = case.write("main.fl", src);
+    let err = emit_artifact_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+        SingleModuleArtifact::LlvmIr,
+    )
+    .expect_err("invalid atomic store reached LLVM");
+    assert!(
+        err.contains(expected),
+        "{src}\nexpected {expected}, got {err}"
+    );
 }

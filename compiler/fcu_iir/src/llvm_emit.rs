@@ -690,7 +690,7 @@ pub trait LlvmBuilderSink {
         self.build_load(ty, ptr, name)
     }
 
-    /// Atomic store with LLVM `LLVMAtomicOrdering` code (4 = Acquire, 5 = Release, 7 = SeqCst).
+    /// Atomic store with LLVM `LLVMAtomicOrdering` code (2 = Monotonic, 5 = Release, 7 = SeqCst).
     fn build_atomic_store(&mut self, val: LlvmValId, ptr: LlvmValId, _ordering: u32, _align: u32) {
         self.build_store(val, ptr);
     }
@@ -7853,6 +7853,84 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         self.store_place_value(place, updated);
     }
 
+    // LLVM requires immediate orderings. Split the control flow here so that
+    // subsequent phi nodes use the continuation as their incoming block.
+    fn emit_atomic_store(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        inputs: &[IirId],
+        vals: &[LlvmValId],
+    ) -> Result<(), EmitError> {
+        let ([ptr_id, value_id, order_id], &[ptr, value, order]) = (inputs, vals) else {
+            return Err(EmitError::MalformedUnit(
+                "Atomic.store requires three operands".into(),
+            ));
+        };
+        let term = |id: &IirId| unwrap_value_term(self.fcu, ctx.unit.tys[id.index()].core);
+        let ty = term(value_id);
+        if !matches!(self.fcu.pool.view(term(ptr_id)), TermData::Pointer(inner) if inner == ty)
+            || term(order_id) != TermId::U8
+        {
+            return Err(EmitError::MalformedUnit(
+                "Atomic.store requires (*T, T, u8) operands".into(),
+            ));
+        }
+        let storage = lower_term_to_physical_type(self.fcu, ty);
+        if !matches!(
+            storage,
+            PhysicalLlvmType::Int(1 | 8 | 16 | 32 | 64 | 128)
+                | PhysicalLlvmType::Ptr
+                | PhysicalLlvmType::FnPtr
+                | PhysicalLlvmType::Float16
+                | PhysicalLlvmType::BFloat16
+                | PhysicalLlvmType::Float32
+                | PhysicalLlvmType::Float64
+        ) {
+            return Err(EmitError::MalformedUnit(
+                "Atomic.store requires a scalar memory representation".into(),
+            ));
+        }
+        let byte = self.sink.define_type(LlvmTypeDesc::Int(8));
+        // An i1 value occupies an entire byte in atomic memory.
+        let value = if storage == PhysicalLlvmType::Int(1) {
+            self.sink.build_conv_signedness(
+                UnaryConvOp::PrimitiveConvert,
+                value,
+                true,
+                byte,
+                true,
+                "atomic_byte",
+            )
+        } else {
+            value
+        };
+        let (_, align) = physical_type_size_align_for_target(&storage, fcu_target_data(self.fcu));
+        let invalid = self.sink.append_block(ctx.func, "store_order_invalid");
+        let done = self.sink.append_block(ctx.func, "store_done");
+        // builtin.atomics tag -> LLVMAtomicOrdering. Inputs are evaluated
+        // once before the switch. Invalid tags trap before touching memory.
+        const ORDERS: [(u64, u32); 3] = [(0, 2), (2, 5), (4, 7)];
+        let cases = ORDERS.map(|(tag, _)| {
+            (
+                self.sink.const_int(byte, tag, false),
+                self.sink.append_block(ctx.func, "store_order"),
+            )
+        });
+        self.sink.build_switch(order, invalid, &cases);
+        self.sink.position_at_end(invalid);
+        self.sink.build_trap();
+        self.sink.build_unreachable();
+        for ((_, block), (_, ordering)) in cases.into_iter().zip(ORDERS) {
+            self.sink.position_at_end(block);
+            self.sink
+                .build_atomic_store(value, ptr, ordering, align as u32);
+            self.sink.build_br(done);
+        }
+        self.sink.position_at_end(done);
+        ctx.current_bb = done;
+        Ok(())
+    }
+
     fn trap_bad_selection(&mut self, ctx: &mut FnEmitCtx<'_>, bad: LlvmValId) {
         let trap_label = self.fresh_label("bit_range_trap");
         let ok_label = self.fresh_label("bit_range_ok");
@@ -9807,6 +9885,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 for &inp in &inputs {
                     vals.push(self.emit_inst(ctx, inp)?);
                     arg_unsigned.push(is_unsigned_term(self.fcu, ctx.unit.tys[inp.index()].core));
+                }
+                if family == DeclId(0x494E_5452)
+                    && canon_name == "builtin.atomics.target.Atomic.store"
+                {
+                    if unwrap_value_term(self.fcu, inst_ty_term) != TermId::VOID {
+                        return Err(EmitError::MalformedUnit(
+                            "Atomic.store cannot return a value".into(),
+                        ));
+                    }
+                    self.emit_atomic_store(ctx, &inputs, &vals)?;
+                    return Ok(self.sink.const_null(inst_ty));
                 }
                 let op_id = binding.map_or(0, |b| b.operation_id);
                 let payload_ty = match self
