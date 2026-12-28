@@ -557,14 +557,8 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let base = fc.pool.callback_base(actual.core);
             return e while base == target.core;
 
-            -- A runtime function may forget its purity guarantee. Keep
-            -- the exact ABI, argument modes, result and runtime origins.
-            -- In particular no staging or safety qualifier can disappear.
-            if
-                fc.pool.tag_of(base) == RawTermTag.pure_function
-                    and fc.pool.tag_of(target.core) == RawTermTag.function
-                    and fc.pool.data_of(base) == target.core.raw_u32()
-            {
+            -- Keep the conversion boundary explicit for IIR and its verifier.
+            if fc.pool.forgets_purity(base, target.core) {
                 return self.unit.*.body.block(Slice<ExprId>.empty(), e, target, .span = n.span)! {
                     _ => return error ElabErr.InvalidExpression,
                 }

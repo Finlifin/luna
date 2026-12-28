@@ -1210,3 +1210,32 @@ test async_work_inherits_only_at_the_authenticated_task_parameter {
     ir.rewrite(call, RawIirOp.call_direct, shared);
     must_reject(ir.ref, pool.ref, .UnverifiedEffect);
 }
+
+test block_result_may_forget_only_the_outer_runtime_purity_guarantee {
+    var pool = SemanticPool.new();
+    let words = [TermId.ty_bool.raw_u32(), 0u32];
+    let other_words = [TermId.ty_u32.raw_u32(), 0u32];
+    let plain = pool.intern(RawTermTag.function, 0u32, words.as_slice());
+    let other = pool.intern(RawTermTag.function, 0u32, other_words.as_slice());
+    let qualified = pool.alloc_term(RawTermTag.pure_function, plain.raw_u32());
+    let unsafe_fn = pool.alloc_term(RawTermTag.unsafe_function, plain.raw_u32());
+    for (source, target) in [
+        (qualified, plain),
+        (plain, qualified),
+        (qualified, other),
+        (unsafe_fn, plain),
+    ] {
+        let result = TypeId.from_term(pool.ref, target).unwrap();
+        let input = TypeId.from_term(pool.ref, source).unwrap();
+        var ir = empty(result);
+        ir.locals.push(TypeRef.pure_core(source));
+        let tail = ir.append(RawIirOp.local, 0u64, input, RuntimeEnvId.empty, origin());
+        let data = ir.encode([tail].as_slice(), [1u32, 0u32].as_slice());
+        ir.root = ir.append(RawIirOp.block, data, result, RuntimeEnvId.empty, origin());
+        if source == qualified and target == plain {
+            verify_iir_unit(ir.ref, pool.ref).unwrap();
+        } else {
+            must_reject(ir.ref, pool.ref, .MalformedTypeRef);
+        }
+    }
+}

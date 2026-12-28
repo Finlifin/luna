@@ -1,0 +1,14 @@
+pure fn choose(x: u16, y: u16) -> bool = x == y;
+
+fn evaluate(f: fn(u16, u16) -> bool) -> bool = f(5u16, 5u16);
+
+fn relax(f: pure fn(u16, u16) -> bool) -> fn(u16, u16) -> bool {
+    f
+}
+
+test pure_to_runtime_callback {
+    std.panic.assert(evaluate(choose));
+    let f = relax(choose);
+    std.panic.assert(not f(3u16, 4u16));
+    std.panic.assert(evaluate(f));
+}

@@ -330,6 +330,15 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         current
     }
 
+    -- Only the outer purity guarantee may be forgotten. The underlying
+    -- function identity includes its ABI, parameter modes and result.
+    -- Callers must also preserve the runtime environment.
+    pub fn forgets_purity(*self, source: TermId, target: TermId) -> bool {
+        self.tag_of(source) == RawTermTag.pure_function
+            and self.tag_of(target) == RawTermTag.function
+            and self.data_of(source) == target.raw_u32()
+    }
+
     pub fn callback_guarantee(*self, t: TermId, required: CallbackPredicate) -> bool {
         var current = t;
         while self.callback_predicate(current) is guarantee? do {

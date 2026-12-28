@@ -604,8 +604,13 @@ where
                 return error IirVerifyErr.MalformedInstruction while aux_len_u == 0usize
                     or extra[aux_base].* > 1u32
                     or n_in_u < extra[aux_base].*.as(usize);
-                return error IirVerifyErr.MalformedTypeRef while extra[aux_base].* == 1u32
-                    and not fits(operand(unit, aux_base - 1usize), out);
+                if extra[aux_base].* == 1u32 {
+                    let tail = operand(unit, aux_base - 1usize);
+                    -- Elaboration represents purity weakening with a typed
+                    -- block. The tail keeps its own type at all other uses.
+                    return error IirVerifyErr.MalformedTypeRef while not fits(tail, out)
+                        and not (tail.env == out.env and pool.forgets_purity(tail.core, out.core));
+                }
                 if ty == TermId.ty_noreturn and extra[aux_base].* == 0u32 {
                     var divergent = false;
                     for j in in_base..aux_base {
