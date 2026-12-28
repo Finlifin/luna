@@ -2,7 +2,7 @@
 """Memory-capped, concurrency-bounded wrapper for running ./target/release/luna.
 
 Usage:
-    python3 -B development/luna_safe.py [--max-rss-mib 6144] [--min-avail-mib 6144] \
+    python3 -B development/luna_safe.py [--max-rss-mib 9216] [--min-avail-mib 6144] \
         [--kill-avail-mib 4096] [--timeout 600] [--max-jobs 2] [--luna-bin PATH] \
         [--] <luna-subcommand> [luna-args...]
 
@@ -12,7 +12,7 @@ Guarantees:
 3. Caps `-j` / `--jobs` to `--max-jobs` (default 2) and injects `-j 1` for
    `check`/`build`/`test`/`run` when no `-j` flag is provided.
 4. Runs a 0.25s live watchdog that terminates the entire process group with SIGKILL
-   if process-tree VmRSS exceeds `--max-rss-mib` (default 6144 MiB), if host
+   if process-tree VmRSS exceeds `--max-rss-mib` (default 9216 MiB), if host
    `MemAvailable` drops below `--kill-avail-mib` (default 4096 MiB), or if `--timeout`
    (default 600s) elapses.
 """
@@ -161,7 +161,7 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument(
         "--max-rss-mib",
         type=int,
-        default=int(os.environ.get("LUNA_SAFE_MAX_RSS_MIB", "6144")),
+        default=int(os.environ.get("LUNA_SAFE_MAX_RSS_MIB", "9216")),
     )
     parser.add_argument(
         "--min-avail-mib",
