@@ -1060,6 +1060,40 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn inherited_type_equations_use_self_only_without_an_override() {
+    build_and_run_ok(
+        "inherited_assoc_self",
+        r#"
+trait Decode { assoc Decoder: Type = Self; }
+trait Inspect { fn limit() -> usize; }
+
+struct Plain {}
+struct Custom {}
+struct Override {}
+
+impl Decode for Plain {}
+impl Decode for Custom { assoc Decoder: Type = Override; }
+impl Inspect for Plain { fn limit() -> usize { 3usize } }
+impl Inspect for Override { fn limit() -> usize { 7usize } }
+
+fn read_limit() -> usize where D :- Inspect {
+    D.as(Inspect).limit()
+}
+fn observe() -> usize
+where T :- Decode, requires T.as(Decode).Decoder :- Inspect
+{
+    read_limit<T.as(Decode).Decoder>()
+}
+pub fn main() -> i32 {
+    return 1i32 while observe<Plain>() != 3usize;
+    return 2i32 while observe<Custom>() != 7usize;
+    0i32
+}
+"#,
+    );
+}
+
+#[test]
 fn derived_type_equations_reject_misbound_arguments() {
     for (tag, call, expected) in [
         (

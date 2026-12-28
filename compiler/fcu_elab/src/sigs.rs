@@ -8492,9 +8492,9 @@ fn format_ownership_error(
 }
 
 /// An associated equation belongs to the selected implementation, not to
-/// the shared strategy template. Rebase its construction frame exactly once.
+/// the shared trait or strategy template. Rebase its construction frame exactly once.
 /// The resulting equation may still contain the implementation's binders.
-fn instantiate_derived_member(
+fn instantiate_type_member(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
     implementation: DeclId,
@@ -9371,7 +9371,7 @@ pub fn elaborate_impl_header(
             for (cand, kind) in templates {
                 match kind {
                     DeclKind::AssocType => {
-                        assoc_recipes.push(instantiate_derived_member(
+                        assoc_recipes.push(instantiate_type_member(
                             exec, pt, decl, trait_decl, cand, &inst_args,
                         )?);
                     }
@@ -9454,7 +9454,11 @@ pub fn elaborate_impl_header(
                     OwnedItemKind::Associated(a) => a.default.is_none(),
                     _ => false,
                 };
-                if !is_required {
+                let default_type = !is_negative
+                    && tm_meta.kind == DeclKind::AssocType
+                    && matches!(&tm_item.kind, OwnedItemKind::Associated(a)
+                        if a.default.is_some() && a.params.is_empty() && a.clause_params.is_empty());
+                if !is_required && !default_type {
                     continue;
                 }
                 let implemented = methods.iter().chain(assoc_recipes.iter()).any(|&m| {
@@ -9463,7 +9467,19 @@ pub fn elaborate_impl_header(
                         .meta(m)
                         .is_some_and(|mm| mm.name == tm_meta.name)
                 });
-                if !implemented {
+                if !implemented && default_type {
+                    // Only a completed implementation decides whether the
+                    // default is selected. Leave generic trait references
+                    // as projections until that selection has happened.
+                    let mut construction = SmallVec::<[TermId; 8]>::new();
+                    construction.push(subject);
+                    construction.extend_from_slice(&derive_trait_args);
+                    let recipe =
+                        instantiate_type_member(exec, pt, decl, trait_decl, tm, &construction)?;
+                    if recipe != tm {
+                        assoc_recipes.push(recipe);
+                    }
+                } else if !implemented {
                     let mname = pt.fcu.pool.sym_str(tm_meta.name).to_string();
                     return Err(sig_error(
                         pt.fcu,
@@ -9634,24 +9650,32 @@ pub fn elaborate_trait_assoc(
     };
     let parent_impl = item.parent_decl.unwrap_or(DeclId(0));
     let mut scope = TypeEvalScope::new();
-    if pt
-        .fcu
-        .decls
-        .meta(parent_impl)
-        .is_some_and(|m| m.kind == DeclKind::CodeGenerator)
+    let parent_kind = pt.fcu.decls.meta(parent_impl).map(|m| m.kind);
+    if matches!(parent_kind, Some(DeclKind::CodeGenerator | DeclKind::Trait))
         && pt
             .fcu
             .decls
             .meta(decl)
             .is_some_and(|m| m.kind == DeclKind::AssocType)
+        && matches!(&item.kind, OwnedItemKind::Associated(a) if a.default.is_some())
         && pt.ensure_decl_sig(decl, exec)?.sig == TermId::TYPE
     {
-        // Match the strategy header's [Self, clauses..., ordinary...] frame.
-        // Ordinary parameters are compile-time values, even if their
-        // declared domain happens to carry a different sort.
-        let sig = pt.ensure_decl_sig(parent_impl, exec)?;
-        let types = fcu_tyres::decode_param_decls(&pt.fcu.pool, sig.type_params);
-        let ordinary = fcu_tyres::decode_param_decls(&pt.fcu.pool, sig.normal_params);
+        // Trait headers have an implicit Self separate from clause parameters.
+        // A strategy already includes Self in its type parameter array.
+        // Publish both kinds of equation in the same construction frame:
+        // [Self, clauses..., ordinary inputs...].
+        let (types, ordinary) = if parent_kind == Some(DeclKind::Trait) {
+            let header = *pt.ensure_trait_header(parent_impl, exec)?;
+            let mut types = fcu_tyres::decode_param_decls(&pt.fcu.pool, header.type_params);
+            types.insert(0, ParamDecl::ty());
+            (types, SmallVec::new())
+        } else {
+            let sig = *pt.ensure_decl_sig(parent_impl, exec)?;
+            (
+                fcu_tyres::decode_param_decls(&pt.fcu.pool, sig.type_params),
+                fcu_tyres::decode_param_decls(&pt.fcu.pool, sig.normal_params),
+            )
+        };
         for (idx, param) in types.iter().chain(ordinary.iter()).enumerate() {
             let sort = if idx < types.len() {
                 param.sort
