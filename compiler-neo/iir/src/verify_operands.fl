@@ -99,11 +99,34 @@ fn check_binary(
     return error IirVerifyErr.MalformedTypeRef while not valid;
 }
 
--- Payloads have already discharged callback and reachability proofs.
--- Project just those outer qualifiers, as Lower.resolve_type does, and
--- keep the concrete callable, capture image and runtime origins intact.
+-- Match InstanceTypes.rewrite on carrier edges only. Nested optionals,
+-- loads and qualified results transport the same checked callback. Do
+-- not descend into nominal arguments, signatures or effect labels.
+fn payload_core(pool: *SemanticPool, input: TermId, depth: usize) -> !IirVerifyErr TermId {
+    return error IirVerifyErr.MalformedTypeRef while depth >= 128usize or not pool.contains(input);
+    let core = lower_rows.value_core(pool, input)!;
+    let tag = pool.tag_of(core);
+    if tag matches .pointer or .optional {
+        let child = TermId.from_raw(pool.data_of(core)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let next = payload_core(pool, child, depth + 1usize)!;
+        return core while next == child;
+        return pool.alloc_term(tag, next.raw_u32());
+    }
+    return core while not (tag matches .error_qualified or .effect_qualified);
+    let child = lower_rows.item(pool, core, 0usize)!;
+    let next = payload_core(pool, child, depth + 1usize)!;
+    return core while next == child;
+    let len = pool.extra_slice(core).len_usize();
+    var words = Vec<u32>.with_capacity(len);
+    words.push(next.raw_u32());
+    for i in 1usize..len {
+        words.push(pool.extra_word(core, i).unwrap());
+    }
+    pool.intern(tag, pool.data_of(core), words.as_slice())
+}
+
 fn payload_type(pool: *SemanticPool, ty: TypeRef) -> !IirVerifyErr TypeRef {
-    let core = lower_rows.value_core(pool, ty.core)!;
+    let core = payload_core(pool, ty.core, 0usize)!;
     return ty while core == ty.core;
     pool.try_instantiate(TypeRef.with_env(core, ty.env), Slice<TypeRef>.empty())! {
         _ => return error IirVerifyErr.MalformedTypeRef,

@@ -1,0 +1,31 @@
+use std.prelude.*;
+
+typealias Reader<M> = refines { nonescaping_args(itself) } (fn(*M) -> u32);
+
+enum Selection where M {
+    pair(Reader<M>, ?Reader<M>),
+    none,
+}
+
+fn observe(x: *u32) -> u32 where outcomes read(x) = x.*;
+
+fn select_pair(first: Reader<M>, second: ?Reader<M>) -> Selection<M> where M {
+    Selection<M>.pair(first, second)
+}
+
+fn score(state: *u32, chosen: Selection<u32>) -> u32 {
+    chosen match {
+        .pair(first, second) => {
+            let value = first(state);
+            if second is next? do { return value + next(state); }
+            value
+        },
+        .none => 0u32,
+    }
+}
+
+test optional_callback_fields_preserve_their_function_type {
+    var state = 6u32;
+    std.panic.assert_eq(score(state.ref, select_pair<u32>(observe, null)), 6u32);
+    std.panic.assert_eq(score(state.ref, select_pair<u32>(observe, observe)), 12u32);
+}

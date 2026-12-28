@@ -1169,6 +1169,57 @@ test nominal_callback_payloads_keep_the_signature_after_proof_erasure {
         );
 }
 
+test optional_callback_fields_check_the_nested_callable_after_proof_erasure {
+    var pool = SemanticPool.new();
+    var strings = luna_base.StringPool.new();
+    var meta = pipeline.CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<pipeline.CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: luna_base.Digest256.ZERO,
+    }
+    let sig = pool.intern(.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice());
+    let marker = pool.alloc_term(.val_int, luna_pool.CallbackPredicate.nonescaping_args.selector());
+    let words = [sig.raw_u32(), marker.raw_u32()];
+    let guard = pool.intern(.refinement, 0u32, words.as_slice());
+    meta.fields.push(pool.alloc_term(.optional, guard.raw_u32()));
+    meta
+        .declarations
+        .push(
+            pipeline.CodegenDecl {
+                name: luna_base.SymId.empty,
+                kind: .structure,
+                fields: ExtraSlice.new(0u32, 1u32).unwrap(),
+                value: null,
+                signature: null,
+            }
+        );
+    let raw = pool.alloc_term(.nominal_nullary, 0u32);
+    let product = TypeId.from_term(pool.ref, raw).unwrap();
+    let other = pool.intern(.function, 0u32, [TermId.ty_u64.raw_u32(), 0u32].as_slice());
+    for fn_ty in [sig, other] {
+        let opt = pool.alloc_term(.optional, fn_ty.raw_u32());
+        var ir = empty(product);
+        let value =
+            ir
+                .append(
+                    .optional_absent,
+                    0u64,
+                    TypeId.from_term(pool.ref, opt).unwrap(),
+                    RuntimeEnvId.empty,
+                    origin(),
+                );
+        let data = ir.encode([value].as_slice(), [0u32].as_slice());
+        ir.root = ir.append(.record, data, product, RuntimeEnvId.empty, origin());
+        let check = verify_iir_unit(ir.ref, pool.ref, .info = meta.ref);
+        if fn_ty == sig {
+            check.unwrap();
+        } else {
+            std.panic.assert(check matches error IirVerifyErr.MalformedTypeRef);
+        }
+    }
+}
+
 test async_work_inherits_only_at_the_authenticated_task_parameter {
     var pool = SemanticPool.new();
     let env = RuntimeEnvId.empty;
