@@ -34,6 +34,7 @@ Modes:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
@@ -91,7 +92,7 @@ DEFAULT_MAX_JOBS = 2
 DEFAULT_MIN_RAM_MIB = 6144
 DEFAULT_MAX_RSS_MIB = 6144
 DEFAULT_KILL_AVAIL_MIB = 4096
-WATCHDOG_POLL_S = 0.25
+WATCHDOG_POLL_S = 0.05
 FLPATCH_MAGIC = b"LFLP"
 
 
@@ -208,15 +209,27 @@ def sha256_file(path: Path) -> str:
 
 
 def parse_checksum(stdout: str, expected_name: str | None = None) -> tuple[str, int, str]:
-    match = CHECKSUM_RE.search(stdout)
-    if not match:
-        raise ValueError(f"missing canonical checksum line in stdout: {stdout!r}")
+    matches = list(CHECKSUM_RE.finditer(stdout))
+    if len(matches) != 1:
+        raise ValueError(f"expected one canonical checksum line in stdout: {stdout!r}")
+    match = matches[0]
     name = match.group("name")
     iters = int(match.group("iters"))
     checksum = match.group("checksum")
     if expected_name is not None and name != expected_name:
         raise ValueError(f"checksum workload mismatch: expected {expected_name!r}, got {name!r}")
+    if iters == 0:
+        raise ValueError(f"zero work reported by {name}")
     return name, iters, checksum
+
+
+def consistent_output(
+    name: str, stdout: str, previous: tuple[str, int, str] | None,
+) -> tuple[str, int, str]:
+    current = parse_checksum(stdout, name)
+    if previous is not None and previous != current:
+        raise RuntimeError(f"workload output changed: {previous!r} != {current!r}")
+    return current
 
 
 def read_tree_rss_mib(root_pid: int) -> float:
@@ -272,7 +285,7 @@ def run_with_rusage(
 
     Uses blocking `os.wait4(proc.pid, 0)` for zero polling quantization error on wall-clock timing,
     paired with an optional background watchdog thread that samples process-tree `/proc/<pid>/status`
-    `VmRSS` and `/proc/meminfo` `MemAvailable` every 0.25s and sends `SIGKILL` to the entire process
+    `VmRSS` and `/proc/meminfo` `MemAvailable` every 0.05s and sends `SIGKILL` to the entire process
     group if memory or timeout limits are breached.
     """
     full_cmd = list(cmd)
@@ -376,6 +389,12 @@ def run_with_rusage(
     raw_rss = ru.ru_maxrss if ru is not None else 0
     ru_rss_mib = (raw_rss / 1024.0) if sys.platform.startswith("linux") else (raw_rss / (1024.0 * 1024.0))
     rss_mib = max(ru_rss_mib, peak_tree_rss[0])
+    # A process may allocate and exit between polls. Reject that sample
+    # before running another build, even on a successful child exit.
+    if max_rss_mib is not None and rss_mib > max_rss_mib:
+        raise MemoryError(
+            f"peak RSS {rss_mib:.1f} MiB exceeded cap {max_rss_mib} MiB: {shlex.join(full_cmd)}"
+        )
     return RunResult(
         cmd=full_cmd,
         returncode=rc,
@@ -386,12 +405,13 @@ def run_with_rusage(
     )
 
 
-def collect_perf_stat(cmd: list[str], taskset: str | None = None, timeout_s: int = 600) -> dict[str, Any]:
+def collect_perf_stat(cfg: HarnessConfig, cmd: list[str]) -> dict[str, Any]:
     if shutil.which("perf") is None:
         return {"available": False}
     events = "instructions,cycles,L1-icache-load-misses,branch-misses"
     perf_cmd = ["perf", "stat", "-x", ",", "-e", events, "--", *cmd]
-    res = run_with_rusage(perf_cmd, timeout_s=timeout_s, taskset=taskset)
+    with guarded_runs(cfg) as run:
+        res = run(perf_cmd, taskset=cfg.taskset)
     counters: dict[str, Any] = {"available": True, "returncode": res.returncode}
     for line in res.stderr.splitlines():
         cols = [c.strip() for c in line.split(",")]
@@ -645,6 +665,23 @@ def ensure_binary_exists(path: Path, label: str, dry_run: bool) -> None:
         )
 
 
+@contextmanager
+def guarded_runs(cfg: HarnessConfig):
+    """Reserve one shared slot for a build or a series of paired measurements."""
+    def run(cmd: list[str], **kwargs: Any) -> RunResult:
+        check_ram_preflight(cfg.min_ram_mib, dry_run=False)
+        return run_with_rusage(
+            cmd,
+            timeout_s=cfg.timeout_s,
+            max_rss_mib=cfg.max_rss_mib,
+            kill_avail_mib=cfg.kill_avail_mib,
+            **kwargs,
+        )
+
+    with luna_slot():
+        yield run
+
+
 def compile_or_dry(
     cmd: list[str],
     *,
@@ -655,15 +692,8 @@ def compile_or_dry(
     if cfg.dry_run:
         print(f"[dry-run:{label}] {shlex.join(cmd)}")
         return RunResult(cmd=cmd, returncode=0, stdout="", stderr="", wall_ms=0.0, max_rss_mib=0.0)
-    with luna_slot():
-        check_ram_preflight(cfg.min_ram_mib, dry_run=False)
-        res = run_with_rusage(
-            cmd,
-            timeout_s=cfg.timeout_s,
-            env={**os.environ, "LUNA_TIMINGS": "1"} if timings else None,
-            max_rss_mib=cfg.max_rss_mib,
-            kill_avail_mib=cfg.kill_avail_mib,
-        )
+    with guarded_runs(cfg) as run:
+        res = run(cmd, env={**os.environ, "LUNA_TIMINGS": "1"} if timings else None)
     if res.returncode != 0:
         raise RuntimeError(
             f"{label} failed (rc={res.returncode}): {shlex.join(cmd)}\n"
@@ -698,6 +728,7 @@ def mode_diff_oracle(cfg: HarnessConfig) -> dict[str, Any]:
         if not src.exists():
             raise FileNotFoundError(f"missing workload source: {src}")
         checksums: dict[str, str] = {}
+        iterations: dict[str, int] = {}
         compile_ms: dict[str, float] = {}
         for bname, compiler, flags in backends:
             bin_path = out_root / f"{w}.{bname}"
@@ -708,21 +739,24 @@ def mode_diff_oracle(cfg: HarnessConfig) -> dict[str, Any]:
             if cfg.dry_run:
                 checksums[bname] = "<dry-run>"
                 continue
-            rres = run_with_rusage([str(bin_path)], timeout_s=cfg.timeout_s, taskset=cfg.taskset)
+            with guarded_runs(cfg) as run:
+                rres = run([str(bin_path)], taskset=cfg.taskset)
             if rres.returncode != 0:
                 all_ok = False
                 checksums[bname] = f"EXIT_{rres.returncode}"
             else:
-                _, _, chk = parse_checksum(rres.stdout, expected_name=w)
-                checksums[bname] = chk
+                _, iterations[bname], checksums[bname] = parse_checksum(rres.stdout, expected_name=w)
 
-        unique = set(checksums.values())
-        matched = len(unique) == 1
+        matched = cfg.dry_run or (
+            len(iterations) == len(backends)
+            and len(set(iterations.values())) == 1 and len(set(checksums.values())) == 1
+        )
         if not matched:
             all_ok = False
         results[w] = {
             "passed": matched,
             "checksums": checksums,
+            "iterations": iterations,
             "compile_ms": compile_ms,
         }
 
@@ -794,11 +828,15 @@ def mode_debug_speed(cfg: HarnessConfig) -> dict[str, Any]:
     # Verify both produced identical checksums
     checksum_match = True
     if not cfg.dry_run:
-        r_tpde = run_with_rusage([str(tpde_bin)], timeout_s=cfg.timeout_s)
-        r_llvm = run_with_rusage([str(llvm_bin)], timeout_s=cfg.timeout_s)
-        _, _, c1 = parse_checksum(r_tpde.stdout, expected_name="compile_scale")
-        _, _, c2 = parse_checksum(r_llvm.stdout, expected_name="compile_scale")
-        checksum_match = r_tpde.returncode == 0 and r_llvm.returncode == 0 and c1 == c2
+        with guarded_runs(cfg) as run:
+            r_tpde = run([str(tpde_bin)])
+            r_llvm = run([str(llvm_bin)])
+        c1 = parse_checksum(r_tpde.stdout, expected_name="compile_scale")
+        c2 = parse_checksum(r_llvm.stdout, expected_name="compile_scale")
+        checksum_match = (
+            r_tpde.returncode == 0 and r_llvm.returncode == 0
+            and c1 == c2 and c1[1] == cfg.scale_funcs
+        )
 
     # Incremental single-function hot-patch (Wild Path 1 + canonical `.flpatch` "LFLP" index)
     compile_or_dry(tpde_hp_cmd, cfg=cfg, label="tpde-hotpatch-init")
@@ -816,11 +854,14 @@ def mode_debug_speed(cfg: HarnessConfig) -> dict[str, Any]:
     hot_match = True
     if not cfg.dry_run:
         compile_or_dry(llvm_cmd, cfg=cfg, label="llvm-edited-oracle")
-        patched = run_with_rusage([str(tpde_hp_bin)], timeout_s=cfg.timeout_s)
-        oracle = run_with_rusage([str(llvm_bin)], timeout_s=cfg.timeout_s)
+        with guarded_runs(cfg) as run:
+            patched = run([str(tpde_hp_bin)])
+            oracle = run([str(llvm_bin)])
+        edited = parse_checksum(oracle.stdout, "compile_scale")
         hot_match = (
             patched.returncode == 0 and oracle.returncode == 0
-            and parse_checksum(patched.stdout, "compile_scale") == parse_checksum(oracle.stdout, "compile_scale")
+            and parse_checksum(patched.stdout, "compile_scale") == edited
+            and edited[1] == cfg.scale_funcs and edited[2] != c2[2]
         )
 
     # Keep process-wall and instrumented backend numbers separate. The
@@ -863,7 +904,6 @@ def mode_max_opt_perf(cfg: HarnessConfig) -> dict[str, Any]:
 
     workload_reports: dict[str, Any] = {}
     ratios: list[float] = []
-    all_checksums_ok = True
 
     for w in cfg.workloads:
         src = WORKLOADS_DIR / f"{w}.fl"
@@ -903,39 +943,36 @@ def mode_max_opt_perf(cfg: HarnessConfig) -> dict[str, Any]:
             workload_reports[w] = {"dry_run": True}
             continue
 
-        # Warmups + checksum lock
-        expected_chk: str | None = None
-        for _ in range(cfg.warmups):
-            rn = run_with_rusage([str(native_bin)], timeout_s=cfg.timeout_s, taskset=cfg.taskset)
-            rl = run_with_rusage([str(llvm_bin)], timeout_s=cfg.timeout_s, taskset=cfg.taskset)
-            if rn.returncode != 0 or rl.returncode != 0:
-                raise RuntimeError(f"warmup non-zero exit for {w}: native={rn.returncode}, llvm={rl.returncode}")
-            _, _, cn = parse_checksum(rn.stdout, expected_name=w)
-            _, _, cl = parse_checksum(rl.stdout, expected_name=w)
-            if cn != cl:
-                all_checksums_ok = False
-                raise RuntimeError(f"checksum mismatch on {w}: max-opt={cn} vs llvm={cl}")
-            expected_chk = cn
+        with guarded_runs(cfg) as run:
+            # Warmups + checksum lock
+            expected: tuple[str, int, str] | None = None
+            for _ in range(cfg.warmups):
+                rn = run([str(native_bin)], taskset=cfg.taskset)
+                rl = run([str(llvm_bin)], taskset=cfg.taskset)
+                if rn.returncode != 0 or rl.returncode != 0:
+                    raise RuntimeError(f"warmup non-zero exit for {w}: native={rn.returncode}, llvm={rl.returncode}")
+                expected = consistent_output(w, rn.stdout, expected)
+                expected = consistent_output(w, rl.stdout, expected)
 
-        # Interleaved A/B timed rounds to cancel CPU thermal / turbo drift
-        native_samples: list[float] = []
-        llvm_samples: list[float] = []
-        for r in range(cfg.runs):
-            order = ("native", "llvm") if (r % 2 == 0) else ("llvm", "native")
-            for side in order:
-                target_bin = native_bin if side == "native" else llvm_bin
-                res = run_with_rusage([str(target_bin)], timeout_s=cfg.timeout_s, taskset=cfg.taskset)
-                if res.returncode != 0:
-                    raise RuntimeError(f"timed run failed ({w}/{side}): rc={res.returncode}")
-                _, _, chk = parse_checksum(res.stdout, expected_name=w)
-                if expected_chk is not None and chk != expected_chk:
-                    all_checksums_ok = False
-                    raise RuntimeError(f"nondeterministic checksum ({w}/{side}): {chk} != {expected_chk}")
-                if side == "native":
-                    native_samples.append(res.wall_ms)
-                else:
-                    llvm_samples.append(res.wall_ms)
+            # Interleaved A/B timed rounds to cancel CPU thermal / turbo drift
+            native_samples: list[float] = []
+            llvm_samples: list[float] = []
+            for r in range(cfg.runs):
+                order = ("native", "llvm") if (r % 2 == 0) else ("llvm", "native")
+                for side in order:
+                    target_bin = native_bin if side == "native" else llvm_bin
+                    res = run([str(target_bin)], taskset=cfg.taskset)
+                    if res.returncode != 0:
+                        raise RuntimeError(f"timed run failed ({w}/{side}): rc={res.returncode}")
+                    # The first timed run establishes the reference with --warmups 0.
+                    expected = consistent_output(w, res.stdout, expected)
+                    if side == "native":
+                        native_samples.append(res.wall_ms)
+                    else:
+                        llvm_samples.append(res.wall_ms)
 
+        if expected is None or not native_samples or not llvm_samples:
+            raise ValueError("expected at least one timed pair")
         n_stats = summarize_samples(native_samples)
         l_stats = summarize_samples(llvm_samples)
         ratio = l_stats.median_ms / n_stats.median_ms if n_stats.median_ms > 0.0 else 0.0
@@ -943,15 +980,16 @@ def mode_max_opt_perf(cfg: HarnessConfig) -> dict[str, Any]:
         ratios.append(ratio)
 
         entry: dict[str, Any] = {
-            "checksum": expected_chk,
+            "iterations": expected[1],
+            "checksum": expected[2],
             "native_max_opt": asdict(n_stats),
             "llvm_o3": asdict(l_stats),
             "speedup_ratio": round(ratio, 4),
             "speedup_pct": round(speedup_pct, 2),
         }
         if cfg.perf_stat:
-            entry["perf_native"] = collect_perf_stat([str(native_bin)], taskset=cfg.taskset, timeout_s=cfg.timeout_s)
-            entry["perf_llvm"] = collect_perf_stat([str(llvm_bin)], taskset=cfg.taskset, timeout_s=cfg.timeout_s)
+            entry["perf_native"] = collect_perf_stat(cfg, [str(native_bin)])
+            entry["perf_llvm"] = collect_perf_stat(cfg, [str(llvm_bin)])
         workload_reports[w] = entry
 
     if cfg.dry_run:
@@ -960,6 +998,7 @@ def mode_max_opt_perf(cfg: HarnessConfig) -> dict[str, Any]:
     gm_ratio = geomean(ratios)
     gm_pct = (gm_ratio - 1.0) * 100.0
     peak_pct = max((r - 1.0) * 100.0 for r in ratios)
+    all_checksums_ok = bool(workload_reports) and len(workload_reports) == len(cfg.workloads)
     passed = all_checksums_ok and peak_pct >= GATE_MAXOPT_PEAK_PCT and gm_pct >= GATE_MAXOPT_GEOMEAN_PCT
 
     return {
@@ -1234,6 +1273,16 @@ def mode_self_test() -> dict[str, Any]:
     # 2. Checksum parser
     name, iters, chk = parse_checksum("noise\nbench=utf8_validate iters=64 checksum=1234567890123456789\n", "utf8_validate")
     assert name == "utf8_validate" and iters == 64 and chk == "1234567890123456789"
+    sample = "bench=utf8_validate iters=64 checksum=42\n"
+    first = consistent_output("utf8_validate", sample, None)
+    assert consistent_output("utf8_validate", sample, first) == first
+    for invalid in (sample * 2, sample.replace("64", "0"), sample.replace("64", "65"),
+                    sample.replace("42", "43")):
+        try:
+            consistent_output("utf8_validate", invalid, first)
+        except (ValueError, RuntimeError):
+            continue
+        raise AssertionError("accepted ambiguous or inconsistent benchmark output")
     checks["checksum_parser"] = True
 
     # 3. Per-child blocking `os.wait4` RSS, wall time, live watchdog, and process-group timeout kill
@@ -1251,6 +1300,16 @@ def mode_self_test() -> dict[str, Any]:
     except subprocess.TimeoutExpired:
         timed_out_ok = True
     assert timed_out_ok
+    # Force the child to exit between polls. Its wait4 peak must still
+    # reject the sample even though no live watchdog reading is available.
+    from unittest.mock import patch
+    with patch.object(sys.modules[__name__], "WATCHDOG_POLL_S", 60.0):
+        try:
+            run_with_rusage([sys.executable, "-c", "pass"], timeout_s=10, max_rss_mib=1)
+        except MemoryError as err:
+            assert "peak RSS" in str(err)
+        else:
+            raise AssertionError("accepted an over-budget child between polls")
     checks["wait4_rusage"] = True
 
     # 4. ELF zero-deps / zero-TLS parser (positive clean ELF + negative libLLVM/libc/TLS ELF)
@@ -1435,7 +1494,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--max-rss-mib",
         type=int,
         default=DEFAULT_MAX_RSS_MIB,
-        help="Hard per-compilation process-tree VmRSS SIGKILL cap in MiB (default 6144)",
+        help="Sampled process-tree and wait4 peak RSS limit in MiB (default 6144)",
     )
     p.add_argument(
         "--kill-avail-mib",
@@ -1490,6 +1549,10 @@ def main(argv: list[str] | None = None) -> int:
 
     ram_info = check_ram_preflight(args.min_ram_mib, args.dry_run)
     workloads = [w.strip() for w in args.workloads.split(",") if w.strip()]
+    if not workloads or len(workloads) != len(set(workloads)):
+        raise ValueError("expected a nonempty list of distinct workloads")
+    if args.runs < 1 or args.warmups < 0:
+        raise ValueError("expected positive runs and nonnegative warmups")
     for w in workloads:
         if w not in ALL_WORKLOADS:
             raise ValueError(f"unknown workload {w!r}; expected one of {ALL_WORKLOADS}")
