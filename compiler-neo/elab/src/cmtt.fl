@@ -766,7 +766,19 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             -- A gradual result describes the code container. The fragment
             -- still needs an independently inferred runtime type.
             let gradual = target == ty(TermId.ty_any);
-            let value = self.check(source, if gradual { null } else { target })!;
+            let checked = self.check(source, if gradual { null } else { target })!;
+            -- A returned reachability path is in the callee's namespace.
+            -- The code interface describes the operand, while the original
+            -- call retains its signature and its input origins for replay.
+            let result = self.value_type(checked);
+            let operand = self.value_operand(result).ok_or(ElabErr.InvalidType)!;
+            let value = if result != operand and (target.is_none() or gradual or target == operand) {
+                self.unit.*.body.block(Slice<ExprId>.empty(), checked, operand, .span = n.span)! {
+                    _ => return error ElabErr.InvalidExpression,
+                }
+            } else {
+                checked
+            }
             let frag_is_unsafe = fragment_contains_unsafe(fc.pool, self.unit.*.body.body, value);
             if gradual {
                 let actual = self.value_type(value);

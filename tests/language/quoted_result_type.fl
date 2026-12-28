@@ -22,3 +22,17 @@ test a_quoted_result_closes_over_the_generators_arguments {
     let right: ?Tuple<u64> = ~[x = input]<wide>;
     std.panic.assert(left.is_none() and right.is_none());
 }
+
+fn borrowed(text: str) -> &text str { text }
+
+comptime fn retain() -> < source: str |- str > {
+    '(borrowed(source))
+}
+
+test quoted_calls_retain_their_result_origin_at_the_splice {
+    const code = retain();
+    let text = String.from_str("source");
+    let original = text.as_str();
+    let value = ~[source = original]<code>;
+    std.panic.assert_eq(value, "source");
+}
