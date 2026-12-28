@@ -523,15 +523,17 @@ where
 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let c = self.code.*;
-        let bytes = c.raw_bytes_in_progress();
+        -- A writer may invalidate an outstanding view. Keep only the
+        -- length and the current byte across calls to it.
+        let len = c.len();
         output.write_str("(x86-code (len ")!;
-        bytes.len().fmt(output)!;
+        len.fmt(output)!;
         output.write_str(") (bytes \"")!;
-        for i in 0usize..bytes.len() {
+        for i in 0usize..len {
             if i > 0usize {
                 output.write_byte(32u8)!;
             }
-            let b = bytes[i].*;
+            let b = c.raw_bytes_in_progress()[i].*;
             output.write_byte(hex_nibble(b'bitvec[4..8].as(u8)))!;
             output.write_byte(hex_nibble(b'bitvec[0..4].as(u8)))!;
         }
