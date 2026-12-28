@@ -136,7 +136,7 @@ fn lower_ready(
     world: *PoolLayoutWorld,
     rodata: *RodataTable,
     synth: *EffectSynthContext,
-) -> !DriverErr luna_flow_ir.native_lower.StructuredLowerOutput {
+) -> !luna_flow_ir.LoweringErr luna_flow_ir.native_lower.StructuredLowerOutput {
     var summary: ?FnVerificationSummary = null;
     var words = Vec<u32>.new();
     if fc.certificate(u.key.decl.*) is saved! do {
@@ -157,9 +157,7 @@ fn lower_ready(
         rodata,
         ready.entry.*,
         .effect_synth = synth,
-    )! {
-        _ => return error DriverErr.CompilationFailed,
-    }
+    )
 }
 
 impl Task for FlowJob {

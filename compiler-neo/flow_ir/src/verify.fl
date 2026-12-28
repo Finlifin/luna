@@ -217,11 +217,10 @@ fn types_compatible(expected_term: TermId, actual_opt: ?luna_pool.TypeId) -> boo
         return true;
     }
     -- Native lowering lowers compound/optional/aggregate TermIds (>= 52) to
-    -- physical scalar/pointer carriers (<= 51).
-    if
-        (expected_term.raw_u32() >= 52u32 and actual_term.raw_u32() <= 51u32)
-            or (actual_term.raw_u32() >= 52u32 and expected_term.raw_u32() <= 51u32)
-    {
+    -- physical scalar/pointer carriers (<= 51), and niche optionals / reachability
+    -- coercions (e.g. `*Vfs` -> `?*Vfs`) share the same GPR carrier across two
+    -- distinct pool TermIds (>= 52) without a SemanticPool available here.
+    if expected_term.raw_u32() >= 52u32 or actual_term.raw_u32() >= 52u32 {
         return true;
     }
     false

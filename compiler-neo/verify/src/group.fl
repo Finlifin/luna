@@ -320,10 +320,10 @@ impl Wave {
         var batches = Vec<Vec<usize>>.new();
         -- A member observes the version before its wave is dispatched.
         -- Coarsened Gauss-Seidel bucketing groups consecutive `read_level`
-        -- layers until a wave reaches `MIN_WAVE_TASKS` (saturating workers)
-        -- while still publishing earlier layers before later ones to retain
-        -- fast fixed-point convergence inside large cyclic SCCs.
-        let min_wave_tasks = 64usize;
+        -- layers until a wave reaches `min_wave_tasks` (saturating 32+ workers
+        -- and overlapping multiple heavy stragglers in large cyclic SCCs like
+        -- `elab` instead of serializing them across separate barriers).
+        let min_wave_tasks = 512usize;
         var epoch = 1usize;
         var observed = Vec<usize>.new();
         for _ in 0usize..self.members.len() {
