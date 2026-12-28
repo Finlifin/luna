@@ -57,12 +57,9 @@ pub struct AtomicCguSetDisplay {
 
 impl Display for AtomicCguSetDisplay {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let set = self.set.*;
-        let s = self.strings.*;
         output.write_str("(atomic-cgu-set")!;
-        let rows = set.slice();
-        for i in 0usize..rows.len() {
-            let meta = rows[i].*;
+        for i in 0usize..self.set.*.slice().len() {
+            let meta = self.set.*.slice()[i].*;
             let key = meta.key;
             let aug_bytes = key.augment_hash.bytes;
             let aug_hex = to_hex(aug_bytes.as_slice());
@@ -79,7 +76,7 @@ impl Display for AtomicCguSetDisplay {
                         meta.hydrate_group.raw_u16(),
                     );
             output.write_str(head.as_str())!;
-            write_sexpr_str(output, s.get(meta.symbol).unwrap_or(""))!;
+            write_sexpr_str(output, self.strings.*.get(meta.symbol).unwrap_or(""))!;
             output.write_str(") (augment-hash ")!;
             write_sexpr_str(output, aug_hex.as_str())!;
             output.write_str("))")!;
@@ -95,14 +92,12 @@ pub struct PassDagDisplay {
 
 impl Display for PassDagDisplay {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let dag = self.dag.*;
-        let s = self.strings.*;
         output.write_str("(pass-dag")!;
-        for i in 0usize..dag.len() {
-            let row = dag.row_at(i).unwrap();
+        for i in 0usize..self.dag.*.len() {
+            let row = self.dag.*.row_at(i).unwrap();
             let prefix = std.fmt.format("\n  (pass p{} (name ", i);
             output.write_str(prefix.as_str())!;
-            write_sexpr_str(output, s.get(row.name).unwrap_or(""))!;
+            write_sexpr_str(output, self.strings.*.get(row.name).unwrap_or(""))!;
             let stages =
                 std.fmt.format(") (in {}) (out {})", row.in_stage'tag_name, row.out_stage'tag_name);
             output.write_str(stages.as_str())!;
@@ -116,7 +111,7 @@ impl Display for PassDagDisplay {
             if not row.deps.is_empty() {
                 output.write_str(" (deps")!;
                 for j in 0usize..row.deps.len_usize() {
-                    let dep = dag.dep_at(row.deps, j).unwrap();
+                    let dep = self.dag.*.dep_at(row.deps, j).unwrap();
                     let tok = std.fmt.format(" p{}", dep.index());
                     output.write_str(tok.as_str())!;
                 }
@@ -135,11 +130,8 @@ pub struct CguProductDisplay {
 
 impl Display for CguProductDisplay {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let p = self.product.*;
-        let h = p.header;
-        let s = self.strings.*;
-        let key = h.key.*;
-        let ipra = h.ipra.*;
+        let key = self.product.*.header.key.*;
+        let ipra = self.product.*.header.ipra.*;
         let head =
             std
                 .fmt
@@ -153,8 +145,8 @@ impl Display for CguProductDisplay {
                 );
         output.write_str(head.as_str())!;
         output.write_str("\n  (contracts")!;
-        for i in 0usize..h.contracts.len() {
-            h.contracts.get(i).unwrap() match {
+        for i in 0usize..self.product.*.header.contracts.len() {
+            self.product.*.header.contracts.get(i).unwrap() match {
                 .certified_max_frame { bound_bytes } => {
                     let item = std.fmt.format(" (certified-max-frame {})", bound_bytes);
                     output.write_str(item.as_str())!;
@@ -177,12 +169,12 @@ impl Display for CguProductDisplay {
             }
         }
         output.write_str(")\n  (sections")!;
-        for i in 0usize..h.section_tocs.len() {
-            let sec = h.section_tocs.get(i).unwrap();
-            let sec_name = h.section_names.get(i).unwrap();
+        for i in 0usize..self.product.*.header.section_tocs.len() {
+            let sec = self.product.*.header.section_tocs.get(i).unwrap();
+            let sec_name = self.product.*.header.section_names.get(i).unwrap();
             let prefix = std.fmt.format(" (sec {} ", i);
             output.write_str(prefix.as_str())!;
-            write_sexpr_str(output, s.get(sec_name).unwrap_or(""))!;
+            write_sexpr_str(output, self.strings.*.get(sec_name).unwrap_or(""))!;
             let meta =
                 std
                     .fmt
@@ -205,11 +197,9 @@ pub struct HydrationGraphDisplay {
 
 impl Display for HydrationGraphDisplay {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let g = self.graph.*;
-        let s = self.strings.*;
         output.write_str("(hydration-graph")!;
-        for i in 0usize..g.node_count() {
-            let row = g.row_at(i).unwrap();
+        for i in 0usize..self.graph.*.node_count() {
+            let row = self.graph.*.row_at(i).unwrap();
             let header =
                 std
                     .fmt
@@ -224,13 +214,13 @@ impl Display for HydrationGraphDisplay {
             output.write_str(header.as_str())!;
             if not row.label.is_empty_sym() {
                 output.write_str(" (label ")!;
-                write_sexpr_str(output, s.get(row.label).unwrap_or(""))!;
+                write_sexpr_str(output, self.strings.*.get(row.label).unwrap_or(""))!;
                 output.write_str(")")!;
             }
             if not row.inputs.is_empty() {
                 output.write_str(" (inputs")!;
                 for j in 0usize..row.inputs.len_usize() {
-                    let dep = g.input_at(row.inputs, j).unwrap();
+                    let dep = self.graph.*.input_at(row.inputs, j).unwrap();
                     let tok = std.fmt.format(" h{}", dep.index());
                     output.write_str(tok.as_str())!;
                 }
@@ -242,12 +232,11 @@ impl Display for HydrationGraphDisplay {
             }
             output.write_str(")")!;
         }
-        let emits = g.emits_slice();
-        for i in 0usize..emits.len() {
-            let e = emits[i].*;
+        for i in 0usize..self.graph.*.emits_slice().len() {
+            let e = self.graph.*.emits_slice()[i].*;
             let prefix = std.fmt.format("\n  (emit h{} {} ", e.node.index(), e.sub_output'tag_name);
             output.write_str(prefix.as_str())!;
-            write_sexpr_str(output, s.get(e.rel_path).unwrap_or(""))!;
+            write_sexpr_str(output, self.strings.*.get(e.rel_path).unwrap_or(""))!;
             output.write_str(")")!;
         }
         output.write_str(")")
@@ -261,15 +250,13 @@ pub struct HydrationManifestDisplay {
 
 impl Display for HydrationManifestDisplay {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let m = self.manifest.*;
-        let s = self.strings.*;
-        let digest_bytes = m.manifest_digest.*.bytes;
+        let digest_bytes = self.manifest.*.manifest_digest.*.bytes;
         let digest_hex = to_hex(digest_bytes.as_slice());
         output.write_str("(hydration-manifest (digest ")!;
         write_sexpr_str(output, digest_hex.as_str())!;
         output.write_str(")")!;
-        for i in 0usize..m.entries.len() {
-            let e = m.entries.get(i).unwrap();
+        for i in 0usize..self.manifest.*.entries.len() {
+            let e = self.manifest.*.entries.get(i).unwrap();
             let sha_bytes = e.sha256.bytes;
             let sha_hex = to_hex(sha_bytes.as_slice());
             let prefix =
@@ -282,7 +269,7 @@ impl Display for HydrationManifestDisplay {
                         e.byte_len,
                     );
             output.write_str(prefix.as_str())!;
-            write_sexpr_str(output, s.get(e.rel_path).unwrap_or(""))!;
+            write_sexpr_str(output, self.strings.*.get(e.rel_path).unwrap_or(""))!;
             output.write_str(") (sha256 ")!;
             write_sexpr_str(output, sha_hex.as_str())!;
             output.write_str("))")!;
