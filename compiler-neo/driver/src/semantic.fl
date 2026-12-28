@@ -346,7 +346,15 @@ fn publish_upstream_cache(
             inputs[i].language_items.* = items.ref;
         }
 
-        analyze(up_fc.ref, inputs.ref, opts.jobs, fuel, false, .cancel = cancel)! {
+        analyze(
+            up_fc.ref,
+            inputs.ref,
+            opts.jobs,
+            fuel,
+            false,
+            .cancel = cancel,
+            .test_roots = Slice<luna_base.PackageId>.empty(),
+        )! {
             _ => return false,
         }
     }
@@ -507,7 +515,10 @@ where
     }
 
     fc.mount_upstream_flimg(flimg_path.as_str(), bundle.meta.flimg_merkle)! {
-        _ => {
+        err => {
+            if timings.is_enabled() {
+                eprintln("[upstream] mount_upstream_flimg failed: {}", err'tag_name);
+            }
             if not read_only {
                 evict_upstream_files(flres_path.as_str(), flimg_path.as_str());
             }
@@ -955,6 +966,7 @@ where
             .analysis = project.analysis,
             .inc_ctx = inc_ctx,
             .cancel = cancel,
+            .test_roots = project.roots.as_slice(),
         )! {
             err => {
                 timings.add_elab_us(prof, t_elab);
@@ -1332,6 +1344,8 @@ where
     for i in 0usize..project.packages.len() {
         names.push(project.packages[i].name.*);
     }
+    var root_pkgs = Vec<luna_base.PackageId>.new();
+    root_pkgs.extend_from_slice(project.roots.as_slice());
 
     let paths = module_paths<scope>(fc)!;
     var problems = Vec<CompilerDiag>.new();
@@ -1530,6 +1544,7 @@ where
                 .revision = revision,
                 .inc_ctx = inc_ctx,
                 .cancel = cancel,
+                .test_roots = root_pkgs.as_slice(),
             );
         if revision is edit? do {
             edit.trace(fc, inputs.as_slice(), cancel, .discard = discard)!;

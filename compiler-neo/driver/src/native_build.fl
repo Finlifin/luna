@@ -248,6 +248,7 @@ where
                 log,
                 .jobs = opts.jobs,
                 .cache_dir = cache.as_str(),
+                .opt_level = opts.opt_level,
             );
     }
 
@@ -262,6 +263,7 @@ where
             log,
             .jobs = opts.jobs,
             .cache_dir = cache.as_str(),
+            .opt_level = opts.opt_level,
         )!;
     0i32
 }

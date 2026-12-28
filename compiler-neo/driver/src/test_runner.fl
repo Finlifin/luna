@@ -138,6 +138,7 @@ where
                     log,
                     .jobs = build.options.jobs.*,
                     .cache_dir = build.cache.*,
+                    .opt_level = build.options.opt_level.*,
                     .tests = roots,
                 )!;
         let workers =

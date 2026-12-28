@@ -453,6 +453,14 @@ fn run_units(
     return error DriverErr.CompilationFailed while not dispatch(pool, group, batch.len());
 }
 
+fn include_test_pkg(test_roots: ?Slice<luna_base.PackageId>, pkg: luna_base.PackageId) -> bool {
+    let roots? = test_roots else { return true; }
+    for i in 0usize..roots.len() {
+        return true while roots[i].* == pkg;
+    }
+    false
+}
+
 fn signatures(
     fc: *Fcu,
     inputs: Slice<UnitInput>,
@@ -708,6 +716,7 @@ fn analyze(
     .analysis: ?*requests.AnalysisProgress = null,
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
     .cancel: ?*cancellation.Token = null,
+    .test_roots: ?Slice<luna_base.PackageId> = null,
 ) -> !DriverErr void
 where
     requires separated(fc.decls.verification_working_set(), inputs.buffer()),
@@ -729,6 +738,7 @@ where
             inc_ctx,
             analysis,
             cleanup,
+            test_roots,
         );
     timings.analysis_boundary("returned");
     -- A cancelled wave deliberately leaves some job slots empty. Translate
@@ -920,6 +930,7 @@ fn analyze_inputs(
     inc_ctx: ?*codegen_cache.IncrementalContext,
     analysis: ?*requests.AnalysisProgress,
     cleanup: ?*codegen.CleanupReplay,
+    test_roots: ?Slice<luna_base.PackageId>,
 ) -> !DriverErr void
 where
     requires separated(fc.decls.verification_working_set(), inputs),
@@ -1040,6 +1051,7 @@ where
         let retry_only = registered and not resume_bodies;
         continue while retry_only and replay.is_empty();
         let input = inputs[i].*;
+        let keep_tests = include_test_pkg(test_roots, input.hir.pkg.*);
 
         for j in 0usize..input.range.len_usize() {
             let owner = input.hir.owners_slice()[j].*;
@@ -1049,6 +1061,7 @@ where
                 or .test_def
                 or .case_def
                 or .predicate_def);
+            continue while owner.item_tag == .test_def and not keep_tests;
             continue while derivations.template_member(input, owner)!;
             let id = input.decl(j).unwrap();
             continue while retry_only and not replay[id.index()].*;
@@ -1221,6 +1234,55 @@ where
     var checks = luna_verify.CallbackChecks.new();
     var unavailable = Vec<usize>.new();
     var failed_packages = Vec<usize>.new();
+    -- On non-refreshing, non-resident runs, elaborate all private bodies across
+    -- packages in one LPT-ordered parallel wave. If every body succeeded and all
+    -- belong to sourced packages, verify all packages' private SCCs together in
+    -- a single parallel schedule so independent packages saturate all workers
+    -- alongside any large cyclic SCC.
+    let is_resident = if revision is edit? do { edit.syntax_budget.* != 0usize } else { false }
+    let pre_elaborated_locals = not refreshing and not is_resident and not locals.is_empty();
+    var all_bodies_ok = false;
+    if pre_elaborated_locals {
+        let all_body_failures = Failures.new();
+        run_units(fc, inputs, pool, cancel, locals, .bodies, all_body_failures.share())!;
+        all_bodies_ok = not all_body_failures.any();
+        if all_bodies_ok {
+            for i in 0usize..locals.len() {
+                if locals[i].pkg.* == usize.MAX or not fc.decls.has_cached_body(locals[i].decl.*) {
+                    all_bodies_ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    if pre_elaborated_locals and all_bodies_ok {
+        var multi_ok = true;
+        verify_units
+            .publish(
+                pt.ref,
+                inputs,
+                locals,
+                true,
+                discard,
+                .replay = publication.replay,
+                .checks = checks.ref,
+                .pool = pool,
+                .cancel = cancel,
+                .multi_package = true,
+            )! {
+            .CompilationFailed => multi_ok = false,
+            err => return error err,
+        }
+        if not multi_ok {
+            for bi in 0usize..locals.len() {
+                let m = locals[bi].module.*;
+                if not unavailable.as_slice().contains(m.ref) {
+                    unavailable.push(m);
+                }
+            }
+        }
+        start = local.len();
+    }
     while start < local.len() {
         cancellation.checkpoint(cancel)!;
         let pkg = local[start].pkg.*;
@@ -1234,9 +1296,12 @@ where
         }
 
         let batch = locals.slice(start, end).unwrap();
-        let body_failures = Failures.new();
-        run_units(fc, inputs, pool, cancel, batch, .bodies, body_failures.share())!;
-        var complete = not body_failures.any();
+        var complete = true;
+        if not pre_elaborated_locals {
+            let body_failures = Failures.new();
+            run_units(fc, inputs, pool, cancel, batch, .bodies, body_failures.share())!;
+            complete = not body_failures.any();
+        }
         for i in 0usize..batch.len() {
             if not fc.decls.has_cached_body(batch[i].decl.*) {
                 complete = false;
@@ -1301,10 +1366,12 @@ where
             continue while not failed_packages.as_slice().contains(pkg.ref);
             let module = input.hir.module.*.index();
             continue while unavailable.as_slice().contains(module.ref);
+            let keep_tests = include_test_pkg(test_roots, input.hir.pkg.*);
             for j in 0usize..input.range.len_usize() {
                 let owner = input.hir.owners_slice()[j].*;
                 continue while owner.body.is_none()
-                    or not (owner.item_tag matches .fn_def or .test_def or .case_def or .predicate_def);
+                    or not (owner.item_tag matches .fn_def or .test_def or .case_def or .predicate_def)
+                    or (owner.item_tag == .test_def and not keep_tests);
                 continue while derivations.template_member(input, owner)!;
                 continue while luna_verify.boundary(fc, input.decl(j).unwrap());
                 unavailable.push(module);

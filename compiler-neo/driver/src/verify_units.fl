@@ -501,6 +501,7 @@ fn certify(
     checks: ?*luna_verify.CallbackChecks,
     pool: ?*ThreadPool<jobs.Job>,
     cancel: ?*cancellation.Token,
+    multi_package: bool,
 ) -> #emit_diag !QueryErr Vec<VerifyOutput> where quote fc: *Fcu {
     var hirs = Vec<*luna_hir.FileHir>.with_capacity(batch.len());
     var scopes = Vec<luna_resolution.BodyAssumptions>.with_capacity(batch.len());
@@ -561,6 +562,7 @@ fn certify(
                 .hirs = hirs.as_slice(),
                 .checks = checks,
                 .assumptions = scopes.as_slice(),
+                .multi_package = multi_package,
             )# {
             run_verification(tasks) => jobs.verify_wave(pool, cancel, tasks),
         }
@@ -600,8 +602,9 @@ fn provide(
     pool: ?*ThreadPool<jobs.Job>,
     cancel: ?*cancellation.Token,
     capture: ?*Vec<luna_base.CompilerDiag>,
+    multi_package: bool,
 ) -> !QueryErr UnitResult where quote fc: *Fcu {
-    let candidate = certify(pt, inputs, batch, private_group, checks, pool, cancel)# {
+    let candidate = certify(pt, inputs, batch, private_group, checks, pool, cancel, multi_package)# {
         emit_diag(d) => {
             if capture is saved? do {
                 saved.push(resident.copy_diagnostic(d.ref));
@@ -638,11 +641,12 @@ fn publish(
     .pool: ?*ThreadPool<jobs.Job> = null,
     .cancel: ?*cancellation.Token = null,
     .capture: ?*Vec<luna_base.CompilerDiag> = null,
+    .multi_package: bool = false,
 ) -> !DriverErr void where quote fc: *Fcu {
     let first = batch[0usize].decl.*;
     let leader = AnalUnit.of(.fn_verify, first.raw_u32());
     let _ = pt.ensure_unit(leader, |worker, key|
-        provide(worker, inputs, batch, private_group, checks, pool, cancel, capture))! {
+        provide(worker, inputs, batch, private_group, checks, pool, cancel, capture, multi_package))! {
         _ => return error DriverErr.CompilationFailed,
     }
 

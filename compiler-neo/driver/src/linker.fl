@@ -112,6 +112,7 @@ fn link(
     log: *String,
     .jobs: u16 = 0u16,
     .cache_dir: str = "",
+    .opt_level: u8 = 0u8,
     .tests: Slice<luna_base.DeclId> = Slice<luna_base.DeclId>.empty(),
 ) -> !DriverErr String {
     let program = driver_name(req, target, thin)! {
@@ -128,6 +129,12 @@ fn link(
 
     if thin {
         let _ = command.arg("-flto=thin").arg("-fuse-ld=lld");
+        if opt_level > 0u8 {
+            let level = opt_level.min(3u8);
+            let opt_flag = std.fmt.format("-O{}", level);
+            let lto_flag = std.fmt.format("-Wl,--lto-O{}", level);
+            let _ = command.arg(opt_flag.as_str()).arg(lto_flag.as_str());
+        }
         let workers = requests.effective_workers(jobs)!;
         let jobs_flag = std.fmt.format("-Wl,--thinlto-jobs={}", workers);
         let _ = command.arg(jobs_flag.as_str());
@@ -204,11 +211,22 @@ fn publish(
     log: *String,
     .jobs: u16 = 0u16,
     .cache_dir: str = "",
+    .opt_level: u8 = 0u8,
 ) -> !DriverErr void {
     let parent = Path.new(output).parent().unwrap_or(Path.new("."));
     let scratch = Scratch.create(if parent.is_empty() { "." } else { parent.as_str() })!;
     let path =
-        link(req, objects, target, thin, scratch.path.as_str(), log, .jobs = jobs, .cache_dir = cache_dir)!;
+        link(
+            req,
+            objects,
+            target,
+            thin,
+            scratch.path.as_str(),
+            log,
+            .jobs = jobs,
+            .cache_dir = cache_dir,
+            .opt_level = opt_level,
+        )!;
     std.fs.rename(path.as_str(), output)! {
         _ => return error DriverErr.IoFailed,
     }
@@ -222,11 +240,22 @@ fn execute(
     log: *String,
     .jobs: u16 = 0u16,
     .cache_dir: str = "",
+    .opt_level: u8 = 0u8,
 ) -> !DriverErr i32 {
     let base = std.env.temp_dir();
     let scratch = Scratch.create(base.as_str())!;
     let path =
-        link(req, objects, target, thin, scratch.path.as_str(), log, .jobs = jobs, .cache_dir = cache_dir)!;
+        link(
+            req,
+            objects,
+            target,
+            thin,
+            scratch.path.as_str(),
+            log,
+            .jobs = jobs,
+            .cache_dir = cache_dir,
+            .opt_level = opt_level,
+        )!;
     var command = Command.new(path.as_str());
     if req.run_args is args? do {
         let _ = command.args(args);

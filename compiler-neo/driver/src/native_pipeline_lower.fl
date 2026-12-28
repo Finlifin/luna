@@ -1159,7 +1159,7 @@ where
         }
     }
 
-    let workers = requests.effective_workers(opts.jobs)!.min(1usize + units.len() / 16usize);
+    let workers = requests.effective_workers(opts.jobs)!.min(units.len().max(1usize));
     var results = Vec<?LowerResult>.with_capacity(units.len());
     for _ in 0usize..units.len() {
         results.push(null);
@@ -1692,7 +1692,7 @@ where
     let synth_prof = profile_for_options(backend, opts);
     for si in 0usize..effect_synth.synth_units.len() {
         let su = effect_synth.synth_units[si];
-        pre_inline_clean_flow(su.graph, synth_prof, ptr_bytes)!;
+        pre_inline_clean_flow(su.graph, synth_prof, ptr_bytes, .fc = fc)!;
         if backend == .max_opt and synth_prof == .max_opt and not su.is_rt_helper.* {
             native_finite.fold_byte_selections(fc, su.graph, su.import_syms, rodata.ref)!;
         }
@@ -2612,7 +2612,7 @@ impl RtFlowBuilder {
                 .append_region(
                     FlowRegionRow {
                         kind: .fn_region,
-                        purity_bound: PurityTier.p5,
+                        purity_bound: PurityTier.p0,
                         owner_node: null,
                         parent: null,
                         args: arg_slice,
@@ -2665,7 +2665,7 @@ impl RtFlowBuilder {
                 .append_region(
                     FlowRegionRow {
                         kind: kind,
-                        purity_bound: PurityTier.p5,
+                        purity_bound: PurityTier.p0,
                         owner_node: null,
                         parent: parent,
                         args: ExtraSlice.EMPTY,
