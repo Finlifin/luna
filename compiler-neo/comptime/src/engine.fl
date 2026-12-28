@@ -187,6 +187,17 @@ pub fn scoped_scalar(pool: *SemanticPool, ty: luna_pool.TypeRef) -> bool {
     }
 }
 
+-- A closed aggregate type does not by itself prove that a Type or
+-- Object field is independent of the observation frame. Its frozen value
+-- must be checked again before the evaluation transaction can commit.
+pub fn scoped_result(pool: *SemanticPool, ty: luna_pool.TypeRef) -> bool {
+    return true while scoped_scalar(pool, ty);
+    return false while ty.has_runtime_env();
+    return false while ty.core != TermId.ty_object
+        and not (pool.tag_of(ty.core) matches .record or .nominal);
+    luna_pool.all_closed(pool, [ty.core].as_slice())
+}
+
 -- The outer evaluation owns the session transaction. Keep it open through
 -- result nomination and freezing, which may fail even after a normal return.
 fn complete(
@@ -250,7 +261,7 @@ where
     }
     let ty? = body.ty_of(root) else { return error ComptimeErr.InvalidBody; }
     return error ComptimeErr.EscapingReference while not scoped_types.is_empty()
-        and (expression.is_none() or not scoped_scalar(pool, ty));
+        and (expression.is_none() or generated.is_some() or not scoped_result(pool, ty));
     return error ComptimeErr.InvalidBody while instance.is_some() and expression.is_some();
     let mut_args = values(args);
     return error ComptimeErr.InvalidBody while structural
@@ -287,6 +298,13 @@ where
             )#;
     budget.max_steps.* -= vm.spent;
     let frozen = vm.finish(evaluated, result_type, active, .generated = generated);
+    if not scoped_types.is_empty() and not scoped_scalar(pool, ty) {
+        if frozen is value! do {
+            if not luna_pool.all_closed(pool, [value].as_slice()) {
+                return complete(session, saved, error ComptimeErr.EscapingReference);
+            }
+        }
+    }
     complete(session, saved, frozen)
 }
 

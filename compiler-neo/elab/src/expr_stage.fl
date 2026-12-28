@@ -112,8 +112,8 @@ fn fixed_runtime_type(fc: *Fcu, t: TypeRef, normalized: bool) -> bool {
     luna_pool.closed_identity(fc.pool, t.core, .env = t.env)
 }
 
--- A scalar query may compare identities but cannot export a type carrying
--- them. Stage only literal types whose origins are fixed in this instance.
+-- A scoped query may compare identities. Only a closed result may
+-- escape, with no references to this evaluation's origin slots.
 fn scoped_type(
     fc: *Fcu,
     id: ExprId,
@@ -806,7 +806,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 mark,
                 bindings.ref,
                 .open_receiver = open_receiver,
-                .scope = if luna_comptime.scoped_scalar(fc.pool, t) { types.ref } else { null },
+                .scope = if luna_comptime.scoped_result(fc.pool, t) { types.ref } else { null },
                 .normalized = self.unit.*.normalized_instance.*,
             )
         {

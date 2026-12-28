@@ -1397,7 +1397,7 @@ fn evaluate_query(
     }
 }
 
-test scalar_query_compares_types_in_one_origin_namespace {
+test scoped_queries_compare_types_without_exporting_local_origins {
     var pool = SemanticPool.new();
     let decl = DeclId.new(14u32).unwrap();
     let x = luna_pool.RuntimeAtom.local_slot(0u32);
@@ -1413,8 +1413,21 @@ test scalar_query_compares_types_in_one_origin_namespace {
     let b1 = b.push_expr(.type_value, pack2(second.raw_u32(), yx.raw_u32()), t);
     let diff = b.binary(.type_equal, a, b0, ty(TermId.ty_bool)).unwrap();
     let same = b.binary(.type_equal, a, b1, ty(TermId.ty_bool)).unwrap();
+    let key = SymId.new(12u32).unwrap();
+    let object = ty(TermId.ty_object);
+    let closed = [BodyOperand.symbol(key), .expr(same)];
+    let opened = [BodyOperand.symbol(key), .expr(a)];
+    let valid = b.packet_expr(.object, .word(1u32), closed.as_slice(), object).unwrap();
+    let invalid = b.packet_expr(.object, .word(1u32), opened.as_slice(), object).unwrap();
     let body = b.finish(same).unwrap();
     let scope = [a, b0, b1];
+    let record = evaluate_query(pool.ref, body.ref, valid, scope.as_slice()).unwrap();
+    std.panic.assert_eq(pool.extra_word(record, 2usize), TermId.val_true.raw_u32());
+    std
+        .panic
+        .assert(
+            evaluate_query(pool.ref, body.ref, invalid, scope.as_slice()) matches error .EscapingReference,
+        );
     std
         .panic
         .assert_eq(evaluate_query(pool.ref, body.ref, diff, scope.as_slice()).unwrap(), TermId.val_false);
