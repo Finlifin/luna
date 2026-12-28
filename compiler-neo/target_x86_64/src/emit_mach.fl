@@ -1629,6 +1629,7 @@ fn try_emit_block_body(
     pending_tables: *Vec<PendingInlineTable, .A = A, .allocator = alloc>,
     pending_call_patches: *Vec<PendingCallPatch, .A = A, .allocator = alloc>,
     cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
+    trap_label: *?LabelId,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] void
 where
@@ -1836,7 +1837,11 @@ where
             }
             if break_merge {
                 if scalar_merge_destination(func, inst_id) is dst? do {
-                    code.try_vpxor_xxx(dst, dst, dst)!;
+                    if use_vex {
+                        code.try_vpxor_xxx(dst, dst, dst)!;
+                    } else {
+                        code.try_sse_p66_xx(0xEFu8, dst, dst)!;
+                    }
                 }
             }
             let tested = preserve_flags and try_emit_zero_test(func, inst_slice, pos, code)!;
@@ -1857,6 +1862,7 @@ where
                     scratch.ref,
                     pending_tables,
                     cross_fixups,
+                    trap_label,
                     code,
                 )!;
             }
@@ -2072,6 +2078,21 @@ where
             },
             .simd_swizzle_mem => {
                 gpr = builtin.math.bit_or(gpr, 0x0103u16); -- rax, rcx, r8
+            },
+            .add_checked or .sub_checked or .imul_checked => {
+                gpr = (gpr'bitvec or Gpr64.r11.bit_mask()).as(u16);
+            },
+            .mul_fixed_checked => {
+                gpr = builtin.math.bit_or(gpr, 0x0005u16); -- rax, rdx
+            },
+            .int128_binop => {
+                gpr = builtin.math.bit_or(gpr, 0x0E07u16); -- rax, rcx, rdx, r9, r10, r11
+            },
+            .int128_neg => {
+                gpr = builtin.math.bit_or(gpr, 0x0805u16); -- rax, rdx, r11
+            },
+            .int128_cmp => {
+                gpr = builtin.math.bit_or(gpr, 0x0007u16); -- rax, rcx, rdx
             },
             .vpcmpeqq_yyy or .vpblendvb_yyyy or .vmov_imm128_dup_yrr => {
                 vec = builtin.math.bit_or(vec, 0xC000u32); -- baseline SSE2 scratch xmm14/xmm15
@@ -3058,6 +3079,10 @@ where
                 ipra_mach.gpr_clobber_mask =
                     builtin.math.bit_or(ipra_mach.gpr_clobber_mask, Gpr64.r11.bit_mask().as(u16).as(u32));
             },
+            .add_checked or .sub_checked or .imul_checked or .int128_binop or .int128_neg => {
+                ipra_mach.gpr_clobber_mask =
+                    builtin.math.bit_or(ipra_mach.gpr_clobber_mask, Gpr64.r11.bit_mask().as(u16).as(u32));
+            },
             .bit_bextr_fallback
             or .float_binary
             or .float_unary
@@ -3339,6 +3364,8 @@ where
     var bb_edges = Vec<BbEdgeSummary, .A = A, .allocator = alloc>.new();
     var pending_tables = Vec<PendingInlineTable, .A = A, .allocator = alloc>.new();
     var cold_pending_tables = Vec<PendingInlineTable, .A = A, .allocator = alloc>.new();
+    var hot_trap_label: ?LabelId = null;
+    var cold_trap_label: ?LabelId = null;
     var pending_call_patches = Vec<PendingCallPatch, .A = A, .allocator = alloc>.new();
     var cross_fixups = Vec<CrossSectionFixup, .A = A, .allocator = alloc>.new();
     var edits = Vec<LayoutEdit, .A = A, .allocator = alloc>.new();
@@ -3486,6 +3513,7 @@ where
                     cold_pending_tables.ref,
                     pending_call_patches.ref,
                     cross_fixups.ref,
+                    cold_trap_label.ref,
                     cold_code.ref,
                 )!;
                 try_record_branches(cold_edits.ref, cold_code.fixup_table().fixups_slice(), first_fixup)!;
@@ -3552,6 +3580,7 @@ where
                     pending_tables.ref,
                     pending_call_patches.ref,
                     cross_fixups.ref,
+                    hot_trap_label.ref,
                     code.ref,
                 )!;
                 try_record_branches(edits.ref, code.fixup_table().fixups_slice(), first_fixup)!;
@@ -3577,6 +3606,20 @@ where
                 bb_layout.set(bi, row);
             }
         }
+    }
+
+    -- Bind cold checked-overflow trap stubs (`ud2`) before branch relaxation.
+    if hot_trap_label is tl? do {
+        code.bind_label(tl)! {
+            e => return error X86CodegenErr.EncodeFailure(e),
+        }
+        code.try_ud2()!;
+    }
+    if cold_trap_label is tl? do {
+        cold_code.bind_label(tl)! {
+            e => return error X86CodegenErr.EncodeFailure(e),
+        }
+        cold_code.try_ud2()!;
     }
 
     -- Relax branches independently per section so cross-section rel32 jumps

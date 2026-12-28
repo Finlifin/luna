@@ -1178,9 +1178,26 @@ test nat_6_baseline_sse2_max_opt_128bit_simd_end_to_end {
         std.panic.assert_eq(rax, 0x0F0Fu64);
     }
 
-    -- Also verify 256-bit SIMD still cleanly rejects on baseline SSE2 (requires AVX2)
+    -- Also verify 256-bit SIMD splits cleanly into 2x128-bit SSE2 on baseline x86-64 with ZERO VEX bytes!
     let g_32b = build_swizzle_dyn_flow(8u32, 1u32, 32u32);
-    let rej =
-        lower_flow_to_mach_x86(g_32b.ref, IselConfig { call_conv: CallingConv.sysv64, features: sse2 });
-    std.panic.assert(rej matches error _);
+    let code_32b = compile_max_opt_code(g_32b.ref, sse2);
+    std.panic.assert(not code_32b.is_empty());
+    if std.fs.path_exists("/usr/bin/objdump") {
+        let raw_path2 = std.fmt.format("/tmp/flurry_sse2_256_code_{}.bin", std.process.id());
+        std.fs.write_slice(raw_path2.as_str(), code_32b.as_slice()).unwrap();
+        var od2 = std.process.Command.new("/usr/bin/objdump");
+        let _ = od2.arg("-D");
+        let _ = od2.arg("-b");
+        let _ = od2.arg("binary");
+        let _ = od2.arg("-m");
+        let _ = od2.arg("i386:x86-64");
+        let _ = od2.arg(raw_path2.as_str());
+        let rep2 = od2.output().unwrap();
+        let _ = std.fs.remove_file(raw_path2.as_str());
+        std.panic.assert(rep2.status.success());
+        let dis2 = rep2.stdout_str().unwrap();
+        std.panic.assert(not dis2.contains("\tv"));
+        std.panic.assert(not dis2.contains("pshufb"));
+        std.panic.assert(not dis2.contains("pblendvb"));
+    }
 }

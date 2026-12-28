@@ -14263,7 +14263,7 @@ test wave10_sibling_tail_call_direct_indirect_and_negative_safety_e2e {
         std.panic.panic("expected native_sections");
     }
 
-    -- C1. Negative safety control: 7-argument tail-flagged call (stack args!) MUST NOT tail-call.
+    -- C1. Negative safety control: 9-argument tail-flagged call on `flurry_fast` (exceeds 8 GP arg regs -> stack args!) MUST NOT tail-call.
     var g_neg7 = FlowGraph.new(key.physical, SymId.empty);
     let n7_a = g_neg7.alloc_region_arg_val().unwrap();
     let n7_root =
@@ -14292,7 +14292,7 @@ test wave10_sibling_tail_call_direct_indirect_and_negative_safety_e2e {
                     result_ty: ty_u64,
                     data: g_neg7
                         .encode_packet(
-                            [n7_a, n7_a, n7_a, n7_a, n7_a, n7_a, n7_a].as_slice(),
+                            [n7_a, n7_a, n7_a, n7_a, n7_a, n7_a, n7_a, n7_a, n7_a].as_slice(),
                             st.as_slice(),
                             [ty_u64].as_slice(),
                             st.as_slice(),

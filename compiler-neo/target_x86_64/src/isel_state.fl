@@ -10,7 +10,7 @@
     - Every `FlowOpKind` category delegates to its `impl:name` submodule (`arith`,
       `mulhi`, `mem`, `control`, `simd`).
 -}
-use abi.AbiRegSpec;
+use abi.{AbiRegSpec, SysVArgCursor, SysVPairLayout, SysVParamAbiMap, SysVRegLoc}
 use errors.X86CodegenErr;
 use isa.IsaFeatureMask;
 use isel.X86MachOp;
@@ -68,6 +68,21 @@ pub pure fn scalar_int_bit_width(ty: TypeId) -> ?u32 {
             or raw == TermId.ty_usize.raw_u32() => 64u32,
         else => null,
     }
+}
+
+pub pure fn scalar_int_is_signed(ty: TypeId) -> bool {
+    let raw = ty.term().raw_u32();
+    raw == TermId.ty_i8.raw_u32()
+        or raw == TermId.ty_i16.raw_u32()
+        or raw == TermId.ty_i32.raw_u32()
+        or raw == TermId.ty_i64.raw_u32()
+        or raw == TermId.ty_i128.raw_u32()
+        or raw == TermId.ty_isize.raw_u32()
+}
+
+pub pure fn is_int128_ty(ty: TypeId) -> bool {
+    let raw = ty.term().raw_u32();
+    raw == TermId.ty_i128.raw_u32() or raw == TermId.ty_u128.raw_u32()
 }
 
 pub pure fn scalar_float_bit_width(ty: TypeId) -> ?u32 {
@@ -308,14 +323,18 @@ where
     func: MachFunc<.A = A, .allocator = alloc>,
     abi: AbiRegSpec,
     features: IsaFeatureMask,
+    sysv_param_abi: SysVParamAbiMap,
+    sysv_ret_pair: ?SysVPairLayout,
 
     -- Partitioned value tables: `FlowValId.region_arg(k)` and `FlowValId.node_out(k)`
     -- share numeric `slot_index()` values, so they MUST live in disjoint tables!
     arg_to_vreg: Vec<?VReg, .A = A, .allocator = alloc>,
+    arg_vec128_hi: Vec<?VReg, .A = A, .allocator = alloc>,
     arg_is_sext32: Vec<bool, .A = A, .allocator = alloc>,
     arg_is_zext32: Vec<bool, .A = A, .allocator = alloc>,
     arg_bit_width: Vec<u8, .A = A, .allocator = alloc>,
     node_to_vreg: Vec<?VReg, .A = A, .allocator = alloc>,
+    node_vec128_hi: Vec<?VReg, .A = A, .allocator = alloc>,
     node_const_imm: Vec<?i32, .A = A, .allocator = alloc>,
     node_const_u64: Vec<?u64, .A = A, .allocator = alloc>,
     node_shl32_src: Vec<?FlowValId, .A = A, .allocator = alloc>,
@@ -386,8 +405,10 @@ where
         if idx >= self.arg_to_vreg.len() {
             let need = idx + 1usize - self.arg_to_vreg.len();
             self.arg_to_vreg.try_reserve(need)!;
+            self.arg_vec128_hi.try_reserve(need)!;
             for _ in 0usize..need {
                 self.arg_to_vreg.try_push(null)!;
+                self.arg_vec128_hi.try_push(null)!;
             }
         }
         if idx >= self.arg_is_sext32.len() {
@@ -412,6 +433,7 @@ where
         if idx >= self.node_to_vreg.len() {
             let need = idx + 1usize - self.node_to_vreg.len();
             self.node_to_vreg.try_reserve(need)!;
+            self.node_vec128_hi.try_reserve(need)!;
             self.node_const_imm.try_reserve(need)!;
             self.node_const_u64.try_reserve(need)!;
             self.node_shl32_src.try_reserve(need)!;
@@ -431,6 +453,7 @@ where
             self.node_cmp_rr_op.try_reserve(need)!;
             for _ in 0usize..need {
                 self.node_to_vreg.try_push(null)!;
+                self.node_vec128_hi.try_push(null)!;
                 self.node_const_imm.try_push(null)!;
                 self.node_const_u64.try_push(null)!;
                 self.node_shl32_src.try_push(null)!;
@@ -653,7 +676,89 @@ where
         vec_v
     }
 
-    {- Coerce a `FlowValId` to `RegClass.gpr64`, spilling a `vec256`/`vec128` into a 32B/16B stack slot and yielding its pointer if needed. -}
+    fn lookup_vec128_hi(*self, fv: FlowValId) -> ?VReg {
+        let idx = fv.slot_index();
+        if fv.is_region_arg() {
+            return null while idx >= self.arg_vec128_hi.len();
+            self.arg_vec128_hi.get(idx).unwrap()
+        } else {
+            return null while idx >= self.node_vec128_hi.len();
+            self.node_vec128_hi.get(idx).unwrap()
+        }
+    }
+
+    fn try_set_node_vec128_hi(*self, slot: usize, hi: VReg) -> !AllocErr void {
+        self.try_ensure_node(slot)!;
+        self.node_vec128_hi.set(slot, hi);
+    }
+
+    -- Resolve a 256-bit SIMD value on baseline SSE2 (`not features.avx2`) into two `vec128` halves `(lo, hi)`.
+    fn try_get_val_as_vec128_pair(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        fv: FlowValId,
+    ) -> ![AllocErr, X86CodegenErr] Tuple<VReg, VReg> {
+        let v = self.try_get_val_vreg(fv, RegClass.vec128)!;
+        let cls = self.func.vreg_class(v);
+        if cls == RegClass.vec128 {
+            if self.lookup_vec128_hi(fv) is hi? do {
+                return (v, hi);
+            }
+            let z = self.func.try_new_vreg(RegClass.vec128)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let zid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.vpxor_zero_x.code(),
+                    [MachOperand.def_reg(z, RegClass.vec128)].as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(zid)!;
+            return (v, z);
+        }
+        -- Pointer-backed 32B vector in memory: emit two 16B SSE2 loads at +0 and +16.
+        let lo = self.func.try_new_vreg(RegClass.vec128)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let hi = self.func.try_new_vreg(RegClass.vec128)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        var rf = MachInstFlags.empty();
+        rf.has_mem_read = true;
+        let id0 = self
+            .func
+            .try_push_inst(
+                X86MachOp.vmovdqu_xm.code(),
+                [
+                    MachOperand.def_reg(lo, RegClass.vec128),
+                    MachOperand.use_reg(v, RegClass.gpr64),
+                    MachOperand.imm_i32(0i32),
+                ].as_slice(),
+                .flags = rf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let id1 = self
+            .func
+            .try_push_inst(
+                X86MachOp.vmovdqu_xm.code(),
+                [
+                    MachOperand.def_reg(hi, RegClass.vec128),
+                    MachOperand.use_reg(v, RegClass.gpr64),
+                    MachOperand.imm_i32(16i32),
+                ].as_slice(),
+                .flags = rf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id0)!;
+        insts.try_push(id1)!;
+        (lo, hi)
+    }
+
+    {- Coerce a `FlowValId` to `RegClass.gpr64`, spilling a `vec256`/`vec128` (or split 2x`vec128`) into a 32B/16B stack slot and yielding its pointer if needed. -}
     fn try_get_val_as_gpr64_or_vec_slot(
         *self,
         insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
@@ -666,11 +771,13 @@ where
             return v;
         }
         let is_128 = cls == RegClass.vec128;
+        let hi_opt = if is_128 { self.lookup_vec128_hi(fv) } else { null }
+        let is_split_256 = hi_opt.is_some();
         let slot_id = self
             .func
             .try_add_spill_slot(
                 SpillSlotDesc {
-                    size_bytes: if is_128 { 16u32 } else { 32u32 },
+                    size_bytes: if is_128 and not is_split_256 { 16u32 } else { 32u32 },
                     align_bytes: 16u32,
                     kind: SpillSlotKind.local_var,
                 },
@@ -708,6 +815,22 @@ where
             _ => return error X86CodegenErr.MachIrFailure,
         }
         insts.try_push(sid)!;
+        if hi_opt is hi_v? do {
+            let sid_hi = self
+                .func
+                .try_push_inst(
+                    X86MachOp.vmovdqu_mx.code(),
+                    [
+                        MachOperand.use_reg(ptr_v, RegClass.gpr64),
+                        MachOperand.use_reg(hi_v, RegClass.vec128),
+                        MachOperand.imm_i32(16i32),
+                    ].as_slice(),
+                    .flags = wf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(sid_hi)!;
+        }
         ptr_v
     }
 
@@ -2757,26 +2880,121 @@ where
         let gp_cap = self.abi.gp_arg_count.*.as(usize);
         if row.parent.is_none() {
             var pending_arg_copies = Vec<Tuple<VReg, VReg>, .A = A, .allocator = alloc>.new();
+            var pending_xmm_to_gpr = Vec<Tuple<VReg, VReg>, .A = A, .allocator = alloc>.new();
             var pending_stack_args = Vec<Tuple<VReg, i32>, .A = A, .allocator = alloc>.new();
-            for ai in 0usize..row.args.len_usize() {
-                if graph.extra_word(row.args.start_usize() + ai) is raw_v? do {
-                    if FlowValId.new(raw_v) is fv? do {
-                        let v = self.try_get_val_vreg(fv, RegClass.gpr64)!;
-                        if ai < gp_cap {
-                            let arg_hw = self.abi.gp_args[ai].*.raw_u8();
-                            let arg_preg = PReg.gp(arg_hw).unwrap();
+            var pending_pair_stores =
+                Vec<Tuple<VReg, VReg, RegClass, VReg, RegClass>, .A = A, .allocator = alloc>.new();
+            var pending_stack_pairs = Vec<Tuple<VReg, i32>, .A = A, .allocator = alloc>.new();
+            if self.sysv_param_abi.has_non_gp() {
+                var cursor = SysVArgCursor.new();
+                var stack_word: i32 = 0i32;
+                for ai in 0usize..row.args.len_usize() {
+                    let raw_v? = graph.extra_word(row.args.start_usize() + ai) else { continue; }
+                    let fv? = FlowValId.new(raw_v) else { continue; }
+                    let v = self.try_get_val_vreg(fv, RegClass.gpr64)!;
+                    let kind = self.sysv_param_abi.get_param(ai);
+                    if kind.pair_layout() is layout? do {
+                        if cursor.try_alloc_pair(self.abi, layout) is pregs? do {
+                            let (lo_cls, lo_preg) = pregs.lo match {
+                                .gp(g) => (RegClass.gpr64, PReg.gp(g.raw_u8()).unwrap()),
+                                .xmm(x) => (RegClass.vec128, PReg.vec_reg(x.raw_u8()).unwrap()),
+                            }
+                            let (hi_cls, hi_preg) = pregs.hi match {
+                                .gp(g) => (RegClass.gpr64, PReg.gp(g.raw_u8()).unwrap()),
+                                .xmm(x) => (RegClass.vec128, PReg.vec_reg(x.raw_u8()).unwrap()),
+                            }
+                            let raw_lo = self.func.try_new_vreg(lo_cls)! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            let raw_hi = self.func.try_new_vreg(hi_cls)! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            let id0 = self
+                                .func
+                                .try_push_inst(
+                                    X86MachOp.nop.code(),
+                                    [MachOperand.fixed_def_reg(raw_lo, lo_cls, lo_preg)].as_slice(),
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            let id1 = self
+                                .func
+                                .try_push_inst(
+                                    X86MachOp.nop.code(),
+                                    [MachOperand.fixed_def_reg(raw_hi, hi_cls, hi_preg)].as_slice(),
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            bb.insts.try_push(id0)!;
+                            bb.insts.try_push(id1)!;
+                            pending_pair_stores.try_push((v, raw_lo, lo_cls, raw_hi, hi_cls))!;
+                        } else {
+                            pending_stack_pairs.try_push((v, stack_word))!;
+                            stack_word += 2i32;
+                        }
+                    } else if kind == .scalar_xmm {
+                        if cursor.try_alloc_xmm(self.abi) is xr? do {
+                            let raw_x = self.func.try_new_vreg(RegClass.vec128)! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            let xp = PReg.vec_reg(xr.raw_u8()).unwrap();
+                            let id = self
+                                .func
+                                .try_push_inst(
+                                    X86MachOp.nop.code(),
+                                    [MachOperand.fixed_def_reg(raw_x, RegClass.vec128, xp)].as_slice(),
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            bb.insts.try_push(id)!;
+                            pending_xmm_to_gpr.try_push((v, raw_x))!;
+                        } else {
+                            pending_stack_args.try_push((v, stack_word))!;
+                            stack_word += 1i32;
+                        }
+                    } else {
+                        if cursor.try_alloc_gp(self.abi) is gr? do {
+                            let arg_preg = PReg.gp(gr.raw_u8()).unwrap();
                             let raw_arg = self.func.try_new_vreg(RegClass.gpr64)! {
                                 _ => return error X86CodegenErr.MachIrFailure,
                             }
-                            let ops = [MachOperand.fixed_def_reg(raw_arg, RegClass.gpr64, arg_preg)];
-                            let id = self.func.try_push_inst(X86MachOp.nop.code(), ops.as_slice())! {
+                            let id = self
+                                .func
+                                .try_push_inst(
+                                    X86MachOp.nop.code(),
+                                    [MachOperand.fixed_def_reg(raw_arg, RegClass.gpr64, arg_preg)].as_slice(),
+                                )! {
                                 _ => return error X86CodegenErr.MachIrFailure,
                             }
                             bb.insts.try_push(id)!;
                             pending_arg_copies.try_push((v, raw_arg))!;
                         } else {
-                            let stack_idx = (ai - gp_cap).as(i32);
-                            pending_stack_args.try_push((v, stack_idx))!;
+                            pending_stack_args.try_push((v, stack_word))!;
+                            stack_word += 1i32;
+                        }
+                    }
+                }
+            } else {
+                for ai in 0usize..row.args.len_usize() {
+                    if graph.extra_word(row.args.start_usize() + ai) is raw_v? do {
+                        if FlowValId.new(raw_v) is fv? do {
+                            let v = self.try_get_val_vreg(fv, RegClass.gpr64)!;
+                            if ai < gp_cap {
+                                let arg_hw = self.abi.gp_args[ai].*.raw_u8();
+                                let arg_preg = PReg.gp(arg_hw).unwrap();
+                                let raw_arg = self.func.try_new_vreg(RegClass.gpr64)! {
+                                    _ => return error X86CodegenErr.MachIrFailure,
+                                }
+                                let ops = [MachOperand.fixed_def_reg(raw_arg, RegClass.gpr64, arg_preg)];
+                                let id = self.func.try_push_inst(X86MachOp.nop.code(), ops.as_slice())! {
+                                    _ => return error X86CodegenErr.MachIrFailure,
+                                }
+                                bb.insts.try_push(id)!;
+                                pending_arg_copies.try_push((v, raw_arg))!;
+                            } else {
+                                let stack_idx = (ai - gp_cap).as(i32);
+                                pending_stack_args.try_push((v, stack_idx))!;
+                            }
                         }
                     }
                 }
@@ -2799,6 +3017,73 @@ where
                 }
                 bb.insts.try_push(cid)!;
             }
+            for xi in 0usize..pending_xmm_to_gpr.len() {
+                let (v, raw_x) = pending_xmm_to_gpr.get(xi).unwrap();
+                let cid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.vmovq_ry.code(),
+                        [
+                            MachOperand.def_reg(v, RegClass.gpr64),
+                            MachOperand.use_reg(raw_x, RegClass.vec128),
+                        ].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                bb.insts.try_push(cid)!;
+            }
+            var wf = MachInstFlags.empty();
+            wf.has_mem_write = true;
+            for pi in 0usize..pending_pair_stores.len() {
+                let (v, raw_lo, lo_cls, raw_hi, hi_cls) = pending_pair_stores.get(pi).unwrap();
+                let slot_id = self
+                    .func
+                    .try_add_spill_slot(
+                        SpillSlotDesc { size_bytes: 16u32, align_bytes: 8u32, kind: SpillSlotKind.local_var },
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let lid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.lea_disp.code(),
+                        [
+                            MachOperand.def_reg(v, RegClass.gpr64),
+                            MachOperand.slot_ref(slot_id, RegClass.gpr64),
+                        ].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                bb.insts.try_push(lid)!;
+                let s0 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_mr64.code(),
+                        [
+                            MachOperand.use_reg(v, RegClass.gpr64),
+                            MachOperand.use_reg(raw_lo, lo_cls),
+                            MachOperand.imm_i32(0i32),
+                        ].as_slice(),
+                        .flags = wf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let s1 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_mr64.code(),
+                        [
+                            MachOperand.use_reg(v, RegClass.gpr64),
+                            MachOperand.use_reg(raw_hi, hi_cls),
+                            MachOperand.imm_i32(8i32),
+                        ].as_slice(),
+                        .flags = wf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                bb.insts.try_push(s0)!;
+                bb.insts.try_push(s1)!;
+            }
             var rf = MachInstFlags.empty();
             rf.has_mem_read = true;
             for si in 0usize..pending_stack_args.len() {
@@ -2813,6 +3098,83 @@ where
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
                 bb.insts.try_push(lid)!;
+            }
+            for spi in 0usize..pending_stack_pairs.len() {
+                let (v, stack_word) = pending_stack_pairs.get(spi).unwrap();
+                let slot_id = self
+                    .func
+                    .try_add_spill_slot(
+                        SpillSlotDesc { size_bytes: 16u32, align_bytes: 8u32, kind: SpillSlotKind.local_var },
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let lid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.lea_disp.code(),
+                        [
+                            MachOperand.def_reg(v, RegClass.gpr64),
+                            MachOperand.slot_ref(slot_id, RegClass.gpr64),
+                        ].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let w0 = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let w1 = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let ld0 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.load_stack_arg.code(),
+                        [MachOperand.def_reg(w0, RegClass.gpr64), MachOperand.imm_i32(stack_word)].as_slice(),
+                        .flags = rf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let ld1 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.load_stack_arg.code(),
+                        [MachOperand.def_reg(w1, RegClass.gpr64), MachOperand.imm_i32(stack_word + 1i32)]
+                            .as_slice(),
+                        .flags = rf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let st0 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_mr64.code(),
+                        [
+                            MachOperand.use_reg(v, RegClass.gpr64),
+                            MachOperand.use_reg(w0, RegClass.gpr64),
+                            MachOperand.imm_i32(0i32),
+                        ].as_slice(),
+                        .flags = wf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let st1 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_mr64.code(),
+                        [
+                            MachOperand.use_reg(v, RegClass.gpr64),
+                            MachOperand.use_reg(w1, RegClass.gpr64),
+                            MachOperand.imm_i32(8i32),
+                        ].as_slice(),
+                        .flags = wf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                bb.insts.try_push(lid)!;
+                bb.insts.try_push(ld0)!;
+                bb.insts.try_push(ld1)!;
+                bb.insts.try_push(st0)!;
+                bb.insts.try_push(st1)!;
             }
         } else {
             for ai in 0usize..row.args.len_usize() {

@@ -2,7 +2,22 @@
     `luna_target_x86_64` — explicit public API re-exports (no wildcard `pub use`).
 -}
 pub use schedule.{x86_post_ra_desc, x86_pre_ra_latency}
-pub use abi.{AbiRegSpec, CallingConv, OsdcContextLayout, gp_mask_2, gp_mask_6}
+pub use abi.{
+    AbiRegSpec,
+    CallingConv,
+    OsdcContextLayout,
+    SYSV_ARG_ABI_MAGIC,
+    SYSV_PAIR_ABI_MAGIC,
+    SysVArgCursor,
+    SysVEightbyteClass,
+    SysVPairLayout,
+    SysVPairRegs,
+    SysVParamAbiMap,
+    SysVParamKind,
+    SysVRegLoc,
+    gp_mask_2,
+    gp_mask_6,
+}
 pub use branch_threading.try_thread_boolean_joins;
 pub use crocus_rules.{BUILTIN_CROCUS_RULE_COUNT, CrocusRule, builtin_crocus_rules, count_enabled_rules}
 pub use emit_mach.{EmitMachConfig, EmitMachOutput, emit_mach_func_x86, try_emit_mach_func_x86}
@@ -102,5 +117,6 @@ pub use tpde.{
 }
 
 use enum_ordinal_tests;
+use r3b_closure_tests;
 use simd_swizzle_sse2_tests;
 use tests;

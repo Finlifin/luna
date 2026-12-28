@@ -14,9 +14,11 @@ use isel.X86MachOp;
 use isel_state.{
     IselState,
     checked_add_disp,
+    is_int128_ty,
     pow2_shift_i32,
     scalar_float_bit_width,
     scalar_int_bit_width,
+    scalar_int_is_signed,
     xmm_binary,
 }
 use luna_flow_ir.{
@@ -31,7 +33,16 @@ use luna_flow_ir.{
     FlowScalarConvKind,
     FlowValId,
 }
-use luna_mach_ir.{MachInstFlags, MachInstId, MachOperand, PReg, RegClass, VReg}
+use luna_mach_ir.{
+    MachInstFlags,
+    MachInstId,
+    MachOperand,
+    PReg,
+    RegClass,
+    SpillSlotDesc,
+    SpillSlotKind,
+    VReg,
+}
 use luna_pool.TermId;
 use regs.CondCode;
 use schedule.scalar_fp_class;
@@ -1133,9 +1144,13 @@ where
             }
         }
 
+        let is_checked_trap = pkt.aux.len_usize() >= 2usize and graph.packet_aux(pkt, 1usize) == 0u32;
+
         -- Elide `bit_shl(idx, 1|2|3)` / `int_mul(idx, 2|4|8)` whose ALL uses fold into SIB `base + idx*scale`!
         if
             hot.flags.no_trap
+                and not is_checked_trap
+                and not is_int128_ty(hot.result_ty)
                 and not self.is_mask32_only_fused(out_slot)
                 and self.is_scaled_only_fused(out_slot)
         {
@@ -1206,6 +1221,148 @@ where
 
         let rhs_v? = graph
             .packet_val_in(pkt, 1usize) else { return error X86CodegenErr.MalformedFlowGraph; }
+
+        let is_signed = scalar_int_is_signed(hot.result_ty);
+
+        -- Double-word 128-bit (`u128`/`i128`) arithmetic lowering into dedicated MachIR `int128_binop`.
+        if is_int128_ty(hot.result_ty) {
+            let slot_id = self
+                .func
+                .try_add_spill_slot(
+                    SpillSlotDesc { size_bytes: 16u32, align_bytes: 8u32, kind: SpillSlotKind.local_var },
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let lid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.lea_disp.code(),
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.slot_ref(slot_id, RegClass.gpr64)]
+                        .as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(lid)!;
+            let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+            let r_r = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
+            let d_c = self.try_copy_gpr(insts, dst)!;
+            let l_c = self.try_copy_gpr(insts, l_r)!;
+            let r_c = self.try_copy_gpr(insts, r_r)!;
+            let shift_rhs_is_ptr =
+                (not rhs_v.is_region_arg())
+                    and FlowNodeId
+                        .from_index(rhs_v.slot_index())
+                        .and_then(|rn| graph.result_ty_of(rn))
+                        .map(|t| is_int128_ty(t))
+                        .unwrap_or(false);
+            let mode_bits =
+                (if is_signed { 1i32 } else { 0i32 })
+                    + (if is_checked_trap { 2i32 } else { 0i32 })
+                    + (if shift_rhs_is_ptr { 4i32 } else { 0i32 });
+            var flags = MachInstFlags.empty();
+            flags.has_mem_read = true;
+            flags.has_mem_write = true;
+            flags.has_side_effect = is_checked_trap;
+            flags.defs_flags = true;
+            let ops = [
+                MachOperand.fixed_use_reg(d_c, RegClass.gpr64, PReg.gp(7u8).unwrap()), -- rdi
+                MachOperand.fixed_use_reg(l_c, RegClass.gpr64, PReg.gp(6u8).unwrap()), -- rsi
+                MachOperand.fixed_use_reg(r_c, RegClass.gpr64, PReg.gp(8u8).unwrap()), -- r8
+                MachOperand.imm_i32(bin_op.code().as(i32)),
+                MachOperand.imm_i32(mode_bits),
+                MachOperand.clobber(PReg.gp(0u8).unwrap(), RegClass.gpr64),  -- rax
+                MachOperand.clobber(PReg.gp(1u8).unwrap(), RegClass.gpr64),  -- rcx
+                MachOperand.clobber(PReg.gp(2u8).unwrap(), RegClass.gpr64),  -- rdx
+                MachOperand.clobber(PReg.gp(9u8).unwrap(), RegClass.gpr64),  -- r9
+                MachOperand.clobber(PReg.gp(10u8).unwrap(), RegClass.gpr64), -- r10
+            ];
+            let id = self.func.try_push_inst(X86MachOp.int128_binop.code(), ops.as_slice(), .flags = flags)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+            return;
+        }
+
+        -- Checked overflow (`OverflowMode.checked_trap`) for 8/16/32/64-bit signed & unsigned `add`/`sub`/`mul`.
+        if is_checked_trap and (bin_op == .int_add or bin_op == .int_sub or bin_op == .int_mul) {
+            let bits = scalar_int_bit_width(hot.result_ty).unwrap_or(64u32);
+            let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+            let r_r = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
+            var flags = MachInstFlags.empty();
+            flags.has_side_effect = true;
+            flags.defs_flags = true;
+            if bin_op == .int_mul and (not is_signed or bits == 8u32) {
+                let l_c = self.try_copy_gpr(insts, l_r)!;
+                let r_c = self.try_copy_gpr(insts, r_r)!;
+                let rax_p = PReg.gp(0u8).unwrap();
+                let rdx_p = PReg.gp(2u8).unwrap();
+                let res_rax = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let ops = [
+                    MachOperand.fixed_def_reg(res_rax, RegClass.gpr64, rax_p),
+                    MachOperand.fixed_use_reg(l_c, RegClass.gpr64, rax_p),
+                    MachOperand.use_reg(r_c, RegClass.gpr64),
+                    MachOperand.imm_i32(bits.as(i32)),
+                    MachOperand.imm_i32(if is_signed { 1i32 } else { 0i32 }),
+                    MachOperand.clobber(rdx_p, RegClass.gpr64),
+                ];
+                let id = self
+                    .func
+                    .try_push_inst(X86MachOp.mul_fixed_checked.code(), ops.as_slice(), .flags = flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+                var cf = MachInstFlags.empty();
+                cf.is_copy = true;
+                let cid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_rr64.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(res_rax, RegClass.gpr64),
+                        ].as_slice(),
+                        .flags = cf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(cid)!;
+            } else if bin_op == .int_mul {
+                let ops = [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.use_reg(l_r, RegClass.gpr64),
+                    MachOperand.use_reg(r_r, RegClass.gpr64),
+                    MachOperand.imm_i32(bits.as(i32)),
+                ];
+                let id = self
+                    .func
+                    .try_push_inst(X86MachOp.imul_checked.code(), ops.as_slice(), .flags = flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+            } else {
+                let ck_op = if bin_op == .int_add { X86MachOp.add_checked } else { X86MachOp.sub_checked }
+                let ops = [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.use_reg(l_r, RegClass.gpr64),
+                    MachOperand.use_reg(r_r, RegClass.gpr64),
+                    MachOperand.imm_i32(bits.as(i32)),
+                    MachOperand.imm_i32(if is_signed { 1i32 } else { 0i32 }),
+                ];
+                let id = self.func.try_push_inst(ck_op.code(), ops.as_slice(), .flags = flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+            }
+            if bits == 8u32 or bits == 16u32 {
+                self.node_is_zext32.set(out_slot, not is_signed);
+                self.node_is_sext32.set(out_slot, true);
+            } else if bits == 32u32 {
+                self.node_is_zext32.set(out_slot, true);
+            }
+            return;
+        }
 
         -- A logical shift discards exactly the swapped high input word.
         -- BSWAP r32 also clears the upper half of the result. Keep the
@@ -1745,6 +1902,69 @@ where
         let s_r = self.try_get_val_vreg(src_v, RegClass.gpr64)!;
         let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
         let feats = self.features.*;
+        let res_ty_opt = graph.result_ty_of(nid);
+        let is_checked_trap =
+            sub_op == 0u32 and pkt.aux.len_usize() >= 2usize and graph.packet_aux(pkt, 1usize) == 0u32;
+        let is_signed = res_ty_opt.map(|t| scalar_int_is_signed(t)).unwrap_or(true);
+        if (sub_op == 0u32 or sub_op == 1u32) and res_ty_opt.map(|t| is_int128_ty(t)).unwrap_or(false) {
+            let slot_id = self
+                .func
+                .try_add_spill_slot(
+                    SpillSlotDesc { size_bytes: 16u32, align_bytes: 8u32, kind: SpillSlotKind.local_var },
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let lid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.lea_disp.code(),
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.slot_ref(slot_id, RegClass.gpr64)]
+                        .as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(lid)!;
+            let d_c = self.try_copy_gpr(insts, dst)!;
+            let s_c = self.try_copy_gpr(insts, s_r)!;
+            let mode_bits =
+                (if sub_op == 1u32 { 1i32 } else { 0i32 })
+                    + (if is_signed { 2i32 } else { 0i32 })
+                    + (if is_checked_trap { 4i32 } else { 0i32 });
+            var flags = MachInstFlags.empty();
+            flags.has_mem_read = true;
+            flags.has_mem_write = true;
+            flags.has_side_effect = is_checked_trap;
+            flags.defs_flags = true;
+            let ops = [
+                MachOperand.fixed_use_reg(d_c, RegClass.gpr64, PReg.gp(7u8).unwrap()), -- rdi
+                MachOperand.fixed_use_reg(s_c, RegClass.gpr64, PReg.gp(6u8).unwrap()), -- rsi
+                MachOperand.imm_i32(mode_bits),
+                MachOperand.clobber(PReg.gp(0u8).unwrap(), RegClass.gpr64), -- rax
+                MachOperand.clobber(PReg.gp(2u8).unwrap(), RegClass.gpr64), -- rdx
+            ];
+            let id = self.func.try_push_inst(X86MachOp.int128_neg.code(), ops.as_slice(), .flags = flags)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+            return;
+        }
+        if is_checked_trap {
+            let bits = res_ty_opt.and_then(|t| scalar_int_bit_width(t)).unwrap_or(64u32);
+            var flags = MachInstFlags.empty();
+            flags.has_side_effect = true;
+            flags.defs_flags = true;
+            let ops = [
+                MachOperand.def_reg(dst, RegClass.gpr64),
+                MachOperand.use_reg(s_r, RegClass.gpr64),
+                MachOperand.imm_i32(bits.as(i32)),
+                MachOperand.imm_i32(if is_signed { 1i32 } else { 0i32 }),
+            ];
+            let id = self.func.try_push_inst(X86MachOp.neg_checked.code(), ops.as_slice(), .flags = flags)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+            return;
+        }
         sub_op match {
             6u32 => {
                 if feats.bmi1 {
@@ -3357,7 +3577,65 @@ where
         }
         let cmp_kind =
             graph.packet_aux(pkt, 0usize).and_then(|c| FlowCmpKind.from_code(c)).unwrap_or(FlowCmpKind.eq);
-        let float_bits = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+        let aux_bits = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+        let lhs_is_128 =
+            (not raw_lhs_v.is_region_arg())
+                and FlowNodeId
+                    .from_index(raw_lhs_v.slot_index())
+                    .and_then(|n| graph.result_ty_of(n))
+                    .map(|t| is_int128_ty(t))
+                    .unwrap_or(false);
+        let rhs_is_128 =
+            (not raw_rhs_v.is_region_arg())
+                and FlowNodeId
+                    .from_index(raw_rhs_v.slot_index())
+                    .and_then(|n| graph.result_ty_of(n))
+                    .map(|t| is_int128_ty(t))
+                    .unwrap_or(false);
+        if aux_bits == 128u32 or lhs_is_128 or rhs_is_128 {
+            let l_r = self.try_get_val_vreg(raw_lhs_v, RegClass.gpr64)!;
+            let r_r = self.try_get_val_vreg(raw_rhs_v, RegClass.gpr64)!;
+            let l_c = self.try_copy_gpr(insts, l_r)!;
+            let r_c = self.try_copy_gpr(insts, r_r)!;
+            let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+            let res_rax = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            var flags = MachInstFlags.empty();
+            flags.has_mem_read = true;
+            flags.defs_flags = true;
+            let ops = [
+                MachOperand.fixed_def_reg(res_rax, RegClass.gpr64, PReg.gp(0u8).unwrap()), -- rax
+                MachOperand.fixed_use_reg(l_c, RegClass.gpr64, PReg.gp(6u8).unwrap()),     -- rsi
+                MachOperand.fixed_use_reg(r_c, RegClass.gpr64, PReg.gp(8u8).unwrap()),     -- r8
+                MachOperand.imm_i32(cmp_kind.code().as(i32)),
+                MachOperand.clobber(PReg.gp(1u8).unwrap(), RegClass.gpr64), -- rcx
+                MachOperand.clobber(PReg.gp(2u8).unwrap(), RegClass.gpr64), -- rdx
+            ];
+            let id = self.func.try_push_inst(X86MachOp.int128_cmp.code(), ops.as_slice(), .flags = flags)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+            var cf = MachInstFlags.empty();
+            cf.is_copy = true;
+            let cid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_rr64.code(),
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.use_reg(res_rax, RegClass.gpr64),
+                    ].as_slice(),
+                    .flags = cf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(cid)!;
+            self.node_is_zext32.set(out_slot, true);
+            self.node_is_sext32.set(out_slot, true);
+            return;
+        }
+        let float_bits = aux_bits;
         if float_bits == 32u32 or float_bits == 64u32 {
             let left = self.try_get_val_vreg(raw_lhs_v, RegClass.gpr64)!;
             let right = self.try_get_val_vreg(raw_rhs_v, RegClass.gpr64)!;

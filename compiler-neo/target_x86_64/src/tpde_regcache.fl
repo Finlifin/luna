@@ -10,7 +10,7 @@
     - Non-fixed registers are flushed at CFG merge boundaries and never dropped
       early inside a loop (`loop_depth > 0`).
 -}
-use abi.AbiRegSpec;
+use abi.{AbiRegSpec, SysVPairLayout}
 use encode.CodeBuffer;
 use errors.{X86CodegenErr, X86EncodeErr}
 use fixup.LabelId;
@@ -29,7 +29,7 @@ use luna_mach_ir.{
     tpde_align_up_u32,
 }
 use luna_pipeline.{BB_FLAG_CAN_FALLTHROUGH, BB_FLAG_LOOP_HEADER, BbLayoutEntry}
-use regs.{Gpr64, MemAddr, YmmReg}
+use regs.{Gpr64, MemAddr, XmmReg, YmmReg}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use tpde.TpdeRegLock;
@@ -153,6 +153,7 @@ where
     regs: TpdeRegFile,
     abi: AbiRegSpec,
     features: IsaFeatureMask,
+    sysv_ret_pair: ?SysVPairLayout,
     vals: TpdeValueTable<.A = A, .allocator = alloc>,
     frame: TpdeFrameAllocator<.A = A, .allocator = alloc>,
     plan: TpdeLinearPlan<.A = A, .allocator = alloc>,
@@ -163,6 +164,7 @@ where
     used_avx2: bool,
     last_written_slot: ?usize,
     epilogue_label: LabelId,
+    trap_label: ?LabelId,
 
     impl use tpde_arith.arith;
     impl use tpde_mem.mem;
@@ -182,6 +184,19 @@ where
     fn node_slot_of(*self, nid: FlowNodeId) -> usize = nid.index();
 
     fn try_ensure_slot(*self, idx: usize) -> !AllocErr void = self.vals.try_ensure_slot(idx);
+
+    fn mark_vec_used(*self, x: XmmReg) {
+        self.vec_used.* = builtin.math.bit_or(self.vec_used.*, x.bit_mask().as(u16));
+    }
+
+    fn try_get_trap_label(*self) -> ![AllocErr, X86CodegenErr] LabelId {
+        if self.trap_label.* is lbl? do {
+            return lbl;
+        }
+        let lbl = map_tpde_enc(self.code.try_alloc_label())!;
+        self.trap_label.* = lbl;
+        lbl
+    }
 
     fn alloc_frame_slot(*self, size: u32, align: u32) -> i32 = self.frame.alloc_slot(size, align);
 

@@ -13,7 +13,7 @@ use encode.CodeBuffer;
 use errors.X86EncodeErr;
 use isa.{EncodedMem, EvexInst, EvexLen, LegacyInst, LegacyPrefix, OpcodeBytes, VexMap, VexPp, WriteMask}
 use luna_flow_ir.{FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowScalarConvKind}
-use regs.{CondCode, Gpr64, OpSize, XmmReg}
+use regs.{CondCode, Gpr64, MemAddr, OpSize, XmmReg}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -49,6 +49,24 @@ where
                         src.bit3(),
                     ),
             )
+    }
+
+    -- Legacy SSE2 `MOVSS`/`MOVSD xmm, m32/m64` (`F3/F2 0F 10 /r`, zero VEX bytes).
+    pub fn try_mov_scalar_xm(*self, dst: XmmReg, addr: MemAddr, single: bool) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let p = if single { LegacyPrefix.pf3 } else { LegacyPrefix.pf2 }
+        self.try_emit_legacy_unchecked(LegacyInst.sse_mem(p, OpcodeBytes.op2_0f(0x10u8), dst, addr))
+    }
+
+    -- Legacy SSE2 `MOVSS`/`MOVSD m32/m64, xmm` (`F3/F2 0F 11 /r`, zero VEX bytes).
+    pub fn try_mov_scalar_mx(*self, addr: MemAddr, src: XmmReg, single: bool) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let p = if single { LegacyPrefix.pf3 } else { LegacyPrefix.pf2 }
+        self.try_emit_legacy_unchecked(LegacyInst.sse_mem(p, OpcodeBytes.op2_0f(0x11u8), src, addr))
     }
 
     pub fn try_movd_xr(*self, dst: XmmReg, src: Gpr64) -> !AllocErr void

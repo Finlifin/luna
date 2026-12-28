@@ -3,8 +3,11 @@
     attached to `CodeBuffer` via `impl:alu`.
 -}
 use encode.CodeBuffer;
+use errors.X86EncodeErr;
+use fixup.LabelId;
 use isa.{InstImm, LegacyInst, OpcodeBytes, fits_i8}
-use regs.{Gpr64, OpSize}
+use luna_flow_ir.{FlowCmpKind, FlowIntBinOp}
+use regs.{CondCode, Gpr64, MemAddr, OpSize}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
@@ -17,6 +20,72 @@ where
     -- =========================================================================
     -- Baseline x86-64 ALU, Multiply/Divide, Shifts, and BSWAP
     -- =========================================================================
+    pub fn try_add_rr8(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b8, OpcodeBytes.op1(0x00u8), dst, src))
+    }
+
+    pub fn try_add_rr16(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b16, OpcodeBytes.op1(0x01u8), dst, src))
+    }
+
+    pub fn try_sub_rr8(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b8, OpcodeBytes.op1(0x28u8), dst, src))
+    }
+
+    pub fn try_sub_rr16(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b16, OpcodeBytes.op1(0x29u8), dst, src))
+    }
+
+    pub fn try_adc_rr64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_alu_rr(true, 0x11u8, dst, src)
+    }
+
+    pub fn try_sbb_rr64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_alu_rr(true, 0x19u8, dst, src)
+    }
+
+    pub fn try_adc_ri32(*self, dst: Gpr64, imm: i32) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_alu_ri32(true, 2, dst, imm)
+    }
+
+    pub fn try_sbb_ri32(*self, dst: Gpr64, imm: i32) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_alu_ri32(true, 3, dst, imm)
+    }
+
+    pub fn try_test_ri8(*self, dst: Gpr64, imm: u8) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_rm_ext(OpSize.b8, OpcodeBytes.op1(0xF6u8), 0, dst, .imm = InstImm.imm8(imm)),
+            )
+    }
+
     pub fn try_add_rr64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
@@ -273,6 +342,38 @@ where
         self.try_unary_f7(true, 2, dst)
     }
 
+    -- Intel SDM: `F6 /4` (`MUL r/m8`: `AX := unsigned AL * r/m8`, CF=OF=1 iff AH != 0).
+    pub fn try_mul_r8(*self, src: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_ext(OpSize.b8, OpcodeBytes.op1(0xF6u8), 4, src))
+    }
+
+    -- Intel SDM: `66 F7 /4` (`MUL r/m16`: `DX:AX := unsigned AX * r/m16`, CF=OF=1 iff DX != 0).
+    pub fn try_mul_r16(*self, src: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_ext(OpSize.b16, OpcodeBytes.op1(0xF7u8), 4, src))
+    }
+
+    -- Intel SDM: `F7 /4` (`MUL r/m32`: `EDX:EAX := unsigned EAX * r/m32`, CF=OF=1 iff EDX != 0).
+    pub fn try_mul_r32(*self, src: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_unary_f7(false, 4, src)
+    }
+
+    -- Intel SDM: `F6 /5` (`IMUL r/m8`: `AX := signed AL * r/m8`, CF=OF=1 iff AX != sign_ext(AL)).
+    pub fn try_imul_r8(*self, src: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_ext(OpSize.b8, OpcodeBytes.op1(0xF6u8), 5, src))
+    }
+
     -- Intel SDM: `REX.W + F7 /4` (`MUL r/m64`: `RDX:RAX := unsigned RAX * r/m64`).
     pub fn try_mul_r64(*self, src: Gpr64) -> !AllocErr void
     where
@@ -315,6 +416,20 @@ where
         outcomes self.emit_outcomes(alloc),
     {
         self.try_unary_f7(true, 7, divisor)
+    }
+
+    pub fn try_neg_r8(*self, dst: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_ext(OpSize.b8, OpcodeBytes.op1(0xF6u8), 3, dst))
+    }
+
+    pub fn try_neg_r16(*self, dst: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_ext(OpSize.b16, OpcodeBytes.op1(0xF7u8), 3, dst))
     }
 
     pub fn try_neg_r64(*self, dst: Gpr64) -> !AllocErr void
@@ -399,6 +514,58 @@ where
         outcomes self.emit_outcomes(alloc),
     {
         self.try_shift_cl(true, 7, dst)
+    }
+
+    pub fn try_shld_rr_cl64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        -- Intel SDM: `REX.W + 0F A5 /r` (`SHLD r/m64, r64, CL`).
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b64, OpcodeBytes.op2_0f(0xA5u8), dst, src))
+    }
+
+    pub fn try_shrd_rr_cl64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        -- Intel SDM: `REX.W + 0F AD /r` (`SHRD r/m64, r64, CL`).
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b64, OpcodeBytes.op2_0f(0xADu8), dst, src))
+    }
+
+    pub fn try_shld_rri8_64(*self, dst: Gpr64, src: Gpr64, count: u6) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        -- Intel SDM: `REX.W + 0F A4 /r ib` (`SHLD r/m64, r64, imm8`).
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .gpr_rm_r(
+                        OpSize.b64,
+                        OpcodeBytes.op2_0f(0xA4u8),
+                        dst,
+                        src,
+                        .imm = InstImm.imm8(count.as(u8)),
+                    ),
+            )
+    }
+
+    pub fn try_shrd_rri8_64(*self, dst: Gpr64, src: Gpr64, count: u6) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        -- Intel SDM: `REX.W + 0F AC /r ib` (`SHRD r/m64, r64, imm8`).
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .gpr_rm_r(
+                        OpSize.b64,
+                        OpcodeBytes.op2_0f(0xACu8),
+                        dst,
+                        src,
+                        .imm = InstImm.imm8(count.as(u8)),
+                    ),
+            )
     }
 
     pub fn try_rol_cl(*self, dst: Gpr64) -> !AllocErr void
@@ -612,6 +779,16 @@ where
         deliver_alloc<alloc>(self.try_imul_rr64(dst, src))
     }
 
+    pub fn try_imul_rr16(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_rm_r(OpSize.b16, OpcodeBytes.op2_0f(0xAFu8), src, dst),
+            )
+    }
+
     pub fn try_imul_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
@@ -815,5 +992,490 @@ where
         outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_bswap_r32(reg))
+    }
+
+    -- =========================================================================
+    -- Shared `OverflowMode.checked_trap` & `u128`/`i128` Double-Word Emitters
+    -- (Shared verbatim by Track 1 TPDE and Track 2 `emit_mach_inst`.)
+    -- =========================================================================
+    pub fn try_emit_checked_add_sub(
+        *self,
+        dst: Gpr64,
+        lhs: Gpr64,
+        rhs: Gpr64,
+        bits: u32,
+        is_signed: bool,
+        is_sub: bool,
+        trap_lbl: LabelId,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        let eff_rhs = if dst == rhs and dst != lhs {
+            self.try_mov_rr64(Gpr64.r11, rhs)!;
+            Gpr64.r11
+        } else {
+            rhs
+        }
+        if dst != lhs {
+            self.try_mov_rr64(dst, lhs)!;
+        }
+        if is_sub {
+            bits match {
+                8u32 => self.try_sub_rr8(dst, eff_rhs)!,
+                16u32 => self.try_sub_rr16(dst, eff_rhs)!,
+                32u32 => self.try_sub_rr32(dst, eff_rhs)!,
+                _ => self.try_sub_rr64(dst, eff_rhs)!,
+            }
+        } else {
+            bits match {
+                8u32 => self.try_add_rr8(dst, eff_rhs)!,
+                16u32 => self.try_add_rr16(dst, eff_rhs)!,
+                32u32 => self.try_add_rr32(dst, eff_rhs)!,
+                _ => self.try_add_rr64(dst, eff_rhs)!,
+            }
+        }
+        let cc = if is_signed { CondCode.o } else { CondCode.b }
+        self.try_jcc_label(cc, trap_lbl)!;
+        if bits == 8u32 {
+            if is_signed {
+                self.try_movsx_r64_r8(dst, dst)!;
+            } else {
+                self.try_movzx_r64_r8(dst, dst)!;
+            }
+        } else if bits == 16u32 {
+            if is_signed {
+                self.try_movsx_r64_r16(dst, dst)!;
+            } else {
+                self.try_movzx_r64_r16(dst, dst)!;
+            }
+        }
+    }
+
+    pub fn try_emit_checked_imul(
+        *self,
+        dst: Gpr64,
+        lhs: Gpr64,
+        rhs: Gpr64,
+        bits: u32,
+        trap_lbl: LabelId,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        let eff_rhs = if dst == rhs and dst != lhs {
+            self.try_mov_rr64(Gpr64.r11, rhs)!;
+            Gpr64.r11
+        } else {
+            rhs
+        }
+        if dst != lhs {
+            self.try_mov_rr64(dst, lhs)!;
+        }
+        bits match {
+            16u32 => self.try_imul_rr16(dst, eff_rhs)!,
+            32u32 => self.try_imul_rr32(dst, eff_rhs)!,
+            _ => self.try_imul_rr64(dst, eff_rhs)!,
+        }
+        self.try_jcc_label(CondCode.o, trap_lbl)!;
+        if bits == 16u32 {
+            self.try_movsx_r64_r16(dst, dst)!;
+        }
+    }
+
+    -- Fixed-`rax` checked multiply (unsigned 8/16/32/64 via `mul`, signed 8 via `imul r8`).
+    -- Expects `lhs` in `rax`, `rhs` in any GPR; writes result to `rax`, clobbers `rdx`.
+    pub fn try_emit_checked_mul_fixed(
+        *self,
+        rhs: Gpr64,
+        bits: u32,
+        is_signed: bool,
+        trap_lbl: LabelId,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        bits match {
+            8u32 => {
+                if is_signed {
+                    self.try_imul_r8(rhs)!;
+                    self.try_jcc_label(CondCode.o, trap_lbl)!;
+                    self.try_movsx_r64_r8(Gpr64.rax, Gpr64.rax)!;
+                } else {
+                    self.try_mul_r8(rhs)!;
+                    self.try_jcc_label(CondCode.b, trap_lbl)!;
+                    self.try_movzx_r64_r8(Gpr64.rax, Gpr64.rax)!;
+                }
+            },
+            16u32 => {
+                self.try_mul_r16(rhs)!;
+                self.try_jcc_label(CondCode.b, trap_lbl)!;
+                self.try_movzx_r64_r16(Gpr64.rax, Gpr64.rax)!;
+            },
+            32u32 => {
+                self.try_mul_r32(rhs)!;
+                self.try_jcc_label(CondCode.b, trap_lbl)!;
+            },
+            _ => {
+                self.try_mul_r64(rhs)!;
+                self.try_jcc_label(CondCode.b, trap_lbl)!;
+            },
+        }
+    }
+
+    pub fn try_emit_checked_neg(
+        *self,
+        dst: Gpr64,
+        src: Gpr64,
+        bits: u32,
+        is_signed: bool,
+        trap_lbl: LabelId,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        if dst != src {
+            self.try_mov_rr64(dst, src)!;
+        }
+        bits match {
+            8u32 => self.try_neg_r8(dst)!,
+            16u32 => self.try_neg_r16(dst)!,
+            32u32 => self.try_neg_r32(dst)!,
+            _ => self.try_neg_r64(dst)!,
+        }
+        let cc = if is_signed { CondCode.o } else { CondCode.b }
+        self.try_jcc_label(cc, trap_lbl)!;
+        if bits == 8u32 {
+            if is_signed {
+                self.try_movsx_r64_r8(dst, dst)!;
+            } else {
+                self.try_movzx_r64_r8(dst, dst)!;
+            }
+        } else if bits == 16u32 {
+            if is_signed {
+                self.try_movsx_r64_r16(dst, dst)!;
+            } else {
+                self.try_movzx_r64_r16(dst, dst)!;
+            }
+        }
+    }
+
+    -- Double-word 128-bit binary arithmetic (`u128`/`i128` stored little-endian `[+0: lo, +8: hi]`).
+    -- Fixed contract: `rdi = dst_ptr`, `rsi = lhs_ptr`, `r8 = rhs_ptr` (or scalar shift count when
+    -- `shift_rhs_is_ptr == false`); scratches `rax, rcx, rdx, r9, r10, r11`.
+    pub fn try_emit_int128_binop(
+        *self,
+        op: FlowIntBinOp,
+        is_signed: bool,
+        checked: bool,
+        shift_rhs_is_ptr: bool,
+        trap_lbl: ?LabelId,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        op match {
+            .int_add => {
+                self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.rsi, 0i32))!;
+                self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.rsi, 8i32))!;
+                self.try_mov_rm64(Gpr64.r9, MemAddr.disp(Gpr64.r8, 0i32))!;
+                self.try_mov_rm64(Gpr64.r10, MemAddr.disp(Gpr64.r8, 8i32))!;
+                self.try_add_rr64(Gpr64.rax, Gpr64.r9)!;
+                self.try_adc_rr64(Gpr64.rdx, Gpr64.r10)!;
+                if checked {
+                    if trap_lbl is tl? do {
+                        let cc = if is_signed { CondCode.o } else { CondCode.b }
+                        self.try_jcc_label(cc, tl)!;
+                    }
+                }
+                self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 0i32), Gpr64.rax)!;
+                self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 8i32), Gpr64.rdx)!;
+            },
+            .int_sub => {
+                self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.rsi, 0i32))!;
+                self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.rsi, 8i32))!;
+                self.try_mov_rm64(Gpr64.r9, MemAddr.disp(Gpr64.r8, 0i32))!;
+                self.try_mov_rm64(Gpr64.r10, MemAddr.disp(Gpr64.r8, 8i32))!;
+                self.try_sub_rr64(Gpr64.rax, Gpr64.r9)!;
+                self.try_sbb_rr64(Gpr64.rdx, Gpr64.r10)!;
+                if checked {
+                    if trap_lbl is tl? do {
+                        let cc = if is_signed { CondCode.o } else { CondCode.b }
+                        self.try_jcc_label(cc, tl)!;
+                    }
+                }
+                self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 0i32), Gpr64.rax)!;
+                self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 8i32), Gpr64.rdx)!;
+            },
+            .int_mul => {
+                if not checked {
+                    self.try_mov_rm64(Gpr64.r9, MemAddr.disp(Gpr64.rsi, 0i32))!;
+                    self.try_mov_rm64(Gpr64.r10, MemAddr.disp(Gpr64.rsi, 8i32))!;
+                    self.try_mov_rm64(Gpr64.rcx, MemAddr.disp(Gpr64.r8, 0i32))!;
+                    self.try_mov_rm64(Gpr64.r11, MemAddr.disp(Gpr64.r8, 8i32))!;
+                    self.try_mov_rr64(Gpr64.rax, Gpr64.r9)!;
+                    self.try_mul_r64(Gpr64.rcx)!;
+                    self.try_imul_rr64(Gpr64.r10, Gpr64.rcx)!;
+                    self.try_imul_rr64(Gpr64.r11, Gpr64.r9)!;
+                    self.try_add_rr64(Gpr64.rdx, Gpr64.r10)!;
+                    self.try_add_rr64(Gpr64.rdx, Gpr64.r11)!;
+                    self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 0i32), Gpr64.rax)!;
+                    self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 8i32), Gpr64.rdx)!;
+                } else if not is_signed {
+                    -- Checked unsigned 128x128 -> 128 multiply using `mul r64` + `jc trap_lbl`.
+                    let tl = trap_lbl.unwrap();
+                    let ok_hi_lbl = self.try_alloc_label()!;
+                    self.try_mov_rm64(Gpr64.r9, MemAddr.disp(Gpr64.rsi, 0i32))!;
+                    self.try_mov_rm64(Gpr64.r10, MemAddr.disp(Gpr64.rsi, 8i32))!;
+                    self.try_mov_rm64(Gpr64.rcx, MemAddr.disp(Gpr64.r8, 0i32))!;
+                    self.try_mov_rm64(Gpr64.r11, MemAddr.disp(Gpr64.r8, 8i32))!;
+                    self.try_test_rr64(Gpr64.r10, Gpr64.r10)!;
+                    self.try_jcc_label(CondCode.e, ok_hi_lbl)!;
+                    self.try_test_rr64(Gpr64.r11, Gpr64.r11)!;
+                    self.try_jcc_label(CondCode.ne, tl)!;
+                    self.bind_label(ok_hi_lbl)!;
+                    self.try_mov_rr64(Gpr64.rax, Gpr64.r10)!;
+                    self.try_mul_r64(Gpr64.rcx)!;
+                    self.try_jcc_label(CondCode.b, tl)!;
+                    self.try_mov_rr64(Gpr64.r10, Gpr64.rax)!;
+                    self.try_mov_rr64(Gpr64.rax, Gpr64.r11)!;
+                    self.try_mul_r64(Gpr64.r9)!;
+                    self.try_jcc_label(CondCode.b, tl)!;
+                    self.try_add_rr64(Gpr64.r10, Gpr64.rax)!;
+                    self.try_jcc_label(CondCode.b, tl)!;
+                    self.try_mov_rr64(Gpr64.rax, Gpr64.r9)!;
+                    self.try_mul_r64(Gpr64.rcx)!;
+                    self.try_add_rr64(Gpr64.rdx, Gpr64.r10)!;
+                    self.try_jcc_label(CondCode.b, tl)!;
+                    self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 0i32), Gpr64.rax)!;
+                    self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 8i32), Gpr64.rdx)!;
+                } else {
+                    -- Checked signed 128x128 -> 256 product `(rcx:r11:r10:r9)`:
+                    -- trap iff upper 128 bits `(rcx, r11)` != sign-extension of bit 127 (`r10 >>s 63`).
+                    let tl = trap_lbl.unwrap();
+                    self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.rsi, 0i32))!;
+                    self.try_mov_rm64(Gpr64.rcx, MemAddr.disp(Gpr64.r8, 0i32))!;
+                    self.try_mul_r64(Gpr64.rcx)!;
+                    self.try_mov_rr64(Gpr64.r9, Gpr64.rax)!;
+                    self.try_mov_rr64(Gpr64.r10, Gpr64.rdx)!;
+                    self.try_xor_rr32(Gpr64.r11, Gpr64.r11)!;
+                    self.try_xor_rr32(Gpr64.rcx, Gpr64.rcx)!;
+                    -- + (al * bh) << 64
+                    self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.rsi, 0i32))!;
+                    self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.r8, 8i32))!;
+                    self.try_mul_r64(Gpr64.rdx)!;
+                    self.try_add_rr64(Gpr64.r10, Gpr64.rax)!;
+                    self.try_adc_rr64(Gpr64.r11, Gpr64.rdx)!;
+                    self.try_adc_ri32(Gpr64.rcx, 0i32)!;
+                    -- + (ah * bl) << 64
+                    self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.rsi, 8i32))!;
+                    self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.r8, 0i32))!;
+                    self.try_mul_r64(Gpr64.rdx)!;
+                    self.try_add_rr64(Gpr64.r10, Gpr64.rax)!;
+                    self.try_adc_rr64(Gpr64.r11, Gpr64.rdx)!;
+                    self.try_adc_ri32(Gpr64.rcx, 0i32)!;
+                    -- + (ah * bh) << 128
+                    self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.rsi, 8i32))!;
+                    self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.r8, 8i32))!;
+                    self.try_mul_r64(Gpr64.rdx)!;
+                    self.try_add_rr64(Gpr64.r11, Gpr64.rax)!;
+                    self.try_adc_rr64(Gpr64.rcx, Gpr64.rdx)!;
+                    -- Signed adjustment: - (ah < 0 ? B << 128 : 0) - (bh < 0 ? A << 128 : 0)
+                    self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.rsi, 8i32))!;
+                    self.try_sar_ri8(Gpr64.rax, 63u6)!;
+                    self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.r8, 0i32))!;
+                    self.try_and_rr64(Gpr64.rdx, Gpr64.rax)!;
+                    self.try_sub_rr64(Gpr64.r11, Gpr64.rdx)!;
+                    self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.r8, 8i32))!;
+                    self.try_and_rr64(Gpr64.rdx, Gpr64.rax)!;
+                    self.try_sbb_rr64(Gpr64.rcx, Gpr64.rdx)!;
+
+                    self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.r8, 8i32))!;
+                    self.try_sar_ri8(Gpr64.rax, 63u6)!;
+                    self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.rsi, 0i32))!;
+                    self.try_and_rr64(Gpr64.rdx, Gpr64.rax)!;
+                    self.try_sub_rr64(Gpr64.r11, Gpr64.rdx)!;
+                    self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.rsi, 8i32))!;
+                    self.try_and_rr64(Gpr64.rdx, Gpr64.rax)!;
+                    self.try_sbb_rr64(Gpr64.rcx, Gpr64.rdx)!;
+
+                    self.try_mov_rr64(Gpr64.rax, Gpr64.r10)!;
+                    self.try_sar_ri8(Gpr64.rax, 63u6)!;
+                    self.try_xor_rr64(Gpr64.r11, Gpr64.rax)!;
+                    self.try_xor_rr64(Gpr64.rcx, Gpr64.rax)!;
+                    self.try_or_rr64(Gpr64.r11, Gpr64.rcx)!;
+                    self.try_jcc_label(CondCode.ne, tl)!;
+                    self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 0i32), Gpr64.r9)!;
+                    self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 8i32), Gpr64.r10)!;
+                }
+            },
+            .bit_shl => {
+                self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.rsi, 0i32))!;
+                self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.rsi, 8i32))!;
+                if shift_rhs_is_ptr {
+                    self.try_mov_rm64(Gpr64.rcx, MemAddr.disp(Gpr64.r8, 0i32))!;
+                } else {
+                    self.try_mov_rr64(Gpr64.rcx, Gpr64.r8)!;
+                }
+                self.try_shld_rr_cl64(Gpr64.rdx, Gpr64.rax)!;
+                self.try_shl_cl(Gpr64.rax)!;
+                self.try_xor_rr32(Gpr64.r9, Gpr64.r9)!;
+                self.try_test_ri8(Gpr64.rcx, 64u8)!;
+                self.try_cmovcc_rr64(CondCode.ne, Gpr64.rdx, Gpr64.rax)!;
+                self.try_cmovcc_rr64(CondCode.ne, Gpr64.rax, Gpr64.r9)!;
+                self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 0i32), Gpr64.rax)!;
+                self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 8i32), Gpr64.rdx)!;
+            },
+            .bit_shr => {
+                self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.rsi, 0i32))!;
+                self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.rsi, 8i32))!;
+                if shift_rhs_is_ptr {
+                    self.try_mov_rm64(Gpr64.rcx, MemAddr.disp(Gpr64.r8, 0i32))!;
+                } else {
+                    self.try_mov_rr64(Gpr64.rcx, Gpr64.r8)!;
+                }
+                self.try_shrd_rr_cl64(Gpr64.rax, Gpr64.rdx)!;
+                self.try_shr_cl(Gpr64.rdx)!;
+                self.try_xor_rr32(Gpr64.r9, Gpr64.r9)!;
+                self.try_test_ri8(Gpr64.rcx, 64u8)!;
+                self.try_cmovcc_rr64(CondCode.ne, Gpr64.rax, Gpr64.rdx)!;
+                self.try_cmovcc_rr64(CondCode.ne, Gpr64.rdx, Gpr64.r9)!;
+                self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 0i32), Gpr64.rax)!;
+                self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 8i32), Gpr64.rdx)!;
+            },
+            .bit_sar => {
+                self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.rsi, 0i32))!;
+                self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.rsi, 8i32))!;
+                if shift_rhs_is_ptr {
+                    self.try_mov_rm64(Gpr64.rcx, MemAddr.disp(Gpr64.r8, 0i32))!;
+                } else {
+                    self.try_mov_rr64(Gpr64.rcx, Gpr64.r8)!;
+                }
+                self.try_mov_rr64(Gpr64.r9, Gpr64.rdx)!;
+                self.try_sar_ri8(Gpr64.r9, 63u6)!;
+                self.try_shrd_rr_cl64(Gpr64.rax, Gpr64.rdx)!;
+                self.try_sar_cl(Gpr64.rdx)!;
+                self.try_test_ri8(Gpr64.rcx, 64u8)!;
+                self.try_cmovcc_rr64(CondCode.ne, Gpr64.rax, Gpr64.rdx)!;
+                self.try_cmovcc_rr64(CondCode.ne, Gpr64.rdx, Gpr64.r9)!;
+                self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 0i32), Gpr64.rax)!;
+                self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 8i32), Gpr64.rdx)!;
+            },
+            .bit_and or .bit_or or .bit_xor => {
+                self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.rsi, 0i32))!;
+                self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.rsi, 8i32))!;
+                self.try_mov_rm64(Gpr64.r9, MemAddr.disp(Gpr64.r8, 0i32))!;
+                self.try_mov_rm64(Gpr64.r10, MemAddr.disp(Gpr64.r8, 8i32))!;
+                op match {
+                    .bit_and => {
+                        self.try_and_rr64(Gpr64.rax, Gpr64.r9)!;
+                        self.try_and_rr64(Gpr64.rdx, Gpr64.r10)!;
+                    },
+                    .bit_or => {
+                        self.try_or_rr64(Gpr64.rax, Gpr64.r9)!;
+                        self.try_or_rr64(Gpr64.rdx, Gpr64.r10)!;
+                    },
+                    _ => {
+                        self.try_xor_rr64(Gpr64.rax, Gpr64.r9)!;
+                        self.try_xor_rr64(Gpr64.rdx, Gpr64.r10)!;
+                    },
+                }
+                self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 0i32), Gpr64.rax)!;
+                self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 8i32), Gpr64.rdx)!;
+            },
+            _ => return error X86EncodeErr.InvalidRegisterForEncoding,
+        }
+    }
+
+    -- Double-word 128-bit unary `neg` (`sub_op == 0`) / `not` (`sub_op == 1`).
+    -- Fixed contract: `rdi = dst_ptr`, `rsi = src_ptr`; scratches `rax, rdx, r11`.
+    pub fn try_emit_int128_unary(
+        *self,
+        is_not: bool,
+        is_signed: bool,
+        checked: bool,
+        trap_lbl: ?LabelId,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        if is_not {
+            self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.rsi, 0i32))!;
+            self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.rsi, 8i32))!;
+            self.try_not_r64(Gpr64.rax)!;
+            self.try_not_r64(Gpr64.rdx)!;
+            self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 0i32), Gpr64.rax)!;
+            self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 8i32), Gpr64.rdx)!;
+            return;
+        }
+        self.try_xor_rr32(Gpr64.rax, Gpr64.rax)!;
+        self.try_xor_rr32(Gpr64.rdx, Gpr64.rdx)!;
+        self.try_mov_rm64(Gpr64.r11, MemAddr.disp(Gpr64.rsi, 0i32))!;
+        self.try_sub_rr64(Gpr64.rax, Gpr64.r11)!;
+        self.try_mov_rm64(Gpr64.r11, MemAddr.disp(Gpr64.rsi, 8i32))!;
+        self.try_sbb_rr64(Gpr64.rdx, Gpr64.r11)!;
+        if checked {
+            if trap_lbl is tl? do {
+                let cc = if is_signed { CondCode.o } else { CondCode.b }
+                self.try_jcc_label(cc, tl)!;
+            }
+        }
+        self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 0i32), Gpr64.rax)!;
+        self.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 8i32), Gpr64.rdx)!;
+    }
+
+    -- Double-word 128-bit comparisons (`eq`/`ne`/`ult`/`ule`/`ugt`/`uge`/`slt`/`sle`/`sgt`/`sge`).
+    -- Fixed contract: `rsi = lhs_ptr`, `r8 = rhs_ptr`; result `0|1` in `rax`; scratches `rcx, rdx`.
+    pub fn try_emit_int128_cmp(*self, cmp: FlowCmpKind) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        cmp match {
+            .eq or .ne => {
+                self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.rsi, 0i32))!;
+                self.try_mov_rm64(Gpr64.rcx, MemAddr.disp(Gpr64.r8, 0i32))!;
+                self.try_xor_rr64(Gpr64.rax, Gpr64.rcx)!;
+                self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.rsi, 8i32))!;
+                self.try_mov_rm64(Gpr64.rcx, MemAddr.disp(Gpr64.r8, 8i32))!;
+                self.try_xor_rr64(Gpr64.rdx, Gpr64.rcx)!;
+                self.try_or_rr64(Gpr64.rax, Gpr64.rdx)!;
+                let cc = if cmp == .eq { CondCode.e } else { CondCode.ne }
+                self.try_setcc_r8(cc, Gpr64.rax)!;
+                self.try_movzx_r64_r8(Gpr64.rax, Gpr64.rax)!;
+            },
+            .ult or .uge or .slt or .sge => {
+                self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.rsi, 0i32))!;
+                self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.rsi, 8i32))!;
+                self.try_mov_rm64(Gpr64.rcx, MemAddr.disp(Gpr64.r8, 0i32))!;
+                self.try_sub_rr64(Gpr64.rax, Gpr64.rcx)!;
+                self.try_mov_rm64(Gpr64.rcx, MemAddr.disp(Gpr64.r8, 8i32))!;
+                self.try_sbb_rr64(Gpr64.rdx, Gpr64.rcx)!;
+                let cc = cmp match {
+                    .ult => CondCode.b,
+                    .uge => CondCode.ae,
+                    .slt => CondCode.l,
+                    _ => CondCode.ge,
+                }
+                self.try_setcc_r8(cc, Gpr64.rax)!;
+                self.try_movzx_r64_r8(Gpr64.rax, Gpr64.rax)!;
+            },
+            _ => {
+                -- Swapped subtraction `rhs - lhs` for `ugt` (`b`), `ule` (`ae`), `sgt` (`l`), `sle` (`ge`).
+                self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.r8, 0i32))!;
+                self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.r8, 8i32))!;
+                self.try_mov_rm64(Gpr64.rcx, MemAddr.disp(Gpr64.rsi, 0i32))!;
+                self.try_sub_rr64(Gpr64.rax, Gpr64.rcx)!;
+                self.try_mov_rm64(Gpr64.rcx, MemAddr.disp(Gpr64.rsi, 8i32))!;
+                self.try_sbb_rr64(Gpr64.rdx, Gpr64.rcx)!;
+                let cc = cmp match {
+                    .ugt => CondCode.b,
+                    .ule => CondCode.ae,
+                    .sgt => CondCode.l,
+                    _ => CondCode.ge,
+                }
+                self.try_setcc_r8(cc, Gpr64.rax)!;
+                self.try_movzx_r64_r8(Gpr64.rax, Gpr64.rax)!;
+            },
+        }
     }
 }

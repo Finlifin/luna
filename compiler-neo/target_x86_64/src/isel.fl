@@ -12,7 +12,7 @@
     - `isel_control.fl`    — `impl:control` fused branch/`cmovcc`, calls, `err_elim`, `gamma`/`theta`.
     - `isel_simd.fl`       — `impl:simd` AVX2 SIMD ops, vector memory, LUT, and `byte_scan_vec`.
 -}
-use abi.{AbiRegSpec, CallingConv}
+use abi.{AbiRegSpec, CallingConv, SysVPairLayout, SysVParamAbiMap}
 use errors.X86CodegenErr;
 use frame_values.{fold_redundant_extensions, try_forward_frame_values}
 use isa.IsaFeatureMask;
@@ -308,6 +308,14 @@ pub enum X86MachOp {
     simd_swizzle_mem = 267,
     vmovq_ry = 268,
     vmovd_ry = 269,
+    add_checked = 270,
+    sub_checked = 271,
+    imul_checked = 272,
+    mul_fixed_checked = 273,
+    neg_checked = 274,
+    int128_binop = 275,
+    int128_neg = 276,
+    int128_cmp = 277,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;
@@ -619,6 +627,14 @@ impl X86MachOp {
             .simd_swizzle_mem => "x86.simd_swizzle_mem",
             .vmovq_ry => "x86.vmovq_ry",
             .vmovd_ry => "x86.vmovd_ry",
+            .add_checked => "x86.add_checked",
+            .sub_checked => "x86.sub_checked",
+            .imul_checked => "x86.imul_checked",
+            .mul_fixed_checked => "x86.mul_fixed_checked",
+            .neg_checked => "x86.neg_checked",
+            .int128_binop => "x86.int128_binop",
+            .int128_neg => "x86.int128_neg",
+            .int128_cmp => "x86.int128_cmp",
         }
     }
 }
@@ -633,6 +649,8 @@ pub struct IselConfig {
     pub call_conv: CallingConv = CallingConv.flurry_fast,
     pub features: IsaFeatureMask = IsaFeatureMask.x86_64_v3(),
     pub certified_max_frame: ?u32 = null,
+    pub sysv_param_abi: SysVParamAbiMap = SysVParamAbiMap.empty(),
+    pub sysv_ret_pair: ?SysVPairLayout = null,
 }
 
 derive Clone, Copy, Eq, Debug for IselConfig;
@@ -756,11 +774,15 @@ where
         func: func,
         abi: AbiRegSpec.for_cc(config.call_conv),
         features: config.features,
+        sysv_param_abi: config.sysv_param_abi,
+        sysv_ret_pair: config.sysv_ret_pair,
         arg_to_vreg: Vec<?VReg, .A = A, .allocator = alloc>.new(),
+        arg_vec128_hi: Vec<?VReg, .A = A, .allocator = alloc>.new(),
         arg_is_sext32: Vec<bool, .A = A, .allocator = alloc>.new(),
         arg_is_zext32: Vec<bool, .A = A, .allocator = alloc>.new(),
         arg_bit_width: Vec<u8, .A = A, .allocator = alloc>.new(),
         node_to_vreg: Vec<?VReg, .A = A, .allocator = alloc>.new(),
+        node_vec128_hi: Vec<?VReg, .A = A, .allocator = alloc>.new(),
         node_const_imm: Vec<?i32, .A = A, .allocator = alloc>.new(),
         node_const_u64: Vec<?u64, .A = A, .allocator = alloc>.new(),
         node_shl32_src: Vec<?FlowValId, .A = A, .allocator = alloc>.new(),

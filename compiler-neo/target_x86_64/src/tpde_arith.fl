@@ -11,7 +11,7 @@
 -}
 use errors.X86CodegenErr;
 use isa.PclmulCtrl;
-use isel_state.{scalar_float_bit_width, scalar_int_bit_width}
+use isel_state.{is_int128_ty, scalar_float_bit_width, scalar_int_bit_width, scalar_int_is_signed}
 use luna_flow_ir.{
     FlowCmpKind,
     FlowFloatBinOp,
@@ -581,6 +581,104 @@ where
         let rhs_v? = graph
             .packet_val_in(pkt, 1usize) else { return error X86CodegenErr.MalformedFlowGraph; }
 
+        let res_ty_opt = graph.result_ty_of(nid);
+        let is_checked_trap = pkt.aux.len_usize() >= 2usize and graph.packet_aux(pkt, 1usize) == 0u32;
+        let is_signed = res_ty_opt.map(|t| scalar_int_is_signed(t)).unwrap_or(true);
+
+        -- Double-word 128-bit (`u128`/`i128`) arithmetic path.
+        if res_ty_opt.map(|t| is_int128_ty(t)).unwrap_or(false) {
+            self.try_spill_caller_saved()!;
+            let dst_off = self.alloc_frame_slot(16u32, 8u32);
+            self.code.try_lea(Gpr64.rdi, MemAddr.disp(Gpr64.rbp, dst_off))!;
+            self.try_materialize_slot_into(self.val_slot_of(lhs_v), Gpr64.rsi)!;
+            self.try_materialize_slot_into(self.val_slot_of(rhs_v), Gpr64.r8)!;
+            let shift_rhs_is_ptr =
+                (not rhs_v.is_region_arg())
+                    and FlowNodeId
+                        .from_index(rhs_v.slot_index())
+                        .and_then(|rn| graph.result_ty_of(rn))
+                        .map(|t| is_int128_ty(t))
+                        .unwrap_or(false);
+            let trap_lbl = if is_checked_trap { self.try_get_trap_label()! } else { null }
+            map_tpde_enc(
+                self.code.try_emit_int128_binop(bin_op, is_signed, is_checked_trap, shift_rhs_is_ptr, trap_lbl),
+            )!;
+            self.regs.mark_used(Gpr64.rax);
+            self.regs.mark_used(Gpr64.rcx);
+            self.regs.mark_used(Gpr64.rdx);
+            self.regs.mark_used(Gpr64.rdi);
+            self.regs.mark_used(Gpr64.rsi);
+            self.regs.mark_used(Gpr64.r8);
+            self.regs.mark_used(Gpr64.r9);
+            self.regs.mark_used(Gpr64.r10);
+            self.regs.mark_used(Gpr64.r11);
+            self.code.try_lea(Gpr64.rax, MemAddr.disp(Gpr64.rbp, dst_off))!;
+            self.bind_slot_reg(out_slot, Gpr64.rax, true, false);
+            self.last_written_slot.* = out_slot;
+            return;
+        }
+
+        -- Checked overflow (`OverflowMode.checked_trap`) for 8/16/32/64-bit signed & unsigned `add`/`sub`/`mul`.
+        if is_checked_trap and (bin_op == .int_add or bin_op == .int_sub or bin_op == .int_mul) {
+            let bits = res_ty_opt.and_then(|t| scalar_int_bit_width(t)).unwrap_or(64u32);
+            let trap_lbl = self.try_get_trap_label()!;
+            if bin_op == .int_mul and (not is_signed or bits == 8u32) {
+                self.try_spill_reg(Gpr64.rax)!;
+                self.try_spill_reg(Gpr64.rdx)!;
+                self.try_materialize_slot_into(self.val_slot_of(lhs_v), Gpr64.rax)!;
+                self.try_materialize_slot_into(self.val_slot_of(rhs_v), Gpr64.r11)!;
+                map_tpde_enc(self.code.try_emit_checked_mul_fixed(Gpr64.r11, bits, is_signed, trap_lbl))!;
+                self.regs.mark_used(Gpr64.rax);
+                self.regs.mark_used(Gpr64.rdx);
+                self.regs.mark_used(Gpr64.r11);
+                self.bind_slot_reg(out_slot, Gpr64.rax, true, false);
+                self.last_written_slot.* = out_slot;
+                return;
+            }
+            let l_guard = self.try_load_val(self.val_slot_of(lhs_v))!;
+            let r_guard = self.try_load_val(self.val_slot_of(rhs_v)) match {
+                g! => g,
+                error e => {
+                    self.release_use(l_guard);
+                    return error e;
+                },
+            }
+            let dst_reg = self.try_acquire_reg() match {
+                r! => r,
+                error e => {
+                    self.release_use(r_guard);
+                    self.release_use(l_guard);
+                    return error e;
+                },
+            }
+            let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
+            let ck_res = if bin_op == .int_mul {
+                map_tpde_enc(self.code.try_emit_checked_imul(dst_reg, l_guard.reg, r_guard.reg, bits, trap_lbl))
+            } else {
+                map_tpde_enc(
+                    self
+                        .code
+                        .try_emit_checked_add_sub(
+                            dst_reg,
+                            l_guard.reg,
+                            r_guard.reg,
+                            bits,
+                            is_signed,
+                            bin_op == .int_sub,
+                            trap_lbl,
+                        ),
+                )
+            }
+            self.regs.unlock_reg(d_guard);
+            self.release_use(r_guard);
+            self.release_use(l_guard);
+            self.regs.mark_used(Gpr64.r11);
+            ck_res!;
+            self.bind_slot_reg(out_slot, dst_reg, true, false);
+            self.last_written_slot.* = out_slot;
+            return;
+        }
+
         -- Fast-path 32-bit `const_int` immediate RHS folding in TPDE (fewer instructions & lower reg pressure!).
         if self.const_i32_of(rhs_v) is imm? do {
             bin_op match {
@@ -822,10 +920,51 @@ where
             },
             .simd_byte_lut => {
                 if not feats.avx2 {
+                    -- Baseline SSE2-only scalar fallback (ZERO VEX bytes!):
+                    -- `mask |= (((max_u8(lut[(i & 16) + (b & 15)] if b < 128 else 0, b)) >> 7) << i)` for `i in 0..32`.
                     self.regs.unlock_reg(d_guard);
                     self.release_use(r_guard);
                     self.release_use(l_guard);
-                    return error X86CodegenErr.UnsupportedFlowOp;
+                    self.try_spill_caller_saved()!;
+                    self.try_materialize_slot_into(self.val_slot_of(lhs_v), Gpr64.rsi)!;
+                    self.try_materialize_slot_into(self.val_slot_of(rhs_v), Gpr64.rdi)!;
+                    self.code.try_xor_rr32(Gpr64.rax, Gpr64.rax)!;
+                    self.code.try_xor_rr32(Gpr64.rcx, Gpr64.rcx)!;
+                    let loop_lbl = map_tpde_enc(self.code.try_alloc_label())!;
+                    let hi_bit_lbl = map_tpde_enc(self.code.try_alloc_label())!;
+                    let next_lbl = map_tpde_enc(self.code.try_alloc_label())!;
+                    map_tpde_enc_err(self.code.bind_label(loop_lbl))!;
+                    let ch_addr = MemAddr.indexed(Gpr64.rsi, regs.IndexReg.rcx, regs.Scale.x1, 0i32);
+                    self.code.try_movzx_r64_m8(Gpr64.rdx, ch_addr)!;
+                    self.code.try_test_ri8(Gpr64.rdx, 0x80u8)!;
+                    map_tpde_enc(self.code.try_jcc_label(CondCode.ne, hi_bit_lbl))!;
+                    self.code.try_mov_rr64(Gpr64.r8, Gpr64.rdx)!;
+                    self.code.try_and_ri32(Gpr64.r8, 15i32)!;
+                    self.code.try_mov_rr64(Gpr64.r11, Gpr64.rcx)!;
+                    self.code.try_and_ri32(Gpr64.r11, 16i32)!;
+                    self.code.try_or_rr64(Gpr64.r8, Gpr64.r11)!;
+                    let lut_addr = MemAddr.indexed(Gpr64.rdi, regs.IndexReg.r8, regs.Scale.x1, 0i32);
+                    self.code.try_movzx_r64_m8(Gpr64.r11, lut_addr)!;
+                    self.code.try_test_ri8(Gpr64.r11, 0x80u8)!;
+                    map_tpde_enc(self.code.try_jcc_label(CondCode.e, next_lbl))!;
+                    map_tpde_enc_err(self.code.bind_label(hi_bit_lbl))!;
+                    self.code.try_mov_ri32(Gpr64.r11, 1u32)!;
+                    self.code.try_shl_cl(Gpr64.r11)!;
+                    self.code.try_or_rr64(Gpr64.rax, Gpr64.r11)!;
+                    map_tpde_enc_err(self.code.bind_label(next_lbl))!;
+                    self.code.try_add_ri32(Gpr64.rcx, 1i32)!;
+                    self.code.try_cmp_ri32(Gpr64.rcx, 32i32)!;
+                    map_tpde_enc(self.code.try_jcc_label(CondCode.b, loop_lbl))!;
+                    self.regs.mark_used(Gpr64.rax);
+                    self.regs.mark_used(Gpr64.rcx);
+                    self.regs.mark_used(Gpr64.rdx);
+                    self.regs.mark_used(Gpr64.rsi);
+                    self.regs.mark_used(Gpr64.rdi);
+                    self.regs.mark_used(Gpr64.r8);
+                    self.regs.mark_used(Gpr64.r11);
+                    self.bind_slot_reg(out_slot, Gpr64.rax, true, false);
+                    self.last_written_slot.* = out_slot;
+                    return;
                 }
 
                 -- `simd_byte_lut`: AVX2 `vmovdqu chunk; vmovdqu lut; vpshufb; vpmaxub; vpmovmskb`.
@@ -914,6 +1053,48 @@ where
             .packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
         let sub_op = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         let feats = self.features.*;
+        let res_ty_opt = graph.result_ty_of(nid);
+        let is_checked_trap = sub_op == 0u32 and pkt.aux.len_usize() >= 2usize and graph.packet_aux(pkt, 1usize) == 0u32;
+        let is_signed = res_ty_opt.map(|t| scalar_int_is_signed(t)).unwrap_or(true);
+        if (sub_op == 0u32 or sub_op == 1u32) and res_ty_opt.map(|t| is_int128_ty(t)).unwrap_or(false) {
+            self.try_spill_caller_saved()!;
+            let dst_off = self.alloc_frame_slot(16u32, 8u32);
+            self.code.try_lea(Gpr64.rdi, MemAddr.disp(Gpr64.rbp, dst_off))!;
+            self.try_materialize_slot_into(self.val_slot_of(src_v), Gpr64.rsi)!;
+            let trap_lbl = if is_checked_trap { self.try_get_trap_label()! } else { null }
+            map_tpde_enc(
+                self.code.try_emit_int128_unary(sub_op == 1u32, is_signed, is_checked_trap, trap_lbl),
+            )!;
+            self.regs.mark_used(Gpr64.rax);
+            self.regs.mark_used(Gpr64.rdx);
+            self.regs.mark_used(Gpr64.rdi);
+            self.regs.mark_used(Gpr64.rsi);
+            self.regs.mark_used(Gpr64.r11);
+            self.code.try_lea(Gpr64.rax, MemAddr.disp(Gpr64.rbp, dst_off))!;
+            self.bind_slot_reg(out_slot, Gpr64.rax, true, false);
+            self.last_written_slot.* = out_slot;
+            return;
+        }
+        if is_checked_trap {
+            let bits = res_ty_opt.and_then(|t| scalar_int_bit_width(t)).unwrap_or(64u32);
+            let trap_lbl = self.try_get_trap_label()!;
+            let s_guard = self.try_load_val(self.val_slot_of(src_v))!;
+            let dst_reg = self.try_acquire_reg() match {
+                r! => r,
+                error e => {
+                    self.release_use(s_guard);
+                    return error e;
+                },
+            }
+            let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
+            let n_res = map_tpde_enc(self.code.try_emit_checked_neg(dst_reg, s_guard.reg, bits, is_signed, trap_lbl));
+            self.regs.unlock_reg(d_guard);
+            self.release_use(s_guard);
+            n_res!;
+            self.bind_slot_reg(out_slot, dst_reg, true, false);
+            self.last_written_slot.* = out_slot;
+            return;
+        }
         let s_guard = self.try_load_val(self.val_slot_of(src_v))!;
         let dst_reg = self.try_acquire_reg() match {
             r! => r,
@@ -1576,7 +1757,36 @@ where
             .packet_val_in(pkt, 1usize) else { return error X86CodegenErr.MalformedFlowGraph; }
         let cmp_kind =
             graph.packet_aux(pkt, 0usize).and_then(|c| FlowCmpKind.from_code(c)).unwrap_or(FlowCmpKind.eq);
-        let float_bits = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+        let aux_bits = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+        let lhs_is_128 =
+            (not lhs_v.is_region_arg())
+                and FlowNodeId
+                    .from_index(lhs_v.slot_index())
+                    .and_then(|n| graph.result_ty_of(n))
+                    .map(|t| is_int128_ty(t))
+                    .unwrap_or(false);
+        let rhs_is_128 =
+            (not rhs_v.is_region_arg())
+                and FlowNodeId
+                    .from_index(rhs_v.slot_index())
+                    .and_then(|n| graph.result_ty_of(n))
+                    .map(|t| is_int128_ty(t))
+                    .unwrap_or(false);
+        if aux_bits == 128u32 or lhs_is_128 or rhs_is_128 {
+            self.try_spill_caller_saved()!;
+            self.try_materialize_slot_into(self.val_slot_of(lhs_v), Gpr64.rsi)!;
+            self.try_materialize_slot_into(self.val_slot_of(rhs_v), Gpr64.r8)!;
+            self.code.try_emit_int128_cmp(cmp_kind)!;
+            self.regs.mark_used(Gpr64.rax);
+            self.regs.mark_used(Gpr64.rcx);
+            self.regs.mark_used(Gpr64.rdx);
+            self.regs.mark_used(Gpr64.rsi);
+            self.regs.mark_used(Gpr64.r8);
+            self.bind_slot_reg(out_slot, Gpr64.rax, true, false);
+            self.last_written_slot.* = out_slot;
+            return;
+        }
+        let float_bits = aux_bits;
         if float_bits == 32u32 or float_bits == 64u32 {
             let l_guard = self.try_load_val(self.val_slot_of(lhs_v))!;
             let r_guard = self.try_load_val(self.val_slot_of(rhs_v)) match {

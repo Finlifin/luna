@@ -11,7 +11,7 @@ use errors.{X86CodegenErr, X86EncodeErr}
 use fixup.{LabelId, MachSymId, RelocKind}
 use isa.{InstImm, LegacyInst, MemImm, OpcodeBytes, PclmulCtrl, Perm2i128Ctrl}
 use isel.{RematRecipe, X86MachOp, remat_recipe}
-use luna_flow_ir.{FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowScalarConvKind}
+use luna_flow_ir.{FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowIntBinOp, FlowScalarConvKind}
 use luna_mach_ir.{MachFunc, MachInstId, MachOperand, PReg, PhysLoc, RegClass}
 use regs.{CondCode, Gpr64, IndexReg, MemAddr, Scale, XmmReg, YmmReg}
 use std.mem.{AllocErr, Allocator}
@@ -545,7 +545,11 @@ where
             let addr = resolve_disp_addr(func, ops[1usize].*, disp, .depth = code.fixed_frame_depth.*)!;
             if ops[0usize].*.reg_class == RegClass.vec128 {
                 let xmm = resolve_operand_ymm(func, ops[0usize].*)!.as_xmm();
-                code.try_vmov_scalar_xm(xmm, addr, op == .mov_rm32)!;
+                if use_vex {
+                    code.try_vmov_scalar_xm(xmm, addr, op == .mov_rm32)!;
+                } else {
+                    code.try_mov_scalar_xm(xmm, addr, op == .mov_rm32)!;
+                }
                 return true;
             }
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
@@ -568,7 +572,11 @@ where
             let addr = require_indexed_addr(base, index, scale, disp)!;
             if ops[0usize].*.reg_class == RegClass.vec128 {
                 let xmm = resolve_operand_ymm(func, ops[0usize].*)!.as_xmm();
-                code.try_vmov_scalar_xm(xmm, addr, op == .mov_rm32_sib)!;
+                if use_vex {
+                    code.try_vmov_scalar_xm(xmm, addr, op == .mov_rm32_sib)!;
+                } else {
+                    code.try_mov_scalar_xm(xmm, addr, op == .mov_rm32_sib)!;
+                }
                 return true;
             }
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
@@ -621,7 +629,11 @@ where
             if ops[1usize].*.reg_class == RegClass.vec128 {
                 return error X86CodegenErr.InvalidMachOperand while op != .mov_mr32 and op != .mov_mr64;
                 let xmm = resolve_operand_ymm(func, ops[1usize].*)!.as_xmm();
-                code.try_vmov_scalar_mx(addr, xmm, op == .mov_mr32)!;
+                if use_vex {
+                    code.try_vmov_scalar_mx(addr, xmm, op == .mov_mr32)!;
+                } else {
+                    code.try_mov_scalar_mx(addr, xmm, op == .mov_mr32)!;
+                }
                 return true;
             }
             let src = resolve_operand_gpr(func, ops[1usize].*)!;
@@ -646,7 +658,11 @@ where
                 return error X86CodegenErr.InvalidMachOperand while op != .mov_mr32_sib
                     and op != .mov_mr64_sib;
                 let xmm = resolve_operand_ymm(func, ops[2usize].*)!.as_xmm();
-                code.try_vmov_scalar_mx(addr, xmm, op == .mov_mr32_sib)!;
+                if use_vex {
+                    code.try_vmov_scalar_mx(addr, xmm, op == .mov_mr32_sib)!;
+                } else {
+                    code.try_mov_scalar_mx(addr, xmm, op == .mov_mr32_sib)!;
+                }
                 return true;
             }
             let src = resolve_operand_gpr(func, ops[2usize].*)!;
@@ -713,6 +729,7 @@ fn try_emit_alu_bit_inst(
     func: *MachFunc<.A = FA, .allocator = fa>,
     op: X86MachOp,
     ops: Slice<MachOperand>,
+    use_vex: bool,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] bool
 where
@@ -1025,7 +1042,13 @@ where
                     scratch
                 }
                 let dst = if keep { resolve_operand_ymm(func, ops[0usize].*)!.as_xmm() } else { scratch }
-                code.try_scalar_vex(0x51u8, single, dst, src, src)!;
+                if use_vex {
+                    code.try_scalar_vex(0x51u8, single, dst, src, src)!;
+                } else if single {
+                    code.try_sqrtss(dst, src)!;
+                } else {
+                    code.try_sqrtsd(dst, src)!;
+                }
                 if not keep {
                     code.try_store_f_xmm(resolve_operand_gpr(func, ops[0usize].*)!, dst, single)!;
                 }
@@ -1066,8 +1089,10 @@ where
                 let out = resolve_operand_gpr(func, ops[0usize].*)!;
                 if single {
                     code.try_movd_rx(out, dst)!;
-                } else {
+                } else if use_vex {
                     code.try_vmovq_rx(out, dst)!;
+                } else {
+                    code.try_movq_rx(out, dst)!;
                 }
             }
             true
@@ -1939,7 +1964,9 @@ where
             true
         },
         .vzeroupper => {
-            code.try_vzeroupper()!;
+            if use_vex {
+                code.try_vzeroupper()!;
+            }
             true
         },
         .simd_reduce_mem => {
@@ -2098,10 +2125,14 @@ where
             let lb = ops[3usize].*.payload;
             let lanes = ops[4usize].*.payload;
             let sc = Scale.from_factor(lb.as(u8)).unwrap_or(Scale.x1);
-            -- Zero 16-byte destination slot first so trailing lanes (if `lanes * lb < 16`) are 0.
+            -- Zero destination slot first (16B or 32B) so trailing lanes are 0.
             code.try_xor_rr32(Gpr64.rax, Gpr64.rax)!;
             code.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 0i32), Gpr64.rax)!;
             code.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 8i32), Gpr64.rax)!;
+            if lanes * lb > 16u32 {
+                code.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 16i32), Gpr64.rax)!;
+                code.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 24i32), Gpr64.rax)!;
+            }
             code.try_xor_rr32(Gpr64.rcx, Gpr64.rcx)!;
             let loop_lbl = map_enc(code.try_alloc_label())!;
             let zero_lbl = map_enc(code.try_alloc_label())!;
@@ -2153,6 +2184,23 @@ struct ScalarScratch {
 
 derive Clone, Copy for ScalarScratch;
 
+fn try_get_or_alloc_trap_label(
+    trap_label: *?LabelId,
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+) -> ![AllocErr, X86CodegenErr] LabelId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if trap_label.* is lbl? do {
+        return lbl;
+    }
+    let lbl = map_enc(code.try_alloc_label())!;
+    trap_label.* = lbl;
+    lbl
+}
+
 fn try_emit_mach_inst(
     func: *MachFunc<.A = FA, .allocator = fa>,
     inst_id: MachInstId,
@@ -2167,6 +2215,7 @@ fn try_emit_mach_inst(
     scratch: *ScalarScratch,
     pending_tables: *Vec<PendingInlineTable, .A = A, .allocator = alloc>,
     cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
+    trap_label: *?LabelId,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] void
 where
@@ -2217,21 +2266,44 @@ where
                     code.try_scalar_vex_literal(opcode, width == 32u32, dst, lhs, bits, pending_tables),
                 )!;
             } else {
-                code
-                    .try_scalar_vex(
-                        opcode,
-                        width == 32u32,
-                        dst,
-                        lhs,
-                        resolve_operand_ymm(func, rhs)!.as_xmm(),
-                    )!;
+                if use_vex {
+                    code
+                        .try_scalar_vex(
+                            opcode,
+                            width == 32u32,
+                            dst,
+                            lhs,
+                            resolve_operand_ymm(func, rhs)!.as_xmm(),
+                        )!;
+                } else {
+                    let xr = resolve_operand_ymm(func, rhs)!.as_xmm();
+                    let x15 = XmmReg.from_u8(15u8).unwrap();
+                    let eff_r = if dst == xr and dst != lhs {
+                        code.try_movdqu_xx(x15, xr)!;
+                        x15
+                    } else {
+                        xr
+                    }
+                    if dst != lhs {
+                        code.try_movdqu_xx(dst, lhs)!;
+                    }
+                    let single = width == 32u32;
+                    bin_op match {
+                        .add => if single { code.try_addss(dst, eff_r)!; } else { code.try_addsd(dst, eff_r)!; },
+                        .sub => if single { code.try_subss(dst, eff_r)!; } else { code.try_subsd(dst, eff_r)!; },
+                        .mul => if single { code.try_mulss(dst, eff_r)!; } else { code.try_mulsd(dst, eff_r)!; },
+                        _ => if single { code.try_divss(dst, eff_r)!; } else { code.try_divsd(dst, eff_r)!; },
+                    }
+                }
             }
             if not keep {
                 let out = resolve_operand_gpr(func, ops[0usize].*)!;
                 if width == 32u32 {
                     code.try_movd_rx(out, dst)!;
-                } else {
+                } else if use_vex {
                     code.try_vmovq_rx(out, dst)!;
+                } else {
+                    code.try_movq_rx(out, dst)!;
                 }
             }
             return;
@@ -2272,10 +2344,65 @@ where
     }
 
     return while try_emit_mov_lea_inst(func, op, ops, use_vex, preserve_flags, code)!;
-    return while try_emit_alu_bit_inst(func, op, ops, code)!;
+    return while try_emit_alu_bit_inst(func, op, ops, use_vex, code)!;
     return while try_emit_simd_inst(func, op, ops, use_vex, code)!;
 
     op match {
+        .add_checked or .sub_checked => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
+            let rhs = resolve_operand_gpr(func, ops[2usize].*)!;
+            let bits = ops[3usize].*.payload;
+            let is_signed = ops[4usize].*.payload != 0u32;
+            let tl = try_get_or_alloc_trap_label(trap_label, code)!;
+            map_enc(code.try_emit_checked_add_sub(dst, lhs, rhs, bits, is_signed, op == .sub_checked, tl))!;
+        },
+        .imul_checked => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
+            let rhs = resolve_operand_gpr(func, ops[2usize].*)!;
+            let bits = ops[3usize].*.payload;
+            let tl = try_get_or_alloc_trap_label(trap_label, code)!;
+            map_enc(code.try_emit_checked_imul(dst, lhs, rhs, bits, tl))!;
+        },
+        .mul_fixed_checked => {
+            let rhs = resolve_operand_gpr(func, ops[2usize].*)!;
+            let bits = ops[3usize].*.payload;
+            let is_signed = ops[4usize].*.payload != 0u32;
+            let tl = try_get_or_alloc_trap_label(trap_label, code)!;
+            map_enc(code.try_emit_checked_mul_fixed(rhs, bits, is_signed, tl))!;
+        },
+        .neg_checked => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            let bits = ops[2usize].*.payload;
+            let is_signed = ops[3usize].*.payload != 0u32;
+            let tl = try_get_or_alloc_trap_label(trap_label, code)!;
+            map_enc(code.try_emit_checked_neg(dst, src, bits, is_signed, tl))!;
+        },
+        .int128_binop => {
+            let bin_op? = FlowIntBinOp.from_code(ops[3usize].*.payload) else {
+                return error X86CodegenErr.InvalidMachOperand;
+            }
+            let mode_bits = ops[4usize].*.payload;
+            let is_signed = builtin.math.bit_and(mode_bits, 1u32) != 0u32;
+            let is_checked = builtin.math.bit_and(mode_bits, 2u32) != 0u32;
+            let shift_rhs_is_ptr = builtin.math.bit_and(mode_bits, 4u32) != 0u32;
+            let tl: ?LabelId = if is_checked { try_get_or_alloc_trap_label(trap_label, code)! } else { null }
+            map_enc(code.try_emit_int128_binop(bin_op, is_signed, is_checked, shift_rhs_is_ptr, tl))!;
+        },
+        .int128_neg => {
+            let mode_bits = ops[2usize].*.payload;
+            let is_not = builtin.math.bit_and(mode_bits, 1u32) != 0u32;
+            let is_signed = builtin.math.bit_and(mode_bits, 2u32) != 0u32;
+            let is_checked = builtin.math.bit_and(mode_bits, 4u32) != 0u32;
+            let tl: ?LabelId = if is_checked { try_get_or_alloc_trap_label(trap_label, code)! } else { null }
+            map_enc(code.try_emit_int128_unary(is_not, is_signed, is_checked, tl))!;
+        },
+        .int128_cmp => {
+            let cmp_kind = FlowCmpKind.from_code(ops[3usize].*.payload).unwrap_or(FlowCmpKind.eq);
+            code.try_emit_int128_cmp(cmp_kind)!;
+        },
         .jmp => {
             let target_bb? = ops[0usize].*.as_block() else {
                 return error X86CodegenErr.InvalidMachOperand;

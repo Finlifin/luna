@@ -4,9 +4,297 @@
     and Proposal 0004 zero-TLS OSDC 64-byte context-switch layout descriptors.
 -}
 use builtin.fmt.{ByteWriter, Debug, Display}
-use luna_flow_ir.FlowCallAbi;
+use builtin.math.{bit_and, bit_or}
+use luna_flow_ir.{
+    AbiFieldLeaf,
+    AbiPassMode,
+    AbiTypeDesc,
+    CAbiKind,
+    CallAbiClassifier,
+    FLOW_RET_ABI_GPRS,
+    FLOW_RET_ABI_HFA,
+    FLOW_RET_ABI_PAIR16,
+    FlowCallAbi,
+    FlowGraph,
+    FlowNodeId,
+    FlowOpKind,
+    FlowPacket,
+    FlowRegionId,
+    FlowValId,
+}
+use luna_pool.TermId;
 use regs.{Gpr64, XmmReg}
+use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
+
+-- =============================================================================
+-- System V AMD64 Eightbyte Classification (`<= 16B` Mixed `INTEGER` / `SSE`)
+-- =============================================================================
+-- Tagged `aux` wire markers for mixed eightbyte struct arguments and returns.
+-- Compatible with `FLOW_RET_ABI_HFA` (`[FLOW_RET_ABI_HFA, SYSV_PAIR_ABI_MAGIC, mask]`).
+pub const SYSV_PAIR_ABI_MAGIC: u32 = 0x5356_5032u32;
+pub const SYSV_ARG_ABI_MAGIC: u32 = 0x5356_4132u32;
+pub const MAX_SYSV_PARAM_LAYOUTS: usize = 16usize;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum SysVEightbyteClass {
+    integer = 0,
+    sse = 1,
+}
+
+derive Clone, Copy, Eq, Debug for SysVEightbyteClass;
+
+{-
+    SysV AMD64 eightbyte class pair for a `<= 16B` two-eightbyte aggregate:
+    - `(integer, integer)` -> GP/GP (`rdi,rsi` or `rax,rdx`)
+    - `(integer, sse)`     -> GP/XMM (`rdi,xmm0` or `rax,xmm0`)
+    - `(sse, integer)`     -> XMM/GP (`xmm0,rdi` or `xmm0,rax`)
+    - `(sse, sse)`         -> XMM/XMM (`xmm0,xmm1` or `xmm0,xmm1`)
+-}
+pub struct SysVPairLayout {
+    pub lo: SysVEightbyteClass,
+    pub hi: SysVEightbyteClass,
+}
+
+derive Clone, Copy, Eq, Debug for SysVPairLayout;
+
+impl SysVPairLayout {
+    pub pure fn int_int() -> Self =
+        Self { lo: SysVEightbyteClass.integer, hi: SysVEightbyteClass.integer };
+
+    pub pure fn int_sse() -> Self =
+        Self { lo: SysVEightbyteClass.integer, hi: SysVEightbyteClass.sse };
+
+    pub pure fn sse_int() -> Self =
+        Self { lo: SysVEightbyteClass.sse, hi: SysVEightbyteClass.integer };
+
+    pub pure fn sse_sse() -> Self =
+        Self { lo: SysVEightbyteClass.sse, hi: SysVEightbyteClass.sse };
+
+    pub pure fn encode_mask(self) -> u32 {
+        let lo_b = if self.lo == .sse { 1u32 } else { 0u32 }
+        let hi_b = if self.hi == .sse { 2u32 } else { 0u32 }
+        bit_or(lo_b, hi_b)
+    }
+
+    pub pure fn from_mask(mask: u32) -> ?Self {
+        return null while mask > 3u32;
+        Self {
+            lo: if bit_and(mask, 1u32) != 0u32 { SysVEightbyteClass.sse } else { SysVEightbyteClass.integer },
+            hi: if bit_and(mask, 2u32) != 0u32 { SysVEightbyteClass.sse } else { SysVEightbyteClass.integer },
+        }
+    }
+
+    pub pure fn gp_slots(self) -> u8 {
+        var n = 0u8;
+        if self.lo == .integer {
+            n += 1u8;
+        }
+        if self.hi == .integer {
+            n += 1u8;
+        }
+        n
+    }
+
+    pub pure fn xmm_slots(self) -> u8 {
+        var n = 0u8;
+        if self.lo == .sse {
+            n += 1u8;
+        }
+        if self.hi == .sse {
+            n += 1u8;
+        }
+        n
+    }
+
+    pub pure fn is_mixed_or_sse(self) -> bool = self.lo == .sse or self.hi == .sse;
+
+    -- Classify an `AbiTypeDesc` + flattened leaf fields using the canonical `luna_flow_ir` SysV AMD64 classifier.
+    pub fn from_abi_type(desc: AbiTypeDesc, leaves: Slice<AbiFieldLeaf>) -> ?Self {
+        var classifier = CallAbiClassifier.new(CAbiKind.sysv64);
+        let mode = classifier.classify_return(desc, leaves);
+        mode match {
+            .direct_gpr { first_reg: _, reg_count } =>
+                if reg_count == 2u8 { Self.int_int() } else { null },
+            .direct_fpr { elem: _, first_reg: _, reg_count } =>
+                if reg_count == 2u8 { Self.sse_sse() } else { null },
+            .direct_mixed_sysv { lo_is_fp, hi_is_fp, gp_reg: _, fp_reg: _ } =>
+                Self {
+                    lo: if lo_is_fp { SysVEightbyteClass.sse } else { SysVEightbyteClass.integer },
+                    hi: if hi_is_fp { SysVEightbyteClass.sse } else { SysVEightbyteClass.integer },
+                },
+            _ => null,
+        }
+    }
+}
+
+pub enum SysVRegLoc {
+    gp(Gpr64),
+    xmm(XmmReg),
+}
+
+derive Clone, Copy, Eq, Debug for SysVRegLoc;
+
+pub struct SysVPairRegs {
+    pub lo: SysVRegLoc,
+    pub hi: SysVRegLoc,
+}
+
+derive Clone, Copy, Eq, Debug for SysVPairRegs;
+
+pub struct SysVArgCursor {
+    pub next_gp: u8,
+    pub next_xmm: u8,
+}
+
+derive Clone, Copy, Eq, Debug for SysVArgCursor;
+
+impl SysVArgCursor {
+    pub pure fn new() -> Self = Self { next_gp: 0u8, next_xmm: 0u8 };
+
+    pub fn try_alloc_gp(*self, abi: *AbiRegSpec) -> ?Gpr64 {
+        let idx = self.next_gp.*;
+        return null while idx >= abi.gp_arg_count.*;
+        self.next_gp.* = idx + 1u8;
+        abi.gp_args[idx.as(usize)].*
+    }
+
+    pub fn try_alloc_xmm(*self, abi: *AbiRegSpec) -> ?XmmReg {
+        let idx = self.next_xmm.*;
+        return null while idx >= abi.xmm_arg_count.*;
+        self.next_xmm.* = idx + 1u8;
+        abi.xmm_args[idx.as(usize)].*
+    }
+
+    -- Atomic SysV AMD64 §3.2.3 allocation for a two-eightbyte parameter:
+    -- either BOTH eightbytes fit into available GP/XMM registers, or neither cursor advances
+    -- (and the parameter falls back to memory on the stack).
+    pub fn try_alloc_pair(*self, abi: *AbiRegSpec, layout: SysVPairLayout) -> ?SysVPairRegs {
+        let need_gp = layout.gp_slots();
+        let need_xmm = layout.xmm_slots();
+        return null while self.next_gp.* + need_gp > abi.gp_arg_count.*;
+        return null while self.next_xmm.* + need_xmm > abi.xmm_arg_count.*;
+        let lo = if layout.lo == .sse {
+            SysVRegLoc.xmm(self.try_alloc_xmm(abi).unwrap())
+        } else {
+            SysVRegLoc.gp(self.try_alloc_gp(abi).unwrap())
+        }
+        let hi = if layout.hi == .sse {
+            SysVRegLoc.xmm(self.try_alloc_xmm(abi).unwrap())
+        } else {
+            SysVRegLoc.gp(self.try_alloc_gp(abi).unwrap())
+        }
+        SysVPairRegs { lo: lo, hi: hi }
+    }
+}
+
+{- Per-parameter ABI descriptor for SysV AMD64 eightbyte-pair parameters (Copy, zero heap). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum SysVParamKind {
+    scalar_gp = 0,
+    scalar_xmm = 1,
+    pair_int_int = 2,
+    pair_int_sse = 3,
+    pair_sse_int = 4,
+    pair_sse_sse = 5,
+}
+
+derive Clone, Copy, Eq, Debug for SysVParamKind;
+
+impl SysVParamKind {
+    pub pure fn from_pair(layout: SysVPairLayout) -> Self {
+        layout.encode_mask() match {
+            0u32 => Self.pair_int_int,
+            1u32 => Self.pair_sse_int,
+            2u32 => Self.pair_int_sse,
+            _ => Self.pair_sse_sse,
+        }
+    }
+
+    pub pure fn pair_layout(self) -> ?SysVPairLayout {
+        self match {
+            .pair_int_int => SysVPairLayout.int_int(),
+            .pair_int_sse => SysVPairLayout.int_sse(),
+            .pair_sse_int => SysVPairLayout.sse_int(),
+            .pair_sse_sse => SysVPairLayout.sse_sse(),
+            _ => null,
+        }
+    }
+
+    pub pure fn encode_u32(self) -> u32 {
+        self match {
+            .scalar_gp => 0u32,
+            .scalar_xmm => 1u32,
+            .pair_int_int => 2u32,
+            .pair_int_sse => 3u32,
+            .pair_sse_int => 4u32,
+            .pair_sse_sse => 5u32,
+        }
+    }
+
+    pub pure fn from_u32(raw: u32) -> ?Self {
+        raw match {
+            0u32 => Self.scalar_gp,
+            1u32 => Self.scalar_xmm,
+            2u32 => Self.pair_int_int,
+            3u32 => Self.pair_int_sse,
+            4u32 => Self.pair_sse_int,
+            5u32 => Self.pair_sse_sse,
+            _ => null,
+        }
+    }
+}
+
+pub struct SysVParamAbiMap {
+    pub count: u8,
+    pub params: Array<SysVParamKind, MAX_SYSV_PARAM_LAYOUTS>,
+}
+
+derive Clone, Copy, Eq for SysVParamAbiMap;
+
+impl Debug for SysVParamAbiMap {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("SysVParamAbiMap(count=")!;
+        let c = self.count.*;
+        c.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl SysVParamAbiMap {
+    pub pure fn empty() -> Self {
+        let g = SysVParamKind.scalar_gp;
+        Self { count: 0u8, params: [g, g, g, g, g, g, g, g, g, g, g, g, g, g, g, g] }
+    }
+
+    pub fn is_empty(*self) -> bool = self.count.* == 0u8;
+
+    pub fn set_param(*self, idx: usize, kind: SysVParamKind) -> bool {
+        return false while idx >= MAX_SYSV_PARAM_LAYOUTS;
+        self.params[idx].* = kind;
+        let next = (idx + 1usize).as(u8);
+        if next > self.count.* {
+            self.count.* = next;
+        }
+        true
+    }
+
+    pub fn get_param(*self, idx: usize) -> SysVParamKind {
+        return SysVParamKind.scalar_gp while idx >= self.count.*.as(usize);
+        self.params[idx].*
+    }
+
+    pub fn has_non_gp(*self) -> bool {
+        for i in 0usize..self.count.*.as(usize) {
+            return true while self.params[i].* != .scalar_gp;
+        }
+        false
+    }
+}
 
 pub enum CallingConv {
     sysv64,
@@ -38,6 +326,8 @@ pub struct AbiRegSpec {
     pub ipra_shrinkable: bool,
     pub gp_args: Array<Gpr64, 8usize>,
     pub gp_rets: Array<Gpr64, 4usize>,
+    pub xmm_args: Array<XmmReg, 8usize>,
+    pub xmm_rets: Array<XmmReg, 4usize>,
     pub gp_allocatable: BitVec<16>,
     pub gp_callee_saved: BitVec<16>,
     pub gp_caller_saved: BitVec<16>,
@@ -98,6 +388,17 @@ impl AbiRegSpec {
             ipra_shrinkable: false,
             gp_args: [Gpr64.rdi, Gpr64.rsi, Gpr64.rdx, Gpr64.rcx, Gpr64.r8, Gpr64.r9, Gpr64.rax, Gpr64.rax],
             gp_rets: [Gpr64.rax, Gpr64.rdx, Gpr64.rax, Gpr64.rax],
+            xmm_args: [
+                XmmReg.at(0u8),
+                XmmReg.at(1u8),
+                XmmReg.at(2u8),
+                XmmReg.at(3u8),
+                XmmReg.at(4u8),
+                XmmReg.at(5u8),
+                XmmReg.at(6u8),
+                XmmReg.at(7u8),
+            ],
+            xmm_rets: [XmmReg.at(0u8), XmmReg.at(1u8), XmmReg.at(0u8), XmmReg.at(0u8)],
             gp_allocatable: Self.default_gp_allocatable(),
             gp_callee_saved: callee,
             gp_caller_saved: caller,
@@ -120,6 +421,17 @@ impl AbiRegSpec {
             ipra_shrinkable: true,
             gp_args: [Gpr64.rdi, Gpr64.rsi, Gpr64.rdx, Gpr64.rcx, Gpr64.r8, Gpr64.r9, Gpr64.r10, Gpr64.rax],
             gp_rets: [Gpr64.rax, Gpr64.rdx, Gpr64.rcx, Gpr64.rsi],
+            xmm_args: [
+                XmmReg.at(0u8),
+                XmmReg.at(1u8),
+                XmmReg.at(2u8),
+                XmmReg.at(3u8),
+                XmmReg.at(4u8),
+                XmmReg.at(5u8),
+                XmmReg.at(6u8),
+                XmmReg.at(7u8),
+            ],
+            xmm_rets: [XmmReg.at(0u8), XmmReg.at(1u8), XmmReg.at(2u8), XmmReg.at(3u8)],
             gp_allocatable: Self.default_gp_allocatable(),
             gp_callee_saved: callee,
             gp_caller_saved: caller,
@@ -151,6 +463,17 @@ impl AbiRegSpec {
                 Gpr64.rax,
             ],
             gp_rets: [Gpr64.rax, Gpr64.rax, Gpr64.rax, Gpr64.rax],
+            xmm_args: [
+                XmmReg.at(0u8),
+                XmmReg.at(0u8),
+                XmmReg.at(0u8),
+                XmmReg.at(0u8),
+                XmmReg.at(0u8),
+                XmmReg.at(0u8),
+                XmmReg.at(0u8),
+                XmmReg.at(0u8),
+            ],
+            xmm_rets: [XmmReg.at(0u8), XmmReg.at(0u8), XmmReg.at(0u8), XmmReg.at(0u8)],
             gp_allocatable: Self.default_gp_allocatable(),
             gp_callee_saved: callee,
             gp_caller_saved: caller,
@@ -174,6 +497,33 @@ impl AbiRegSpec {
 
     pub pure fn is_xmm_caller_saved(self, reg: XmmReg) -> bool =
         (self.xmm_caller_saved and reg.bit_mask()) != 0;
+
+    -- Resolve the exact SysV AMD64 return register pair for any of the 4 eightbyte combinations:
+    -- - `(INTEGER, INTEGER)` -> `(rax, rdx)`
+    -- - `(INTEGER, SSE)`     -> `(rax, xmm0)`
+    -- - `(SSE, INTEGER)`     -> `(xmm0, rax)`
+    -- - `(SSE, SSE)`         -> `(xmm0, xmm1)`
+    pub fn sysv_return_pair_regs(self, layout: SysVPairLayout) -> SysVPairRegs {
+        var gp_i = 0usize;
+        var xmm_i = 0usize;
+        let lo = if layout.lo == .sse {
+            let r = self.xmm_rets[xmm_i].*;
+            xmm_i += 1usize;
+            SysVRegLoc.xmm(r)
+        } else {
+            let r = self.gp_rets[gp_i].*;
+            gp_i += 1usize;
+            SysVRegLoc.gp(r)
+        }
+        let hi = if layout.hi == .sse {
+            let r = self.xmm_rets[xmm_i].*;
+            SysVRegLoc.xmm(r)
+        } else {
+            let r = self.gp_rets[gp_i].*;
+            SysVRegLoc.gp(r)
+        }
+        SysVPairRegs { lo: lo, hi: hi }
+    }
 }
 
 impl Display for AbiRegSpec {
@@ -234,4 +584,400 @@ impl OsdcContextLayout {
     pub pure fn linux_syscall_args() -> Array<Gpr64, 6usize> {
         [Gpr64.rdi, Gpr64.rsi, Gpr64.rdx, Gpr64.r10, Gpr64.r8, Gpr64.r9]
     }
+}
+
+-- =============================================================================
+-- Shared FlowIR SysV Eightbyte ABI Decoders & Loop Aggregate Classifier
+-- =============================================================================
+
+{- Decode SysV mixed eightbyte return pair from `FLOW_RET_ABI_HFA` tagged aux words. -}
+pub fn decode_sysv_ret_pair(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    pkt: FlowPacket,
+    ret_abi_aux_idx: usize,
+) -> ?SysVPairLayout
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    let ret_abi = graph.packet_aux(pkt, ret_abi_aux_idx)?;
+    return null while ret_abi != FLOW_RET_ABI_HFA;
+    let magic = graph.packet_aux(pkt, ret_abi_aux_idx + 1usize)?;
+    return null while magic != SYSV_PAIR_ABI_MAGIC;
+    let mask = graph.packet_aux(pkt, ret_abi_aux_idx + 2usize)?;
+    SysVPairLayout.from_mask(mask)
+}
+
+{- Decode optional trailing `[SYSV_ARG_ABI_MAGIC, count, kind_0, ...]` parameter ABI map on call packets. -}
+pub fn decode_sysv_arg_abi(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    pkt: FlowPacket,
+    start_aux_idx: usize,
+) -> SysVParamAbiMap
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    var map = SysVParamAbiMap.empty();
+    let aux_len = pkt.aux.len_usize();
+    return map while start_aux_idx + 2usize > aux_len;
+    var i = start_aux_idx;
+    while i + 1usize < aux_len {
+        if graph.packet_aux(pkt, i) == SYSV_ARG_ABI_MAGIC {
+            let n = graph.packet_aux(pkt, i + 1usize).unwrap_or(0u32).as(usize);
+            let avail = aux_len - (i + 2usize);
+            let count = n.min(avail).min(MAX_SYSV_PARAM_LAYOUTS);
+            for k in 0usize..count {
+                let raw = graph.packet_aux(pkt, i + 2usize + k).unwrap_or(0u32);
+                let kind = SysVParamKind.from_u32(raw).unwrap_or(SysVParamKind.scalar_gp);
+                let _ = map.set_param(k, kind);
+            }
+            return map;
+        }
+        i += 1usize;
+    }
+    map
+}
+
+fn flow_val_derived_from(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    fv: FlowValId,
+    target: FlowValId,
+    depth: u8,
+) -> bool
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    return true while fv == target;
+    return false while depth >= 4u8 or not fv.is_node_out();
+    let nid? = FlowNodeId.from_index(fv.slot_index()) else { return false; }
+    let hot? = graph.hot_row(nid) else { return false; }
+    return false while not (hot.op matches .ptr_field or .ptr_elem or .field_get);
+    let pkt? = graph.decode_packet(nid) else { return false; }
+    let base? = graph.packet_val_in(pkt, 0usize) else { return false; }
+    flow_val_derived_from(graph, base, target, depth + 1u8)
+}
+
+fn region_mutates_ptr_target(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    rid: FlowRegionId,
+    target: FlowValId,
+    depth: u8,
+) -> bool
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    return false while depth >= 4u8;
+    let row? = graph.region_row(rid) else { return false; }
+    for ni in 0usize..row.nodes.len_usize() {
+        let raw? = graph.extra_word(row.nodes.start_usize() + ni) else { continue; }
+        let nid? = FlowNodeId.new(raw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        let pkt? = graph.decode_packet(nid) else { continue; }
+        if hot.op matches .mem_store or .bit_mem_write or .atomic_op {
+            if graph.packet_val_in(pkt, 0usize) is dst_v? do {
+                return true while flow_val_derived_from(graph, dst_v, target, 0u8);
+            }
+        } else if hot.op == .simd_mem {
+            let is_store = graph.packet_aux(pkt, 0usize).unwrap_or(0u32) == 1u32;
+            if is_store {
+                if graph.packet_val_in(pkt, 0usize) is dst_v? do {
+                    return true while flow_val_derived_from(graph, dst_v, target, 0u8);
+                }
+            }
+        } else if hot.op == .gamma_branch {
+            for k in 0usize..2usize {
+                if graph.packet_aux(pkt, k).and_then(|r| FlowRegionId.new(r)) is crid? do {
+                    return true while region_mutates_ptr_target(graph, crid, target, depth + 1u8);
+                }
+            }
+        } else if hot.op == .gamma_switch {
+            let nc = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+            if graph.packet_aux(pkt, 1usize).and_then(|r| FlowRegionId.new(r)) is drid? do {
+                return true while region_mutates_ptr_target(graph, drid, target, depth + 1u8);
+            }
+            for ci in 0usize..nc {
+                if graph.packet_aux(pkt, 3usize + 2usize * ci).and_then(|r| FlowRegionId.new(r)) is arid? do {
+                    return true while region_mutates_ptr_target(graph, arid, target, depth + 1u8);
+                }
+            }
+        } else if hot.op == .theta_loop or hot.op == .seq_node or hot.op == .handle_scope {
+            if graph.packet_aux(pkt, 0usize).and_then(|r| FlowRegionId.new(r)) is crid? do {
+                return true while region_mutates_ptr_target(graph, crid, target, depth + 1u8);
+            }
+        }
+    }
+    false
+}
+
+fn infer_flow_agg_bytes(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    fv: FlowValId,
+    arg_fvs: Slice<FlowValId>,
+    sizes: Slice<u32>,
+    depth: u8,
+) -> u32
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    for k in 0usize..arg_fvs.len() {
+        return sizes[k].* while arg_fvs[k].* == fv;
+    }
+    return 0u32 while depth >= 4u8 or not fv.is_node_out();
+    let nid? = FlowNodeId.from_index(fv.slot_index()) else { return 0u32; }
+    let hot? = graph.hot_row(nid) else { return 0u32; }
+    if hot.op == .stack_slot {
+        let sz = if hot.flags.is_packet {
+            graph.decode_packet(nid).and_then(|p| graph.packet_aux(p, 0usize)).unwrap_or(0u32)
+        } else if hot.data == 0u64 {
+            8u32
+        } else {
+            hot.data.as(u32)
+        }
+        return if sz > 8u32 { sz } else { 0u32 };
+    }
+    if hot.op == .const_str {
+        return 16u32;
+    }
+    if hot.op == .int_binary or hot.op == .int_unary {
+        if graph.result_ty_of(nid) is ty? do {
+            let raw = ty.term().raw_u32();
+            if raw == TermId.ty_i128.raw_u32() or raw == TermId.ty_u128.raw_u32() {
+                return 16u32;
+            }
+        }
+        return 0u32;
+    }
+    let pkt? = graph.decode_packet(nid) else { return 0u32; }
+    hot.op match {
+        .mem_load => {
+            let sz = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+            if sz > 8u32 { sz } else { 0u32 }
+        },
+        .err_wrap => {
+            let pw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+            let tot = 8u32 + pw;
+            if tot > 8u32 { tot } else { 0u32 }
+        },
+        .apply_direct => {
+            let rabi = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+            when {
+                rabi == FLOW_RET_ABI_PAIR16 => 16u32,
+                rabi == FLOW_RET_ABI_GPRS => graph.packet_aux(pkt, 2usize).unwrap_or(0u32),
+                decode_sysv_ret_pair(graph, pkt, 1usize).is_some() => 16u32,
+                else => 0u32,
+            }
+        },
+        .apply_indirect => {
+            let rabi = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+            when {
+                rabi == FLOW_RET_ABI_PAIR16 => 16u32,
+                decode_sysv_ret_pair(graph, pkt, 0usize).is_some() => 16u32,
+                else => 0u32,
+            }
+        },
+        .gamma_branch => {
+            var best = 0u32;
+            for k in 0usize..2usize {
+                if graph.packet_aux(pkt, k).and_then(|r| FlowRegionId.new(r)) is crid? do {
+                    if graph.region_row(crid) is crow? do {
+                        if crow.results.len_usize() > 0usize {
+                            if
+                                graph
+                                    .extra_word(crow.results.start_usize())
+                                    .and_then(|w| FlowValId.new(w)) is rfv?
+                            do {
+                                best = best.max(infer_flow_agg_bytes(graph, rfv, arg_fvs, sizes, depth + 1u8));
+                            }
+                        }
+                    }
+                }
+            }
+            best
+        },
+        .gamma_switch => {
+            var best = 0u32;
+            let nc = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+            if graph.packet_aux(pkt, 1usize).and_then(|r| FlowRegionId.new(r)) is drid? do {
+                if graph.region_row(drid) is drow? do {
+                    if drow.results.len_usize() > 0usize {
+                        if graph.extra_word(drow.results.start_usize()).and_then(|w| FlowValId.new(w)) is rfv?
+                        do {
+                            best = best.max(infer_flow_agg_bytes(graph, rfv, arg_fvs, sizes, depth + 1u8));
+                        }
+                    }
+                }
+            }
+            for ci in 0usize..nc {
+                if graph.packet_aux(pkt, 3usize + 2usize * ci).and_then(|r| FlowRegionId.new(r)) is arid? do {
+                    if graph.region_row(arid) is arow? do {
+                        if arow.results.len_usize() > 0usize {
+                            if
+                                graph
+                                    .extra_word(arow.results.start_usize())
+                                    .and_then(|w| FlowValId.new(w)) is rfv?
+                            do {
+                                best = best.max(infer_flow_agg_bytes(graph, rfv, arg_fvs, sizes, depth + 1u8));
+                            }
+                        }
+                    }
+                }
+            }
+            best
+        },
+        .theta_loop => {
+            if graph.packet_aux(pkt, 0usize).and_then(|r| FlowRegionId.new(r)) is brid? do {
+                if graph.region_row(brid) is brow? do {
+                    if brow.results.len_usize() > 1usize {
+                        if
+                            graph
+                                .extra_word(brow.results.start_usize() + 1usize)
+                                .and_then(|w| FlowValId.new(w)) is rfv?
+                        do {
+                            return infer_flow_agg_bytes(graph, rfv, arg_fvs, sizes, depth + 1u8);
+                        }
+                    }
+                }
+            }
+            0u32
+        },
+        .region_out => {
+            let owner_v? = graph.packet_val_in(pkt, 0usize) else { return 0u32; }
+            let out_idx = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+            return 0u32 while not owner_v.is_node_out();
+            let onid? = FlowNodeId.from_index(owner_v.slot_index()) else { return 0u32; }
+            let ohot? = graph.hot_row(onid) else { return 0u32; }
+            let opkt? = graph.decode_packet(onid) else { return 0u32; }
+            if ohot.op == .gamma_branch {
+                var best = 0u32;
+                for k in 0usize..2usize {
+                    if graph.packet_aux(opkt, k).and_then(|r| FlowRegionId.new(r)) is crid? do {
+                        if graph.region_row(crid) is crow? do {
+                            if out_idx < crow.results.len_usize() {
+                                if
+                                    graph
+                                        .extra_word(crow.results.start_usize() + out_idx)
+                                        .and_then(|w| FlowValId.new(w)) is rfv?
+                                do {
+                                    best =
+                                        best
+                                            .max(
+                                                infer_flow_agg_bytes(graph, rfv, arg_fvs, sizes, depth + 1u8),
+                                            );
+                                }
+                            }
+                        }
+                    }
+                }
+                return best;
+            } else if ohot.op == .theta_loop {
+                if graph.packet_aux(opkt, 0usize).and_then(|r| FlowRegionId.new(r)) is brid? do {
+                    if graph.region_row(brid) is brow? do {
+                        if 1usize + out_idx < brow.results.len_usize() {
+                            if
+                                graph
+                                    .extra_word(brow.results.start_usize() + 1usize + out_idx)
+                                    .and_then(|w| FlowValId.new(w)) is rfv?
+                            do {
+                                return infer_flow_agg_bytes(graph, rfv, arg_fvs, sizes, depth + 1u8);
+                            }
+                        }
+                    }
+                }
+            }
+            0u32
+        },
+        _ => 0u32,
+    }
+}
+
+{-
+    Classify loop-carried SSA aggregate (`> 8B` pointer-backed struct/tuple/array/`i128`)
+    arguments of a `theta_loop` via fixed-point over backedge results.
+    Populates `out_sizes[ai]` with the byte size (`0` if scalar / loop-invariant / mutated pointer)
+    and returns the number of carried aggregate arguments needing isolated carrier stack slots.
+-}
+pub fn try_classify_theta_carried_aggregates(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    body_rid: FlowRegionId,
+    out_sizes: *Vec<u32, .A = A, .allocator = alloc>,
+) -> !AllocErr usize
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(out_sizes, graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(out_sizes.buffer(), .heap)
+            and system(),
+{
+    out_sizes.clear();
+    let body_row? = graph.region_row(body_rid) else { return 0usize; }
+    let n_args = body_row.args.len_usize();
+    let res_len = body_row.results.len_usize();
+    out_sizes.try_reserve(n_args)!;
+    var arg_fvs = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n_args)!;
+    var eligible = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_args)!;
+    let carried = if res_len > 1usize { n_args.min(res_len - 1usize) } else { 0usize }
+    for ai in 0usize..n_args {
+        out_sizes.try_push(0u32)!;
+        let afv =
+            graph
+                .extra_word(body_row.args.start_usize() + ai)
+                .and_then(|w| FlowValId.new(w))
+                .unwrap_or(FlowValId.arg_at(0u32).unwrap());
+        arg_fvs.try_push(afv)!;
+        var ok = false;
+        if ai < carried {
+            if
+                graph
+                    .extra_word(body_row.results.start_usize() + 1usize + ai)
+                    .and_then(|w| FlowValId.new(w)) is next_fv?
+            do {
+                if next_fv != afv and not region_mutates_ptr_target(graph, body_rid, afv, 0u8) {
+                    ok = true;
+                }
+            }
+        }
+        eligible.try_push(ok)!;
+    }
+
+    -- Fixed-point propagation handles sibling aggregate shifts (`prev' = curr, curr' = next_agg`).
+    for _ in 0usize..carried {
+        var changed = false;
+        for ai in 0usize..carried {
+            continue while not eligible.get(ai).unwrap();
+            let next_fv? = graph
+                .extra_word(body_row.results.start_usize() + 1usize + ai)
+                .and_then(|w| FlowValId.new(w)) else { continue; }
+            let sz = infer_flow_agg_bytes(graph, next_fv, arg_fvs.as_slice(), out_sizes.as_slice(), 0u8);
+            if sz > out_sizes.get(ai).unwrap() {
+                out_sizes.set(ai, sz);
+                changed = true;
+            }
+        }
+        break while not changed;
+    }
+
+    var count = 0usize;
+    for ai in 0usize..n_args {
+        if out_sizes.get(ai).unwrap() > 0u32 {
+            count += 1usize;
+        }
+    }
+    count
 }

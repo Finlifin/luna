@@ -12,7 +12,7 @@
     - `tpde_control.fl`  — `impl:control` calls, `err_elim`, `region_out`, `gamma_*`, `theta_loop`.
     - `tpde_simd.fl`     — `impl:simd` AVX2 SIMD ops, vector memory, and `byte_scan_vec`.
 -}
-use abi.{AbiRegSpec, CallingConv}
+use abi.{AbiRegSpec, CallingConv, SysVArgCursor, SysVPairLayout, SysVParamAbiMap, SysVRegLoc}
 use encode.{CodeBuffer, ResolvedCode}
 use errors.X86CodegenErr;
 use isa.{InstImm, IsaFeatureMask, LegacyInst, OpcodeBytes}
@@ -76,6 +76,8 @@ pub struct TpdeConfig {
     pub interface_hash: Digest128 = Digest128.ZERO,
     pub is_address_taken: bool = false,
     pub features: IsaFeatureMask = IsaFeatureMask.baseline_x86_64(),
+    pub sysv_param_abi: SysVParamAbiMap = SysVParamAbiMap.empty(),
+    pub sysv_ret_pair: ?SysVPairLayout = null,
 }
 
 derive Clone, Copy, Eq, Debug for TpdeConfig;
@@ -339,6 +341,7 @@ where
         regs: TpdeRegFile.new(abi),
         abi: abi,
         features: config.features,
+        sysv_ret_pair: config.sysv_ret_pair,
         vals: TpdeValueTable<.A = A, .allocator = alloc>.new(graph.node_count()),
         frame: TpdeFrameAllocator<.A = A, .allocator = alloc>.new(FrameArch.x86_64_sysv),
         plan: TpdeLinearPlan<.A = A, .allocator = alloc>.new(),
@@ -349,27 +352,98 @@ where
         used_avx2: false,
         last_written_slot: null,
         epilogue_label: epilogue_label,
+        trap_label: null,
     }
 
     -- Pass 1: O(N) Pre-Analysis
     ctx.try_preanalyze_flow(graph)!;
 
     -- Bind function entry parameters in root region to ABI argument registers and incoming stack slots!
-    -- Incoming stack args sit at `[rbp + 16 + 8 * (pi - gp_arg_count)]` (above saved rbp + return address).
+    -- Incoming stack args sit at `[rbp + 16 + 8 * k]` (above saved rbp + return address).
     if graph.region_row(root_rid) is root_row? do {
         let gp_cap = abi.gp_arg_count.as(usize);
         let n_params = root_row.args.len_usize();
-        for pi in 0usize..n_params {
-            if graph.extra_word(root_row.args.start_usize() + pi) is raw_v? do {
-                if FlowValId.new(raw_v) is fv? do {
-                    let s = ctx.val_slot_of(fv);
-                    ctx.try_ensure_slot(s)!;
-                    if pi < gp_cap {
-                        ctx.bind_slot_reg(s, abi.gp_args[pi].*, true, false);
+        if config.sysv_param_abi.has_non_gp() {
+            var cursor = SysVArgCursor.new();
+            var stack_word: i32 = 0i32;
+            for pi in 0usize..n_params {
+                let raw_v? = graph.extra_word(root_row.args.start_usize() + pi) else { continue; }
+                let fv? = FlowValId.new(raw_v) else { continue; }
+                let s = ctx.val_slot_of(fv);
+                ctx.try_ensure_slot(s)!;
+                let kind = config.sysv_param_abi.get_param(pi);
+                if kind.pair_layout() is layout? do {
+                    let slot_off = ctx.alloc_frame_slot(16u32, 8u32);
+                    if cursor.try_alloc_pair(ctx.abi.ref, layout) is pregs? do {
+                        pregs.lo match {
+                            .gp(g) => ctx.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, slot_off), g)!,
+                            .xmm(x) => {
+                                ctx.mark_vec_used(x);
+                                ctx.code.try_mov_scalar_mx(MemAddr.disp(Gpr64.rbp, slot_off), x, false)!;
+                            },
+                        }
+                        pregs.hi match {
+                            .gp(g) =>
+                                ctx.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, slot_off + 8i32), g)!,
+                            .xmm(x) => {
+                                ctx.mark_vec_used(x);
+                                ctx
+                                    .code
+                                    .try_mov_scalar_mx(MemAddr.disp(Gpr64.rbp, slot_off + 8i32), x, false)!;
+                            },
+                        }
+                    } else {
+                        ctx.code.try_mov_rm64(Gpr64.r11, MemAddr.disp(Gpr64.rbp, 16i32 + stack_word * 8i32))!;
+                        ctx.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, slot_off), Gpr64.r11)!;
+                        ctx
+                            .code
+                            .try_mov_rm64(
+                                Gpr64.r11,
+                                MemAddr.disp(Gpr64.rbp, 16i32 + (stack_word + 1i32) * 8i32),
+                            )!;
+                        ctx.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, slot_off + 8i32), Gpr64.r11)!;
+                        stack_word += 2i32;
+                    }
+                    var sl = ctx.vals.get_slot(s).unwrap();
+                    sl.frame_off = slot_off;
+                    sl.flags = builtin.math.bit_or(sl.flags, TPDE_FLAG_IS_STACK_ADDR);
+                    ctx.vals.set_slot(s, sl);
+                } else if kind == .scalar_xmm {
+                    if cursor.try_alloc_xmm(ctx.abi.ref) is xr? do {
+                        ctx.mark_vec_used(xr);
+                        let off = ctx.ensure_scalar_home_off(s)!;
+                        ctx.code.try_mov_scalar_mx(MemAddr.disp(Gpr64.rbp, off), xr, false)!;
                     } else {
                         var sl = ctx.vals.get_slot(s).unwrap();
-                        sl.frame_off = 16i32 + ((pi - gp_cap) * 8usize).as(i32);
+                        sl.frame_off = 16i32 + stack_word * 8i32;
                         ctx.vals.set_slot(s, sl);
+                        stack_word += 1i32;
+                    }
+                } else {
+                    if cursor.try_alloc_gp(ctx.abi.ref) is gr? do {
+                        let off = ctx.ensure_scalar_home_off(s)!;
+                        ctx.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, off), gr)!;
+                    } else {
+                        var sl = ctx.vals.get_slot(s).unwrap();
+                        sl.frame_off = 16i32 + stack_word * 8i32;
+                        ctx.vals.set_slot(s, sl);
+                        stack_word += 1i32;
+                    }
+                }
+            }
+        } else {
+            for pi in 0usize..n_params {
+                if graph.extra_word(root_row.args.start_usize() + pi) is raw_v? do {
+                    if FlowValId.new(raw_v) is fv? do {
+                        let s = ctx.val_slot_of(fv);
+                        ctx.try_ensure_slot(s)!;
+                        if pi < gp_cap {
+                            ctx.bind_slot_reg(s, abi.gp_args[pi].*, true, false);
+                        } else {
+                            var sl = ctx.vals.get_slot(s).unwrap();
+                            sl.frame_off = 16i32 + ((pi - gp_cap) * 8usize).as(i32);
+                            ctx.vals.set_slot(s, sl);
+                        }
                     }
                 }
             }
@@ -409,6 +483,12 @@ where
     ctx.code.try_mov_rr64(Gpr64.rsp, Gpr64.rbp)!;
     ctx.code.try_pop_r(Gpr64.rbp)!;
     ctx.code.try_ret()!;
+
+    -- Cold shared checked-overflow trap stub (emitted only when referenced by `jo`/`jc`).
+    if ctx.trap_label is trap_lbl? do {
+        map_tpde_enc_err(ctx.code.bind_label(trap_lbl))!;
+        ctx.code.try_ud2()!;
+    }
 
     -- A large allocation still uses the out-of-line page probe. Its
     -- return lands on the first push (or the body when there are none).
