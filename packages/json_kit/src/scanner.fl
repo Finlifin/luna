@@ -336,10 +336,7 @@ impl JsonScanner {
     }
 
     pub spec fn source(*self) -> MemoryView {
-        self.raw_bytes.* match {
-            bs? => union_view(self.input.*, bs),
-            null => self.input.*,
-        }
+        union_view(self.input.*, self.raw_bytes.*'reach)
     }
 
     pub fn input_str(*self) -> &self.input.* str {

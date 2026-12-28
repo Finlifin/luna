@@ -1309,7 +1309,7 @@ derive Clone, Copy, Eq for EnumHeaderRaw;
 
 pub fn reader_restore_pos(reader: *JsonRawReader, pos: ?NonNull<u8>)
 where
-    outcomes modify(reader, pos'cell, .heap) and connect(pos'cell, reader) and system(),
+    outcomes read(pos'reach) and modify(reader) and connect(pos'cell, reader),
 {
     pos match {
         nn? => reader.set_position(unsafe { nn.as_ptr() }),
@@ -1845,7 +1845,7 @@ where
     BatchDecodeStatus.more_needed(written)
 }
 
-pub fn decode_enum_cursor(reader: *JsonRawReader, budget: DecodeBudget) -> &reader.* &reader.pos.* !DeserializeErr T
+pub fn decode_enum_cursor(reader: *JsonRawReader, budget: DecodeBudget) -> &reader.* !DeserializeErr T
 where
     T: Type,
     requires Type.predicates.is_enum(T),
@@ -2304,7 +2304,7 @@ where
     }
 }
 
-pub fn decode_cursor(reader: *JsonRawReader, budget: DecodeBudget) -> &reader.* &reader.pos.* !DeserializeErr T where T: Type {
+pub fn decode_cursor(reader: *JsonRawReader, budget: DecodeBudget) -> &reader.* !DeserializeErr T where T: Type {
     inline when {
         Type.predicates.is_struct(T) => {
             var slot = unsafe { MaybeUninit<T>.uninit() }
