@@ -576,6 +576,54 @@ where
 }
 
 #[test]
+fn range_borrow_through_nested_allocation_keeps_the_exact_owner() {
+    let dir = fresh_temp_dir("nested-allocation-range");
+    let source = r#"use builtin.fmt.ByteWriter;
+use std.string.String;
+
+fn emit(data: str, writer: *W)
+where
+    W :- ByteWriter,
+    requires separated(data, writer),
+    requires separated(data, W.as(ByteWriter).spare_view(writer)),
+{}
+
+struct Payload {
+    inner: String,
+    sibling: String,
+}
+
+impl Payload {
+    fn maybe(*self) -> &self.inner.buffer() ?str {
+        self.inner.as_str()
+    }
+    fn forward(*self, out: *W)
+    where
+        W :- ByteWriter,
+        requires separated(self.inner.buffer(), out),
+        requires separated(self.inner.buffer(), W.as(ByteWriter).spare_view(out)),
+    {
+        let text? = self.maybe() else { return; }
+        emit(text, out);
+    }
+}
+"#;
+    let (errors, notes) = check_case(&dir, "nested", source);
+    assert_eq!(errors, 0, "{notes}");
+    for (name, region) in [
+        ("slot", "out"),
+        ("spare", "W.as(ByteWriter).spare_view(out)"),
+    ] {
+        let wrong = source.replace(
+            &format!("separated(self.inner.buffer(), {region})"),
+            &format!("separated(self.sibling.buffer(), {region})"),
+        );
+        let (errors, notes) = check_case(&dir, name, &wrong);
+        assert!(errors > 0 && notes.contains("E7307"), "{notes}");
+    }
+}
+
+#[test]
 fn range_borrows_follow_immutable_copies_and_explicit_descriptor_reach() {
     let dir = fresh_temp_dir("loaded-range-separation");
     let base = r#"use std.prelude.*;

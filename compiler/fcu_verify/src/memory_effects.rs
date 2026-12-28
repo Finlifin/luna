@@ -25894,12 +25894,34 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             for entry in self.body.contracts.reachability_targets(self.body.extra) {
                 existing_reach_spans.push(entry.source);
                 let mut roots = Vec::new();
-                self.collect_spec_view_roots_inner(
-                    state,
-                    entry.view,
-                    direct_allocation,
-                    &mut roots,
-                );
+                // Follow the same forwarding chain as the published
+                // allocation guarantee. A receiver-only fallback would
+                // add a second, wider root for an inline wrapper.
+                let mut paths = SmallVec::new();
+                if direct_allocation
+                    && self.collect_spec_alloc_field_paths(
+                        self.body,
+                        entry.view,
+                        &mut FxHashMap::default(),
+                        &mut SmallVec::new(),
+                        &mut paths,
+                        0,
+                    )
+                    && !paths.is_empty()
+                {
+                    roots.extend(
+                        paths
+                            .into_iter()
+                            .map(|(slot, path)| (FootprintRootKind::Param, slot, path)),
+                    );
+                } else {
+                    self.collect_spec_view_roots_inner(
+                        state,
+                        entry.view,
+                        direct_allocation,
+                        &mut roots,
+                    );
+                }
                 for (rk, slot, path) in roots {
                     if rk == FootprintRootKind::Param {
                         if !declared.iter().any(|(s, p)| *s == slot && *p == path) {

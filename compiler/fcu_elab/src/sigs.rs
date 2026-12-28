@@ -14603,7 +14603,6 @@ fn allocation_view_owner(
     let depth = storage_depth_env(exec, pt, env, target, &mut Vec::new())?;
     let (receiver_env, receiver) = env_unwrap_transparent(env, receiver);
     let owner = match (depth, &receiver_env.file.expr(receiver).kind) {
-        (StorageDepth::Direct, _) => receiver,
         (StorageDepth::Nested, Index(base, indices)) if indices.len() == 1 => *base,
         (StorageDepth::Nested, Application(h, a)) if a.is_empty() => {
             let Projection(base, _) = receiver_env.file.expr(*h).kind else {
@@ -14611,20 +14610,28 @@ fn allocation_view_owner(
             };
             base
         }
-        (StorageDepth::Nested, _) => {
-            let (decl, source, item, actuals) =
-                resolve_expandable_spec_fn(exec, pt, env, *head, args, active)?;
-            let OwnedItemKind::Fn(sig, body) = &item.kind else {
-                return None;
-            };
-            if sig.params.len() != 1 {
+        (StorageDepth::Direct | StorageDepth::Nested, _) => {
+            // A forwarding accessor may name the allocation of an inline
+            // field. Keep following its sole receiver so reachability and
+            // separated(...) use the same leaf, even below another field.
+            if let Some((decl, source, item, actuals)) =
+                resolve_expandable_spec_fn(exec, pt, env, *head, args, active)
+                && let OwnedItemKind::Fn(sig, body) = &item.kind
+                && sig.params.len() == 1
+            {
+                let child = env.child(&source, build_spec_child_bindings(sig, &actuals));
+                active.push(decl);
+                let result =
+                    allocation_view_owner(exec, pt, &child, source.body(*body).value, active);
+                active.pop();
+                if let Some(owner) = result.filter(|(_, _, d)| *d == depth) {
+                    return Some(owner);
+                }
+            }
+            if depth != StorageDepth::Direct {
                 return None;
             }
-            let child = env.child(&source, build_spec_child_bindings(sig, &actuals));
-            active.push(decl);
-            let result = allocation_view_owner(exec, pt, &child, source.body(*body).value, active);
-            active.pop();
-            return result.filter(|(_, _, d)| *d == depth);
+            receiver
         }
         _ => return None,
     };
