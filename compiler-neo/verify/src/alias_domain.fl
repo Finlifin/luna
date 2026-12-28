@@ -475,7 +475,7 @@ fn closed_type_may_satisfy_trait_visited(
     return true while depth >= 24u32;
     let rt = resolve_in_env(fc.pool, raw_ty, env);
     let pool = fc.pool;
-    return true while is_opaque_or_raw(pool, rt.core, false);
+    return true while opaque_head(rt.core, rt.tag, false);
     let tag = rt.tag;
     return true while tag matches .contextual_closure or .closure_qualified or .closure_context_value;
     return true while closed_type_has_direct_impl(fc, trait_decl, rt.core);
@@ -490,9 +490,7 @@ fn closed_type_may_satisfy_trait_visited(
         visited.push(core);
     }
     if step.nominal_decl is decl? do {
-        let meta = fc.metadata(decl)! {
-            _ => return true,
-        }
+        let meta? = step.nominal_meta else { return true; }
         -- A closed, nullary empty struct has no inline subobject.
         -- Its own trait implementations were checked above. The default
         -- layout role of an opaque declaration is not evidence of this.
@@ -508,7 +506,7 @@ fn closed_type_may_satisfy_trait_visited(
             -- clone projection. Each implementation must supply its own
             -- proof of an empty or content-only view.
             return closed_type_has_direct_impl(fc, drop, core)
-                or nominal_implements_view_protocol(fc, decl)
+                or unquoted_view_protocol(fc, decl)
                 or nominal_has_memory_view_spec(fc, core, Slice<TermId>.empty(), 0u32);
         }
         if (not alloc_only or meta.fields.is_empty()) and nominal_has_direct_addr_field(fc, decl, meta) {
@@ -2484,7 +2482,7 @@ fn buffer_elem_may_invalidate_target(
 
 fn buffer_elem_may_back_str(fc: *luna_fcu.Fcu, e_p: TermId, e_p_env: Slice<TermId>) -> bool {
     let rp = resolve_in_env(fc.pool, e_p, e_p_env);
-    return true while is_opaque_or_raw(fc.pool, rp.core, true) or rp.core == TermId.ty_str;
+    return true while opaque_head(rp.core, rp.tag, true) or rp.core == TermId.ty_str;
     type_contains_aliasing_subobject(fc, rp.core, TermId.ty_str, rp.env, 1u32)
         or container_owns_buffer_of_elem(fc, rp.core, TermId.ty_u8, rp.env, 1u32)
 }
@@ -2512,7 +2510,7 @@ fn scalar_marker_record(
     }
     not nominal_has_direct_addr_field(fc, decl, meta)
         and not nominal_has_drop_impl(fc, drop, ty.core)
-        and not nominal_implements_view_protocol(fc, decl)
+        and not unquoted_view_protocol(fc, decl)
         and not decl_has_direct_memory_view_spec(fc, decl, .ignore_trait = clone_trait)
 }
 
@@ -2565,7 +2563,7 @@ fn closed_scalar_storage(
             let drop? = drop_trait else { return false; }
             return false while closed_type_has_direct_impl(fc, drop, ty)
                 or nominal_has_direct_addr_field(fc, decl, meta)
-                or nominal_implements_view_protocol(fc, decl);
+                or unquoted_view_protocol(fc, decl);
         }
         for i in 0usize..meta.fields.len_usize() {
             let field? = fc.field_type(decl, i) else { return false; }
@@ -2662,7 +2660,7 @@ fn repacked_range_field(
         or meta.has_quote_params
         or meta.fields.is_empty()
         or nominal_has_drop_impl(fc, drop, source)
-        or not nominal_implements_view_protocol(fc, origin);
+        or not unquoted_view_protocol(fc, origin);
     for i in 0usize..meta.fields.len_usize() {
         let field? = fc.field_type(origin, i) else { return false; }
         return false while not element_origins.scalar(pool, field);
@@ -4080,6 +4078,12 @@ fn nominal_implements_view_protocol(fc: *luna_fcu.Fcu, decl: DeclId) -> bool {
     -- that hold pointer fields (e.g. `OccupiedEntry`) are already covered by
     -- field recursion in `carries_view`.
     return false while meta.has_quote_params;
+    unquoted_view_protocol(fc, decl)
+}
+
+-- Callers that already checked the published declaration need only
+-- scan the candidate rows. Quoted owners do not take this path.
+fn unquoted_view_protocol(fc: *luna_fcu.Fcu, decl: DeclId) -> bool {
     let total_lanes = 1usize + fc.mounted_image_count();
     for k in 0usize..total_lanes {
         let lane = luna_fcu.impl_source_lane(k);
@@ -4118,7 +4122,7 @@ fn nominal_has_memory_view_spec(
     let rt = resolve_in_env(fc.pool, raw_ty, env);
     let pool = fc.pool;
     return false while element_origins.scalar(pool, rt.core);
-    return true while is_opaque_or_raw(pool, rt.core, false);
+    return true while opaque_head(rt.core, rt.tag, false);
     let tag = rt.tag;
     return true while tag
         matches .pointer

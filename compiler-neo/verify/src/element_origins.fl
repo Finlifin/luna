@@ -162,7 +162,6 @@ fn dependency_free(
         -- quote handles remain strictly rejected.
         if tag matches .nominal or .nominal_nullary {
             let decl? = luna_resolution.nominal_head(fc, core) else { return false; }
-            return false while alias_domain.nominal_implements_view_protocol(fc, decl);
             let meta = fc.metadata(decl)! {
                 _ => return false,
             }
@@ -170,6 +169,8 @@ fn dependency_free(
                 return false while not transported
                     or not env_all_global_singletons(fc.pool, member.env, .addresses = addresses)
                     or not quote_runtime_args_all_global(fc.pool, core, member.env, .addresses = addresses);
+            } else {
+                return false while alias_domain.unquoted_view_protocol(fc, decl);
             }
         }
 
