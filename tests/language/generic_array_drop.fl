@@ -1,0 +1,42 @@
+struct Probe {
+    log: *usize,
+    digit: usize,
+}
+
+impl Drop for Probe {
+    fn drop(*self) {
+        self.log.*.* = self.log.*.* * 10usize + self.digit.*;
+    }
+}
+
+fn consume(items: Array<Probe, N>) where N: usize {}
+
+fn forward(items: Array<Probe, N>) -> Array<Probe, N> where N: usize {
+    items
+}
+
+test generic_array_drop_replays_in_reverse_order {
+    let empty: Array<Probe, 0usize> = [];
+    consume(empty);
+    var log = 0usize;
+    let first = Probe { log: log.ref, digit: 1usize }
+    let second = Probe { log: log.ref, digit: 2usize }
+    consume(forward([first, second]));
+    std.panic.assert_eq(log, 21usize);
+    consume([Probe { log: log.ref, digit: 3usize }]);
+    std.panic.assert_eq(log, 213usize);
+}
+
+struct Pack where N: usize {
+    items: Array<Probe, N>,
+}
+
+fn consume_nested(pack: Pack<N>) where N: usize {}
+
+test nested_array_cleanup_materializes_every_element {
+    var log = 0usize;
+    let first = Probe { log: log.ref, digit: 4usize }
+    let second = Probe { log: log.ref, digit: 5usize }
+    consume_nested(Pack<2usize> { items: [first, second] });
+    std.panic.assert_eq(log, 54usize);
+}

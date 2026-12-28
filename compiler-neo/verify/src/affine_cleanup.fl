@@ -746,12 +746,13 @@ struct Classification {
     representation: TypeRef,
     traits: ResourceTraits,
     declared_linear: bool,
-    has_destructor: bool,
+    can_defer_cleanup: bool,
 }
 
 derive Clone, Copy for Classification;
 
 struct Evidence {
+    replay_body: ?*BodyIr = null,
     frame: ?luna_resolution.FrameChoices = null,
     known: HashMap<TypeRef, Classification> = HashMap<TypeRef, Classification>.new(),
     inf: InferenceArena = InferenceArena.new(),
@@ -779,11 +780,21 @@ impl Evidence {
         )! {
             _ => return error VerifyErr.MissingWitness,
         }
+        var can_defer = report.custom_drops.is_empty();
+        if not can_defer and report.has_open_destructor {
+            if self.replay_body.* is body? do {
+                -- Defer the number of calls, never the proof of Drop.
+                for i in 0usize..report.custom_drops.len() {
+                    let _ = witness(body, overlay, report.custom_drops.get(i).unwrap(), true)!;
+                }
+                can_defer = true;
+            }
+        }
         let r = Classification {
             representation: report.representation,
             traits: report.traits,
             declared_linear: report.declared_linear,
-            has_destructor: not report.custom_drops.is_empty(),
+            can_defer_cleanup: can_defer,
         }
         let _ = self.known.insert(ty, r);
         r
@@ -861,9 +872,9 @@ impl Shape {
             -- both field expansion and the installed Drop witness.
             let members = owned.Members.of(fc, info.representation, .local = pt.pool_local)!;
 
-            -- An unresolved array can use one conservative open obligation.
-            -- Never erase an already-known destructor and its contract.
-            return error VerifyErr.MissingWitness while members.deferred and info.has_destructor;
+            -- A symbolic count uses one opaque obligation. A known
+            -- element destructor requires frozen evidence and replay.
+            return error VerifyErr.MissingWitness while members.deferred and not info.can_defer_cleanup;
             let first = result.stack.len();
 
             if next.parent is p? do {
@@ -1130,6 +1141,9 @@ fn check_locals(
     var fresh = PtcSolver.new();
     var active = overlay;
     var evidence = Evidence { ptc: fresh.ref }
+    if body.flags.*.has_residual_comptime {
+        evidence.replay_body = body;
+    }
     if assumptions is scope? do {
         return error VerifyErr.CfgMalformed while scope.owner.* != body.owner.*;
         active = scope.overlay;

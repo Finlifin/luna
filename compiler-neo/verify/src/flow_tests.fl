@@ -1094,6 +1094,51 @@ test symbolic_array_cleanup_keeps_the_whole_responsibility {
     }
 }
 
+test symbolic_array_with_drop_requires_frozen_evidence_and_replay {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let item = fc.decls.add();
+    let list = fc.decls.add();
+    let owner = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(list, Slice<TermId>.empty(), .kind = .array));
+    let token = typed(fc.pool.alloc_term(RawTermTag.nominal_nullary, item.raw_u32()));
+    let dims = [token.core, fc.pool.try_bound(0u32, 0u32, 1u32).unwrap()];
+    let array = typed(fc.pool.application(RawTermTag.normal_form_type, list, dims.as_slice()));
+    var pt = PerThread<unit.ref>.new(0u16);
+    var ov = ImplOverlay.new();
+    let iface = id(4u32);
+    ov.register(.resource(.drop), iface);
+    ov.push_local_impl(local_impl(token, iface));
+    std
+        .panic
+        .assert(
+            affine_cleanup.concrete_cleanup(pt.ref, ov.ref, array) matches error VerifyErr.MissingWitness,
+        );
+    for replay in [false, true] {
+        for frozen in [false, true] {
+            var b = BodyIrBuilder.new(owner);
+            let slot = b.push_local(param(array)).unwrap();
+            if frozen {
+                let _ = b.push_witness(record(token, iface)).unwrap();
+            }
+            let root = b.push_expr(RawOp.unit, 0u64, typed(TermId.ty_unit));
+            var body = b.finish(root).unwrap();
+            body.flags.has_residual_comptime = replay;
+            let cfg = build_cfg(body.ref).unwrap();
+            let plan = verify_affine_cleanup(pt.ref, body.ref, cfg.ref, ov.ref);
+            if replay and frozen {
+                let checks = plan.unwrap();
+                std.panic.assert_eq(checks.sites.len(), 1usize);
+                let site = checks.sites.get(0usize).unwrap();
+                std.panic.assert_eq(site.kind, CleanupKind.drop_local(slot));
+                std.panic.assert(site.path.is_empty() and site.witness.is_none());
+            } else {
+                std.panic.assert(plan matches error VerifyErr.MissingWitness);
+            }
+        }
+    }
+}
+
 test owner_scoped_cleanup_uses_only_its_declaration_constraints {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;

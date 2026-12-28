@@ -448,6 +448,16 @@ where
                 acc.include(self.walk(item, drops)!);
             }
         }
+
+        -- The element's Drop may already be known while its multiplicity
+        -- is still symbolic. Replay the containing body, including when
+        -- this array is nested inside another owned value.
+        if repr.kind == .array and not drops.is_empty() {
+            let count = self.child(subject, 3usize)!;
+            if not (self.search.unit.*.pool.tag_of(count.core) matches .val_int or .val_int_big) {
+                self.has_open_destructor.* = true;
+            }
+        }
         acc
     }
 
