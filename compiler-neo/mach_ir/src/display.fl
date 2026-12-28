@@ -168,22 +168,20 @@ where
 
 impl Display for MachFuncDisplay<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let f = self.func.*;
-        let name = self.strings.*.get(f.name.*).unwrap_or("");
         output.write_str("(mach-func (name ")!;
-        write_escaped_str(output, name)!;
-        let hdr = std.fmt.format(") (cc {}) (ssa {})", f.call_conv.*'tag_name, f.ssa_valid.*);
+        write_escaped_str(output, self.strings.*.get(self.func.*.name.*).unwrap_or(""))!;
+        let hdr = std.fmt.format(") (cc {}) (ssa {})", self.func.*.call_conv.*'tag_name, self.func.*.ssa_valid.*);
         output.write_str(hdr.as_str())!;
 
-        if f.budget.*.certified_max_bytes is bound? do {
+        if self.func.*.budget.*.certified_max_bytes is bound? do {
             let bs = std.fmt.format(" (certified-max-frame {})", bound);
             output.write_str(bs.as_str())!;
         }
 
-        if f.spill_slots.len() > 0usize {
+        if self.func.*.spill_slots.len() > 0usize {
             output.write_str("\n  (stack-frame")!;
-            for i in 0usize..f.spill_slots.len() {
-                let sl = f.spill_slots.get(i).unwrap();
+            for i in 0usize..self.func.*.spill_slots.len() {
+                let sl = self.func.*.spill_slots.get(i).unwrap();
                 let ss =
                     std
                         .fmt
@@ -201,32 +199,31 @@ impl Display for MachFuncDisplay<.A = A, .allocator = alloc> where A :- Allocato
         }
 
         if self.show_spl.* {
-            if f.spl_root.* is root? do {
+            if self.func.*.spl_root.* is root? do {
                 output.write_str("\n  (spl ")!;
-                write_spl_node(f, root, output, 0u32)!;
+                write_spl_node(self.func.*, root, output, 0u32)!;
                 output.write_str(")")!;
             }
         }
 
         let mnemonic = self.isa_mnemonic.*;
-        for bi in 0usize..f.blocks.len() {
+        for bi in 0usize..self.func.*.blocks.len() {
             let bid = MachBlockId.from_index(bi).unwrap();
-            let blk = f.blocks.get(bi).unwrap();
+            let blk = self.func.*.blocks.get(bi).unwrap();
             let bhdr =
                 std
                     .fmt
                     .format("\n  (block b{} (weight {}) (depth {})", bi, blk.exec_weight, blk.loop_depth);
             output.write_str(bhdr.as_str())!;
 
-            let params = f.block_param_slice(bid);
-            if params.len() > 0usize {
+            if self.func.*.block_param_slice(bid).len() > 0usize {
                 output.write_str(" (params")!;
-                for pi in 0usize..params.len() {
-                    let v = params[pi].*;
-                    let cls = f.vreg_class(v).unwrap_or(.gpr64);
+                for pi in 0usize..self.func.*.block_param_slice(bid).len() {
+                    let v = self.func.*.block_param_slice(bid)[pi].*;
+                    let cls = self.func.*.vreg_class(v).unwrap_or(.gpr64);
                     let ps = std.fmt.format(" (v{} {}", v.raw_u32(), cls'tag_name);
                     output.write_str(ps.as_str())!;
-                    if f.assigned_loc(v) is loc? do {
+                    if self.func.*.assigned_loc(v) is loc? do {
                         output.write_str(" (alloc ")!;
                         write_phys_loc(output, loc)!;
                         output.write_str(")")!;
@@ -236,11 +233,9 @@ impl Display for MachFuncDisplay<.A = A, .allocator = alloc> where A :- Allocato
                 output.write_str(")")!;
             }
 
-            let insts = f.block_inst_slice(bid);
-            for ii in 0usize..insts.len() {
-                let iid = insts[ii].*;
-                let row = f.inst_row(iid).unwrap();
-                let ops = f.inst_operands(iid);
+            for ii in 0usize..self.func.*.block_inst_slice(bid).len() {
+                let iid = self.func.*.block_inst_slice(bid)[ii].*;
+                let row = self.func.*.inst_row(iid).unwrap();
                 let ihdr = std.fmt.format("\n    (inst i{} (op ", iid.raw_u32());
                 output.write_str(ihdr.as_str())!;
                 write_escaped_str(output, mnemonic(row.opcode))!;
@@ -260,14 +255,14 @@ impl Display for MachFuncDisplay<.A = A, .allocator = alloc> where A :- Allocato
                 }
 
                 output.write_str(" (ops")!;
-                for oi in 0usize..ops.len() {
-                    let op = ops[oi].*;
+                for oi in 0usize..self.func.*.inst_operands(iid).len() {
+                    let op = self.func.*.inst_operands(iid)[oi].*;
                     let os = std.fmt.format(" ({} {}", op.role'tag_name, op.reg_class'tag_name);
                     output.write_str(os.as_str())!;
                     if op.as_vreg() is v? do {
                         let vs = std.fmt.format(" v{}", v.raw_u32());
                         output.write_str(vs.as_str())!;
-                        if f.assigned_loc(v) is loc? do {
+                        if self.func.*.assigned_loc(v) is loc? do {
                             output.write_str(" (alloc ")!;
                             write_phys_loc(output, loc)!;
                             output.write_str(")")!;
@@ -292,7 +287,7 @@ impl Display for MachFuncDisplay<.A = A, .allocator = alloc> where A :- Allocato
                 output.write_str(")")!;
 
                 if self.show_spans.* {
-                    if f.debug_spans.get(iid.index()) is sp? do {
+                    if self.func.*.debug_spans.get(iid.index()) is sp? do {
                         let ss = std.fmt.format(" (span {} {})", sp.rel_start(), sp.rel_len());
                         output.write_str(ss.as_str())!;
                     }
@@ -302,10 +297,10 @@ impl Display for MachFuncDisplay<.A = A, .allocator = alloc> where A :- Allocato
             output.write_str(")")!;
         }
 
-        if self.show_edits.* and f.edits.len() > 0usize {
+        if self.show_edits.* and self.func.*.edits.len() > 0usize {
             output.write_str("\n  (edits")!;
-            for i in 0usize..f.edits.len() {
-                let ed = f.edits.get(i).unwrap();
+            for i in 0usize..self.func.*.edits.len() {
+                let ed = self.func.*.edits.get(i).unwrap();
                 let es =
                     std
                         .fmt
@@ -324,10 +319,10 @@ impl Display for MachFuncDisplay<.A = A, .allocator = alloc> where A :- Allocato
             output.write_str(")")!;
         }
 
-        if self.show_edits.* and f.edge_copies.len() > 0usize {
+        if self.show_edits.* and self.func.*.edge_copies.len() > 0usize {
             output.write_str("\n  (edge-copies")!;
-            for i in 0usize..f.edge_copies.len() {
-                let ec = f.edge_copies.get(i).unwrap();
+            for i in 0usize..self.func.*.edge_copies.len() {
+                let ec = self.func.*.edge_copies.get(i).unwrap();
                 let es =
                     std
                         .fmt
