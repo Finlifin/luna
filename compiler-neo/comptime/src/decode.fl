@@ -229,7 +229,32 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
         record.kind match {
             .frozen_impl(_) or .mounted_named_impl(_) or .local_impl(_) => {
                 let method_args = method.method_arguments;
-                if record.impl_subst.is_empty() and method_args.is_empty() {
+                if record.inherited {
+                    return error ComptimeErr.InvalidBody while child.raw_u32() >= inst.dst
+                        or method.inputs.len_usize() % 2usize != 0usize
+                        or method_args.len_usize() % 2usize != 0usize
+                        or method.instruction.y != record.trait_decl.raw_u32()
+                        or method.other != record.subject.core.raw_u32();
+                    return error ComptimeErr.EscapingReference while record.subject.has_runtime_env();
+                    var bound = Vec<u32>.new();
+                    bound.push(method.instruction.y);
+                    bound.push(method.instruction.x);
+                    bound.push(method.other);
+                    bound.push(method.inputs.len() / 2u32);
+                    bound.push(method_args.len() / 2u32);
+                    for span in [method.inputs, method_args] {
+                        for j in 0usize..span.len_usize() / 2usize {
+                            let pos = span.start_usize() + 2usize * j;
+                            return error ComptimeErr.EscapingReference while self.extra(pos + 1usize)!
+                                != 0u32;
+                            bound.push(self.extra(pos)!);
+                        }
+                    }
+                    self.issue(method.instruction, bound.as_slice())#!;
+                    i.op = if indexed { RawOp.call.code() } else { RawOp.call_simple.code() }
+                    i.x = child.raw_u32();
+                    i.y = 0u32;
+                } else if record.impl_subst.is_empty() and method_args.is_empty() {
                     i.x = method.instruction.x;
                 } else {
                     return error ComptimeErr.InvalidBody while child.raw_u32() >= inst.dst

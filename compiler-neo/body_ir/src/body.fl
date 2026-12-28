@@ -160,6 +160,9 @@ pub struct BodyWitnessRecord {
     pub trait_decl: DeclId,
     pub phase: StagePhase,
     pub subject: TypeRef,
+    -- The selected implementation is still the proof of the call.
+    -- An inherited body binds the trait's Self and interface arguments.
+    pub inherited: bool = false,
     pub impl_subst: ExtraSlice,
     pub env_deliveries: ExtraSlice,
 }

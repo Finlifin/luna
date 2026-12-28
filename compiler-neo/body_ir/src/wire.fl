@@ -1,5 +1,5 @@
 {-
-    BIR6 transparent body, little-endian u32 words. Every section start
+    BIR7 transparent body, little-endian u32 words. Every section start
     is the prefix sum of its row count times the stride given below.
     The reader can skip all cold columns using just the 32-word header.
 
@@ -16,8 +16,8 @@
     Pairs and u64 use low word first. Optional IDs use MAX. Sink callbacks
     distinguish raw words from relocatable disk handles without pointer casts.
 -}
--- BIR6 adds a field ordinal to delivery rows. Non-projections store zero.
-pub const BODY_WIRE_MAGIC: u32 = 0x42495236u32;
+-- BIR7 reserves bit 1 of the witness phase word for inherited bodies.
+pub const BODY_WIRE_MAGIC: u32 = 0x42495237u32;
 
 use body.{
     BodyContracts,
@@ -474,7 +474,8 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
             let w = self.witnesses.get(i).unwrap();
             emit_kind(out, w.kind)!;
             out.put_decl(w.trait_decl)!;
-            out.put((w.phase == StagePhase.comptime_phase).select(1u32, 0u32))!;
+            let phase = (w.phase == StagePhase.comptime_phase).select(1u32, 0u32);
+            out.put(phase + w.inherited.select(2u32, 0u32))!;
             out.put_term(w.subject.core)!;
             out.put_env(w.subject.env)!;
             put_pair(out, w.impl_subst)!;
@@ -632,7 +633,8 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
     ) -> !DecideAllocErr(alloc) !S.as(BodyWordSource).Err !BodyErr Self
     where
         S :- BodyWordSource,
-        outcomes modify(src) and system() and S.as(BodyWordSource).relocate_effect(src) and alloc_effect(alloc),
+        outcomes
+            modify(src) and system() and S.as(BodyWordSource).relocate_effect(src) and alloc_effect(alloc),
     {
         let magic = src.get()!;
         return error BodyErr.InvalidWireData while magic != BODY_WIRE_MAGIC;
@@ -845,7 +847,8 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
             let kind = read_kind(src)!;
             let trait_decl = src.resolve_decl(src.get()!)!;
             let phase_raw = src.get()!;
-            let phase: StagePhase = phase_raw match {
+            return error BodyErr.InvalidWireData while phase_raw > 3u32;
+            let phase: StagePhase = (phase_raw % 2u32) match {
                 0u32 => .runtime_phase,
                 1u32 => .comptime_phase,
                 _ => return error BodyErr.InvalidWireData,
@@ -860,6 +863,7 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
                 trait_decl: trait_decl,
                 phase: phase,
                 subject: TypeRef.with_env(subj_core, subj_env),
+                inherited: phase_raw >= 2u32,
                 impl_subst: impl_subst,
                 env_deliveries: env_deliveries,
             }
@@ -1119,6 +1123,7 @@ test write_and_read_words_round_trip_relocates_handles_and_impl_frame {
                     trait_decl: trait_decl,
                     phase: .runtime_phase,
                     subject: open_ty,
+                    inherited: true,
                     impl_subst: ExtraSlice.EMPTY,
                     env_deliveries: ExtraSlice.EMPTY,
                 },
@@ -1210,6 +1215,7 @@ test write_and_read_words_round_trip_relocates_handles_and_impl_frame {
             shifted.ref.witnesses_slice()[0usize].kind.*,
             WitnessKind.frozen_impl(DeclId.new(129u32).unwrap()),
         );
+    std.panic.assert(shifted.ref.witnesses_slice()[0usize].inherited.*);
     std.panic.assert_eq(shifted.ref.witnesses_slice()[0usize].trait_decl.*, DeclId.new(123u32).unwrap());
     std.panic.assert_eq(shifted.ref.raw_data_of(e_str).unwrap(), 209u64);
     std.panic.assert_eq(shifted.ref.raw_data_of(e_fn).unwrap(), 111u64);
@@ -1217,7 +1223,7 @@ test write_and_read_words_round_trip_relocates_handles_and_impl_frame {
 
     -- Corruption rejection: bad magic, truncated stream, bad impl_frame tag.
     var bad_magic = TestWordBuffer { words: reencoded.words }
-    bad_magic.ref.words.as_slice()[0usize].* = 0x42495235u32;
+    bad_magic.ref.words.as_slice()[0usize].* = 0x42495236u32;
     std.panic.assert(BodyIr.read_words(bad_magic.ref) matches error BodyErr.InvalidWireData);
     bad_magic.ref.words.as_slice()[0usize].* = BODY_WIRE_MAGIC;
     bad_magic.pos = 0usize;

@@ -826,6 +826,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         let original = self.signature(d)!;
         let inputs = self.witness_inputs(record)!;
+        if contract == d and owner != interface {
+            self.unit.*.body.body.witnesses_slice()[slot.index()].inherited.* = true;
+        }
         let subst = if contract == d { arguments } else { inputs.as_slice() }
         var sig = self.instance_signature(original, interface, t, subst, d)!;
         if consume_positional {

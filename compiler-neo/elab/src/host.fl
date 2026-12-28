@@ -97,13 +97,10 @@ fn load_body(
 
     if instance is term? do {
         let pool = fc.pool;
-        return failed() while not pool.contains(term)
-            or pool.tag_of(term) != luna_pool.RawTermTag.val_fn
-            or pool.extra_word(term, 0usize) != id.raw_u32();
-        let n = pool.extra_word(term, 1usize).unwrap().as(usize);
-
-        for i in 0usize..n {
-            let arg? = TermId.from_raw(pool.extra_word(term, 2usize + i).unwrap()) else { return failed(); }
+        let info? = luna_comptime.InstanceLayout.read(pool, term) else { return failed(); }
+        return failed() while info.owner != id;
+        for i in 0usize..info.count {
+            let arg? = TermId.from_raw(pool.extra_word(term, info.start + i).unwrap()) else { return failed(); }
             substitutions.push(TypeRef.pure_core(arg));
         }
     }
@@ -247,6 +244,20 @@ fn project_method(
 
     let inputs = if target == member { arguments } else { actuals.as_slice() }
     let pool = fc.pool;
+    if target == member {
+        var inherited = Vec<u32>.new();
+        inherited.push(iface.raw_u32());
+        inherited.push(member.raw_u32());
+        inherited.push(subject.core.raw_u32());
+        inherited.push(arguments.len().as(u32));
+        inherited.push(0u32);
+        return failed() while subject.has_runtime_env();
+        for i in 0usize..arguments.len() {
+            return failed() while arguments[i].*.has_runtime_env();
+            inherited.push(arguments[i].*.core.raw_u32());
+        }
+        return .ready(ComptimeVal.from_term_id(pool.intern(luna_pool.RawTermTag.val_method, 0u32, inherited.as_slice())));
+    }
     if inputs.is_empty() {
         return .ready(
             ComptimeVal

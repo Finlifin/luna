@@ -600,7 +600,7 @@ fn payload(r: *Reader, comptime tag: Symbol) -> BodyExprViewPayload(tag) {
 }
 
 {-
-    The input contains one BIR6 payload in host word order. The caller
+    The input contains one BIR7 payload in host word order. The caller
     resolves disk handles before lookup. No graph or cache is allocated.
 -}
 pub struct FrozenBodyExprView {

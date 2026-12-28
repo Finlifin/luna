@@ -2355,6 +2355,9 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let scope = caller.input.*.for_decl(member).ok_or(ElabErr.InvalidDeclaration)!;
         let contract = scope.owner(member).ok_or(ElabErr.InvalidDeclaration)!;
         let target = caller.method_id(implementation, contract.name).unwrap_or(member);
+        if target == member and implementation != iface {
+            self.dest.*.body.witnesses_slice()[slot.index()].inherited.* = true;
+        }
         return error ElabErr.InvalidCall while target == member
             and contract.body.is_none()
             and not (w.kind matches .caller_assumption(_));

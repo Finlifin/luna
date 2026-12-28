@@ -16,6 +16,7 @@ pub use engine.{
     comptime_side_effect,
     eval_body_comptime,
 }
+pub use kernel.InstanceLayout;
 pub use reflection.{
     SEL_ARRAY_FROM_LIST,
     SEL_BUILD_ENUM,
