@@ -32,14 +32,17 @@ pub trait YamlEncode {
         inline_first: bool,
         depth: usize,
         max_depth: usize,
-    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter;
+    ) -> ![SerializeErr, W.Err] void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out);
 
-    fn is_yaml_null(*self) -> bool = false;
-    fn is_yaml_block(*self) -> bool = false;
+    fn is_yaml_null(*self) -> bool where outcomes read(self) = false;
+    fn is_yaml_block(*self) -> bool where outcomes read(self) = false;
 }
 
 pub trait YamlDecode {
-    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr Self
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr Self
     where
         DA: Type,
         requires DA :- Allocator,
@@ -67,7 +70,11 @@ where
         inline_first: bool,
         _depth: usize,
         _max_depth: usize,
-    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+    ) -> ![SerializeErr, W.Err] void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
+    {
         let pad = level.wrapping_mul(indent_step);
         if pad == 0usize {
             return self.as(Serialize<.yaml>).serialize_into(out);
@@ -76,10 +83,10 @@ where
             write_yaml_spaces(out, pad)!;
         }
         var indented = IndentedWriter<W>.new(out, pad);
-        self.as(Serialize<.yaml>).serialize_into(indented.ref)
+        self.as(Serialize<.yaml>).serialize_into(indented.ref)!;
     }
 
-    fn is_yaml_block(*self) -> bool {
+    fn is_yaml_block(*self) -> bool where outcomes read(self) {
         Type.predicates.is_struct(Self)
     }
 }
@@ -90,7 +97,7 @@ where
     requires not Type.predicates.is_pointer(T),
     requires T :- Deserialize<.yaml>,
 {
-    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr Self
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr Self
     where
         DA: Type,
         requires DA :- Allocator,
@@ -126,15 +133,19 @@ impl YamlEncode for void {
         _inline_first: bool,
         _depth: usize,
         _max_depth: usize,
-    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+    ) -> ![SerializeErr, W.Err] void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
+    {
         out.write_str("null")!
     }
 
-    fn is_yaml_null(*self) -> bool = true;
+    fn is_yaml_null(*self) -> bool where outcomes read(self) = true;
 }
 
 impl YamlDecode for void {
-    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr void
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr void
     where
         DA: Type,
         requires DA :- Allocator,
@@ -153,13 +164,17 @@ impl YamlEncode for bool {
         _inline_first: bool,
         _depth: usize,
         _max_depth: usize,
-    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+    ) -> ![SerializeErr, W.Err] void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
+    {
         out.write_str(if self.* { "true" } else { "false" })!
     }
 }
 
 impl YamlDecode for bool {
-    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr bool
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr bool
     where
         DA: Type,
         requires DA :- Allocator,
@@ -182,17 +197,24 @@ where
         _inline_first: bool,
         _depth: usize,
         _max_depth: usize,
-    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+    ) -> ![SerializeErr, W.Err] void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
+    {
         inline if Self is do {
             'f32 => write_yaml_f64(out, self.*.as(f64))!,
             'f64 => write_yaml_f64(out, self.*)!,
-            _ => self.as(Display).fmt(out)!,
+            _ => {
+                let value = self.*;
+                value.as(Display).fmt(out)!;
+            },
         }
     }
 }
 
 derive fn numeric_yaml_decode for YamlDecode {
-    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr Self
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr Self
     where
         DA: Type,
         requires DA :- Allocator,
@@ -283,7 +305,11 @@ impl YamlEncode for str {
         _inline_first: bool,
         _depth: usize,
         _max_depth: usize,
-    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+    ) -> ![SerializeErr, W.Err] void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
+    {
         write_yaml_scalar_str(out, self.*)!
     }
 }
@@ -302,7 +328,11 @@ where
         _inline_first: bool,
         _depth: usize,
         _max_depth: usize,
-    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+    ) -> ![SerializeErr, W.Err] void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
+    {
         write_yaml_scalar_str(out, self.as_str())!
     }
 }
@@ -313,7 +343,7 @@ where
     requires SA :- Allocator,
     quote sa: lift *SA,
 {
-    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr Self
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr Self
     where
         DA: Type,
         requires DA :- Allocator,
@@ -341,7 +371,11 @@ where
         _inline_first: bool,
         _depth: usize,
         _max_depth: usize,
-    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+    ) -> ![SerializeErr, W.Err] void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
+    {
         write_yaml_scalar_str(out, self.as_str())!
     }
 }
@@ -352,7 +386,7 @@ where
     requires SA :- Allocator,
     quote sa: lift *SA,
 {
-    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr Self
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr Self
     where
         DA: Type,
         requires DA :- Allocator,
@@ -381,46 +415,31 @@ where
         inline_first: bool,
         depth: usize,
         max_depth: usize,
-    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
-        let taken = self.take();
-        taken match {
-            inner? => {
-                var val = inner;
-                let res = val.encode_yaml(out, indent_step, level, inline_first, depth, max_depth);
-                let _ = self.replace(val);
-                res
-            },
+    ) -> ![SerializeErr, W.Err] void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
+    {
+        self match {
+            inner? => inner.encode_yaml(out, indent_step, level, inline_first, depth, max_depth),
             null => out.write_str("null")!,
         }
     }
 
-    fn is_yaml_null(*self) -> bool {
-        let taken = self.take();
-        taken match {
-            inner? => {
-                let _ = self.replace(inner);
-                false
-            },
-            null => true,
-        }
+    fn is_yaml_null(*self) -> bool where outcomes read(self) {
+        self matches null
     }
 
-    fn is_yaml_block(*self) -> bool {
-        let taken = self.take();
-        taken match {
-            inner? => {
-                var val = inner;
-                let is_blk = val.is_yaml_block();
-                let _ = self.replace(val);
-                is_blk
-            },
+    fn is_yaml_block(*self) -> bool where outcomes read(self) {
+        self match {
+            inner? => inner.is_yaml_block(),
             null => false,
         }
     }
 }
 
 impl YamlDecode for ?T where T :- YamlDecode {
-    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr ?T
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr ?T
     where
         DA: Type,
         requires DA :- Allocator,
@@ -449,7 +468,11 @@ where
         inline_first: bool,
         depth: usize,
         max_depth: usize,
-    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+    ) -> ![SerializeErr, W.Err] void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
+    {
         return error SerializeErr.DepthLimitExceeded while depth > max_depth;
         let len = self.len();
         if len == 0usize {
@@ -476,7 +499,7 @@ where
         }
     }
 
-    fn is_yaml_block(*self) -> bool = not self.is_empty();
+    fn is_yaml_block(*self) -> bool where outcomes read(self) = not self.is_empty();
 }
 
 impl YamlDecode for Vec<T, .A = VA, .allocator = va>
@@ -487,7 +510,7 @@ where
     requires VA :- Allocator,
     quote va: lift *VA,
 {
-    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr Self
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr Self
     where
         DA: Type,
         requires DA :- Allocator,
@@ -515,6 +538,7 @@ where
     T: Type,
     requires T :- YamlEncode,
     W :- ByteWriter,
+    outcomes read(value) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
 {
     let step = if indent == 0usize { 2usize } else { indent }
     value.encode_yaml(out, step, 0usize, true, 0usize, max_depth)
@@ -532,8 +556,10 @@ where
     OA: Type,
     requires OA :- Allocator,
     quote oa: lift *OA,
+    outcomes read(value, oa) and out.grow_effect(oa),
 {
-    deliver_domain_alloc<oa>(SerializeErr, to_yaml_writer(value, out, .indent = indent, .max_depth = max_depth))
+    let raw = to_yaml_writer(value, out, .indent = indent, .max_depth = max_depth);
+    deliver_domain_alloc<oa>(SerializeErr, raw)!;
 }
 
 fn to_yaml_string_alloc(value: *T, indent: usize, max_depth: usize) -> ![AllocErr, SerializeErr] String<.A = A, .allocator = alloc>

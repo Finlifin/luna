@@ -81,7 +81,13 @@ impl IndentedWriter<W> where W :- ByteWriter {
 impl ByteWriter for IndentedWriter<W> where W :- ByteWriter {
     assoc Err: Type = W.Err;
 
-    fn write_byte(*self, byte: u8) -> !W.Err void {
+    spec fn sink_effect(*self) -> MemoryEffect {
+        read(self) and modify(self.inner.*) and system() and W.as(ByteWriter).sink_effect(self.inner.*)
+    }
+
+    fn write_byte(*self, byte: u8) -> !W.Err void
+    where outcomes Self.as(ByteWriter).sink_effect(self)
+    {
         self.inner.*.write_byte(byte)!;
         if byte == YamlByte.nl.lf.as(u8) {
             write_yaml_spaces(self.inner.*, self.indent_spaces.*)!;
@@ -89,7 +95,12 @@ impl ByteWriter for IndentedWriter<W> where W :- ByteWriter {
     }
 }
 
-pub fn write_yaml_spaces(out: *W, count: usize) -> !W.Err void where W :- ByteWriter {
+pub fn write_yaml_spaces(out: *W, count: usize) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes system() and W.as(ByteWriter).sink_effect(out),
+{
+
     var rem = count;
     while rem >= 8usize {
         out.write_str(SPACE_CHUNK)!;
@@ -202,7 +213,7 @@ fn emit_block_item_prefix(out: *W, index: usize, pad: usize, inline_first: bool)
         out.write_byte(YamlByte.nl.lf.as(u8))!;
         write_yaml_spaces(out, pad)
     } else if not inline_first {
-        write_yaml_spaces(out, pad)
+        write_yaml_spaces(out, pad)!;
     }
 }
 
@@ -220,7 +231,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     W :- ByteWriter,
-    outcomes read(doc) and modify(out) and heap_effect(),
+    outcomes read(doc) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
 {
     if node_is_nonempty_block(doc, child) {
         out.write_byte(YamlByte.nl.lf.as(u8))!;
@@ -246,7 +257,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     W :- ByteWriter,
-    outcomes read(doc) and modify(out) and heap_effect(),
+    outcomes read(doc) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
 {
     return error SerializeErr.DepthLimitExceeded while depth > max_depth;
     let n? = doc.node(id) else { return error SerializeErr.InvalidValue; }
@@ -303,7 +314,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     W :- ByteWriter,
-    outcomes read(doc) and modify(out) and heap_effect(),
+    outcomes read(doc) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
 {
     let step = if indent == 0usize { 2usize } else { indent }
     let docs = doc.doc_count();
@@ -343,8 +354,10 @@ where
         OA: Type,
         requires OA :- Allocator,
         quote oa: lift *OA,
+        outcomes read(self, oa) and out.grow_effect(oa),
     {
-        deliver_domain_alloc<oa>(SerializeErr, emit_yaml_doc_writer(self, out, .indent = indent, .max_depth = max_depth))
+        let raw = emit_yaml_doc_writer(self, out, .indent = indent, .max_depth = max_depth);
+        deliver_domain_alloc<oa>(SerializeErr, raw)!;
     }
 
     fn to_yaml_string_alloc(*self, indent: usize, max_depth: usize) -> ![AllocErr, SerializeErr] String<.A = A, .allocator = alloc> {

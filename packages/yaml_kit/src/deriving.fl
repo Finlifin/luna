@@ -5,7 +5,6 @@ use dom.YamlDoc;
 use emitter.write_yaml_scalar_str;
 use errors.yaml_err_to_deserialize_err;
 use grammar.YamlByte;
-use meta.FieldOf;
 use parser.parse_yaml_slice;
 use serialization.{ComptimeSchemaFieldOps, Deserialize, DeserializeErr, Schema, SchemaErr, SchemaField, SchemaKind, Serialize, SerializeErr}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, MaybeUninit}
@@ -42,21 +41,25 @@ pub struct YamlFieldAttrs {
     pub default_fn: ?str = null,
 }
 
-pub pure comptime fn field_at(fields: meta.List<FieldOf<S>>, idx: Integer) -> FieldOf<S> where S: Type = fields[idx];
-
 pub pure comptime fn decode_yaml_field_attrs(obj: meta.Object, implicit __src__: meta.SourceSpan) -> YamlFieldAttrs {
     obj.decode_attrs(YamlFieldAttrs, .domain_prefix = "serialization_")
 }
 
-pub pure comptime fn field_wire_name(f: FieldOf<S>, implicit __src__: meta.SourceSpan) -> str where S: Type {
-    decode_yaml_field_attrs(f.attrs()).rename.unwrap_or(f.name()'tag_name)
+-- Attribute queries accept a field name from the reflected declaration.
+-- Only the wire spelling and policy enter the codec, independently of
+-- the runtime allocator carried by the destination's field types.
+pub pure comptime fn field_wire_name(comptime T: Type, name: Symbol, implicit __src__: meta.SourceSpan) -> str {
+    let f = T.field(name, .include_private = true).unwrap();
+    decode_yaml_field_attrs(f.attrs()).rename.unwrap_or(name'tag_name)
 }
 
-pub pure comptime fn field_is_skipped(f: FieldOf<S>, implicit __src__: meta.SourceSpan) -> bool where S: Type {
+pub pure comptime fn field_is_skipped(comptime T: Type, name: Symbol, implicit __src__: meta.SourceSpan) -> bool {
+    let f = T.field(name, .include_private = true).unwrap();
     decode_yaml_field_attrs(f.attrs()).skip
 }
 
-pub pure comptime fn field_skip_if_null(f: FieldOf<S>, implicit __src__: meta.SourceSpan) -> bool where S: Type {
+pub pure comptime fn field_skip_if_null(comptime T: Type, name: Symbol, implicit __src__: meta.SourceSpan) -> bool {
+    let f = T.field(name, .include_private = true).unwrap();
     decode_yaml_field_attrs(f.attrs()).skip_if_null
 }
 
@@ -154,6 +157,7 @@ where
     W :- ByteWriter,
     F: Type,
     requires F :- YamlEncode,
+    outcomes read(field_ptr) and modify(out) and modify(emitted_any) and heap_effect() and W.as(ByteWriter).sink_effect(out),
 {
     return while skip_if_null and field_ptr.is_yaml_null();
     if emitted_any.* {
@@ -184,19 +188,23 @@ pub derive fn serialize_yaml(.indent: usize = 2usize) for Serialize<.yaml> {
         inline if not Type.predicates.is_struct(Self) {
             meta.compilation.err("yaml_kit.serialize_yaml only supports structs")
         } else {
-            const fields = Self.fields(.include_private = true);
+            const fields = meta.reflection.struct_field_names(Self);
             let step = if indent == 0usize { 2usize } else { indent }
             var emitted_any = false;
 
             inline for i in 0..fields.len() {
-                const f = field_at(fields, i);
-                const sym: Symbol = f.name();
-                inline if not field_is_skipped(f) {
+                const sym: Symbol = fields[i];
+                inline if not field_is_skipped(Self, sym) {
                     inline if Type.predicates.has_field(Self, sym) {
-                        const wire_key: str = field_wire_name(f);
-                        const skip_null: bool = field_skip_if_null(f);
+                        const wire_key: str = field_wire_name(Self, sym);
+                        const skip_null: bool = field_skip_if_null(Self, sym);
                         let fptr = meta.structs.field_ptr(self, sym);
-                        emit_struct_field(writer, wire_key, fptr, emitted_any.ref, step, skip_null)!;
+                        const F = meta.structs.FieldType(Self, sym);
+                        inline if F :- YamlEncode {
+                            emit_struct_field(writer, wire_key, fptr, emitted_any.ref, step, skip_null)!;
+                        } else {
+                            meta.compilation.err("YAML field must implement YamlEncode")
+                        }
                     }
                 }
             }
@@ -228,7 +236,7 @@ pub derive fn deserialize_yaml(
         inline if not Type.predicates.is_struct(Self) {
             meta.compilation.err("yaml_kit.deserialize_yaml only supports structs")
         } else {
-            const fields = Self.fields(.include_private = true);
+            const fields = meta.reflection.struct_field_names(Self);
             const field_count = fields.len();
             inline if field_count > 64 {
                 meta.compilation.err("yaml_kit.deserialize_yaml supports structs with at most 64 fields")
@@ -260,16 +268,20 @@ pub derive fn deserialize_yaml(
                         let (key_str, val_id)? = doc_ptr.map_entry(root, idx) else { return error DeserializeErr.SyntaxError; }
                         var matched = false;
                         inline for i in 0..field_count {
-                            const f = field_at(fields, i);
-                            const sym: Symbol = f.name();
+                            const sym: Symbol = fields[i];
                             const bit: u64 = field_bit_u64(i);
-                            inline if not field_is_skipped(f) {
+                            inline if not field_is_skipped(Self, sym) {
                                 inline if Type.predicates.has_field(Self, sym) {
                                     if not matched {
-                                        const wire_key: str = field_wire_name(f);
+                                        const wire_key: str = field_wire_name(Self, sym);
                                         if key_str == wire_key {
                                             let fptr = meta.structs.field_ptr(out_ptr, sym);
-                                            init_field_from_yaml(doc_ptr, val_id, fptr, guard.ref.init_mask, bit)!;
+                                            const F = meta.structs.FieldType(Self, sym);
+                                            inline if F :- YamlDecode {
+                                                init_field_from_yaml(doc_ptr, val_id, fptr, guard.ref.init_mask, bit)!;
+                                            } else {
+                                                meta.compilation.err("YAML field must implement YamlDecode")
+                                            }
                                             matched = true;
                                         }
                                     }
@@ -285,16 +297,25 @@ pub derive fn deserialize_yaml(
 
                     -- Populate skipped fields via `Default` and missing fields via `default_when_missing`
                     inline for i in 0..field_count {
-                        const f = field_at(fields, i);
-                        const sym: Symbol = f.name();
+                        const sym: Symbol = fields[i];
                         const bit: u64 = field_bit_u64(i);
                         inline if Type.predicates.has_field(Self, sym) {
                             if builtin.math.bit_and(guard.init_mask, bit) == 0u64 {
                                 let fptr = meta.structs.field_ptr(out_ptr, sym);
-                                inline if field_is_skipped(f) {
-                                    init_field_default(fptr, guard.ref.init_mask, bit);
+                                inline if field_is_skipped(Self, sym) {
+                                    const F = meta.structs.FieldType(Self, sym);
+                                    inline if F :- Default {
+                                        init_field_default(fptr, guard.ref.init_mask, bit);
+                                    } else {
+                                        meta.compilation.err("YAML field must implement Default")
+                                    }
                                 } else {
-                                    init_field_missing(fptr, guard.ref.init_mask, bit)!;
+                                    const F = meta.structs.FieldType(Self, sym);
+                                    inline if F :- YamlDecode {
+                                        init_field_missing(fptr, guard.ref.init_mask, bit)!;
+                                    } else {
+                                        meta.compilation.err("YAML field must implement YamlDecode")
+                                    }
                                 }
                             }
                         }

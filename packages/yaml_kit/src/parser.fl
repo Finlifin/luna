@@ -57,30 +57,6 @@ struct AnchorBinding {
 
 derive Clone, Copy for AnchorBinding;
 
-{-
-    RAII guard popping an in-progress anchor from `active_anchors` on normal
-    return OR early error propagation, preventing stale cycle-detection state.
--}
-struct ActiveAnchorGuard
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    active: *Vec<YamlSpan, .A = A, .allocator = alloc>,
-}
-
-impl Drop for ActiveAnchorGuard<A, alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    fn drop(*self) {
-        let _ = self.active.*.pop();
-    }
-}
-
 struct ParsedKey
 where
     A: Type,
@@ -170,6 +146,15 @@ where
     fn bind_anchor(*self, name: YamlSpan, node: YamlNodeId) -> !AllocErr void {
         let w = self.node_weight(node);
         self.anchors.try_push(AnchorBinding { name: name, node: node, weight: w })
+    }
+
+    -- Close the active span before propagating either the nested parse
+    -- failure or a failure to register its completed binding.
+    fn finish_anchor(*self, span: YamlSpan, parsed: ![AllocErr, YamlErr] YamlNodeId) -> ![AllocErr, YamlErr] YamlNodeId {
+        let _ = self.active_anchors.pop();
+        let node = parsed!;
+        self.bind_anchor(span, node)!;
+        node
     }
 
     fn clear_document_anchors(*self) {
@@ -321,16 +306,14 @@ where
     ) -> ![AllocErr, YamlErr] YamlNodeId {
         let anchor_span = self.scan_anchor_span()!;
         self.active_anchors.try_push(anchor_span)!;
-        let _guard = ActiveAnchorGuard<A, alloc> { active: self.active_anchors }
 
         self.cursor.skip_inline_ws_and_comment();
-        let val_id = if self.cursor.is_eof() or self.cursor.consume_line_break() {
-            self.parse_next_line_value(parent_indent, min_indent, depth, allow_same_indent_seq)!
+        let parsed = if self.cursor.is_eof() or self.cursor.consume_line_break() {
+            self.parse_next_line_value(parent_indent, min_indent, depth, allow_same_indent_seq)
         } else {
-            self.parse_inline_block_value(parent_indent, min_indent, depth, is_root, allow_same_indent_seq)!
+            self.parse_inline_block_value(parent_indent, min_indent, depth, is_root, allow_same_indent_seq)
         }
-        self.bind_anchor(anchor_span, val_id)!;
-        val_id
+        self.finish_anchor(anchor_span, parsed)
     }
 
     {-
@@ -656,19 +639,21 @@ where
     fn parse_anchored_flow_value(*self, depth: usize) -> ![AllocErr, YamlErr] YamlNodeId {
         let anchor_span = self.scan_anchor_span()!;
         self.active_anchors.try_push(anchor_span)!;
-        let _guard = ActiveAnchorGuard<A, alloc> { active: self.active_anchors }
 
+        let parsed = self.parse_anchor_flow_body(depth);
+        self.finish_anchor(anchor_span, parsed)
+    }
+
+    fn parse_anchor_flow_body(*self, depth: usize) -> ![AllocErr, YamlErr] YamlNodeId {
         self.cursor.skip_flow_ws()!;
         let next_b? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
-        let val_id = if
+        if
             next_b == YamlByte.flow_ind.comma.as(u8) or next_b == YamlByte.flow_ind.rbracket.as(u8) or next_b == YamlByte.flow_ind.rbrace.as(u8)
         {
-            self.emit_node(YamlNode.null_val, 1usize)!
+            self.emit_node(YamlNode.null_val, 1usize)
         } else {
-            self.parse_flow_node(depth)!
+            self.parse_flow_node(depth)
         }
-        self.bind_anchor(anchor_span, val_id)!;
-        val_id
     }
 
     fn parse_flow_node(*self, depth: usize) -> ![AllocErr, YamlErr] YamlNodeId {
