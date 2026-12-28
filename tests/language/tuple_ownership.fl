@@ -1,0 +1,37 @@
+use std.prelude.*;
+
+struct Token {
+    count: *usize,
+}
+
+impl Drop for Token {
+    fn drop(*self) {
+        self.count.*.* += 1usize;
+    }
+}
+
+fn unpack(args: S) -> Vec<Token>
+where S, requires Type.predicates.is_tuple(S)
+{
+    var out = Vec<Token>.new();
+    inline for (_idx, item) in args'tuple_indexed {
+        inline if item'type == Token {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn exercise(count: *usize) {
+    let first = Token { count: count }
+    let second = Token { count: count }
+    let values = unpack((first, 3u32, second));
+    std.panic.assert_eq(values.len(), 2usize);
+    std.panic.assert_eq(count.*, 0usize);
+}
+
+test tuple_iteration_transfers_each_owned_element_once {
+    var count = 0usize;
+    exercise(count.ref);
+    std.panic.assert_eq(count, 2usize);
+}

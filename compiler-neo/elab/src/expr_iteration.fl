@@ -589,8 +589,9 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
 
             for i in 0usize..fields.len {
+                let base = self.projection_read(n, once.value, i)!;
                 let (step, scope) =
-                    self.tuple_step(n, parts, once.value, label, history, fields.fields.get(i), i)!;
+                    self.tuple_step(n, parts, base, label, history, fields.fields.get(i), i)!;
                 history = scope.history;
                 exits = exits or scope.has_exit;
                 steps.push(step);

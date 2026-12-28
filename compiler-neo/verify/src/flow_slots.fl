@@ -356,7 +356,21 @@ fn match_consumes_scrutinee(
     false
 }
 
+-- A fixed product projection selects an owned field even though the
+-- expression is spelled as an index. Arrays and pointer indexing still
+-- borrow the base. The use of the selected field decides its transfer.
+fn product_index(fc: *Fcu, body: *BodyIr, value: ExprId, index: ExprId) -> ?u32 {
+    let position = memory_effects.field_index(body, index)?;
+    let ty = body.ty_of(value)?;
+    let decl = luna_resolution.nominal_head(fc, ty.core)?;
+    let meta = fc.metadata(decl)! {
+        _ => return null,
+    }
+    if meta.kind == .product { position } else { null }
+}
+
 fn projected(
+    fc: *Fcu,
     body: *BodyIr,
     graph: *Cfg,
     id: ExprId,
@@ -382,7 +396,17 @@ fn projected(
             },
 
             .memory(.unary { op, value: _ }) if op == RawOp.address_of => event.action = .borrow,
-            .memory(.index { value, index: _ }) if at == value => event.action = .borrow,
+            .memory(.index { value, index }) if at == value => {
+                if product_index(fc, body, value, index) is field? do {
+                    if at == id {
+                        event.field = field;
+                    }
+                    paths.push(field);
+                    at = parent;
+                    continue;
+                }
+                event.action = .borrow;
+            },
             .take_view(_) => event.action = .borrow,
             .control_flow(.select_arm { scrutinee, plan, ... }) if scrutinee == at => {
                 -- A direct local scrutinee is consumed per arm on CFG edges so
@@ -704,11 +728,20 @@ impl Program {
                         }
                     }
                 }
-                projected(body, graph, id, local, self.paths, copy_locals)
+                projected(fc, body, graph, id, local, self.paths, copy_locals)
             },
             .capture(
                 .load(slot),
-            ) => projected(body, graph, id, self.capture(body, slot.raw_u32())!, self.paths, copy_locals),
+            ) =>
+                projected(
+                    fc,
+                    body,
+                    graph,
+                    id,
+                    self.capture(body, slot.raw_u32())!,
+                    self.paths,
+                    copy_locals,
+                ),
             .capture(
                 .store { capture, ... },
             ) => Event { local: self.capture(body, capture.raw_u32())!, action: .install },

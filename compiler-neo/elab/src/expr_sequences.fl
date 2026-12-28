@@ -265,13 +265,27 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.emit(n, RawOp.index, pack2(base.raw_u32(), index.raw_u32()), t)
     }
 
+    -- A materialized source is evaluated once. Each projection still
+    -- needs a distinct use in the CFG so the move and cleanup analysis
+    -- can follow its own parent, including a discarded or skipped item.
+    fn projection_read(*self, n: HirNode, first: ExprId, ordinal: usize) -> !ElabErr ExprId {
+        return first while ordinal == 0usize;
+        let body = self.unit.*.body.body;
+        let view = BodyExprView<.body = body> { id: first }
+        let .local_read(slot) = view else { return error ElabErr.InvalidExpression; }
+        self.unit.*.body.local_read(slot, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+    }
+
     fn expand_sequence(*self, n: HirNode, spread: ExprId, values: *Vec<ExprId>) -> !ElabErr void {
         let seq = self.shape(self.value_type(spread))!;
         self.unit.*.budgets.spend(seq.len.as(u64))!;
         for i in 0usize..seq.len {
             let t = seq.ref.at(i).unwrap();
             let at = self.emit(n, RawOp.lit_u64, i.as(u64), ty(TermId.ty_usize));
-            values.push(self.emit(n, RawOp.index, pack2(spread.raw_u32(), at.raw_u32()), t));
+            let base = self.projection_read(n, spread, i)!;
+            values.push(self.emit(n, RawOp.index, pack2(base.raw_u32(), at.raw_u32()), t));
         }
     }
 
