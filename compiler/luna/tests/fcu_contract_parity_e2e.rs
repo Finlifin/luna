@@ -7052,6 +7052,13 @@ pub fn main() {
 }
 "#;
     assert_check_ok("local_typed_pointer", source);
+    // A nested allocation may hold a Vec<u64>, but its address cannot be
+    // the address of either stack descriptor.
+    let nested = source.replace(
+        "struct Source { stored: ?*Vec<u32> }",
+        "struct Entry { values: Vec<u64> }\nstruct Source { stored: ?*Vec<Entry> }",
+    );
+    assert_check_ok("local_nested_allocation", &nested);
     for (name, ty) in [
         ("same", "Vec<u64>"),
         ("bytes", "u8"),

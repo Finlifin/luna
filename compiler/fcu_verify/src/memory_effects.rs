@@ -17956,7 +17956,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 };
                 crate::provider::term_is_ground_for_trait_dispatch(fcu, ptr, 0)
                     && crate::provider::term_is_ground_for_trait_dispatch(fcu, dst, 0)
-                    && !pointer_params_may_alias(fcu, ptr, dst)
+                    // A pointer's reach designates the pointee. The kill
+                    // relation also walks allocations owned by that pointee,
+                    // which are not part of either descriptor's inline slot.
+                    && !type_contains_aliasing_subobject(fcu, target, object, 0)
+                    && !type_contains_aliasing_subobject(fcu, object, target, 0)
                     && !self.range_storage_contains(target, object, true, false, 0)
                     && !self.range_storage_contains(object, target, true, false, 0)
             };
