@@ -389,13 +389,17 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             unit.ptc.proven_constructor(fc.pool, target).unwrap_or(target)
         }
         var rejected: ?TermId = null;
-        var signed = true;
 
         if int_info(fc, known) is shape? do {
             let (bits, sign) = shape;
             return sign while fits_integer(magnitude, negative, bits, sign);
             rejected = known;
         } else if fc.pool.tag_of(target) matches .bound or .bound_large or .rigid_type or .associated_type {
+            -- Each trial builds a fresh by-value closure. Share the result
+            -- slots explicitly so the next alternative sees this trial.
+            var signed = true;
+            let all_signed = signed.ref;
+            let failure = rejected.ref;
             let cases = requirements.by_cases<fc>(self.input.*, unit, 0u32)!;
             let all = cases.ref.prove_all()# {
                 prove_case(fact) =>
@@ -403,10 +407,10 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         let t? = unit.ptc.proven_constructor(fc.pool, target) else { return false; }
                         let (bits, sign)? = int_info(fc, t) else { return false; }
                         if not fits_integer(magnitude, negative, bits, sign) {
-                            rejected = t;
+                            failure.* = t;
                             return false;
                         }
-                        signed = signed and sign;
+                        all_signed.* = all_signed.* and sign;
                         true
                     },
             }
@@ -838,6 +842,12 @@ test contextual_integers_require_a_fit_for_every_constructor {
     let positive = "fn f() -> T where T, requires T == u8 or T == u64 { let n:T = 255; n }";
     let body = expr_tests.program(positive, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.lit_u64));
+    -- An unsigned alternative forces unsigned encoding, even when the
+    -- final trial sees a signed constructor.
+    let wide = "fn f() -> T where T, requires T == u64 or T == i128 { 9223372036854775808 }";
+    let shared = expr_tests.program(wide, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(shared.ref, RawOp.lit_u64));
+    std.panic.assert(not expr_tests.contains(shared.ref, RawOp.lit_term));
     let min = "fn f() -> T where T, requires T == i16 or T == i8 { -128 }";
     let neg = expr_tests.program(min, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(neg.ref, RawOp.lit_i64));
