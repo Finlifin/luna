@@ -1337,9 +1337,24 @@ fn view_one(
             }
         },
 
+        -- A literal and its closed, specialized comptime representation
+        -- both name immutable text storage. A term carrying a runtime
+        -- environment must still satisfy the ordinary origin rules.
+        .constant(.text(_)) => out.push(Place { root: .constant, ordinal: 0u32 }),
         .constant(.term(term)) => {
             let store = pool.ok_or(VerifyErr.CfgMalformed)!;
-            out.push(quote_origins.formal(store, term)!);
+            if store.contains(term) and store.tag_of(term) == luna_pool.RawTermTag.val_str {
+                out.push(Place { root: .constant, ordinal: 0u32 });
+            } else {
+                out.push(quote_origins.formal(store, term)!);
+            }
+        },
+        .constant(.comptime_value(t) or .staged_value(t)) => {
+            let store = pool.ok_or(VerifyErr.CfgMalformed)!;
+            return error VerifyErr.CfgMalformed while t.has_runtime_env()
+                or not store.contains(t.core)
+                or store.tag_of(t.core) != luna_pool.RawTermTag.val_str;
+            out.push(Place { root: .constant, ordinal: 0u32 });
         },
 
         .spec_op(.root { empty, kind }) => {
@@ -2918,4 +2933,27 @@ test requires_disjunction_intersects_soundly_and_accepts_reach_static {
         );
     let cb_facts = callbacks.declared(body.ref).unwrap();
     std.panic.assert(cb_facts.parameters.is_empty());
+}
+
+test contract_text_storage_is_constant_after_specialization {
+    var pool = SemanticPool.new();
+    let text = pool.alloc_term(luna_pool.RawTermTag.val_str, 1u32);
+    let other = pool.alloc_term(luna_pool.RawTermTag.val_int, 1u32);
+    let ty = TypeRef.pure_core(TermId.ty_str);
+    var builder = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
+    let literal = builder.push_expr(RawOp.lit_str, 1u64, ty);
+    let term = builder.push_expr(RawOp.lit_term, text.raw_u32().as(u64), ty);
+    let closed = builder.push_expr(RawOp.comptime_value, pack2(text.raw_u32(), 0u32), ty);
+    let staged = builder.push_expr(RawOp.staged_value, pack2(text.raw_u32(), 0u32), ty);
+    let invalid = builder.push_expr(RawOp.lit_term, other.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_u64));
+    let body = builder.finish(staged).unwrap();
+    let roots = [literal, term, closed, staged];
+    var paths = Vec<Place>.new();
+    for i in 0usize..4usize {
+        views(pool.ref, body.ref, roots[i], paths.ref, 0u32).unwrap();
+        std.panic.assert_eq(paths.len(), i + 1usize);
+        std.panic.assert_eq(paths.get(i).unwrap(), Place { root: .constant, ordinal: 0u32 });
+    }
+    let bad = views(pool.ref, body.ref, invalid, paths.ref, 0u32);
+    std.panic.assert(bad matches error VerifyErr.CfgMalformed);
 }
