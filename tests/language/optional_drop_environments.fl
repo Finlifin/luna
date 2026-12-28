@@ -1,0 +1,52 @@
+struct Ticket where quote counter: lift *u32 {
+    value: u32,
+}
+
+unsafe impl OptionCase for Ticket<counter>
+where quote counter: lift *u32
+{
+    pure fn option_case_is_some(*self) -> bool {
+        self.value.* != 0u32
+    }
+
+    unsafe fn option_case_null() -> Self {
+        Self { value: 0u32 }
+    }
+}
+
+impl Drop for Ticket<counter>
+where quote counter: lift *u32
+{
+    fn drop(*self) {
+        std.panic.assert(self.value.* != 0u32);
+        counter.* += self.value.*;
+    }
+}
+
+test optional_drop_uses_the_callers_environment {
+    var total = 0u32;
+    let present: ?Ticket<total.ref> = Ticket<total.ref> { value: 7u32 }
+    std.panic.assert(present.is_some());
+    std.panic.assert(total == 7u32);
+    let absent: ?Ticket<total.ref> = null;
+    std.panic.assert(absent.is_none());
+    std.panic.assert(total == 7u32);
+}
+
+struct Pair where quote first: lift *u32, quote second: lift *u32 {
+    left: ?Ticket<first>,
+    right: ?Ticket<second>,
+}
+
+test optional_drop_projects_each_fields_environment {
+    var a = 0u32;
+    var b = 0u32;
+    do {
+        let pair = Pair<a.ref, b.ref> {
+            left: Ticket<a.ref> { value: 3u32 },
+            right: Ticket<b.ref> { value: 5u32 },
+        }
+        let _ = pair;
+    }
+    std.panic.assert(a == 3u32 and b == 5u32);
+}

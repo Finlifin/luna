@@ -945,6 +945,36 @@ fn cleanup_drop_injection_and_transitive_worklist_discovery() {
 }
 
 #[test]
+fn drop_worklist_uses_linkage_origin_classes_without_merging_alias_patterns() {
+    let fcu = Fcu::new(1);
+    let root = |ids: [u64; 3]| {
+        let mut shape = RuntimeEnvShape::empty();
+        for (hole, id) in ids.into_iter().enumerate() {
+            shape
+                .slots
+                .push(fcu_iir::RuntimeEnvSlotSpec::custom_allocator_ptr(
+                    hole as u32,
+                    id,
+                    TermId::TY_PTR_VOID,
+                ));
+        }
+        DropGlueRoot::new(TermId::TY_PTR_VOID, intern_runtime_env_shape(shape))
+    };
+    let original = root([71, 0, 71]);
+    let renamed = root([0, 1, 0]);
+    let independent = root([0, 1, 2]);
+    let symbol = |r| fcu_iir::mangle_drop_glue_symbol(&fcu, &r);
+    assert_ne!(original, renamed);
+    assert_eq!(symbol(original), symbol(renamed));
+    assert_ne!(symbol(original), symbol(independent));
+    let mut work = MonoWorklist::new();
+    assert!(work.record_drop_glue(&fcu.pool, original));
+    assert!(!work.record_drop_glue(&fcu.pool, renamed));
+    assert!(work.record_drop_glue(&fcu.pool, independent));
+    assert_eq!(work.drop_glues(), &[renamed, independent]);
+}
+
+#[test]
 fn verify_iir_unit_rejects_unresolved_hole_pending_comptime_dangling_env_and_abi_violations() {
     let fcu = Fcu::new(1);
     let decl = register_fn_decl(

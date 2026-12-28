@@ -368,10 +368,7 @@ pub(crate) fn env(fcu: &Fcu, shape: &RuntimeEnvShape) -> Digest {
                 atom(s.field_index.to_string()),
             ]);
         } else {
-            let first = shape.slots[..i]
-                .iter()
-                .position(|p| p.kind == s.kind && p.logical_identity == s.logical_identity)
-                .unwrap_or(i);
+            let first = shape.origin_class(i);
             fields.push(atom(first.to_string()));
         }
         slots.push(node(s.kind.sexpr_name(), &fields));

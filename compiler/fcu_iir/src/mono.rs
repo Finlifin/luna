@@ -232,6 +232,16 @@ pub struct RuntimeEnvShape {
 }
 
 impl RuntimeEnvShape {
+    /// Alpha-equivalent deliveries share code. Repeated uses of one origin
+    /// must still be distinguishable from independent slots.
+    pub(crate) fn origin_class(&self, i: usize) -> usize {
+        let slot = self.slots[i];
+        self.slots[..i]
+            .iter()
+            .position(|p| p.kind == slot.kind && p.logical_identity == slot.logical_identity)
+            .unwrap_or(i)
+    }
+
     pub fn empty() -> Self {
         Self::default()
     }
@@ -762,6 +772,23 @@ pub struct DropGlueRoot {
 }
 
 impl DropGlueRoot {
+    /// A destructor receives its carriers as arguments. A parent's local
+    /// numbers are not part of its definition, even after field projection.
+    fn canonical(self) -> Self {
+        let mut shape = resolve_runtime_env_shape(self.env_shape);
+        // Work backwards so earlier identities remain in the caller's
+        // namespace during each comparison.
+        for i in (0..shape.slots.len()).rev() {
+            if matches!(
+                shape.slots[i].kind,
+                EnvSlotDeliveryKind::RuntimePointer | EnvSlotDeliveryKind::RuntimeValue
+            ) {
+                shape.slots[i].logical_identity = shape.origin_class(i) as u64;
+            }
+        }
+        Self::new(self.ty, intern_runtime_env_shape(shape))
+    }
+
     #[inline]
     pub const fn new(ty: TermId, env_shape: RuntimeEnvShapeId) -> Self {
         Self { ty, env_shape }
@@ -820,6 +847,7 @@ impl MonoWorklist {
 
     /// Record a reachable `DropGlueRoot` discovered during lowering.
     pub fn record_drop_glue(&mut self, pool: &SemanticPool, root: DropGlueRoot) -> bool {
+        let root = root.canonical();
         let ty_hash = pool.stable_hash(root.ty);
         if self.seen_drops.insert((ty_hash, root.env_shape)) {
             self.drop_glues.push(root);
