@@ -44,10 +44,20 @@ struct MergedObject {
     positions: HashMap<SymId, usize> = HashMap<SymId, usize>.new(),
     words: Vec<u32> = Vec<u32>.new(),
     types: Vec<u32> = Vec<u32>.new(),
+    tracked: ?SymId = null,
+    origin: ?HirNodeId = null,
 }
 
 impl MergedObject {
-    fn insert(*self, key: SymId, value: u32, ty: u32) {
+    fn get(*self, key: SymId) -> ?TermId {
+        let slot = self.positions.get(key)?;
+        TermId.from_raw(self.words.get(2usize + 2usize * slot)?)
+    }
+
+    fn insert(*self, key: SymId, value: u32, ty: u32, site: HirNodeId) {
+        if self.tracked.* == key {
+            self.origin.* = site;
+        }
         if self.positions.get(key) is slot? do {
             self.words.set(2usize + 2usize * slot, value);
             self.types.set(slot, ty);
@@ -59,7 +69,7 @@ impl MergedObject {
         self.types.push(ty);
     }
 
-    fn apply(*self, fc: *Fcu, value: TermId) -> !ElabErr void {
+    fn apply(*self, fc: *Fcu, value: TermId, site: HirNodeId) -> !ElabErr void {
         let pool = fc.pool;
         return error ElabErr.InvalidType while pool.tag_of(value) != RawTermTag.val_record;
         let count = pool.extra_word(value, 0usize).ok_or(ElabErr.InvalidType)!.as(usize);
@@ -70,7 +80,7 @@ impl MergedObject {
                 SymId.new(pool.extra_word(value, 1usize + 2usize * i).unwrap()).ok_or(ElabErr.InvalidType)!;
             let item = pool.extra_word(value, 2usize + 2usize * i).unwrap();
             let t = pool.extra_word(value, 1usize + 2usize * count + i).unwrap();
-            self.insert(key, item, t);
+            self.insert(key, item, t, site);
         }
     }
 
@@ -102,7 +112,8 @@ fn merged(
     target: Target,
     .member: ?HirNodeId = null,
 ) -> !ElabErr TermId where quote fc: *Fcu {
-    merge_attributes(pt, input.ref, target, member)
+    var result = merge_attributes(pt, input.ref, target, member, null)!;
+    result.ref.freeze(fc)
 }
 
 impl:attribute_folding exprs.Expressions<fc, exprs.ComptimeOwner> where quote fc: *Fcu {
@@ -122,13 +133,14 @@ fn merge_attributes(
     source: *UnitInput,
     target: Target,
     member: ?HirNodeId,
-) -> !ElabErr TermId
+    tracked: ?SymId,
+) -> !ElabErr MergedObject
 where
     quote fc: *Fcu,
     requires separated(source, pt.scratch()),
 {
     let pool = fc.pool;
-    var result = MergedObject {}
+    var result = MergedObject { tracked: tracked }
     result.words.push(0u32);
 
     var instance: ?TermId = null;
@@ -140,7 +152,7 @@ where
 
             let head? = luna_resolution.nominal_head(fc, subject) else {
                 return error ElabErr.InvalidType while not luna_pool.all_closed(pool, [subject].as_slice());
-                return result.ref.freeze(fc);
+                return result;
             }
 
             if tag matches .nominal or .normal_form_type {
@@ -158,7 +170,7 @@ where
         if fc.decls.generated_names(decl) is names? do {
             return error ElabErr.InvalidDeclaration while pool.extra_word(names, 2usize)
                 != fc.field_count(decl).as(u32);
-            return result.ref.freeze(fc);
+            return result;
         }
     }
 
@@ -168,7 +180,7 @@ where
     var file = source.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
     let attrs = if member is node? do { file.hir.member_attrs_of(node) } else { owner.attrs }
     let configs = if member.is_some() { luna_base.ExtraSlice.EMPTY } else { owner.configs }
-    return result.ref.freeze(fc) while attrs.is_empty() and configs.is_empty();
+    return result while attrs.is_empty() and configs.is_empty();
 
     var unit = UnitElab.new(decl);
     let frame = AttributeFrame {
@@ -207,7 +219,7 @@ fn fold_attributes(
     configs: luna_base.ExtraSlice,
     attrs: luna_base.ExtraSlice,
     initial: MergedObject,
-) -> !ElabErr TermId
+) -> !ElabErr MergedObject
 where
     quote fc: *Fcu,
     requires separated(
@@ -223,7 +235,7 @@ where
         let expr = active.hir.child(row, 0usize).ok_or(ElabErr.InvalidExpression)!;
         let (value, t) = state.fold_attr_value(expr, null)!;
         return error ElabErr.InvalidType while t.has_runtime_env();
-        result.insert(key, value.raw_u32(), t.core.raw_u32());
+        result.insert(key, value.raw_u32(), t.core.raw_u32(), expr);
     }
 
     -- Prefixes are stored outermost first. Inner defaults are applied
@@ -233,9 +245,9 @@ where
         let row = active.hir.edge(attrs, attrs.len_usize() - i - 1usize).ok_or(ElabErr.InvalidDeclaration)!;
         let expr = active.hir.child(row, 0usize).ok_or(ElabErr.InvalidExpression)!;
         let (value, _) = state.fold_attr_value(expr, exprs.ty(TermId.ty_object))!;
-        result.apply(fc, value)!;
+        result.apply(fc, value, expr)!;
     }
-    result.ref.freeze(fc)
+    result
 }
 
 -- Direct calls to module declarations with closed arguments do not
@@ -289,19 +301,25 @@ fn independent_prefixes(fc: *Fcu, file: UnitInput, owner: DeclId, attrs: luna_ba
 -- Query only the declarations reachable from a prefix. This does not
 -- select callbacks: a referenced constructor may return a different
 -- Object, and outer prefixes may override any of its fields.
-fn may_configure_pipeline(fc: *Fcu, input: UnitInput, decl: DeclId) -> bool {
+fn may_set_keys(
+    fc: *Fcu,
+    input: UnitInput,
+    decl: DeclId,
+    keys: Slice<?SymId>,
+    .provider: ?PackageId = null,
+) -> bool {
     let owner? = input.owner(decl) else { return false; }
     return false while owner.attrs.is_empty() and owner.configs.is_empty();
-    let marker = fc.strings.lookup("__flurry_pipeline");
-    let projection = fc.strings.lookup("__flurry_pipeline_projection");
-    let profile = fc.strings.lookup("__flurry_pipeline_profile");
-    return false while marker.is_none() and projection.is_none() and profile.is_none();
 
     var stack = Vec<Tuple<DeclId, HirNodeId>>.new();
-    for i in 0usize..owner.configs.len_usize() {
-        let row = input.hir.edge(owner.configs, i).unwrap();
-        let key? = input.hir.node(row).unwrap().name else { continue; }
-        return true while marker == key or projection == key or profile == key;
+    if provider.is_none() or provider == input.hir.pkg.* {
+        for i in 0usize..owner.configs.len_usize() {
+            let row = input.hir.edge(owner.configs, i).unwrap();
+            let key? = input.hir.node(row).unwrap().name else { continue; }
+            for j in 0usize..keys.len() {
+                return true while keys[j].* == key;
+            }
+        }
     }
 
     for i in 0usize..owner.attrs.len_usize() {
@@ -316,7 +334,11 @@ fn may_configure_pipeline(fc: *Fcu, input: UnitInput, decl: DeclId) -> bool {
         let node = file.hir.node(id).unwrap();
 
         if node.name is key? do {
-            return true while marker == key or projection == key or profile == key;
+            if provider.is_none() or provider == file.hir.pkg.* {
+                for j in 0usize..keys.len() {
+                    return true while keys[j].* == key;
+                }
+            }
         }
 
         for i in 0usize..node.children.len_usize() {
@@ -344,6 +366,37 @@ fn may_configure_pipeline(fc: *Fcu, input: UnitInput, decl: DeclId) -> bool {
     false
 }
 
+-- Resolve the registered attribute constructor through declaration edges,
+-- then use the merged value. Only the winning prefix supplies the span.
+pub fn macro_grammar(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    decl: DeclId,
+) -> !ElabErr ?Tuple<SymId, luna_base.DiagSpan>
+where
+    quote fc: *Fcu,
+    outcomes pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
+    let pkg? = package_for(input) else { return null; }
+    let grammar? = fc.strings.lookup("__flurry_macro_grammar") else { return null; }
+    let kind? = fc.strings.lookup("__flurry_macro_kind") else { return null; }
+    let keys: Array<?SymId, 1> = [grammar];
+    return null while not may_set_keys(fc, input, decl, keys.as_slice(), .provider = pkg);
+
+    var attrs = merge_attributes(pt, input.ref, .declaration(decl), null, grammar)!;
+    let mode? = attrs.get(kind) else { return null; }
+    let pool = fc.pool;
+    return error ElabErr.InvalidType while pool.tag_of(mode) != RawTermTag.val_symbol;
+    let name = SymId.new(pool.data_of(mode)).ok_or(ElabErr.InvalidType)!;
+    return null while fc.strings.get(name) != "peg";
+    let text = attrs.get(grammar).ok_or(ElabErr.InvalidType)!;
+    return error ElabErr.InvalidType while pool.tag_of(text) != RawTermTag.val_str;
+    let sym = SymId.new(pool.data_of(text)).ok_or(ElabErr.InvalidType)!;
+    let site = attrs.origin.ok_or(ElabErr.InvalidDeclaration)!;
+    let span = input.hir.diag_span(site).ok_or(ElabErr.InvalidDeclaration)!;
+    (sym, span)
+}
+
 pub struct PipelineAttrs {
     pub enabled: bool = false,
     pub projection: ?DeclId = null,
@@ -356,7 +409,12 @@ where
     outcomes pt_elab_outcomes(pt, fc) and modify(input'cell),
 {
     var attrs = PipelineAttrs {}
-    return attrs while not may_configure_pipeline(fc, input, decl);
+    let marker = fc.strings.lookup("__flurry_pipeline");
+    let projection = fc.strings.lookup("__flurry_pipeline_projection");
+    let profile = fc.strings.lookup("__flurry_pipeline_profile");
+    return attrs while marker.is_none() and projection.is_none() and profile.is_none();
+    let keys = [marker, projection, profile];
+    return attrs while not may_set_keys(fc, input, decl, keys.as_slice());
     let owner = input.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
     let value = merged(pt, input, .declaration(decl))!;
     let pool = fc.pool;

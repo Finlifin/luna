@@ -8,7 +8,7 @@
     Handler output re-enters the ordinary parser and resolver.
 -}
 use diagnostics.{label, report}
-use luna_base.{DiagSpan, ModuleId, PackageId, SymId, Visibility, diag_codes, emit_diag}
+use luna_base.{CompilerDiag, DiagSpan, ModuleId, PackageId, SymId, Visibility, diag_codes, emit_diag}
 use luna_lex.MacroLexBinding;
 use luna_syntax.{AstId, AstTag, AstTree}
 use macro_diagnostics.describe;
@@ -77,6 +77,20 @@ impl Prepared {
         budget.consume(result.len(), 1usize)!;
         output
     }
+}
+
+fn grammar_error(err: MacroErr, definition: DiagSpan) -> CompilerDiag {
+    let (code, message, help) = describe(err);
+    report(code, definition, message, help)
+}
+
+-- A declaration can be checked before a consumer imports its provider.
+-- Never construct a handler or register a partial provider for this check.
+pub fn check_macro_grammar(source: str, definition: DiagSpan) -> ?CompilerDiag {
+    let _ = Grammar.compile(source)! {
+        err => return grammar_error(err, definition),
+    }
+    null
 }
 
 pub struct MacroRegistry {
@@ -230,9 +244,7 @@ impl MacroRegistry {
                 if self.entries[index].provider.input is .peg(source) do {
                     let grammar = Grammar.compile(source.as_str())! {
                         err => {
-                            let (code, message, help) = describe(err);
-                            emit_diag(report(code, definition, message, help))#;
-
+                            emit_diag(grammar_error(err, definition))#;
                             return error err;
                         },
                     }

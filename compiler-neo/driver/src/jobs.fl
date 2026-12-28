@@ -644,6 +644,48 @@ fn check_layouts(inputs: Slice<UnitInput>, dirty: ?Slice<bool>) -> !DriverErr vo
     }
 }
 
+fn check_macro_grammars(
+    inputs: Slice<UnitInput>,
+    cancel: ?*cancellation.Token,
+) -> !DriverErr void where quote fc: *Fcu {
+    -- Attribute expressions can refer to completed constants. Validate
+    -- every declaration here, including clean consumers of edited rules.
+    var invalid_macro = false;
+    var checker = PerThread<fc>.new(0u16);
+    for i in 0usize..inputs.len() {
+        cancellation.checkpoint(cancel)!;
+        for j in 0usize..inputs[i].*.range.len_usize() {
+            let input = inputs[i].*;
+            let owner = input.hir.owners_slice()[j].*;
+            continue while owner.attrs.is_empty()
+                or owner.item_tag != .fn_def
+                or not owner.modifiers.is_comptime;
+            continue while derivations.template_member(input, owner)!;
+            let id = input.decl(j).unwrap();
+            let definition = input.hir.diag_span(owner.node).unwrap();
+            let grammar = luna_elab.macro_grammar(checker.ref, input, id)! {
+                _ => {
+                    fc
+                        .emit_diagnostic(
+                            luna_base.diag_codes.E2511,
+                            definition,
+                            "could not evaluate construction macro attributes",
+                        );
+                    invalid_macro = true;
+                    continue;
+                },
+            }
+            let (symbol, site)? = grammar else { continue; }
+            let source = fc.strings.get(symbol).unwrap();
+            if luna_resolve.check_macro_grammar(source, site) is diag? do {
+                fc.report(diag);
+                invalid_macro = true;
+            }
+        }
+    }
+    return error DriverErr.CompilationFailed while invalid_macro;
+}
+
 -- HIR links are emitted in postorder. The leftmost descendant and the
 -- root bound the body in nodes, independent of comments and source offsets.
 fn body_weight(input: UnitInput, root: luna_hir.HirNodeId) -> u32 {
@@ -943,6 +985,8 @@ where
             .analysis = analysis,
         )!;
     cancellation.checkpoint(cancel)!;
+
+    check_macro_grammars<fc>(inputs, cancel)!;
 
     progress.ref.start("plan", inputs.len());
     var pt = PerThread<fc>.new(0u16);

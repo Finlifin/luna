@@ -118,6 +118,13 @@ const ready: bool = install();""",
     "E3009": '@use builtin.include_str as fetch; @use builtin.include_bytes as fetch;',
     "E3011": '@call { [ ) }',
     "E3012": '@call(,)',
+    "E3013": """use meta.macros.{PegNode, TokenBuffer}
+use attrs.macros.peg as syntax;
+const rules: str = "Entry -> Entry;";
+^syntax(rules)
+pub comptime fn statement(node: PegNode) -> TokenBuffer {
+    node.to_tokens()
+}""",
     "E3015": 'const v = @builtin.include_str("not-here");',
     "E3016": 'define bad(x) { $x + * } const value = $bad(1);',
     "E3018": '@call {',

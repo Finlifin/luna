@@ -299,7 +299,7 @@ pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
             path = package / "umbrella.fl"
         path.write_text(source)
         args = ["check", path]
-        needs_library = code in {"E2510", "E7405"}
+        needs_library = code in {"E2510", "E3013", "E7405"}
         if needs_library:
             args += ["--sysroot", "library", "--cache-dir", directory / "stage1-cache"]
         if code in {"E5008", "E5009"}:
@@ -355,6 +355,30 @@ pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
             fix, = d["suggestions"]
             assert fix["replacement"] == ")" and fix["applicability"] == "maybe-incorrect"
             assert source[fix["span"]["byte_start"]:fix["span"]["byte_end"]] == "]"
+        if code == "E3013":
+            assert ds == [d] and d["stage"] == "macro" and d["helps"]
+            assert source[d["span"]["byte_start"]:d["span"]["byte_end"]] == "syntax(rules)"
+            assert any("Entry" in hint for hint in d["helps"])
+
+            def check_grammar(program, expected):
+                path.write_text(program)
+                result = execute(binary, *args, "--format", "json", "--no-ansi")
+                report = json.loads(result.stdout)
+                schema(report, program)
+                assert result.returncode == int(bool(expected))
+                assert [diag["code"] for diag in report["diagnostics"]] == expected
+
+            # Change only the constant. The consuming prefix stays identical.
+            valid = "Entry -> FlurryExtendedStatement*;"
+            check_grammar(source.replace("Entry -> Entry;", valid), [])
+            # The outer prefix overrides the inner grammar, in either order.
+            outer = f'^attrs.macros.peg("{valid}")'
+            check_grammar(source.replace("^syntax(rules)", outer + "\n^syntax(rules)"), [])
+            check_grammar(source.replace("^syntax(rules)", "^syntax(rules)\n" + outer), ["E3013"])
+            # Ordinary metadata with a homonymous constructor does not define a macro.
+            check_grammar(source.replace("use attrs.macros.peg as syntax;",
+                                         "pure comptime fn peg(grammar: str) -> Object { { grammar: grammar } }")
+                          .replace("^syntax(rules)", "^peg(rules)"), [])
         if code == "E3016":
             assert d["notes"] and d["helps"] and len(d["labels"]) >= 2
         if code in {"E2102", "E2103", "E2104", "E2105", "E2261", "E2271", "E2601", "E4006",
