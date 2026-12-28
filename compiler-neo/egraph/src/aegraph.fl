@@ -154,10 +154,11 @@ pub pure fn cont_low_mask_len(m: u64) -> ?u32 {
 pub pure fn bit_width_of_ty(ty: TypeId) -> ?u32 {
     let raw = ty.term().raw_u32();
     when {
-        raw == TermId.ty_u8.raw_u32() or raw == TermId.ty_i8.raw_u32() => 8u32,
-        raw == TermId.ty_u16.raw_u32() or raw == TermId.ty_i16.raw_u32() => 16u32,
-        raw == TermId.ty_u32.raw_u32() or raw == TermId.ty_i32.raw_u32() => 32u32,
-        raw == TermId.ty_u64.raw_u32() or raw == TermId.ty_i64.raw_u32() => 64u32,
+        raw == TermId.ty_bv1.raw_u32() => 1u32,
+        raw == TermId.ty_u8.raw_u32() or raw == TermId.ty_i8.raw_u32() or raw == TermId.ty_bv8.raw_u32() => 8u32,
+        raw == TermId.ty_u16.raw_u32() or raw == TermId.ty_i16.raw_u32() or raw == TermId.ty_bv16.raw_u32() => 16u32,
+        raw == TermId.ty_u32.raw_u32() or raw == TermId.ty_i32.raw_u32() or raw == TermId.ty_bv32.raw_u32() => 32u32,
+        raw == TermId.ty_u64.raw_u32() or raw == TermId.ty_i64.raw_u32() or raw == TermId.ty_bv64.raw_u32() => 64u32,
         raw == TermId.ty_u128.raw_u32() or raw == TermId.ty_i128.raw_u32() => 128u32,
         else => null,
     }

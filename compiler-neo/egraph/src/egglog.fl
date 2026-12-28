@@ -2009,6 +2009,41 @@ where
             }
         }
     }
+    -- Simplify `cmp(cmov_select(cond, k_t, k_e), k_rhs)` -> `const_bool` or `cond`
+    -- (and symmetric `cmp(k_lhs, cmov_select(cond, k_t, k_e))`).
+    if eg.integers.*.width(lhs_ty) is bw? do {
+        if resolve_effective_const(eg, db, r_root) is r_val? do {
+            if eg.class_row(l_root) is lcrow? do {
+                let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+                var cur_ln = lcrow.node_head;
+                while cur_ln is lnid? do {
+                    let source = eg.node_row(lnid).unwrap();
+                    cur_ln = source.next_in_class;
+                    let lnr? = eg.try_instantiate_row(source, l_app)! else { continue; }
+                    continue while lnr.sub_op.code() != AeSubOp.cmov_select.code();
+                    let then_c? = lnr.lhs_class else { continue; }
+                    let else_c? = lnr.rhs_class else { continue; }
+                    let cond_c? = lnr.extra_class else { continue; }
+                    let kt? = resolve_effective_const(eg, db, eg.find(then_c)) else { continue; }
+                    let ke? = resolve_effective_const(eg, db, eg.find(else_c)) else { continue; }
+                    let bt? = eval_const_scalar_cmp(cc_raw, bw, kt, r_val) else { continue; }
+                    let be? = eval_const_scalar_cmp(cc_raw, bw, ke, r_val) else { continue; }
+                    if bt == be {
+                        let c_app = eg.try_add_const(row.ty, bt)!;
+                        db.try_assert_bit_range(BitRangeFact.exact_const(pc, bt))!;
+                        return try_union_if_distinct(eg, pc, p_app, c_app)!;
+                    }
+                    if bt == 1u64 and be == 0u64 {
+                        let cond_root = eg.find(cond_c);
+                        if class_type_of(eg, cond_root) == row.ty {
+                            let c_app = AppliedId { class_id: cond_root, slots: lnr.third_slots }
+                            return try_union_if_distinct(eg, pc, p_app, c_app)!;
+                        }
+                    }
+                }
+            }
+        }
+    }
     0u32
 }
 
@@ -2306,7 +2341,11 @@ where
         .bit_shr => {
             if eff_r is sh_k? do {
                 let width? = eg.integers.*.width(row.ty) else { return (rewrites, pool_fired); }
-                if sh_k > 0u64 and sh_k < width.as(u64) and not eg.integers.*.signed(row.ty) {
+                let w64 = width.as(u64);
+                if sh_k == 0u64 {
+                    let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+                    rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!;
+                } else if sh_k < w64 and not eg.integers.*.signed(row.ty) {
                     let ty_mask? = eg.integers.*.mask(row.ty) else { return (rewrites, pool_fired); }
                     let max_v = ty_mask.wrapping_shr(sh_k.as(u32));
                     db
@@ -2319,6 +2358,67 @@ where
                                 umax: max_v,
                             },
                         )!;
+                    -- Nested logical right-shift fusion: `(x >> c1) >> c2 => x >> (c1 + c2)` (or `0` if `>= width`).
+                    if eg.class_row(l_root) is lcrow? do {
+                        let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+                        var cur_ln = lcrow.node_head;
+                        while cur_ln is lnid? do {
+                            let source = eg.node_row(lnid).unwrap();
+                            cur_ln = source.next_in_class;
+                            let lnr? = eg.try_instantiate_row(source, l_app)! else { continue; }
+                            continue while lnr.sub_op.code() != AeSubOp.bit_shr.code() or lnr.ty != row.ty;
+                            let inner_x? = lnr.lhs_class else { continue; }
+                            let inner_s? = lnr.rhs_class else { continue; }
+                            let c1? = resolve_effective_const(eg, db, eg.find(inner_s)) else { continue; }
+                            continue while c1 >= w64;
+                            let total = c1 + sh_k;
+                            let fused = if total >= w64 {
+                                eg.try_add_const(row.ty, 0u64)!
+                            } else {
+                                let c_tot = eg.try_add_const(row.ty, total)!;
+                                let x_app = AppliedId { class_id: eg.find(inner_x), slots: lnr.lhs_slots }
+                                try_add_pure_bin(eg, .bit_shr, row.ty, x_app, c_tot)!
+                            }
+                            rewrites += try_union_if_distinct(eg, pc, p_app, fused)!;
+                            break;
+                        }
+                    }
+                }
+            }
+        },
+        .bit_shl => {
+            if eff_r is sh_k? do {
+                let width? = eg.integers.*.width(row.ty) else { return (rewrites, pool_fired); }
+                let w64 = width.as(u64);
+                if sh_k == 0u64 {
+                    let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+                    rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!;
+                } else if sh_k < w64 {
+                    -- Nested left-shift fusion: `(x << c1) << c2 => x << (c1 + c2)` (or `0` if `>= width`).
+                    if eg.class_row(l_root) is lcrow? do {
+                        let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+                        var cur_ln = lcrow.node_head;
+                        while cur_ln is lnid? do {
+                            let source = eg.node_row(lnid).unwrap();
+                            cur_ln = source.next_in_class;
+                            let lnr? = eg.try_instantiate_row(source, l_app)! else { continue; }
+                            continue while lnr.sub_op.code() != AeSubOp.bit_shl.code() or lnr.ty != row.ty;
+                            let inner_x? = lnr.lhs_class else { continue; }
+                            let inner_s? = lnr.rhs_class else { continue; }
+                            let c1? = resolve_effective_const(eg, db, eg.find(inner_s)) else { continue; }
+                            continue while c1 >= w64;
+                            let total = c1 + sh_k;
+                            let fused = if total >= w64 {
+                                eg.try_add_const(row.ty, 0u64)!
+                            } else {
+                                let c_tot = eg.try_add_const(row.ty, total)!;
+                                let x_app = AppliedId { class_id: eg.find(inner_x), slots: lnr.lhs_slots }
+                                try_add_pure_bin(eg, .bit_shl, row.ty, x_app, c_tot)!
+                            }
+                            rewrites += try_union_if_distinct(eg, pc, p_app, fused)!;
+                            break;
+                        }
+                    }
                 }
             }
         },

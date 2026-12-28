@@ -16,14 +16,16 @@ fn eligible(
     id: FlowNodeId,
     hot: FlowNodeHotRow,
 ) -> bool where A :- Allocator, quote alloc: lift *A {
-    return false while not hot.flags.is_packet
-        or hot.flags.is_cold
+    return false while hot.flags.is_cold
         or hot.flags.has_state_edge
         or hot.flags.is_volatile
         or not hot.flags.no_trap
         or not hot.flags.terminates
         or hot.flags.has_dialect_ext
         or purity_rank(hot.flags.purity()) < 4u8;
+    if not hot.flags.is_packet {
+        return hot.op == .const_int;
+    }
     let p? = graph.decode_packet(id) else { return false; }
     return false while not p.state_in.is_empty()
         or not p.state_out.is_empty()
@@ -187,6 +189,7 @@ struct Group {
     outputs: Pressure,
     killed: Pressure,
     accepted: bool,
+    rejected: bool,
 }
 
 derive Clone, Copy for Group;
@@ -245,10 +248,32 @@ fn plan(
     let n = graph.node_count();
     var touched = Vec<FlowValId, .A = A, .allocator = alloc>.new();
     var groups = Vec<Group, .A = A, .allocator = alloc>.new();
+    -- Seed inline `const_int` candidates first so region-ID order never blocks
+    -- a pure packet (such as `simd_op(.splat, const)`) from seeing its constant input.
     for i in 0usize..candidates.len() {
         let id = candidates[i].*;
         let hot = graph.hot_row(id).unwrap();
-        continue while not eligible(graph, id, hot);
+        continue while hot.flags.is_packet or not eligible(graph, id, hot);
+        let index = groups.len();
+        groups
+            .try_push(
+                Group {
+                    parent: index,
+                    size: 1usize,
+                    outputs: Pressure.EMPTY,
+                    killed: Pressure.EMPTY,
+                    accepted: false,
+                    rejected: false,
+                },
+            )!;
+        uses[id.index()].produced.* = true;
+        uses[id.index()].component.* = index;
+        touched.try_push(FlowValId.out_at(id.raw_u32()).unwrap())!;
+    }
+    for i in 0usize..candidates.len() {
+        let id = candidates[i].*;
+        let hot = graph.hot_row(id).unwrap();
+        continue while not hot.flags.is_packet or not eligible(graph, id, hot);
         let pkt = graph.decode_packet(id).unwrap();
         continue while not can_read and scalar_memory_read_width(graph, hot.op, pkt).is_some();
         var ready = true;
@@ -270,6 +295,7 @@ fn plan(
                     outputs: Pressure.EMPTY,
                     killed: Pressure.EMPTY,
                     accepted: false,
+                    rejected: false,
                 },
             )!;
         uses[id.index()].produced.* = true;
@@ -295,6 +321,8 @@ fn plan(
         let row = uses[slot(v.*, n)].*;
         continue while not row.produced;
         let id = FlowNodeId.from_index(v.*.slot_index()).unwrap();
+        let hot = graph.hot_row(id).unwrap();
+        continue while not hot.flags.is_packet;
         let pkt = graph.decode_packet(id).unwrap();
         for k in 0usize..pkt.val_in.len_usize() {
             let input = uses[slot(graph.packet_val_in(pkt, k).unwrap(), n)].*;
@@ -311,6 +339,20 @@ fn plan(
         if row.produced {
             -- An unconsumed leaf remains a live root until DCE removes it.
             if row.total == 0usize or row.total > row.inside {
+                let id = FlowNodeId.from_index(v.*.slot_index()).unwrap();
+                let hot = graph.hot_row(id).unwrap();
+                -- Do not hoist small inline `const_int` values that still have
+                -- non-hoisted loop uses (x86/ARM materialize <=31-bit immediates cheaply),
+                -- while allowing them when fully consumed by hoisted ops (e.g. `simd_op.splat`)
+                -- and allowing large 64-bit `movabs` constants (`> 0x7FFF_FFFF`).
+                if
+                    not hot.flags.is_packet
+                        and hot.op == .const_int
+                        and hot.data <= 0x7FFF_FFFFu64
+                        and groups[group].size.* == 1usize
+                {
+                    groups[group].rejected.* = true;
+                }
                 groups[group].outputs.add(cls);
             }
         } else if row.total == row.inside {
@@ -327,7 +369,7 @@ fn plan(
     for pass in 0usize..2usize {
         for i in 0usize..groups.len() {
             let g = groups[i].*;
-            continue while g.parent != i or g.accepted;
+            continue while g.parent != i or g.accepted or g.rejected;
             let out = g.outputs;
             let kill = g.killed;
             continue while pass == 0usize and (out.gpr > kill.gpr or out.vec > kill.vec);
@@ -354,7 +396,7 @@ fn plan(
         continue while not accepted;
         moved.try_push(id.raw_u32())!;
         let hot = graph.hot_row(id).unwrap();
-        if scalar_memory_read_width(graph, hot.op, graph.decode_packet(id).unwrap()).is_some() {
+        if hot.flags.is_packet and scalar_memory_read_width(graph, hot.op, graph.decode_packet(id).unwrap()).is_some() {
             report.*.separated_loads_hoisted += 1u32;
         } else {
             report.*.pure_hoisted += 1u32;

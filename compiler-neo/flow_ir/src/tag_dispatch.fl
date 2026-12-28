@@ -554,6 +554,386 @@ fn try_fuse(
     true
 }
 
+fn count_uses_in_region_subtree(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    root: FlowRegionId,
+    target: FlowValId,
+) -> !AllocErr usize where A: Type, requires A :- Allocator, quote alloc: lift *A {
+    var stack = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
+    stack.try_push(root)!;
+    var count = 0usize;
+    let raw_t = target.raw_u32();
+    while stack.pop() is rid? do {
+        let row? = graph.region_row(rid) else { continue; }
+        for ri in row.results.start_usize()..row.results.end_usize() {
+            if graph.extra_word(ri) == raw_t {
+                count += 1usize;
+            }
+        }
+        for ni in row.nodes.start_usize()..row.nodes.end_usize() {
+            let nid? = FlowNodeId.new(graph.extra_word(ni).unwrap()) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead or not hot.flags.is_packet;
+            let pkt? = graph.decode_packet(nid) else { continue; }
+            for vi in 0usize..pkt.val_in.len_usize() {
+                if graph.packet_val_in(pkt, vi) == target {
+                    count += 1usize;
+                }
+            }
+            if hot.op == .gamma_branch and pkt.aux.len() >= 2u32 {
+                for ai in 0usize..2usize {
+                    if FlowRegionId.new(graph.packet_aux(pkt, ai).unwrap()) is cr? do {
+                        stack.try_push(cr)!;
+                    }
+                }
+            } else if hot.op == .gamma_switch and pkt.aux.len() >= 2u32 {
+                let nc = graph.packet_aux(pkt, 0usize).unwrap().as(usize);
+                let def_raw = graph.packet_aux(pkt, 1usize).unwrap();
+                if def_raw != 0u32 {
+                    if FlowRegionId.new(def_raw) is dr? do {
+                        stack.try_push(dr)!;
+                    }
+                }
+                for ci in 0usize..nc {
+                    if FlowRegionId.new(graph.packet_aux(pkt, 3usize + 2usize * ci).unwrap()) is cr? do {
+                        stack.try_push(cr)!;
+                    }
+                }
+            } else if hot.op matches .theta_loop or .seq_node or .handle_scope {
+                if pkt.aux.len() >= 1u32 {
+                    if FlowRegionId.new(graph.packet_aux(pkt, 0usize).unwrap()) is cr? do {
+                        stack.try_push(cr)!;
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+fn try_remap_vals_in_region_subtree(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    root: FlowRegionId,
+    pairs: Slice<ValRemapPair>,
+) -> ![AllocErr, FlowErr] void where A: Type, requires A :- Allocator, quote alloc: lift *A {
+    return while pairs.is_empty();
+    var stack = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
+    var new_ins = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+    var new_res = Vec<u32, .A = A, .allocator = alloc>.new();
+    stack.try_push(root)!;
+    while stack.pop() is rid? do {
+        var row = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
+        var res_changed = false;
+        new_res.clear();
+        for ri in row.results.start_usize()..row.results.end_usize() {
+            var w = graph.extra_word(ri).unwrap();
+            for pi in 0usize..pairs.len() {
+                if w == pairs[pi].old_val.*.raw_u32() {
+                    w = pairs[pi].new_val.*.raw_u32();
+                    res_changed = true;
+                    break;
+                }
+            }
+            new_res.try_push(w)!;
+        }
+        if res_changed {
+            row.results = graph.try_push_extra_words(new_res.as_slice())!;
+            graph.try_update_region_row(rid, row)!;
+        }
+        for ni in row.nodes.start_usize()..row.nodes.end_usize() {
+            let nid? = FlowNodeId.new(graph.extra_word(ni).unwrap()) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead or not hot.flags.is_packet;
+            let pkt? = graph.decode_packet(nid) else { continue; }
+            var changed = false;
+            new_ins.clear();
+            for vi in 0usize..pkt.val_in.len_usize() {
+                var v = graph.packet_val_in(pkt, vi).unwrap();
+                for pi in 0usize..pairs.len() {
+                    if v == pairs[pi].old_val.* {
+                        v = pairs[pi].new_val.*;
+                        changed = true;
+                        break;
+                    }
+                }
+                new_ins.try_push(v)!;
+            }
+            if changed {
+                graph.try_replace_packet_inputs(nid, new_ins.as_slice())!;
+            }
+            let pkt2 = graph.decode_packet(nid).unwrap();
+            if hot.op == .gamma_branch and pkt2.aux.len() >= 2u32 {
+                for ai in 0usize..2usize {
+                    if FlowRegionId.new(graph.packet_aux(pkt2, ai).unwrap()) is cr? do {
+                        stack.try_push(cr)!;
+                    }
+                }
+            } else if hot.op == .gamma_switch and pkt2.aux.len() >= 2u32 {
+                let nc = graph.packet_aux(pkt2, 0usize).unwrap().as(usize);
+                let def_raw = graph.packet_aux(pkt2, 1usize).unwrap();
+                if def_raw != 0u32 {
+                    if FlowRegionId.new(def_raw) is dr? do {
+                        stack.try_push(dr)!;
+                    }
+                }
+                for ci in 0usize..nc {
+                    if FlowRegionId.new(graph.packet_aux(pkt2, 3usize + 2usize * ci).unwrap()) is cr? do {
+                        stack.try_push(cr)!;
+                    }
+                }
+            } else if hot.op matches .theta_loop or .seq_node or .handle_scope {
+                if pkt2.aux.len() >= 1u32 {
+                    if FlowRegionId.new(graph.packet_aux(pkt2, 0usize).unwrap()) is cr? do {
+                        stack.try_push(cr)!;
+                    }
+                }
+            }
+        }
+    }
+}
+
+-- Fuse a side-effect-free single- or multi-output `gamma_branch` whose tag output
+-- (either `out_0` = `branch` or any `region_out(branch, k)`) is a distinct constant per arm
+-- feeding a `gamma_switch` (directly or through a zero-cost `scalar_conv(kind=0)` / `bit_slice`),
+-- with all other `branch` / `region_out` values used only inside the switch arms.
+fn try_fuse_pure_direct_switch(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    branch: FlowNodeId,
+    conv: ?FlowNodeId,
+    routs: Slice<FlowNodeId>,
+    owner: FlowNodeId,
+    uses: *Vec<u8, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] bool where A: Type, requires A :- Allocator, quote alloc: lift *A {
+    let prev = graph.hot_row(branch).unwrap();
+    var hot = graph.hot_row(owner).unwrap();
+    return false while prev.op != .gamma_branch
+        or hot.op != .gamma_switch
+        or prev.flags.is_volatile
+        or prev.flags.has_dialect_ext
+        or not prev.flags.no_trap
+        or hot.flags.is_volatile
+        or hot.flags.has_dialect_ext;
+    let src? = graph.decode_packet(branch) else { return false; }
+    let pkt? = graph.decode_packet(owner) else { return false; }
+    let n_outs = src.val_out_tys.len_usize();
+    return false while src.aux.len() != 2u32
+        or n_outs == 0usize
+        or src.val_in.len() != 1u32
+        or src.state_out.len() != src.state_in.len()
+        or pkt.val_in.len() != 1u32
+        or pkt.state_out.len() != pkt.state_in.len()
+        or pkt.aux.len() < 4u32;
+    -- Every state chain carried by `branch` must be carried identically by `owner`.
+    for k in 0usize..src.state_in.len_usize() {
+        let chain? = graph.packet_state_in(src, k) else { return false; }
+        return false while graph.packet_state_out(src, k) != chain
+            or not has_chain(graph, pkt, chain.raw_u32());
+    }
+    let nc = graph.packet_aux(pkt, 0usize).unwrap().as(usize);
+    return false while pkt.aux.len_usize() != 2usize + 2usize * nc;
+    let branch_val = FlowValId.out_at(branch.raw_u32()).unwrap();
+    let sw_cond? = graph.packet_val_in(pkt, 0usize) else { return false; }
+
+    -- Peel optional zero-cost bitwise `scalar_conv(kind=0)` or `bit_slice(0, w)` on the switch condition.
+    let raw_tag_val = if conv is cid? do {
+        let chot = graph.hot_row(cid).unwrap();
+        let cpkt? = graph.decode_packet(cid) else { return false; }
+        return false while chot.flags.has_state_edge
+            or not chot.flags.no_trap
+            or cpkt.val_in.len() != 1u32
+            or sw_cond != FlowValId.out_at(cid.raw_u32()).unwrap();
+        let ok_conv =
+            (chot.op == .scalar_conv and graph.packet_aux(cpkt, 0usize).unwrap_or(99u32) == 0u32)
+                or (chot.op == .bit_slice
+                    and cpkt.aux.len() >= 2u32
+                    and graph.packet_aux(cpkt, 0usize).unwrap_or(99u32) == 0u32);
+        return false while not ok_conv;
+        graph.packet_val_in(cpkt, 0usize).unwrap()
+    } else {
+        sw_cond
+    }
+
+    -- Locate which output port (`0` = `branch` itself, or `k` via `routs[ri]`) feeds the switch tag.
+    var tag_out_idx: usize = usize.MAX;
+    var tag_rout_pos: usize = usize.MAX;
+    if raw_tag_val == branch_val {
+        tag_out_idx = 0usize;
+    } else {
+        for ri in 0usize..routs.len() {
+            let rid = routs[ri].*;
+            if raw_tag_val == FlowValId.out_at(rid.raw_u32()).unwrap() {
+                let rpkt? = graph.decode_packet(rid) else { return false; }
+                let out_idx = graph.packet_aux(rpkt, 0usize).unwrap_or(u32.MAX).as(usize);
+                return false while out_idx == 0usize or out_idx >= n_outs;
+                tag_out_idx = out_idx;
+                tag_rout_pos = ri;
+                break;
+            }
+        }
+    }
+    return false while tag_out_idx >= n_outs;
+
+    let yes? = FlowRegionId.new(graph.packet_aux(src, 0usize).unwrap()) else { return false; }
+    let no? = FlowRegionId.new(graph.packet_aux(src, 1usize).unwrap()) else { return false; }
+    return false while yes == no;
+    let yes_row? = graph.region_row(yes) else { return false; }
+    let no_row? = graph.region_row(no) else { return false; }
+    return false while not compatible_arm(graph, yes, branch, src)
+        or not compatible_arm(graph, no, branch, src)
+        or yes_row.results.len_usize() != n_outs
+        or no_row.results.len_usize() != n_outs
+        or not movable(graph, yes_row, false)
+        or not movable(graph, no_row, false);
+
+    let y_tag_v? = FlowValId.new(graph.extra_word(yes_row.results.start_usize() + tag_out_idx).unwrap()) else {
+        return false;
+    }
+    let n_tag_v? = FlowValId.new(graph.extra_word(no_row.results.start_usize() + tag_out_idx).unwrap()) else {
+        return false;
+    }
+    let y_key_raw? = flow_const_int_of(graph, y_tag_v) else { return false; }
+    let n_key_raw? = flow_const_int_of(graph, n_tag_v) else { return false; }
+    let (y_key, n_key) = if conv is cid? do {
+        let chot = graph.hot_row(cid).unwrap();
+        if chot.op == .bit_slice {
+            let cpkt = graph.decode_packet(cid).unwrap();
+            let hi = graph.packet_aux(cpkt, 1usize).unwrap_or(64u32);
+            (mask_to_width(y_key_raw, hi), mask_to_width(n_key_raw, hi))
+        } else {
+            (y_key_raw, n_key_raw)
+        }
+    } else {
+        (y_key_raw, n_key_raw)
+    }
+
+    var left_opt: ?FlowRegionId = null;
+    var right_opt: ?FlowRegionId = null;
+    for ci in 0usize..nc {
+        let case_k = graph.packet_aux(pkt, 2usize + 2usize * ci).unwrap().as(u64);
+        let arm_r? = FlowRegionId.new(graph.packet_aux(pkt, 3usize + 2usize * ci).unwrap()) else { return false; }
+        if case_k == y_key {
+            left_opt = arm_r;
+        }
+        if case_k == n_key {
+            right_opt = arm_r;
+        }
+    }
+    let def_raw = graph.packet_aux(pkt, 1usize).unwrap();
+    let def_arm: ?FlowRegionId = if def_raw != 0u32 { FlowRegionId.new(def_raw) } else { null }
+    let left? = if left_opt is l? do { l } else { def_arm } else { return false; }
+    let right? = if right_opt is r? do { r } else { def_arm } else { return false; }
+    return false while left == right;
+    return false while not compatible_arm(graph, left, owner, pkt)
+        or not compatible_arm(graph, right, owner, pkt);
+    let arm_count = pkt.aux.len_usize() / 2usize;
+    for i in 0usize..arm_count {
+        let raw = graph.packet_aux(pkt, i * 2usize + 1usize).unwrap();
+        continue while i == 0usize and raw == 0u32;
+        let other? = FlowRegionId.new(raw) else { return false; }
+        let arm? = graph.region_row(other) else { return false; }
+        return false while arm.owner_node != owner or arm.parent != hot.region;
+    }
+
+    if uses.is_empty() {
+        index_local_uses(graph, uses, .count_results = true)!;
+    }
+    if conv is cid? do {
+        return false while uses.get(cid.index()) != 1u8;
+    }
+
+    var left_remaps = Vec<ValRemapPair, .A = A, .allocator = alloc>.new();
+    var right_remaps = Vec<ValRemapPair, .A = A, .allocator = alloc>.new();
+    var dead_routs = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+
+    -- Verify `branch` (`out_0`) uses: `routs.len()` + (1 for tag if tag_out_idx == 0) + any uses inside owner arms.
+    let b_uses = uses.get(branch.index()).unwrap();
+    return false while b_uses == u8.MAX;
+    var b_inside = 0usize;
+    if tag_out_idx != 0usize {
+        for ai in 0usize..arm_count {
+            let raw = graph.packet_aux(pkt, ai * 2usize + 1usize).unwrap();
+            continue while ai == 0usize and raw == 0u32;
+            b_inside += count_uses_in_region_subtree(graph, FlowRegionId.new(raw).unwrap(), branch_val)!;
+        }
+        let y0? = FlowValId.new(graph.extra_word(yes_row.results.start_usize()).unwrap()) else { return false; }
+        let n0? = FlowValId.new(graph.extra_word(no_row.results.start_usize()).unwrap()) else { return false; }
+        left_remaps.try_push(ValRemapPair { old_val: branch_val, new_val: y0 })!;
+        right_remaps.try_push(ValRemapPair { old_val: branch_val, new_val: n0 })!;
+    }
+    let expected_b_uses = routs.len() + (if tag_out_idx == 0usize { 1usize } else { b_inside });
+    return false while b_uses.as(usize) != expected_b_uses;
+
+    for ri in 0usize..routs.len() {
+        let rid = routs[ri].*;
+        let rhot = graph.hot_row(rid).unwrap();
+        let rpkt? = graph.decode_packet(rid) else { return false; }
+        return false while rhot.op != .region_out
+            or rpkt.val_in.len() != 1u32
+            or graph.packet_val_in(rpkt, 0usize) != branch_val;
+        let out_idx = graph.packet_aux(rpkt, 0usize).unwrap_or(u32.MAX).as(usize);
+        return false while out_idx == 0usize or out_idx >= n_outs;
+        let r_uses = uses.get(rid.index()).unwrap();
+        return false while r_uses == u8.MAX;
+        dead_routs.try_push(rid)!;
+        if ri == tag_rout_pos {
+            return false while r_uses != 1u8;
+            continue;
+        }
+        let r_val = FlowValId.out_at(rid.raw_u32()).unwrap();
+        var inside_uses = 0usize;
+        for ai in 0usize..arm_count {
+            let raw = graph.packet_aux(pkt, ai * 2usize + 1usize).unwrap();
+            continue while ai == 0usize and raw == 0u32;
+            let arm = FlowRegionId.new(raw).unwrap();
+            inside_uses += count_uses_in_region_subtree(graph, arm, r_val)!;
+        }
+        return false while inside_uses != r_uses.as(usize);
+        let y_v? = FlowValId.new(graph.extra_word(yes_row.results.start_usize() + out_idx).unwrap()) else {
+            return false;
+        }
+        let n_v? = FlowValId.new(graph.extra_word(no_row.results.start_usize() + out_idx).unwrap()) else {
+            return false;
+        }
+        left_remaps.try_push(ValRemapPair { old_val: r_val, new_val: y_v })!;
+        right_remaps.try_push(ValRemapPair { old_val: r_val, new_val: n_v })!;
+    }
+
+    var words = Vec<u32, .A = A, .allocator = alloc>.new();
+    for i in (pkt.val_in.start_usize() - 4usize)..pkt.val_in.start_usize() {
+        words.try_push(graph.extra_word(i).unwrap())!;
+    }
+    words.try_push(graph.packet_val_in(src, 0usize).unwrap().raw_u32())!;
+    for i in pkt.state_in.start_usize()..pkt.aux.start_usize() {
+        words.try_push(graph.extra_word(i).unwrap())!;
+    }
+    words.try_push(left.raw_u32())!;
+    words.try_push(right.raw_u32())!;
+    let data = graph.try_push_extra_words(words.as_slice())!;
+    hot.data = pack2(data.start(), data.len());
+    hot.op = .gamma_branch;
+    graph.try_update_hot_row(owner, hot)!;
+    try_prepend(graph, yes, left)!;
+    try_prepend(graph, no, right)!;
+    try_remap_vals_in_region_subtree(graph, left, left_remaps.as_slice())!;
+    try_remap_vals_in_region_subtree(graph, right, right_remaps.as_slice())!;
+    for i in 0usize..arm_count {
+        let raw = graph.packet_aux(pkt, i * 2usize + 1usize).unwrap();
+        continue while i == 0usize and raw == 0u32;
+        let other = FlowRegionId.new(raw).unwrap();
+        continue while other == left or other == right;
+        let _ = try_clear_dead_region_subtree(graph, other)!;
+    }
+    let _ = try_mark_node_dead(graph, branch)!;
+    if conv is cid? do {
+        let _ = try_mark_node_dead(graph, cid)!;
+    }
+    for ri in 0usize..dead_routs.len() {
+        let _ = try_mark_node_dead(graph, dead_routs[ri].*)!;
+    }
+    uses.clear();
+    true
+}
+
 fn try_thread_tag_dispatch(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     cfg: SccpConfig,
@@ -564,11 +944,14 @@ fn try_thread_tag_dispatch(
     -- Counts in discarded arms can only be conservative overestimates.
     var uses = Vec<u8, .A = A, .allocator = alloc>.new();
     var batch = Vec<ValRemapPair, .A = A, .allocator = alloc>.new();
+    var routs = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
     for r in 0usize..graph.region_count() {
         let row = graph.region_row(FlowRegionId.from_index(r).unwrap()).unwrap();
         var source: ?FlowNodeId = null;
         var tag: ?FlowNodeId = null;
         var cmp: ?FlowNodeId = null;
+        var conv: ?FlowNodeId = null;
+        routs.clear();
         for i in row.nodes.start_usize()..row.nodes.end_usize() {
             let id = FlowNodeId.new(graph.extra_word(i).unwrap()).unwrap();
             let hot = graph.hot_row(id).unwrap();
@@ -583,18 +966,61 @@ fn try_thread_tag_dispatch(
                     and not hot.flags.has_state_edge
                     and not hot.flags.is_volatile
                     and not hot.flags.has_dialect_ext;
-                if hot.op == .field_get and tag.is_none() {
+                if hot.op == .region_out and tag.is_none() and cmp.is_none() {
+                    if graph.decode_packet(id) is rpkt? do {
+                        if rpkt.val_in.len() == 1u32 and graph.packet_val_in(rpkt, 0usize) == FlowValId.out_at(branch.raw_u32()) {
+                            routs.try_push(id)!;
+                            continue;
+                        }
+                    }
+                }
+                if (hot.op == .scalar_conv or hot.op == .bit_slice) and tag.is_none() and cmp.is_none() and conv.is_none() {
+                    if graph.decode_packet(id) is cpkt? do {
+                        if cpkt.val_in.len() == 1u32 {
+                            let inp = graph.packet_val_in(cpkt, 0usize);
+                            var matches_branch = inp == FlowValId.out_at(branch.raw_u32());
+                            if not matches_branch {
+                                for ri in 0usize..routs.len() {
+                                    if inp == FlowValId.out_at(routs[ri].*.raw_u32()) {
+                                        matches_branch = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if matches_branch {
+                                conv = id;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if hot.op == .field_get and tag.is_none() and conv.is_none() and routs.is_empty() {
                     tag = id;
                     continue;
                 }
-                if hot.op == .scalar_cmp and tag.is_some() and cmp.is_none() {
+                if hot.op == .scalar_cmp and tag.is_some() and cmp.is_none() and conv.is_none() and routs.is_empty() {
                     cmp = id;
                     continue;
                 }
                 let switch = hot.op == .gamma_switch and cfg.enable_gamma_switch_fold;
-                if
-                    (switch and tag.is_some() and cmp.is_none())
-                        or (producer and cfg.enable_path_refinement and tag.is_some() == cmp.is_some())
+                if switch and tag.is_none() and cmp.is_none() {
+                    let changed = try_fuse_pure_direct_switch(
+                        graph,
+                        branch,
+                        conv,
+                        routs.as_slice(),
+                        id,
+                        uses.ref,
+                    )!;
+                    if changed {
+                        producer = true;
+                        report.switches_folded.* += 1u32;
+                    }
+                } else if
+                    routs.is_empty()
+                        and conv.is_none()
+                        and ((switch and tag.is_some() and cmp.is_none())
+                            or (producer and cfg.enable_path_refinement and tag.is_some() == cmp.is_some()))
                 {
                     let changed = try_fuse(graph, branch, tag, cmp, id, uses.ref, batch.ref)!;
                     if changed {
@@ -610,6 +1036,8 @@ fn try_thread_tag_dispatch(
             source = if producer { id } else { null }
             tag = null;
             cmp = null;
+            conv = null;
+            routs.clear();
         }
     }
     if not batch.is_empty() {
