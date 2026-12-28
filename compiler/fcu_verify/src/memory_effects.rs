@@ -17647,6 +17647,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         else {
             return false;
         };
+        // An inline sibling store leaves the entire loaded field intact,
+        // including an optional pointer's discriminant and its payload.
+        if writer == u32::from(operand.slot)
+            && !write.is_deref_value()
+            && write
+                .indices()
+                .is_some_and(|path| projected_field_type(self.pt, root, path, false).is_some())
+        {
+            return read.disjoint(write);
+        }
         if !matches!(pool.view(slot_ty), TermData::Pointer(_)) {
             return false;
         }
@@ -17657,9 +17667,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             return false;
         };
         let inline = projected_field_type(self.pt, base, path, false);
-        if writer == operand.slot as u32 && inline.is_some() && !write.is_deref_value() {
-            return read.disjoint(write);
-        }
         let Some(mut ty) = inline.or_else(|| projected_field_type(self.pt, base, path, true))
         else {
             return false;
@@ -17783,9 +17790,22 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let ResourceOrigin::Param(slot) = node.origin else {
                     return None;
                 };
-                let arg = *exprs.get(operand.slot as usize)?;
-                if arg.is_none()
-                    || !matches!(self.body.expr_view(arg),ExprView::Local(l) if l.0 == slot)
+                let mut arg = *exprs.get(operand.slot as usize)?;
+                if arg.is_none() || arg.index() >= self.body.node_count() {
+                    return None;
+                }
+                let mut carried = operand.carried;
+                // The reach of a newly wrapped pointer is its pointee,
+                // not the address of the optional's temporary storage.
+                if carried
+                    && operand.loads.is_empty()
+                    && let ExprView::OptionalPresent(inner) = self.body.expr_view(arg)
+                    && type_is_pointer(self.pt.fcu, self.body.ty(inner).core)
+                {
+                    arg = inner;
+                    carried = false;
+                }
+                if !matches!(self.body.expr_view(arg),ExprView::Local(l) if l.0 == slot)
                     || dep.origin_expr != self.body.root
                     || dep.field != Projection::Whole
                     || dep.indirect_deref
@@ -17797,6 +17817,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 Some(SeparationOperand {
                     slot: slot as u16,
+                    carried,
                     allocation: operand
                         .allocation
                         .clone()

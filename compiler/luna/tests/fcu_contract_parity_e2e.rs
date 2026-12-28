@@ -7034,6 +7034,62 @@ fn main() -> i32 {
 }
 
 #[test]
+fn separation_forwards_an_unchanged_optional_pointer_field() {
+    let source = r#"
+struct Input { link: ?*u32 }
+struct Ctx {
+    input: Input,
+    site: u32,
+}
+impl Ctx {
+    fn call(*self, dest: *u32)
+    where
+        requires separated(dest, self.input.*.link'reach),
+    {}
+    fn opt(*self, dest: ?*u32)
+    where
+        requires separated(dest'reach, self.input.*.link'reach),
+    {}
+    fn untouched(*self, dest: *u32)
+    where
+        requires separated(dest, self.input.*.link'reach),
+    {
+        self.call(dest);
+    }
+    fn forward(*self, dest: *u32)
+    where
+        requires separated(dest, self.input.*.link'reach),
+    {
+        self.site.* = 4u32;
+        self.call(dest);
+    }
+    fn wrapped(*self, dest: *u32)
+    where
+        requires separated(dest, self.input.*.link'reach),
+    {
+        self.site.* = 4u32;
+        self.opt(dest);
+    }
+}
+
+pub fn main() {
+    var a = 1u32;
+    var b = 2u32;
+    var ctx = Ctx { input: Input { link: a.ref }, site: 0u32 }
+    ctx.untouched(b.ref);
+    ctx.forward(b.ref);
+    ctx.wrapped(b.ref);
+}
+"#;
+    assert_check_ok("optional_link", source);
+    assert_rejects_semantic(
+        "optional_link_rebound",
+        &source.replace("self.site.* = 4u32;", "self.input.link.* = dest;"),
+        &["E7307"],
+    );
+}
+
+#[test]
 fn separation_checks_loaded_reach_instead_of_the_input_slot() {
     assert_check_ok(
         "loaded_reach_values",
