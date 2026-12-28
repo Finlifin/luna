@@ -448,8 +448,7 @@ test emit_real_linux_x86_64_exit_group_42_and_prove_path2_equals_path3 {
     let start_relocs = [
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PLT32,
-            _pad0: 0u8,
+            kind: R_X86_64_PLT32.as(u16),
             offset: 1u32,
             target: DiskHandle.imported_at(0u32).unwrap(),
             addend: -4i32,
@@ -1303,8 +1302,7 @@ test multi_segment_rodata_data_bss_got_and_scale_path2_eq_path3 {
             [
                 CompactReloc {
                     section_idx: 0u32,
-                    kind: R_X86_64_PLT32,
-                    _pad0: 0u8,
+                    kind: R_X86_64_PLT32.as(u16),
                     offset: 1u32,
                     target: DiskHandle.imported_at(0u32).unwrap(),
                     addend: -4i32,
@@ -1360,24 +1358,21 @@ test multi_segment_rodata_data_bss_got_and_scale_path2_eq_path3 {
     let main_relocs_arr = [
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PC32,
-            _pad0: 0u8,
+            kind: R_X86_64_PC32.as(u16),
             offset: 3u32,
             target: DiskHandle.local_at(1u32).unwrap(),
             addend: -4i32,
         },
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_GOTPCREL,
-            _pad0: 0u8,
+            kind: R_X86_64_GOTPCREL.as(u16),
             offset: 10u32,
             target: DiskHandle.imported_at(0u32).unwrap(),
             addend: -4i32,
         },
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PC32,
-            _pad0: 0u8,
+            kind: R_X86_64_PC32.as(u16),
             offset: 17u32,
             target: DiskHandle.imported_at(1u32).unwrap(),
             addend: -4i32,
@@ -1496,8 +1491,7 @@ test multi_segment_rodata_data_bss_got_and_scale_path2_eq_path3 {
         .push(
             CompactReloc {
                 section_idx: 0u32,
-                kind: R_X86_64_64,
-                _pad0: 0u8,
+                kind: R_X86_64_64.as(u16),
                 offset: 0u32,
                 target: DiskHandle.imported_at(0u32).unwrap(),
                 addend: 0i32,
@@ -1802,8 +1796,7 @@ test live_linux_x86_64_zero_libc_exec_stdout_and_exit_42 {
             [
                 CompactReloc {
                     section_idx: 0u32,
-                    kind: R_X86_64_PLT32,
-                    _pad0: 0u8,
+                    kind: R_X86_64_PLT32.as(u16),
                     offset: 21u32,
                     target: DiskHandle.imported_at(0u32).unwrap(),
                     addend: -4i32,
@@ -1880,8 +1873,7 @@ test live_linux_x86_64_zero_libc_exec_stdout_and_exit_42 {
         .push(
             CompactReloc {
                 section_idx: 0u32,
-                kind: R_X86_64_PC32,
-                _pad0: 0u8,
+                kind: R_X86_64_PC32.as(u16),
                 offset: 12u32,
                 target: DiskHandle.local_at(1u32).unwrap(),
                 addend: -4i32,
@@ -1891,8 +1883,7 @@ test live_linux_x86_64_zero_libc_exec_stdout_and_exit_42 {
         .push(
             CompactReloc {
                 section_idx: 0u32,
-                kind: R_X86_64_PLT32,
-                _pad0: 0u8,
+                kind: R_X86_64_PLT32.as(u16),
                 offset: 22u32,
                 target: DiskHandle.imported_at(0u32).unwrap(),
                 addend: -4i32,
@@ -2106,8 +2097,7 @@ test wave3_parallel_products_file_streaming_ipra_nop_and_flpatch {
         .push(
             CompactReloc {
                 section_idx: 0u32,
-                kind: R_X86_64_PLT32,
-                _pad0: 0u8,
+                kind: R_X86_64_PLT32.as(u16),
                 offset: 6u32,
                 target: DiskHandle.imported_at(0u32).unwrap(),
                 addend: -4i32,
@@ -2429,8 +2419,7 @@ test wave3_parallel_products_file_streaming_ipra_nop_and_flpatch {
     let bad_relocs = [
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PC32,
-            _pad0: 0u8,
+            kind: R_X86_64_PC32.as(u16),
             offset: 9999u32,
             target: DiskHandle.imported_at(0u32).unwrap(),
             addend: -4i32,
@@ -2527,8 +2516,7 @@ test wave4_fast_debug_link_bit_identity_and_warm_hotpatch_perf {
         .push(
             CompactReloc {
                 section_idx: 0u32,
-                kind: R_X86_64_PLT32,
-                _pad0: 0u8,
+                kind: R_X86_64_PLT32.as(u16),
                 offset: 6u32,
                 target: DiskHandle.imported_at(0u32).unwrap(),
                 addend: -4i32,
@@ -2838,16 +2826,14 @@ test wave6_flpack_sharded_o1_vma_streaming_bit_identity_and_std_vma_bounds {
     let start_relocs = [
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PLT32,
-            _pad0: 0u8,
+            kind: R_X86_64_PLT32.as(u16),
             offset: 1u32,
             target: .imported { index: 0u32'bitvec[0..31] },
             addend: -4i32,
         },
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PLT32,
-            _pad0: 0u8,
+            kind: R_X86_64_PLT32.as(u16),
             offset: 6u32,
             target: .imported { index: 1u32'bitvec[0..31] },
             addend: -4i32,
@@ -3175,8 +3161,7 @@ test wave8_live_rw_data_bss_mutation_and_streaming_bit_identity {
         .push(
             CompactReloc {
                 section_idx: 0u32,
-                kind: R_X86_64_64,
-                _pad0: 0u8,
+                kind: R_X86_64_64.as(u16),
                 offset: 0u32,
                 target: DiskHandle.imported_at(0u32).unwrap(),
                 addend: 0i32,
@@ -3384,8 +3369,7 @@ test wave8_live_rw_data_bss_mutation_and_streaming_bit_identity {
             .push(
                 CompactReloc {
                     section_idx: 0u32,
-                    kind: R_X86_64_PC32,
-                    _pad0: 0u8,
+                    kind: R_X86_64_PC32.as(u16),
                     offset: reloc_offs[i].*,
                     target: DiskHandle.imported_at(i.as(u32)).unwrap(),
                     addend: -4i32,
@@ -3568,8 +3552,7 @@ test on_demand_dynamic_elf64_extern_c_libc_live_execution_and_4way_identity {
         .push(
             CompactReloc {
                 section_idx: 0u32,
-                kind: R_X86_64_PLT32,
-                _pad0: 0u8,
+                kind: R_X86_64_PLT32.as(u16),
                 offset: 6u32,
                 target: DiskHandle.imported_at(0u32).unwrap(),
                 addend: -4i32,
@@ -3867,8 +3850,7 @@ fn direct_product(
 fn direct_reloc(offset: u32, target: u32, .kind: u8 = R_X86_64_PLT32) -> CompactReloc {
     CompactReloc {
         section_idx: 0u32,
-        kind: kind,
-        _pad0: 0u8,
+        kind: kind.as(u16),
         offset: offset,
         target: DiskHandle.imported_at(target).unwrap(),
         addend: -4i32,
@@ -4281,8 +4263,7 @@ test flprod_v4_roundtrip_exceeds_u16_export_and_callee_limits {
         .push(
             CompactReloc {
                 section_idx: high_sec_idx,
-                kind: R_X86_64_PLT32,
-                _pad0: 0u8,
+                kind: R_X86_64_PLT32.as(u16),
                 offset: 0u32,
                 target: DiskHandle.local_at(0u32).unwrap(),
                 addend: -4i32,

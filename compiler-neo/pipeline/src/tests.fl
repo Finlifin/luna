@@ -142,6 +142,15 @@ test flprod_canonical_wire_pods_match_exact_spec_byte_sizes {
     std.panic.assert_eq(Type.size_of(BbEdgeSummary), 16usize);
     std.panic.assert_eq(Type.size_of(IpraFnSummary), 24usize);
     std.panic.assert_eq(Type.size_of(CompactReloc), 20usize);
+    let r16 = CompactReloc {
+        section_idx: 0u32,
+        kind: 0x8002u16,
+        offset: 12u32,
+        target: DiskHandle.local_at(0u32).unwrap(),
+        addend: -4i32,
+    };
+    std.panic.assert_eq(r16.kind, 0x8002u16);
+    std.panic.assert_eq(r16._pad1, 0u16);
     std.panic.assert_eq(Type.size_of(PatchPointEntry), 16usize);
     std.panic.assert_eq(FLPROD_FORMAT_VERSION, 4u32);
     std.panic.assert_eq(FLPROD_MAX_PAGE_ALIGN, 65536u64);

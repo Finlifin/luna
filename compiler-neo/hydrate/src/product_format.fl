@@ -489,7 +489,7 @@ fn classified_relocation(
     var r = rows[i].*;
     r._pad1 = 0u16;
     let s = r.section_idx.as(usize);
-    return r while s >= sections.len() or r._pad0 != 0u8 or r.addend != -4i32;
+    return r while s >= sections.len() or r.kind >= 256u16 or r.addend != -4i32;
     let sec = sections.get_ref(s).unwrap();
     return r while builtin.math.bit_and(sec.toc.icf_flags.*, SECTION_FLAG_EXECUTABLE) == 0u8;
     let off = r.offset.as(usize);
@@ -499,7 +499,7 @@ fn classified_relocation(
     if i > 0usize {
         let prev = rows[i - 1usize].*;
         if prev.section_idx == r.section_idx {
-            prev_end = prev.offset.as(usize) + if prev.kind == elf64_emit.R_X86_64_64 {
+            prev_end = prev.offset.as(usize) + if prev.kind == elf64_emit.R_X86_64_64.as(u16) {
                 8usize
             } else {
                 4usize
@@ -766,8 +766,7 @@ where
         for i in 0usize..relocs.len() {
             let r = classified_relocation(sections.as_slice(), relocs.as_slice(), i);
             push_u32_le(r0_body.ref, r.section_idx)!;
-            push_u8(r0_body.ref, r.kind)!;
-            push_u8(r0_body.ref, r._pad0)!;
+            push_u16_le(r0_body.ref, r.kind)!;
             push_u16_le(r0_body.ref, r._pad1)!;
             push_u32_le(r0_body.ref, r.offset)!;
             push_u32_le(r0_body.ref, r.target.to_u32())!;
@@ -1089,8 +1088,7 @@ where
             .try_push(
                 CompactReloc {
                     section_idx: read_u32_le(buf, rpos)!,
-                    kind: read_u8(buf, rpos + 4usize)!,
-                    _pad0: read_u8(buf, rpos + 5usize)!,
+                    kind: read_u16_le(buf, rpos + 4usize)!,
                     _pad1: read_u16_le(buf, rpos + 6usize)!,
                     offset: read_u32_le(buf, rpos + 8usize)!,
                     target: DiskHandle.from_u32(read_u32_le(buf, rpos + 12usize)!),

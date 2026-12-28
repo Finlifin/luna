@@ -262,14 +262,11 @@ impl ElfArchBackend {
 }
 
 {-
-    Lossless 16-bit relocation code codec over `CompactReloc.(kind, _pad0)`:
-    - x86-64 relocations (`0..42`) keep `_pad0 == 0` (100% backwards-compatible).
-    - AArch64 relocations (`0`, `257..312`, `1025..1027`) encode low byte in `kind`
-      and high byte in `_pad0`, surviving `.flprod` Region 1 serialization intact.
+    Lossless 16-bit relocation code accessor over `CompactReloc.kind: u16`:
+    - x86-64 relocations (`0..42`), AArch64 relocations (`0`, `257..312`, `1025..1027`),
+      and Mach-O tagged relocations (`0x8000 | rtype`) fit natively in `CompactReloc.kind`.
 -}
-pub pure fn compact_reloc_kind(rel: CompactReloc) -> u32 {
-    builtin.math.bit_or(rel.kind.as(u32), builtin.math.wrapping_shl(rel._pad0.as(u32), 8u32))
-}
+pub pure fn compact_reloc_kind(rel: CompactReloc) -> u32 = rel.kind.as(u32);
 
 pub pure fn encode_compact_reloc_kind(kind: u32) -> Tuple<u8, u8> {
     (
@@ -285,11 +282,9 @@ pub pure fn make_compact_reloc(
     target: DiskHandle,
     addend: i32,
 ) -> CompactReloc {
-    let (lo, hi) = encode_compact_reloc_kind(kind);
     CompactReloc {
         section_idx: section_idx,
-        kind: lo,
-        _pad0: hi,
+        kind: kind.as(u16),
         offset: offset,
         target: target,
         addend: addend,

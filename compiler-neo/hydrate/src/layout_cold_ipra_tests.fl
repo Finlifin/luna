@@ -193,16 +193,14 @@ test split_text_cold_section_links_with_pc32_relocs_and_path2_equals_path3 {
     let relocs = [
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PC32,
-            _pad0: 0u8,
+            kind: R_X86_64_PC32.as(u16),
             offset: 2u32,
             target: DiskHandle.local_at(1u32).unwrap(),
             addend: -4i32,
         },
         CompactReloc {
             section_idx: 1u32,
-            kind: R_X86_64_PC32,
-            _pad0: 0u8,
+            kind: R_X86_64_PC32.as(u16),
             offset: 5u32,
             target: DiskHandle.local_at(0u32).unwrap(),
             addend: 6i32 - 4i32,
@@ -584,8 +582,7 @@ test ipra_end_to_end_elides_caller_save_restore_pair_and_guards_rt_primitives {
     let caller_relocs = [
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PLT32,
-            _pad0: 0u8,
+            kind: R_X86_64_PLT32.as(u16),
             offset: 10u32,
             target: DiskHandle.imported_at(0u32).unwrap(),
             addend: -4i32,
@@ -641,8 +638,7 @@ test ipra_end_to_end_elides_caller_save_restore_pair_and_guards_rt_primitives {
     let mid_relocs = [
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PLT32,
-            _pad0: 0u8,
+            kind: R_X86_64_PLT32.as(u16),
             offset: 1u32,
             target: DiskHandle.imported_at(0u32).unwrap(),
             addend: -4i32,
@@ -913,32 +909,28 @@ test native_icf_folds_multi_section_hot_cold_pairs_and_shared_cold_stubs_with_ip
     let start_relocs = [
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PLT32,
-            _pad0: 0u8,
+            kind: R_X86_64_PLT32.as(u16),
             offset: 1u32,
             target: DiskHandle.imported_at(0u32).unwrap(),
             addend: -4i32,
         },
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PLT32,
-            _pad0: 0u8,
+            kind: R_X86_64_PLT32.as(u16),
             offset: 6u32,
             target: DiskHandle.imported_at(1u32).unwrap(),
             addend: -4i32,
         },
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PLT32,
-            _pad0: 0u8,
+            kind: R_X86_64_PLT32.as(u16),
             offset: 11u32,
             target: DiskHandle.imported_at(2u32).unwrap(),
             addend: -4i32,
         },
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PLT32,
-            _pad0: 0u8,
+            kind: R_X86_64_PLT32.as(u16),
             offset: 16u32,
             target: DiskHandle.imported_at(3u32).unwrap(),
             addend: -4i32,
@@ -968,16 +960,14 @@ test native_icf_folds_multi_section_hot_cold_pairs_and_shared_cold_stubs_with_ip
     let rejoin_relocs = [
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PC32,
-            _pad0: 0u8,
+            kind: R_X86_64_PC32.as(u16),
             offset: 2u32,
             target: DiskHandle.local_at(1u32).unwrap(),
             addend: -4i32,
         },
         CompactReloc {
             section_idx: 1u32,
-            kind: R_X86_64_PC32,
-            _pad0: 0u8,
+            kind: R_X86_64_PC32.as(u16),
             offset: 3u32,
             target: DiskHandle.local_at(0u32).unwrap(),
             addend: 2i32,
@@ -1016,8 +1006,7 @@ test native_icf_folds_multi_section_hot_cold_pairs_and_shared_cold_stubs_with_ip
     let trap_relocs = [
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PC32,
-            _pad0: 0u8,
+            kind: R_X86_64_PC32.as(u16),
             offset: 7u32,
             target: DiskHandle.local_at(1u32).unwrap(),
             addend: -4i32,
@@ -1078,16 +1067,14 @@ test native_icf_folds_multi_section_hot_cold_pairs_and_shared_cold_stubs_with_ip
     let back_relocs = [
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PC32,
-            _pad0: 0u8,
+            kind: R_X86_64_PC32.as(u16),
             offset: 7u32,
             target: DiskHandle.local_at(1u32).unwrap(),
             addend: -4i32,
         },
         CompactReloc {
             section_idx: 1u32,
-            kind: R_X86_64_PC32,
-            _pad0: 0u8,
+            kind: R_X86_64_PC32.as(u16),
             offset: 3u32,
             target: DiskHandle.local_at(0u32).unwrap(),
             addend: 7i32,
@@ -1174,16 +1161,14 @@ test native_icf_folds_multi_section_hot_cold_pairs_and_shared_cold_stubs_with_ip
     let h_ipra_relocs = [
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PLT32,
-            _pad0: 0u8,
+            kind: R_X86_64_PLT32.as(u16),
             offset: 5u32,
             target: DiskHandle.imported_at(0u32).unwrap(),
             addend: -4i32,
         },
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PC32,
-            _pad0: 0u8,
+            kind: R_X86_64_PC32.as(u16),
             offset: 15u32,
             target: DiskHandle.local_at(1u32).unwrap(),
             addend: -4i32,

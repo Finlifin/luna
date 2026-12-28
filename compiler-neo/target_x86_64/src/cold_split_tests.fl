@@ -352,7 +352,7 @@ test cold_block_splitting_emits_text_cold_section_and_pc32_relocs {
         for ri in 0usize..relocs.len() {
             let rel = relocs.get(ri).unwrap();
             if rel.section_idx == 0u32 and rel.target == DiskHandle.local_at(1u32).unwrap() {
-                std.panic.assert_eq(rel.kind, 2u8); -- R_X86_64_PC32
+                std.panic.assert_eq(rel.kind, 2u16); -- R_X86_64_PC32
                 std.panic.assert_eq(rel.addend, r_cold.rel_offset.as(i32) - 4i32);
                 let off = rel.offset.as(usize);
                 std.panic.assert_eq(hot_bytes[off - 2usize].*, 0x0Fu8);
@@ -360,7 +360,7 @@ test cold_block_splitting_emits_text_cold_section_and_pc32_relocs {
                 saw_hot_to_cold = true;
             }
             if rel.section_idx == 1u32 and rel.target == DiskHandle.local_at(0u32).unwrap() {
-                std.panic.assert_eq(rel.kind, 2u8); -- R_X86_64_PC32
+                std.panic.assert_eq(rel.kind, 2u16); -- R_X86_64_PC32
                 std.panic.assert_eq(rel.addend, r_hot.rel_offset.as(i32) - 4i32);
                 let off = rel.offset.as(usize);
                 std.panic.assert_eq(cold_bytes[off - 1usize].*, 0xE9u8); -- jmp rel32

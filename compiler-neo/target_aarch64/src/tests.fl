@@ -1041,9 +1041,7 @@ test safe_icf_canonical_digest_masks_reloc_holes {
     let relocs = [
         CompactReloc {
             section_idx: 0u32,
-            kind: RelocKind.call26.raw_lo_u8(),
-            _pad0: RelocKind.call26.raw_hi_u8(),
-            _pad1: RelocKind.call26.raw_u16(),
+            kind: RelocKind.call26.raw_u16(),
             offset: 4u32,
             target: DiskHandle.imported_at(0u32).unwrap(),
             addend: 0i32,

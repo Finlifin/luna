@@ -123,8 +123,7 @@ pub fn compute_canonical_section_digest(code: Slice<u8>, relocs: Slice<CompactRe
         let clen = code.len();
         for ri in 0usize..relocs.len() {
             let r = relocs[ri].*;
-            let raw_kind = builtin.math.bit_or(r.kind.as(u16), r._pad0.as(u16).wrapping_shl(8u32));
-            let hole_len = if raw_kind == RelocKind.abs64.raw_u16() { 8usize } else { 4usize }
+            let hole_len = if r.kind == RelocKind.abs64.raw_u16() { 8usize } else { 4usize }
             let r_start = r.offset.as(usize).min(clen);
             let r_end = r.offset.as(usize).saturating_add(hole_len).min(clen);
             if r_start > cursor {
@@ -144,8 +143,7 @@ pub fn compute_canonical_section_digest(code: Slice<u8>, relocs: Slice<CompactRe
             var masked = false;
             for ri in 0usize..relocs.len() {
                 let r = relocs[ri].*;
-                let raw_kind = builtin.math.bit_or(r.kind.as(u16), r._pad0.as(u16).wrapping_shl(8u32));
-                let hole_len = if raw_kind == RelocKind.abs64.raw_u16() { 8usize } else { 4usize }
+                let hole_len = if r.kind == RelocKind.abs64.raw_u16() { 8usize } else { 4usize }
                 let r_start = r.offset.as(usize);
                 if byte_idx >= r_start and byte_idx < r_start + hole_len {
                     masked = true;
@@ -159,7 +157,7 @@ pub fn compute_canonical_section_digest(code: Slice<u8>, relocs: Slice<CompactRe
 
     for i in 0usize..relocs.len() {
         let r = relocs[i].*;
-        h.write_u32(builtin.math.bit_or(r.kind.as(u32), r._pad0.as(u32).wrapping_shl(8u32)));
+        h.write_u32(r.kind.as(u32));
         h.write_u32(r.offset);
         h.write_u32(r.target.to_u32());
         h.write_u32(r.addend'bitvec.as(u32));
@@ -600,9 +598,7 @@ where
             .try_push(
                 CompactReloc {
                     section_idx: 0u32,
-                    kind: r.kind.raw_lo_u8(),
-                    _pad0: r.kind.raw_hi_u8(),
-                    _pad1: r.kind.raw_u16(),
+                    kind: r.kind.raw_u16(),
                     offset: r.offset,
                     target: target_h,
                     addend: r.addend,

@@ -31,8 +31,8 @@ use symtab.{RANK_STRONG, RANK_UNDEF}
 
 -- Direct intra-product branch/call relocations (E8 call, E9 jmp, 0F 8x jcc)
 -- transfer control without exposing the target section's address.
-fn is_direct_local_branch(bytes: Slice<u8>, prev_end: usize, off: usize, kind: u8) -> bool {
-    if kind == R_X86_64_PC32 {
+fn is_direct_local_branch(bytes: Slice<u8>, prev_end: usize, off: usize, kind: u16) -> bool {
+    if kind == R_X86_64_PC32.as(u16) {
         if off >= 1usize and off - 1usize >= prev_end {
             let op1 = bytes[off - 1usize].*;
             return true while op1 == 0xE9u8 or op1 == 0xE8u8;
@@ -44,7 +44,7 @@ fn is_direct_local_branch(bytes: Slice<u8>, prev_end: usize, off: usize, kind: u
         }
         return false;
     }
-    kind == R_X86_64_PLT32
+    kind == R_X86_64_PLT32.as(u16)
         and off >= 1usize
         and off - 1usize >= prev_end
         and (bytes[off - 1usize].* == 0xE8u8 or bytes[off - 1usize].* == 0xE9u8)
@@ -298,11 +298,11 @@ where
                     let off = rel.offset.as(usize);
                     return while rel.section_idx != s.as(u32)
                         or off < prev_end
-                        or (rel.kind != R_X86_64_PLT32
-                            and rel.kind != R_X86_64_PC32
-                            and rel.kind != R_X86_64_64);
+                        or (rel.kind != R_X86_64_PLT32.as(u16)
+                            and rel.kind != R_X86_64_PC32.as(u16)
+                            and rel.kind != R_X86_64_64.as(u16));
                     let after_previous = off > prev_end;
-                    let hole_end = off + if rel.kind == R_X86_64_64 { 8usize } else { 4usize }
+                    let hole_end = off + if rel.kind == R_X86_64_64.as(u16) { 8usize } else { 4usize }
                     return while hole_end > bytes.len();
 
                     rel.target match {
@@ -325,7 +325,7 @@ where
                             -- referenced section even if its input flags omit that.
                             let direct =
                                 text
-                                    and rel.kind == R_X86_64_PLT32
+                                    and rel.kind == R_X86_64_PLT32.as(u16)
                                     and rel.addend == -4i32
                                     and after_previous
                                     and (bytes[off - 1usize].* == 0xE8u8

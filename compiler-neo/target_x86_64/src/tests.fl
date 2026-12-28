@@ -1725,7 +1725,7 @@ test phase1_max_opt_cmovcc_lea_sib_and_32b_loop_align_e2e {
     std.panic.assert(found_aligned_loop);
     if out.product.payload.ref is .native_sections { sections: _, relocs, debug_bytes: _ } do {
         std.panic.assert_eq(relocs.len(), 1usize);
-        std.panic.assert_eq(relocs.get(0usize).unwrap().kind, RelocKind.pc32.raw_u8());
+        std.panic.assert_eq(relocs.get(0usize).unwrap().kind, RelocKind.pc32.raw_u8().as(u16));
     } else {
         std.panic.panic("expected native_sections payload");
     }

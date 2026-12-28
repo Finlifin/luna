@@ -1274,7 +1274,7 @@ impl PatchTargets {
                     -- Require complete, non-overlapping operands.
                     return null while r.section_idx != 0u32
                         or r.addend != -4i32
-                        or (r.kind != 2u8 and r.kind != 4u8)
+                        or (r.kind != 2u16 and r.kind != 4u16)
                         or pos <= end
                         or pos + 4usize > text.bytes.len()
                         or text.bytes.get(pos - 1usize) != 0xe8u8;

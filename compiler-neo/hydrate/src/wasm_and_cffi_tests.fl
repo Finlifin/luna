@@ -815,16 +815,14 @@ test hydrate_external_shared_libs_and_multi_dt_needed_e2e {
     let relocs_two = [
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PLT32,
-            _pad0: 0u8,
+            kind: R_X86_64_PLT32.as(u16),
             offset: 1u32,
             target: DiskHandle.imported_at(0u32).unwrap(),
             addend: -4i32,
         },
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PLT32,
-            _pad0: 0u8,
+            kind: R_X86_64_PLT32.as(u16),
             offset: 6u32,
             target: DiskHandle.imported_at(1u32).unwrap(),
             addend: -4i32,
@@ -911,8 +909,7 @@ test hydrate_external_shared_libs_and_multi_dt_needed_e2e {
     let relocs_one = [
         CompactReloc {
             section_idx: 0u32,
-            kind: R_X86_64_PLT32,
-            _pad0: 0u8,
+            kind: R_X86_64_PLT32.as(u16),
             offset: 1u32,
             target: DiskHandle.imported_at(0u32).unwrap(),
             addend: -4i32,

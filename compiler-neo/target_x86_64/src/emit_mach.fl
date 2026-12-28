@@ -2148,8 +2148,7 @@ where
                 .try_push(
                     CompactReloc {
                         section_idx: sec_idx.as(u32),
-                        kind: RelocKind.pc32.raw_u8(),
-                        _pad0: 0u8,
+                        kind: RelocKind.pc32.raw_u8().as(u16),
                         offset: r.offset,
                         target: target,
                         addend: dst_off.as(i32) +% cf.extra_addend,
@@ -2165,8 +2164,7 @@ where
                 .try_push(
                     CompactReloc {
                         section_idx: sec_idx.as(u32),
-                        kind: r.kind.raw_u8(),
-                        _pad0: 0u8,
+                        kind: r.kind.raw_u8().as(u16),
                         offset: r.offset,
                         target: target,
                         addend: r.addend,
