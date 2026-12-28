@@ -700,6 +700,7 @@ where
             graph.try_update_region_row(rid, updated)!;
         }
     }
+    graph.try_compact_dead_nodes()!;
     removed
 }
 

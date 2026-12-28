@@ -10,6 +10,7 @@ use graph.{FlowGraph, FlowRegionRow}
 use ho_dosl.StatePartitionPlan;
 use ids.{FlowNodeId, FlowRegionId, StateChainId}
 use luna_base.{ExtraSlice, PurityTier}
+use luna_fcu.VerifyFlags;
 use luna_iir.RawIirOp;
 use ops.{FlowNodeFlags, FlowOpKind, RegionKind}
 use std.mem.{AllocErr, Allocator, DefaultAllocator}
@@ -136,6 +137,7 @@ fn select_state_chain(
     op: RawIirOp,
     plan: *StatePartitionPlan<.A = A, .allocator = alloc>,
     param_hint: ?u32,
+    .call_flags: ?VerifyFlags = null,
 ) -> ?StateChainId
 where
     A: Type,
@@ -181,12 +183,30 @@ where
             }
             plan.fallback_mem_chain()
         },
-        .call_direct or .call_indirect or .dyn_call or .intrinsic_op => { plan.io_chain.* },
+        .call_direct or .call_indirect or .dyn_call or .intrinsic_op => {
+            if call_flags is cf? do {
+                if
+                    not cf.conservative_fallback
+                        and not cf.has_non_direct_effect
+                        and cf.no_sync
+                        and cf.no_free
+                {
+                    return plan.fallback_mem_chain();
+                }
+            }
+            plan.io_chain.*
+        },
         _ => null,
     }
 }
 
-fn build_flags(op: RawIirOp, is_packet: bool, has_state: bool, is_cold: bool) -> FlowNodeFlags {
+fn build_flags(
+    op: RawIirOp,
+    is_packet: bool,
+    has_state: bool,
+    is_cold: bool,
+    .call_flags: ?VerifyFlags = null,
+) -> FlowNodeFlags {
     var base = if is_packet {
         if has_state { FlowNodeFlags.STATEFUL_PACKET } else { FlowNodeFlags.PURE_PACKET }
     } else {
@@ -211,6 +231,19 @@ fn build_flags(op: RawIirOp, is_packet: bool, has_state: bool, is_cold: bool) ->
         .effect_request or .effect_handle or .effect_resume => {
             base.purity_bits = 1u3;
             base.has_state_edge = true;
+        },
+        .call_direct or .call_indirect or .dyn_call or .intrinsic_op => {
+            if call_flags is cf? do {
+                if not cf.conservative_fallback {
+                    base.no_trap = cf.no_trap_or_unwind;
+                    base.terminates = cf.terminates;
+                    if cf.is_pure and cf.no_sync and cf.no_free and not cf.has_non_direct_effect {
+                        base.purity_bits = 4u3;
+                    } else if cf.no_sync and cf.no_free and not cf.has_non_direct_effect {
+                        base.purity_bits = 2u3;
+                    }
+                }
+            }
         },
         _ => {},
     }

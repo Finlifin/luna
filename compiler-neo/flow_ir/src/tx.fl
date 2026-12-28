@@ -53,7 +53,15 @@ impl FlowTx {
     {
         -- 显式解构履行 Linear 线性消费义务（E7409）
         let FlowTx { mark } = self;
-        graph.undo_log.truncate(mark.undo_len);
+        let _ = mark;
+        if graph.tx_depth.* > 0u32 {
+            graph.tx_depth.* -= 1u32;
+        }
+        -- 仅当最外层事务提交（tx_depth 归零）时才截断 undo_log；
+        -- 内层提交必须保留 undo 条目，确保外层回滚能够完整撤销已提交内层事务的原地修改。
+        if graph.tx_depth.* == 0u32 {
+            graph.undo_log.truncate(0usize);
+        }
         graph.epoch.* += 1u64;
     }
 
@@ -66,6 +74,9 @@ impl FlowTx {
     {
         -- 显式解构履行 Linear 线性消费义务（E7409）
         let FlowTx { mark } = self;
+        if graph.tx_depth.* > 0u32 {
+            graph.tx_depth.* -= 1u32;
+        }
 
         -- 1. 逆序回放原地修改记录（仅恢复 checkpoint 之前的旧槽位）
         while graph.undo_log.len() > mark.undo_len {
@@ -127,6 +138,156 @@ where
     }
 
     pub fn begin_tx(*self) -> FlowTx {
-        FlowTx { mark: self.checkpoint() }
+        let mark = self.checkpoint();
+        self.tx_depth.* += 1u32;
+        FlowTx { mark: mark }
     }
+}
+
+test nested_tx_commit_preserves_undo_for_outer_rollback {
+    var pool = luna_pool.SemanticPool.new();
+    let ty_i32 = luna_pool.TypeId.from_term(pool.ref, luna_pool.TermId.ty_i32).unwrap();
+    let decl = luna_base.DeclId.new(701u32).unwrap();
+    let pkey = luna_iir.PhysicalCodegenKey {
+        decl: decl,
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: luna_iir.EnvAbiKind.empty_env,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+    var g = FlowGraph.new(pkey, luna_base.SymId.empty);
+    let r0 =
+        g
+            .append_region(
+                graph.FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: luna_base.ExtraSlice.EMPTY,
+                    results: luna_base.ExtraSlice.EMPTY,
+                    state_in: luna_base.ExtraSlice.EMPTY,
+                    state_out: luna_base.ExtraSlice.EMPTY,
+                    nodes: luna_base.ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = r0;
+    let cold0 = graph.FlowNodeColdRow {
+        span: luna_base.ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let n0 =
+        g
+            .append_node(
+                graph.FlowNodeHotRow {
+                    op: .const_int,
+                    flags: ops.FlowNodeFlags.PURE_INLINE,
+                    region: r0,
+                    result_ty: ty_i32,
+                    data: 10u64,
+                },
+                cold0,
+                RuntimeEnvId.empty,
+            );
+    let n1 =
+        g
+            .append_node(
+                graph.FlowNodeHotRow {
+                    op: .const_int,
+                    flags: ops.FlowNodeFlags.PURE_INLINE,
+                    region: r0,
+                    result_ty: ty_i32,
+                    data: 20u64,
+                },
+                cold0,
+                RuntimeEnvId.empty,
+            );
+    std.panic.assert_eq(g.tx_depth(), 0u32);
+    std.panic.assert_eq(g.undo_log_len(), 0usize);
+
+    -- Outer transaction modifies n0; inner transaction modifies n0, n1, r0 and appends n2, then commits.
+    let outer = g.begin_tx();
+    std.panic.assert_eq(g.tx_depth(), 1u32);
+    var h0 = g.hot_row(n0).unwrap();
+    h0.data = 111u64;
+    let _ = g.try_update_hot_row(n0, h0) match {
+        _! => {},
+        error _ => std.panic.panic("outer hot update failed"),
+    }
+    var c0 = g.cold_row(n0).unwrap();
+    c0.proof_tag = 7u32;
+    let _ = g.try_update_cold_row(n0, c0) match {
+        _! => {},
+        error _ => std.panic.panic("outer cold update failed"),
+    }
+
+    let inner = g.begin_tx();
+    std.panic.assert_eq(g.tx_depth(), 2u32);
+    var h0_inner = g.hot_row(n0).unwrap();
+    h0_inner.data = 222u64;
+    let _ = g.try_update_hot_row(n0, h0_inner) match {
+        _! => {},
+        error _ => std.panic.panic("inner hot update n0 failed"),
+    }
+    var h1_inner = g.hot_row(n1).unwrap();
+    h1_inner.data = 333u64;
+    let _ = g.try_update_hot_row(n1, h1_inner) match {
+        _! => {},
+        error _ => std.panic.panic("inner hot update n1 failed"),
+    }
+    var r0_inner = g.region_row(r0).unwrap();
+    r0_inner.purity_bound = .p1;
+    let _ = g.try_update_region_row(r0, r0_inner) match {
+        _! => {},
+        error _ => std.panic.panic("inner region update failed"),
+    }
+    let _n2 =
+        g
+            .append_node(
+                graph.FlowNodeHotRow {
+                    op: .const_int,
+                    flags: ops.FlowNodeFlags.PURE_INLINE,
+                    region: r0,
+                    result_ty: ty_i32,
+                    data: 999u64,
+                },
+                cold0,
+                RuntimeEnvId.empty,
+            );
+    inner.commit(g.ref);
+
+    -- Inner commit decrements tx_depth to 1 but MUST retain undo entries for outer rollback.
+    std.panic.assert_eq(g.tx_depth(), 1u32);
+    std.panic.assert(g.undo_log_len() >= 5usize);
+    std.panic.assert_eq(g.node_count(), 3usize);
+    std.panic.assert_eq(g.raw_data_of(n0), 222u64);
+    std.panic.assert_eq(g.raw_data_of(n1), 333u64);
+
+    -- Outer rollback must completely undo BOTH outer and already-committed inner mutations.
+    outer.rollback(g.ref);
+    std.panic.assert_eq(g.tx_depth(), 0u32);
+    std.panic.assert_eq(g.undo_log_len(), 0usize);
+    std.panic.assert_eq(g.node_count(), 2usize);
+    std.panic.assert_eq(g.raw_data_of(n0), 10u64);
+    std.panic.assert_eq(g.raw_data_of(n1), 20u64);
+    std.panic.assert_eq(g.cold_row(n0).unwrap().proof_tag, 0u32);
+    std.panic.assert_eq(g.region_row(r0).unwrap().purity_bound, luna_base.PurityTier.p5);
+
+    -- Outermost commit clears undo_log once tx_depth returns to 0.
+    let tx_a = g.begin_tx();
+    let tx_b = g.begin_tx();
+    var h1_b = g.hot_row(n1).unwrap();
+    h1_b.data = 666u64;
+    let _ = g.try_update_hot_row(n1, h1_b) match {
+        _! => {},
+        error _ => std.panic.panic("tx_b update failed"),
+    }
+    tx_b.commit(g.ref);
+    std.panic.assert_eq(g.tx_depth(), 1u32);
+    std.panic.assert(g.undo_log_len() > 0usize);
+    tx_a.commit(g.ref);
+    std.panic.assert_eq(g.tx_depth(), 0u32);
+    std.panic.assert_eq(g.undo_log_len(), 0usize);
+    std.panic.assert_eq(g.raw_data_of(n1), 666u64);
 }

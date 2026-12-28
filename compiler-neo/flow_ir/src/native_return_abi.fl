@@ -273,6 +273,9 @@ fn rewrite(
         }
     }
     if changed {
+        g.try_compact_dead_nodes()! {
+            _ => return error LoweringErr.InvalidLowering,
+        }
         verify_flow_graph(g)! {
             _ => return error LoweringErr.InvalidLowering,
         }

@@ -72,6 +72,7 @@ struct Lower {
     static_pos_cache: std.collections.HashMap<DeclId, ExtraSlice>,
     static_pos_words: Vec<u32>,
     flow: Slice<u32>,
+    callsite_behaviors: Slice<u32>,
     edges: ?*discovery.Discovered,
     emitted: Vec<?IirInstId>,
     frozen: Vec<?ExprId>,
@@ -125,6 +126,12 @@ impl Lower {
     ^attrs.compilation.inline_always
     fn push(*self, frame: Frame, op: RawIirOp, data: u64) -> IirInstId {
         let site = self.out.*.append(op, data, frame.ty, frame.env, frame.span);
+        if op matches .call_direct or .call_indirect or .dyn_call or .intrinsic_op {
+            let bits = self.callsite_behaviors.*.get(frame.source.index()).unwrap_or(0u32);
+            if bits != 0u32 {
+                self.out.*.set_callsite_behavior(site, bits);
+            }
+        }
         if op matches .fn_ref or .call_direct {
             if self.edges.* is table? do {
                 table.refs.push((frame.source, site));
@@ -545,6 +552,7 @@ fn materialize(
         emitted: Vec<?IirInstId>.with_capacity(expr_n),
         frozen: Vec<?ExprId>.new(),
         flow: summary.*.words(words, 4usize).ok_or(IirVerifyErr.InvalidControlTarget)!,
+        callsite_behaviors: summary.*.words(words, 6usize).ok_or(IirVerifyErr.InvalidControlTarget)!,
         cleanup_heads: Vec<?u32>.new(),
         cleanup_sites: Vec<CleanupSite>.new(),
         cleanup_next: Vec<?u32>.new(),

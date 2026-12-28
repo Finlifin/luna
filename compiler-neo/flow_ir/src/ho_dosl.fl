@@ -15,6 +15,7 @@ use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_base.{PurityTier, deliver_domain_alloc}
 use luna_fcu.{FnVerificationSummary, VerifyFlags}
 use luna_iir.{IirParam, IirUnit}
+use luna_pool.TermId;
 use ops.{FlowIntBinOp, FlowOpKind, SimdMemMode, StateChainKind, purity_from_u3, purity_rank}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
@@ -48,6 +49,17 @@ unsafe impl Send for ParamMemPartition {}
 
 unsafe impl Sync for ParamMemPartition {}
 
+pub struct ParamPair {
+    pub a: u32,
+    pub b: u32,
+}
+
+derive Clone, Copy, Eq, Debug for ParamPair;
+
+unsafe impl Send for ParamPair {}
+
+unsafe impl Sync for ParamPair {}
+
 pub struct StatePartitionPlan
 where
     .A: Type = DefaultAllocator,
@@ -56,6 +68,8 @@ where
 {
     pub fn_purity: PurityTier,
     pub is_conservative: bool,
+    pub fn_no_sync: bool,
+    pub fn_no_free: bool,
     pub io_chain: StateChainId,
     pub shared_mem_chain: ?StateChainId,
     pub volatile_chain: ?StateChainId,
@@ -63,6 +77,8 @@ where
     pub effect_chain: ?StateChainId,
     pub disjoint_count: u32,
     pub param_partitions: Vec<ParamMemPartition, .A = A, .allocator = allocator>,
+    pub separated_pairs: Vec<ParamPair, .A = A, .allocator = allocator>,
+    pub callsite_behaviors: Vec<u32, .A = A, .allocator = allocator>,
 }
 
 impl StatePartitionPlan<.A = A, .allocator = alloc>
@@ -81,9 +97,15 @@ where
         null
     }
 
-    -- 两个参数索引在静态期是否已被 HO-DOSL 证明为分离状态链（或至少其一为纯只读）
+    -- 两个参数索引在静态期是否已被 HO-DOSL 证明为分离状态链（含 summary footprint `.separated` 事实或纯只读）
     pub fn are_params_separated(*self, a: u32, b: u32) -> bool {
         return false while a == b;
+        if not self.is_conservative.* {
+            for i in 0usize..self.separated_pairs.len() {
+                let pair = self.separated_pairs[i].*;
+                return true while (pair.a == a and pair.b == b) or (pair.a == b and pair.b == a);
+            }
+        }
         let acc_a? = self.access_for_param(a) else { return false; }
         let acc_b? = self.access_for_param(b) else { return false; }
         (acc_a, acc_b) match {
@@ -93,9 +115,174 @@ where
         }
     }
 
+    pub fn is_separated(*self, a: u32, b: u32) -> bool = self.are_params_separated(a, b);
+
+    pub fn callsite_flags(*self, site_index: usize) -> ?VerifyFlags {
+        let bits = self.callsite_behaviors.get(site_index)?;
+        return null while bits == 0u32;
+        VerifyFlags.from_bits(bits)
+    }
+
+    pub fn callsite_is_no_sync(*self, site_index: usize) -> bool {
+        if self.callsite_flags(site_index) is f? do {
+            return f.no_sync and not f.conservative_fallback;
+        }
+        false
+    }
+
+    pub fn callsite_is_no_free(*self, site_index: usize) -> bool {
+        if self.callsite_flags(site_index) is f? do {
+            return f.no_free and not f.conservative_fallback;
+        }
+        false
+    }
+
+    pub fn callsite_is_readonly(*self, site_index: usize) -> bool {
+        if self.callsite_flags(site_index) is f? do {
+            return f.is_pure
+                and f.no_sync
+                and f.no_free
+                and not f.has_non_direct_effect
+                and not f.conservative_fallback;
+        }
+        false
+    }
+
     pub fn fallback_mem_chain(*self) -> StateChainId {
         self.shared_mem_chain.*.unwrap_or(self.io_chain.*)
     }
+}
+
+const SUMMARY_FACT_WIDTH: usize = 9usize;
+const SUMMARY_ACT_READ: u32 = 0u32;
+const SUMMARY_ACT_WRITE: u32 = 1u32;
+const SUMMARY_ACT_KILL: u32 = 2u32;
+const SUMMARY_ACT_MOVE: u32 = 3u32;
+const SUMMARY_ACT_CONNECT: u32 = 4u32;
+const SUMMARY_ACT_SYSTEM_EVENT: u32 = 5u32;
+const SUMMARY_ACT_SEPARATED: u32 = 7u32;
+const SUMMARY_ACT_SUB_VIEW: u32 = 14u32;
+const SUMMARY_ACT_DROP_OUTCOMES: u32 = 18u32;
+const SUMMARY_ACT_TRAIT_EFFECT: u32 = 19u32;
+
+const SUMMARY_ROOT_CONSTANT: u32 = 0u32;
+const SUMMARY_ROOT_STACK: u32 = 2u32;
+const SUMMARY_ROOT_PARAM: u32 = 6u32;
+const SUMMARY_ROOT_ENV_PARAM: u32 = 7u32;
+const SUMMARY_ROOT_TEMPORARY: u32 = 8u32;
+
+struct SummaryRootKey {
+    root: u32,
+    ordinal: u32,
+}
+
+derive Clone, Copy, Eq, Debug for SummaryRootKey;
+
+struct SummaryRootPair {
+    left: SummaryRootKey,
+    right: SummaryRootKey,
+}
+
+derive Clone, Copy, Eq, Debug for SummaryRootPair;
+
+struct SummaryPlaceRoot {
+    root: u32,
+    ordinal: u32,
+    is_whole: bool,
+}
+
+derive Clone, Copy, Eq, Debug for SummaryPlaceRoot;
+
+fn decode_summary_place_root(words: Slice<u32>, at: usize) -> ?SummaryPlaceRoot {
+    return null while at > words.len() or words.len() - at < 4usize;
+    let first = words[at].*;
+    let root = first'bitvec[0..8].as(u32);
+    return null while root > 10u32;
+    let carried = first'bitvec[8..9].as(u32) != 0u32;
+    let ordinal = words[at + 1usize].*;
+    let packed = words[at + 2usize].*;
+    let depth = packed'bitvec[0..7].as(u32);
+    let distinct_payload = packed'bitvec[7..8].as(u32) != 0u32;
+    let indirect = packed'bitvec[8..16].as(u32) + first'bitvec[9..16].as(u32).wrapping_shl(8u32);
+    SummaryPlaceRoot {
+        root: root,
+        ordinal: ordinal,
+        is_whole: depth == 0u32 and indirect == 0u32 and not carried and not distinct_payload,
+    }
+}
+
+pure fn is_preinterned_scalar_term(term: TermId) -> bool {
+    let raw = term.raw_u32();
+    raw == TermId.ty_bool.raw_u32()
+        or raw == TermId.ty_char.raw_u32()
+        or raw == TermId.ty_unit.raw_u32()
+        or raw == TermId.ty_void.raw_u32()
+        or raw == TermId.ty_noreturn.raw_u32()
+        or (raw >= TermId.ty_i8.raw_u32() and raw <= TermId.ty_f64.raw_u32())
+        or (raw >= TermId.ty_bv1.raw_u32() and raw <= TermId.ty_bv64.raw_u32())
+        or (raw >= TermId.ty_opt_usize.raw_u32() and raw <= TermId.ty_opt_u8.raw_u32())
+}
+
+fn summary_root_in(list: Slice<SummaryRootKey>, needle: SummaryRootKey) -> bool {
+    for i in 0usize..list.len() {
+        return true while list[i].* == needle;
+    }
+    false
+}
+
+fn try_summary_upper_closure(
+    sub_views: Slice<SummaryRootPair>,
+    start: SummaryRootKey,
+) -> !AllocErr Vec<SummaryRootKey, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var queue = Vec<SummaryRootKey, .A = A, .allocator = alloc>.new();
+    queue.try_push(start)!;
+    var at = 0usize;
+    while at < queue.len() {
+        let cur = queue.get(at).unwrap();
+        at += 1usize;
+        for i in 0usize..sub_views.len() {
+            let edge = sub_views[i].*;
+            continue while edge.left != cur;
+            if not summary_root_in(queue.as_slice(), edge.right) {
+                queue.try_push(edge.right)!;
+            }
+        }
+    }
+    queue
+}
+
+fn try_summary_roots_separated(
+    sep_edges: Slice<SummaryRootPair>,
+    sub_views: Slice<SummaryRootPair>,
+    a: SummaryRootKey,
+    b: SummaryRootKey,
+) -> !AllocErr bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return false while a == b or sep_edges.is_empty();
+    let upper_a = try_summary_upper_closure<.A = A, .alloc = alloc>(sub_views, a)!;
+    let upper_b = try_summary_upper_closure<.A = A, .alloc = alloc>(sub_views, b)!;
+    let sa = upper_a.as_slice();
+    let sb = upper_b.as_slice();
+    for i in 0usize..sep_edges.len() {
+        let edge = sep_edges[i].*;
+        return true while summary_root_in(sa, edge.left) and summary_root_in(sb, edge.right);
+        return true while summary_root_in(sb, edge.left) and summary_root_in(sa, edge.right);
+    }
+    false
+}
+
+fn summary_words_ro(s: FnVerificationSummary, extra: Slice<u32>, index: usize) -> &extra ?Slice<u32> {
+    let span? = s.range(index) else { return null; }
+    extra.slice(span.start_usize(), span.end_usize())
 }
 
 fn purity_from_summary(summary: ?FnVerificationSummary, unit: *IirUnit) -> PurityTier {
@@ -117,19 +304,284 @@ pub fn try_build_state_partition(
     unit: *IirUnit,
     summary: ?FnVerificationSummary,
     summary_extra: Slice<u32>,
+    .effect_members: Slice<u32> = Slice<u32>.empty(),
 ) -> !AllocErr StatePartitionPlan<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes graph.mutate_view_outcomes(alloc, graph.state_view()) and modify(unit) and read(summary_extra),
+    outcomes
+        graph.mutate_view_outcomes(alloc, graph.state_view())
+            and modify(unit)
+            and read(summary_extra, effect_members),
 {
     let fn_purity = purity_from_summary(summary, unit);
     let flags = if summary is s? do { s.flags } else { VerifyFlags.EMPTY }
     let is_conservative = flags.conservative_fallback;
+    let fn_no_sync = if summary.is_some() { flags.no_sync } else { unit.behavior.no_sync.* }
+    let fn_no_free = if summary.is_some() { flags.no_free } else { unit.behavior.no_free.* }
     let io_chain = StateChainId.root_io;
+    let param_count = unit.params.len();
 
-    var parts = Vec<ParamMemPartition, .A = A, .allocator = alloc>.try_with_capacity(unit.params.len())!;
+    var parts = Vec<ParamMemPartition, .A = A, .allocator = alloc>.try_with_capacity(param_count)!;
+    var sep_pairs = Vec<ParamPair, .A = A, .allocator = alloc>.new();
+    var cs_behaviors = Vec<u32, .A = A, .allocator = alloc>.new();
+
+    -- Decode `callsite_behaviors`: prefer IIR-remapped per-inst behaviors when present,
+    -- falling back to `summary.words(summary_extra, 6usize)` when called directly with a summary.
+    if not unit.callsite_behaviors.is_empty() {
+        cs_behaviors.try_extend_from_slice(unit.callsite_behaviors.as_slice())!;
+    } else if summary is s? do {
+        if summary_words_ro(s, summary_extra, 6usize) is cb_words? do {
+            if not cb_words.is_empty() {
+                cs_behaviors.try_extend_from_slice(cb_words)!;
+            }
+        }
+    }
+
+    -- Decode published `footprint` (`.separated`, `.sub_view`, non-arg hazards) and `param_contracts`
+    -- from `summary_extra` so HO-DOSL consumes real verification separation evidence.
+    var param_globally_separated = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(param_count)!;
+    var param_summary_readonly = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(param_count)!;
+    for _ in 0usize..param_count {
+        param_globally_separated.try_push(false)!;
+        param_summary_readonly.try_push(false)!;
+    }
+
+    if summary is s? do {
+        let allow_summary_sep =
+            not is_conservative
+                and not s.flags.has_dynamic_call
+                and not s.flags.has_non_direct_effect
+                and not unit.behavior.has_capturing_effect.*
+                and s.memory_effect != 4u8
+                and effect_members.len() % 2usize == 0usize;
+        if allow_summary_sep {
+            if summary_words_ro(s, summary_extra, 0usize) is fp_words? do {
+                if fp_words.len() % SUMMARY_FACT_WIDTH == 0usize {
+                    let fact_count = fp_words.len() / SUMMARY_FACT_WIDTH;
+                    var projected = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(fact_count)!;
+                    for _ in 0usize..fact_count {
+                        projected.try_push(false)!;
+                    }
+                    var members_ok = true;
+                    var mi = 0usize;
+                    while mi < effect_members.len() {
+                        let tag = effect_members[mi].*;
+                        if tag != luna_fcu.VIEW_APPLICATION {
+                            let idx = tag.as(usize);
+                            if idx >= fact_count {
+                                members_ok = false;
+                                break;
+                            }
+                            projected.set(idx, true);
+                        }
+                        mi += 2usize;
+                    }
+
+                    var sep_edges = Vec<SummaryRootPair, .A = A, .allocator = alloc>.new();
+                    var sub_views = Vec<SummaryRootPair, .A = A, .allocator = alloc>.new();
+                    var has_any_write = false;
+                    var has_non_arg_access = false;
+                    var has_non_arg_write_or_opaque = false;
+                    var fp_ok = members_ok;
+                    var param_written = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(param_count)!;
+                    var param_connected = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(param_count)!;
+                    for _ in 0usize..param_count {
+                        param_written.try_push(false)!;
+                        param_connected.try_push(false)!;
+                    }
+
+                    if fp_ok {
+                        for fi in 0usize..fact_count {
+                            let base = fi * SUMMARY_FACT_WIDTH;
+                            let action = fp_words[base].*;
+                            if
+                                action == SUMMARY_ACT_SYSTEM_EVENT
+                                    or action == SUMMARY_ACT_TRAIT_EFFECT
+                                    or action == SUMMARY_ACT_DROP_OUTCOMES
+                                    or action == luna_fcu.APPLIED_TRAIT_EFFECT
+                            {
+                                has_any_write = true;
+                                has_non_arg_access = true;
+                                has_non_arg_write_or_opaque = true;
+                                continue;
+                            }
+                            let place? = decode_summary_place_root(fp_words, base + 1usize) else {
+                                fp_ok = false;
+                                break;
+                            }
+                            let target? = decode_summary_place_root(fp_words, base + 5usize) else {
+                                fp_ok = false;
+                                break;
+                            }
+                            if action == SUMMARY_ACT_SEPARATED {
+                                continue while projected[fi].*;
+                                continue while not place.is_whole or not target.is_whole;
+                                continue while (place.root != SUMMARY_ROOT_PARAM
+                                    and place.root != SUMMARY_ROOT_ENV_PARAM)
+                                    or (target.root != SUMMARY_ROOT_PARAM
+                                        and target.root != SUMMARY_ROOT_ENV_PARAM);
+                                let lk = SummaryRootKey { root: place.root, ordinal: place.ordinal }
+                                let rk = SummaryRootKey { root: target.root, ordinal: target.ordinal }
+                                if lk != rk {
+                                    sep_edges.try_push(SummaryRootPair { left: lk, right: rk })!;
+                                }
+                                continue;
+                            }
+                            if action == SUMMARY_ACT_SUB_VIEW {
+                                continue while projected[fi].*;
+                                continue while not place.is_whole or not target.is_whole;
+                                continue while (place.root != SUMMARY_ROOT_PARAM
+                                    and place.root != SUMMARY_ROOT_ENV_PARAM)
+                                    or (target.root != SUMMARY_ROOT_PARAM
+                                        and target.root != SUMMARY_ROOT_ENV_PARAM);
+                                let lk = SummaryRootKey { root: place.root, ordinal: place.ordinal }
+                                let rk = SummaryRootKey { root: target.root, ordinal: target.ordinal }
+                                if lk != rk {
+                                    sub_views.try_push(SummaryRootPair { left: lk, right: rk })!;
+                                }
+                                continue;
+                            }
+                            if
+                                action == SUMMARY_ACT_READ
+                                    or action == SUMMARY_ACT_WRITE
+                                    or action == SUMMARY_ACT_KILL
+                                    or action == SUMMARY_ACT_MOVE
+                                    or action == SUMMARY_ACT_CONNECT
+                            {
+                                let is_write =
+                                    action == SUMMARY_ACT_WRITE
+                                        or action == SUMMARY_ACT_KILL
+                                        or action == SUMMARY_ACT_MOVE;
+                                if is_write {
+                                    has_any_write = true;
+                                    if place.root == SUMMARY_ROOT_PARAM and place.ordinal.as(usize) < param_count {
+                                        param_written.set(place.ordinal.as(usize), true);
+                                    }
+                                }
+                                if action == SUMMARY_ACT_CONNECT {
+                                    if place.root == SUMMARY_ROOT_PARAM and place.ordinal.as(usize) < param_count {
+                                        param_connected.set(place.ordinal.as(usize), true);
+                                    }
+                                    if target.root == SUMMARY_ROOT_PARAM and target.ordinal.as(usize) < param_count {
+                                        param_connected.set(target.ordinal.as(usize), true);
+                                    }
+                                }
+                                let arg_or_private =
+                                    place.root == SUMMARY_ROOT_PARAM
+                                        or place.root == SUMMARY_ROOT_ENV_PARAM
+                                        or place.root == SUMMARY_ROOT_STACK
+                                        or place.root == SUMMARY_ROOT_TEMPORARY
+                                        or place.root == SUMMARY_ROOT_CONSTANT;
+                                if not arg_or_private {
+                                    has_non_arg_access = true;
+                                    if is_write or action == SUMMARY_ACT_CONNECT {
+                                        has_non_arg_write_or_opaque = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    -- Also inspect `param_contracts` for independence and readonly status.
+                    let contracts_opt = summary_words_ro(s, summary_extra, 2usize);
+                    if contracts_opt is cw? do {
+                        for pi in 0usize..param_count {
+                            if cw.get(pi) is bits? do {
+                                let write_bit = bits'bitvec[1..2].as(u1) != 0u1;
+                                let conn_bit = bits'bitvec[3..4].as(u1) != 0u1;
+                                if conn_bit {
+                                    param_connected.set(pi, true);
+                                }
+                                if not write_bit and not conn_bit {
+                                    param_summary_readonly.set(pi, true);
+                                }
+                            }
+                        }
+                    }
+
+                    let non_arg_blocked =
+                        has_non_arg_write_or_opaque or (has_non_arg_access and has_any_write);
+                    if fp_ok and not sep_edges.is_empty() {
+                        -- Record all verified pairwise separated formal parameters for `is_separated(a, b)`.
+                        for a in 0usize..param_count {
+                            let ka = SummaryRootKey { root: SUMMARY_ROOT_PARAM, ordinal: a.as(u32) }
+                            for b in (a + 1usize)..param_count {
+                                let kb = SummaryRootKey { root: SUMMARY_ROOT_PARAM, ordinal: b.as(u32) }
+                                let is_pair_sep =
+                                    try_summary_roots_separated<.A = A, .alloc = alloc>(
+                                        sep_edges.as_slice(),
+                                        sub_views.as_slice(),
+                                        ka,
+                                        kb,
+                                    )!;
+                                if is_pair_sep {
+                                    sep_pairs.try_push(ParamPair { a: a.as(u32), b: b.as(u32) })!;
+                                }
+                            }
+                        }
+
+                        -- Promote a parameter to its own `mem_disjoint(k)` chain ONLY when it is
+                        -- independent and proven separated from EVERY other potentially aliasing
+                        -- parameter and EVERY runtime quote `env_param`, with no non-arg aliasing hazard.
+                        if not non_arg_blocked {
+                            for pi in 0usize..param_count {
+                                continue while param_connected[pi].*;
+                                continue while is_preinterned_scalar_term(unit.params[pi].ty.*.term());
+                                let pk = SummaryRootKey { root: SUMMARY_ROOT_PARAM, ordinal: pi.as(u32) }
+                                var has_other = false;
+                                var all_sep = true;
+                                for qi in 0usize..param_count {
+                                    continue while qi == pi;
+                                    continue while is_preinterned_scalar_term(unit.params[qi].ty.*.term());
+                                    has_other = true;
+                                    let qk = SummaryRootKey { root: SUMMARY_ROOT_PARAM, ordinal: qi.as(u32) }
+                                    let q_sep =
+                                        try_summary_roots_separated<.A = A, .alloc = alloc>(
+                                            sep_edges.as_slice(),
+                                            sub_views.as_slice(),
+                                            pk,
+                                            qk,
+                                        )!;
+                                    if not q_sep {
+                                        all_sep = false;
+                                        break;
+                                    }
+                                }
+                                if all_sep {
+                                    for ei in 0usize..unit.env_params.len() {
+                                        let ep = unit.env_params[ei].*;
+                                        continue while not ep.by_pointer and is_preinterned_scalar_term(ep.ty);
+                                        has_other = true;
+                                        let ek = SummaryRootKey {
+                                            root: SUMMARY_ROOT_ENV_PARAM,
+                                            ordinal: ep.hole_index.as(u32),
+                                        }
+                                        let e_sep =
+                                            try_summary_roots_separated<.A = A, .alloc = alloc>(
+                                                sep_edges.as_slice(),
+                                                sub_views.as_slice(),
+                                                pk,
+                                                ek,
+                                            )!;
+                                        if not e_sep {
+                                            all_sep = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if has_other and all_sep {
+                                    param_globally_separated.set(pi, true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     var next_disjoint: u32 = 0u32;
     var shared_mem: ?StateChainId = null;
 
@@ -140,15 +592,13 @@ where
         next_disjoint = 1u32;
     }
 
-    for i in 0usize..unit.params.len() {
+    for i in 0usize..param_count {
         let param = unit.params[i].*;
 
-        -- The verification summary records read, write and escape events.
-        -- A read does not exclude aliases, and a write is not readonly.
-        -- Only the IIR attributes carry independent parameter guarantees.
-        let is_separated = param.ptr_attrs.noalias and not is_conservative;
+        -- Combine IIR `noalias` attributes with decoded `summary_extra` footprint separation proofs.
+        let is_separated = (param.ptr_attrs.noalias or param_globally_separated[i].*) and not is_conservative;
         let fn_no_writes = unit.behavior.readonly_mem.* or unit.behavior.readnone_mem.*;
-        let is_readonly = param.ptr_attrs.readonly;
+        let is_readonly = param.ptr_attrs.readonly or param_summary_readonly[i].*;
 
         -- Soundness (default-deny): 仅当整函数只读/无内存写，或参数同时具备 readonly + separated/noalias 证明时
         -- 才允许升格为 pure_readonly（脱离可变状态链）；无分离证明的 readonly 参数可能与可变参数别名，保守归入 shared_mutable！
@@ -189,6 +639,8 @@ where
     StatePartitionPlan<.A = A, .allocator = alloc> {
         fn_purity: fn_purity,
         is_conservative: is_conservative,
+        fn_no_sync: fn_no_sync,
+        fn_no_free: fn_no_free,
         io_chain: io_chain,
         shared_mem_chain: shared_mem,
         volatile_chain: null,
@@ -196,6 +648,8 @@ where
         effect_chain: effect_chain,
         disjoint_count: next_disjoint,
         param_partitions: parts,
+        separated_pairs: sep_pairs,
+        callsite_behaviors: cs_behaviors,
     }
 }
 
@@ -204,14 +658,20 @@ pub fn build_state_partition(
     unit: *IirUnit,
     summary: ?FnVerificationSummary,
     summary_extra: Slice<u32>,
+    .effect_members: Slice<u32> = Slice<u32>.empty(),
 ) -> !DecideAllocErr(alloc) StatePartitionPlan<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes graph.mutate_view_outcomes(alloc, graph.state_view()) and modify(unit) and read(summary_extra),
+    outcomes
+        graph.mutate_view_outcomes(alloc, graph.state_view())
+            and modify(unit)
+            and read(summary_extra, effect_members),
 {
-    deliver_alloc<alloc>(try_build_state_partition(graph, unit, summary, summary_extra))
+    deliver_alloc<alloc>(
+        try_build_state_partition(graph, unit, summary, summary_extra, .effect_members = effect_members),
+    )
 }
 
 -- 懒惰分配 volatile_mmio 独占状态链（仅当函数体内实际触碰 volatile 指针时创建）
@@ -1136,4 +1596,160 @@ where
     outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_refine_ho_dosl_chains(graph))
+}
+
+fn push_ho_test_place(out: *Vec<u32>, root: u32, ordinal: u32) {
+    out.push(root);
+    out.push(ordinal);
+    out.push(0u32);
+    out.push(0u32);
+}
+
+fn push_ho_test_fact(out: *Vec<u32>, action: u32, p_root: u32, p_ord: u32, t_root: u32, t_ord: u32) {
+    out.push(action);
+    push_ho_test_place(out, p_root, p_ord);
+    push_ho_test_place(out, t_root, t_ord);
+}
+
+test ho_dosl_decodes_summary_extra_separated_facts_and_callsite_behaviors {
+    var pool = luna_pool.SemanticPool.new();
+    let ty_ptr = luna_pool.TypeId.from_term(pool.ref, TermId.ty_ptr_u8).unwrap();
+    let ty_i32 = luna_pool.TypeId.from_term(pool.ref, TermId.ty_i32).unwrap();
+    let decl = luna_base.DeclId.new(801u32).unwrap();
+    let mkey = luna_iir.MonoKey {
+        decl: decl,
+        type_args: luna_base.ExtraSlice.EMPTY,
+        env_shape: luna_iir.RuntimeEnvShapeId.empty,
+    }
+    let pkey = luna_iir.PhysicalCodegenKey {
+        decl: decl,
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: luna_iir.EnvAbiKind.empty_env,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+    let zero_attrs = luna_iir.PointerParamAttrs {
+        noalias: false,
+        readonly: false,
+        writeonly: false,
+        nocapture: false,
+        nonnull: false,
+        dereferenceable: false,
+        _pad: 0u2,
+    }
+
+    -- 1. Two mutable pointer params with `noalias: false` on IIR, proven separated via `summary_extra`.
+    var unit2 =
+        IirUnit
+            .new(
+                mkey,
+                pkey,
+                ty_i32,
+            );
+    unit2
+        .params
+        .push(
+            IirParam {
+                local: luna_body_ir.LocalIdx.from_index(0usize),
+                ty: ty_ptr,
+                env: luna_pool.RuntimeEnvId.empty,
+                ptr_attrs: zero_attrs,
+                by_move: false,
+            },
+        );
+    unit2
+        .params
+        .push(
+            IirParam {
+                local: luna_body_ir.LocalIdx.from_index(1usize),
+                ty: ty_ptr,
+                env: luna_pool.RuntimeEnvId.empty,
+                ptr_attrs: zero_attrs,
+                by_move: false,
+            },
+        );
+
+    var words_mut = Vec<u32>.new();
+    push_ho_test_fact(
+        words_mut.ref,
+        SUMMARY_ACT_SEPARATED,
+        SUMMARY_ROOT_PARAM,
+        0u32,
+        SUMMARY_ROOT_PARAM,
+        1u32,
+    );
+    let fp_len = words_mut.len().as(u32);
+    -- param_contracts: both read+write, independent (3u32)
+    words_mut.push(3u32);
+    words_mut.push(3u32);
+    let cb_start = words_mut.len().as(u32);
+    var cs_flags = VerifyFlags.EMPTY;
+    cs_flags.is_pure = true;
+    cs_flags.no_sync = true;
+    cs_flags.no_free = true;
+    cs_flags.no_trap_or_unwind = true;
+    cs_flags.terminates = true;
+    words_mut.push(cs_flags.bits());
+
+    var sum_mut = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    sum_mut.memory_effect = 2u8;
+    sum_mut.flags.no_sync = true;
+    sum_mut.flags.no_free = true;
+    sum_mut.footprint = luna_base.ExtraSlice.new(0u32, fp_len).unwrap();
+    sum_mut.param_contracts = luna_base.ExtraSlice.new(fp_len, 2u32).unwrap();
+    sum_mut.callsite_behaviors = luna_base.ExtraSlice.new(cb_start, 1u32).unwrap();
+
+    var g_mut = FlowGraph.new(pkey, luna_base.SymId.empty);
+    let plan_mut = build_state_partition(g_mut.ref, unit2.ref, sum_mut, words_mut.as_slice());
+    std.panic.assert(plan_mut.is_separated(0u32, 1u32));
+    std.panic.assert(plan_mut.are_params_separated(0u32, 1u32));
+    std.panic.assert(plan_mut.fn_no_sync);
+    std.panic.assert(plan_mut.fn_no_free);
+    std.panic.assert(plan_mut.callsite_is_no_sync(0usize));
+    std.panic.assert(plan_mut.callsite_is_no_free(0usize));
+    std.panic.assert(plan_mut.callsite_is_readonly(0usize));
+
+    -- Both params MUST receive distinct `mem_disjoint(k >= 1)` chains!
+    let acc0 = plan_mut.access_for_param(0u32).unwrap();
+    let acc1 = plan_mut.access_for_param(1u32).unwrap();
+    (acc0, acc1) match {
+        (.disjoint_chain(c0), .disjoint_chain(c1)) => {
+            std.panic.assert(c0.raw_u32() != c1.raw_u32());
+            let k0 = g_mut.state_chain_kind(c0).unwrap();
+            let k1 = g_mut.state_chain_kind(c1).unwrap();
+            std.panic.assert(state_kinds_strictly_disjoint(k0, k1));
+        },
+        _ => std.panic.panic("expected distinct disjoint_chain for proven-separated params"),
+    }
+
+    -- 2. Absent separation facts -> conservative shared_mutable fallback and `is_separated == false`.
+    var g_cons = FlowGraph.new(pkey, luna_base.SymId.empty);
+    var sum_empty = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    sum_empty.memory_effect = 2u8;
+    let plan_cons = build_state_partition(g_cons.ref, unit2.ref, sum_empty, Slice<u32>.empty());
+    std.panic.assert(not plan_cons.is_separated(0u32, 1u32));
+    std.panic.assert(plan_cons.access_for_param(0u32) matches .shared_mutable(_)?);
+    std.panic.assert(plan_cons.access_for_param(1u32) matches .shared_mutable(_)?);
+
+    -- 3. Partial separation on 3 pointer params (`separated(0, 1)` only):
+    --    `is_separated(0, 1)` is true, `is_separated(0, 2)` is false, and all 3 stay on shared_mutable
+    --    so downstream chain-based passes never assume 0 is disjoint from 2!
+    unit2
+        .params
+        .push(
+            IirParam {
+                local: luna_body_ir.LocalIdx.from_index(2usize),
+                ty: ty_ptr,
+                env: luna_pool.RuntimeEnvId.empty,
+                ptr_attrs: zero_attrs,
+                by_move: false,
+            },
+        );
+    var g_part = FlowGraph.new(pkey, luna_base.SymId.empty);
+    let plan_part = build_state_partition(g_part.ref, unit2.ref, sum_mut, words_mut.as_slice());
+    std.panic.assert(plan_part.is_separated(0u32, 1u32));
+    std.panic.assert(not plan_part.is_separated(0u32, 2u32));
+    std.panic.assert(not plan_part.is_separated(1u32, 2u32));
+    std.panic.assert(plan_part.access_for_param(0u32) matches .shared_mutable(_)?);
+    std.panic.assert(plan_part.access_for_param(1u32) matches .shared_mutable(_)?);
+    std.panic.assert(plan_part.access_for_param(2u32) matches .shared_mutable(_)?);
 }

@@ -1461,7 +1461,7 @@ impl:intrinsics FlowLowerer {
                 } else {
                     self.emit_scalar_cmp(rid, FlowCmpKind.ult, self.ty_bool.*, raw, a, span, inst)
                 }
-                let sel = self.emit_scalar_select(rid, ovf, max_c, raw, ty, span, inst)!;
+                let sel = self.emit_scalar_select(rid, ovf, max_c, raw, self.ty_u64.*, span, inst)!;
                 return self.emit_canonicalize_int(rid, sel, ty, span, inst);
             }
             let unf = self.emit_scalar_cmp(rid, FlowCmpKind.ult, self.ty_bool.*, a, b, span, inst);
@@ -1475,16 +1475,17 @@ impl:intrinsics FlowLowerer {
             0u64.wrapping_sub(1u64.wrapping_shl(w - 1u32))
         }
         let max_s = if w >= 64u32 { 0x7FFF_FFFF_FFFF_FFFFu64 } else { 1u64.wrapping_shl(w - 1u32) - 1u64 }
-        let min_c = self.emit_const_int(rid, self.ty_u64.*, min_s, span);
-        let max_c = self.emit_const_int(rid, self.ty_u64.*, max_s, span);
+        let work_ty = if w < 64u32 { self.ty_u64.* } else { ty }
+        let min_c = self.emit_const_int(rid, work_ty, min_s, span);
+        let max_c = self.emit_const_int(rid, work_ty, max_s, span);
         let bop = if is_add { FlowIntBinOp.int_add } else { FlowIntBinOp.int_sub }
-        let raw = self.emit_int_binop(rid, bop, .wrapping, self.ty_u64.*, a, b, span, inst);
+        let raw = self.emit_int_binop(rid, bop, .wrapping, work_ty, a, b, span, inst);
         if w < 64u32 {
             let gt_max = self.emit_scalar_cmp(rid, FlowCmpKind.sgt, self.ty_bool.*, raw, max_c, span, inst);
-            let clamped_hi = self.emit_scalar_select(rid, gt_max, max_c, raw, self.ty_u64.*, span, inst)!;
+            let clamped_hi = self.emit_scalar_select(rid, gt_max, max_c, raw, work_ty, span, inst)!;
             let lt_min =
                 self.emit_scalar_cmp(rid, FlowCmpKind.slt, self.ty_bool.*, clamped_hi, min_c, span, inst);
-            let clamped = self.emit_scalar_select(rid, lt_min, min_c, clamped_hi, ty, span, inst)!;
+            let clamped = self.emit_scalar_select(rid, lt_min, min_c, clamped_hi, work_ty, span, inst)!;
             return self.emit_canonicalize_int(rid, clamped, ty, span, inst);
         }
         let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);

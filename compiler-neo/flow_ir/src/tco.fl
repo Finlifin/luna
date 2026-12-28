@@ -2063,6 +2063,7 @@ where
         }
     }
 
+    graph.try_compact_dead_nodes()!;
     report
 }
 

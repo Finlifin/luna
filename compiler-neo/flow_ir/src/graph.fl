@@ -171,6 +171,7 @@ where
     undo_log: Vec<FlowUndoEntry, .A = A, .allocator = allocator>,
     arg_types: Vec<?TypeId, .A = A, .allocator = allocator>,
     next_val_slot: u32,
+    tx_depth: u32,
 }
 
 impl FlowGraph<.A = A, .allocator = alloc>
@@ -248,6 +249,7 @@ where
             undo_log: Vec<FlowUndoEntry, .A = A, .allocator = alloc>.new(),
             arg_types: Vec<?TypeId, .A = A, .allocator = alloc>.new(),
             next_val_slot: 0u32,
+            tx_depth: 0u32,
         }
     }
 
@@ -308,9 +310,18 @@ where
         self.state_chains.len()
     }
 
-    pub fn extra_len(*self) -> usize = self.extra.len();
+    pub fn extra_len(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.extra.len()
+    }
 
     pub fn env_column_len(*self) -> usize = self.envs.len();
+
+    pub fn tx_depth(*self) -> u32 = self.tx_depth.*;
+
+    pub fn undo_log_len(*self) -> usize = self.undo_log.len();
 
     pub fn has_sret(*self) -> bool = self.sret_param.*.is_some();
 
@@ -412,7 +423,10 @@ where
     -- Region arguments have no producing node. Preserve their actual
     -- types separately from node output types. A missing type remains
     -- unknown, in particular when the consumer returns a boolean.
-    pub fn value_type(*self, value: FlowValId) -> ?TypeId {
+    pub fn value_type(*self, value: FlowValId) -> ?TypeId
+    where
+        outcomes read(self, self.hot_view(), self.arg_types.storage_view()),
+    {
         if value.is_node_out() {
             return self.result_ty_of(FlowNodeId.from_index(value.slot_index())?);
         }
@@ -459,7 +473,10 @@ where
     -- Whether this arm can contribute an edge to its enclosing join.
     -- Only structured branches with two proven exits inherit the fact.
     -- Loops and regions with handlers keep their own control semantics.
-    pub fn arm_always_exits(*self, rid: FlowRegionId, .depth: u32 = 0u32) -> bool {
+    pub fn arm_always_exits(*self, rid: FlowRegionId, .depth: u32 = 0u32) -> bool
+    where
+        outcomes read(self, self.region_view(), self.hot_view(), self.extra_view()),
+    {
         return false while depth >= 32u32;
         let row? = self.region_row(rid) else { return false; }
         for i in row.nodes.start_usize()..row.nodes.end_usize() {
@@ -497,7 +514,12 @@ where
 
     pub fn region_of(*self, id: FlowNodeId) -> ?FlowRegionId = self.hot.col_get(.region, id.index());
 
-    pub fn result_ty_of(*self, id: FlowNodeId) -> ?TypeId = self.hot.col_get(.result_ty, id.index());
+    pub fn result_ty_of(*self, id: FlowNodeId) -> ?TypeId
+    where
+        outcomes read(self, self.hot_view()),
+    {
+        self.hot.col_get(.result_ty, id.index())
+    }
 
     pub fn switch_tag_domain(*self, value: FlowValId) -> SwitchTagDomain {
         -- Region arguments have no type column. Lowering must materialize
@@ -916,7 +938,9 @@ where
         outcomes self.mutate_view_outcomes(alloc, self.undo_view()),
     {
         let prev? = self.hot_row(id) else { return error FlowErr.InvalidNodeId; }
-        self.undo_log.try_push(FlowUndoEntry.hot_row { index: id.index(), prev: prev })!;
+        if self.tx_depth.* > 0u32 {
+            self.undo_log.try_push(FlowUndoEntry.hot_row { index: id.index(), prev: prev })!;
+        }
         self.set_hot_row_unchecked(id.index(), next);
     }
 
@@ -925,7 +949,9 @@ where
         outcomes self.mutate_view_outcomes(alloc, self.undo_view()),
     {
         let prev? = self.cold_row(id) else { return error FlowErr.InvalidNodeId; }
-        self.undo_log.try_push(FlowUndoEntry.cold_row { index: id.index(), prev: prev })!;
+        if self.tx_depth.* > 0u32 {
+            self.undo_log.try_push(FlowUndoEntry.cold_row { index: id.index(), prev: prev })!;
+        }
         self.set_cold_row_unchecked(id.index(), next);
     }
 
@@ -934,8 +960,44 @@ where
         outcomes self.mutate_view_outcomes(alloc, self.undo_view()),
     {
         let prev? = self.region_row(id) else { return error FlowErr.InvalidRegionId; }
-        self.undo_log.try_push(FlowUndoEntry.region_row { index: id.index(), prev: prev })!;
+        if self.tx_depth.* > 0u32 {
+            self.undo_log.try_push(FlowUndoEntry.region_row { index: id.index(), prev: prev })!;
+        }
         self.set_region_row_unchecked(id.index(), next);
+    }
+
+    -- Compact tombstoned dead nodes (`is_dead == true`) out of every region's `.nodes` slice
+    -- so optimization passes preserve the strict live-node <-> region `.nodes` bijection.
+    pub fn try_compact_dead_nodes(*self) -> ![AllocErr, FlowErr] void
+    where
+        outcomes self.mutate_outcomes(alloc),
+    {
+        let rcount = self.region_count();
+        for r in 0usize..rcount {
+            let rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
+            let rrow? = self.region_row(rid) else { continue; }
+            let n_nodes = rrow.nodes.len_usize();
+            continue while n_nodes == 0usize;
+            var has_dead = false;
+            var kept = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n_nodes)!;
+            for k in 0usize..n_nodes {
+                let raw = self.extra_word(rrow.nodes.start_usize() + k).ok_or(FlowErr.MalformedPacket)!;
+                let nid = FlowNodeId.new(raw).ok_or(FlowErr.InvalidNodeId)!;
+                if self.flags_of(nid).map(|f| f.is_dead).unwrap_or(true) {
+                    has_dead = true;
+                } else {
+                    kept.try_push(raw)!;
+                }
+            }
+            continue while not has_dead;
+            var upd = rrow;
+            upd.nodes = if kept.is_empty() {
+                ExtraSlice.EMPTY
+            } else {
+                self.try_push_extra_words(kept.as_slice())!
+            }
+            self.try_update_region_row(rid, upd)!;
+        }
     }
 
     fn set_hot_row_unchecked(*self, idx: usize, row: FlowNodeHotRow) {

@@ -1496,14 +1496,7 @@ test ho_dosl_separated_and_lospre_loop_invariant_hoisting {
                     flags: FlowNodeFlags.STATEFUL_PACKET,
                     region: r_root,
                     result_ty: ty_i32,
-                    data: g
-                        .encode_packet(
-                            [arg0].as_slice(),
-                            [ch_rw].as_slice(),
-                            [ty_i32].as_slice(),
-                            [ch_rw].as_slice(),
-                            Slice<u32>.empty(),
-                        ),
+                    data: 0u64,
                 },
                 FlowNodeColdRow {
                     span: ItemRelSpan.SYNTHETIC,
@@ -1528,6 +1521,17 @@ test ho_dosl_separated_and_lospre_loop_invariant_hoisting {
                     nodes: ExtraSlice.EMPTY,
                 },
             );
+    var theta_hot = g.hot_row(theta_nid).unwrap();
+    theta_hot.data =
+        g
+            .encode_packet(
+                Slice<FlowValId>.empty(),
+                [ch_rw].as_slice(),
+                Slice<TypeId>.empty(),
+                [ch_rw].as_slice(),
+                [r_loop.raw_u32()].as_slice(),
+            );
+    expect_flow_void(g.try_update_hot_row(theta_nid, theta_hot));
 
     -- 1. 纯循环不变量（使用外层 arg0, arg1）
     let inv_pure =
@@ -1837,14 +1841,7 @@ test ho_dosl_separated_and_lospre_loop_invariant_hoisting {
                     flags: FlowNodeFlags.STATEFUL_PACKET,
                     region: cr_root,
                     result_ty: ty_i32,
-                    data: g_call
-                        .encode_packet(
-                            [c_arg].as_slice(),
-                            [StateChainId.root_io].as_slice(),
-                            [ty_i32].as_slice(),
-                            [StateChainId.root_io].as_slice(),
-                            Slice<u32>.empty(),
-                        ),
+                    data: 0u64,
                 },
                 FlowNodeColdRow {
                     span: ItemRelSpan.SYNTHETIC,
@@ -1869,6 +1866,17 @@ test ho_dosl_separated_and_lospre_loop_invariant_hoisting {
                     nodes: ExtraSlice.EMPTY,
                 },
             );
+    var c_theta_hot = g_call.hot_row(c_theta).unwrap();
+    c_theta_hot.data =
+        g_call
+            .encode_packet(
+                Slice<FlowValId>.empty(),
+                [StateChainId.root_io].as_slice(),
+                Slice<TypeId>.empty(),
+                [StateChainId.root_io].as_slice(),
+                [cr_loop.raw_u32()].as_slice(),
+            );
+    expect_flow_void(g_call.try_update_hot_row(c_theta, c_theta_hot));
     let load_vs_call =
         g_call
             .append_node(
@@ -2142,7 +2150,7 @@ test wave3_simd_ops_and_canonical_gamma_switch_verify_and_display {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p5,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: null,
                     args: g.push_extra_words([arg_ptr.raw_u32(), arg_tag.raw_u32()].as_slice()),
@@ -2276,7 +2284,7 @@ test wave3_simd_ops_and_canonical_gamma_switch_verify_and_display {
             .append_region(
                 FlowRegionRow {
                     kind: .gamma,
-                    purity_bound: .p5,
+                    purity_bound: .p1,
                     owner_node: sw_preview,
                     parent: root_r,
                     args: ExtraSlice.EMPTY,
@@ -2291,7 +2299,7 @@ test wave3_simd_ops_and_canonical_gamma_switch_verify_and_display {
             .append_region(
                 FlowRegionRow {
                     kind: .gamma,
-                    purity_bound: .p5,
+                    purity_bound: .p1,
                     owner_node: sw_preview,
                     parent: root_r,
                     args: ExtraSlice.EMPTY,
@@ -2306,7 +2314,7 @@ test wave3_simd_ops_and_canonical_gamma_switch_verify_and_display {
             .append_region(
                 FlowRegionRow {
                     kind: .gamma,
-                    purity_bound: .p5,
+                    purity_bound: .p1,
                     owner_node: sw_preview,
                     parent: root_r,
                     args: ExtraSlice.EMPTY,
@@ -2391,7 +2399,7 @@ test wave3_simd_ops_and_canonical_gamma_switch_verify_and_display {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p5,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: null,
                     args: ExtraSlice.EMPTY,
@@ -2581,7 +2589,7 @@ test loop_reads_need_a_stable_value_on_every_backedge {
         let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
         var parent = FlowRegionRow {
             kind: .fn_region,
-            purity_bound: .p3,
+            purity_bound: .p1,
             owner_node: null,
             parent: null,
             args: g.push_extra_words([pred.raw_u32()].as_slice()),
@@ -2625,7 +2633,7 @@ test loop_reads_need_a_stable_value_on_every_backedge {
         let after = g.append_node(read, cold, RuntimeEnvId.empty);
         var row = FlowRegionRow {
             kind: .theta,
-            purity_bound: .p3,
+            purity_bound: .p1,
             owner_node: null,
             parent: root,
             args: g.push_extra_words([arg.raw_u32()].as_slice()),
@@ -2671,7 +2679,7 @@ test loop_reads_need_a_stable_value_on_every_backedge {
         let value = FlowValId.out_at(repeated.raw_u32()).unwrap();
         var arm = FlowRegionRow {
             kind: .gamma,
-            purity_bound: .p3,
+            purity_bound: .p1,
             owner_node: null,
             parent: body,
             args: ExtraSlice.EMPTY,
@@ -2771,7 +2779,7 @@ test dominating_load_survives_only_read_only_conditional_arms {
                 .append_region(
                     FlowRegionRow {
                         kind: .fn_region,
-                        purity_bound: .p3,
+                        purity_bound: .p1,
                         owner_node: null,
                         parent: null,
                         args: g
@@ -2833,7 +2841,7 @@ test dominating_load_survives_only_read_only_conditional_arms {
         let leader = FlowValId.out_at(first.raw_u32()).unwrap();
         var arm = FlowRegionRow {
             kind: .gamma,
-            purity_bound: .p3,
+            purity_bound: .p1,
             owner_node: null,
             parent: root,
             args: ExtraSlice.EMPTY,
@@ -3151,7 +3159,7 @@ test dominating_load_survives_exiting_guard_and_readonly_switch {
                 .append_region(
                     FlowRegionRow {
                         kind: .fn_region,
-                        purity_bound: .p3,
+                        purity_bound: .p1,
                         owner_node: null,
                         parent: null,
                         args: g.push_extra_words([pred.raw_u32(), base_ptr.raw_u32()].as_slice()),
@@ -3201,7 +3209,7 @@ test dominating_load_survives_exiting_guard_and_readonly_switch {
         let leader = FlowValId.out_at(first.raw_u32()).unwrap();
         var arm = FlowRegionRow {
             kind: .gamma,
-            purity_bound: .p3,
+            purity_bound: .p1,
             owner_node: null,
             parent: root,
             args: ExtraSlice.EMPTY,
@@ -3343,7 +3351,7 @@ test immutable_field_projection_requires_contained_readable_bytes {
                 .append_region(
                     FlowRegionRow {
                         kind: .fn_region,
-                        purity_bound: .p3,
+                        purity_bound: .p1,
                         owner_node: null,
                         parent: null,
                         args: g.push_extra_words([p.raw_u32()].as_slice()),
@@ -3443,7 +3451,7 @@ test local_cse_shares_only_unobservable_snapshots {
                 .append_region(
                     FlowRegionRow {
                         kind: .fn_region,
-                        purity_bound: .p3,
+                        purity_bound: .p1,
                         owner_node: null,
                         parent: null,
                         args: g.push_extra_words([p.raw_u32()].as_slice()),
@@ -3567,7 +3575,7 @@ test local_cse_keeps_aliasing_and_volatile_reads {
                 .append_region(
                     FlowRegionRow {
                         kind: .fn_region,
-                        purity_bound: .p3,
+                        purity_bound: .p0,
                         owner_node: null,
                         parent: null,
                         args: g.push_extra_words([p.raw_u32(), q.raw_u32()].as_slice()),
@@ -3751,7 +3759,7 @@ test sccp_stack_field_constants_require_a_covering_write {
                 .append_region(
                     FlowRegionRow {
                         kind: .fn_region,
-                        purity_bound: .p3,
+                        purity_bound: .p1,
                         owner_node: null,
                         parent: null,
                         args: g.push_extra_words([arg.raw_u32()].as_slice()),
@@ -3914,7 +3922,7 @@ test mem2reg_nested_private_frame_rechecks_forwarded_addresses {
                 .append_region(
                     FlowRegionRow {
                         kind: .fn_region,
-                        purity_bound: .p3,
+                        purity_bound: .p0,
                         owner_node: null,
                         parent: null,
                         args: g.push_extra_words([cond.raw_u32()].as_slice()),
@@ -3927,7 +3935,7 @@ test mem2reg_nested_private_frame_rechecks_forwarded_addresses {
         g.root_region = root;
         let arm = FlowRegionRow {
             kind: .gamma,
-            purity_bound: .p3,
+            purity_bound: .p0,
             owner_node: null,
             parent: root,
             args: ExtraSlice.EMPTY,
@@ -4153,7 +4161,7 @@ test mem2reg_disjoint_private_fields_and_overlapping_aliases {
                 .append_region(
                     FlowRegionRow {
                         kind: .fn_region,
-                        purity_bound: .p3,
+                        purity_bound: .p0,
                         owner_node: null,
                         parent: null,
                         args: ExtraSlice.EMPTY,
@@ -4364,7 +4372,7 @@ test mem2reg_private_snapshot_keeps_copy_time_and_rejects_aliases {
                 .append_region(
                     FlowRegionRow {
                         kind: .fn_region,
-                        purity_bound: .p3,
+                        purity_bound: .p0,
                         owner_node: null,
                         parent: null,
                         args: g.push_extra_words([source.raw_u32()].as_slice()),
@@ -4551,7 +4559,7 @@ test mem2reg_loop_local_store_must_dominate_each_read {
                 .append_region(
                     FlowRegionRow {
                         kind: .fn_region,
-                        purity_bound: .p3,
+                        purity_bound: .p1,
                         owner_node: null,
                         parent: null,
                         args: g.push_extra_words([repeat.raw_u32(), value.raw_u32()].as_slice()),
@@ -4567,7 +4575,7 @@ test mem2reg_loop_local_store_must_dominate_each_read {
                 .append_region(
                     FlowRegionRow {
                         kind: .theta,
-                        purity_bound: .p3,
+                        purity_bound: .p1,
                         owner_node: null,
                         parent: root,
                         args: ExtraSlice.EMPTY,
@@ -4600,7 +4608,7 @@ test mem2reg_loop_local_store_must_dominate_each_read {
         let ptr = FlowValId.out_at(slot.raw_u32()).unwrap();
         let arm = FlowRegionRow {
             kind: .gamma,
-            purity_bound: .p3,
+            purity_bound: .p1,
             owner_node: null,
             parent: body,
             args: ExtraSlice.EMPTY,
@@ -4784,7 +4792,7 @@ test wave3_mem2reg_promotes_nonescaping_gamma_and_theta_preserves_escaped {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p3,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: null,
                     args: g.push_extra_words([cond_arg.raw_u32()].as_slice()),
@@ -4994,7 +5002,7 @@ test wave3_mem2reg_promotes_nonescaping_gamma_and_theta_preserves_escaped {
             .append_region(
                 FlowRegionRow {
                     kind: .theta,
-                    purity_bound: .p3,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: root_r,
                     args: ExtraSlice.EMPTY,
@@ -5118,7 +5126,7 @@ test wave3_mem2reg_promotes_nonescaping_gamma_and_theta_preserves_escaped {
             .append_region(
                 FlowRegionRow {
                     kind: .gamma,
-                    purity_bound: .p3,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: root_r,
                     args: ExtraSlice.EMPTY,
@@ -5133,7 +5141,7 @@ test wave3_mem2reg_promotes_nonescaping_gamma_and_theta_preserves_escaped {
             .append_region(
                 FlowRegionRow {
                     kind: .gamma,
-                    purity_bound: .p3,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: root_r,
                     args: ExtraSlice.EMPTY,
@@ -5341,7 +5349,7 @@ test wave3_if_convert_pure_gamma_to_cmov_and_rejects_stateful {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p3,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: null,
                     args: g.push_extra_words([cond.raw_u32(), x.raw_u32()].as_slice()),
@@ -6122,7 +6130,7 @@ test wave3_mem2reg_multi_loop_carried_zero_seq_proj_and_dual_post_live_guard {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p3,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: null,
                     args: g.push_extra_words([cond_arg.raw_u32()].as_slice()),
@@ -6335,7 +6343,7 @@ test wave3_mem2reg_multi_loop_carried_zero_seq_proj_and_dual_post_live_guard {
             .append_region(
                 FlowRegionRow {
                     kind: .theta,
-                    purity_bound: .p3,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: root_r,
                     args: ExtraSlice.EMPTY,
@@ -6574,7 +6582,7 @@ test wave3_mem2reg_multi_loop_carried_zero_seq_proj_and_dual_post_live_guard {
             .append_region(
                 FlowRegionRow {
                     kind: .gamma,
-                    purity_bound: .p3,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: root_r,
                     args: ExtraSlice.EMPTY,
@@ -6589,7 +6597,7 @@ test wave3_mem2reg_multi_loop_carried_zero_seq_proj_and_dual_post_live_guard {
             .append_region(
                 FlowRegionRow {
                     kind: .gamma,
-                    purity_bound: .p3,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: root_r,
                     args: ExtraSlice.EMPTY,
@@ -6912,7 +6920,7 @@ fn check_promoted_loop_outputs(with_private_tail: bool) {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p3,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: null,
                     args: g.push_extra_words([cond_arg.raw_u32()].as_slice()),
@@ -7078,7 +7086,7 @@ fn check_promoted_loop_outputs(with_private_tail: bool) {
             .append_region(
                 FlowRegionRow {
                     kind: .theta,
-                    purity_bound: .p3,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: root_r,
                     args: ExtraSlice.EMPTY,
@@ -9017,7 +9025,7 @@ test wave8_vectorize_loop_ho_dosl_separated_alu_reduction_and_alias_reject {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p3,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: null,
                     args: gr.push_extra_words([rp_a.raw_u32(), rp_n.raw_u32()].as_slice()),
@@ -9042,12 +9050,26 @@ test wave8_vectorize_loop_ho_dosl_separated_alu_reduction_and_alias_reject {
                 RuntimeEnvId.empty,
             );
     let rc0_v = FlowValId.out_at(rc0.raw_u32()).unwrap();
+    let rc0_u8 =
+        gr
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: rr_root,
+                    result_ty: ty_u8,
+                    data: 0u64,
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let rc0_u8_v = FlowValId.out_at(rc0_u8.raw_u32()).unwrap();
     let rr_body =
         gr
             .append_region(
                 FlowRegionRow {
                     kind: .theta,
-                    purity_bound: .p3,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: rr_root,
                     args: ExtraSlice.EMPTY,
@@ -9206,7 +9228,7 @@ test wave8_vectorize_loop_ho_dosl_separated_alu_reduction_and_alias_reject {
                     result_ty: ty_u64,
                     data: gr
                         .encode_packet(
-                            [rc0_v, rc0_v].as_slice(),
+                            [rc0_v, rc0_u8_v].as_slice(),
                             Slice<StateChainId>.empty(),
                             [ty_u64, ty_u8].as_slice(),
                             Slice<StateChainId>.empty(),
@@ -9220,7 +9242,7 @@ test wave8_vectorize_loop_ho_dosl_separated_alu_reduction_and_alias_reject {
     rfb.owner_node = r_theta;
     expect_flow_void(gr.try_update_region_row(rr_body, rfb));
     var rrr = gr.region_row(rr_root).unwrap();
-    rrr.nodes = gr.push_extra_words([rc0.raw_u32(), r_theta.raw_u32()].as_slice());
+    rrr.nodes = gr.push_extra_words([rc0.raw_u32(), rc0_u8.raw_u32(), r_theta.raw_u32()].as_slice());
     expect_flow_void(gr.try_update_region_row(rr_root, rrr));
     verify_flow_graph(gr.ref).unwrap();
 
@@ -14936,7 +14958,7 @@ test wave9_tco_sibling_tail_call_marking_and_soundness_rejections {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p2,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: null,
                     args: gd.push_extra_words([da0.raw_u32(), da1.raw_u32()].as_slice()),
@@ -14984,7 +15006,7 @@ test wave9_tco_sibling_tail_call_marking_and_soundness_rejections {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p2,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: null,
                     args: gi.push_extra_words([fn_ptr.raw_u32(), ia0.raw_u32()].as_slice()),
@@ -15031,7 +15053,7 @@ test wave9_tco_sibling_tail_call_marking_and_soundness_rejections {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p2,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: null,
                     args: ExtraSlice.EMPTY,
@@ -15119,7 +15141,7 @@ test wave9_tco_sibling_tail_call_marking_and_soundness_rejections {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p2,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: null,
                     args: gp.push_extra_words([pa0.raw_u32()].as_slice()),
@@ -15187,7 +15209,7 @@ test wave9_tco_sibling_tail_call_marking_and_soundness_rejections {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p2,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: null,
                     args: go.push_extra_words([oa0.raw_u32()].as_slice()),
@@ -15255,7 +15277,7 @@ test wave9_tco_sibling_tail_call_marking_and_soundness_rejections {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p2,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: null,
                     args: ga.push_extra_words([a0.raw_u32()].as_slice()),
@@ -15302,7 +15324,7 @@ test wave9_tco_sibling_tail_call_marking_and_soundness_rejections {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p2,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: null,
                     args: gsret.push_extra_words([sa0.raw_u32()].as_slice()),
@@ -15352,7 +15374,7 @@ test wave9_tco_sibling_tail_call_marking_and_soundness_rejections {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p2,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: null,
                     args: gagg.push_extra_words([gcond.raw_u32(), gx.raw_u32()].as_slice()),
@@ -15390,7 +15412,7 @@ test wave9_tco_sibling_tail_call_marking_and_soundness_rejections {
             .append_region(
                 FlowRegionRow {
                     kind: .gamma,
-                    purity_bound: .p2,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: gar,
                     args: gagg.push_extra_words([arm_arg_t.raw_u32()].as_slice()),
@@ -15405,7 +15427,7 @@ test wave9_tco_sibling_tail_call_marking_and_soundness_rejections {
             .append_region(
                 FlowRegionRow {
                     kind: .gamma,
-                    purity_bound: .p2,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: gar,
                     args: gagg.push_extra_words([arm_arg_e.raw_u32()].as_slice()),
@@ -15486,7 +15508,7 @@ test wave9_mem2reg_skips_stack_slot_referenced_in_err_elim_catch_rid {
             .append_region(
                 FlowRegionRow {
                     kind: .fn_region,
-                    purity_bound: .p2,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: null,
                     args: g.push_extra_words([err_in.raw_u32()].as_slice()),
@@ -15503,7 +15525,7 @@ test wave9_mem2reg_skips_stack_slot_referenced_in_err_elim_catch_rid {
             .append_region(
                 FlowRegionRow {
                     kind: .gamma,
-                    purity_bound: .p2,
+                    purity_bound: .p1,
                     owner_node: null,
                     parent: root_r,
                     args: ExtraSlice.EMPTY,
@@ -16703,7 +16725,7 @@ test sccp_false_latch_runs_effects_once_and_swaps_carried_outputs {
                 .append_region(
                     FlowRegionRow {
                         kind: .fn_region,
-                        purity_bound: .p1,
+                        purity_bound: .p0,
                         owner_node: null,
                         parent: null,
                         args: g.push_extra_words([x.raw_u32(), y.raw_u32(), ptr.raw_u32()].as_slice()),
@@ -16721,7 +16743,7 @@ test sccp_false_latch_runs_effects_once_and_swaps_carried_outputs {
                 .append_region(
                     FlowRegionRow {
                         kind: .theta,
-                        purity_bound: .p1,
+                        purity_bound: .p0,
                         owner_node: null,
                         parent: root,
                         args: g.push_extra_words([a.raw_u32(), c.raw_u32()].as_slice()),
@@ -16866,7 +16888,7 @@ test mem2reg_private_transfer_requires_complete_unobserved_construction {
                 .append_region(
                     FlowRegionRow {
                         kind: .fn_region,
-                        purity_bound: .p1,
+                        purity_bound: .p0,
                         owner_node: null,
                         parent: null,
                         args: g.push_extra_words([dst.raw_u32()].as_slice()),
@@ -17103,7 +17125,7 @@ test simd_private_packets_require_an_exact_dominating_store {
                 .append_region(
                     FlowRegionRow {
                         kind: .fn_region,
-                        purity_bound: .p3,
+                        purity_bound: .p0,
                         owner_node: null,
                         parent: null,
                         args: ExtraSlice.EMPTY,
@@ -17165,7 +17187,7 @@ test simd_private_packets_require_an_exact_dominating_store {
         let vector = FlowValId.out_at(splat.raw_u32()).unwrap();
         let arm_shape = FlowRegionRow {
             kind: .gamma,
-            purity_bound: .p3,
+            purity_bound: .p0,
             owner_node: null,
             parent: root,
             args: ExtraSlice.EMPTY,
@@ -17810,7 +17832,7 @@ test mem2reg_private_copy_fields_across_terminating_switch {
                 .append_region(
                     FlowRegionRow {
                         kind: .fn_region,
-                        purity_bound: .p3,
+                        purity_bound: .p0,
                         owner_node: null,
                         parent: null,
                         args: g.push_extra_words([cond.raw_u32(), source.raw_u32()].as_slice()),
@@ -17823,7 +17845,7 @@ test mem2reg_private_copy_fields_across_terminating_switch {
         g.root_region = root;
         var arm = FlowRegionRow {
             kind: .gamma,
-            purity_bound: .p3,
+            purity_bound: .p0,
             owner_node: null,
             parent: root,
             args: ExtraSlice.EMPTY,
@@ -18279,7 +18301,7 @@ test private_dispatch_requires_complete_local_initialization_and_state {
         var effects = Vec<FlowNodeId>.new();
         var row = FlowRegionRow {
             kind: .fn_region,
-            purity_bound: .p1,
+            purity_bound: .p0,
             owner_node: null,
             parent: null,
             args: g.push_extra_words([pred.raw_u32(), payload.raw_u32(), address.raw_u32()].as_slice()),
@@ -18292,7 +18314,7 @@ test private_dispatch_requires_complete_local_initialization_and_state {
         g.root_region = root;
         var arm = FlowRegionRow {
             kind: .gamma,
-            purity_bound: .p1,
+            purity_bound: .p0,
             owner_node: null,
             parent: root,
             args: ExtraSlice.EMPTY,
@@ -18695,7 +18717,7 @@ test mem2reg_keeps_backedge_snapshots_of_address_backed_values {
                 .append_region(
                     FlowRegionRow {
                         kind: .fn_region,
-                        purity_bound: .p3,
+                        purity_bound: .p1,
                         owner_node: null,
                         parent: null,
                         args: g
@@ -18714,7 +18736,7 @@ test mem2reg_keeps_backedge_snapshots_of_address_backed_values {
                 .append_region(
                     FlowRegionRow {
                         kind: .theta,
-                        purity_bound: .p3,
+                        purity_bound: .p1,
                         owner_node: null,
                         parent: root,
                         args: ExtraSlice.EMPTY,

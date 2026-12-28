@@ -992,8 +992,9 @@ where
         _ => {},
     }
 
+    let call_flags = plan.callsite_flags(inst_id.index());
     let maybe_chain = if op_needs_state(raw_op) {
-        select_state_chain(raw_op, plan, ptr_param_hint)
+        select_state_chain(raw_op, plan, ptr_param_hint, .call_flags = call_flags)
     } else {
         null
     }
@@ -1023,7 +1024,14 @@ where
         unit.raw_data_of(inst_id).unwrap_or(0u64)
     }
 
-    let flags = build_flags(raw_op, use_packet, maybe_chain.is_some(), unit.link_attrs.is_cold.*);
+    let flags =
+        build_flags(
+            raw_op,
+            use_packet,
+            maybe_chain.is_some(),
+            unit.link_attrs.is_cold.*,
+            .call_flags = call_flags,
+        );
     let nid =
         graph
             .try_append_node(

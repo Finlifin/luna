@@ -22,7 +22,256 @@ use pipeline.IirVerifyErr;
 use std.prelude.*;
 use unit.{IirParam, PointerParamAttrs}
 
-fn ptr_attrs(pointer: bool, contract: ?u32) -> PointerParamAttrs {
+const FACT_WIDTH: usize = 9usize;
+const ACTION_READ: u32 = 0u32;
+const ACTION_WRITE: u32 = 1u32;
+const ACTION_KILL: u32 = 2u32;
+const ACTION_MOVE: u32 = 3u32;
+const ACTION_CONNECT: u32 = 4u32;
+const ACTION_SYSTEM_EVENT: u32 = 5u32;
+const ACTION_SEPARATED: u32 = 7u32;
+const ACTION_SUB_VIEW: u32 = 14u32;
+const ACTION_DROP_OUTCOMES: u32 = 18u32;
+const ACTION_TRAIT_EFFECT: u32 = 19u32;
+
+const ROOT_CONSTANT: u32 = 0u32;
+const ROOT_STACK: u32 = 2u32;
+const ROOT_PARAM: u32 = 6u32;
+const ROOT_ENV_PARAM: u32 = 7u32;
+const ROOT_TEMPORARY: u32 = 8u32;
+
+struct RootKey {
+    root: u32,
+    ordinal: u32,
+}
+
+derive Clone, Copy, Eq, Debug for RootKey;
+
+struct RootPair {
+    left: RootKey,
+    right: RootKey,
+}
+
+derive Clone, Copy, Eq, Debug for RootPair;
+
+struct DecodedPlaceRoot {
+    root: u32,
+    ordinal: u32,
+    is_whole: bool,
+}
+
+derive Clone, Copy, Eq, Debug for DecodedPlaceRoot;
+
+fn decode_place_root(words: Slice<u32>, at: usize) -> ?DecodedPlaceRoot {
+    return null while at > words.len() or words.len() - at < 4usize;
+    let first = words[at].*;
+    let root = first'bitvec[0..8].as(u32);
+    return null while root > 10u32;
+    let carried = first'bitvec[8..9].as(u32) != 0u32;
+    let ordinal = words[at + 1usize].*;
+    let packed = words[at + 2usize].*;
+    let depth = packed'bitvec[0..7].as(u32);
+    let distinct_payload = packed'bitvec[7..8].as(u32) != 0u32;
+    let indirect = packed'bitvec[8..16].as(u32) + first'bitvec[9..16].as(u32).wrapping_shl(8u32);
+    DecodedPlaceRoot {
+        root: root,
+        ordinal: ordinal,
+        is_whole: depth == 0u32 and indirect == 0u32 and not carried and not distinct_payload,
+    }
+}
+
+fn is_pointer_free_scalar(pool: *SemanticPool, core: TermId) -> bool {
+    let raw = core.raw_u32();
+    if
+        raw == TermId.ty_bool.raw_u32()
+            or raw == TermId.ty_char.raw_u32()
+            or raw == TermId.ty_unit.raw_u32()
+            or raw == TermId.ty_void.raw_u32()
+            or raw == TermId.ty_noreturn.raw_u32()
+            or (raw >= TermId.ty_i8.raw_u32() and raw <= TermId.ty_f64.raw_u32())
+            or (raw >= TermId.ty_bv1.raw_u32() and raw <= TermId.ty_bv64.raw_u32())
+            or (raw >= TermId.ty_opt_usize.raw_u32() and raw <= TermId.ty_opt_u8.raw_u32())
+    {
+        return true;
+    }
+    let tag = pool.tag_of(core);
+    if tag == RawTermTag.primitive_bitvec {
+        return true;
+    }
+    tag == RawTermTag.primitive and raw >= 64u32
+}
+
+fn root_in_list(list: Slice<RootKey>, needle: RootKey) -> bool {
+    for i in 0usize..list.len() {
+        return true while list[i].* == needle;
+    }
+    false
+}
+
+fn sub_view_closure(sub_views: Slice<RootPair>, start: RootKey) -> Vec<RootKey> {
+    var queue = Vec<RootKey>.new();
+    queue.push(start);
+    var at = 0usize;
+    while at < queue.len() {
+        let cur = queue.get(at).unwrap();
+        at += 1usize;
+        for i in 0usize..sub_views.len() {
+            let edge = sub_views[i].*;
+            continue while edge.left != cur;
+            if not root_in_list(queue.as_slice(), edge.right) {
+                queue.push(edge.right);
+            }
+        }
+    }
+    queue
+}
+
+fn roots_separated(sep_edges: Slice<RootPair>, sub_views: Slice<RootPair>, a: RootKey, b: RootKey) -> bool {
+    return false while a == b or sep_edges.is_empty();
+    let upper_a = sub_view_closure(sub_views, a);
+    let upper_b = sub_view_closure(sub_views, b);
+    let sa = upper_a.as_slice();
+    let sb = upper_b.as_slice();
+    for i in 0usize..sep_edges.len() {
+        let edge = sep_edges[i].*;
+        return true while root_in_list(sa, edge.left) and root_in_list(sb, edge.right);
+        return true while root_in_list(sb, edge.left) and root_in_list(sa, edge.right);
+    }
+    false
+}
+
+struct FootprintNoaliasInfo {
+    valid: bool,
+    has_any_write: bool,
+    has_non_arg_access: bool,
+    has_non_arg_write_or_opaque: bool,
+    sep_edges: Vec<RootPair>,
+    sub_views: Vec<RootPair>,
+    accessed_params: Vec<u32>,
+}
+
+fn decode_footprint_noalias(
+    footprint: Slice<u32>,
+    effect_members: Slice<u32>,
+) -> FootprintNoaliasInfo {
+    var info = FootprintNoaliasInfo {
+        valid: false,
+        has_any_write: false,
+        has_non_arg_access: false,
+        has_non_arg_write_or_opaque: false,
+        sep_edges: Vec<RootPair>.new(),
+        sub_views: Vec<RootPair>.new(),
+        accessed_params: Vec<u32>.new(),
+    }
+    return info while footprint.len() % FACT_WIDTH != 0usize or effect_members.len() % 2usize != 0usize;
+    let fact_count = footprint.len() / FACT_WIDTH;
+
+    var projected = Vec<bool>.with_capacity(fact_count);
+    for _ in 0usize..fact_count {
+        projected.push(false);
+    }
+    var m = 0usize;
+    while m < effect_members.len() {
+        let tag = effect_members[m].*;
+        if tag != luna_fcu.VIEW_APPLICATION {
+            let idx = tag.as(usize);
+            return info while idx >= fact_count;
+            projected.set(idx, true);
+        }
+        m += 2usize;
+    }
+
+    for i in 0usize..fact_count {
+        let base = i * FACT_WIDTH;
+        let action = footprint[base].*;
+        if
+            action == ACTION_SYSTEM_EVENT
+                or action == ACTION_TRAIT_EFFECT
+                or action == ACTION_DROP_OUTCOMES
+                or action == luna_fcu.APPLIED_TRAIT_EFFECT
+        {
+            info.has_any_write = true;
+            info.has_non_arg_access = true;
+            info.has_non_arg_write_or_opaque = true;
+            continue;
+        }
+        let place? = decode_place_root(footprint, base + 1usize) else { return info; }
+        let target? = decode_place_root(footprint, base + 5usize) else { return info; }
+
+        if action == ACTION_SEPARATED {
+            continue while projected[i].*;
+            continue while not place.is_whole or not target.is_whole;
+            continue while (place.root != ROOT_PARAM and place.root != ROOT_ENV_PARAM)
+                or (target.root != ROOT_PARAM and target.root != ROOT_ENV_PARAM);
+            let left = RootKey { root: place.root, ordinal: place.ordinal }
+            let right = RootKey { root: target.root, ordinal: target.ordinal }
+            if left != right {
+                info.sep_edges.push(RootPair { left: left, right: right });
+            }
+            continue;
+        }
+        if action == ACTION_SUB_VIEW {
+            continue while projected[i].*;
+            continue while not place.is_whole or not target.is_whole;
+            continue while (place.root != ROOT_PARAM and place.root != ROOT_ENV_PARAM)
+                or (target.root != ROOT_PARAM and target.root != ROOT_ENV_PARAM);
+            let left = RootKey { root: place.root, ordinal: place.ordinal }
+            let right = RootKey { root: target.root, ordinal: target.ordinal }
+            if left != right {
+                info.sub_views.push(RootPair { left: left, right: right });
+            }
+            continue;
+        }
+        if
+            action == ACTION_READ
+                or action == ACTION_WRITE
+                or action == ACTION_KILL
+                or action == ACTION_MOVE
+                or action == ACTION_CONNECT
+        {
+            let is_write = action == ACTION_WRITE or action == ACTION_KILL or action == ACTION_MOVE;
+            if is_write {
+                info.has_any_write = true;
+            }
+            if place.root == ROOT_PARAM and action != ACTION_CONNECT {
+                var seen = false;
+                for k in 0usize..info.accessed_params.len() {
+                    if info.accessed_params[k].* == place.ordinal {
+                        seen = true;
+                        break;
+                    }
+                }
+                if not seen {
+                    info.accessed_params.push(place.ordinal);
+                }
+            }
+            let arg_or_private =
+                place.root == ROOT_PARAM
+                    or place.root == ROOT_ENV_PARAM
+                    or place.root == ROOT_STACK
+                    or place.root == ROOT_TEMPORARY
+                    or place.root == ROOT_CONSTANT;
+            if not arg_or_private {
+                info.has_non_arg_access = true;
+                if is_write or action == ACTION_CONNECT {
+                    info.has_non_arg_write_or_opaque = true;
+                }
+            }
+        }
+    }
+
+    info.valid = true;
+    info
+}
+
+fn param_accessed(accessed: Slice<u32>, ordinal: u32) -> bool {
+    for i in 0usize..accessed.len() {
+        return true while accessed[i].* == ordinal;
+    }
+    false
+}
+
+fn ptr_attrs(pointer: bool, contract: ?u32, noalias: bool) -> PointerParamAttrs {
     let facts = contract.unwrap_or(15u32);
     let read = facts'bitvec[0..1].as(u1) != 0u1;
     let write = facts'bitvec[1..2].as(u1) != 0u1;
@@ -30,7 +279,7 @@ fn ptr_attrs(pointer: bool, contract: ?u32) -> PointerParamAttrs {
     -- A missing connection says nothing about disjointness on entry.
     let independent = facts'bitvec[3..4].as(u1) == 0u1;
     PointerParamAttrs {
-        noalias: false,
+        noalias: pointer and independent and noalias,
         readonly: pointer and independent and not write,
         writeonly: pointer and independent and write and not read,
         nocapture: pointer and independent and facts'bitvec[2..3].as(u1) == 0u1,
@@ -343,6 +592,10 @@ impl:types Lower {
 
         let local_count = self.body.*.locals_slice().len();
         var at = 0usize;
+        var param_ordinals = Vec<u32>.new();
+        var param_is_ptr = Vec<bool>.new();
+        var param_may_alias = Vec<bool>.new();
+        var param_contracts_list = Vec<?u32>.new();
         for i in 0usize..local_count {
             let local = self.body.*.locals_slice()[i].*;
             let ty = self.specialize(local.ty)!;
@@ -360,11 +613,19 @@ impl:types Lower {
             continue while not local.is_param or local.is_env_param;
 
             let contracts = summary.words(self.words.*, 2usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
-            let attrs = ptr_attrs(self.fc.*.pool.is_thin_pointer(ty.core), contracts.get(at));
+            let contract = contracts.get(at);
+            let formal_ordinal = at.as(u32);
+            let is_ptr = self.fc.*.pool.is_thin_pointer(ty.core);
+            let may_alias = not is_pointer_free_scalar(self.fc.*.pool, ty.core);
+            let attrs = ptr_attrs(is_ptr, contract, false);
             at += 1usize;
             continue while local.is_comptime;
 
             let core = TypeId.from_term(self.fc.*.pool, ty.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            param_ordinals.push(formal_ordinal);
+            param_is_ptr.push(is_ptr);
+            param_may_alias.push(may_alias);
+            param_contracts_list.push(contract);
             self
                 .out
                 .*
@@ -378,6 +639,102 @@ impl:types Lower {
                         by_move: true,
                     },
                 );
+        }
+
+        -- Derive sound LLVM-grade `noalias` from published verification separation facts.
+        -- A thin pointer parameter gets `noalias: true` only when the function is free of
+        -- opaque/global aliasing hazards and the parameter is proven whole-place separated
+        -- from every other potentially aliasing parameter and every runtime quote env param.
+        let footprint_words = summary.words(self.words.*, 0usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let can_derive_noalias =
+            not summary.flags.conservative_fallback
+                and not summary.flags.has_dynamic_call
+                and not summary.flags.has_non_direct_effect
+                and not self.out.*.behavior.has_capturing_effect.*
+                and summary.memory_effect != 4u8
+                and self.carried.*.is_none()
+                and self.declared_env_start.* == 0usize;
+        if can_derive_noalias and not self.out.*.params.is_empty() {
+            var effect_members = Vec<u32>.new();
+            let cert_opt = self.fc.*.certificate(self.body.*.owner.*)! {
+                _ => null,
+            }
+            if cert_opt is cert? do {
+                if cert.summary.summary_hash == summary.summary_hash {
+                    effect_members.extend_from_slice(cert.effect_members.as_slice());
+                }
+            }
+            let fp = decode_footprint_noalias(footprint_words, effect_members.as_slice());
+            let non_arg_blocked =
+                fp.has_non_arg_write_or_opaque or (fp.has_non_arg_access and fp.has_any_write);
+            if fp.valid and not non_arg_blocked {
+                let env_slice = self.body.*.env_params_slice();
+                var aliasing_envs = Vec<u32>.new();
+                for ei in 0usize..env_slice.len() {
+                    let entry = env_slice[ei].*;
+                    let env_core =
+                        self
+                            .out
+                            .*
+                            .locals
+                            .get(entry.local.index())
+                            .map(|t: TypeRef| t.core)
+                            .unwrap_or(entry.ty);
+                    if entry.by_pointer or not is_pointer_free_scalar(self.fc.*.pool, env_core) {
+                        aliasing_envs.push(entry.hole_index.as(u32));
+                    }
+                }
+
+                let p_count = self.out.*.params.len();
+                for pi in 0usize..p_count {
+                    continue while not param_is_ptr[pi].*;
+                    let ord = param_ordinals[pi].*;
+                    let contract = param_contracts_list[pi].*;
+                    let p_key = RootKey { root: ROOT_PARAM, ordinal: ord }
+
+                    var has_other_root = false;
+                    var all_separated = true;
+                    for qi in 0usize..p_count {
+                        continue while qi == pi or not param_may_alias[qi].*;
+                        has_other_root = true;
+                        let q_key = RootKey { root: ROOT_PARAM, ordinal: param_ordinals[qi].* }
+                        if not roots_separated(fp.sep_edges.as_slice(), fp.sub_views.as_slice(), p_key, q_key) {
+                            all_separated = false;
+                            break;
+                        }
+                    }
+                    if all_separated {
+                        for ei in 0usize..aliasing_envs.len() {
+                            has_other_root = true;
+                            let e_key = RootKey { root: ROOT_ENV_PARAM, ordinal: aliasing_envs[ei].* }
+                            if
+                                not roots_separated(
+                                    fp.sep_edges.as_slice(),
+                                    fp.sub_views.as_slice(),
+                                    p_key,
+                                    e_key,
+                                )
+                            {
+                                all_separated = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    let proven_noalias = if has_other_root {
+                        all_separated
+                    } else {
+                        not summary.flags.is_unsafe
+                            and (summary.memory_effect == 1u8 or summary.memory_effect == 2u8)
+                            and param_accessed(fp.accessed_params.as_slice(), ord)
+                    }
+                    if proven_noalias {
+                        var updated = self.out.*.params[pi].*;
+                        updated.ptr_attrs = ptr_attrs(true, contract, true);
+                        let _ = self.out.*.params.set(pi, updated);
+                    }
+                }
+            }
         }
 
         if self.carried.* is carriers? do {
@@ -423,4 +780,304 @@ test result_labels_are_merged_after_rebasing_runtime_holes {
     let (_, same) = split_result(pool.ref, left, TypeRef.with_env(row, left.env)).unwrap();
     std.panic.assert_eq(same.core, row);
     std.panic.assert_eq(same.env, left.env);
+}
+
+fn test_mono_key(d: luna_base.DeclId) -> keys.MonoKey {
+    keys.MonoKey {
+        decl: d,
+        type_args: luna_base.ExtraSlice.EMPTY,
+        env_shape: keys.RuntimeEnvShapeId.empty,
+    }
+}
+
+fn test_phys_key(d: luna_base.DeclId) -> keys.PhysicalCodegenKey {
+    keys.PhysicalCodegenKey {
+        decl: d,
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: keys.EnvAbiKind.empty_env,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+}
+
+fn push_test_place(out: *Vec<u32>, root: u32, ordinal: u32) {
+    out.push(root);
+    out.push(ordinal);
+    out.push(0u32);
+    out.push(0u32);
+}
+
+fn push_test_fact(out: *Vec<u32>, action: u32, p_root: u32, p_ord: u32, t_root: u32, t_ord: u32) {
+    out.push(action);
+    push_test_place(out, p_root, p_ord);
+    push_test_place(out, t_root, t_ord);
+}
+
+test noalias_derived_from_published_separated_facts_and_denied_when_incomplete {
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let ptr = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let u_ty = TypeRef.pure_core(TermId.ty_usize);
+    let empty_args = Slice<TypeRef>.empty();
+
+    -- 1. Clean 2-pointer-param function with `separated(p0, p1)` -> BOTH get `noalias: true`.
+    let d2 = fc.decls.add();
+    var b2 = luna_body_ir.BodyIrBuilder.new(d2);
+    let p_meta = luna_body_ir.LocalMeta {
+        name: luna_base.SymId.empty,
+        ty: ptr,
+        is_mutable: false,
+        is_env_param: false,
+        is_comptime: false,
+        is_param: true,
+    }
+    let l0 = b2.push_local(p_meta).unwrap();
+    let _l1 = b2.push_local(p_meta).unwrap();
+    let r2 = b2.local_read(l0).unwrap();
+    let body2 = b2.finish(r2).unwrap();
+
+    var words_sep = Vec<u32>.new();
+    push_test_fact(words_sep.ref, ACTION_SEPARATED, ROOT_PARAM, 0u32, ROOT_PARAM, 1u32);
+    push_test_fact(words_sep.ref, ACTION_READ, ROOT_PARAM, 0u32, 5u32, 0u32);
+    push_test_fact(words_sep.ref, ACTION_WRITE, ROOT_PARAM, 1u32, 5u32, 0u32);
+    let fp_len = words_sep.len().as(u32);
+    words_sep.push(1u32);
+    words_sep.push(3u32);
+
+    var sum2 = FnVerificationSummary.new(ErrorRowId.EMPTY, EffectRowId.EMPTY);
+    sum2.memory_effect = 2u8;
+    sum2.footprint = luna_base.ExtraSlice.new(0u32, fp_len).unwrap();
+    sum2.param_contracts = luna_base.ExtraSlice.new(fp_len, 2u32).unwrap();
+    let ir2 =
+        lower
+            .lower_body(
+                fc.ref,
+                body2.ref,
+                sum2.ref,
+                words_sep.as_slice(),
+                test_mono_key(d2),
+                test_phys_key(d2),
+                empty_args,
+            )
+            .unwrap();
+    std.panic.assert_eq(ir2.params.len(), 2usize);
+    std.panic.assert(ir2.params[0usize].ptr_attrs.noalias.*);
+    std.panic.assert(ir2.params[0usize].ptr_attrs.readonly.*);
+    std.panic.assert(ir2.params[1usize].ptr_attrs.noalias.*);
+    std.panic.assert(not ir2.params[1usize].ptr_attrs.readonly.*);
+
+    -- 2. Absent separation facts -> conservative fallback `noalias: false`.
+    var sum2_empty = FnVerificationSummary.new(ErrorRowId.EMPTY, EffectRowId.EMPTY);
+    sum2_empty.memory_effect = 2u8;
+    sum2_empty.param_contracts = luna_base.ExtraSlice.new(0u32, 2u32).unwrap();
+    let contracts_only = [1u32, 3u32];
+    let ir2_fallback =
+        lower
+            .lower_body(
+                fc.ref,
+                body2.ref,
+                sum2_empty.ref,
+                contracts_only.as_slice(),
+                test_mono_key(d2),
+                test_phys_key(d2),
+                empty_args,
+            )
+            .unwrap();
+    std.panic.assert(not ir2_fallback.params[0usize].ptr_attrs.noalias.*);
+    std.panic.assert(not ir2_fallback.params[1usize].ptr_attrs.noalias.*);
+
+    -- 3. `conservative_fallback` or `memory_effect == 4` MUST suppress `noalias`.
+    var sum2_cons = sum2;
+    sum2_cons.flags.conservative_fallback = true;
+    let ir2_cons =
+        lower
+            .lower_body(
+                fc.ref,
+                body2.ref,
+                sum2_cons.ref,
+                words_sep.as_slice(),
+                test_mono_key(d2),
+                test_phys_key(d2),
+                empty_args,
+            )
+            .unwrap();
+    std.panic.assert(not ir2_cons.params[0usize].ptr_attrs.noalias.*);
+    std.panic.assert(not ir2_cons.params[1usize].ptr_attrs.noalias.*);
+
+    var sum2_global = sum2;
+    sum2_global.memory_effect = 4u8;
+    let ir2_global =
+        lower
+            .lower_body(
+                fc.ref,
+                body2.ref,
+                sum2_global.ref,
+                words_sep.as_slice(),
+                test_mono_key(d2),
+                test_phys_key(d2),
+                empty_args,
+            )
+            .unwrap();
+    std.panic.assert(not ir2_global.params[0usize].ptr_attrs.noalias.*);
+    std.panic.assert(not ir2_global.params[1usize].ptr_attrs.noalias.*);
+
+    -- 4. 3-pointer-param partial separation:
+    --    a) ONLY `separated(p0, p1)` -> ZERO `noalias` (p2 may alias both);
+    --    b) `separated(p0, p1)` + `separated(p0, p2)` -> ONLY `p0` gets `noalias`.
+    let d3 = fc.decls.add();
+    var b3 = luna_body_ir.BodyIrBuilder.new(d3);
+    let a0 = b3.push_local(p_meta).unwrap();
+    let _a1 = b3.push_local(p_meta).unwrap();
+    let _a2 = b3.push_local(p_meta).unwrap();
+    let r3 = b3.local_read(a0).unwrap();
+    let body3 = b3.finish(r3).unwrap();
+
+    var words_p3_partial = Vec<u32>.new();
+    push_test_fact(words_p3_partial.ref, ACTION_SEPARATED, ROOT_PARAM, 0u32, ROOT_PARAM, 1u32);
+    let fp3a = words_p3_partial.len().as(u32);
+    words_p3_partial.push(1u32);
+    words_p3_partial.push(3u32);
+    words_p3_partial.push(3u32);
+    var sum3a = FnVerificationSummary.new(ErrorRowId.EMPTY, EffectRowId.EMPTY);
+    sum3a.memory_effect = 2u8;
+    sum3a.footprint = luna_base.ExtraSlice.new(0u32, fp3a).unwrap();
+    sum3a.param_contracts = luna_base.ExtraSlice.new(fp3a, 3u32).unwrap();
+    let ir3a =
+        lower
+            .lower_body(
+                fc.ref,
+                body3.ref,
+                sum3a.ref,
+                words_p3_partial.as_slice(),
+                test_mono_key(d3),
+                test_phys_key(d3),
+                empty_args,
+            )
+            .unwrap();
+    std.panic.assert(not ir3a.params[0usize].ptr_attrs.noalias.*);
+    std.panic.assert(not ir3a.params[1usize].ptr_attrs.noalias.*);
+    std.panic.assert(not ir3a.params[2usize].ptr_attrs.noalias.*);
+
+    var words_p3_star = Vec<u32>.new();
+    push_test_fact(words_p3_star.ref, ACTION_SEPARATED, ROOT_PARAM, 0u32, ROOT_PARAM, 1u32);
+    push_test_fact(words_p3_star.ref, ACTION_SEPARATED, ROOT_PARAM, 0u32, ROOT_PARAM, 2u32);
+    let fp3b = words_p3_star.len().as(u32);
+    words_p3_star.push(1u32);
+    words_p3_star.push(3u32);
+    words_p3_star.push(3u32);
+    var sum3b = FnVerificationSummary.new(ErrorRowId.EMPTY, EffectRowId.EMPTY);
+    sum3b.memory_effect = 2u8;
+    sum3b.footprint = luna_base.ExtraSlice.new(0u32, fp3b).unwrap();
+    sum3b.param_contracts = luna_base.ExtraSlice.new(fp3b, 3u32).unwrap();
+    let ir3b =
+        lower
+            .lower_body(
+                fc.ref,
+                body3.ref,
+                sum3b.ref,
+                words_p3_star.as_slice(),
+                test_mono_key(d3),
+                test_phys_key(d3),
+                empty_args,
+            )
+            .unwrap();
+    std.panic.assert(ir3b.params[0usize].ptr_attrs.noalias.*);
+    std.panic.assert(not ir3b.params[1usize].ptr_attrs.noalias.*);
+    std.panic.assert(not ir3b.params[2usize].ptr_attrs.noalias.*);
+
+    -- 5. Scalar `usize` third parameter does not block `noalias` on `separated(p0, p1)`.
+    let d_sc = fc.decls.add();
+    var b_sc = luna_body_ir.BodyIrBuilder.new(d_sc);
+    let s0 = b_sc.push_local(p_meta).unwrap();
+    let _s1 = b_sc.push_local(p_meta).unwrap();
+    var sc_meta = p_meta;
+    sc_meta.ty = u_ty;
+    let _s2 = b_sc.push_local(sc_meta).unwrap();
+    let r_sc = b_sc.local_read(s0).unwrap();
+    let body_sc = b_sc.finish(r_sc).unwrap();
+    let ir_sc =
+        lower
+            .lower_body(
+                fc.ref,
+                body_sc.ref,
+                sum3a.ref,
+                words_p3_partial.as_slice(),
+                test_mono_key(d_sc),
+                test_phys_key(d_sc),
+                empty_args,
+            )
+            .unwrap();
+    std.panic.assert(ir_sc.params[0usize].ptr_attrs.noalias.*);
+    std.panic.assert(ir_sc.params[1usize].ptr_attrs.noalias.*);
+    std.panic.assert(not ir_sc.params[2usize].ptr_attrs.noalias.*);
+
+    -- 6. Unseparated quote `env_param(0)` denies `noalias`; separating both params from `env_param(0)` enables it.
+    let d_env = fc.decls.add();
+    var b_env = luna_body_ir.BodyIrBuilder.new(d_env);
+    var env_meta = p_meta;
+    env_meta.is_env_param = true;
+    let el = b_env.push_local(env_meta).unwrap();
+    b_env
+        .push_env_param(RuntimeEnvParam { local: el, hole_index: 0u16, by_pointer: true, ty: ptr.core })
+        .unwrap();
+    let ep0 = b_env.push_local(p_meta).unwrap();
+    let _ep1 = b_env.push_local(p_meta).unwrap();
+    let r_env = b_env.local_read(ep0).unwrap();
+    let body_env = b_env.finish(r_env).unwrap();
+
+    let ir_env_denied =
+        lower
+            .lower_body(
+                fc.ref,
+                body_env.ref,
+                sum2.ref,
+                words_sep.as_slice(),
+                test_mono_key(d_env),
+                test_phys_key(d_env),
+                empty_args,
+            )
+            .unwrap();
+    std.panic.assert(not ir_env_denied.params[0usize].ptr_attrs.noalias.*);
+    std.panic.assert(not ir_env_denied.params[1usize].ptr_attrs.noalias.*);
+
+    var words_env_sep = Vec<u32>.new();
+    push_test_fact(words_env_sep.ref, ACTION_SEPARATED, ROOT_PARAM, 0u32, ROOT_PARAM, 1u32);
+    push_test_fact(words_env_sep.ref, ACTION_SEPARATED, ROOT_PARAM, 0u32, ROOT_ENV_PARAM, 0u32);
+    push_test_fact(words_env_sep.ref, ACTION_SEPARATED, ROOT_PARAM, 1u32, ROOT_ENV_PARAM, 0u32);
+    let fp_env = words_env_sep.len().as(u32);
+    words_env_sep.push(1u32);
+    words_env_sep.push(3u32);
+    var sum_env = FnVerificationSummary.new(ErrorRowId.EMPTY, EffectRowId.EMPTY);
+    sum_env.memory_effect = 2u8;
+    sum_env.footprint = luna_base.ExtraSlice.new(0u32, fp_env).unwrap();
+    sum_env.param_contracts = luna_base.ExtraSlice.new(fp_env, 2u32).unwrap();
+    let ir_env_ok =
+        lower
+            .lower_body(
+                fc.ref,
+                body_env.ref,
+                sum_env.ref,
+                words_env_sep.as_slice(),
+                test_mono_key(d_env),
+                test_phys_key(d_env),
+                empty_args,
+            )
+            .unwrap();
+    std.panic.assert(ir_env_ok.params[0usize].ptr_attrs.noalias.*);
+    std.panic.assert(ir_env_ok.params[1usize].ptr_attrs.noalias.*);
+
+    -- 7. Projected-view `effect_members` MUST NOT establish whole-parameter `noalias`.
+    let proj_words = [
+        ACTION_SEPARATED,
+        ROOT_PARAM,
+        0u32,
+        0u32,
+        0u32,
+        ROOT_PARAM,
+        1u32,
+        0u32,
+        0u32,
+    ];
+    let members = [0u32, 99u32];
+    let fp_proj = decode_footprint_noalias(proj_words.as_slice(), members.as_slice());
+    std.panic.assert(fp_proj.valid);
+    std.panic.assert(fp_proj.sep_edges.is_empty());
 }

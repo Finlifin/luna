@@ -2,13 +2,17 @@
     `luna_flow_ir.verify` — `FlowGraph` 结构完整性与不变量校验器。
 
     核心职责：
-    - 校验根区域、节点/区域归属关系与 Packet 头部编码边界；
-    - 校验 `FlowOpKind.region_out` (`43u8`) 规范不变量（纯 Packet、0 状态链、`val_in.len == 1`、`aux[0] >= 1`、指向存活结构节点）；
-    - 校验 `gamma_switch` 与 `simd_op` 规范编码边界。
+    - 校验根区域、区域树无环与 `ExtraSlice` 边界；
+    - 校验存活节点与区域 `.nodes` 切片间的严格双射（零孤儿存活节点、零重复项、零残留死节点）；
+    - 校验 `val_in` 与区域 `results` 的边界、零死节点引用与 RVSDG/SSA 支配关系；
+    - 校验 `gamma_branch`、`gamma_switch`、`theta_loop` 区域输入/输出元数与值类型一致性；
+    - 校验线性状态链守恒（无悬空/重复/无中生有状态令牌）与区域 `purity_bound` 单调性；
+    - 校验 `region_out`、`simd_op`、`simd_mem`、`atomic_op`、`early_exit`、`read_cycle_counter` 与 `cpu_hint` 编码契约。
 -}
 use errors.FlowErr;
-use graph.FlowGraph;
-use ids.{FlowNodeId, FlowRegionId}
+use graph.{FlowGraph, FlowNodeHotRow, FlowRegionRow}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use luna_base.ExtraSlice;
 use luna_pool.TermId;
 use ops.{
     FLOW_RET_ABI_SRET,
@@ -16,88 +20,299 @@ use ops.{
     FlowAtomicOrdering,
     FlowCpuHint,
     FlowOpKind,
+    FlowPacket,
     SimdMemMode,
     SimdSubOp,
+    StateChainKind,
+    purity_rank,
 }
 use std.mem.Allocator;
 use std.prelude.*;
+
+fn slice_in_bounds(slice: ExtraSlice, extra_len: usize) -> bool {
+    slice.end_usize() <= extra_len
+}
+
+fn check_state_slice_unique(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    slice: ExtraSlice,
+) -> !FlowErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = slice.len_usize();
+    let base = slice.start_usize();
+    let chain_count = graph.state_chain_count();
+    for i in 0usize..n {
+        let wi = graph.extra_word(base + i).ok_or(FlowErr.InvalidStateChain)!;
+        let si = StateChainId.new(wi).ok_or(FlowErr.InvalidStateChain)!;
+        return error FlowErr.InvalidStateChain while si.index() >= chain_count;
+        for j in 0usize..i {
+            let wj = graph.extra_word(base + j).ok_or(FlowErr.InvalidStateChain)!;
+            return error FlowErr.StateEdgeNotLinear while wi == wj;
+        }
+    }
+}
+
+fn state_slice_contains(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    slice: ExtraSlice,
+    raw: u32,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = slice.len_usize();
+    let base = slice.start_usize();
+    for i in 0usize..n {
+        if graph.extra_word(base + i) == raw {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_region_state_conservation(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    row: FlowRegionRow,
+) -> !FlowErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    check_state_slice_unique(graph, row.state_in)!;
+    check_state_slice_unique(graph, row.state_out)!;
+    return error FlowErr.StateEdgeNotLinear while row.state_in.len() != row.state_out.len();
+    for i in 0usize..row.state_in.len_usize() {
+        let w = graph.extra_word(row.state_in.start_usize() + i).ok_or(FlowErr.InvalidStateChain)!;
+        return error FlowErr.StateEdgeNotLinear while not state_slice_contains(graph, row.state_out, w);
+    }
+}
+
+fn check_val_dominates(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    node_pos: Slice<u32>,
+    use_rid: FlowRegionId,
+    use_pos: u32,
+    v: FlowValId,
+) -> !FlowErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if v.is_node_out() {
+        let def_nid = FlowNodeId.from_index(v.slot_index()).ok_or(FlowErr.InvalidValId)!;
+        let def_hot = graph.hot_row(def_nid).ok_or(FlowErr.InvalidValId)!;
+        return error FlowErr.InvalidValId while def_hot.flags.is_dead;
+        let def_pos = node_pos.get(def_nid.index()).unwrap_or(u32.MAX);
+        return error FlowErr.RegionNotClosed while def_pos == u32.MAX;
+        let def_rid = def_hot.region;
+        if def_rid == use_rid {
+            if use_pos != u32.MAX {
+                return error FlowErr.NestingInvariantViolation while def_pos >= use_pos;
+            }
+            return;
+        }
+        var cur = use_rid;
+        var hops: usize = 0usize;
+        let limit = graph.region_count();
+        while hops <= limit {
+            let crow = graph.region_row(cur).ok_or(FlowErr.InvalidRegionId)!;
+            let parent? = crow.parent else { return error FlowErr.NestingInvariantViolation; }
+            if parent == def_rid {
+                let own? = crow.owner_node else { return error FlowErr.NestingInvariantViolation; }
+                let own_pos = node_pos.get(own.index()).unwrap_or(u32.MAX);
+                return error FlowErr.NestingInvariantViolation while own_pos == u32.MAX or def_pos >= own_pos;
+                return;
+            }
+            cur = parent;
+            hops += 1usize;
+        }
+        return error FlowErr.NestingInvariantViolation;
+    }
+
+    -- `region_arg`: `graph.sret_param` is a function-scope implicit parameter;
+    -- otherwise must be declared in `use_rid.args` or an enclosing ancestor region's `.args`.
+    if graph.sret_param.* == v {
+        return;
+    }
+    let raw = v.raw_u32();
+    var cur_opt: ?FlowRegionId = use_rid;
+    var hops: usize = 0usize;
+    let limit = graph.region_count();
+    while cur_opt is rid? do {
+        return error FlowErr.RegionCycleDetected while hops > limit;
+        let crow = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
+        for k in 0usize..crow.args.len_usize() {
+            if graph.extra_word(crow.args.start_usize() + k) == raw {
+                return;
+            }
+        }
+        cur_opt = crow.parent;
+        hops += 1usize;
+    }
+    error FlowErr.InvalidValId
+}
+
+fn types_compatible(expected_term: TermId, actual_opt: ?luna_pool.TypeId) -> bool {
+    let actual? = actual_opt else { return true; }
+    let actual_term = actual.term();
+    if actual_term == expected_term {
+        return true;
+    }
+    if
+        actual_term == TermId.ty_noreturn
+            or expected_term == TermId.ty_unit
+            or expected_term == TermId.ty_void
+    {
+        return true;
+    }
+    -- Native lowering lowers compound/optional/aggregate TermIds (>= 52) to physical scalar/pointer carriers.
+    if
+        (expected_term.raw_u32() >= 52u32 and actual_term.raw_u32() <= 51u32)
+            or (actual_term.raw_u32() >= 52u32 and expected_term.raw_u32() <= 51u32)
+    {
+        return true;
+    }
+    false
+}
+
+fn check_gamma_arm_outputs(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    arm_rid: FlowRegionId,
+    arm_row: FlowRegionRow,
+    pkt: FlowPacket,
+    any_arm_has_results: bool,
+) -> !FlowErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n_out = pkt.val_out_tys.len_usize();
+    let arm_res_n = arm_row.results.len_usize();
+    if arm_res_n == 0usize and (not any_arm_has_results or graph.arm_always_exits(arm_rid)) {
+        return;
+    }
+    if n_out == 0usize {
+        return error FlowErr.MalformedPacket while arm_res_n != 0usize;
+        return;
+    }
+    return error FlowErr.MalformedPacket while arm_res_n != n_out;
+    for k in 0usize..n_out {
+        let expected_raw = graph.extra_word(pkt.val_out_tys.start_usize() + k).ok_or(FlowErr.MalformedPacket)!;
+        let expected_term = TermId.from_raw(expected_raw).ok_or(FlowErr.MalformedPacket)!;
+        let res_raw = graph.extra_word(arm_row.results.start_usize() + k).ok_or(FlowErr.MalformedPacket)!;
+        let res_val = FlowValId.new(res_raw).ok_or(FlowErr.InvalidValId)!;
+        return error FlowErr.MalformedPacket while not types_compatible(
+            expected_term,
+            graph.value_type(res_val),
+        );
+    }
+}
+
+fn op_requires_state_preservation(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    hot: FlowNodeHotRow,
+    pkt: FlowPacket,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    hot.op match {
+        .mem_store or .bit_mem_write or .atomic_op => true,
+        .simd_mem => {
+            if graph.packet_aux(pkt, 0usize) is mode_raw? do {
+                if SimdMemMode.decode(mode_raw) is mode? do {
+                    return mode.is_store();
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
 
 pub fn verify_flow_graph(graph: *FlowGraph<.A = A, .allocator = alloc>) -> !FlowErr void
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(graph, .heap) and system(),
+    outcomes read(graph, graph.all_views()) and heap_effect(),
 {
+    let region_count = graph.region_count();
+    let node_count = graph.node_count();
+    let extra_len = graph.extra_len();
     let root? = graph.root_region.* else { return error FlowErr.InvalidRegionId; }
-    return error FlowErr.InvalidRegionId while root.index() >= graph.region_count();
+    return error FlowErr.InvalidRegionId while root.index() >= region_count;
     return error FlowErr.InvalidStateChain while graph.state_chain_count() == 0usize;
+    return error FlowErr.InvalidStateChain while graph.state_chain_kind(StateChainId.root_io)
+        != StateChainKind.system_io;
+    let root_row = graph.region_row(root).ok_or(FlowErr.InvalidRegionId)!;
+    return error FlowErr.InvalidRegionId while root_row.parent.is_some() or root_row.owner_node.is_some();
 
-    -- 1. 验证每个区域父链无环且不越界
-    for r in 0usize..graph.region_count() {
+    -- 1. 验证每个区域父链无环、ExtraSlice 不越界、参数与状态链守恒、以及区域纯度单调性
+    for r in 0usize..region_count {
         let rid = FlowRegionId.from_index(r).ok_or(FlowErr.InvalidRegionId)!;
         let row? = graph.region_row(rid) else { return error FlowErr.InvalidRegionId; }
+        return error FlowErr.MalformedPacket while not slice_in_bounds(row.args, extra_len)
+            or not slice_in_bounds(row.results, extra_len)
+            or not slice_in_bounds(row.state_in, extra_len)
+            or not slice_in_bounds(row.state_out, extra_len)
+            or not slice_in_bounds(row.nodes, extra_len);
+
         var cur = row.parent;
         var hops: usize = 0usize;
         while cur is p? do {
-            return error FlowErr.InvalidRegionId while p.index() >= graph.region_count();
+            return error FlowErr.InvalidRegionId while p.index() >= region_count;
             hops += 1usize;
-            return error FlowErr.RegionCycleDetected while hops > graph.region_count();
+            return error FlowErr.RegionCycleDetected while hops > region_count;
             cur = graph.region_row(p).unwrap().parent;
         }
+
+        if row.parent is p? do {
+            let prow = graph.region_row(p).ok_or(FlowErr.InvalidRegionId)!;
+            return error FlowErr.PurityMonotonicityViolation while purity_rank(row.purity_bound)
+                < purity_rank(prow.purity_bound);
+        }
+
+        if row.owner_node is own? do {
+            let own_hot = graph.hot_row(own).ok_or(FlowErr.InvalidNodeId)!;
+            return error FlowErr.MalformedPacket while own_hot.flags.is_dead;
+            if row.parent is p? do {
+                return error FlowErr.RegionNotClosed while own_hot.region != p;
+            }
+        }
+
+        -- 校验区域 args 为有效且无重复的 region_arg
+        for k in 0usize..row.args.len_usize() {
+            let aw = graph.extra_word(row.args.start_usize() + k).ok_or(FlowErr.InvalidValId)!;
+            let av = FlowValId.new(aw).ok_or(FlowErr.InvalidValId)!;
+            return error FlowErr.InvalidValId while not av.is_region_arg();
+            for j in 0usize..k {
+                let prev_aw = graph.extra_word(row.args.start_usize() + j).ok_or(FlowErr.InvalidValId)!;
+                return error FlowErr.MalformedPacket while prev_aw == aw;
+            }
+        }
+
+        check_region_state_conservation(graph, row)!;
     }
 
-    -- 2. 验证每个存活节点的区域归属、Packet 结构与状态链引用
-    for i in 0usize..graph.node_count() {
+    -- 2. 先校验每节点的基础编码契约（确保畸形 op 包精确报告 MalformedPacket）
+    for i in 0usize..node_count {
         let nid = FlowNodeId.from_index(i).ok_or(FlowErr.InvalidNodeId)!;
         let hot? = graph.hot_row(nid) else { return error FlowErr.InvalidNodeId; }
         continue while hot.flags.is_dead;
-        return error FlowErr.RegionNotClosed while hot.region.index() >= graph.region_count();
         if hot.flags.is_packet {
             let pkt? = graph.decode_packet(nid) else { return error FlowErr.MalformedPacket; }
-            for j in 0usize..pkt.state_in.len_usize() {
-                let _s? = graph.packet_state_in(pkt, j) else { return error FlowErr.InvalidStateChain; }
-            }
-            for j in 0usize..pkt.state_out.len_usize() {
-                let _s? = graph.packet_state_out(pkt, j) else { return error FlowErr.InvalidStateChain; }
-            }
-
-            -- 3. #212 §1 规范 `gamma_switch` 头校验：[num_cases, default_rid_or_0, tag_0, arm_rid_0, ...]
-            if hot.op.code() == FlowOpKind.gamma_switch.code() {
-                return error FlowErr.MalformedPacket while pkt.val_in.len_usize() < 1usize;
-                return error FlowErr.MalformedPacket while pkt.aux.len_usize() < 2usize;
-                let num_cases = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
-                let default_raw = graph.packet_aux(pkt, 1usize).ok_or(FlowErr.MalformedPacket)!;
-                let expected_len = 2usize + 2usize * num_cases.as(usize);
-                return error FlowErr.MalformedPacket while pkt.aux.len_usize() != expected_len;
-                if default_raw != 0u32 {
-                    let drid? = FlowRegionId.new(default_raw) else { return error FlowErr.InvalidRegionId; }
-                    let drow? = graph.region_row(drid) else { return error FlowErr.InvalidRegionId; }
-                    return error FlowErr.MalformedPacket while not (drow.kind matches .gamma);
-                    if drow.owner_node is own? do {
-                        return error FlowErr.MalformedPacket while own.raw_u32() != nid.raw_u32();
-                    }
-                }
-                for ci in 0usize..num_cases.as(usize) {
-                    let tag_i = graph.packet_aux(pkt, 2usize + 2usize * ci).ok_or(FlowErr.MalformedPacket)!;
-                    let arm_raw =
-                        graph.packet_aux(pkt, 3usize + 2usize * ci).ok_or(FlowErr.MalformedPacket)!;
-                    for cj in 0usize..ci {
-                        let tag_j =
-                            graph.packet_aux(pkt, 2usize + 2usize * cj).ok_or(FlowErr.MalformedPacket)!;
-                        return error FlowErr.MalformedPacket while tag_i == tag_j;
-                    }
-                    return error FlowErr.InvalidRegionId while arm_raw == 0u32;
-                    let arid? = FlowRegionId.new(arm_raw) else { return error FlowErr.InvalidRegionId; }
-                    let arow? = graph.region_row(arid) else { return error FlowErr.InvalidRegionId; }
-                    return error FlowErr.MalformedPacket while not (arow.kind matches .gamma);
-                    if arow.owner_node is own? do {
-                        return error FlowErr.MalformedPacket while own.raw_u32() != nid.raw_u32();
-                    }
-                }
-            }
-
-            -- 4. #212 §2 规范 `simd_op`（纯节点）与 `simd_mem`（有状态节点）契约校验
             if hot.op.code() == FlowOpKind.simd_op.code() {
                 return error FlowErr.MalformedPacket while hot.flags.has_state_edge;
                 return error FlowErr.MalformedPacket while pkt.state_in.len_usize() != 0usize;
@@ -113,8 +328,6 @@ where
                 let width_bytes = graph.packet_aux(pkt, 1usize).ok_or(FlowErr.MalformedPacket)!;
                 return error FlowErr.MalformedPacket while width_bytes != 16u32 and width_bytes != 32u32;
             }
-
-            -- 5. #300 Wave-4 规范 `region_out` (43u8) 多输出投影契约校验：纯、0 状态链、`val_in=[owner]`, `aux=[out_idx>=1]`
             if hot.op.code() == FlowOpKind.region_out.code() {
                 return error FlowErr.MalformedPacket while hot.flags.has_state_edge;
                 return error FlowErr.MalformedPacket while pkt.state_in.len_usize() != 0usize;
@@ -134,13 +347,9 @@ where
                     != FlowOpKind.gamma_branch.code()
                     and own_hot.op.code() != FlowOpKind.gamma_switch.code()
                     and own_hot.op.code() != FlowOpKind.theta_loop.code();
-                -- A theta may carry additional private values, but only
-                -- its declared result prefix is available for projection.
                 let owner = graph.decode_packet(own_nid).ok_or(FlowErr.MalformedPacket)!;
                 return error FlowErr.MalformedPacket while out_idx >= owner.val_out_tys.len();
             }
-
-            -- 6. Wave-8 规范 `atomic_op` (69u8) 与 `cpu_hint` (70u8) 契约校验
             if hot.op.code() == FlowOpKind.atomic_op.code() {
                 return error FlowErr.MalformedPacket while pkt.aux.len_usize() < 3usize;
                 let aop_raw = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
@@ -235,7 +444,9 @@ where
                 }
             }
         } else {
-            return error FlowErr.MalformedPacket while hot.op.code() == FlowOpKind.gamma_switch.code()
+            return error FlowErr.MalformedPacket while hot.op.code() == FlowOpKind.gamma_branch.code()
+                or hot.op.code() == FlowOpKind.gamma_switch.code()
+                or hot.op.code() == FlowOpKind.theta_loop.code()
                 or hot.op.code() == FlowOpKind.simd_op.code()
                 or hot.op.code() == FlowOpKind.simd_mem.code()
                 or hot.op.code() == FlowOpKind.region_out.code()
@@ -243,6 +454,682 @@ where
                 or hot.op.code() == FlowOpKind.cpu_hint.code()
                 or hot.op == .early_exit
                 or hot.op == .read_cycle_counter;
+            return error FlowErr.StateEdgeNotLinear while hot.flags.has_state_edge;
         }
     }
+
+    -- 3. 存活节点与区域 `.nodes` 切片双射校验（同时记录每节点的区域内拓扑位置以支持 O(1) 支配验证）
+    var node_pos = Vec<u32>.with_capacity(node_count);
+    for _ in 0usize..node_count {
+        node_pos.push(u32.MAX);
+    }
+
+    for r in 0usize..region_count {
+        let rid = FlowRegionId.from_index(r).ok_or(FlowErr.InvalidRegionId)!;
+        let row = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
+        let n_nodes = row.nodes.len_usize();
+        for pos in 0usize..n_nodes {
+            let nw = graph.extra_word(row.nodes.start_usize() + pos).ok_or(FlowErr.InvalidNodeId)!;
+            let nid = FlowNodeId.new(nw).ok_or(FlowErr.InvalidNodeId)!;
+            let hot = graph.hot_row(nid).ok_or(FlowErr.InvalidNodeId)!;
+            return error FlowErr.InvalidNodeId while hot.flags.is_dead;
+            return error FlowErr.RegionNotClosed while hot.region != rid;
+            return error FlowErr.MalformedPacket while node_pos[nid.index()].* != u32.MAX;
+            let _ = node_pos.set(nid.index(), pos.as(u32));
+        }
+    }
+
+    for i in 0usize..node_count {
+        let nid = FlowNodeId.from_index(i).ok_or(FlowErr.InvalidNodeId)!;
+        let hot = graph.hot_row(nid).ok_or(FlowErr.InvalidNodeId)!;
+        continue while hot.flags.is_dead;
+        return error FlowErr.RegionNotClosed while hot.region.index() >= region_count;
+        return error FlowErr.RegionNotClosed while node_pos[i].* == u32.MAX;
+    }
+
+    -- 3. 验证每个存活节点的纯度单调性、Packet 结构、val_in 支配、状态链守恒与结构节点元数/类型
+    for i in 0usize..node_count {
+        let nid = FlowNodeId.from_index(i).ok_or(FlowErr.InvalidNodeId)!;
+        let hot? = graph.hot_row(nid) else { return error FlowErr.InvalidNodeId; }
+        continue while hot.flags.is_dead;
+        let rrow = graph.region_row(hot.region).ok_or(FlowErr.RegionNotClosed)!;
+        return error FlowErr.PurityMonotonicityViolation while purity_rank(hot.flags.purity())
+            < purity_rank(rrow.purity_bound);
+
+        if hot.flags.is_packet {
+            let pkt? = graph.decode_packet(nid) else { return error FlowErr.MalformedPacket; }
+            let use_pos = node_pos[i].*;
+
+            -- 3a. val_in 边界、零死节点引用与 RVSDG/SSA 支配校验
+            for j in 0usize..pkt.val_in.len_usize() {
+                let v? = graph.packet_val_in(pkt, j) else { return error FlowErr.InvalidValId; }
+                check_val_dominates(graph, node_pos.as_slice(), hot.region, use_pos, v)!;
+            }
+
+            -- 3b. 节点级状态链有效性、去重与守恒校验
+            check_state_slice_unique(graph, pkt.state_in)!;
+            check_state_slice_unique(graph, pkt.state_out)!;
+            let has_state_words = pkt.state_in.len_usize() > 0usize or pkt.state_out.len_usize() > 0usize;
+            return error FlowErr.StateEdgeNotLinear while has_state_words and not hot.flags.has_state_edge;
+            for j in 0usize..pkt.state_out.len_usize() {
+                let w = graph.extra_word(pkt.state_out.start_usize() + j).ok_or(FlowErr.InvalidStateChain)!;
+                return error FlowErr.StateEdgeNotLinear while not state_slice_contains(
+                    graph,
+                    pkt.state_in,
+                    w,
+                );
+            }
+            if
+                pkt.state_in.len_usize() > 0usize
+                    and op_requires_state_preservation(graph, hot, pkt)
+            {
+                return error FlowErr.StateEdgeNotLinear while pkt.state_out.len() != pkt.state_in.len();
+            }
+
+            -- 3c. `gamma_branch` 区域归属、输入/输出元数与值类型一致性
+            if hot.op.code() == FlowOpKind.gamma_branch.code() {
+                return error FlowErr.MalformedPacket while pkt.val_in.len_usize() < 1usize;
+                return error FlowErr.MalformedPacket while pkt.aux.len_usize() < 2usize;
+                let then_raw = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+                let else_raw = graph.packet_aux(pkt, 1usize).ok_or(FlowErr.MalformedPacket)!;
+                let then_rid = FlowRegionId.new(then_raw).ok_or(FlowErr.InvalidRegionId)!;
+                let else_rid = FlowRegionId.new(else_raw).ok_or(FlowErr.InvalidRegionId)!;
+                return error FlowErr.MalformedPacket while then_rid == else_rid;
+                let then_row = graph.region_row(then_rid).ok_or(FlowErr.InvalidRegionId)!;
+                let else_row = graph.region_row(else_rid).ok_or(FlowErr.InvalidRegionId)!;
+                return error FlowErr.MalformedPacket while not (then_row.kind matches .gamma)
+                    or not (else_row.kind matches .gamma);
+                return error FlowErr.RegionNotClosed while then_row.parent != hot.region
+                    or else_row.parent != hot.region;
+                if then_row.owner_node is own? do {
+                    return error FlowErr.MalformedPacket while own.raw_u32() != nid.raw_u32();
+                } else {
+                    return error FlowErr.MalformedPacket;
+                }
+                if else_row.owner_node is own? do {
+                    return error FlowErr.MalformedPacket while own.raw_u32() != nid.raw_u32();
+                } else {
+                    return error FlowErr.MalformedPacket;
+                }
+                return error FlowErr.MalformedPacket while then_row.args.len() != else_row.args.len();
+                let arm_args = then_row.args.len_usize();
+                return error FlowErr.MalformedPacket while arm_args > 0usize
+                    and arm_args + 1usize != pkt.val_in.len_usize();
+                for k in 0usize..arm_args {
+                    let in_v = graph.packet_val_in(pkt, 1usize + k).ok_or(FlowErr.InvalidValId)!;
+                    let ta_raw = graph.extra_word(then_row.args.start_usize() + k).ok_or(FlowErr.InvalidValId)!;
+                    let ea_raw = graph.extra_word(else_row.args.start_usize() + k).ok_or(FlowErr.InvalidValId)!;
+                    let ta_v = FlowValId.new(ta_raw).ok_or(FlowErr.InvalidValId)!;
+                    let ea_v = FlowValId.new(ea_raw).ok_or(FlowErr.InvalidValId)!;
+                    if graph.value_type(in_v) is in_ty? do {
+                        return error FlowErr.MalformedPacket while not types_compatible(
+                            in_ty.term(),
+                            graph.value_type(ta_v),
+                        ) or not types_compatible(in_ty.term(), graph.value_type(ea_v));
+                    }
+                }
+                let then_exits = then_row.results.len_usize() == 0usize and graph.arm_always_exits(then_rid);
+                let else_exits = else_row.results.len_usize() == 0usize and graph.arm_always_exits(else_rid);
+                let any_arm_res = then_row.results.len_usize() > 0usize or else_row.results.len_usize() > 0usize;
+                if not then_exits and not else_exits {
+                    return error FlowErr.MalformedPacket while then_row.results.len() != else_row.results.len();
+                }
+                check_gamma_arm_outputs(graph, then_rid, then_row, pkt, any_arm_res)!;
+                check_gamma_arm_outputs(graph, else_rid, else_row, pkt, any_arm_res)!;
+            }
+
+            -- 3d. `theta_loop` 区域归属、输入/输出元数与循环携带值类型一致性
+            if hot.op.code() == FlowOpKind.theta_loop.code() {
+                return error FlowErr.MalformedPacket while pkt.aux.len_usize() < 1usize;
+                let body_raw = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+                let body_rid = FlowRegionId.new(body_raw).ok_or(FlowErr.InvalidRegionId)!;
+                let body_row = graph.region_row(body_rid).ok_or(FlowErr.InvalidRegionId)!;
+                return error FlowErr.MalformedPacket while not (body_row.kind matches .theta);
+                return error FlowErr.RegionNotClosed while body_row.parent != hot.region;
+                if body_row.owner_node is own? do {
+                    return error FlowErr.MalformedPacket while own.raw_u32() != nid.raw_u32();
+                } else {
+                    return error FlowErr.MalformedPacket;
+                }
+                let n_args = body_row.args.len_usize();
+                let n_res = body_row.results.len_usize();
+                return error FlowErr.MalformedPacket while pkt.val_in.len_usize() != n_args;
+                if n_args > 0usize or n_res > 0usize {
+                    return error FlowErr.MalformedPacket while n_res != n_args + 1usize;
+                }
+                let n_out = pkt.val_out_tys.len_usize();
+                return error FlowErr.MalformedPacket while n_out > n_res;
+                for c in 0usize..n_args {
+                    let init_v = graph.packet_val_in(pkt, c).ok_or(FlowErr.InvalidValId)!;
+                    let arg_raw = graph.extra_word(body_row.args.start_usize() + c).ok_or(FlowErr.InvalidValId)!;
+                    let back_raw =
+                        graph.extra_word(body_row.results.start_usize() + 1usize + c).ok_or(FlowErr.InvalidValId)!;
+                    let arg_v = FlowValId.new(arg_raw).ok_or(FlowErr.InvalidValId)!;
+                    let back_v = FlowValId.new(back_raw).ok_or(FlowErr.InvalidValId)!;
+                    let init_ty = graph.value_type(init_v);
+                    let arg_ty = graph.value_type(arg_v);
+                    let back_ty = graph.value_type(back_v);
+                    if init_ty is it? do {
+                        return error FlowErr.MalformedPacket while not types_compatible(it.term(), arg_ty)
+                            or not types_compatible(it.term(), back_ty);
+                    }
+                    if arg_ty is at? do {
+                        return error FlowErr.MalformedPacket while not types_compatible(at.term(), back_ty);
+                    }
+                    if n_out == n_args {
+                        let out_raw =
+                            graph.extra_word(pkt.val_out_tys.start_usize() + c).ok_or(FlowErr.MalformedPacket)!;
+                        let out_term = TermId.from_raw(out_raw).ok_or(FlowErr.MalformedPacket)!;
+                        return error FlowErr.MalformedPacket while not types_compatible(out_term, init_ty)
+                            or not types_compatible(out_term, arg_ty)
+                            or not types_compatible(out_term, back_ty);
+                    } else if n_out == n_args + 1usize {
+                        let out_raw =
+                            graph
+                                .extra_word(pkt.val_out_tys.start_usize() + 1usize + c)
+                                .ok_or(FlowErr.MalformedPacket)!;
+                        let out_term = TermId.from_raw(out_raw).ok_or(FlowErr.MalformedPacket)!;
+                        return error FlowErr.MalformedPacket while not types_compatible(out_term, init_ty)
+                            or not types_compatible(out_term, arg_ty)
+                            or not types_compatible(out_term, back_ty);
+                    }
+                }
+            }
+
+            -- 3e. #212 §1 规范 `gamma_switch` 头校验：[num_cases, default_rid_or_0, tag_0, arm_rid_0, ...]
+            if hot.op.code() == FlowOpKind.gamma_switch.code() {
+                return error FlowErr.MalformedPacket while pkt.val_in.len_usize() < 1usize;
+                return error FlowErr.MalformedPacket while pkt.aux.len_usize() < 2usize;
+                let num_cases = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+                let default_raw = graph.packet_aux(pkt, 1usize).ok_or(FlowErr.MalformedPacket)!;
+                let expected_len = 2usize + 2usize * num_cases.as(usize);
+                return error FlowErr.MalformedPacket while pkt.aux.len_usize() != expected_len;
+                var expected_arm_res: ?usize = null;
+                var any_switch_res = false;
+                if default_raw != 0u32 {
+                    let drid? = FlowRegionId.new(default_raw) else { return error FlowErr.InvalidRegionId; }
+                    let drow? = graph.region_row(drid) else { return error FlowErr.InvalidRegionId; }
+                    if drow.results.len_usize() > 0usize {
+                        any_switch_res = true;
+                    }
+                }
+                for ci in 0usize..num_cases.as(usize) {
+                    let arm_raw =
+                        graph.packet_aux(pkt, 3usize + 2usize * ci).ok_or(FlowErr.MalformedPacket)!;
+                    if arm_raw != 0u32 {
+                        if FlowRegionId.new(arm_raw) is arid? do {
+                            if graph.region_row(arid) is arow? do {
+                                if arow.results.len_usize() > 0usize {
+                                    any_switch_res = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if default_raw != 0u32 {
+                    let drid? = FlowRegionId.new(default_raw) else { return error FlowErr.InvalidRegionId; }
+                    let drow? = graph.region_row(drid) else { return error FlowErr.InvalidRegionId; }
+                    return error FlowErr.MalformedPacket while not (drow.kind matches .gamma);
+                    return error FlowErr.RegionNotClosed while drow.parent != hot.region;
+                    if drow.owner_node is own? do {
+                        return error FlowErr.MalformedPacket while own.raw_u32() != nid.raw_u32();
+                    } else {
+                        return error FlowErr.MalformedPacket;
+                    }
+                    check_gamma_arm_outputs(graph, drid, drow, pkt, any_switch_res)!;
+                    if not (drow.results.len_usize() == 0usize and graph.arm_always_exits(drid)) {
+                        expected_arm_res = drow.results.len_usize();
+                    }
+                }
+                for ci in 0usize..num_cases.as(usize) {
+                    let tag_i = graph.packet_aux(pkt, 2usize + 2usize * ci).ok_or(FlowErr.MalformedPacket)!;
+                    let arm_raw =
+                        graph.packet_aux(pkt, 3usize + 2usize * ci).ok_or(FlowErr.MalformedPacket)!;
+                    for cj in 0usize..ci {
+                        let tag_j =
+                            graph.packet_aux(pkt, 2usize + 2usize * cj).ok_or(FlowErr.MalformedPacket)!;
+                        return error FlowErr.MalformedPacket while tag_i == tag_j;
+                    }
+                    return error FlowErr.InvalidRegionId while arm_raw == 0u32;
+                    let arid? = FlowRegionId.new(arm_raw) else { return error FlowErr.InvalidRegionId; }
+                    let arow? = graph.region_row(arid) else { return error FlowErr.InvalidRegionId; }
+                    return error FlowErr.MalformedPacket while not (arow.kind matches .gamma);
+                    return error FlowErr.RegionNotClosed while arow.parent != hot.region;
+                    if arow.owner_node is own? do {
+                        return error FlowErr.MalformedPacket while own.raw_u32() != nid.raw_u32();
+                    } else {
+                        return error FlowErr.MalformedPacket;
+                    }
+                    check_gamma_arm_outputs(graph, arid, arow, pkt, any_switch_res)!;
+                    if not (arow.results.len_usize() == 0usize and graph.arm_always_exits(arid)) {
+                        if expected_arm_res is want? do {
+                            return error FlowErr.MalformedPacket while arow.results.len_usize() != want;
+                        } else {
+                            expected_arm_res = arow.results.len_usize();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    -- 4. 验证每个区域的 results 端口引用有效存活值且在区域出口处受支配
+    for r in 0usize..region_count {
+        let rid = FlowRegionId.from_index(r).ok_or(FlowErr.InvalidRegionId)!;
+        let row = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
+        for k in 0usize..row.results.len_usize() {
+            let rw = graph.extra_word(row.results.start_usize() + k).ok_or(FlowErr.InvalidValId)!;
+            let rv = FlowValId.new(rw).ok_or(FlowErr.InvalidValId)!;
+            check_val_dominates(graph, node_pos.as_slice(), rid, u32.MAX, rv)!;
+        }
+    }
+}
+
+fn verify_test_cold() -> graph.FlowNodeColdRow {
+    graph.FlowNodeColdRow {
+        span: luna_base.ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+}
+
+test verify_flow_graph_catches_dead_refs_dominance_bijection_arity_state_and_purity {
+    var pool = luna_pool.SemanticPool.new();
+    let ty_i32 = luna_pool.TypeId.from_term(pool.ref, TermId.ty_i32).unwrap();
+    let ty_bool = luna_pool.TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let decl = luna_base.DeclId.new(901u32).unwrap();
+    let pkey = luna_iir.PhysicalCodegenKey {
+        decl: decl,
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: luna_iir.EnvAbiKind.empty_env,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+    let empty_st = Slice<StateChainId>.empty();
+
+    -- 1. Negative: `val_in` referencing a dead node -> `FlowErr.InvalidValId`
+    var g_dead = FlowGraph.new(pkey, luna_base.SymId.empty);
+    let r_dead =
+        g_dead
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g_dead.root_region = r_dead;
+    let dead_c =
+        g_dead
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: ops.FlowNodeFlags.PURE_INLINE.with_dead(true),
+                    region: r_dead,
+                    result_ty: ty_i32,
+                    data: 1u64,
+                },
+                verify_test_cold(),
+                luna_pool.RuntimeEnvId.empty,
+            );
+    let user_pkt =
+        g_dead
+            .encode_packet(
+                [FlowValId.out_at(dead_c.raw_u32()).unwrap()].as_slice(),
+                empty_st,
+                [ty_i32].as_slice(),
+                empty_st,
+                Slice<u32>.empty(),
+            );
+    let user_n =
+        g_dead
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_unary,
+                    flags: ops.FlowNodeFlags.PURE_PACKET,
+                    region: r_dead,
+                    result_ty: ty_i32,
+                    data: user_pkt,
+                },
+                verify_test_cold(),
+                luna_pool.RuntimeEnvId.empty,
+            );
+    var r_dead_row = g_dead.region_row(r_dead).unwrap();
+    r_dead_row.nodes = g_dead.push_extra_words([user_n.raw_u32()].as_slice());
+    let _ = g_dead.try_update_region_row(r_dead, r_dead_row) match {
+        _! => {},
+        error _ => std.panic.panic("update failed"),
+    }
+    std.panic.assert(verify_flow_graph(g_dead.ref) matches error FlowErr.InvalidValId);
+
+    -- 2. Negative: dead node still left in `region.nodes` -> `FlowErr.InvalidNodeId`
+    r_dead_row.nodes = g_dead.push_extra_words([dead_c.raw_u32(), user_n.raw_u32()].as_slice());
+    let _ = g_dead.try_update_region_row(r_dead, r_dead_row) match {
+        _! => {},
+        error _ => std.panic.panic("update failed"),
+    }
+    std.panic.assert(verify_flow_graph(g_dead.ref) matches error FlowErr.InvalidNodeId);
+
+    -- 3. Negative: orphan live node (missing from `region.nodes`) -> `FlowErr.RegionNotClosed`
+    r_dead_row.nodes = ExtraSlice.EMPTY;
+    let _ = g_dead.try_update_region_row(r_dead, r_dead_row) match {
+        _! => {},
+        error _ => std.panic.panic("update failed"),
+    }
+    std.panic.assert(verify_flow_graph(g_dead.ref) matches error FlowErr.RegionNotClosed);
+
+    -- 4. Negative: same-region SSA dominance violation (use-before-def) -> `FlowErr.NestingInvariantViolation`
+    var g_dom = FlowGraph.new(pkey, luna_base.SymId.empty);
+    let r_dom =
+        g_dom
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g_dom.root_region = r_dom;
+    let def_n =
+        g_dom
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: ops.FlowNodeFlags.PURE_INLINE,
+                    region: r_dom,
+                    result_ty: ty_i32,
+                    data: 7u64,
+                },
+                verify_test_cold(),
+                luna_pool.RuntimeEnvId.empty,
+            );
+    let use_pkt =
+        g_dom
+            .encode_packet(
+                [FlowValId.out_at(def_n.raw_u32()).unwrap()].as_slice(),
+                empty_st,
+                [ty_i32].as_slice(),
+                empty_st,
+                Slice<u32>.empty(),
+            );
+    let use_n =
+        g_dom
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_unary,
+                    flags: ops.FlowNodeFlags.PURE_PACKET,
+                    region: r_dom,
+                    result_ty: ty_i32,
+                    data: use_pkt,
+                },
+                verify_test_cold(),
+                luna_pool.RuntimeEnvId.empty,
+            );
+    var r_dom_row = g_dom.region_row(r_dom).unwrap();
+    -- Reversed order: `use_n` before `def_n` violates dominance!
+    r_dom_row.nodes = g_dom.push_extra_words([use_n.raw_u32(), def_n.raw_u32()].as_slice());
+    let _ = g_dom.try_update_region_row(r_dom, r_dom_row) match {
+        _! => {},
+        error _ => std.panic.panic("update failed"),
+    }
+    std.panic.assert(verify_flow_graph(g_dom.ref) matches error FlowErr.NestingInvariantViolation);
+    -- Duplicate entry in `.nodes` -> `FlowErr.MalformedPacket`
+    r_dom_row.nodes = g_dom.push_extra_words([def_n.raw_u32(), def_n.raw_u32(), use_n.raw_u32()].as_slice());
+    let _ = g_dom.try_update_region_row(r_dom, r_dom_row) match {
+        _! => {},
+        error _ => std.panic.panic("update failed"),
+    }
+    std.panic.assert(verify_flow_graph(g_dom.ref) matches error FlowErr.MalformedPacket);
+    -- Fixing topological order passes cleanly.
+    r_dom_row.nodes = g_dom.push_extra_words([def_n.raw_u32(), use_n.raw_u32()].as_slice());
+    let _ = g_dom.try_update_region_row(r_dom, r_dom_row) match {
+        _! => {},
+        error _ => std.panic.panic("update failed"),
+    }
+    verify_flow_graph(g_dom.ref).unwrap();
+
+    -- 5. Negative: `gamma_branch` output arity & type mismatch -> `FlowErr.MalformedPacket`
+    var g_gam = FlowGraph.new(pkey, luna_base.SymId.empty);
+    let r_root =
+        g_gam
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g_gam.root_region = r_root;
+    let cond_n =
+        g_gam
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: ops.FlowNodeFlags.PURE_INLINE,
+                    region: r_root,
+                    result_ty: ty_bool,
+                    data: 1u64,
+                },
+                verify_test_cold(),
+                luna_pool.RuntimeEnvId.empty,
+            );
+    let then_rid =
+        g_gam
+            .append_region(
+                FlowRegionRow {
+                    kind: .gamma,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: r_root,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let else_rid =
+        g_gam
+            .append_region(
+                FlowRegionRow {
+                    kind: .gamma,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: r_root,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let t_val =
+        g_gam
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: ops.FlowNodeFlags.PURE_INLINE,
+                    region: then_rid,
+                    result_ty: ty_i32,
+                    data: 10u64,
+                },
+                verify_test_cold(),
+                luna_pool.RuntimeEnvId.empty,
+            );
+    let e_val_bad_ty =
+        g_gam
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: ops.FlowNodeFlags.PURE_INLINE,
+                    region: else_rid,
+                    result_ty: ty_bool,
+                    data: 0u64,
+                },
+                verify_test_cold(),
+                luna_pool.RuntimeEnvId.empty,
+            );
+    let g_pkt =
+        g_gam
+            .encode_packet(
+                [FlowValId.out_at(cond_n.raw_u32()).unwrap()].as_slice(),
+                empty_st,
+                [ty_i32].as_slice(),
+                empty_st,
+                [then_rid.raw_u32(), else_rid.raw_u32()].as_slice(),
+            );
+    let g_nid =
+        g_gam
+            .append_node(
+                FlowNodeHotRow {
+                    op: .gamma_branch,
+                    flags: ops.FlowNodeFlags.PURE_PACKET,
+                    region: r_root,
+                    result_ty: ty_i32,
+                    data: g_pkt,
+                },
+                verify_test_cold(),
+                luna_pool.RuntimeEnvId.empty,
+            );
+    var t_row = g_gam.region_row(then_rid).unwrap();
+    t_row.owner_node = g_nid;
+    t_row.nodes = g_gam.push_extra_words([t_val.raw_u32()].as_slice());
+    t_row.results = g_gam.push_extra_words([FlowValId.out_at(t_val.raw_u32()).unwrap().raw_u32()].as_slice());
+    let _ = g_gam.try_update_region_row(then_rid, t_row) match {
+        _! => {},
+        error _ => std.panic.panic("update failed"),
+    }
+    var e_row = g_gam.region_row(else_rid).unwrap();
+    e_row.owner_node = g_nid;
+    e_row.nodes = g_gam.push_extra_words([e_val_bad_ty.raw_u32()].as_slice());
+    -- Arity mismatch first: else_rid returns 0 results while then_rid returns 1 (and else does not exit).
+    let _ = g_gam.try_update_region_row(else_rid, e_row) match {
+        _! => {},
+        error _ => std.panic.panic("update failed"),
+    }
+    var rr_gam = g_gam.region_row(r_root).unwrap();
+    rr_gam.nodes = g_gam.push_extra_words([cond_n.raw_u32(), g_nid.raw_u32()].as_slice());
+    let _ = g_gam.try_update_region_row(r_root, rr_gam) match {
+        _! => {},
+        error _ => std.panic.panic("update failed"),
+    }
+    std.panic.assert(verify_flow_graph(g_gam.ref) matches error FlowErr.MalformedPacket);
+
+    -- Type mismatch: else_rid returns ty_bool while gamma_branch expects ty_i32.
+    e_row.results =
+        g_gam.push_extra_words([FlowValId.out_at(e_val_bad_ty.raw_u32()).unwrap().raw_u32()].as_slice());
+    let _ = g_gam.try_update_region_row(else_rid, e_row) match {
+        _! => {},
+        error _ => std.panic.panic("update failed"),
+    }
+    std.panic.assert(verify_flow_graph(g_gam.ref) matches error FlowErr.MalformedPacket);
+
+    -- 6. Negative: broken state chain (duplicate token / fabricated state_out / purity violation)
+    var g_st = FlowGraph.new(pkey, luna_base.SymId.empty);
+    let ch1 = g_st.push_state_chain(StateChainKind.mem_disjoint(1u32));
+    let r_st =
+        g_st
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p1,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: g_st.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                    state_out: g_st.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g_st.root_region = r_st;
+    let dup_pkt =
+        g_st
+            .encode_packet(
+                Slice<FlowValId>.empty(),
+                [StateChainId.root_io, StateChainId.root_io].as_slice(),
+                Slice<luna_pool.TypeId>.empty(),
+                [StateChainId.root_io].as_slice(),
+                Slice<u32>.empty(),
+            );
+    let st_n =
+        g_st
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_direct,
+                    flags: ops.FlowNodeFlags.STATEFUL_PACKET,
+                    region: r_st,
+                    result_ty: ty_i32,
+                    data: dup_pkt,
+                },
+                verify_test_cold(),
+                luna_pool.RuntimeEnvId.empty,
+            );
+    var r_st_row = g_st.region_row(r_st).unwrap();
+    r_st_row.nodes = g_st.push_extra_words([st_n.raw_u32()].as_slice());
+    let _ = g_st.try_update_region_row(r_st, r_st_row) match {
+        _! => {},
+        error _ => std.panic.panic("update failed"),
+    }
+    std.panic.assert(verify_flow_graph(g_st.ref) matches error FlowErr.StateEdgeNotLinear);
+
+    -- Fabricated state_out (`ch1` not present in `state_in = [root_io]`) -> `FlowErr.StateEdgeNotLinear`
+    let fab_pkt =
+        g_st
+            .encode_packet(
+                Slice<FlowValId>.empty(),
+                [StateChainId.root_io].as_slice(),
+                Slice<luna_pool.TypeId>.empty(),
+                [ch1].as_slice(),
+                Slice<u32>.empty(),
+            );
+    var st_hot = g_st.hot_row(st_n).unwrap();
+    st_hot.data = fab_pkt;
+    let _ = g_st.try_update_hot_row(st_n, st_hot) match {
+        _! => {},
+        error _ => std.panic.panic("update failed"),
+    }
+    std.panic.assert(verify_flow_graph(g_st.ref) matches error FlowErr.StateEdgeNotLinear);
+
+    -- Fix state chain to valid conservation, then violate `purity_bound` (p5 region containing p1 node).
+    let ok_pkt =
+        g_st
+            .encode_packet(
+                Slice<FlowValId>.empty(),
+                [StateChainId.root_io].as_slice(),
+                Slice<luna_pool.TypeId>.empty(),
+                [StateChainId.root_io].as_slice(),
+                Slice<u32>.empty(),
+            );
+    st_hot.data = ok_pkt;
+    let _ = g_st.try_update_hot_row(st_n, st_hot) match {
+        _! => {},
+        error _ => std.panic.panic("update failed"),
+    }
+    verify_flow_graph(g_st.ref).unwrap();
+
+    r_st_row.purity_bound = .p5;
+    let _ = g_st.try_update_region_row(r_st, r_st_row) match {
+        _! => {},
+        error _ => std.panic.panic("update failed"),
+    }
+    std.panic.assert(verify_flow_graph(g_st.ref) matches error FlowErr.PurityMonotonicityViolation);
 }

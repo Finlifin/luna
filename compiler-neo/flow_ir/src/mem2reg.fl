@@ -31,11 +31,20 @@ where
     let res = try_promote_body(graph, pointer_bytes);
     res match {
         report! => {
-            let vres = verify_flow_graph(graph);
-            vres match {
+            let cres = graph.try_compact_dead_nodes();
+            cres match {
                 _! => {
-                    tx.commit(graph);
-                    report
+                    let vres = verify_flow_graph(graph);
+                    vres match {
+                        _! => {
+                            tx.commit(graph);
+                            report
+                        },
+                        error e => {
+                            tx.rollback(graph);
+                            error e
+                        },
+                    }
                 },
                 error e => {
                     tx.rollback(graph);

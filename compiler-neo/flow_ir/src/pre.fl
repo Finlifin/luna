@@ -1998,6 +1998,7 @@ where
         try_run_pre_phase(graph, cfg, false, report.ref)!;
     }
 
+    graph.try_compact_dead_nodes()!;
     report
 }
 

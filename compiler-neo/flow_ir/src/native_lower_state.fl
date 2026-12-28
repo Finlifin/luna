@@ -1092,6 +1092,13 @@ impl:state FlowLowerer {
             }
         }
         var flags = base_flags;
+        for i in 0usize..child_rids.len() {
+            if self.graph.region_row(child_rids[i].*) is crow? do {
+                if ops.purity_rank(flags.purity()) > ops.purity_rank(crow.purity_bound) {
+                    flags = flags.with_purity(crow.purity_bound);
+                }
+            }
+        }
         let pair = self.control_state_chains();
         let ch = pair.chains;
         let ch_all = ch.as_slice();

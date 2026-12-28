@@ -225,8 +225,9 @@ where
             }
         }
 
+        let call_flags = plan.callsite_flags(inst_id.index());
         let maybe_chain = if op_needs_state(raw_op) {
-            select_state_chain(raw_op, plan.ref, ptr_param_hint)
+            select_state_chain(raw_op, plan.ref, ptr_param_hint, .call_flags = call_flags)
         } else {
             null
         }
@@ -257,7 +258,14 @@ where
             unit.raw_data_of(inst_id).unwrap_or(0u64)
         }
 
-        let flags = build_flags(raw_op, use_packet, maybe_chain.is_some(), unit.link_attrs.is_cold.*);
+        let flags =
+            build_flags(
+                raw_op,
+                use_packet,
+                maybe_chain.is_some(),
+                unit.link_attrs.is_cold.*,
+                .call_flags = call_flags,
+            );
         let nid =
             graph
                 .try_append_node(
@@ -325,3 +333,60 @@ where
 
 -- 校验 FlowGraph 四大核心结构不变量（区域归属、Packet 边界、状态链有效性、区域树无环）
 pub use native_lower.lower_codegen_unit;
+
+test callsite_behaviors_propagate_through_lower_iir_to_flow {
+    var pool = SemanticPool.new();
+    let ty_i32 = TypeId.from_term(pool.ref, luna_pool.TermId.ty_i32).unwrap();
+    let decl = luna_base.DeclId.new(812u32).unwrap();
+    let callee = luna_base.DeclId.new(813u32).unwrap();
+    let mkey = luna_iir.MonoKey {
+        decl: decl,
+        type_args: ExtraSlice.EMPTY,
+        env_shape: luna_iir.RuntimeEnvShapeId.empty,
+    }
+    let pkey = luna_iir.PhysicalCodegenKey {
+        decl: decl,
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: luna_iir.EnvAbiKind.empty_env,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+    var unit = IirUnit.new(mkey, pkey, ty_i32);
+    let env = luna_pool.RuntimeEnvId.empty;
+    let call_data = unit.encode(Slice<luna_iir.IirInstId>.empty(), [callee.raw_u32(), 0u32].as_slice());
+    let call_id = unit.append(RawIirOp.call_direct, call_data, ty_i32, env, ItemRelSpan.SYNTHETIC);
+    unit.root = call_id;
+
+    -- 1. With published `callsite_behaviors` (`no_sync` + `no_free` + `is_pure` + `no_trap_or_unwind` + `terminates`):
+    --    lowered `apply_direct` MUST inherit `no_trap`/`terminates` and avoid `StateChainId.root_io`.
+    var cs = luna_fcu.VerifyFlags.EMPTY;
+    cs.is_pure = true;
+    cs.no_sync = true;
+    cs.no_free = true;
+    cs.no_trap_or_unwind = true;
+    cs.terminates = true;
+    let cb_words = [cs.bits()];
+    var sum = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    sum.memory_effect = 2u8;
+    sum.callsite_behaviors = ExtraSlice.new(0u32, 1u32).unwrap();
+
+    let lowered_opt = lower_iir_to_flow(unit.ref, sum, cb_words.as_slice()).unwrap();
+    verify_flow_graph(lowered_opt.graph.ref).unwrap();
+    let call_nid = FlowNodeId.from_index(0usize).unwrap();
+    let hot_opt = lowered_opt.graph.hot_row(call_nid).unwrap();
+    std.panic.assert_eq(hot_opt.op, ops.FlowOpKind.apply_direct);
+    std.panic.assert(hot_opt.flags.no_trap);
+    std.panic.assert(hot_opt.flags.terminates);
+    let pkt_opt = lowered_opt.graph.decode_packet(call_nid).unwrap();
+    let st_opt = lowered_opt.graph.packet_state_in(pkt_opt, 0usize).unwrap();
+    std.panic.assert(st_opt.raw_u32() != StateChainId.root_io.raw_u32());
+
+    -- 2. Without `callsite_behaviors`: conservative `StateChainId.root_io`, `no_trap == false`, `terminates == false`.
+    let lowered_cons = lower_iir_to_flow(unit.ref, null, Slice<u32>.empty()).unwrap();
+    verify_flow_graph(lowered_cons.graph.ref).unwrap();
+    let hot_cons = lowered_cons.graph.hot_row(call_nid).unwrap();
+    std.panic.assert(not hot_cons.flags.no_trap);
+    std.panic.assert(not hot_cons.flags.terminates);
+    let pkt_cons = lowered_cons.graph.decode_packet(call_nid).unwrap();
+    let st_cons = lowered_cons.graph.packet_state_in(pkt_cons, 0usize).unwrap();
+    std.panic.assert_eq(st_cons.raw_u32(), StateChainId.root_io.raw_u32());
+}

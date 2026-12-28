@@ -47,6 +47,7 @@ pub use ho_dosl.{
     MemRootAccess,
     MemRootInfo,
     ParamMemPartition,
+    ParamPair,
     StatePartitionPlan,
     build_state_partition,
     ensure_volatile_chain,

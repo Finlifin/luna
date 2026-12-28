@@ -620,6 +620,7 @@ where
     pub local_is_copy: Vec<bool, .A = A, .allocator = allocator>,
     pub switch_tag_calls: Vec<SwitchTagViewCall, .A = A, .allocator = allocator>,
     pub switch_tag_env_insts: Vec<IirInstId, .A = A, .allocator = allocator>,
+    pub callsite_behaviors: Vec<u32, .A = A, .allocator = allocator>,
 }
 
 impl IirUnit<.A = A, .allocator = alloc>
@@ -650,6 +651,32 @@ where
 
     pub fn is_local_copy(*self, local: usize) -> bool {
         self.local_is_copy.get(local).unwrap_or(false)
+    }
+
+    pub fn callsite_behavior(*self, id: IirInstId) -> u32 {
+        self.callsite_behaviors.get(id.index()).unwrap_or(0u32)
+    }
+
+    pub fn try_set_callsite_behavior(*self, id: IirInstId, bits: u32) -> !AllocErr void
+    where
+        outcomes realloc_effect(self, self.callsite_behaviors.storage_view(), alloc),
+    {
+        return while bits == 0u32 and id.index() >= self.callsite_behaviors.len();
+        let target = id.index() + 1usize;
+        if self.callsite_behaviors.len() < target {
+            self.callsite_behaviors.try_reserve(target - self.callsite_behaviors.len())!;
+            while self.callsite_behaviors.len() < target {
+                self.callsite_behaviors.try_push(0u32)!;
+            }
+        }
+        let _ = self.callsite_behaviors.set(id.index(), bits);
+    }
+
+    pub fn set_callsite_behavior(*self, id: IirInstId, bits: u32) -> !DecideAllocErr(alloc) void
+    where
+        outcomes realloc_effect(self, self.callsite_behaviors.storage_view(), alloc),
+    {
+        deliver_alloc<alloc>(self.try_set_callsite_behavior(id, bits))
     }
 
     -- No drop frame or thunk in functions without live unwind edges.
@@ -743,6 +770,7 @@ where
             local_is_copy: Vec<bool, .A = A, .allocator = alloc>.new(),
             switch_tag_calls: Vec<SwitchTagViewCall, .A = A, .allocator = alloc>.new(),
             switch_tag_env_insts: Vec<IirInstId, .A = A, .allocator = alloc>.new(),
+            callsite_behaviors: Vec<u32, .A = A, .allocator = alloc>.new(),
         }
     }
 
