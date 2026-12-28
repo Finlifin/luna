@@ -2647,6 +2647,15 @@ fn mounted_leaf_key(
     h.finish_128()
 }
 
+-- Match the splice counters: newly lowered units and the complete set
+-- of products in the linked image. A metadata-only file edit lowers
+-- nothing. A recompiled leaf counts even when the code is unchanged.
+fn record_leaf_work(prof: ?*timings.PhaseTimings, lowered: usize, index: FlpatchHeaderView) {
+    return while lowered == 0usize;
+    timings.set_units(prof, lowered);
+    timings.set_products(prof, index.entry_count);
+}
+
 fn try_verified_leaf_patch(
     proj: *Project,
     sources: *SourceMap,
@@ -2654,6 +2663,7 @@ fn try_verified_leaf_patch(
     req: SemanticRequest,
     opts: SessionOptions,
     bindings: *codegen.Bindings,
+    .prof: ?*timings.PhaseTimings = null,
 ) -> bool
 where
     quote fc: *Fcu,
@@ -2796,7 +2806,9 @@ where
         }
         return false while ordinal != sf.owner_count.*.as(usize);
     }
-    return false while pending.is_empty() and bodies.is_empty();
+    -- The impl owner hashes appended below are not compiled functions.
+    let lowered = pending.len() + bodies.len();
+    return false while lowered == 0usize;
     for i in 0usize..containers.len() {
         let (parent, update) = containers.get(i).unwrap();
         return false while not methods.get(parent).unwrap_or(false);
@@ -2829,6 +2841,7 @@ where
         Digest128.fast_hash_bytes(output.as_slice()),
         .leaves = Digest128.fast_hash_bytes(bytes.as_slice()),
     );
+    record_leaf_work(prof, lowered, hdr);
     true
 }
 
@@ -3193,7 +3206,12 @@ fn verify_manifest_and_dirs_unchanged(snap: *HotpatchSnapshot) -> bool {
     Any manifest/dir/signature/layout/capacity/frame change returns `false` with ZERO
     writes to `output_path`, cleanly falling back to full `read_project` + compile.
 -}
-fn try_pre_read_fast_hotpatch(cmd: DriverCommand, req: SemanticRequest, opts: SessionOptions) -> bool {
+fn try_pre_read_fast_hotpatch(
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    .prof: ?*timings.PhaseTimings = null,
+) -> bool {
     return false while not is_eligible_hotpatch_req(cmd, req, opts);
 
     let output_path = native_build.destination(req, "")! {
@@ -3280,7 +3298,8 @@ fn try_pre_read_fast_hotpatch(cmd: DriverCommand, req: SemanticRequest, opts: Se
     }
 
     -- Pass 2: Apply true sub-ms in-place `pwrite` updates to ELF64, `.flpatch`, and `.snap`!
-    apply_and_persist_leaf_patches(
+    let lowered = pending.len() + body_updates.len();
+    return false while not apply_and_persist_leaf_patches(
         output_path.as_str(),
         hp_path.as_str(),
         spath.as_str(),
@@ -3291,7 +3310,9 @@ fn try_pre_read_fast_hotpatch(cmd: DriverCommand, req: SemanticRequest, opts: Se
         dirty_updates.as_slice(),
         body_updates.as_slice(),
         pending.ref,
-    )
+    );
+    record_leaf_work(prof, lowered, hp_hdr);
+    true
 }
 
 {-
@@ -3308,6 +3329,7 @@ fn try_fast_incremental_hotpatch(
     cmd: DriverCommand,
     req: SemanticRequest,
     opts: SessionOptions,
+    .prof: ?*timings.PhaseTimings = null,
 ) -> bool {
     return false while not is_eligible_hotpatch_build(cmd, req, opts, proj);
 
@@ -3385,7 +3407,8 @@ fn try_fast_incremental_hotpatch(
     }
 
     -- Pass 2: Apply true sub-ms in-place `pwrite` updates to ELF64, `.flpatch`, and `.snap`!
-    apply_and_persist_leaf_patches(
+    let lowered = pending.len() + body_updates.len();
+    return false while not apply_and_persist_leaf_patches(
         output_path.as_str(),
         hp_path.as_str(),
         spath.as_str(),
@@ -3396,5 +3419,7 @@ fn try_fast_incremental_hotpatch(
         dirty_updates.as_slice(),
         body_updates.as_slice(),
         pending.ref,
-    )
+    );
+    record_leaf_work(prof, lowered, hp_hdr);
+    true
 }

@@ -97,7 +97,7 @@ def watched_reads(cache):
         os.close(fd)
 
 
-def run(opts, binary, args, label, jobs):
+def run(opts, binary, args, label, jobs, *, valid_exits=(0,)):
     cmd = [sys.executable, '-B', 'development/luna_safe.py',
            '--luna-bin', str(binary), '--max-jobs', str(jobs),
            '--timeout', str(opts.timeout), '--max-rss-mib', '1200',
@@ -113,7 +113,7 @@ def run(opts, binary, args, label, jobs):
         if rc != 99 or '[luna-safe] ABORT:' not in log:
             break
         time.sleep(3)
-    if rc:
+    if rc not in valid_exits:
         raise RuntimeError(f'{path}: exited {rc}\n{log[-500:]}')
     return log, round(end.ru_utime - ru.ru_utime + end.ru_stime - ru.ru_stime, 3)
 

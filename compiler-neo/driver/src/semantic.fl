@@ -1743,7 +1743,7 @@ fn process_request(
     -- Stat-first Path-1 incremental hot-patch BEFORE `read_project`: when no in-memory
     -- VFS overlays are active, avoid full workspace scanning and untouched file reads.
     let t_pre_hp = prof.ref.mark();
-    if vfs.is_none() and native_hotpatch.try_pre_read_fast_hotpatch(cmd, req, opts) {
+    if vfs.is_none() and native_hotpatch.try_pre_read_fast_hotpatch(cmd, req, opts, .prof = prof.ref) {
         prof.hotpatch_pre_read_us = timings.PhaseTimings.elapsed_us(t_pre_hp);
         prof.ref.report_if_enabled();
         return DriverResponse {
@@ -1795,7 +1795,15 @@ fn process_request(
     if
         (cache_executable
             and native_hotpatch.matches_executable(project.ref, build_req, opts, sources.ref, diags.ref))
-            or native_hotpatch.try_fast_incremental_hotpatch(project.ref, sources.ref, cmd, build_req, opts)
+            or native_hotpatch
+                .try_fast_incremental_hotpatch(
+                    project.ref,
+                    sources.ref,
+                    cmd,
+                    build_req,
+                    opts,
+                    .prof = prof.ref,
+                )
     {
         prof.ref.report_if_enabled();
         return DriverResponse {

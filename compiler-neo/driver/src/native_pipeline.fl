@@ -376,7 +376,10 @@ where
 
     if proj is p? do {
         if sources is files? do {
-            if native_hotpatch.try_verified_leaf_patch<fc>(p, files, cmd, req, opts, bindings) {
+            if
+                native_hotpatch
+                    .try_verified_leaf_patch<fc>(p, files, cmd, req, opts, bindings, .prof = prof)
+            {
                 return 0i32;
             }
         }

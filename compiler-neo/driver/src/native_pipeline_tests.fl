@@ -1304,6 +1304,7 @@ test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
             project
                 .read_project(req, opts, hp_sources.ref, hp_strings.ref, .diagnostics = hp_diags.ref)
                 .unwrap();
+        var prof = timings.PhaseTimings.new_enabled();
         let fast_hit =
             native_hotpatch
                 .try_fast_incremental_hotpatch(
@@ -1312,8 +1313,11 @@ test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
                     DriverCommand.build_cmd(.native_object),
                     req,
                     opts,
+                    .prof = prof.ref,
                 );
         std.panic.assert(fast_hit);
+        std.panic.assert_eq(prof.unit_count, 1usize);
+        std.panic.assert_eq(prof.product_count, hp0.entries.len());
     }
     std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 1u32);
     std.panic.assert_eq(run_built_elf(bin_path.as_str()), 76i32);
@@ -1342,11 +1346,20 @@ test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
             "pub fn leaf_c(x: i32) -> i32 { x + 6i32 }\npub fn run_c(x: i32) -> i32 { leaf_c(x) }\n",
         )
         .unwrap();
+    var edited = timings.PhaseTimings.new_enabled();
     std
         .panic
         .assert(
-            native_hotpatch.try_pre_read_fast_hotpatch(DriverCommand.build_cmd(.native_object), req, opts),
+            native_hotpatch
+                .try_pre_read_fast_hotpatch(
+                    DriverCommand.build_cmd(.native_object),
+                    req,
+                    opts,
+                    .prof = edited.ref,
+                ),
         );
+    std.panic.assert_eq(edited.unit_count, 1usize);
+    std.panic.assert_eq(edited.product_count, hp0.entries.len());
     std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 3u32);
     std.panic.assert_eq(run_built_elf(bin_path.as_str()), 84i32);
 
@@ -1358,11 +1371,20 @@ test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
             "-- comment-only edit\npub fn leaf_c(x: i32) -> i32 { x + 6i32 }\npub fn run_c(x: i32) -> i32 { leaf_c(x) }\n",
         )
         .unwrap();
+    var unchanged = timings.PhaseTimings.new_enabled();
     std
         .panic
         .assert(
-            native_hotpatch.try_pre_read_fast_hotpatch(DriverCommand.build_cmd(.native_object), req, opts),
+            native_hotpatch
+                .try_pre_read_fast_hotpatch(
+                    DriverCommand.build_cmd(.native_object),
+                    req,
+                    opts,
+                    .prof = unchanged.ref,
+                ),
         );
+    std.panic.assert_eq(unchanged.unit_count, 0usize);
+    std.panic.assert_eq(unchanged.product_count, 0usize);
     std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 3u32);
     std.panic.assert_eq(run_built_elf(bin_path.as_str()), 84i32);
 
