@@ -10,11 +10,13 @@ use luna_flow_ir.{
     FlowValId,
     SimdSubOp,
     StateChainId,
+    StateChainKind,
 }
 use luna_mach_ir.MachInstId;
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
 use std.prelude.*;
 use tests.make_test_cgu_key;
+use vector_loop_tests.{node, region, set_region_states, stateful_node, value}
 
 test simd_argument_reload_uses_the_abi_object_width {
     var pool = SemanticPool.new();
@@ -89,5 +91,93 @@ test simd_argument_reload_uses_the_abi_object_width {
             }
         }
         std.panic.assert_eq(loads, 1usize);
+    }
+}
+
+test simd_projected_load_keeps_the_original_width_and_chain {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    for mode in 0usize..4usize {
+        let width = if mode == 0usize { 16u32 } else { 32u32 }
+        let volatile = mode == 2usize;
+        let partial = mode == 3usize;
+        let lanes = if partial { 16u32 } else { width }
+        var graph = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let addr = graph.alloc_region_arg_val().unwrap();
+        let root = region(graph.ref, .fn_region, null, [addr.raw_u32()].as_slice());
+        graph.root_region = root;
+        let chain = graph.push_state_chain(StateChainKind.mem_disjoint(1u32));
+        let st = [chain];
+        let load =
+            stateful_node(
+                graph.ref,
+                root,
+                .mem_load,
+                ty,
+                [addr].as_slice(),
+                st.as_slice(),
+                [ty].as_slice(),
+                st.as_slice(),
+                [0u32, width].as_slice(),
+            );
+        if volatile {
+            var hot = graph.hot_row(load).unwrap();
+            hot.flags.is_volatile = true;
+            graph.try_update_hot_row(load, hot)! {
+                _ => std.panic.panic("SIMD load update failed"),
+            };
+        }
+        let field =
+            node(
+                graph.ref,
+                root,
+                .field_get,
+                ty,
+                [value(load)].as_slice(),
+                [0u32, 0u32, lanes, 0u32].as_slice(),
+            );
+        let mask =
+            node(
+                graph.ref,
+                root,
+                .simd_op,
+                ty,
+                [value(field)].as_slice(),
+                [SimdSubOp.msb_mask.code(), 8u32, lanes, 0u32].as_slice(),
+            );
+        let states = [chain.raw_u32()];
+        set_region_states(
+            graph.ref,
+            root,
+            null,
+            states.as_slice(),
+            states.as_slice(),
+            [load.raw_u32(), field.raw_u32(), mask.raw_u32()].as_slice(),
+            [value(mask).raw_u32()].as_slice(),
+        );
+        var func = lower_flow_to_mach_x86(
+            graph.ref,
+            IselConfig { certified_max_frame: 2048u32, features: IsaFeatureMask.x86_64_v3() },
+        )! {
+            _ => std.panic.panic("SIMD projection selection failed"),
+        }
+        var vector_reads = 0usize;
+        var scalar_writes = 0usize;
+        for k in 0usize..func.inst_count() {
+            let inst = func.inst_row(MachInstId.from_index(k).unwrap()).unwrap();
+            if inst.opcode == X86MachOp.mov_mr64.code() {
+                scalar_writes += 1usize;
+            }
+            if inst.opcode == X86MachOp.vmovdqu_xm.code() or inst.opcode == X86MachOp.vmovdqu_ym.code() {
+                vector_reads += 1usize;
+                let expected = if lanes == 16u32 { X86MachOp.vmovdqu_xm } else { X86MachOp.vmovdqu_ym }
+                std.panic.assert_eq(inst.opcode, expected.code());
+                if not volatile and not partial {
+                    std.panic.assert_eq(inst.mem_chain, chain.raw_u32().as(u16));
+                }
+            }
+        }
+        std.panic.assert_eq(vector_reads, 1usize);
+        std.panic.assert_eq(scalar_writes > 0usize, volatile or partial);
     }
 }

@@ -29,6 +29,7 @@ use luna_flow_ir.{
     FlowRegionId,
     FlowRegionRow,
     FlowValId,
+    SimdSubOp,
 }
 use luna_mach_ir.{
     MachBlockId,
@@ -1380,6 +1381,93 @@ where
         false
     }
 
+    -- A snapshot projected once and consumed as one whole vector can
+    -- live directly in a vector register. Read at the original load,
+    -- even across an intervening write to the source. Never replace a
+    -- pointer that can escape, or reinterpret a partial-width projection.
+    fn try_project_vector_load(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        row: FlowRegionRow,
+        ni: usize,
+        nid: FlowNodeId,
+        packet: FlowPacket,
+        ptr: FlowValId,
+        bytes: u32,
+    ) -> ![AllocErr, X86CodegenErr] bool
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return false while bytes != 16u32 and (bytes != 32u32 or not self.features.avx2.*);
+        let raw = self.projection_links.get(nid.index()).unwrap();
+        return false while raw == u32.MAX;
+        let id? = FlowNodeId.new(raw) else { return false; }
+        let hot? = graph.hot_row(id) else { return false; }
+        return false while hot.op != .field_get
+            or hot.flags.is_volatile
+            or hot.flags.has_state_edge
+            or hot.flags.has_dialect_ext
+            or not hot.flags.no_trap
+            or self.node_use_count.get(id.index()) != 1u32;
+        let field? = graph.decode_packet(id) else { return false; }
+        let value = FlowValId.out_at(raw).unwrap();
+        return false while graph.packet_aux(field, 1usize) != 0u32
+            or graph.packet_aux(field, 2usize) != bytes
+            or self.lookup_existing_val_vreg(value).is_some();
+        var budget = 32usize;
+        for i in (ni + 1usize)..row.nodes.len_usize() {
+            let node? = FlowNodeId.new(graph.extra_word(row.nodes.start_usize() + i).unwrap()) else {
+                return false;
+            }
+            let op = graph.hot_row(node).unwrap();
+            continue while op.flags.is_dead;
+            return false while budget == 0usize;
+            budget -= 1usize;
+            continue while op.op != .simd_op or op.flags.has_dialect_ext;
+            let use_pkt? = graph.decode_packet(node) else { return false; }
+            continue while graph.packet_val_in(use_pkt, 0usize) != value
+                and graph.packet_val_in(use_pkt, 1usize) != value;
+            let code? = graph.packet_aux(use_pkt, 0usize) else { return false; }
+            let sub? = SimdSubOp.decode(code) else { return false; }
+            return false while not (sub
+                matches .bit_and
+                or .bit_or
+                or .bit_xor
+                or .bit_andnot
+                or .add
+                or .sub
+                or .mul
+                or .bit_not
+                or .msb_mask
+                or .reduce_add
+                or .reduce_xor
+                or .cmpeq
+                or .cmpgt_s
+                or .cmplt_u
+                or .min_u
+                or .max_u
+                or .min_s
+                or .max_s
+                or .float_add
+                or .float_sub
+                or .float_mul
+                or .float_div);
+            let bits? = graph.packet_aux(use_pkt, 1usize) else { return false; }
+            let lanes? = graph.packet_aux(use_pkt, 2usize) else { return false; }
+            return false while not (bits == 8u32 or bits == 16u32 or bits == 32u32 or bits == 64u32)
+                or lanes != bytes * 8u32 / bits;
+            let chain = graph.packet_state_in(packet, 0usize).map(|c| c.raw_u32().as(u16)).unwrap_or(0u16);
+            let dst = self.try_get_node_vreg(id.index(), self.simd_vec_class())!;
+            self.try_emit_simd_load_addr(insts, dst, ptr, 0i32, bytes, false, chain)!;
+            self.projection_links.set(id.index(), raw);
+            return true;
+        }
+        false
+    }
+
     -- Take the snapshot at the original read, before any writes or
     -- control transfers. Each scalar projection gets its own SSA value.
     -- Repeated fields reuse the first read even in sibling regions.
@@ -1405,6 +1493,13 @@ where
         let value = FlowValId.out_at(nid.raw_u32()).unwrap();
         let count = self.node_use_count.get(nid.index()).unwrap_or(0u32);
         return false while count == 0u32 or count > 8u32 or self.lookup_existing_val_vreg(value).is_some();
+        if
+            count == 1u32
+                and (self.try_project_vector_load(graph, insts, row, ni, nid, packet, ptr, bytes)!)
+        {
+            return true;
+        }
+
         -- Limit the number of inputs kept live together. Use the
         -- stack implementation for larger snapshots or mixed uses.
         var distinct = true;
