@@ -576,16 +576,18 @@ impl EnumRepr {
         let dst = builtin.math.bit_and(raw_w, 0x4000_0000u32) != 0u32;
         let tagged = dst or raw_w >= 0x8000_0000u32;
         let width = builtin.math.bit_and(raw_w, 0x3FFF_FFFFu32);
-        let base_width = if base == TermId.ty_usize {
+        let (base_width, signed) = if base == TermId.ty_usize or base == TermId.ty_isize {
             return null while width != 32u32 and width != 64u32;
-            width
+            (width, base == TermId.ty_isize)
         } else if pool.tag_of(base) == RawTermTag.primitive_bitvec {
-            pool.data_of(base)
+            (pool.data_of(base), false)
         } else {
             let shape = pool.integer_shape(base)?;
-            return null while shape.signed;
-            shape.width.as(u32)
+            (shape.width.as(u32), shape.signed)
         }
+        -- Signed integer discriminants are stored as fixed two's-complement
+        -- words. Pattern ranges and variable-width tags need unsigned bases.
+        return null while base_width == 0u32 or (signed and tagged);
         if dst {
             return null while width == 0u32 or width > 128u32 or width % base_width != 0u32;
         } else {
@@ -598,7 +600,9 @@ impl EnumRepr {
             or pool.extra_word(bits, 0usize)?.as(usize) != 32usize * (words - 1usize);
         var repr = Self { base: base, bits: bits, width: width, exhaustive: false }
         for i in 0usize..count {
-            return null while not set.append(repr.leaf(pool, i)?);
+            let leaf = repr.leaf(pool, i)?;
+            return null while signed and (leaf.mask != low_bits(width) or leaf.captures != 0u128);
+            return null while not set.append(leaf);
         }
         repr.exhaustive = if dst { false } else { set.exhaustive() }
         repr
@@ -741,6 +745,40 @@ test unsigned_discriminants_distinguish_negative_integers_from_bit_patterns {
             std.panic.assert_eq(word.unwrap(), expected.as(u128));
         }
     }
+}
+
+test signed_enum_images_accept_fixed_codes_only {
+    var pool = SemanticPool.new();
+    let bases = [TermId.ty_i8, TermId.ty_i32, TermId.ty_i64, TermId.ty_isize, TermId.ty_isize];
+    let widths = [8u32, 32u32, 64u32, 32u32, 64u32];
+    for i in 0usize..bases.len() {
+        let base = bases[i].*;
+        let width = widths[i].*;
+        let sign = 1u128.wrapping_shl(width - 1u32);
+        var fixed = EncodingTable.new(width).unwrap();
+        std.panic.assert(fixed.append(BitEncoding.fixed(width, sign).unwrap()));
+        std.panic.assert(fixed.append(BitEncoding.fixed(width, sign - 1u128).unwrap()));
+        let bits = fixed.freeze(pool.ref, base).unwrap().bits;
+        let loaded = EnumRepr.checked(pool.ref, base, bits, 2usize).unwrap();
+        std.panic.assert_eq(loaded.base, base);
+        std.panic.assert_eq(loaded.leaf(pool.ref, 0usize).unwrap().value, sign);
+        std.panic.assert_eq(loaded.leaf(pool.ref, 1usize).unwrap().value, sign - 1u128);
+        std.panic.assert(EnumRepr.checked(pool.ref, TermId.ty_i16, bits, 2usize).is_none());
+    }
+
+    var pattern = EncodingTable.new(8u32).unwrap();
+    std.panic.assert(pattern.append(BitEncoding { mask: 128u128, value: 128u128 }));
+    let partial = pattern.freeze(pool.ref, TermId.ty_u8).unwrap().bits;
+    std.panic.assert(EnumRepr.checked(pool.ref, TermId.ty_i8, partial, 1usize).is_none());
+    std.panic.assert(EnumRepr.checked(pool.ref, TermId.ty_isize, partial, 1usize).is_none());
+    std.panic.assert(pattern.append(BitEncoding.range(8u32, 0u128, 10u128).unwrap()));
+    let ranges = pattern.freeze(pool.ref, TermId.ty_u8).unwrap().bits;
+    std.panic.assert(EnumRepr.checked(pool.ref, TermId.ty_i8, ranges, 2usize).is_none());
+    std.panic.assert(EnumRepr.checked(pool.ref, TermId.ty_u8, ranges, 2usize).is_some());
+    var variable = EncodingTable.new_dst(8u32, 8u32).unwrap();
+    std.panic.assert(variable.append(BitEncoding { mask: 255u128, value: 1u128, var_width: 8u32 }));
+    let dst = variable.freeze(pool.ref, TermId.ty_u8).unwrap().bits;
+    std.panic.assert(EnumRepr.checked(pool.ref, TermId.ty_i8, dst, 1usize).is_none());
 }
 
 test frozen_discrete_residue_cannot_overwrite_declared_bits {

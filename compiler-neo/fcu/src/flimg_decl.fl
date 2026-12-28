@@ -1306,6 +1306,39 @@ impl:decl_access MappedFlimg {
     }
 }
 
+test signed_discriminants_survive_an_upstream_image_mount {
+    let path = std.fmt.format("/tmp/luna-signed-tags-{}.flimg", std.process.id());
+    let key = do {
+        var upstream = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+        let id = upstream.ref.decls.add(.exported = true);
+        var set = luna_pool.EncodingTable.new(8u32).unwrap();
+        std.panic.assert(set.append(luna_pool.BitEncoding.fixed(8u32, 128u128).unwrap()));
+        std.panic.assert(set.append(luna_pool.BitEncoding.fixed(8u32, 127u128).unwrap()));
+        let repr = set.freeze(upstream.ref.pool, TermId.ty_i8).unwrap();
+        std
+            .panic
+            .assert(
+                upstream
+                    .ref
+                    .decls
+                    .set_fields(
+                        id,
+                        [TermId.ty_void, TermId.ty_void].as_slice(),
+                        .kind = .enumeration,
+                        .encoding = repr,
+                    ),
+            );
+        upstream.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
+    }
+    var consumer = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    consumer.mount_upstream_flimg(path.as_str(), key).unwrap();
+    std.fs.remove_file(path.as_str()).unwrap();
+    let repr = consumer.metadata(DeclId.new(0u32).unwrap()).unwrap().encoding.unwrap();
+    std.panic.assert_eq(repr.base, TermId.ty_i8);
+    std.panic.assert_eq(repr.leaf(consumer.ref.pool, 0usize).unwrap().value, 128u128);
+    std.panic.assert_eq(repr.leaf(consumer.ref.pool, 1usize).unwrap().value, 127u128);
+}
+
 test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     let path = std.fmt.format("/tmp/luna-modes-{}.flimg", std.process.id());
     let key = do {
