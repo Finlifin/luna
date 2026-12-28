@@ -3,7 +3,7 @@ use runtime_abi.RuntimeTypes;
 use std.prelude.*;
 
 const CACHE_SLOTS: u64 = 16u64;
-const DEFAULT_BYTES: u64 = 262144u64;
+const DEFAULT_BYTES: u64 = 4_194_304u64;
 const MAP_PRIVATE_ANONYMOUS_LINUX: u64 = 34u64;
 const MAP_PRIVATE_ANONYMOUS_BSD: u64 = 4098u64;
 const READ_WRITE: u64 = 3u64;

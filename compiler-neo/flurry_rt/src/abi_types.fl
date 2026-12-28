@@ -29,7 +29,10 @@ pub const DIRECT_RETURN_MASK: u32 = 65536u32;
 
 pub const FRAME_RESERVE: usize = 320usize;
 pub const STACK_MARGIN: usize = 512usize;
-pub const DEFAULT_STACK_BYTES: usize = 262144usize;
+-- Lazy demand-paged virtual stack size (4 MiB): zero extra physical RAM for
+-- shallow coroutines while giving unoptimized (`-O0`/TPDE) recursive comptime
+-- frames ample headroom before hitting the guard page.
+pub const DEFAULT_STACK_BYTES: usize = 4_194_304usize;
 pub const STACK_ALIGN_BYTES: usize = 16usize;
 
 -- Canonical Proposal 0004 / `backend_llvm/src/runtime_abi.fl` struct sizes and field
