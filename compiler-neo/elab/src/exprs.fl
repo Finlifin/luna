@@ -1243,8 +1243,12 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             or .ty_err
             or .ty_eff
             or .ty_refined => {
-                let term = self.type_at(id)!;
-                self.emit(n, RawOp.type_value, term.raw_u32().as(u64), ty(TermId.ty_type))
+                -- Like a type application, a compound type can enclose
+                -- formal arguments and local quotes. Resolve both into
+                -- one lexical environment before emitting the value.
+                let value = self.local_type(id)!;
+                let bits = pack2(value.core.raw_u32(), value.env.raw_u32());
+                self.emit(n, RawOp.type_value, bits, ty(TermId.ty_type))
             },
 
             _ => error ElabErr.Unsupported,

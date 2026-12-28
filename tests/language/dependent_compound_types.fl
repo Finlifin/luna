@@ -1,0 +1,67 @@
+use std.mem.CursorAllocator;
+use std.string.CompactStr;
+
+struct Receipt where quote source: lift *u32 {
+    value: u32,
+}
+
+fn same_wrapped_types(left: T, right: U) -> bool where T, U {
+    ?T == ?U and *T == *U
+}
+
+fn compact_optional(value: T) -> bool where T {
+    inline if T :- OptionCase and Type.size_of(?T) == Type.size_of(T) {
+        return true;
+    }
+    false
+}
+
+test wrapped_type_values_preserve_runtime_origins {
+    let x = 7u32;
+    let y = 7u32;
+    let a = Receipt<x.ref> { value: 1u32 }
+    let b = Receipt<y.ref> { value: 1u32 }
+    let c = Receipt<x.ref> { value: 2u32 }
+    std.panic.assert(same_wrapped_types(a, c));
+    std.panic.assert(not same_wrapped_types(Receipt<x.ref> { value: 0u32 }, b));
+}
+
+test layout_selectors_see_the_complete_optional_payload {
+    var storage = Array<u8, 128>.from_repeat(0u8);
+    var cursor = unsafe { CursorAllocator.from_raw_parts(storage.as_mut_ptr().addr(), 128usize) }
+    let text = CompactStr<.A = CursorAllocator, .allocator = cursor.ref>.new();
+    std.panic.assert(compact_optional(text));
+    std.panic.assert(not compact_optional(42u32));
+}
+
+fn pointer_identity(left: T, right: U) -> bool where T, U {
+    *T == *U
+}
+
+fn optional_identity(left: T, right: U) -> bool where T, U {
+    ?T == ?U
+}
+
+test independent_wrapped_values {
+    let x = 7u32;
+    let y = 7u32;
+    let a = Receipt<x.ref> { value: 1u32 }
+    let b = Receipt<y.ref> { value: 1u32 }
+    let c = Receipt<x.ref> { value: 2u32 }
+    let d = Receipt<y.ref> { value: 3u32 }
+    std.panic.assert(not pointer_identity(a, b));
+    std.panic.assert(not optional_identity(c, d));
+}
+
+test wrapped_lexical_quotes {
+    let x = 7u32;
+    let y = 7u32;
+    std.panic.assert(?Receipt<x.ref> != ?Receipt<y.ref>);
+    std.panic.assert(*Receipt<x.ref> == *Receipt<x.ref>);
+    inline if ?Receipt<x.ref> == ?Receipt<y.ref> {
+        std.process.abort();
+    }
+    inline if *Receipt<x.ref> != *Receipt<x.ref> {
+        std.process.abort();
+    }
+}
