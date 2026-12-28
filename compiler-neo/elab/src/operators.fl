@@ -467,6 +467,21 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let e = self.emit(n, op, args, out);
         let result = if invert { self.emit(n, RawOp.not_op, e.raw_u32().as(u64), out) } else { e }
         let mark? = operands else { return result; }
+        if
+            op == RawOp.type_equal
+                and self.phase() == .runtime_phase
+                and not self.checking_contract.*
+                and not self.checking_inline.*
+        {
+            -- An ordinary comparison still checks both branches. Only the
+            -- Boolean crosses into runtime. Preserve the entire expression
+            -- for replay when its type operands depend on the caller.
+            if self.known_instance_bool(result, 0u32, self.unit.*.normalized_instance.*) is flag? do {
+                self.unit.*.body.rollback(mark);
+                return self.emit(n, RawOp.lit_bool, flag.select(1u64, 0u64), out);
+            }
+            return self.fold_call(n, result, mark);
+        }
         self.numeric_result(n, mark, t.core, result)
     }
 

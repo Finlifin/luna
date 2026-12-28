@@ -1,0 +1,40 @@
+fn is_integer(value: T) -> bool where T {
+    T == u32
+}
+
+fn category(value: T) -> u32 where T {
+    inline if T == f64 or T == ?f64 {
+        inline if T == f64 {
+            return 1u32;
+        } else if T == ?f64 {
+            return 2u32;
+        }
+        3u32
+    } else {
+        0u32
+    }
+}
+
+fn distinguish(x: T, y: U, count: *u32) -> bool where T, U {
+    if T != U {
+        count.* += 1u32;
+        return true;
+    }
+    false
+}
+
+test ordinary_type_comparisons_produce_runtime_booleans {
+    std.panic.assert(is_integer(5u32));
+    std.panic.assert(not is_integer(5u64));
+    var count = 0u32;
+    std.panic.assert(distinguish(1u32, true, count.ref));
+    std.panic.assert(not distinguish(1u32, 3u32, count.ref));
+    std.panic.assert(count == 1u32);
+}
+
+test ordinary_else_if_in_specialized_branches {
+    let value: ?f64 = 1.5;
+    std.panic.assert(category(value) == 2u32);
+    std.panic.assert(category(1.5f64) == 1u32);
+    std.panic.assert(category(0u8) == 0u32);
+}
