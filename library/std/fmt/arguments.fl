@@ -307,6 +307,7 @@ where
     .E: Type = IoErr,
     requires C :- ConsoleSink<.Err = E>,
     quote .console: lift *C = DefaultConsole.default,
+    outcomes read(varargs'reach) and io_effect() and C.as(ConsoleSink<.Err = E>).console_effect(console),
 {
     write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, false, false)
 }
@@ -317,6 +318,7 @@ where
     .E: Type = IoErr,
     requires C :- ConsoleSink<.Err = E>,
     quote .console: lift *C = DefaultConsole.default,
+    outcomes read(varargs'reach) and io_effect() and C.as(ConsoleSink<.Err = E>).console_effect(console),
 {
     deliver_console<console>(write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, false, false))
 }
@@ -327,6 +329,7 @@ where
     .E: Type = IoErr,
     requires C :- ConsoleSink<.Err = E>,
     quote .console: lift *C = DefaultConsole.default,
+    outcomes read(varargs'reach) and io_effect() and C.as(ConsoleSink<.Err = E>).console_effect(console),
 {
     write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, false, true)
 }
@@ -337,6 +340,7 @@ where
     .E: Type = IoErr,
     requires C :- ConsoleSink<.Err = E>,
     quote .console: lift *C = DefaultConsole.default,
+    outcomes read(varargs'reach) and io_effect() and C.as(ConsoleSink<.Err = E>).console_effect(console),
 {
     deliver_console<console>(write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, false, true))
 }
@@ -347,6 +351,7 @@ where
     .E: Type = IoErr,
     requires C :- ConsoleSink<.Err = E>,
     quote .console: lift *C = DefaultConsole.default,
+    outcomes read(varargs'reach) and io_effect() and C.as(ConsoleSink<.Err = E>).console_effect(console),
 {
     write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, true, false)
 }
@@ -357,6 +362,7 @@ where
     .E: Type = IoErr,
     requires C :- ConsoleSink<.Err = E>,
     quote .console: lift *C = DefaultConsole.default,
+    outcomes read(varargs'reach) and io_effect() and C.as(ConsoleSink<.Err = E>).console_effect(console),
 {
     deliver_console<console>(write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, true, false))
 }
@@ -367,6 +373,7 @@ where
     .E: Type = IoErr,
     requires C :- ConsoleSink<.Err = E>,
     quote .console: lift *C = DefaultConsole.default,
+    outcomes read(varargs'reach) and io_effect() and C.as(ConsoleSink<.Err = E>).console_effect(console),
 {
     write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, true, true)
 }
@@ -377,6 +384,7 @@ where
     .E: Type = IoErr,
     requires C :- ConsoleSink<.Err = E>,
     quote .console: lift *C = DefaultConsole.default,
+    outcomes read(varargs'reach) and io_effect() and C.as(ConsoleSink<.Err = E>).console_effect(console),
 {
     write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, true, true)
 }
@@ -387,6 +395,7 @@ where
     .E: Type = IoErr,
     requires C :- ConsoleSink<.Err = E>,
     quote .console: lift *C = DefaultConsole.default,
+    outcomes read(varargs'reach) and io_effect() and C.as(ConsoleSink<.Err = E>).console_effect(console),
 {
     deliver_console<console>(write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, true, true))
 }
@@ -398,6 +407,7 @@ where
     .E: Type = IoErr,
     requires C :- ConsoleSink<.Err = E>,
     quote .console: lift *C = DefaultConsole.default,
+    outcomes read(value) and io_effect() and C.as(ConsoleSink<.Err = E>).console_effect(console),
 {
     write_console_value<T, .C = C, .E = E, .console = console>(value, false, false)
 }
@@ -409,6 +419,7 @@ where
     .E: Type = IoErr,
     requires C :- ConsoleSink<.Err = E>,
     quote .console: lift *C = DefaultConsole.default,
+    outcomes read(value) and io_effect() and C.as(ConsoleSink<.Err = E>).console_effect(console),
 {
     deliver_console<console>(write_console_value<T, .C = C, .E = E, .console = console>(value, false, false))
 }
@@ -420,6 +431,7 @@ where
     .E: Type = IoErr,
     requires C :- ConsoleSink<.Err = E>,
     quote .console: lift *C = DefaultConsole.default,
+    outcomes read(value) and io_effect() and C.as(ConsoleSink<.Err = E>).console_effect(console),
 {
     write_console_value<T, .C = C, .E = E, .console = console>(value, false, true)
 }
@@ -431,6 +443,7 @@ where
     .E: Type = IoErr,
     requires C :- ConsoleSink<.Err = E>,
     quote .console: lift *C = DefaultConsole.default,
+    outcomes read(value) and io_effect() and C.as(ConsoleSink<.Err = E>).console_effect(console),
 {
     deliver_console<console>(write_console_value<T, .C = C, .E = E, .console = console>(value, false, true))
 }
