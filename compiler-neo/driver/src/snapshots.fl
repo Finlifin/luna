@@ -136,3 +136,24 @@ test partial_hir_keeps_import_diagnostics_in_source_order {
     }
     std.panic.assert(result.payload.as_str().contains("(name \"available\")"));
 }
+
+test recovered_hir_keeps_parse_errors_and_lowers_following_declarations {
+    for (source, code) in [
+        ("struct S { x: , } fn after() {}", 5008u16),
+        ("struct {} fn after() {}", 5009u16),
+    ] {
+        let result = dump("recovered.fl", source, DumpStage.hir)! {
+            _ => std.panic.panic("HIR recovery"),
+        }
+        std.panic.assert_eq(result.exit_code, 1i32);
+        var parsed = false;
+        var lowered = false;
+        for i in 0usize..result.diagnostics.len() {
+            let number = result.diagnostics.get_ref(i).unwrap().code.number.*;
+            parsed = parsed or (number >= 2000u16 and number < 2100u16);
+            lowered = lowered or number == code;
+        }
+        std.panic.assert(parsed and lowered);
+        std.panic.assert(result.payload.as_str().contains("(name \"after\")"));
+    }
+}

@@ -298,6 +298,8 @@ pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
         args = ["check", path]
         if code in {"E2510", "E7405"}:
             args += ["--sysroot", "library", "--cache-dir", directory / "stage1-cache"]
+        if code in {"E5008", "E5009"}:
+            args = ["dump", "hir", path]
         if code == "E8102":
             args = ["dump", "iir", path, "--entry", "main"]
         if code in {"E2101", "E2211", "E2236", "E2501", "E2505", "E2511", "E7409"}:

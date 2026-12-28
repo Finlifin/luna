@@ -136,6 +136,8 @@ const ready: bool = install();""",
     "E5005": 'fn f() { let [head, ...] = items; }',
     "E5006": 'assoc Output: Type;',
     "E5007": 'enum Token { value(.x = T) }',
+    "E5008": "struct S { x: , } fn after() {}",
+    "E5009": "struct {} fn after() {}",
     "E5010": 'typealias Bad = fn<T: Type> -> Type;',
     "E6002": 'fn f(x:?u32) -> u32 { x }',
     "E6003": """struct Counter { n:u32 }

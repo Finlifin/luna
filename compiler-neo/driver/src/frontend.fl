@@ -63,6 +63,7 @@ fn dump(path: str, source: str, stage: DumpStage) -> !DriverErr DriverResponse {
             _ => return error DriverErr.CompilationFailed,
         }
 
+        let failed_scan = has_errors(diagnostics.ref);
         var tree = parse(tokens.ref, pool.ref, diagnostics.ref);
         stage match {
             .ast =>
@@ -71,7 +72,10 @@ fn dump(path: str, source: str, stage: DumpStage) -> !DriverErr DriverResponse {
                 },
 
             .hir => {
-                if not has_errors(diagnostics.ref) {
+                -- The parser retains invalid nodes and later declarations.
+                -- Resolve that recovered tree for inspection, but never
+                -- treat a damaged token stream as complete input.
+                if not failed_scan {
                     out = lowering.dump_hir(tree.ref, pool.ref, diagnostics.ref)!;
                 }
             },
