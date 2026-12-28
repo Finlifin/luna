@@ -514,8 +514,9 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         result
     }
 
-    -- A fixed vector has no per-lane padding. Its ABI alignment is its
-    -- power-of-two byte width capped at the target vector ABI ceiling.
+    -- All supported lane counts and element sizes are powers of two.
+    -- A vector wider than one hardware register still occupies a single
+    -- naturally aligned field in the target data layout.
     fn vector_layout(*self, id: TermId) -> !LayoutErr TypeLayout {
         let p = self.pool.*;
         return error LayoutErr.UnsupportedIncompleteType while p.tag_of(id) != RawTermTag.normal_form_type
@@ -540,7 +541,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             or 32u32
             or 64u32);
         let size = bytes * n;
-        scalar(size.as(u64), size.min(64u32))
+        scalar(size.as(u64), size)
     }
 
     fn array_layout(*self, id: TermId) -> ![AllocErr, LayoutErr] TypeLayout {
@@ -888,6 +889,7 @@ test fixed_vector_layout_uses_only_registered_declarations_and_rejects_open_widt
     let count = pool.alloc_term(RawTermTag.val_int, 16u32);
     let pack = pool.application(.normal_form_type, head, [TermId.ty_i32, count].as_slice());
     let wide = pool.application(.normal_form_type, head, [TermId.ty_f64, count].as_slice());
+    let optional = pool.alloc_term(RawTermTag.optional, wide.raw_u32());
     let n = pool.try_bound(0u32, 0u32, 1u32).unwrap();
     let open = pool.application(.normal_form_type, head, [TermId.ty_u8, n].as_slice());
 
@@ -898,7 +900,10 @@ test fixed_vector_layout_uses_only_registered_declarations_and_rejects_open_widt
     std.panic.assert_eq(shape.align, 64u32);
     let w = world.layout_of(wide).unwrap();
     std.panic.assert_eq(w.size, 128u64);
-    std.panic.assert_eq(w.align, 64u32);
+    std.panic.assert_eq(w.align, 128u32);
+    let opt = world.layout_of(optional).unwrap();
+    std.panic.assert_eq(opt.align, w.align);
+    std.panic.assert_eq(opt.size, 256u64);
     std.panic.assert(world.layout_of(open) matches error LayoutErr.UnsupportedIncompleteType);
 }
 
