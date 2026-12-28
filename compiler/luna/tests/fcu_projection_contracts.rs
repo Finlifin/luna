@@ -544,6 +544,26 @@ pub fn same_parent(p: *Pair) -> &p.b.tag *i32 {
         &["[E7301]", "write(p.b.number)", "[E7304]", "&p.b.number"],
     );
 
+    let borrowed_record = r#"struct Leaf { tag: i32, number: i32 }
+struct Pair { a: Leaf, b: Leaf }
+pub fn select(p: *Pair) -> &p.b.number *i32 {
+    p match { { b: { number, ... }, ... } => number }
+}
+pub fn unpack(p: *Leaf) -> &p.tag *i32 {
+    let { tag, ... } = p;
+    tag
+}
+"#;
+    check("borrowed_record", borrowed_record, 0, &[]);
+    check(
+        "borrowed_record_sibling",
+        &borrowed_record
+            .replace("&p.b.number", "&p.a.number")
+            .replace("&p.tag", "&p.number"),
+        2,
+        &["[E7304]", "&p.b.number", "&p.tag"],
+    );
+
     check(
         "synthetic_nominal",
         r#"comptime fn Make() -> Type {

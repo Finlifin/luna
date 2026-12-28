@@ -18487,7 +18487,28 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if pat.is_none() || pat.index() >= self.body.patterns.len() {
             return;
         }
-        match self.body.pat_view(pat) {
+        let view = self.body.pat_view(pat);
+        // Native record patterns carry every physical field in declaration
+        // order, including wildcards for omitted fields. Through a pointer,
+        // these are the same addresses as explicit pointer projections.
+        // Alternative numbers are not fields. Keep sum payloads tied to
+        // their enclosing selector's layout dependency.
+        let project = scrutinee_is_ptr
+            && !inside_variant
+            && matches!(
+                view,
+                PatView::Record { .. } | PatView::Tuple(_) | PatView::AnonRecord(_)
+            );
+        let field_deps = |index: usize| {
+            project.then(|| {
+                let mut deps: DepSet = scrutinee_deps.iter().cloned().collect();
+                for dep in &mut deps {
+                    dep.field = dep.field.project(&Projection::Field(index as u32));
+                }
+                deps
+            })
+        };
+        match view {
             PatView::Observe { local, inner } | PatView::Binding { local, inner } => {
                 let is_observe = matches!(self.body.pat_view(pat), PatView::Observe { .. });
                 // Issue 0093 Part B: top-level `PatView::Observe` (`!inside_variant`) binds a
@@ -18713,11 +18734,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 arguments: fields, ..
             }
             | PatView::Or(fields) => {
-                for f in fields.iter() {
+                for (index, f) in fields.iter().enumerate() {
+                    let projected = field_deps(index);
                     self.bind_pattern_deps(
                         state,
                         f,
-                        scrutinee_deps,
+                        projected.as_deref().unwrap_or(scrutinee_deps),
                         scrutinee_node,
                         scrutinee_is_ptr,
                         inside_variant,
@@ -18727,11 +18749,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
             }
             PatView::AnonRecord(fields) => {
-                for (_, p) in fields.iter() {
+                for (index, (_, p)) in fields.iter().enumerate() {
+                    let projected = field_deps(index);
                     self.bind_pattern_deps(
                         state,
                         p,
-                        scrutinee_deps,
+                        projected.as_deref().unwrap_or(scrutinee_deps),
                         scrutinee_node,
                         scrutinee_is_ptr,
                         inside_variant,
