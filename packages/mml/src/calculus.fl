@@ -121,21 +121,23 @@ where
         }
     }
 
-    fn load(*self, formulas: Slice<Formula>, limits: Limits) -> ![AllocErr, ReplayErr] void
-    where requires separated(formulas, self.terms.buffer())
-    {
+    -- Validation and construction share one fresh graph. No partially
+    -- checked prefix can be reused after a failed load.
+    fn from_formulas(formulas: Slice<Formula>, limits: Limits) -> &empty_view() ![AllocErr, ReplayErr] Self {
         return error ReplayErr.Budget while formulas.len() > limits.nodes;
+        var graph = Self.new(limits.substitutions);
         var seen = HashMap<Formula, usize, .A = A, .allocator = alloc>.new();
-        self.terms.try_reserve(formulas.len())!;
-        self.info.try_reserve(formulas.len())!;
+        graph.terms.try_reserve(formulas.len())!;
+        graph.info.try_reserve(formulas.len())!;
         for i in 0usize..formulas.len() {
             let term = formulas[i].*;
-            let t = self.analyze(term)!;
+            let t = graph.analyze(term)!;
             return error ReplayErr.Budget while t.depth > limits.depth;
             return error ReplayErr.InvalidEncoding while (seen.try_insert(term, i)!) matches _?;
-            self.terms.try_push(term)!;
-            self.info.try_push(t)!;
+            graph.terms.try_push(term)!;
+            graph.info.try_push(t)!;
         }
+        graph
     }
 
     -- Check result = source[arg / set #0]. The argument is closed and

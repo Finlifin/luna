@@ -224,8 +224,7 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     return error ReplayErr.Budget while facts.len() > limits.facts or steps.len() > limits.steps;
-    var graph = Graph<.A = A, .allocator = allocator>.new(limits.substitutions);
-    graph.load(terms, limits)!;
+    var graph = Graph<.A = A, .allocator = allocator>.from_formulas(terms, limits)!;
     graph.closed(goal)!;
     for i in 0usize..facts.len() {
         graph.closed(facts[i].*)!;
