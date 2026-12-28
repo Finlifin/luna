@@ -33,6 +33,41 @@ def object_ids(cache):
     return ids
 
 
+def leaf_owners(cache, objects, count):
+    """Count generated leaves, excluding wrappers and unrelated sysroot objects."""
+    owners = {}
+    names = sorted(objects)
+    for start in range(0, len(names), 64):
+        batch = names[start:start + 64]
+        # Inspect definitions only. An undefined call in main or a module
+        # combiner must not be mistaken for the object that owns the leaf.
+        args = ['nm', '-A', '-P', '--defined-only', *batch]
+        out = subprocess.run(args, cwd=cache, stdout=subprocess.PIPE,
+                             timeout=60, check=True).stdout
+        for line in out.splitlines():
+            match = re.match(rb'^(\S+\.flobj):\s+_FL3FZN\d+_cgu_fn_(\d+)XH[a-z2-7]+\s+[tTWw]\s', line)
+            if not match:
+                continue
+            name, leaf = os.fsdecode(match[1]), int(match[2])
+            if name not in batch or leaf in owners:
+                raise RuntimeError(f'ambiguous definition for leaf {leaf}')
+            owners[leaf] = name
+    if set(owners) != set(range(count)) or len(set(owners.values())) != count:
+        raise RuntimeError('expected a distinct LLVM object for every generated leaf')
+    return owners
+
+
+def leaf_reuse(before, oracle, hits):
+    if before[0] == oracle[0]:
+        raise RuntimeError('edited leaf retained its original object key')
+    reused = set(hits)
+    missed = [i for i in range(1, len(oracle))
+              if before[i] != oracle[i] or oracle[i] not in reused]
+    unchanged = len(oracle) - 1
+    return dict(unchanged=unchanged, reused=unchanged - len(missed), misses=missed,
+                unchanged_ratio=(unchanged - len(missed)) / unchanged)
+
+
 @contextmanager
 def watched_reads(cache):
     """Observe reads by the build only, excluding our own checksum scans."""
@@ -117,8 +152,11 @@ def exercise(opts, backend):
     cache.mkdir()
     jobs = opts.jobs[0]
     cold = build(opts, backend + '-cold', backend, jobs, cache)
-    compare(opts, backend + ' unchanged', cold, build(opts, backend + '-warm', backend, jobs, cache))
+    warm = build(opts, backend + '-warm', backend, jobs, cache)
+    compare(opts, backend + ' unchanged', cold, warm)
     before = object_ids(cache)
+    if backend == 'llvm':
+        leaves = leaf_owners(cache, before, opts.functions)
     original = (project / 'src/mod_0000.fl').read_bytes()
     manifest = project / '.scale_manifest.json'
     baseline = manifest.read_bytes()
@@ -145,6 +183,11 @@ def exercise(opts, backend):
             hits = [name for name in fresh_objects if name in before and name in reads
                     and name + '.sum' in reads and before[name] == after.get(name)
                     and digest(cache / name) == digest(oracle / name)]
+            fresh_leaves = leaf_owners(oracle, fresh_objects, opts.functions)
+            reuse = leaf_reuse(leaves, fresh_leaves, hits)
+            opts.report['llvm_leaves'] = reuse
+            if reuse['unchanged_ratio'] <= 0.99:
+                opts.failures.append('LLVM untouched leaf reuse')
             rate = len(hits) / (len(before) - 1)
             opts.report['llvm_objects'] = dict(before=len(before), created=len(after.keys()-before.keys()),
                                                reused=len(hits), unchanged_ratio=rate)
@@ -154,7 +197,9 @@ def exercise(opts, backend):
             if not cold.get('units') or not edit.get('units'):
                 raise RuntimeError('missing native unit counts')
             opts.report[backend] = dict(cold_units=cold['units'], edit_units=edit['units'],
-                                        products=edit['products'])
+                                        warm_units=warm.get('units'), products=edit['products'])
+            if warm.get('units') != 0:
+                opts.failures.append(backend + ' unchanged units lowered')
             if edit['units'] != 1 or edit['products'] != fresh['products']:
                 opts.failures.append(backend + ' dirty unit set')
     finally:
@@ -175,6 +220,8 @@ def main():
     parser.add_argument('--timeout', type=int, default=180)
     parser.add_argument('--opt-level', type=int, choices=range(4), default=0)
     opts = parser.parse_args()
+    if opts.functions < 2:
+        parser.error('need an edited leaf and at least one unchanged leaf')
     if min(opts.jobs) < 1 or max(opts.jobs) > 128 or opts.rounds < 1 or len(set(opts.jobs)) != len(opts.jobs):
         parser.error('jobs must be distinct in 1..128 and rounds must be positive')
     opts.out.mkdir(parents=True)

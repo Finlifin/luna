@@ -130,9 +130,13 @@ The first probe requires equal executable bytes and observable runtime
 checksums across warm, edited, restored and independent rebuilds. It also
 switches a populated native cache to LLVM. LLVM reuse counts only reads
 of both an unchanged object and its checksum during the edit, with the
-object bytes checked against a clean build. The denominator excludes one
-edited leaf. Native reuse uses the compiler's lowering counters, since
-the native pipeline does not publish LLVM objects.
+object bytes checked against a clean build. In addition to the whole-cache
+ratio, the probe uses GNU `nm` to locate the definitions of the generated
+leaves. Each must have a distinct object, which can also contain its module
+combiner. The leaf ratio excludes the edited leaf and counts no extra
+credit for sysroot functions or wrappers. Both ratios must exceed 99%.
+Native reuse requires zero units lowered on the unchanged build and one
+on the edited build. The native pipeline does not publish LLVM objects.
 
 The compiler timing table reports cold wall medians, child CPU time
 including wrapper overhead, and peak RSS. Parallel jobs use separate cold
