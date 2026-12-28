@@ -2170,3 +2170,41 @@ test returns_only_preserves_dependencies_of_opaque_results {
             );
     }
 }
+
+fn loaded_separation(pointer: bool, carried: bool) -> !VerifyErr void {
+    let unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let external = fc.decls.add(.exported = true);
+    let word = TypeRef.pure_core(TermId.ty_u32);
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, word.core.raw_u32()));
+    let input = if pointer {
+        TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, ptr.core.raw_u32()))
+    } else {
+        ptr
+    }
+    let clause = Fact {
+        action: .separated,
+        place: Place { root: .param, ordinal: 0u32, depth: 1u32, indirect: 1u32, carried: carried },
+        target: Place { root: .param, ordinal: 1u32 },
+    }
+    var encoded = Vec<u32>.new();
+    clause.encode(encoded.ref);
+    std.panic.assert(fc.decls.set_contract(external, encoded.as_slice()));
+
+    var b = BodyIrBuilder.new(fc.decls.add());
+    let src = b.push_local(param(input)).unwrap();
+    let dst = b.push_local(param(ptr)).unwrap();
+    let left = b.local_read(src).unwrap();
+    let right = b.local_read(dst).unwrap();
+    let target = b.push_expr(RawOp.function, external.raw_u32().as(u64), word);
+    let call = b.call(target, [left, right].as_slice(), word).unwrap();
+    let body = b.finish(call).unwrap();
+    let cfg = build_cfg(body.ref).unwrap();
+    let _ = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty())!;
+}
+
+test separation_distinguishes_loaded_reach_from_storage {
+    loaded_separation(false, true).unwrap();
+    std.panic.assert(loaded_separation(true, true) matches error VerifyErr.SeparationUnproven(_));
+    std.panic.assert(loaded_separation(false, false) matches error VerifyErr.SeparationUnproven(_));
+}

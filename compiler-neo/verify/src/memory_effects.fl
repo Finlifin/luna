@@ -2053,7 +2053,12 @@ impl Analysis {
     }
 
     fn empty_carried(*self, site: Call, path: Place) -> !VerifyErr bool {
-        return false while not path.carried or path.root != .param or path.depth != 0u32;
+        return false while not path.carried or path.root != .param or path.projection.is_some();
+        -- A reach qualifier on the value read through a formal pointer
+        -- refers to that value's dependencies, not the pointer's target.
+        if path.depth != 0u32 {
+            return self.empty_loaded_value(site, path);
+        }
         let body = self.body.*;
         let actual = site.argument(body, path.ordinal.as(usize))!;
         -- A missing optional value has no payload to carry. This is
@@ -2170,6 +2175,13 @@ impl Analysis {
         let fc = self.fc.*;
         return false while not element_origins
             .dependency_free(fc, ty, .transported = true, .addresses = true);
+        self.owned_buffers(other)
+    }
+
+    fn owned_buffers(*self, other: Slice<Place>) -> bool {
+        return false while other.is_empty();
+        let body = self.body.*;
+        let fc = self.fc.*;
         let dt? = self.output.resources.drop_trait.* else { return false; }
         for i in 0usize..other.len() {
             let p = other.get(i).unwrap();
@@ -2189,6 +2201,52 @@ impl Analysis {
         true
     }
 
+    -- A borrowed literal's reach is not empty. Resolve the contents of
+    -- an immutable local through a single load. Only direct constant
+    -- storage is distinct from a proven owned allocation. A writable
+    -- slot, escaped address or another incoming origin prevents proof.
+    fn constant_load(
+        *self,
+        graph: *DependencyGraph,
+        id: ExprId,
+        path: Place,
+        paths: Slice<Place>,
+        other: Slice<Place>,
+    ) -> !VerifyErr bool {
+        return false while not path.carried
+            or path.root != .param
+            or path.projection.is_some()
+            or path.depth != 1u32
+            or path.indirect != 1u32
+            or path.field_from_end(0u32) != 0u32
+            or paths.is_empty();
+        for i in 0usize..paths.len() {
+            let p = paths.get(i).unwrap();
+            return false while p.root != .stack
+                or p.depth != 1u32
+                or p.indirect != 1u32
+                or p.projection.is_some()
+                or graph.escaped.has(p.ordinal);
+            let local? = LocalIdx.new(p.ordinal) else { return false; }
+            let meta? = self.body.*.locals_slice().get(local.index()) else { return false; }
+            return false while meta.is_param or meta.is_env_param or meta.is_mutable;
+            if self.bindings.is_empty() {
+                self.bindings.* = index_bindings(self.body.*);
+            }
+            let binding? = self.bindings.get(local.index()) else { return false; }
+            let value? = binding.value else { return false; }
+            let body = self.body.*;
+            let view = BodyExprView<.body = body> { id: value }
+            return false while not (view matches .constant(.text(_)));
+            let sources = graph.origins(.local(local), id)!;
+            return false while sources.is_empty();
+            for j in 0usize..sources.len() {
+                return false while not sources.get(j).unwrap().direct_constant();
+            }
+        }
+        self.owned_buffers(other)
+    }
+
     -- A load through an open pointer can carry a view in the generic
     -- body. After substitution its value may have no dependencies. Check
     -- the callee path against the actual type before rebasing loses the
@@ -2197,7 +2255,6 @@ impl Analysis {
         return false while path.root != .param
             or path.depth == 0u32
             or path.projection.is_some()
-            or path.carried
             or builtin.math.bit_and(path.indirect, 1u32) == 0u32
             or path.field_from_end(0u32) != 0u32;
         let body = self.body.*;
@@ -2346,7 +2403,7 @@ impl Analysis {
         -- connection is empty. The read, write and any explicit
         -- connection or view obligations are independent facts.
         if inferred_connection and f.action == .connect {
-            return while self.empty_loaded_value(site, f.place)!;
+            return while not f.place.carried and self.empty_loaded_value(site, f.place)!;
         }
         if f.action == .separated {
             if f.place.carried {
@@ -2359,6 +2416,8 @@ impl Analysis {
                 and self.incoming_disjoint_from_local(graph, site, f.place, f.target, to.as_slice())!;
             return while to.is_empty()
                 and self.incoming_disjoint_from_local(graph, site, f.target, f.place, from.as_slice())!;
+            return while self.constant_load(graph, id, f.place, from.as_slice(), to.as_slice())!;
+            return while self.constant_load(graph, id, f.target, to.as_slice(), from.as_slice())!;
             return while from.is_empty() and self.global_carrier_separate(site, f.place, to.as_slice())!;
             return while to.is_empty() and self.global_carrier_separate(site, f.target, from.as_slice())!;
         }
