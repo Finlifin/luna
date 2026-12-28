@@ -62,6 +62,9 @@ REPO_ROOT = HERE.parents[2]
 sys.path.insert(0, str(REPO_ROOT / "development"))
 from luna_slots import luna_slot  # noqa: E402
 
+sys.path.insert(0, str(HERE))
+import compare_artifacts  # noqa: E402
+
 sys.path.insert(0, str(WORKLOADS_DIR))
 import compile_scale_gen  # noqa: E402
 
@@ -1130,8 +1133,13 @@ def mode_bootstrap_fixed_point(cfg: HarnessConfig) -> dict[str, Any]:
     """Verify Stage-0 -> Stage-1 (0 libLLVM) -> Stage-2 -> Stage-3 bit-exact fixed point."""
     ensure_binary_exists(cfg.llvm_luna, "llvm", cfg.dry_run)
     neo_luna = REPO_ROOT / "compiler-neo" / "luna"
-    out_root = cfg.work_dir / "bootstrap_fixed_point"
-    out_root.mkdir(parents=True, exist_ok=True)
+    if any(flag in ("--no-cache", "--cache-dir") or flag.startswith("--cache-dir=")
+           for flag in cfg.native_maxopt_flags):
+        raise ValueError("fixed-point builds require separate, runner-managed caches")
+    # A second invocation must never inherit an object from the previous run.
+    base = cfg.work_dir / "bootstrap_fixed_point"
+    base.mkdir(parents=True, exist_ok=True)
+    out_root = Path(tempfile.mkdtemp(prefix="run-", dir=base))
 
     s1 = out_root / "stage1_luna"
     s2 = out_root / "stage2_luna"
@@ -1160,7 +1168,10 @@ def mode_bootstrap_fixed_point(cfg: HarnessConfig) -> dict[str, Any]:
     s2_audit = audit_elf_binary(s2, pure_flurry=True, timeout_s=cfg.timeout_s)
     h2 = sha256_file(s2)
     h3 = sha256_file(s3)
-    fixed_point = h2 == h3
+    binary, caches, counts = compare_artifacts.compare(
+        s2, s3, out_root / "cache_s2", out_root / "cache_s3", out_root / "comparison"
+    )
+    fixed_point = binary and caches and h2 == h3
     passed = fixed_point and (not s1_audit.has_libllvm) and s2_audit.passed
 
     return {
@@ -1170,6 +1181,10 @@ def mode_bootstrap_fixed_point(cfg: HarnessConfig) -> dict[str, Any]:
         "stage3_build_ms": round(r3.wall_ms, 2),
         "stage2_sha256": h2,
         "stage3_sha256": h3,
+        "artifact_root": str(out_root),
+        "binary_equal": binary,
+        "manifests_equal": caches,
+        "artifact_counts": counts,
         "fixed_point_equal": fixed_point,
         "stage1_no_libllvm": not s1_audit.has_libllvm,
         "stage2_zero_deps": asdict(s2_audit),
@@ -1338,6 +1353,29 @@ def mode_self_test() -> dict[str, Any]:
     assert (not dirty_rep.passed) and dirty_rep.has_libllvm and dirty_rep.has_libc and dirty_rep.has_interp
     assert len(dirty_rep.tls_symbols) == 1 and len(dirty_rep.tpoff_relocs) == 1 and dirty_rep.crt_symbols == ["__libc_start_main@GLIBC_2.34"]
     checks["elf_audit_parser"] = True
+
+    with tempfile.TemporaryDirectory(prefix="flurry_fixed_point_") as td:
+        root = Path(td)
+        binaries = [root / "stage2", root / "stage3"]
+        caches = [root / "c1", root / "c2"]
+        for exe, cache in zip(binaries, caches):
+            exe.write_bytes(b"program")
+            cache.mkdir()
+            for suffix in compare_artifacts.SUFFIXES:
+                (cache / ("unit" + suffix)).write_bytes(b"compiled")
+        compare = compare_artifacts.compare
+        assert compare(*binaries, *caches, root / "same")[:2] == (True, True)
+        original = caches[1] / "unit.flbc"
+        renamed = caches[1] / "different.flbc"
+        original.rename(renamed)
+        assert compare(*binaries, *caches, root / "keys")[:2] == (True, False)
+        renamed.rename(original)
+        original.write_bytes(b"changed")
+        assert compare(*binaries, *caches, root / "contents")[:2] == (True, False)
+        original.write_bytes(b"compiled")
+        binaries[1].write_bytes(b"different")
+        assert compare(*binaries, *caches, root / "binary")[:2] == (False, True)
+    checks["fixed_point_manifests"] = True
 
     # 5. Synthetic scale project generator + single-function touch mtime invariance
     with tempfile.TemporaryDirectory(prefix="flurry_scale_selftest_") as td:

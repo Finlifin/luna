@@ -32,7 +32,7 @@ so `TPDE == max-opt == backend_llvm` equivalence is verified automatically on ev
 | `--mode streaming-rss` | Path 2 (`--hydrate-mode=parallel`) vs Path 3 (`--hydrate-mode=streaming --hydrate-mem-budget`) & `-j 1` vs `-j N` | **`sha256(Path2) == sha256(Path3)`**, **`sha256(j=1) == sha256(j=N)`**, peak RSS `<= budget * 1.15` |
 | `--mode zero-deps` | `readelf -d / -l / -s / -r` static ELF audit | **0 `libLLVM`**, **0 `libc`/`PT_INTERP`/`crt*.o`** (pure Flurry), **0 `STT_TLS` / `TPOFF`** |
 | `--mode diff-oracle` | 3-way behavioral equivalence on all 6 workloads | **0 exit-code or checksum drift** across `TPDE`, `max-opt`, and `backend_llvm` |
-| `--mode bootstrap-fixed-point` | Stage-0 → Stage-1 → Stage-2 → Stage-3 native self-compile | Stage-1 0 `libLLVM`, Stage-2 pure native, **`sha256(Stage-2) == sha256(Stage-3)`** |
+| `--mode bootstrap-fixed-point` | Stage-0 → Stage-1 → Stage-2 → Stage-3 native self-compile | Stage-1 0 `libLLVM`, Stage-2 pure native, byte-identical binaries and matching relative paths and SHA-256 digests for every `.flimg`, `.flobj`, `.flbc` and `.o` |
 
 The debug report also shows the sum of instrumented post-IIR phases
 (`flow-lower`, `flow-inline+opt`, `codegen`, `codegen-rt+cert`, `hydrate`)
@@ -126,6 +126,13 @@ python3 -B "$probes/bench_freight.py" --luna "$LUNA" --out target/freight
 python3 -B "$probes/compare_artifacts.py" --out target/compare \
   "$STAGE2" "$STAGE3" "$CACHE1" "$CACHE2"
 ```
+
+The bootstrap fixed-point mode also runs this comparison. Each run uses a
+fresh directory under `bootstrap_fixed_point/`. The JSON report includes
+`artifact_root`, separate executable and manifest results, and counts by
+suffix. Inspect `comparison/manifests.diff` inside the run directory for
+renamed, missing or changed artifacts. The comparison rejects empty caches.
+Leave cache selection to the runner for both native stages.
 
 The first probe requires equal executable bytes and observable runtime
 checksums across warm, edited, restored and independent rebuilds. It also
