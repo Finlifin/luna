@@ -4378,7 +4378,7 @@ fn read_magic(base: u32, implicit magic_code: MagicCode) -> u32 {
     base + magic_code.val
 }
 
--- 3. `std.collections.Vec` `TryVariadicCollector`
+-- 3. Default-allocator `Vec` uses the infallible `VariadicCollector`
 fn sum_vec(...xs: Vec<i32>) -> i32 {
     var acc: i32 = 0i32;
     var i: usize = 0usize;
@@ -4483,17 +4483,11 @@ pub fn main() -> i32 {
     if read_magic(10u32) != 1347u32 { return 9i32; }
     if read_magic(10u32, .magic_code = MagicCode { val: 5u32 }) != 15u32 { return 10i32; }
 
-    -- `std.collections.Vec` `TryVariadicCollector`
-    let s1 = sum_vec(10i32, 20i32, 30i32) match {
-        v! => v,
-        error _ => return 11i32,
-    };
+    -- Default-allocator `Vec` uses the infallible `VariadicCollector`
+    let s1: i32 = sum_vec(10i32, 20i32, 30i32);
     if s1 != 60i32 { return 12i32; }
 
-    let s0 = sum_vec() match {
-        v! => v,
-        error _ => return 13i32,
-    };
+    let s0: i32 = sum_vec();
     if s0 != 0i32 { return 14i32; }
 
     -- Custom fallible `TryVariadicCollector` (success + error short-circuit without callee execution)
@@ -4518,6 +4512,22 @@ pub fn main() -> i32 {
 }
 "#;
     build_and_run_ok("issue_0010_implicit_and_try_variadic_pos", positive_source);
+
+    // The default allocator removes AllocErr. The same call cannot be
+    // treated as an error result even when no arguments are supplied.
+    for (tag, args) in [("default_vec_empty", ""), ("default_vec_values", "1i32")] {
+        let source = r#"
+use std.prelude.*;
+fn count(...xs: Vec<i32>) -> usize { xs.len() }
+pub fn main() -> i32 {
+    count(ARGS) match {
+        v! => v.as(i32),
+        error _ => 0,
+    }
+}
+"#.replace("ARGS", args);
+        assert_rejects_semantic(tag, &source, &["E2236"]);
+    }
 
     let missing_implicit_source = r#"
 fn needs_custom(implicit missing_tag: i32) -> i32 {
