@@ -98,43 +98,56 @@ fn projection(
     call: TermId,
     .caller: bool = false,
     .selected: bool = false,
+    .recipe: bool = false,
 ) -> !VerifyErr ?Place {
     return null while pool.tag_of(call) != RawTermTag.comptime_call
         or pool.extra_word(call, 1usize) != TermId.ty_memory_view.raw_u32()
-        or pool.extra_word(call, 2usize) != 1u32
         or pool.extra_word(call, 3usize) != 1u32;
+    let types = pool.extra_word(call, 2usize).ok_or(VerifyErr.CfgMalformed)!;
+    return null while types != 1u32 and not (recipe and types == 2u32);
+    return null while pool.extra_slice(call).len() != 5u32 + types;
     let subject = term(pool, call, 4usize)!;
     let tag = pool.tag_of(subject);
     return null while not (tag matches .bound or .bound_large)
         and not (caller and tag == RawTermTag.rigid_type)
         and not (selected and (tag matches .nominal or .nominal_nullary));
-    let path = term(pool, call, 5usize)!;
+    let path = term(pool, call, 4usize + types.as(usize))!;
     let p? = return_root(pool, path)! else { return null; }
     var result = p;
+    if types == 2u32 {
+        let application = term(pool, call, 5usize)!;
+        return null while pool.tag_of(application) != RawTermTag.nominal;
+        result.view_application = application;
+    }
     let raw = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
     result.projection = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
     result
 }
 
--- A concrete trait-impl view recipe (`types == 2, count == 1`) retains
+-- A concrete trait-impl view recipe retains
 -- the resolved impl declaration alongside the trait spec member and the
 -- receiver path so `selected_projections` can expand it soundly without
 -- leaking uninstantiated type parameters.
 fn concrete_projection(pool: *SemanticPool, call: TermId) -> !VerifyErr ?Tuple<Place, DeclId, DeclId> {
     return null while pool.tag_of(call) != RawTermTag.comptime_call
-        or pool.extra_slice(call).len() != 7u32
         or pool.extra_word(call, 1usize) != TermId.ty_memory_view.raw_u32()
-        or pool.extra_word(call, 2usize) != 2u32
         or pool.extra_word(call, 3usize) != 1u32;
+    let types = pool.extra_word(call, 2usize).ok_or(VerifyErr.CfgMalformed)!;
+    return null while (types != 2u32 and types != 3u32) or pool.extra_slice(call).len() != 5u32 + types;
     let impl_term = term(pool, call, 5usize)!;
     return null while pool.tag_of(impl_term) != RawTermTag.nominal_nullary;
     let impl_decl = DeclId.new(pool.data_of(impl_term)).ok_or(VerifyErr.CfgMalformed)!;
-    let path = term(pool, call, 6usize)!;
+    let path = term(pool, call, 4usize + types.as(usize))!;
     let p? = return_root(pool, path)! else { return null; }
     let raw = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
     let member = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
     var result = p;
     result.projection = impl_decl;
+    if types == 3u32 {
+        let application = term(pool, call, 6usize)!;
+        return null while pool.tag_of(application) != RawTermTag.nominal;
+        result.view_application = application;
+    }
     (result, impl_decl, member)
 }
 
@@ -285,6 +298,7 @@ fn selected_projections(fc: *Fcu, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Pla
             return null while proj.root != .param or proj.ordinal != 0u32;
             var rel = proj;
             rel.projection = null;
+            rel.view_application = null;
             let base = rel.rebase(item.receiver, site)!;
             let concrete? = impl_spec_member(fc, impl_decl, member)! else { return null; }
             let next_opt = fc.forwarded_views(concrete)! {
@@ -298,7 +312,7 @@ fn selected_projections(fc: *Fcu, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Pla
                     -- Fail closed if an inner concrete impl's recipe still
                     -- references an uninstantiated generic type parameter.
                     if pool.tag_of(sub) == RawTermTag.comptime_call {
-                        return null while (projection(pool, sub)!).is_some();
+                        return null while (projection(pool, sub, .recipe = true)!).is_some();
                     }
                     pending.push(ViewOperand { term_id: sub, receiver: base, forbid_open: true });
                 }
@@ -308,7 +322,7 @@ fn selected_projections(fc: *Fcu, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Pla
             continue;
         }
         if item.forbid_open and pool.tag_of(call) == RawTermTag.comptime_call {
-            return null while (projection(pool, call)!).is_some();
+            return null while (projection(pool, call, .recipe = true)!).is_some();
         }
         if
             pool.tag_of(call) == RawTermTag.comptime_call
@@ -334,7 +348,8 @@ fn selected_projections(fc: *Fcu, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Pla
                                 for j in 0usize..next.len() {
                                     let sub = next.get(j).unwrap();
                                     if pool.tag_of(sub) == RawTermTag.comptime_call {
-                                        return null while (projection(pool, sub)!).is_some();
+                                        return null while (projection(pool, sub, .recipe = true)!)
+                                            .is_some();
                                     }
                                     pending
                                         .push(
@@ -352,7 +367,7 @@ fn selected_projections(fc: *Fcu, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Pla
             }
         }
         let projected = if pool.tag_of(call) == RawTermTag.comptime_call {
-            projection(pool, call, .selected = true)!
+            projection(pool, call, .selected = true, .recipe = true)!
         } else {
             return_root(pool, call)!
         }

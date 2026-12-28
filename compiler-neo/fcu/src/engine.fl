@@ -459,6 +459,10 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
             if j > 0usize and verify_summary.fact_decl(j, words[j - 1usize].*) {
                 let decl = DeclId.new(value).ok_or(flimg.FlimgErr.InvalidHandle)!;
                 hash_key(h, self.pool.canonical_decl_key(decl));
+            } else if j >= 8usize and verify_summary.fact_term(j, words[j - 8usize].*) {
+                let term = TermId.from_raw(value).ok_or(flimg.FlimgErr.InvalidHandle)!;
+                return error flimg.FlimgErr.InvalidHandle while not self.pool.contains(term);
+                hash_key(h, self.pool.canonical_term_digest(term));
             } else {
                 h.write_u32(value);
             }
@@ -475,6 +479,10 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
         for i in 0usize..words.len() {
             if i % 3usize == 0usize {
                 h.write_u32(words[i].*);
+            } else if i % 3usize == 1usize and words[i - 1usize].* == verify_summary.VIEW_APPLICATION {
+                let term = TermId.from_raw(words[i].*).ok_or(flimg.FlimgErr.InvalidHandle)!;
+                return error flimg.FlimgErr.InvalidHandle while not self.pool.contains(term);
+                hash_key(h, self.pool.canonical_term_digest(term));
             } else {
                 let view? = DeclId.new(words[i].*) else { return error flimg.FlimgErr.InvalidHandle; }
                 hash_key(h, self.pool.canonical_decl_key(view));

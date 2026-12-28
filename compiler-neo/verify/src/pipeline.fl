@@ -171,10 +171,18 @@ fn encoded_facts(
                         let index = ((out.len() - start) / Fact.WIDTH).as(u32);
                         projections.push(index);
                         projections.push(member.raw_u32());
+                        if item.place.view_application is term? do {
+                            projections.push(luna_fcu.VIEW_APPLICATION);
+                            projections.push(term.raw_u32());
+                        }
                         if item.action == .separated {
                             if item.target.projection is other? do {
                                 projections.push(index);
                                 projections.push(other.raw_u32());
+                                if item.target.view_application is term? do {
+                                    projections.push(luna_fcu.VIEW_APPLICATION);
+                                    projections.push(term.raw_u32());
+                                }
                             }
                         }
                     }
@@ -885,6 +893,7 @@ fn view_override(
     subject: luna_pool.TypeRef,
     iface: DeclId,
     member: DeclId,
+    .trait_args: Slice<luna_pool.TypeRef> = Slice<luna_pool.TypeRef>.empty(),
 ) -> !VerifyErr ?DeclId where quote fc: *Fcu {
     var inf = luna_pool.InferenceArena.new();
     var solver = luna_resolution.PtcSolver.new();
@@ -894,7 +903,7 @@ fn view_override(
                 pt,
                 subject,
                 iface,
-                Slice<luna_pool.TypeRef>.empty(),
+                trait_args,
                 .runtime_phase,
                 overlay,
                 inf.ref,
@@ -924,8 +933,11 @@ fn empty_override(
     subject: luna_pool.TypeRef,
     iface: DeclId,
     member: DeclId,
+    .trait_args: Slice<luna_pool.TypeRef> = Slice<luna_pool.TypeRef>.empty(),
 ) -> !VerifyErr bool where quote fc: *Fcu {
-    let candidate? = view_override(pt, overlay, subject, iface, member)! else { return false; }
+    let candidate? = view_override(pt, overlay, subject, iface, member, .trait_args = trait_args)! else {
+        return false;
+    }
     let paths_opt = fc.forwarded_views(candidate)! {
         _ => return error VerifyErr.CfgMalformed,
     }
@@ -989,8 +1001,27 @@ fn specialize_return_views_into(
             let subject? = signatures.pointer_subject_ref(fc, receiver_ty) else { break; }
             break while not signatures.types_closed_for_view(fc.pool, subject);
             let iface? = owning_trait(fc, member) else { break; }
-            let candidate? = view_override(pt, overlay, subject, iface, member)! else { break; }
+            var args = Vec<luna_pool.TypeRef>.new();
+            if base.view_application is term? do {
+                break while not append_interface_args(
+                    pt,
+                    iface,
+                    luna_pool.TypeRef.pure_core(term),
+                    args.ref,
+                )!;
+            }
+            let candidate? = view_override(
+                pt,
+                overlay,
+                subject,
+                iface,
+                member,
+                .trait_args = args.as_slice(),
+            )! else {
+                break;
+            }
             base.projection = null;
+            base.view_application = null;
             let before = returns.len();
             append_return_view(fc, candidate, base, returns)!;
             var k = before;
@@ -1501,6 +1532,34 @@ fn site_receiver_subject(
     }
 }
 
+fn append_interface_args(
+    pt: *PerThread<fc>,
+    iface: DeclId,
+    applied: luna_pool.TypeRef,
+    args: *Vec<luna_pool.TypeRef>,
+) -> !VerifyErr bool where quote fc: *Fcu {
+    let pool = fc.pool;
+    return false while not luna_pool.closed_identity(pool, applied.core, .env = applied.env);
+    return error VerifyErr.CfgMalformed while pool.extra_word(applied.core, 0usize) != iface.raw_u32();
+    let count = pool.extra_word(applied.core, 1usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
+    return error VerifyErr.CfgMalformed while count == 0usize
+        or count + 2usize != pool.extra_slice(applied.core).len_usize();
+    for i in 0usize..count {
+        let word = pool.extra_word(applied.core, i + 2usize).ok_or(VerifyErr.CfgMalformed)!;
+        let term = TermId.from_raw(word).ok_or(VerifyErr.CfgMalformed)!;
+        let arg = pool
+            .try_instantiate(
+                luna_pool.TypeRef.with_env(term, applied.env),
+                Slice<luna_pool.TypeRef>.empty(),
+                .local = pt.pool_local,
+            )! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        args.push(arg);
+    }
+    true
+}
+
 fn check_empty_view_fact(
     pt: *PerThread<fc>,
     body: *BodyIr,
@@ -1518,7 +1577,12 @@ fn check_empty_view_fact(
     receiver.projection = member;
     return while out.includes(id, receiver, member);
     let subject? = site_receiver_subject(fc, body, site, fact.place)! else { return; }
-    if (empty_override(pt, overlay, subject, iface, member)!) {
+    var args = Vec<luna_pool.TypeRef>.new();
+    if receiver.view_application is term? do {
+        let applied? = site.interface_instance(fc.pool, body, term, false)! else { return; }
+        return while not append_interface_args(pt, iface, applied, args.ref)!;
+    }
+    if (empty_override(pt, overlay, subject, iface, member, .trait_args = args.as_slice())!) {
         out.add(id, receiver, member);
     }
 }
@@ -1569,15 +1633,12 @@ fn select_private_empty_views(
     let s = value.summary;
     return false while boundary(fc, callee) and s.contract_boundary != 0u8;
     return true while value.effect_members.is_empty();
-    return error VerifyErr.CfgMalformed while value.effect_members.len() % 2usize != 0usize;
     let physical = s.words(value.words.as_slice(), 0usize).ok_or(VerifyErr.CfgMalformed)!;
-    for j in 0usize..value.effect_members.len() / 2usize {
-        let index = value.effect_members.get(2usize * j).unwrap().as(usize);
-        let fact = Fact.decode(physical, index * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
-        let member =
-            DeclId
-                .new(value.effect_members.get(2usize * j + 1usize).unwrap())
-                .ok_or(VerifyErr.CfgMalformed)!;
+    var draft = oracle.Draft.seed();
+    draft.decode(physical, .views = value.effect_members.ref)!;
+    for j in 0usize..draft.facts.len() {
+        let fact = draft.facts.get(j).unwrap();
+        let member? = fact.place.projection else { continue; }
         let iface? = owning_trait(fc, member) else { continue; }
         check_empty_view_fact(pt, body, overlay, id, site, fact, member, iface, out)!;
     }
@@ -1596,14 +1657,30 @@ fn select_effect(
     fact: Fact,
     out: *EmptyViews,
 ) -> !VerifyErr void where quote fc: *Fcu {
-    return while not oracle.complete_projection(fc, fact)
+    return while not (fact.place.root matches .param or .impl_quote or .env_param)
+        or (fact.place.root != .param and fact.place.depth != 0u32)
+        or not oracle.unary_projection(fc, fact)
         or fact.place.carried
         or fact.place.projection.is_some();
     let member? = DeclId.new(fact.target.ordinal) else { return; }
     let iface? = owning_trait(fc, member) else { return; }
     let subject? = site_receiver_subject(fc, body, site, fact.place)! else { return; }
     return while not signatures.types_closed_for_view(fc.pool, subject);
-    let concrete? = view_override(pt, overlay, subject, iface, member)! else { return; }
+    var args = Vec<luna_pool.TypeRef>.new();
+    if fact.application.is_some() {
+        let applied? = site.effect_instance(fc.pool, body, fact)! else { return; }
+        return while not append_interface_args(pt, iface, applied, args.ref)!;
+    }
+    let concrete? = view_override(
+        pt,
+        overlay,
+        subject,
+        iface,
+        member,
+        .trait_args = args.as_slice(),
+    )! else {
+        return;
+    }
     return while not oracle.is_spec_decl(fc, concrete);
     let contract = fc.contract_words(concrete)! {
         _ => return error VerifyErr.CfgMalformed,
@@ -1765,17 +1842,22 @@ fn select_drop_empty_views(
             _ => return error VerifyErr.CfgMalformed,
         }
         let words = words_opt.ok_or(VerifyErr.CfgMalformed)!;
-        for j in 0usize..views.len() / 3usize {
-            let index = views.get(3usize * j).unwrap().as(usize);
-            let fact = Fact.decode(words.as_slice(), index * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
+        var draft = oracle.Draft.seed();
+        draft.decode(words.as_slice(), .spec_projection = true, .views = views.ref)!;
+        for j in 0usize..draft.facts.len() {
+            let fact = draft.facts.get(j).unwrap();
             continue while not (fact.action matches .read or .write or .kill) or fact.place.depth != 0u32;
-            let member = DeclId.new(views.get(3usize * j + 1usize).unwrap()).ok_or(VerifyErr.CfgMalformed)!;
-            let iface = DeclId.new(views.get(3usize * j + 2usize).unwrap()).ok_or(VerifyErr.CfgMalformed)!;
-            var receiver = fact.place;
-            receiver.projection = member;
+            let receiver = fact.place;
+            let member? = receiver.projection else { continue; }
+            let iface? = owning_trait(fc, member) else { continue; }
             continue while out.includes_drop(wi, env, receiver, member);
-            let subject? = drop_receiver_subject(fc, body, w, env, fact.place)! else { continue; }
-            if (empty_override(pt, overlay, subject, iface, member)!) {
+            let subject? = drop_receiver_subject(fc, body, w, env, receiver)! else { continue; }
+            var args = Vec<luna_pool.TypeRef>.new();
+            if receiver.view_application is term? do {
+                let applied = drop_effects.drop_application(fc.pool, body, w, term)!;
+                continue while not append_interface_args(pt, iface, applied, args.ref)!;
+            }
+            if (empty_override(pt, overlay, subject, iface, member, .trait_args = args.as_slice())!) {
                 out.add_drop(wi, env, receiver, member);
             }
         }
@@ -1796,4 +1878,27 @@ test empty_effect_view_keeps_the_projected_receiver {
     std.panic.assert(not views.includes(call, right, member));
     std.panic.assert(not views.includes(call, parent, member));
     std.panic.assert(not views.includes(ExprId.new(1u32).unwrap(), left, member));
+}
+
+test projection_application_roundtrip_preserves_both_separation_operands {
+    let member = DeclId.new(13u32).unwrap();
+    let call = ExprId.new(0u32).unwrap();
+    let left = Place { root: .param, ordinal: 0u32, projection: member, view_application: TermId.ty_u8 }
+    var right = left;
+    right.view_application = TermId.ty_u32;
+    var selected = EmptyViews {}
+    selected.add(call, left, member);
+    std.panic.assert(not selected.includes(call, right, member));
+    let fact = Fact { action: .separated, place: left, target: right }
+    var words = Vec<u32>.new();
+    var members = Vec<u32>.new();
+    let _ = encoded_facts(words.ref, [fact].as_slice(), false, .members = members.ref).unwrap();
+    var draft = oracle.Draft.seed();
+    draft.decode(words.as_slice(), .views = members.ref).unwrap();
+    std.panic.assert_eq(draft.facts.len(), 1usize);
+    std.panic.assert_eq(draft.facts.get(0usize).unwrap(), fact);
+    let _ = members.pop();
+    let bad = draft.decode(words.as_slice(), .views = members.ref);
+    std.panic.assert(bad matches error VerifyErr.CfgMalformed);
+    std.panic.assert_eq(draft.facts.len(), 1usize);
 }

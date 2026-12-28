@@ -561,11 +561,67 @@ test certificate_effect_members_roundtrip_and_relocate_across_nonzero_decl_base 
         let helper = up.ref.decls.add(.name = up.ref.strings.intern("args_alloc").unwrap());
         let plain = up.ref.decls.add(.name = up.ref.strings.intern("plain").unwrap());
 
+        let application =
+            up
+                .ref
+                .pool
+                .application(
+                    luna_pool.RawTermTag.nominal,
+                    imported_view,
+                    [TermId.ty_u32, TermId.ty_bool].as_slice(),
+                );
+        let applied_words = [
+            verify_summary.APPLIED_TRAIT_EFFECT,
+            7u32,
+            1u32,
+            0u32,
+            0u32,
+            3u32,
+            local_view.raw_u32(),
+            0u32,
+            application.raw_u32(),
+        ];
+        std.panic.assert(up.ref.decls.set_contract(plain, applied_words.as_slice()));
+        let generic = up.ref.decls.add(.name = up.ref.strings.intern("generic").unwrap());
+        let slot = up.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+        let abstract_head =
+            up.ref.pool.application(luna_pool.RawTermTag.nominal, local_view, [slot].as_slice());
+        let abstract_words = [
+            verify_summary.APPLIED_TRAIT_EFFECT,
+            7u32,
+            1u32,
+            0u32,
+            0u32,
+            3u32,
+            local_view.raw_u32(),
+            0u32,
+            abstract_head.raw_u32(),
+        ];
+        std.panic.assert(up.ref.decls.set_contract(generic, abstract_words.as_slice()));
+        var applied = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+        applied.footprint = ExtraSlice.new(0u32, 9u32).unwrap();
+        let applied_sealed = applied.seal(up.ref.pool, applied_words.as_slice()).unwrap();
         let words = [7u32, 8u32, 9u32];
         var cert = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
         cert.cleanup_sites = ExtraSlice.new(0u32, 3u32).unwrap();
         let sealed = cert.seal(up.ref.pool, words.as_slice()).unwrap();
         let em = [0u32, local_view.raw_u32(), 1u32, imported_view.raw_u32()];
+        let views = [
+            0u32,
+            local_view.raw_u32(),
+            imported_view.raw_u32(),
+            verify_summary.VIEW_APPLICATION,
+            application.raw_u32(),
+            imported_view.raw_u32(),
+        ];
+        let projected =
+            [0u32, local_view.raw_u32(), verify_summary.VIEW_APPLICATION, application.raw_u32()];
+        let view_words = [0u32, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+        std
+            .panic
+            .assert(
+                up.ref.decls.set_contract(helper, view_words.as_slice(), .effect_views = views.as_slice()),
+            );
         let recs = [
             VerificationRecord {
                 decl: helper,
@@ -573,13 +629,18 @@ test certificate_effect_members_roundtrip_and_relocate_across_nonzero_decl_base 
                 words: words.as_slice(),
                 effect_members: em.as_slice(),
             },
-            VerificationRecord { decl: plain, summary: sealed, words: words.as_slice() },
+            VerificationRecord {
+                decl: plain,
+                summary: applied_sealed,
+                words: applied_words.as_slice(),
+                effect_members: projected.as_slice(),
+            },
         ];
         std.panic.assert(up.ref.decls.publish_verified(up.ref.pool, recs.as_slice()));
         up.export_flimg(PackageId.new(1u16).unwrap(), target_path.as_str()).unwrap()
     }
 
-    -- Mount `spacer` (0..1) ahead of `prefix` (1..4) and `target` (4..7) so
+    -- Mount `spacer` (0..1) ahead of `prefix` (1..4) and `target` (4..8) so
     -- both local (`3 -> 4`) and imported (`1 -> 2`) `effect_members` relocate.
     var reader = Fcu.new(TargetSpec.host_x86_64_linux());
     reader.mount_upstream_flimg(spacer_path.as_str(), spacer_key).unwrap();
@@ -595,7 +656,68 @@ test certificate_effect_members_roundtrip_and_relocate_across_nonzero_decl_base 
     std.panic.assert_eq(cert_helper.effect_members.get(2usize), 1u32);
     std.panic.assert_eq(cert_helper.effect_members.get(3usize), 2u32);
     let cert_plain = reader.certificate(mounted_plain).unwrap().unwrap();
-    std.panic.assert(cert_plain.effect_members.is_empty());
+    let contract = reader.contract_words(mounted_plain).unwrap().unwrap();
+    std.panic.assert_eq(contract.len(), 9usize);
+    for i in 0usize..9usize {
+        std.panic.assert_eq(cert_plain.words.get(i), contract.get(i));
+    }
+    std.panic.assert_eq(contract.get(6usize), 4u32);
+    let applied = TermId.from_raw(contract.get(8usize).unwrap()).unwrap();
+    std.panic.assert_eq(reader.ref.pool.extra_word(applied, 0usize), 2u32);
+    std.panic.assert_eq(reader.ref.pool.extra_word(applied, 2usize), TermId.ty_u32.raw_u32());
+    std.panic.assert_eq(reader.ref.pool.extra_word(applied, 3usize), TermId.ty_bool.raw_u32());
+    -- A term made by the caller after mounting must compare directly to
+    -- its relocated certificate, including the order of interface inputs.
+    let iface = DeclId.new(2u32).unwrap();
+    let args = [TermId.ty_u32, TermId.ty_bool];
+    let reversed = [TermId.ty_bool, TermId.ty_u32];
+    let same = reader.ref.pool.application(luna_pool.RawTermTag.nominal, iface, args.as_slice());
+    let other = reader.ref.pool.application(luna_pool.RawTermTag.nominal, iface, reversed.as_slice());
+    std.panic.assert_eq(applied, same);
+    std.panic.assert(applied != other);
+
+    -- Mounting must also reuse an interface term interned before its
+    -- consumer image becomes available, under a different declaration base.
+    var local = Fcu.new(TargetSpec.host_x86_64_linux());
+    local.mount_upstream_flimg(prefix_path.as_str(), prefix_key).unwrap();
+    let local_iface = DeclId.new(1u32).unwrap();
+    let first = local.ref.pool.application(luna_pool.RawTermTag.nominal, local_iface, args.as_slice());
+    local.mount_upstream_flimg(target_path.as_str(), target_key).unwrap();
+    let local_plain = DeclId.new(5u32).unwrap();
+    let loaded = local.contract_words(local_plain).unwrap().unwrap();
+    std.panic.assert_eq(loaded.get(8usize), first.raw_u32());
+    let restored = local.certificate(local_plain).unwrap().unwrap();
+    std.panic.assert_eq(restored.words.get(8usize), first.raw_u32());
+    -- A generic head owned by the mounted package is itself anchored.
+    -- The caller constructs its applied instance in the live pool.
+    let source = reader.contract_words(DeclId.new(7u32).unwrap()).unwrap().unwrap();
+    let generic_head = TermId.from_raw(source.get(8usize).unwrap()).unwrap();
+    let slot = reader.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let local_head = DeclId.new(4u32).unwrap();
+    let rebuilt = reader.ref.pool.application(luna_pool.RawTermTag.nominal, local_head, [slot].as_slice());
+    std.panic.assert_eq(generic_head, rebuilt);
+    let actual = luna_pool.TypeRef.pure_core(TermId.ty_u32);
+    let specialized =
+        reader
+            .ref
+            .pool
+            .try_instantiate(luna_pool.TypeRef.pure_core(generic_head), [actual].as_slice())
+            .unwrap();
+    let grounded =
+        reader.ref.pool.application(luna_pool.RawTermTag.nominal, local_head, [TermId.ty_u32].as_slice());
+    std.panic.assert_eq(specialized.core, grounded);
+    std.panic.assert(generic_head != grounded);
+    let projection = reader.effect_views(mounted_helper).unwrap().unwrap();
+    std.panic.assert_eq(projection.len(), 6usize);
+    std.panic.assert_eq(projection.get(1usize), 4u32);
+    std.panic.assert_eq(projection.get(2usize), 2u32);
+    std.panic.assert_eq(projection.get(3usize), verify_summary.VIEW_APPLICATION);
+    std.panic.assert_eq(projection.get(4usize), applied.raw_u32());
+    std.panic.assert_eq(projection.get(5usize), 2u32);
+    std.panic.assert_eq(cert_plain.effect_members.len(), 4usize);
+    std.panic.assert_eq(cert_plain.effect_members.get(1usize), 4u32);
+    std.panic.assert_eq(cert_plain.effect_members.get(2usize), verify_summary.VIEW_APPLICATION);
+    std.panic.assert_eq(cert_plain.effect_members.get(3usize), applied.raw_u32());
 
     std.fs.remove_file(spacer_path.as_str()).unwrap();
     std.fs.remove_file(prefix_path.as_str()).unwrap();

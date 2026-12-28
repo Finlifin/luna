@@ -327,6 +327,42 @@ test replayed_quote_arguments_preserve_logical_slot_identity {
     assert_instance_exit(source, "logical-quotes");
 }
 
+test mounted_optional_eq_instantiates_the_delegated_interface {
+    let source =
+        "struct Device { value: u32 }\n"
+        "impl Eq for Device {\n"
+        "    fn eq(*self, other: *Self) -> bool = self.value.* == other.value.*;\n"
+        "}\n"
+        "fn same(a: ?Device, b: ?Device) -> bool = a == b;\n"
+        "struct Wrapped where T { value: T }\n"
+        "impl Eq for Wrapped<T> where T :- Eq {\n"
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {\n"
+        "        read(self) and read(other) and T.as(Eq).eq_effect(self.value, other.value)\n"
+        "    }\n"
+        "    fn eq(*self, other: *Self) -> bool = T.as(Eq).eq(self.value, other.value);\n"
+        "}\n"
+        "fn wrapped(a: ?Wrapped<Device>, b: ?Wrapped<Device>) -> bool = a == b;\n"
+        "fn pair(a: ?Tuple<u32, u32>, b: ?Tuple<u32, u32>) -> bool = a == b;\n"
+        "pub fn main() -> i32 {\n"
+        "    return 1i32 while not same(Device { value: 4u32 }, Device { value: 4u32 });\n"
+        "    return 2i32 while same(Device { value: 3u32 }, Device { value: 4u32 });\n"
+        "    return 3i32 while same(null, Device { value: 4u32 });\n"
+        "    return 4i32 while not pair((1u32, 2u32), (1u32, 2u32));\n"
+        "    return 5i32 while pair((1u32, 2u32), (1u32, 3u32));\n"
+        "    return 6i32 while pair(null, (1u32, 2u32));\n"
+        "    return 7i32 while not wrapped(\n"
+        "        Wrapped<Device> { value: Device { value: 2u32 } },\n"
+        "        Wrapped<Device> { value: Device { value: 2u32 } },\n"
+        "    );\n"
+        "    return 8i32 while wrapped(\n"
+        "        Wrapped<Device> { value: Device { value: 2u32 } },\n"
+        "        Wrapped<Device> { value: Device { value: 1u32 } },\n"
+        "    );\n"
+        "    42i32\n"
+        "}\n";
+    assert_instance_exit(source, "delegated-interface");
+}
+
 test cleanup_uses_impl_order_and_coalesces_aliases {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/drop_order.fl").unwrap();
     let source = String.from_utf8(bytes.as_slice()).unwrap();
@@ -601,6 +637,115 @@ test mounted_cleanup_checks_follow_the_selected_implementation {
             std.panic.assert_eq(checked.exit_code, 0i32);
             std.panic.assert(result.diagnostics.is_empty());
             std.panic.assert_eq(result.exit_code, 42i32);
+        }
+    }
+}
+
+test quoted_effects_use_the_applied_interface_of_the_receiver {
+    let prefix =
+        "trait State where K { spec fn effect_of(*self) -> MemoryEffect { modify(self) } } "
+        "struct Device {} const HANDLE = Device {} ";
+    let overloads =
+        "impl State<u16> for Device { spec fn effect_of(*self) -> MemoryEffect { empty_effect() } } "
+        "impl State<u8> for Device { spec fn effect_of(*self) -> MemoryEffect { modify(self) } } ";
+    let operation =
+        "pub fn touch() where C, .K: Type = u8, requires C :- State<K>, quote p: lift *C, "
+        "outcomes C.as(State<K>).effect_of(p) {} ";
+    let cases = [
+        "pub fn main() { touch<.C = Device, .K = u16, .p = HANDLE.ref>(); }",
+        "pub fn main() { touch<.C = Device, .p = HANDLE.ref>(); }",
+        "pub fn main() { touch<.C = Device, .K = u8, .p = HANDLE.ref>(); }",
+        "pub fn both() where C, requires C :- State<u16>, requires C :- State<u8>, quote p: lift *C, "
+        "outcomes C.as(State<u16>).effect_of(p) and C.as(State<u8>).effect_of(p) {} "
+        "pub fn main() { both<.C = Device, .p = HANDLE.ref>(); }",
+    ];
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    var engine = DriverEngine.new(SessionOptions.default_options());
+    for i in 0usize..=cases.len() {
+        let name = std.fmt.format("/tmp/luna-quoted-effect-{}-{}.fl", std.process.id(), i);
+        let request = SemanticRequest {
+            path: name.as_str(),
+            sysroot: "library",
+            cache_dir: scratch.path.as_str(),
+        }
+        var source = String.new();
+        if i == cases.len() {
+            source
+                .push_str(
+                    "use std.prelude.*; pub fn main() -> i32 { "
+                    "println(\"number={}\", 45u64)! { _ => return 1i32, } 0i32 }",
+                );
+        } else {
+            source.push_str(prefix);
+            source.push_str(overloads);
+            source.push_str(operation);
+            source.push_str(cases[i].*);
+        }
+        engine.set_overlay(name.as_str(), source.as_str()).unwrap();
+        let result = engine.execute_semantic(.check_cmd, request).unwrap();
+        if i == 0usize or i == cases.len() {
+            std.panic.assert(result.diagnostics.is_empty());
+            std.panic.assert_eq(result.exit_code, 0i32);
+        } else {
+            std.panic.assert_eq(result.exit_code, 1i32);
+            std.panic.assert(not result.diagnostics.is_empty());
+            std.panic.assert_eq(result.diagnostics[0usize].code.*, luna_base.diag_codes.E7301);
+        }
+    }
+}
+
+test applied_views_keep_distinct_instances_of_the_same_member {
+    let prefix =
+        "trait State where K {\n"
+        "    spec fn region(*self) -> MemoryView { self }\n"
+        "}\n"
+        "struct Device {}\n"
+        "const HANDLE = Device {}\n"
+        "impl State<u16> for Device {\n"
+        "    spec fn region(*self) -> MemoryView { empty_view() }\n"
+        "}\n"
+        "impl State<u8> for Device {\n"
+        "    spec fn region(*self) -> MemoryView { self }\n"
+        "}\n"
+        "pub fn touch()\n"
+        "where\n"
+        "    C, .K: Type = u8, requires C :- State<K>,\n"
+        "    quote p: lift *C,\n"
+        "    outcomes modify(C.as(State<K>).region(p)),\n"
+        "{}\n";
+    let cases = [
+        "pub fn main() { touch<.C = Device, .K = u16, .p = HANDLE.ref>(); }\n",
+        "pub fn main() { touch<.C = Device, .p = HANDLE.ref>(); }\n",
+        "pub fn both()\n"
+        "where\n"
+        "    C, requires C :- State<u16>, requires C :- State<u8>,\n"
+        "    quote p: lift *C,\n"
+        "    outcomes modify(C.as(State<u16>).region(p), C.as(State<u8>).region(p)),\n"
+        "{}\n"
+        "pub fn main() { both<.C = Device, .p = HANDLE.ref>(); }\n",
+    ];
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    var engine = DriverEngine.new(SessionOptions.default_options());
+    for i in 0usize..cases.len() {
+        let name = std.fmt.format("/tmp/luna-applied-view-{}-{}.fl", std.process.id(), i);
+        let request = SemanticRequest {
+            path: name.as_str(),
+            sysroot: "library",
+            cache_dir: scratch.path.as_str(),
+        }
+        var source = String.from_str(prefix);
+        source.push_str(cases[i].*);
+        engine.set_overlay(name.as_str(), source.as_str()).unwrap();
+        let result = engine.execute_semantic(.check_cmd, request).unwrap();
+        if i == 0usize {
+            std.panic.assert(result.diagnostics.is_empty());
+            std.panic.assert_eq(result.exit_code, 0i32);
+        } else {
+            std.panic.assert_eq(result.exit_code, 1i32);
+            std.panic.assert(not result.diagnostics.is_empty());
+            std.panic.assert_eq(result.diagnostics[0usize].code.*, luna_base.diag_codes.E7301);
         }
     }
 }

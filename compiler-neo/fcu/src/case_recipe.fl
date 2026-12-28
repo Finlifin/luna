@@ -78,6 +78,9 @@ fn references(words: Slice<u32>) -> !FlimgErr Vec<Reference> {
                 refs.push(Reference { index: at + j, kind: .declaration });
             }
         }
+        if verify_summary.fact_term(8usize, words[at].*) {
+            refs.push(Reference { index: at + 8usize, kind: .term });
+        }
         if words[at + 9usize].* != 0u32 {
             refs.push(Reference { index: at + 9usize, kind: .projection });
         }

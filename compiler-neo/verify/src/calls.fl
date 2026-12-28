@@ -159,6 +159,10 @@ fn selected_member(fc: *luna_fcu.Fcu, site: Call, impl_decl: DeclId) -> ?DeclId 
     null
 }
 
+fn call_types(body: *BodyIr, range: ExtraSlice) -> !VerifyErr Vec<luna_pool.TypeRef> {
+    pipeline.decode_impl_subst(body, range).ok_or(VerifyErr.CfgMalformed)
+}
+
 impl Call {
     fn read(body: *BodyIr, id: ExprId) -> !VerifyErr ?Self {
         let v = BodyExprView<.body = body> { id: id }
@@ -226,6 +230,105 @@ impl Call {
         let view = BodyExprView<.body = body> { id: id }
         let .call(.function { arguments, ... }) = view else { return error VerifyErr.CfgMalformed; }
         arguments
+    }
+
+    -- A witness has independent interface and impl argument vectors.
+    -- Preserve the former on a residual effect while the typed head is
+    -- available. Body-local environments cannot escape into an image.
+    fn effect_application(
+        self,
+        pool: *luna_pool.SemanticPool,
+        body: *BodyIr,
+        expected: DeclId,
+    ) -> !VerifyErr ?luna_pool.TermId {
+        let id? = self.function else { return null; }
+        let head = BodyExprView<.body = body> { id: id }
+        let .call(.method { iface, interface_arguments, ... }) = head else { return null; }
+        return error VerifyErr.CfgMalformed while iface != expected;
+        return null while interface_arguments.is_empty();
+        let actuals = call_types(body, interface_arguments)!;
+        var terms = Vec<luna_pool.TermId>.with_capacity(actuals.len());
+        for i in 0usize..actuals.len() {
+            let arg = actuals.get(i).unwrap();
+            return error VerifyErr.CfgMalformed while not pool.contains(arg.core);
+            if not arg.has_runtime_env() {
+                terms.push(arg.core);
+                continue;
+            }
+            let projected = pool.try_instantiate(arg, Slice<luna_pool.TypeRef>.empty())! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+            return null while projected.has_runtime_env();
+            terms.push(projected.core);
+        }
+        pool.application(luna_pool.RawTermTag.nominal, iface, terms.as_slice())
+    }
+
+    -- Instantiate a published projection in this caller's coordinates.
+    -- A method's own binder is inside the enclosing trait or impl binder.
+    fn effect_instance(
+        self,
+        pool: *luna_pool.SemanticPool,
+        body: *BodyIr,
+        fact: places.Fact,
+    ) -> !VerifyErr ?luna_pool.TypeRef {
+        let term? = fact.application else { return null; }
+        self.interface_instance(pool, body, term, fact.requirement_scope)
+    }
+
+    fn interface_instance(
+        self,
+        pool: *luna_pool.SemanticPool,
+        body: *BodyIr,
+        term: luna_pool.TermId,
+        requirement_scope: bool,
+    ) -> !VerifyErr ?luna_pool.TypeRef {
+        return error VerifyErr.CfgMalformed while not pool.contains(term)
+            or pool.tag_of(term) != luna_pool.RawTermTag.nominal;
+        let pattern_ty = luna_pool.TypeRef.pure_core(term);
+        if luna_pool.closed_identity(pool, term) {
+            return pattern_ty;
+        }
+        let id? = self.function else { return null; }
+        let head = BodyExprView<.body = body> { id: id }
+        if head is .call(.function { arguments, ... }) do {
+            let args = call_types(body, arguments.types)!;
+            return pool.try_instantiate(pattern_ty, args.as_slice())! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+        }
+        let .call(.method { iface, subject, interface_arguments, method_arguments, ... }) = head else {
+            return null;
+        }
+        let slot? = self.witness else { return null; }
+        let witness = body.witness_of(slot).ok_or(VerifyErr.MissingWitness)!;
+        let required =
+            requirement_scope or witness.inherited or (witness.kind matches .caller_assumption(_));
+        let outer = call_types(body, if required { interface_arguments } else { witness.impl_subst })!;
+        let inner = call_types(body, method_arguments.unwrap_or(ExtraSlice.EMPTY))!;
+        let partial = pool
+            .try_instantiate(
+                pattern_ty,
+                outer.as_slice(),
+                .receiver = (iface, subject),
+                .under = inner.is_empty().select(0u32, 1u32),
+            )! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        return partial while inner.is_empty();
+        pool.try_instantiate(partial, inner.as_slice())! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+    }
+
+    fn effect_origin(
+        self,
+        pool: *luna_pool.SemanticPool,
+        body: *BodyIr,
+        fact: places.Fact,
+    ) -> !VerifyErr ?luna_pool.TermId {
+        let applied? = self.effect_instance(pool, body, fact)! else { return null; }
+        if applied.has_runtime_env() { null } else { applied.core }
     }
 
     fn count(self) -> usize =

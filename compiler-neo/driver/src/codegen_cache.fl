@@ -147,7 +147,8 @@ const INC_MAGIC_1: u8 = 76u8; -- 'L'
 const INC_MAGIC_2: u8 = 73u8; -- 'I'
 const INC_MAGIC_3: u8 = 78u8; -- 'N'
 -- v5 uses owner-scoped helper symbols and has no global serial cursor.
-const INC_VERSION: u32 = 5u32;
+-- v6 binds cached verification to projection members and applications.
+const INC_VERSION: u32 = 6u32;
 
 const INC_OWNER_PLAIN_FN: u8 = 1u8;
 const INC_OWNER_PUB: u8 = 2u8;
@@ -206,7 +207,7 @@ derive Clone, Copy, Eq for IncExtraEntry;
 
 struct IncVerifiedEntry {
     decl_id: DeclId,
-    summary_hash: Digest128,
+    verification_key: Digest128,
     flags_bits: u32,
     safety: u8,
     purity: u8,
@@ -661,7 +662,7 @@ fn inc_bundle_meta_capacity(bundle: *IncBundle) -> usize {
 
 fn push_inc_verified(buf: *Vec<u8>, v: *IncVerifiedEntry) {
     inc_push_u32(buf, v.decl_id.*.raw_u32());
-    inc_push_d128(buf, v.summary_hash.*);
+    inc_push_d128(buf, v.verification_key.*);
     inc_push_u32(buf, v.flags_bits.*);
     buf.push(v.safety.*);
     buf.push(v.purity.*);
@@ -875,7 +876,7 @@ fn deserialize_inc_bundle_owned(raw_buf: Vec<u8>) -> ?IncBundle {
     var ver_summaries = Vec<IncVerifiedEntry>.with_capacity(n_verified);
     for _ in 0usize..n_verified {
         let decl_id = DeclId.new(inc_read_u32(cur.ref)?)?;
-        let summary_hash = inc_read_d128(cur.ref)?;
+        let verification_key = inc_read_d128(cur.ref)?;
         let flags_bits = inc_read_u32(cur.ref)?;
         let safety = inc_read_u8(cur.ref)?;
         let purity = inc_read_u8(cur.ref)?;
@@ -901,7 +902,7 @@ fn deserialize_inc_bundle_owned(raw_buf: Vec<u8>) -> ?IncBundle {
             .push(
                 IncVerifiedEntry {
                     decl_id: decl_id,
-                    summary_hash: summary_hash,
+                    verification_key: verification_key,
                     flags_bits: flags_bits,
                     safety: safety,
                     purity: purity,
@@ -1057,10 +1058,50 @@ fn extract_sig_rows(fc: *Fcu, id: DeclId) -> ?Tuple<ErrorRowId, EffectRowId> {
     (err_row, eff_row)
 }
 
+-- The compact summary seals physical facts. The side table refines
+-- those facts with identities whose raw ordinals are session-local.
+-- Reusing a certificate requires both parts to match in this pool.
+fn verification_key(
+    pool: *SemanticPool,
+    summary: Digest128,
+    members: Slice<u32>,
+) -> ?Digest128 {
+    return summary while members.is_empty();
+    return null while members.len() % 2usize != 0usize;
+    var h = FastHasher128.new();
+    h.write_str("luna.flinc.verification.v1");
+    let header = summary.bytes;
+    h.write_bytes(header.as_slice());
+    h.write_u64(members.len().as(u64));
+    for i in 0usize..members.len() / 2usize {
+        let index = members[2usize * i].*;
+        let raw = members[2usize * i + 1usize].*;
+        h.write_u32(index);
+        let key = if index == luna_fcu.VIEW_APPLICATION {
+            return null while i == 0usize or members[2usize * i - 2usize].* == luna_fcu.VIEW_APPLICATION;
+            let term = TermId.from_raw(raw)?;
+            return null while not pool.contains(term) or pool.tag_of(term) != RawTermTag.nominal;
+            pool.canonical_term_digest(term)
+        } else {
+            pool.canonical_decl_key(DeclId.new(raw)?)
+        }
+        let bytes = key.bytes;
+        h.write_bytes(bytes.as_slice());
+    }
+    h.finish_128()
+}
+
+fn current_verification_key(fc: *Fcu, id: DeclId) -> ?Digest128 {
+    let found = fc.certificate(id)! {
+        _ => return null,
+    }
+    let cert = found?;
+    verification_key(fc.pool, cert.summary.summary_hash, cert.effect_members.as_slice())
+}
+
 fn reconstruct_verified_summary(fc: *Fcu, entry: *IncVerifiedEntry) -> ?FnVerificationSummary {
     let (err_row, eff_row) = extract_sig_rows(fc, entry.decl_id.*)?;
     var s = FnVerificationSummary.new(err_row, eff_row);
-    s.summary_hash = entry.summary_hash.*;
     s.flags = VerifyFlags.from_bits(entry.flags_bits.*);
     s.safety = entry.safety.*;
     s.purity = entry.purity.*;
@@ -1089,7 +1130,8 @@ fn reconstruct_verified_summary(fc: *Fcu, entry: *IncVerifiedEntry) -> ?FnVerifi
     let sealed = s.seal(fc.pool, entry.words.as_slice())! {
         _ => return null,
     }
-    return null while sealed.summary_hash != entry.summary_hash.*;
+    let key = verification_key(fc.pool, sealed.summary_hash, entry.effect_members.as_slice())?;
+    return null while key != entry.verification_key.*;
     sealed
 }
 
@@ -1105,7 +1147,7 @@ fn capture_verified_entry(fc: *Fcu, id: DeclId) -> ?IncVerifiedEntry {
     }
     IncVerifiedEntry {
         decl_id: id,
-        summary_hash: s.summary_hash,
+        verification_key: verification_key(fc.pool, s.summary_hash, cert.effect_members.as_slice())?,
         flags_bits: s.flags.bits(),
         safety: s.safety,
         purity: s.purity,
@@ -1861,4 +1903,22 @@ test native_entries_require_a_matching_key_and_intact_payload {
     std.fs.remove_file(path.as_str()).unwrap();
     std.fs.remove_file(std.fmt.format("{}.sum", path.as_str()).as_str()).unwrap();
     std.fs.remove_dir(dir.as_str()).unwrap();
+}
+
+test verification_key_distinguishes_projected_interface_arguments {
+    var pool = SemanticPool.new();
+    let iface = DeclId.new(1u32).unwrap();
+    let member = DeclId.new(2u32).unwrap();
+    let app = pool.application(.nominal, iface, [TermId.ty_u8].as_slice());
+    let other = pool.application(.nominal, iface, [TermId.ty_u32].as_slice());
+    let hash = pool.canonical_decl_key(iface);
+    let tag = luna_fcu.VIEW_APPLICATION;
+    let first = [0u32, member.raw_u32(), tag, app.raw_u32()];
+    let second = [0u32, member.raw_u32(), tag, other.raw_u32()];
+    let key = verification_key(pool.ref, hash, first.as_slice()).unwrap();
+    std.panic.assert(key != hash);
+    std.panic.assert(key != verification_key(pool.ref, hash, second.as_slice()).unwrap());
+    std.panic.assert_eq(key, verification_key(pool.ref, hash, first.as_slice()).unwrap());
+    std.panic.assert(verification_key(pool.ref, hash, [tag, app.raw_u32()].as_slice()).is_none());
+    std.panic.assert(verification_key(pool.ref, hash, [0u32].as_slice()).is_none());
 }

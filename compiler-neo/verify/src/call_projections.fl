@@ -189,7 +189,7 @@ fn matches_site(
 -- The search branches only on selectors present in the matching views.
 fn guards_cover(
     pool: *SemanticPool,
-    views: Slice<TermId>,
+    views: *Vec<TermId>,
     start: usize,
     selected: *Vec<Place>,
     id: ExprId,
@@ -199,7 +199,7 @@ fn guards_cover(
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     var split: ?Place = null;
     for i in 0usize..views.len() {
-        let view = views[i].*;
+        let view = views.get(i).unwrap();
         var missing: ?Place = null;
         var possible = true;
         for j in start..pool.extra_slice(view).len_usize() {
@@ -268,7 +268,7 @@ fn result_matches(
     var entry = outcome_cases.Entry { pool: pool }
     entry.ref.at_site(body, control, id)!;
     var fuel = 65536usize;
-    guards_cover(pool, guarded.as_slice(), site.count() + 2usize, entry.ref.choices, id, fuel.ref, 0u32)
+    guards_cover(pool, guarded.ref, site.count() + 2usize, entry.ref.choices, id, fuel.ref, 0u32)
 }
 
 fn substitute(path: Place, args: Slice<Fact>, function: Place, id: ExprId) -> !VerifyErr Place {
@@ -577,7 +577,7 @@ test callback_result_coverage_requires_every_arm_and_a_bounded_search {
         let selector = p.intern(RawTermTag.runtime_field, 0u32, field.as_slice());
         let recipe = [function.raw_u32(), 0u32, selector.raw_u32()];
         views.push(p.intern(RawTermTag.call_view, 0u32, recipe.as_slice()));
-        let proved = guards_cover(p, views.as_slice(), 2usize, selected.ref, id, fuel.ref, 0u32).unwrap();
+        let proved = guards_cover(p, views.ref, 2usize, selected.ref, id, fuel.ref, 0u32).unwrap();
         std.panic.assert_eq(proved, tag == 1u32);
         std.panic.assert(selected.is_empty());
     }
@@ -586,7 +586,7 @@ test callback_result_coverage_requires_every_arm_and_a_bounded_search {
     std
         .panic
         .assert(
-            guards_cover(p, views.as_slice(), 2usize, selected.ref, id, fuel.ref, 0u32)
+            guards_cover(p, views.ref, 2usize, selected.ref, id, fuel.ref, 0u32)
                 matches error VerifyErr.MemoryBudgetExceeded(_),
         );
 }

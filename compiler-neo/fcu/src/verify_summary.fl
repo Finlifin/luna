@@ -139,6 +139,18 @@ fn fact_decl(index: usize, root_word: u32) -> bool {
     root == 3u32 or root == 4u32
 }
 
+-- The applied form uses the final word of its nine-word record for
+-- the nominal interface term. Keep the member in its declaration slot.
+pub const APPLIED_TRAIT_EFFECT: u32 = 20u32;
+
+-- Optional continuation of a projection row. A fact occupies nine
+-- words, so its index in a u32-sized column can never equal u32.MAX.
+-- The next word is a nominal interface term in both contract triples
+-- and certificate pairs. Triples also repeat the interface declaration.
+pub const VIEW_APPLICATION: u32 = u32.MAX;
+
+fn fact_term(index: usize, tag: u32) -> bool = index % 9usize == 8usize and tag == APPLIED_TRAIT_EFFECT;
+
 pub enum SummaryErr {
     InvalidRow,
     InvalidRange,
@@ -224,6 +236,13 @@ impl FnVerificationSummary {
                     let decl? = luna_base.DeclId.new(data[j].*) else { return error SummaryErr.InvalidRow; }
                     var key = pool.canonical_decl_key(decl).bytes;
                     hash.write_bytes(key.as_slice());
+                } else if i < 2usize and j >= 8usize and fact_term(j, data[j - 8usize].*) {
+                    let term? = luna_pool.TermId.from_raw(data[j].*) else {
+                        return error SummaryErr.InvalidRow;
+                    }
+                    return error SummaryErr.InvalidRow while not pool.contains(term);
+                    var digest = pool.canonical_term_digest(term).bytes;
+                    hash.write_bytes(digest.as_slice());
                 } else {
                     hash.write_u32(data[j].*);
                 }

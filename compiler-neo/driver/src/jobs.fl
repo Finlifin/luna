@@ -1342,12 +1342,12 @@ where
                                 ctx.private_summary_drifted.* = true;
                                 return;
                             }
-                            let saved_hash = bundle.ver_summaries[vidx].summary_hash.*;
-                            let fresh? = fc.decls.summary(d) else {
+                            let saved_key = bundle.ver_summaries[vidx].verification_key.*;
+                            let fresh? = codegen_cache.current_verification_key(fc, d) else {
                                 ctx.private_summary_drifted.* = true;
                                 return;
                             }
-                            if fresh.summary_hash != saved_hash {
+                            if fresh != saved_key {
                                 ctx.private_summary_drifted.* = true;
                                 return;
                             }

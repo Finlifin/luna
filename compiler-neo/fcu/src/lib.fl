@@ -26,7 +26,13 @@ pub use slot.{
     UnitState,
     UnitTable,
 }
-pub use verify_summary.{FnVerificationSummary, SummaryErr, VerifyFlags}
+pub use verify_summary.{
+    APPLIED_TRAIT_EFFECT,
+    FnVerificationSummary,
+    SummaryErr,
+    VIEW_APPLICATION,
+    VerifyFlags,
+}
 pub use wait_graph.{LayoutEdge, WaitGraph, layout_cycle}
 
 pub use engine.DiagnosticBatch;

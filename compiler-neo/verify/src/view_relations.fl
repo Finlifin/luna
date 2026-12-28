@@ -7,7 +7,8 @@ use places.{Fact, Place}
 use std.prelude.*;
 
 fn includes(bound: Place, value: Place) -> bool {
-    return false while bound.projection.is_some() and bound.projection != value.projection;
+    return false while bound.projection.is_some()
+        and (bound.projection != value.projection or bound.view_application != value.view_application);
 
     -- Parameter roots already denote caller-owned dependencies. The
     -- parameter slot itself is a separate stack root. The carried bit

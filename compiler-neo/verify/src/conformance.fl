@@ -194,7 +194,8 @@ fn delegated_member(
     }
     let words? = contract else { return null; }
     return null while words.len() != Fact.WIDTH;
-    let f = Fact.decode(words.as_slice(), 0usize).ok_or(VerifyErr.CfgMalformed)!;
+    var f = Fact.decode(words.as_slice(), 0usize).ok_or(VerifyErr.CfgMalformed)!;
+    f.requirement_scope = f.application.is_some();
     return null while f.action != .trait_effect
         or f.place.root != .param
         or f.target.root != .global
@@ -216,6 +217,48 @@ fn has_trait_effect_contract(fc: *Fcu, required: DeclId) -> !VerifyErr bool {
     false
 }
 
+-- Contract templates are frozen under their declaring binders.
+-- Re-elaboration has already instantiated the calls inside the body,
+-- so compare the bounds in that same instance. Never use the receiver
+-- substitution for an unrelated trait requirement.
+fn specialize_applications(
+    pool: *luna_pool.SemanticPool,
+    body: *luna_body_ir.BodyIr,
+    actuals: Slice<luna_pool.TypeRef>,
+    facts: *Vec<Fact>,
+    start: usize,
+) -> !VerifyErr void {
+    return while actuals.is_empty();
+    for i in start..facts.len() {
+        var fact = facts.get(i).unwrap();
+        let term? = fact.application else { continue; }
+        continue while fact.requirement_scope or luna_pool.closed_identity(pool, term);
+        var ty = luna_pool.TypeRef.pure_core(term);
+        var inner = actuals;
+        if body.impl_frame.* is frame? do {
+            let prefix = frame.prefix();
+            let outer = actuals.slice(0usize, prefix).ok_or(VerifyErr.CfgMalformed)!;
+            ty = pool.try_instantiate(ty, outer, .under = frame.nested.select(1u32, 0u32))! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+            inner = if frame.nested {
+                actuals.slice(prefix, actuals.len()).ok_or(VerifyErr.CfgMalformed)!
+            } else {
+                Slice<luna_pool.TypeRef>.empty()
+            }
+        }
+        if not inner.is_empty() {
+            ty = pool.try_instantiate(ty, inner)! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+        }
+        -- An unresolved environment is not a portable interface identity.
+        continue while ty.has_runtime_env();
+        fact.application = ty.core;
+        facts.set(i, fact);
+    }
+}
+
 fn check_method(
     fc: *Fcu,
     member: DeclId,
@@ -223,6 +266,7 @@ fn check_method(
     resources: *ResourceGraph,
     .body: ?*luna_body_ir.BodyIr = null,
     .sig: ?*signatures.Signature = null,
+    .actuals: Slice<luna_pool.TypeRef> = Slice<luna_pool.TypeRef>.empty(),
 ) -> !VerifyErr void {
     let required? = requirement(fc, member)! else { return; }
 
@@ -242,6 +286,8 @@ fn check_method(
         let trait_bound_words = fc.contract_words(member, .trait_bound = true)! {
             _ => return error VerifyErr.CfgMalformed,
         }
+        let in_impl_scope = trait_bound_words.is_some();
+        let first_impl_fact = if in_impl_scope { 0usize } else { contract.facts.len() }
         var only_unexpanded_trait_effect = not contract.facts.is_empty();
         for i in 0usize..contract.facts.len() {
             let f = contract.facts.get(i).unwrap();
@@ -250,7 +296,7 @@ fn check_method(
                 break;
             }
         }
-        if trait_bound_words.is_none() or only_unexpanded_trait_effect {
+        if not in_impl_scope or only_unexpanded_trait_effect {
             var extra_facts = Vec<Fact>.new();
             for i in 0usize..contract.facts.len() {
                 let f = contract.facts.get(i).unwrap();
@@ -311,6 +357,9 @@ fn check_method(
                 }
             }
             contract.facts.extend_from_slice(extra_facts.as_slice());
+        }
+        if body is ir? do {
+            specialize_applications(fc.pool, ir, actuals, contract.facts.ref, first_impl_fact)!;
         }
         for i in 0usize..contract.facts.len() {
             if contract.facts.get(i).unwrap().action == .system_event {
@@ -578,4 +627,94 @@ test delegated_effect_is_specific_to_projection_receiver_and_call {
     mixed.remember_delegation(site, member, origins.ref).unwrap();
     mixed.record(system_call, site).unwrap();
     std.panic.assert(check_bounds(mixed.ref, bound.ref, site) matches error VerifyErr.TraitContract(_));
+}
+
+test delegated_effect_compares_both_binders_in_the_current_instance {
+    var pool = luna_pool.SemanticPool.new();
+    let iface = DeclId.new(2u32).unwrap();
+    let site = ExprId.new(1u32).unwrap();
+    let member = Place { root: .global, ordinal: 3u32 }
+    let value = Place { root: .param, ordinal: 0u32 }
+    let system_call = Fact { action: .system_event, place: Place.EXTERNAL }
+    let outer = pool.try_bound(1u32, 0u32, 0u32).unwrap();
+    let inner = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let open = pool.application(.nominal, iface, [outer, inner].as_slice());
+    let good = pool.application(.nominal, iface, [TermId.ty_u32, TermId.ty_bool].as_slice());
+    let swapped = pool.application(.nominal, iface, [TermId.ty_bool, TermId.ty_u32].as_slice());
+    var body = luna_body_ir.BodyIrBuilder.new(DeclId.new(4u32).unwrap());
+    body.ref.body.impl_frame.* = luna_body_ir.ImplFrame { ordinary: 1u32, quotes: 0u32, nested: true }
+    let args = [luna_pool.TypeRef.pure_core(TermId.ty_u32), luna_pool.TypeRef.pure_core(TermId.ty_bool)];
+    var bound = Draft.seed();
+    bound.facts.push(Fact { action: .trait_effect, place: value, target: member, application: open });
+    specialize_applications(pool.ref, body.ref.body, args.as_slice(), bound.facts.ref, 0usize).unwrap();
+    std.panic.assert_eq(bound.facts.get(0usize).unwrap().application, good);
+    var origins = Vec<Place>.new();
+    origins.push(value);
+    for application in [good, swapped] {
+        var g = ResourceGraph {}
+        g.remember_delegation(site, member, origins.ref, .application = application).unwrap();
+        g.record(system_call, site).unwrap();
+        let checked = check_bounds(g.ref, bound.ref, site);
+        if application == good {
+            checked.unwrap();
+        } else {
+            std.panic.assert(checked matches error VerifyErr.TraitContract(_));
+        }
+    }
+}
+
+test nested_effects_need_an_exact_delegation_at_the_same_call {
+    var pool = luna_pool.SemanticPool.new();
+    let iface = DeclId.new(2u32).unwrap();
+    let member = Place { root: .global, ordinal: 3u32 }
+    let site = ExprId.new(5u32).unwrap();
+    let other = ExprId.new(6u32).unwrap();
+    let input = Place { root: .param, ordinal: 0u32 }
+    let parent = input.project(1u32, site).unwrap();
+    let child = parent.project(0u32, site).unwrap();
+    let sibling = input.project(2u32, site).unwrap();
+    let outer = pool.application(.nominal, iface, [TermId.ty_bool].as_slice());
+    let inner = pool.application(.nominal, iface, [TermId.ty_u32].as_slice());
+    var bound = Draft.seed();
+    bound.facts.push(Fact { action: .trait_effect, place: parent, target: member, application: outer });
+    var origins = Vec<Place>.new();
+    origins.push(parent);
+    let nested = Fact { action: .trait_effect, place: child, target: member, application: inner }
+    var same = ResourceGraph {}
+    same.remember_delegation(site, member, origins.ref, .application = outer).unwrap();
+    same.record_trait_origins(member, [parent].as_slice(), site, .application = inner).unwrap();
+    std.panic.assert(check_bounds(same.ref, bound.ref, site) matches error VerifyErr.TraitContract(_));
+    same
+        .remember_delegated_fact(
+            site,
+            Fact { action: .trait_effect, place: parent, target: member, application: inner },
+        )
+        .unwrap();
+    check_bounds(same.ref, bound.ref, site).unwrap();
+    let mismatch_app = pool.application(.nominal, iface, [TermId.ty_u8].as_slice());
+    same.record_trait_origins(member, [parent].as_slice(), site, .application = mismatch_app).unwrap();
+    std.panic.assert(check_bounds(same.ref, bound.ref, site) matches error VerifyErr.TraitContract(_));
+    var g = ResourceGraph {}
+    g.remember_delegation(site, member, origins.ref, .application = outer).unwrap();
+    g.remember_delegated_fact(site, nested).unwrap();
+    g.record_trait_origins(member, [child].as_slice(), site, .application = inner).unwrap();
+    check_bounds(g.ref, bound.ref, site).unwrap();
+    std.panic.assert_eq(g.facts.get(0usize).unwrap().application, inner);
+    -- Repetition outside the call must still be diagnosed.
+    g.record_trait_origins(member, [child].as_slice(), other, .application = inner).unwrap();
+    std.panic.assert(check_bounds(g.ref, bound.ref, site) matches error VerifyErr.TraitContract(_));
+    for wrong in [parent, sibling] {
+        var rejected = ResourceGraph {}
+        rejected.remember_delegation(site, member, origins.ref, .application = outer).unwrap();
+        rejected.remember_delegated_fact(site, nested).unwrap();
+        rejected.record_trait_origins(member, [wrong].as_slice(), site, .application = inner).unwrap();
+        std
+            .panic
+            .assert(check_bounds(rejected.ref, bound.ref, site) matches error VerifyErr.TraitContract(_));
+    }
+    var mismatch = ResourceGraph {}
+    mismatch.remember_delegation(site, member, origins.ref, .application = inner).unwrap();
+    mismatch.remember_delegated_fact(site, nested).unwrap();
+    mismatch.record_trait_origins(member, [child].as_slice(), site, .application = inner).unwrap();
+    std.panic.assert(check_bounds(mismatch.ref, bound.ref, site) matches error VerifyErr.TraitContract(_));
 }

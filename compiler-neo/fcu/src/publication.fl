@@ -639,6 +639,13 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
                         let d =
                             self.pool.mapped_decl_in(image.image_idx.*, raw).ok_or(FlimgErr.InvalidHandle)!;
                         words.push(d.raw_u32());
+                    } else if
+                        j < 2usize
+                            and k >= 8usize
+                            and verify_summary.fact_term(k, words.get(words.len() - 8usize).unwrap())
+                    {
+                        let term = flimg_terms.decode_term_in(self.pool, image.image_idx.*, raw)!;
+                        words.push(term.raw_u32());
                     } else {
                         words.push(raw);
                     }

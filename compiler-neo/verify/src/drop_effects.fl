@@ -145,6 +145,29 @@ struct DropTarget {
 
 derive Clone, Copy for DropTarget;
 
+-- The cleanup witness, rather than an explicit call head, owns the
+-- substitution for both delegated effects and projected views.
+fn drop_application(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    witness: BodyWitnessRecord,
+    term: TermId,
+) -> !VerifyErr TypeRef {
+    return error VerifyErr.CfgMalformed while not pool.contains(term)
+        or pool.tag_of(term) != luna_pool.RawTermTag.nominal;
+    let pattern_ty = TypeRef.pure_core(term);
+    return pattern_ty while luna_pool.closed_identity(pool, term);
+    let actuals = pipeline.decode_impl_subst(body, witness.impl_subst).ok_or(VerifyErr.CfgMalformed)!;
+    pool
+        .try_instantiate(
+            pattern_ty,
+            actuals.as_slice(),
+            .receiver = (witness.trait_decl, witness.subject),
+        )! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+}
+
 impl DropTarget {
     fn relocate(self, body: *BodyIr, pool: *SemanticPool, p: Place) -> !VerifyErr ?Place {
         if p.root == .param {
@@ -182,8 +205,14 @@ impl DropTarget {
         body: *BodyIr,
         pool: *SemanticPool,
         deps: *DependencyGraph,
-        p: Place,
+        origin: Place,
     ) -> !VerifyErr Vec<Place> {
+        var p = origin;
+        if origin.view_application is term? do {
+            let applied = drop_application(pool, body, self.witness, term)!;
+            return error VerifyErr.CfgMalformed while applied.has_runtime_env();
+            p.view_application = applied.core;
+        }
         if p.root == .impl_quote {
             let args = luna_body_ir.InstanceArgs { types: self.witness.impl_subst, runtime: self.env }
             return quote_origins.instantiate(body, pool, deps, self.at, p, args);
@@ -249,6 +278,12 @@ impl DropTarget {
     ) -> !VerifyErr void {
         let source = self.paths(body, pool, deps, fact.place)!;
         let destinations = self.paths(body, pool, deps, fact.target)!;
+        var base_fact = fact;
+        if fact.application is term? do {
+            let applied = drop_application(pool, body, self.witness, term)!;
+            return error VerifyErr.CfgMalformed while applied.has_runtime_env();
+            base_fact.application = applied.core;
+        }
         for i in 0usize..source.len() {
             let place = source.get(i).unwrap();
             for j in 0usize..destinations.len() {
@@ -266,7 +301,9 @@ impl DropTarget {
                     resources.require_separation(place, target, self.at)!;
                     continue;
                 }
-                let relocated = Fact { action: fact.action, place: place, target: target }
+                var relocated = base_fact;
+                relocated.place = place;
+                relocated.target = target;
                 let local = if self.slot.root == .stack { LocalIdx.new(self.slot.ordinal) } else { null }
                 resources.record(relocated, self.at, .local = local, .fc = fc, .projected = projected)!;
                 deps.apply(relocated, self.at, resources)!;
@@ -719,7 +756,7 @@ fn permission(
     let list = body.contracts.outcomes_exprs.*;
     for i in 0usize..list.len_usize() {
         let id = contracts.extra_expr(body, list, i)!;
-        entry.ref.append(body, id, allowed.ref)!;
+        entry.ref.append(fc.pool, body, id, allowed.ref)!;
     }
     for i in 0usize..allowed.len() {
         let item = allowed.get(i).unwrap();
@@ -899,4 +936,38 @@ test exceptional_cleanup_records_effects_without_invalidating_success {
     std.panic.assert(cleanup_path_kill(true, false).unwrap());
     std.panic.assert(cleanup_path_kill(false, false) matches error VerifyErr.UseAfterKill(_));
     std.panic.assert(cleanup_path_kill(true, true) matches error VerifyErr.UseAfterKill(_));
+}
+
+test drop_applications_use_the_witness_instance {
+    let decl = DeclId.new(1u32).unwrap();
+    let iface = DeclId.new(2u32).unwrap();
+    let owner = DeclId.new(3u32).unwrap();
+    let member = DeclId.new(4u32).unwrap();
+    var b = BodyIrBuilder.new(decl);
+    var pool = SemanticPool.new();
+    let open_t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let projected = pool.application(.nominal, iface, [open_t].as_slice());
+    let selected = pool.application(.nominal, iface, [TermId.ty_u32].as_slice());
+    let actual = TypeRef.pure_core(TermId.ty_u32);
+    let root = b.push_expr(luna_body_ir.RawOp.lit_u64, 0u64, actual);
+    let record = BodyWitnessRecord {
+        kind: .frozen_impl(owner),
+        trait_decl: decl,
+        phase: .runtime_phase,
+        subject: actual,
+        impl_subst: ExtraSlice.EMPTY,
+        env_deliveries: ExtraSlice.EMPTY,
+    }
+    let id = b.install_witness(record, [actual].as_slice(), Slice<RuntimeDelivery>.empty()).unwrap();
+    let body = b.finish(root).unwrap();
+    let w = body.witness_of(id).unwrap();
+    let slot = Place { root: .stack, ordinal: 0u32 }
+    let binding = DropTarget { slot: slot, witness: w, env: RuntimeEnvId.empty, at: root }
+    let origin = Place { root: .param, ordinal: 0u32, projection: member, view_application: projected }
+    var deps = DependencyGraph {}
+    let mapped = binding.paths(body.ref, pool.ref, deps.ref, origin).unwrap();
+    let path = mapped.get(0usize).unwrap();
+    std.panic.assert_eq(path.root, places.Root.stack);
+    std.panic.assert_eq(path.projection.unwrap(), member);
+    std.panic.assert_eq(path.view_application.unwrap(), selected);
 }

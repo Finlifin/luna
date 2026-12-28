@@ -1780,10 +1780,18 @@ impl Analysis {
         graph: *DependencyGraph,
         site: Call,
         id: ExprId,
-        p: Place,
+        path: Place,
         .widen_budget: bool = true,
     ) -> !VerifyErr Vec<Place> {
         let body = self.body.*;
+        var p = path;
+        if p.view_application is term? do {
+            let mapped? = site.interface_instance(self.fc.*.pool, body, term, false)! else {
+                return error VerifyErr.CfgMalformed;
+            }
+            return error VerifyErr.CfgMalformed while mapped.has_runtime_env();
+            p.view_application = mapped.core;
+        }
         var out = Vec<Place>.new();
         if p.root == .impl_quote {
             let args = site.instance_args(body)!;
@@ -1894,6 +1902,7 @@ impl Analysis {
                             )
                     {
                         mapped.projection = source.projection;
+                        mapped.view_application = source.view_application;
                     }
                 }
             }
@@ -2618,13 +2627,45 @@ impl Analysis {
         let body = self.body.*;
         let fc = self.fc.*;
         let d = if calls.ground_impl_callee(fc, body, site) is concrete? do {
+            let selected = self.oracle.*.resolve(fc, body.owner.*, concrete)!;
             if self.output.resources.projected_bound.* {
                 if (conformance.delegated_member(fc, body, site, concrete)!) is projected? do {
                     let origins = self.origins(graph, site, id, projected.place)!;
-                    self.output.resources.remember_delegation(id, projected.target, origins.ref)!;
+                    let application = site.effect_origin(fc.pool, body, projected)!;
+                    if projected.application.is_none() or application.is_some() {
+                        self
+                            .output
+                            .resources
+                            .remember_delegation(
+                                id,
+                                projected.target,
+                                origins.ref,
+                                .application = application,
+                            )!;
+                        -- Resolve each residual in the same binder and value
+                        -- environment as the original implementation. Facts
+                        -- introduced by later callback or case substitution
+                        -- cannot acquire this witness.
+                        for i in 0usize..selected.facts.len() {
+                            let residual = selected.facts.get(i).unwrap();
+                            continue while residual.action != .trait_effect;
+                            let applied = site.effect_origin(fc.pool, body, residual)!;
+                            continue while residual.application.is_some() and applied.is_none();
+                            let paths = self.origins(graph, site, id, residual.place)!;
+                            for j in 0usize..paths.len() {
+                                let access = Fact {
+                                    action: .trait_effect,
+                                    place: paths.get(j).unwrap(),
+                                    target: residual.target,
+                                    application: applied,
+                                }
+                                self.output.resources.remember_delegated_fact(id, access)!;
+                            }
+                        }
+                    }
                 }
             }
-            self.oracle.*.resolve(fc, body.owner.*, concrete)!
+            selected
         } else if site.callee is decl? do {
             if
                 (try_specialize_private_comptime_call(
@@ -3150,7 +3191,13 @@ impl Analysis {
                 self
                     .output
                     .resources
-                    .record_trait_origins(fact.target, from.as_slice(), id, .fc = self.fc.*)!;
+                    .record_trait_origins(
+                        fact.target,
+                        from.as_slice(),
+                        id,
+                        .fc = self.fc.*,
+                        .application = site.effect_origin(self.fc.*.pool, self.body.*, fact)!,
+                    )!;
                 self.output.calls.purity.* = 0u8;
                 var f = self.output.calls.flags.*;
                 f.no_sync = false;
@@ -3408,6 +3455,7 @@ impl Analysis {
                                         var c = carried.get(ci).unwrap();
                                         if c.projection.is_none() {
                                             c.projection = raw_origin.projection;
+                                            c.view_application = raw_origin.view_application;
                                         }
                                         resolved_origins.push(c);
                                     }
@@ -3415,6 +3463,7 @@ impl Analysis {
                                     if meta.is_param or meta.is_env_param {
                                         var formal = Place.local(body, slot_local)!;
                                         formal.projection = raw_origin.projection;
+                                        formal.view_application = raw_origin.view_application;
                                         resolved_origins.push(formal);
                                     }
                                 }
@@ -3823,7 +3872,7 @@ where
             return error VerifyErr.MemoryBudgetExceeded(id) while visits > budget;
 
             if has_bounds {
-                ctx.bounds.install(ctx.body.*, cfg, id, ctx.output.resources, ctx.guard_facts)!;
+                ctx.bounds.install(ctx.fc.*, ctx.body.*, cfg, id, ctx.output.resources, ctx.guard_facts)!;
                 ctx
                     .instance
                     .append(ctx.fc.*.pool, ctx.body.*, ctx.output.resources.obligations, id, 0usize)!;
@@ -3960,10 +4009,16 @@ impl InstanceBindings {
             let mt = if target_is_place { self.place(pool, body, f.target, id)! } else { f.target }
             continue while mp == f.place and mt == f.target;
             continue while f.action == .separated and mp.overlaps(mt);
-            obligations.push(Fact { action: f.action, place: mp, target: mt });
+            var mapped = f;
+            mapped.place = mp;
+            mapped.target = mt;
+            obligations.push(mapped);
             if mp != f.place and mt != f.target {
-                obligations.push(Fact { action: f.action, place: mp, target: f.target });
-                obligations.push(Fact { action: f.action, place: f.place, target: mt });
+                mapped.target = f.target;
+                obligations.push(mapped);
+                mapped.place = f.place;
+                mapped.target = mt;
+                obligations.push(mapped);
             }
         }
     }
@@ -4237,6 +4292,7 @@ fn analyze(
             ctx.ref.output.resources,
             .body = body,
             .sig = sig,
+            .actuals = actuals,
         )!;
     ctx.output
 }

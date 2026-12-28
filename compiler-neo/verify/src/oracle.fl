@@ -17,7 +17,12 @@ use std.prelude.*;
 -- For a unary spec this path is the entire argument map. Never inherit a
 -- partial map for a member with more inputs or an unresolved signature.
 fn complete_projection(fc: *Fcu, fact: Fact) -> bool {
-    return false while fact.place.root != .param or fact.target.root != .global;
+    fact.place.root == .param and unary_projection(fc, fact)
+}
+
+-- Only an actual call has a delivery map for runtime quote parameters.
+fn unary_projection(fc: *Fcu, fact: Fact) -> bool {
+    return false while fact.target.root != .global;
     let member? = DeclId.new(fact.target.ordinal) else { return false; }
     let declared = fc.signature(member)! {
         _ => return false,
@@ -154,10 +159,22 @@ impl Draft {
                     fact.place.projection = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
                     let width = spec_projection.select(3usize, 2usize);
                     at += width;
+                    if list.get(at) == luna_fcu.VIEW_APPLICATION {
+                        let term = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
+                        fact.place.view_application =
+                            luna_pool.TermId.from_raw(term).ok_or(VerifyErr.CfgMalformed)!;
+                        at += width;
+                    }
                     if fact.action == .separated and list.get(at) == i.as(u32) {
                         let other = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
                         fact.target.projection = DeclId.new(other).ok_or(VerifyErr.CfgMalformed)!;
                         at += width;
+                        if list.get(at) == luna_fcu.VIEW_APPLICATION {
+                            let term = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
+                            fact.target.view_application =
+                                luna_pool.TermId.from_raw(term).ok_or(VerifyErr.CfgMalformed)!;
+                            at += width;
+                        }
                     }
                 }
             }
@@ -204,6 +221,7 @@ impl Draft {
         return while exact.projection.is_none();
         var physical = exact;
         physical.projection = null;
+        physical.view_application = null;
         for i in 0usize..self.facts.len() {
             var f = self.facts.get(i).unwrap();
             continue while f.action != .returned or f.place != physical;
@@ -388,8 +406,9 @@ impl Draft {
                     }
                     if complete {
                         for i in 0usize..applied.facts.len() {
-                            let fact = applied.facts.get(i).unwrap();
+                            var fact = applied.facts.get(i).unwrap();
                             continue while fact.action matches .separated or .sub_view or .capability;
+                            fact.requirement_scope = fact.application.is_some();
                             d.facts.push(fact);
                         }
                     }

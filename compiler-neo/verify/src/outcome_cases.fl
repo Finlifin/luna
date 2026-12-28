@@ -465,13 +465,12 @@ struct Entry {
     choices: Vec<Place> = Vec<Place>.new(),
     saved: Snapshots = Snapshots {},
     pool: ?*luna_pool.SemanticPool = null,
-    fc: ?*Fcu = null,
     facts: Vec<Predicate> = Vec<Predicate>.new(),
 }
 
 impl Entry {
-    fn new(body: *BodyIr, .pool: ?*luna_pool.SemanticPool = null, .fc: ?*Fcu = null) -> !VerifyErr Self {
-        var entry = Self { pool: pool, fc: fc }
+    fn new(body: *BodyIr, .pool: ?*luna_pool.SemanticPool = null) -> !VerifyErr Self {
+        var entry = Self { pool: pool }
         let pre = body.contracts.requires_exprs.*;
         for i in 0usize..pre.len_usize() {
             assume(body, contracts.extra_expr(body, pre, i)!, true, entry.ref.facts, 0u32, pool)!;
@@ -624,13 +623,22 @@ impl Entry {
         arms
     }
 
-    fn append(*self, body: *BodyIr, id: ExprId, out: *Vec<Fact>) -> !VerifyErr void {
+    -- Install through the region's original FCU so interning is
+    -- covered by the same separation proof as the dependency graph.
+    fn append(
+        *self,
+        pool: *luna_pool.SemanticPool,
+        body: *BodyIr,
+        id: ExprId,
+        out: *Vec<Fact>,
+        .fc: ?*Fcu = null,
+    ) -> !VerifyErr void {
         let start = out.len();
         var arms = self.alternatives(body, id, 0u32, true)!;
         for i in 0usize..arms.len() {
             let arm = arms.get(i).unwrap();
             alternative(
-                self.pool.*,
+                pool,
                 body,
                 arm.id,
                 out,
@@ -638,7 +646,7 @@ impl Entry {
                 start,
                 i != 0usize,
                 .choices = self.choices.as_slice(),
-                .fc = self.fc.*,
+                .fc = fc,
             )!;
         }
     }
@@ -656,13 +664,13 @@ fn alternatives(
     body: *BodyIr,
     id: ExprId,
     depth: u32,
-    fc: ?*Fcu,
 ) -> !VerifyErr Vec<Alternative> {
-    var entry = Entry.new(body, .pool = pool, .fc = fc)!;
+    var entry = Entry.new(body, .pool = pool)!;
     entry.ref.alternatives(body, id, depth, false)
 }
 
 fn intersection(a: Place, b: Place) -> ?Place {
+    return null while a.projection != b.projection or a.view_application != b.view_application;
     return b while a.covers(b);
     return a while b.covers(a);
     null
@@ -725,10 +733,14 @@ fn intersect_facts(id: ExprId, out: *Vec<Fact>, start: usize, other: *Vec<Fact>)
         }
         for j in 0usize..other.len() {
             let y = other.get(j).unwrap();
-            continue while x.action != y.action;
+            continue while x.action != y.action
+                or x.application != y.application
+                or x.requirement_scope != y.requirement_scope;
             let source? = intersection(x.place, y.place) else { continue; }
             let target? = intersection(x.target, y.target) else { continue; }
-            let shared = Fact { action: x.action, place: source, target: target }
+            var shared = x;
+            shared.place = source;
+            shared.target = target;
             if not shared.permits(common.as_slice()) {
                 common.push(shared);
             }
@@ -1070,7 +1082,10 @@ pub fn conditional_effects(
     body: *BodyIr,
     methods: Slice<luna_base.DeclId>,
     symbolic: ?*BodyIr,
-) -> !VerifyErr Vec<u32> {
+) -> !VerifyErr Vec<u32>
+where
+    outcomes passes.fcu_verify_outcomes(fc) and read(body, methods, symbolic'reach),
+{
     let pool = fc.pool;
     var out = Vec<u32>.new();
     let branches? = split(body) else { return out; }
@@ -1528,7 +1543,7 @@ impl Bounds {
             let id = contracts.extra_expr(body, list, i)!;
             let op = body.op_of(id);
             continue while op != RawOp.if_op and op != RawOp.match_op;
-            self.entry.* = Entry.new(body, .pool = pool, .fc = fc)!;
+            self.entry.* = Entry.new(body, .pool = pool)!;
             self.entry.saved.* = snapshots(body, graph, fc);
             if fc is context? do {
                 self.entry.excluded_at.* = postconditions.rejected_guard(context, body, graph);
@@ -1541,6 +1556,7 @@ impl Bounds {
 
     fn install(
         *self,
+        fc: *Fcu,
         body: *BodyIr,
         graph: *Cfg,
         site: ExprId,
@@ -1562,7 +1578,7 @@ impl Bounds {
         let list = body.contracts.outcomes_exprs.*;
         for i in 0usize..list.len_usize() {
             let id = contracts.extra_expr(body, list, i)!;
-            self.entry.append(body, id, resources.obligations)!;
+            self.entry.append(fc.pool, body, id, resources.obligations, .fc = fc)!;
         }
         self.entry.facts.truncate(mark);
     }

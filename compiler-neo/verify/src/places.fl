@@ -48,6 +48,7 @@ struct Place {
     -- separation checks still see the full receiver. Encoding erases
     -- the local proof and retains that same conservative footprint.
     projection: ?luna_base.DeclId = null,
+    view_application: ?luna_pool.TermId = null,
     root: Root,
 
     -- A formal carried view may be empty after specialization.
@@ -224,6 +225,13 @@ impl Place {
                 self.projection
             } else if self.depth == 0u32 and self.projection.is_none() {
                 base.projection
+            } else {
+                null
+            },
+            view_application: if base.projection.is_none() {
+                self.view_application
+            } else if self.depth == 0u32 and self.projection.is_none() {
+                base.view_application
             } else {
                 null
             },
@@ -437,6 +445,11 @@ struct Fact {
     action: Action,
     place: Place,
     target: Place = Place.EXTERNAL,
+    -- Ordered trait arguments in the declaring binder. The interface
+    -- subject comes from the receiver path, not the impl substitution.
+    application: ?luna_pool.TermId = null,
+    -- Used only when the oracle borrows an unspecialized requirement.
+    requirement_scope: bool = false,
 }
 
 derive Clone, Copy, Eq, Debug for Fact;
@@ -458,6 +471,16 @@ impl Fact {
     }
 
     fn encode(self, out: *Vec<u32>) {
+        if self.application is head? do {
+            std.panic.assert(self.action == .trait_effect and self.target.root == .global);
+            out.push(luna_fcu.APPLIED_TRAIT_EFFECT);
+            self.place.encode(out);
+            out.push(self.target.root.tag());
+            out.push(self.target.ordinal);
+            out.push(0u32);
+            out.push(head.raw_u32());
+            return;
+        }
         out.push(self.action.tag());
         self.place.encode(out);
         self.target.encode(out);
@@ -465,8 +488,19 @@ impl Fact {
 
     fn decode(words: Slice<u32>, at: usize) -> ?Self {
         return null while at > words.len() or words.len() - at < Self.WIDTH;
-        let action = Action.decode(words[at].*)?;
         let place = Place.decode(words, at + 1usize)?;
+        if words[at].* == luna_fcu.APPLIED_TRAIT_EFFECT {
+            return null while words[at + 5usize].* != Root.global.tag() or words[at + 7usize].* != 0u32;
+            let member = luna_base.DeclId.new(words[at + 6usize].*)?;
+            let head = luna_pool.TermId.from_raw(words[at + 8usize].*)?;
+            return Self {
+                action: .trait_effect,
+                place: place,
+                target: Place { root: .global, ordinal: member.raw_u32() },
+                application: head,
+            }
+        }
+        let action = Action.decode(words[at].*)?;
         let target = Place.decode(words, at + 5usize)?;
         return null while action == .drop_outcomes
             and (place.root != .param
@@ -480,6 +514,8 @@ impl Fact {
     }
 
     fn covers(self, other: Self) -> bool {
+        return false while self.application != other.application
+            or self.requirement_scope != other.requirement_scope;
         if self.place.projection.is_some() or self.target.projection.is_some() {
             return self == other;
         }

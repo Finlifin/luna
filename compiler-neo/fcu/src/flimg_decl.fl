@@ -245,6 +245,17 @@ fn append_outcomes(table: *DeclColumns, out: *Section, plan: *TermPlan, applied:
             for j in 0usize..span.len_usize() {
                 let word = table.contract_extra.get(span.start_usize() + j).unwrap();
 
+                -- A continuation carries an applied interface term
+                -- instead of another member declaration.
+                if
+                    projections
+                        and j % 3usize == 1usize
+                        and table.contract_extra.get(span.start_usize() + j - 1usize)
+                            == verify_summary.VIEW_APPLICATION
+                {
+                    out.word(plan.term(TermId.from_raw(word).ok_or(FlimgErr.InvalidHandle)!)!);
+                    continue;
+                }
                 -- Each projection is (fact index, member, interface).
                 let declaration = if projections {
                     j % 3usize != 0usize
@@ -256,7 +267,20 @@ fn append_outcomes(table: *DeclColumns, out: *Section, plan: *TermPlan, applied:
                                 table.contract_extra.get(span.start_usize() + j - 1usize).unwrap(),
                             )
                 }
-                out.word(if declaration { plan.decl(word)! } else { word });
+                if declaration {
+                    out.word(plan.decl(word)!);
+                } else if
+                    not projections and j >= 8usize
+                        and verify_summary
+                            .fact_term(
+                                j,
+                                table.contract_extra.get(span.start_usize() + j - 8usize).unwrap(),
+                            )
+                {
+                    out.word(plan.term(TermId.from_raw(word).ok_or(FlimgErr.InvalidHandle)!)!);
+                } else {
+                    out.word(word);
+                }
             }
         }
     }
@@ -627,8 +651,14 @@ fn declarations(
         let pairs = em.len_usize() / 2usize;
         for k in 0usize..pairs {
             let off = em.start_usize() + 2usize * k;
-            out.word(table.contract_extra.get(off).unwrap());
-            out.word(plan.decl(table.contract_extra.get(off + 1usize).unwrap())!);
+            let index = table.contract_extra.get(off).unwrap();
+            let raw = table.contract_extra.get(off + 1usize).unwrap();
+            out.word(index);
+            if index == verify_summary.VIEW_APPLICATION {
+                out.word(plan.term(TermId.from_raw(raw).ok_or(FlimgErr.InvalidHandle)!)!);
+            } else {
+                out.word(plan.decl(raw)!);
+            }
         }
     }
     (plan, out)
@@ -842,6 +872,8 @@ impl:decl_access MappedFlimg {
             if i > 0usize and verify_summary.fact_decl(i, col(data, i - 1usize)) {
                 let d = pool.mapped_decl_in(self.image_idx.*, raw).ok_or(FlimgErr.InvalidHandle)!;
                 result.push(d.raw_u32());
+            } else if i >= 8usize and verify_summary.fact_term(i, col(data, i - 8usize)) {
+                result.push(decode_term_in(pool, self.image_idx.*, raw)!.raw_u32());
             } else {
                 result.push(raw);
             }
@@ -886,16 +918,19 @@ impl:decl_access MappedFlimg {
         for k in 0usize..triples {
             let off = 3usize * k;
             let fact_idx = col(data, off);
-            let member =
-                pool
-                    .mapped_decl_in(self.image_idx.*, col(data, off + 1usize))
-                    .ok_or(FlimgErr.InvalidHandle)!;
+            let raw = col(data, off + 1usize);
+            let member = if fact_idx == verify_summary.VIEW_APPLICATION {
+                return error FlimgErr.InvalidRecord while k == 0usize;
+                decode_term_in(pool, self.image_idx.*, raw)!.raw_u32()
+            } else {
+                pool.mapped_decl_in(self.image_idx.*, raw).ok_or(FlimgErr.InvalidHandle)!.raw_u32()
+            }
             let iface =
                 pool
                     .mapped_decl_in(self.image_idx.*, col(data, off + 2usize))
                     .ok_or(FlimgErr.InvalidHandle)!;
             result.push(fact_idx);
-            result.push(member.raw_u32());
+            result.push(member);
             result.push(iface.raw_u32());
         }
         result
@@ -1025,12 +1060,15 @@ impl:decl_access MappedFlimg {
         for k in 0usize..pairs {
             let off = 2usize * k;
             let fact_idx = col(data, off);
-            let member =
-                pool
-                    .mapped_decl_in(self.image_idx.*, col(data, off + 1usize))
-                    .ok_or(FlimgErr.InvalidHandle)!;
+            let raw = col(data, off + 1usize);
+            let member = if fact_idx == verify_summary.VIEW_APPLICATION {
+                return error FlimgErr.InvalidRecord while k == 0usize;
+                decode_term_in(pool, self.image_idx.*, raw)!.raw_u32()
+            } else {
+                pool.mapped_decl_in(self.image_idx.*, raw).ok_or(FlimgErr.InvalidHandle)!.raw_u32()
+            }
             result.push(fact_idx);
-            result.push(member.raw_u32());
+            result.push(member);
         }
         result
     }
