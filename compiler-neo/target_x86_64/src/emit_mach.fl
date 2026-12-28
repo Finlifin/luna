@@ -1683,6 +1683,7 @@ where
     let meta = func.blocks.get(bi).unwrap();
     let break_merge = use_vex and code.avx512f.* and meta.loop_depth != 0u16 and not meta.is_cold;
     var clear: ?EarlyClear = null;
+    var deferred_shift: ?Tuple<X86MachOp, Gpr64, u32> = null;
     let allow_clear = has_setcc and not (plan matches .hoist { pos: _, target: _ });
     for pos in 0usize..n_inst {
         if clear is ready? do {
@@ -1845,26 +1846,95 @@ where
                 }
             }
             let tested = preserve_flags and try_emit_zero_test(func, inst_slice, pos, code)!;
-            if tested {
+            if deferred_shift is (sop, sreg, total)? do {
+                deferred_shift = null;
+                scratch = ScalarScratch {}
+                let cnt = total'bitvec[0..6].as(u6);
+                if sop == .shr_ri8 {
+                    code.try_shr_ri8(sreg, cnt)!;
+                } else {
+                    code.try_shl_ri8(sreg, cnt)!;
+                }
+            } else if tested {
                 scratch = ScalarScratch {}
             } else {
-                try_emit_mach_inst(
-                    func,
-                    inst_id,
-                    cur_sec,
-                    block_sec,
-                    bb_labels,
-                    saved_regs,
-                    has_frame,
-                    emit_vzeroupper,
-                    use_vex,
-                    preserve_flags,
-                    scratch.ref,
-                    pending_tables,
-                    cross_fixups,
-                    trap_label,
-                    code,
-                )!;
+                var fused_shift = false;
+                if not preserve_flags and pos + 1usize < n_inst {
+                    var has_after = false;
+                    for ei in start..end {
+                        if not func.edits.get(index[ei].*).unwrap().before_inst {
+                            has_after = true;
+                            break;
+                        }
+                    }
+                    if not has_after {
+                        let (ns, ne) = edit_range(index, bi, pos + 1usize);
+                        if ns == ne {
+                            if (func.inst_row(inst_id), func.inst_row(inst_slice[pos + 1usize].*)) is (r0?, r1?) do {
+                                let op0 = r0.opcode;
+                                if
+                                    op0 == r1.opcode
+                                        and (op0 == X86MachOp.shr_ri8.code()
+                                            or op0 == X86MachOp.shl_ri8.code())
+                                {
+                                    let ops0 = func.inst_operands(inst_id);
+                                    let ops1 = func.inst_operands(inst_slice[pos + 1usize].*);
+                                    if ops0.len() >= 3usize and ops1.len() >= 3usize {
+                                        if
+                                            (
+                                                operand_phys_reg(func, ops0[0usize].*),
+                                                operand_phys_reg(func, ops0[1usize].*),
+                                                operand_phys_reg(func, ops1[0usize].*),
+                                                operand_phys_reg(func, ops1[1usize].*),
+                                            ) is (d0?, l0?, d1?, l1?) do
+                                        {
+                                            if
+                                                d0 == l0
+                                                    and d0 == d1
+                                                    and d0 == l1
+                                                    and d0.bank_bits() == 0u8
+                                                    and d0.hw_index() < 16u8
+                                            {
+                                                let c0 = ops0[2usize].*.payload;
+                                                let c1 = ops1[2usize].*.payload;
+                                                if c0 < 64u32 and c1 < 64u32 and c0 + c1 < 64u32 {
+                                                    if Gpr64.from_u8(d0.hw_index()) is gpr? do {
+                                                        let sop = if op0 == X86MachOp.shr_ri8.code() {
+                                                            X86MachOp.shr_ri8
+                                                        } else {
+                                                            X86MachOp.shl_ri8
+                                                        }
+                                                        deferred_shift = (sop, gpr, c0 + c1);
+                                                        fused_shift = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if not fused_shift {
+                    try_emit_mach_inst(
+                        func,
+                        inst_id,
+                        cur_sec,
+                        block_sec,
+                        bb_labels,
+                        saved_regs,
+                        has_frame,
+                        emit_vzeroupper,
+                        use_vex,
+                        preserve_flags,
+                        scratch.ref,
+                        pending_tables,
+                        cross_fixups,
+                        trap_label,
+                        code,
+                    )!;
+                }
             }
             reloads.after_inst(func, inst_id);
         } else {
