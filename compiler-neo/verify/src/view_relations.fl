@@ -43,13 +43,25 @@ fn closure(facts: Slice<Fact>, source: Place) -> Vec<Place> {
     queue
 }
 
-fn contains(facts: Slice<Fact>, source: Place, bound: Place) -> bool {
-    return true while includes(bound, source);
-    let upper = closure(facts, source);
+fn any_included(bound: Place, upper: Slice<Place>) -> bool {
     for i in 0usize..upper.len() {
-        return true while includes(bound, upper.get(i).unwrap());
+        return true while includes(bound, upper[i].*);
     }
     false
+}
+
+fn contains(facts: Slice<Fact>, source: Place, bound: Place) -> bool {
+    return true while includes(bound, source);
+    var has_sub_view = false;
+    for i in 0usize..facts.len() {
+        if facts[i].action.* == .sub_view {
+            has_sub_view = true;
+            break;
+        }
+    }
+    return false while not has_sub_view;
+    let upper = closure(facts, source);
+    any_included(bound, upper.as_slice())
 }
 
 use luna_body_ir.AccessRequirement;
@@ -59,8 +71,14 @@ use luna_body_ir.AccessRequirement;
 fn entails(facts: Slice<Fact>, source: Place, required: AccessRequirement) -> bool {
     return true while required == .alignment(1u32);
     return true while required == .read_only and source.root == .constant;
+    var has_sub_view = false;
+    var pending_cap = false;
     for i in 0usize..facts.len() {
         let item = facts[i].*;
+        if item.action == .sub_view {
+            has_sub_view = true;
+            continue;
+        }
         continue while item.action != .capability;
         let have? = AccessRequirement.decode(item.target.ordinal) else { continue; }
         if required is .alignment(bytes) do {
@@ -70,8 +88,20 @@ fn entails(facts: Slice<Fact>, source: Place, required: AccessRequirement) -> bo
             continue;
         }
         continue while have matches .alignment(_);
+        if have == .writable or required == .read_only {
+            return true while includes(item.place, source);
+            pending_cap = true;
+        }
+    }
+    return false while not pending_cap or not has_sub_view;
+    let upper = closure(facts, source);
+    for i in 0usize..facts.len() {
+        let item = facts[i].*;
+        continue while item.action != .capability;
+        let have? = AccessRequirement.decode(item.target.ordinal) else { continue; }
+        continue while have matches .alignment(_);
         return true while (have == .writable or required == .read_only)
-            and contains(facts, source, item.place);
+            and any_included(item.place, upper.as_slice());
     }
     false
 }
@@ -81,11 +111,29 @@ fn read_only(facts: Slice<Fact>, source: Place) -> bool {
 }
 
 fn separated(facts: Slice<Fact>, first: Place, second: Place) -> bool {
+    var has_sub_view = false;
+    var has_separated = false;
+    for i in 0usize..facts.len() {
+        let edge = facts[i].*;
+        if edge.action == .sub_view {
+            has_sub_view = true;
+            continue;
+        }
+        continue while edge.action != .separated;
+        has_separated = true;
+        return true while (includes(edge.place, first) and includes(edge.target, second))
+            or (includes(edge.place, second) and includes(edge.target, first));
+    }
+    return false while not has_sub_view or not has_separated;
+    let first_upper = closure(facts, first);
+    let second_upper = closure(facts, second);
     for i in 0usize..facts.len() {
         let edge = facts[i].*;
         continue while edge.action != .separated;
-        return true while contains(facts, first, edge.place) and contains(facts, second, edge.target);
-        return true while contains(facts, second, edge.place) and contains(facts, first, edge.target);
+        return true while (any_included(edge.place, first_upper.as_slice())
+            and any_included(edge.target, second_upper.as_slice()))
+            or (any_included(edge.place, second_upper.as_slice())
+                and any_included(edge.target, first_upper.as_slice()));
     }
     false
 }

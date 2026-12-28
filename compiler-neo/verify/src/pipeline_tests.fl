@@ -683,3 +683,42 @@ test parameter_capture_requires_readable_published_evidence {
     let published = pipeline.params(body.ref, facts, false, .fc = fc.ref).unwrap();
     std.panic.assert_eq(published.get(0usize).unwrap(), 12u32);
 }
+
+test declared_return_reachability_forbids_nocapture {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let owner = fc.ref.decls.add();
+    let ptr_u8 = luna_pool.TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32()));
+    var b = BodyIrBuilder.new(owner);
+    let _p = b.push_local(param(ptr_u8)).unwrap();
+    let unit = b.push_expr(RawOp.unit, 0u64, luna_pool.TypeRef.pure_core(TermId.ty_unit));
+    let body = b.finish(unit).unwrap();
+    let ret_place = [places.Place { root: .param, ordinal: 0u32 }];
+    let contracts =
+        pipeline
+            .params(body.ref, Slice<places.Fact>.empty(), false, .fc = fc.ref, .returns = ret_place.as_slice())
+            .unwrap();
+    std.panic.assert_eq(contracts.get(0usize).unwrap(), 12u32);
+}
+
+test unpublished_callee_fails_closed_for_pointer_argument {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let caller = fc.ref.decls.add();
+    let helper = fc.ref.decls.add();
+    let ptr_u8 = luna_pool.TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32()));
+    var b = BodyIrBuilder.new(caller);
+    let p = b.push_local(param(ptr_u8)).unwrap();
+    let arg = b.local_read(p).unwrap();
+    let callee = b.push_expr(RawOp.function, helper.raw_u32().as(u64), u32_ty());
+    let call = b.call(callee, [arg].as_slice(), u32_ty()).unwrap();
+    let body = b.finish(call).unwrap();
+    let facts = Slice<places.Fact>.empty();
+    let unpublished = pipeline.params(body.ref, facts, false, .fc = fc.ref).unwrap();
+    std.panic.assert_eq(unpublished.get(0usize).unwrap(), 12u32);
+
+    var summary = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    summary.param_contracts = fc.ref.decls.append_extra([1u32].as_slice());
+    let sealed = fc.ref.decls.seal_summary(fc.ref.pool, summary).unwrap();
+    std.panic.assert(fc.ref.decls.set_summary(helper, sealed));
+    let proven_nocap = pipeline.params(body.ref, facts, false, .fc = fc.ref).unwrap();
+    std.panic.assert_eq(proven_nocap.get(0usize).unwrap(), 0u32);
+}

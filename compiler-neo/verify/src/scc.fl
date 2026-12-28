@@ -177,11 +177,16 @@ pub fn uses_local_summary(fc: *Fcu, owner: DeclId, .unavailable: ?Slice<usize> =
     false
 }
 
-fn private_group(fc: *Fcu, members: Slice<Member>) -> !VerifyErr PrivateGroup {
+fn private_group(
+    fc: *Fcu,
+    members: Slice<Member>,
+    .multi_package: bool = false,
+) -> !VerifyErr PrivateGroup {
     var indices = HashMap<DeclId, usize>.new();
     var graph = Graph<DeclId, ExprId>.new();
     var direct = Graph<DeclId, ExprId>.new();
     var owners = Vec<DeclId>.new();
+    var member_pkgs = Vec<?PackageId>.with_capacity(members.len());
     var pkg: ?PackageId = null;
     var module: ?u32 = null;
     var saw_source = false;
@@ -198,13 +203,15 @@ fn private_group(fc: *Fcu, members: Slice<Member>) -> !VerifyErr PrivateGroup {
         if fc.decls.source(id) is src? do {
             return error VerifyErr.CfgMalformed while saw_unsourced;
             saw_source = true;
-            return error VerifyErr.CfgMalformed while pkg.is_some() and pkg != src.pkg;
+            return error VerifyErr.CfgMalformed while not multi_package and pkg.is_some() and pkg != src.pkg;
             pkg = src.pkg;
+            member_pkgs.push(src.pkg);
         } else {
             return error VerifyErr.CfgMalformed while saw_source;
             saw_unsourced = true;
             return error VerifyErr.CfgMalformed while module.is_some() and module != m;
             module = m;
+            member_pkgs.push(null);
         }
         return error VerifyErr.CfgMalformed while indices.insert(id, i).is_some();
         owners.push(id);
@@ -232,6 +239,7 @@ fn private_group(fc: *Fcu, members: Slice<Member>) -> !VerifyErr PrivateGroup {
             let target = if call is site? do { site.callee } else { calls.target(body, id) }
             let callee? = target else { continue; }
             let next? = indices.get(callee) else { continue; }
+            continue while multi_package and member_pkgs[i].* != member_pkgs[next].*;
             if read_by[next].* != i {
                 read_by[next].* = i;
                 let _ = graph.add_edge(i, next, id)! {

@@ -2104,6 +2104,14 @@ fn contract_declares_receiver_sub_view(
 }
 
 fn obligations_bound_view(obligations: Slice<Fact>, p: Place, id: ExprId) -> bool {
+    var has_sub_view = false;
+    for i in 0usize..obligations.len() {
+        if obligations[i].action.* == .sub_view {
+            has_sub_view = true;
+            break;
+        }
+    }
+    return false while not has_sub_view;
     let deref = p.pointee(id)! {
         _ => return false,
     }

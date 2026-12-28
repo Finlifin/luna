@@ -165,7 +165,15 @@ impl Member {
                 or body.flags.*.has_capturing_effect
                 or body.flags.*.has_async_effect;
         let unknown_esc = c.flags.has_dynamic_call or c.flags.conservative_fallback or eff or has_addr;
-        let cap_words = params(body, resources.facts.as_slice(), unknown_esc, .fc = fc, .oracle = oracle)!;
+        let cap_words =
+            params(
+                body,
+                resources.facts.as_slice(),
+                unknown_esc,
+                .fc = fc,
+                .oracle = oracle,
+                .returns = proof.sig.returns.as_slice(),
+            )!;
         self.draft.* = Draft {
             behavior: behavior,
             facts: resources.facts,
@@ -310,8 +318,12 @@ impl Wave {
         var versions = Vec<usize>.new();
         var layers = Vec<usize>.new();
         var batches = Vec<Vec<usize>>.new();
-        -- A member observes the version before its batch is dispatched.
-        -- A later join in that batch is therefore a back edge too.
+        -- A member observes the version before its wave is dispatched.
+        -- Coarsened Gauss-Seidel bucketing groups consecutive `read_level`
+        -- layers until a wave reaches `MIN_WAVE_TASKS` (saturating workers)
+        -- while still publishing earlier layers before later ones to retain
+        -- fast fixed-point convergence inside large cyclic SCCs.
+        let min_wave_tasks = 64usize;
         var epoch = 1usize;
         var observed = Vec<usize>.new();
         for _ in 0usize..self.members.len() {
@@ -322,6 +334,7 @@ impl Wave {
         }
         var completed = 0usize;
         var active = Vec<usize>.new();
+        var wave_members = Vec<usize>.new();
         while not plan.ready.is_empty() {
             active.clear();
             active.append(plan.ready);
@@ -339,7 +352,7 @@ impl Wave {
 
                     -- First discover actual reads in parallel. On subsequent
                     -- visits, respect the component's DeclId order for reads
-                    -- of an earlier member. Independent bodies share a batch.
+                    -- of an earlier member. Independent bodies share a level.
                     item.dirty.* = observed[k].* == 0usize;
                     let level = if item.dirty.* {
                         0usize
@@ -359,42 +372,48 @@ impl Wave {
                 }
             }
 
+            wave_members.clear();
             for level in 0usize..batches.len() {
                 let batch = batches[level];
-                continue while batch.is_empty();
                 for j in 0usize..batch.len() {
                     let k = batch[j].*;
                     let item = self.members[k];
-                    -- An earlier batch can change a previously clean input.
-                    -- A new dynamic edge takes effect no later than next round.
+                    -- An earlier dispatched wave can change a previously clean
+                    -- input; a new dynamic edge takes effect no later than next round.
                     item.dirty.* =
                         item.dirty.*
                             or reads_changed(item.reads.as_slice(), versions.as_slice(), observed[k].*);
                     if item.dirty.* {
                         observed.set(k, epoch);
                         self.enqueue(k, .infer);
-                    }
-                }
-                self.dispatch()#!;
-                epoch += 1usize;
-
-                -- The oracle is immutable for the duration of a dispatch.
-                -- Drafts remain private until the whole SCC is certified.
-                for j in 0usize..batch.len() {
-                    let k = batch[j].*;
-                    continue while not self.members[k].dirty.* or self.members[k].failure.*.is_some();
-                    let draft = self.members[k].draft.take().ok_or(VerifyErr.CfgMalformed)!;
-                    let changed = merge_summary(self.oracle.*.table[k], draft.ref)! {
-                        err => {
-                            self.members[k].failure.* = err;
-                            continue;
-                        },
-                    }
-                    if changed {
-                        versions.set(k, epoch);
+                        wave_members.push(k);
                     }
                 }
                 batch.clear();
+
+                let last_level = level + 1usize == batches.len();
+                if not wave_members.is_empty() and (wave_members.len() >= min_wave_tasks or last_level) {
+                    self.dispatch()#!;
+                    epoch += 1usize;
+
+                    -- The oracle is immutable for the duration of a dispatch.
+                    -- Drafts remain private until the whole SCC is certified.
+                    for j in 0usize..wave_members.len() {
+                        let k = wave_members[j].*;
+                        continue while self.members[k].failure.*.is_some();
+                        let draft = self.members[k].draft.take().ok_or(VerifyErr.CfgMalformed)!;
+                        let changed = merge_summary(self.oracle.*.table[k], draft.ref)! {
+                            err => {
+                                self.members[k].failure.* = err;
+                                continue;
+                            },
+                        }
+                        if changed {
+                            versions.set(k, epoch);
+                        }
+                    }
+                    wave_members.clear();
+                }
             }
 
             for i in 0usize..active.len() {
@@ -410,9 +429,6 @@ impl Wave {
                     }
                 }
                 if not failed[first].* and component.cyclic.* {
-                    -- A changed callee consumed by a later batch needs no
-                    -- replay. Requeue only if a recorded read is still stale.
-                    -- Newly discovered edges are included in the same check.
                     var stale = false;
                     for j in 0usize..component.members.len() {
                         let k = component.members[j].*;
@@ -448,6 +464,7 @@ pub fn verify_scheduled(
     .hirs: ?Slice<*FileHir> = null,
     .checks: ?*callbacks.CallbackChecks = null,
     .assumptions: ?Slice<BodyAssumptions> = null,
+    .multi_package: bool = false,
 ) -> #[emit_diag, run_verification] !VerifyErr Vec<VerifyOutput>
 where
     quote fc: *Fcu,
@@ -481,7 +498,7 @@ where
             }
             slots.push(Member { source: source, facts: scope, hir: lookup });
         }
-        verify_members(fc, overlay, slots.as_slice(), hir, hirs, sink)#!;
+        verify_members(fc, overlay, slots.as_slice(), hir, hirs, sink, multi_package)#!;
         var outputs = Vec<VerifyOutput>.new();
         while slots.pop() is slot? do {
             outputs.push(slot.output.ok_or(VerifyErr.CfgMalformed)!);
@@ -502,6 +519,7 @@ fn verify_members(
     hir: ?*FileHir,
     hirs: ?Slice<*FileHir>,
     checks: ?*callbacks.CallbackChecks,
+    multi_package: bool,
 ) -> #[emit_diag, run_verification] !VerifyErr void {
     do {
         var empty = Oracle { final_round: false }
@@ -529,7 +547,7 @@ fn verify_members(
     if failure is err? do {
         return error err;
     }
-    let groups = scc.private_group(fc, slots)! {
+    let groups = scc.private_group(fc, slots, .multi_package = multi_package)! {
         e => {
             let lease = slots[0usize].source.*.open();
             return error lease.report(fc, e, body_hir(hir, hirs, 0usize))#;
@@ -624,8 +642,8 @@ where
 }
 
 -- Zero marks an input that has not yet been scheduled. A scheduled
--- input stores its one-based batch, so the maximum is the earliest
--- zero-based batch at which all earlier callees are visible.
+-- input stores its one-based level, so the maximum is the earliest
+-- zero-based level at which all earlier callees are visible.
 fn read_level(reads: Slice<usize>, layers: Slice<usize>) -> usize {
     var level = 0usize;
     for i in 0usize..reads.len() {

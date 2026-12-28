@@ -2515,6 +2515,9 @@ impl Analysis {
                     continue;
                 }
                 if f.action == .separated {
+                    -- Check cheap disjointness and declared obligation relations first
+                    -- before walking nominal layouts, drop traits, and buffer ownership.
+                    continue while self.output.resources.separated(p, t, .fc = self.fc.*);
                     let formal = if p.indirect == 0u32 { f.place } else { f.target }
                     let direct_capture =
                         formal.root == .param and formal.depth == 0u32 and formal.projection.is_none()
@@ -2565,15 +2568,12 @@ impl Analysis {
                             other,
                         );
                     }
-                    self.output.resources.require_separation(p, t, id, .fc = self.fc.*)! {
-                        VerifyErr.SeparationUnproven(issue) => {
-                            var report = issue;
-                            report.call = separation_arguments(self.body.*, site, f);
-                            return error VerifyErr.SeparationUnproven(report);
-                        },
-                        err => return error err,
+                    var report = passes.MemoryIssue {
+                        id: id,
+                        fact: Fact { action: .separated, place: p, target: t },
                     }
-                    continue;
+                    report.call = separation_arguments(self.body.*, site, f);
+                    return error VerifyErr.SeparationUnproven(report);
                 }
 
                 let direct =
