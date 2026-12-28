@@ -1091,6 +1091,34 @@ impl Toolchain {
         (self.target_cpu.clone(), self.target_attrs.clone())
     }
 
+    /// Resolve features for compile-time queries without probing the host
+    /// for an explicit CPU or a cross target.
+    pub(crate) fn build_features(
+        &self,
+        arch: &str,
+        native_host: bool,
+    ) -> std::collections::BTreeMap<String, bool> {
+        let mut features = std::collections::BTreeMap::new();
+        if native_host && matches!(self.target_cpu.as_deref(), None | Some("native")) {
+            let (_, llvm_feats) = self.host_cpu_and_features();
+            if let Some(ref feat_str) = llvm_feats {
+                populate_build_features_from_llvm_attrs(feat_str, &mut features);
+            }
+            if features.is_empty() {
+                populate_build_features_from_linux_cpuinfo(&mut features);
+            }
+        }
+        if let Some(ref explicit_attrs) = self.target_attrs {
+            populate_build_features_from_llvm_attrs(explicit_attrs, &mut features);
+        }
+        if arch == "x86_64"
+            && let Some(cpu) = self.target_cpu.as_deref()
+        {
+            add_x86_64_level(cpu, &mut features);
+        }
+        features
+    }
+
     /// Construct the host pipeline's `build.target` snapshot (arch, os, pointer layout,
     /// and detected host CPU features) for native compilation.
     pub fn native_build_target(&self) -> Result<NativeBuildTarget, String> {
@@ -1116,19 +1144,7 @@ impl Toolchain {
         } else {
             std::env::consts::OS.to_owned()
         };
-        let mut features = std::collections::BTreeMap::new();
-        if self.target_triple.is_none() {
-            let (_, llvm_feats) = self.host_cpu_and_features();
-            if let Some(ref feat_str) = llvm_feats {
-                populate_build_features_from_llvm_attrs(feat_str, &mut features);
-            }
-            if features.is_empty() {
-                populate_build_features_from_linux_cpuinfo(&mut features);
-            }
-        }
-        if let Some(ref explicit_attrs) = self.target_attrs {
-            populate_build_features_from_llvm_attrs(explicit_attrs, &mut features);
-        }
+        let features = self.build_features(&arch, self.target_triple.is_none());
         Ok(NativeBuildTarget {
             arch,
             os,
@@ -1686,6 +1702,56 @@ fn split_batched_cgu_modules(ir: &str) -> Option<Vec<String>> {
     Some(modules)
 }
 
+/// Guaranteed features of the generic x86-64 ISA levels. The names
+/// supplied to LLVM stay unchanged. The feature map also contains explicit
+/// overrides, so add prerequisites first and skip disabled descendants.
+fn add_x86_64_level(cpu: &str, features: &mut std::collections::BTreeMap<String, bool>) {
+    let level = match cpu {
+        "x86-64" => 1,
+        "x86-64-v2" => 2,
+        "x86-64-v3" => 3,
+        "x86-64-v4" => 4,
+        _ => return,
+    };
+    let mut add = |name: &str, requires: &[&str]| {
+        if !features.contains_key(name)
+            && requires
+                .iter()
+                .all(|name| features.get(*name) == Some(&true))
+        {
+            insert_normalized_feature(features, name, true);
+        }
+    };
+    for name in ["cmov", "cx8", "fxsr", "mmx", "sse", "x87"] {
+        add(name, &[]);
+    }
+    add("sse2", &["sse"]);
+    if level >= 2 {
+        for name in ["cx16", "sahf", "popcnt"] {
+            add(name, &[]);
+        }
+        add("sse3", &["sse2"]);
+        add("ssse3", &["sse3"]);
+        add("sse4_1", &["ssse3"]);
+        add("sse4_2", &["sse4_1"]);
+    }
+    if level >= 3 {
+        for name in ["bmi", "bmi2", "lzcnt", "movbe", "xsave"] {
+            add(name, &[]);
+        }
+        add("avx", &["sse4_2", "xsave"]);
+        for name in ["avx2", "f16c", "fma"] {
+            add(name, &["avx"]);
+        }
+    }
+    if level >= 4 {
+        add("avx512f", &["avx2", "f16c", "fma"]);
+        for name in ["avx512bw", "avx512cd", "avx512dq", "avx512vl"] {
+            add(name, &["avx512f"]);
+        }
+    }
+}
+
 fn insert_normalized_feature(
     features: &mut std::collections::BTreeMap<String, bool>,
     raw_name: &str,
@@ -1698,6 +1764,17 @@ fn insert_normalized_feature(
     features.insert(normalized.clone(), enabled);
     // Keep LLVM and Linux/Flurry feature aliases in sync.
     match normalized.as_str() {
+        "sse4_1" | "sse4_2" => {
+            features.insert(normalized.replace('_', "."), enabled);
+        }
+        "cx16" | "cmpxchg16b" => {
+            features.insert("cx16".into(), enabled);
+            features.insert("cmpxchg16b".into(), enabled);
+        }
+        "sahf" | "lahfsahf" => {
+            features.insert("sahf".into(), enabled);
+            features.insert("lahfsahf".into(), enabled);
+        }
         "pclmul" => {
             features.insert("pclmulqdq".into(), enabled);
         }

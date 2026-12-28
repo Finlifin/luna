@@ -171,17 +171,12 @@ impl TargetOptions {
         if let Some(bits) = self.target_pointer_bits {
             spec.pointer_bits = bits;
         }
-        let mut merged_features = std::collections::BTreeMap::<String, bool>::new();
-        if is_native_host && matches!(self.target_cpu.as_deref(), None | Some("native")) {
-            let mut tc = crate::host::Toolchain::default();
-            tc.target_cpu = self.target_cpu.clone();
-            if let Ok(nbt) = tc.native_build_target() {
-                merged_features.extend(nbt.features);
-            }
-        }
-        for (k, v) in &self.target_features {
-            merged_features.insert(k.clone(), *v);
-        }
+        let mut tc = crate::host::Toolchain::default();
+        tc.target_cpu = self.target_cpu.clone();
+        tc.target_attrs = self.effective_llvm_target_attrs().or(tc.target_attrs);
+        let mut merged_features = tc.build_features(&spec.arch, is_native_host);
+        // Preserve the original CLI keys in addition to normalized symbol names.
+        merged_features.extend(self.target_features.clone());
         spec.features = merged_features.into_iter().collect();
         spec
     }
@@ -344,6 +339,46 @@ mod tests {
         assert_eq!(
             opts.effective_llvm_triple().as_deref(),
             Some("wasm32-wasip1")
+        );
+    }
+
+    #[test]
+    fn explicit_cpu_levels_drive_build_target_without_host_features() {
+        let mut opts = TargetOptions::default();
+        opts.set_target_triple("x86_64-unknown-linux-gnu".into())
+            .unwrap();
+        for (cpu, avx2, bw) in [
+            ("x86-64-v2", false, false),
+            ("x86-64-v3", true, false),
+            ("x86-64-v4", true, true),
+        ] {
+            opts.set_target_cpu(cpu.into()).unwrap();
+            let features: BTreeMap<_, _> =
+                opts.effective_fcu_target().features.into_iter().collect();
+            assert_eq!(features.get("ssse3"), Some(&true));
+            assert_eq!(features.get("sse4.2"), Some(&true));
+            assert_eq!(features.get("sse4_2"), Some(&true));
+            assert_eq!(features.get("cmpxchg16b"), Some(&true));
+            assert_eq!(features.get("lahfsahf"), Some(&true));
+            assert_eq!(features.get("avx2") == Some(&true), avx2);
+            assert_eq!(features.get("avx512bw") == Some(&true), bw);
+        }
+        opts.add_feature(None, "-avx2").unwrap();
+        opts.add_feature(None, "-bmi1").unwrap();
+        let features: BTreeMap<_, _> = opts.effective_fcu_target().features.into_iter().collect();
+        assert_eq!(features.get("avx2"), Some(&false));
+        assert_eq!(features.get("bmi"), Some(&false));
+        assert_ne!(features.get("avx512f"), Some(&true));
+        assert_ne!(features.get("avx512bw"), Some(&true));
+        opts.set_target_triple("aarch64-unknown-linux-gnu".into())
+            .unwrap();
+        opts.target_features.clear();
+        assert!(
+            !opts
+                .effective_fcu_target()
+                .features
+                .iter()
+                .any(|(name, _)| name == "ssse3")
         );
     }
 

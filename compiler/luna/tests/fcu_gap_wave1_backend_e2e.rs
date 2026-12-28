@@ -155,6 +155,30 @@ fn extract_fn_ir<'a>(full_ir: &'a str, fn_needle: &str) -> &'a str {
 }
 
 #[test]
+fn explicit_x86_level_selects_simd_width_at_compile_time() {
+    let source = r#"
+^attrs.abi(.c)
+pub fn reported_lanes() -> usize { std.simd.native_lanes(u8) }
+
+pub fn main() -> i32 { reported_lanes().as(i32) }
+"#;
+    for (cpu, lanes) in [("x86-64-v2", 16), ("x86-64-v3", 32), ("x86-64-v4", 64)] {
+        let ir = emit_llvm_ir_for_target(
+            "explicit_level",
+            source,
+            OptimizationLevel::O0,
+            Some("x86_64-unknown-linux-gnu"),
+            Some(cpu),
+        );
+        let function = extract_fn_ir(&ir, "@reported_lanes(");
+        assert!(
+            function.contains(&format!("ret i64 {lanes}")),
+            "{cpu}: {function}"
+        );
+    }
+}
+
+#[test]
 fn snd_06_03_simd_swizzle_dyn_16_32_64_differential_and_cross_target_ir() {
     let src = r#"
 use std.simd.{u8x16, u8x32, u8x64};

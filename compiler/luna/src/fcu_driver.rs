@@ -253,22 +253,23 @@ impl FcuBuildOptions {
 
     fn resolved_target_spec(&self) -> FcuTargetSpec {
         if let Some(ref spec) = self.target_spec {
-            spec.clone()
-        } else if let Some(ref triple) = self.target_triple {
+            return spec.clone();
+        }
+        let mut spec = if let Some(ref triple) = self.target_triple {
             let norm = crate::build_context::normalize_target_triple(triple)
                 .unwrap_or_else(|_| triple.clone());
             FcuTargetSpec::from_triple(&norm)
         } else {
-            let mut spec = FcuTargetSpec::host();
-            if matches!(self.target_cpu.as_deref(), None | Some("native")) {
-                let mut tc = crate::host::Toolchain::default();
-                tc.target_cpu = self.target_cpu.clone();
-                if let Ok(nbt) = tc.native_build_target() {
-                    spec.features = nbt.features.into_iter().collect();
-                }
-            }
-            spec
-        }
+            FcuTargetSpec::host()
+        };
+        let mut tc = crate::host::Toolchain::default();
+        tc.target_cpu = self.target_cpu.clone();
+        tc.target_attrs = self.target_attrs.clone().or(tc.target_attrs);
+        spec.features = tc
+            .build_features(&spec.arch, self.target_triple.is_none())
+            .into_iter()
+            .collect();
+        spec
     }
 }
 
