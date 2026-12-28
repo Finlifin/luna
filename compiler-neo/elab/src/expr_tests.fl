@@ -1801,3 +1801,27 @@ test member_attributes_on_open_types_keep_instance_dependencies {
     }
     std.panic.assert(contains(open.ref, RawOp.residual_comptime));
 }
+
+test refined_any_checks_the_inferred_generic_result_without_erasing_it {
+    var code = 0u16;
+    let defs =
+        "pub typealias Any = .Any'builtin; trait Marker {} impl Marker for u32 {} "
+        "fn identity(x:T)->T where T { x } fn accept(x:refines {Itself :- Marker} Any) {} ";
+    let good = std.fmt.format("{}fn run() {{ accept(identity(3u32)); }}", defs);
+    let b = program(good.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    var found = false;
+    for i in 0usize..b.expr_count() {
+        let v = luna_body_ir.BodyExprView<.body = b.ref> { id: luna_body_ir.ExprId.new(i.as(u32)).unwrap() }
+        let .call(.function { decl: _, arguments }) = v else { continue; }
+        continue while arguments.len() == 0usize;
+        std.panic.assert_eq(arguments.get(b.extra_slice(), 0usize).unwrap().core, TermId.ty_u32);
+        found = true;
+    }
+    std.panic.assert(found);
+    let bad = std.fmt.format("{}fn run() {{ accept(identity(false)); }}", defs);
+    std
+        .panic
+        .assert(
+            program(bad.as_str(), code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch,
+        );
+}

@@ -951,7 +951,19 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let file = self.input.default_owner.*;
         var context = want;
         if want is t? do {
-            context = TypeRef.with_env(fc.pool.callback_base(t.core), t.env);
+            let base = fc.pool.callback_base(t.core);
+            -- A predicate on Any constrains the synthesized value. It
+            -- supplies no concrete carrier for a nested generic call.
+            -- Keep the original expectation for the proof in coerce.
+            if
+                fc.pool.tag_of(base) == RawTermTag.refinement
+                    and fc.pool.extra_slice(base).len() == 2u32
+                    and fc.pool.extra_word(base, 0usize) == TermId.ty_any.raw_u32()
+            {
+                context = null;
+            } else {
+                context = TypeRef.with_env(base, t.env);
+            }
         }
         let previous_place = self.place_site.*;
         if self.observes_operand(id) {

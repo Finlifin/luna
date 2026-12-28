@@ -1,0 +1,7 @@
+fn pass(value: T) -> T where T { value }
+
+test nested_generic_values_keep_their_formatting_carriers {
+    let signed = true;
+    let label = std.fmt.format("{}{}", signed.select("i", "u"), pass(32u32));
+    std.panic.assert_eq(label.as_str(), "i32");
+}
