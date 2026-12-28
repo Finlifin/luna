@@ -767,7 +767,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 luna_base.diag_codes.E2202, .error_sev, self.input.*.span(id), msg.as_str(),
             );
             if target_leaf is leaf? do {
-                diagnostics.label(d.ref, scope.span(leaf), "variant declared here");
+                let current = self.input.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
+                diagnostics.label(d.ref, current.span(leaf), "variant declared here");
             }
             let hint = if v.children.is_empty() {
                 "match the variant without a payload pattern"

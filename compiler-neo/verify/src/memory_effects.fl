@@ -3093,7 +3093,9 @@ impl Analysis {
                     .callee_no_sync = behavior.flags.no_sync,
                 )! {
                     err => {
-                        let via = call_projections.origin(expansions.as_slice(), i, body, site, self.output.scoped);
+                        let via =
+                            call_projections
+                                .origin(expansions.as_slice(), i, self.body.*, site, self.output.scoped);
                         return error with_projection(err, via);
                     },
                 }

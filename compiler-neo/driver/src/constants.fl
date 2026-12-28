@@ -73,14 +73,15 @@ fn recover_bodies(
     var pt = PerThread<fc>.new(0u16);
     var messages = Vec<CompilerDiag>.new();
     for i in 0usize..inputs.len() {
-        let input = inputs[i].*;
-        let file = input.hir.file.*.index();
+        let file = inputs[i].*.hir.file.*.index();
         continue while file < status.target_start.* or file >= status.target_end.*;
-        for j in 0usize..input.range.len_usize() {
+        for j in 0usize..inputs[i].*.range.len_usize() {
             cancellation.checkpoint(cancel)!;
+            let input = inputs[i].*;
             let row = input.hir.owners_slice()[j].*;
             continue while not (row.item_tag matches .fn_def or .test_def or .case_def)
-                or row.modifiers.is_spec or row.modifiers.is_comptime;
+                or row.modifiers.is_spec
+                or row.modifiers.is_comptime;
             let root? = row.body else { continue; }
             continue while derivations.template_member(input, row)!;
             let id = input.decl(j).unwrap();
@@ -105,14 +106,16 @@ fn recover_bodies(
                 continue;
             }
             status.recovery_attempted.* += 1usize;
-            let attempted = luna_elab.elaborate_fn_body(pt.ref, input, id)# {
+            let attempted = luna_elab.elaborate_fn_body(pt.ref, inputs[i].*, id)# {
                 emit_diag(d) => frontend.record(messages.ref, d),
             }
             -- End the elaborator's borrow before transferring the reports.
             while messages.pop() is diag? do {
                 fc.report(diag);
             }
-            let _ = attempted! { _ => continue, }
+            let _ = attempted! {
+                _ => continue,
+            }
         }
     }
 }
