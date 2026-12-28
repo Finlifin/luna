@@ -1,0 +1,17 @@
+use std.prelude.*;
+
+const increment: u32 = 9u32;
+
+fn copy_into(dst: *u32, src: *u32)
+where outcomes read(src, increment.ref) and modify(dst)
+{
+    dst.* = src.* +% increment;
+}
+
+test a_named_constant_has_a_storage_origin_in_a_contract {
+    var input = 12u32;
+    var output = 0u32;
+    copy_into(output.ref, input.ref);
+    std.panic.assert_eq(input, 12u32);
+    std.panic.assert_eq(output, 21u32);
+}

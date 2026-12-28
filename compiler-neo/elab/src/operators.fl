@@ -831,6 +831,22 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 } else {
                     self.value_operand(source).ok_or(ElabErr.InvalidType)!
                 }
+                -- A folded constant no longer carries a storage path. Keep
+                -- the named address in contracts, just as a global quote
+                -- does, without treating a local temporary as that global.
+                if self.in_spec_context() and self.unit.*.body.body.op_of(value) == RawOp.comptime_value {
+                    if sigs.initializer_reference(fc, self.input.*, a) is decl? do {
+                        let origin =
+                            fc
+                                .pool
+                                .alloc_term(
+                                    RawTermTag.runtime_global_addr,
+                                    decl.raw_u32(),
+                                    .local = self.pt.*.pool_local,
+                                );
+                        return self.emit(n, RawOp.lit_term, origin.raw_u32().as(u64), self.pointer_to(pointee_ty));
+                    }
+                }
                 return self.emit(n, RawOp.address_of, value.raw_u32().as(u64), self.pointer_to(pointee_ty));
             }
             let child = if fields.is_empty() {
