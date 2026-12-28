@@ -913,6 +913,113 @@ fn main() -> i32 { let d = Data { n: 42 } fetch(d.ref) }
 }
 
 #[test]
+fn runtime_requires_compares_cast_values_and_targets() {
+    let src = r#"
+trait Reader {
+    fn read(*self, n: u32, other: u32)
+    where
+        requires n.as(u64) > other.as(u64);
+}
+struct Input {}
+impl Reader for Input {
+    fn read(*self, count: u32, limit: u32)
+    where
+        requires count.as(u64) > limit.as(u64),
+    {}
+}
+"#;
+    let ok = check_source("repeat_cast", src);
+    assert_eq!(ok.error_count, 0, "{:?}", ok.diagnostics);
+
+    for (case, condition) in [
+        ("cast_target", "count.as(u16) > limit.as(u16)"),
+        ("cast_value", "limit.as(u64) > count.as(u64)"),
+        (
+            "opaque_cast_value",
+            "(if count > limit { limit } else { count }).as(u64) > limit.as(u64)",
+        ),
+    ] {
+        let report = check_source(
+            case,
+            &src.replace("count.as(u64) > limit.as(u64)", condition),
+        );
+        assert!(
+            report.error_count > 0
+                && report
+                    .diagnostics
+                    .join("\n")
+                    .contains("stricter `requires` precondition"),
+            "{case}: {:?}",
+            report.diagnostics
+        );
+    }
+}
+
+#[test]
+fn runtime_requires_matches_method_clause_parameters_by_position() {
+    let src = r#"
+trait Checker {
+    fn check(*self, n: usize)
+    where
+        A: usize,
+        B: usize,
+        requires n > A;
+}
+struct Input {}
+impl Checker for Input {
+    fn check(*self, count: usize)
+    where
+        First: usize,
+        Second: usize,
+        requires count > First,
+    {}
+}
+"#;
+    let positive = check_source("renamed_clause", src);
+    assert_eq!(positive.error_count, 0, "{:?}", positive.diagnostics);
+    let swapped = check_source(
+        "swapped_clause",
+        &src.replace("count > First", "count > Second"),
+    );
+    assert!(
+        swapped.error_count > 0
+            && swapped
+                .diagnostics
+                .join("\n")
+                .contains("stricter `requires` precondition"),
+        "{:?}",
+        swapped.diagnostics
+    );
+}
+
+#[test]
+fn runtime_requires_repeats_a_projected_trait_view() {
+    let src = r#"
+use builtin.fmt.ByteWriter;
+trait Source {
+    fn emit(*self, out: *W)
+    where
+        W :- ByteWriter,
+        requires separated(self, W.as(ByteWriter).spare_view(out)),
+        requires separated(self.*'reach, W.as(ByteWriter).spare_view(out)),
+        requires separated(self, out);
+}
+struct Input {}
+impl Source for Input {
+    fn emit(*self, out: *W)
+    where
+        W :- ByteWriter,
+        requires separated(self, W.as(ByteWriter).spare_view(out)),
+        requires separated(self.*'reach, W.as(ByteWriter).spare_view(out)),
+        requires separated(self, out),
+    {}
+}
+"#;
+    let report = check_source("repeat_writer_projection", src);
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+}
+
+#[test]
 fn signature_projection_requires_a_unique_member() {
     let src = r#"
 trait Source { assoc Item: Type; }

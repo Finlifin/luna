@@ -2749,6 +2749,7 @@ impl CanonCmpOp {
 enum CanonReq {
     Param(usize),
     ClauseParam(usize),
+    OuterClauseParam(u32, u32),
     Def(u32),
     DefKey(u32, u32),
     Int(i128),
@@ -2760,6 +2761,7 @@ enum CanonReq {
     Cell(Box<CanonReq>),
     Reach(Box<CanonReq>),
     RefCell(Box<CanonReq>, Option<Box<CanonReq>>),
+    Cast(Box<CanonReq>, Box<CanonReq>),
     CallView(Box<CanonReq>),
     Old(Box<CanonReq>),
     Proj(Box<CanonReq>, String),
@@ -2977,10 +2979,15 @@ fn req_expr_mentions_runtime_param_only(
     }
 }
 
+struct ContractScope<'a> {
+    params: &'a [&'a str],
+    clauses: &'a [crate::hir_repr::OwnedClauseParam],
+}
+
 fn canonicalize_req_expr(
     file: &crate::hir_repr::OwnedFileHir,
     expr_id: crate::hir_repr::OwnedExprId,
-    param_names: &[&str],
+    scope: &ContractScope<'_>,
     depth: u32,
 ) -> CanonReq {
     use crate::hir_repr::{OwnedArg, OwnedBinOp, OwnedExprKind, OwnedLit, OwnedUnOp};
@@ -2988,17 +2995,29 @@ fn canonicalize_req_expr(
         return CanonReq::Opaque(file.pkg.0, file.file_id.0, expr_id.0);
     }
     match &file.expr(expr_id).kind {
-        OwnedExprKind::SelfValue => param_names
+        OwnedExprKind::SelfValue => scope
+            .params
             .iter()
             .position(|&p| p == "self")
             .map_or_else(|| CanonReq::Ident("self".to_string()), CanonReq::Param),
         OwnedExprKind::UnresolvedIdent(n)
         | OwnedExprKind::ResolvedLocal(n, _)
-        | OwnedExprKind::ResolvedFnParam(n, _) => param_names
+        | OwnedExprKind::ResolvedFnParam(n, _) => scope
+            .params
             .iter()
             .position(|&p| p == n.as_str())
             .map_or_else(|| CanonReq::Ident(n.clone()), CanonReq::Param),
-        OwnedExprKind::ResolvedClauseParam(_, (_, idx)) => CanonReq::ClauseParam(*idx as usize),
+        // A clause's definition index is local to the package. Compare
+        // method parameters by binder slot, retaining the full identity
+        // of an enclosing binder that does not belong to this signature.
+        OwnedExprKind::ResolvedClauseParam(_, def) => scope
+            .clauses
+            .iter()
+            .position(|p| p.def_id == Some(*def))
+            .map_or(
+                CanonReq::OuterClauseParam(def.0, def.1),
+                CanonReq::ClauseParam,
+            ),
         OwnedExprKind::ResolvedDef { def_id, .. } => file
             .def_to_decl
             .get(def_id)
@@ -3012,7 +3031,8 @@ fn canonicalize_req_expr(
                     .map_or(CanonReq::DefKey(def_id.0, def_id.1), |d| CanonReq::Def(d.0))
             } else if segments.len() == 1 && segments[0].args.is_empty() {
                 let n = &segments[0].name;
-                param_names
+                scope
+                    .params
                     .iter()
                     .position(|&p| p == n.as_str())
                     .map_or_else(|| CanonReq::Ident(n.clone()), CanonReq::Param)
@@ -3026,35 +3046,42 @@ fn canonicalize_req_expr(
         OwnedExprKind::TakeCell(inner) => CanonReq::Cell(Box::new(canonicalize_req_expr(
             file,
             *inner,
-            param_names,
+            scope,
             depth + 1,
         ))),
         OwnedExprKind::TakeReach(inner) => CanonReq::Reach(Box::new(canonicalize_req_expr(
             file,
             *inner,
-            param_names,
+            scope,
             depth + 1,
         ))),
         OwnedExprKind::TakeRefCell { target, range } => CanonReq::RefCell(
-            Box::new(canonicalize_req_expr(file, *target, param_names, depth + 1)),
-            range.map(|e| Box::new(canonicalize_req_expr(file, e, param_names, depth + 1))),
+            Box::new(canonicalize_req_expr(file, *target, scope, depth + 1)),
+            range.map(|e| Box::new(canonicalize_req_expr(file, e, scope, depth + 1))),
+        ),
+        // A cast can select a trait view or change a value's domain. Both
+        // operands belong to the contract. Unsupported subexpressions retain
+        // their file-local opaque identities through the recursive comparison.
+        OwnedExprKind::Cast(value, target) => CanonReq::Cast(
+            Box::new(canonicalize_req_expr(file, *value, scope, depth + 1)),
+            Box::new(canonicalize_req_expr(file, *target, scope, depth + 1)),
         ),
         OwnedExprKind::TakeCallView(inner) => CanonReq::CallView(Box::new(canonicalize_req_expr(
             file,
             *inner,
-            param_names,
+            scope,
             depth + 1,
         ))),
         OwnedExprKind::TakeOld(inner) => CanonReq::Old(Box::new(canonicalize_req_expr(
             file,
             *inner,
-            param_names,
+            scope,
             depth + 1,
         ))),
         OwnedExprKind::Ref(inner) => CanonReq::Ref(Box::new(canonicalize_req_expr(
             file,
             *inner,
-            param_names,
+            scope,
             depth + 1,
         ))),
         OwnedExprKind::Index(base, args) => {
@@ -3069,11 +3096,11 @@ fn canonicalize_req_expr(
                         | OwnedArg::Implicit(e)
                         | OwnedArg::PostLambda(e) => *e,
                     };
-                    canonicalize_req_expr(file, e, param_names, depth + 1)
+                    canonicalize_req_expr(file, e, scope, depth + 1)
                 })
                 .collect();
             CanonReq::Index(
-                Box::new(canonicalize_req_expr(file, *base, param_names, depth + 1)),
+                Box::new(canonicalize_req_expr(file, *base, scope, depth + 1)),
                 cargs,
             )
         }
@@ -3083,21 +3110,21 @@ fn canonicalize_req_expr(
         ),
         OwnedExprKind::Lit(OwnedLit::Bool(b)) => CanonReq::Bool(*b),
         OwnedExprKind::LiteralConversion { literal, .. } => {
-            canonicalize_req_expr(file, *literal, param_names, depth + 1)
+            canonicalize_req_expr(file, *literal, scope, depth + 1)
         }
         OwnedExprKind::Null => CanonReq::Null,
         OwnedExprKind::Deref(inner) => CanonReq::Deref(Box::new(canonicalize_req_expr(
             file,
             *inner,
-            param_names,
+            scope,
             depth + 1,
         ))),
         OwnedExprKind::Projection(base, field) => CanonReq::Proj(
-            Box::new(canonicalize_req_expr(file, *base, param_names, depth + 1)),
+            Box::new(canonicalize_req_expr(file, *base, scope, depth + 1)),
             field.clone(),
         ),
         OwnedExprKind::Unary(OwnedUnOp::Neg, inner) => {
-            match canonicalize_req_expr(file, *inner, param_names, depth + 1) {
+            match canonicalize_req_expr(file, *inner, scope, depth + 1) {
                 CanonReq::Int(v) => v
                     .checked_neg()
                     .map_or_else(|| CanonReq::Neg(Box::new(CanonReq::Int(v))), CanonReq::Int),
@@ -3105,7 +3132,7 @@ fn canonicalize_req_expr(
             }
         }
         OwnedExprKind::Unary(OwnedUnOp::Not, inner) => {
-            match canonicalize_req_expr(file, *inner, param_names, depth + 1) {
+            match canonicalize_req_expr(file, *inner, scope, depth + 1) {
                 CanonReq::Bool(b) => CanonReq::Bool(!b),
                 CanonReq::Not(x) => *x,
                 CanonReq::Cmp(op, l, r) => CanonReq::Cmp(op.negate(), l, r),
@@ -3113,8 +3140,8 @@ fn canonicalize_req_expr(
             }
         }
         OwnedExprKind::Binary(op, l, r) => {
-            let cl = canonicalize_req_expr(file, *l, param_names, depth + 1);
-            let cr = canonicalize_req_expr(file, *r, param_names, depth + 1);
+            let cl = canonicalize_req_expr(file, *l, scope, depth + 1);
+            let cr = canonicalize_req_expr(file, *r, scope, depth + 1);
             match op {
                 OwnedBinOp::And => CanonReq::And(Box::new(cl), Box::new(cr)),
                 OwnedBinOp::Or => CanonReq::Or(Box::new(cl), Box::new(cr)),
@@ -3167,7 +3194,7 @@ fn canonicalize_req_expr(
         OwnedExprKind::Application(head, args)
         | OwnedExprKind::ExtendedApplication(head, args)
         | OwnedExprKind::NFApplication(head, args) => {
-            let ch = canonicalize_req_expr(file, *head, param_names, depth + 1);
+            let ch = canonicalize_req_expr(file, *head, scope, depth + 1);
             let cargs = args
                 .iter()
                 .map(|a| {
@@ -3179,7 +3206,7 @@ fn canonicalize_req_expr(
                         | OwnedArg::Implicit(e)
                         | OwnedArg::PostLambda(e) => *e,
                     };
-                    canonicalize_req_expr(file, e, param_names, depth + 1)
+                    canonicalize_req_expr(file, e, scope, depth + 1)
                 })
                 .collect();
             CanonReq::Call(Box::new(ch), cargs)
@@ -3199,11 +3226,15 @@ fn collect_runtime_contract_atoms(
     if collect_ensures && let Some(ref ret_bind) = fn_sig.return_bind {
         param_names.push(ret_bind.as_str());
     }
+    let scope = ContractScope {
+        params: &param_names,
+        clauses: &fn_sig.clause_params,
+    };
     let mut out = Vec::new();
     fn split_and(
         file: &crate::hir_repr::OwnedFileHir,
         expr_id: crate::hir_repr::OwnedExprId,
-        param_names: &[&str],
+        scope: &ContractScope<'_>,
         out: &mut Vec<CanonReq>,
         depth: u32,
     ) {
@@ -3211,22 +3242,22 @@ fn collect_runtime_contract_atoms(
             return;
         }
         if let OwnedExprKind::Binary(OwnedBinOp::And, l, r) = &file.expr(expr_id).kind {
-            split_and(file, *l, param_names, out, depth + 1);
-            split_and(file, *r, param_names, out, depth + 1);
+            split_and(file, *l, scope, out, depth + 1);
+            split_and(file, *r, scope, out, depth + 1);
             return;
         }
-        if is_type_level_requires_atom(file, expr_id, param_names, 0) {
+        if is_type_level_requires_atom(file, expr_id, scope.params, 0) {
             return;
         }
-        out.push(canonicalize_req_expr(file, expr_id, param_names, 0));
+        out.push(canonicalize_req_expr(file, expr_id, scope, 0));
     }
     for c in &fn_sig.clause_constraints {
         match c.kind {
             OwnedClauseConstraintKind::Requires(e) if !collect_ensures => {
-                split_and(file, e, &param_names, &mut out, 0);
+                split_and(file, e, &scope, &mut out, 0);
             }
             OwnedClauseConstraintKind::Ensures(e) if collect_ensures => {
-                split_and(file, e, &param_names, &mut out, 0);
+                split_and(file, e, &scope, &mut out, 0);
             }
             _ => {}
         }
