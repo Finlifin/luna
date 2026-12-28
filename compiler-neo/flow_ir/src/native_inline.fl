@@ -3338,8 +3338,9 @@ fn fold_region_guard(
             or not ret.state_in.is_empty()
             or not ret.state_out.is_empty();
     }
-    let layout_words = if sret { 2usize } else { 1usize }
-    let arity = if no_result { 0usize } else { layout_words }
+    let pair16 = abi == FLOW_RET_ABI_PAIR16;
+    let layout_words = if sret or pair16 { 2usize } else { 1usize }
+    let arity = if no_result { 0usize } else if sret { 2usize } else { 1usize }
     return false while ret.val_in.len_usize() != arity or ret.aux.len_usize() != layout_words;
 
     -- Both arms produce the address of the value to be copied. Keep the
