@@ -1,0 +1,25 @@
+use std.sync.AtomicU32;
+
+fn observed(cell: *AtomicU32, guess: u32, weak: bool) -> u32 {
+    let result = if weak {
+        cell.compare_exchange_weak(guess, 11u32, .acq_rel, .acquire)
+    } else {
+        cell.compare_exchange(guess, 11u32, .acq_rel, .acquire)
+    }
+    result match {
+        old! => old,
+        error failure => failure.current(),
+    }
+}
+
+test failed_exchange_returns_observed_not_expected {
+    var cell = AtomicU32.new(42u32);
+    std.panic.assert_eq(observed(cell.ref, 9u32, false), 42u32);
+    std.panic.assert_eq(observed(cell.ref, 9u32, true), 42u32);
+    std.panic.assert_eq(cell.load(.acquire), 42u32);
+    std.panic.assert_eq(observed(cell.ref, 42u32, false), 42u32);
+    std.panic.assert_eq(cell.load(.acquire), 11u32);
+    std.panic.assert_eq(cell.fetch_add(3u32, .acq_rel), 11u32);
+    std.panic.assert_eq(cell.swap(2u32, .acq_rel), 14u32);
+    std.panic.assert_eq(cell.load(.acquire), 2u32);
+}
