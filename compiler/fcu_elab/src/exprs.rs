@@ -29749,6 +29749,71 @@ fn try_eval_comptime_bool(
     eval_static_condition(exec, elab, file, cond_id, &mut SmallVec::new())
 }
 
+/// A static comparison may inspect a local's type or a type expression
+/// with quoted inputs. Neither needs the runtime value of a local. Resolve
+/// these operands in the caller's frame before trying a term-only VM.
+fn scoped_type_comparison(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    left: OwnedExprId,
+    right: OwnedExprId,
+) -> Option<(TypeRef, TypeRef)> {
+    // Parameters and global dependencies use the clause substitution
+    // already present in the staged evaluator. A lexical value is the
+    // only origin that requires access to this frame's local table.
+    let is_lexical = |slot: &crate::locals::LocalSlot| {
+        !slot.is_comptime()
+            && !slot
+                .flags
+                .intersects(LocalSlotFlags::PARAM | LocalSlotFlags::ENV_PARAM)
+    };
+    let mut has_local_type = false;
+    for expr in [left, right] {
+        if let OwnedExprKind::TypeOf(inner) = &file.expr(expr).kind {
+            let loc = lookup_local_from_expr(elab, file, *inner)?;
+            has_local_type |= elab.locals.get(loc).is_some_and(is_lexical)
+                && !elab.current_local_ty(loc).env.is_empty();
+        }
+    }
+    let mut inputs = SmallVec::new();
+    for expr in [left, right] {
+        if matches!(
+            file.expr(expr).kind,
+            OwnedExprKind::Application(..) | OwnedExprKind::ExtendedApplication(..)
+        ) {
+            return None;
+        }
+        collect_type_expr_runtime_args(exec, elab, file, expr, &mut inputs);
+    }
+    let has_local_quote = inputs.iter().any(|&arg| {
+        let (target, _) = quote_path(file, arg);
+        lookup_local_from_expr(elab, file, target)
+            .or_else(|| projected_quote_local(elab, file, arg).map(|(_, loc, _)| loc))
+            .and_then(|loc| elab.locals.get(loc))
+            .is_some_and(is_lexical)
+    });
+    if !has_local_quote && !has_local_type {
+        return None;
+    }
+    let scope = current_type_scope(elab);
+    let mut operand = |expr| {
+        let tr = if let OwnedExprKind::TypeOf(inner) = &file.expr(expr).kind {
+            let loc = lookup_local_from_expr(elab, file, *inner)?;
+            elab.current_local_ty(loc)
+        } else {
+            eval_scoped_type_inputs(exec, elab, file, expr, &scope).ok()?
+        };
+        (elab.pool().sort(tr.core) == Sort::Type
+            && (!tr.env.is_empty() || !term_contains_hole(elab.pool(), tr.core, 0))
+            && is_closed_concrete_term_rec(elab.pool(), tr.core, 0, true))
+        .then_some(tr)
+    };
+    let a = operand(left)?;
+    let b = operand(right)?;
+    (!a.env.is_empty() || !b.env.is_empty()).then_some((a, b))
+}
+
 // Keep the exact closed comparisons that decided a branch. They add no
 // assumptions to a symbolic context. Reinterpreting their operands as
 // types would bypass ordinary argument binding for value calls.
@@ -29928,6 +29993,20 @@ fn eval_static_condition(
                 file.expr(cond_id).kind,
                 OwnedExprKind::Binary(OwnedBinOp::Eq, _, _)
             );
+            if let Some((left, right)) = scoped_type_comparison(exec, elab, file, *l, *r) {
+                let mut world = FcuPtcWorld::new(elab.pt.fcu);
+                let equal =
+                    match elab
+                        .ptc
+                        .prove_type_eq(&mut world, left, right, PtcBudget::default())
+                    {
+                        QueryOutcome::Valid => true,
+                        QueryOutcome::Refuted => false,
+                        QueryOutcome::Unknown | QueryOutcome::BudgetExhausted => return None,
+                    };
+                closed.push(cond_id);
+                return Some(is_eq == equal);
+            }
             // Try integer literal / layout size comparison first (e.g. `Type.size_of(T) == 0`).
             if let (Some(lv), Some(rv)) = (
                 try_eval_comptime_u64(exec, elab, file, *l),
