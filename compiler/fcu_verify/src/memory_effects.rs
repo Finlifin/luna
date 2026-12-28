@@ -8782,7 +8782,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         if dep.strength != DepStrength::LayoutStable {
                             state.invalidate_layout_at(dep.node, &dep.field, expr);
                         }
+                        // A pointer extracted from a sum still names the
+                        // sum as its provenance. A store through that pointer
+                        // replaces the pointee, not the enclosing variant.
                         if is_enum
+                            && type_is_enum(self.pt.fcu, ptr_pointee_ty)
                             && dep.strength != DepStrength::LayoutStable
                             && dep.field == FootprintEntry::WHOLE_SLOT
                         {

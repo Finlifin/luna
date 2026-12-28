@@ -944,6 +944,50 @@ fn main() -> i32 {
 }
 
 #[test]
+fn pointer_payload_stores_distinguish_writes_from_owned_replacement() {
+    let dir = fresh_temp_dir("pointer-payload-write");
+    let source = r#"
+pub fn put(p: ?*u8, byte: u8)
+where outcomes write(p)
+{
+    let bp? = p else { return; }
+    bp.* = byte;
+}
+pub fn put_copy(p: ?*u8, byte: u8)
+where outcomes write(p)
+{
+    p match {
+        null => {},
+        q? => { let dst = q; dst.* = byte; },
+    }
+}
+"#;
+    let (errors, notes) = check_case(&dir, "scalar", source);
+    assert_eq!(errors, 0, "{notes}");
+    let (errors, notes) = check_case(&dir, "readonly", &source.replace("write(p)", "read(p)"));
+    assert!(
+        errors > 0 && notes.contains("E7301") && notes.contains("write("),
+        "{notes}"
+    );
+
+    let owned = r#"
+struct Resource { value: u32 }
+impl Drop for Resource { fn drop(*self) {} }
+pub fn replace(p: ?*Resource)
+where outcomes write(p)
+{
+    let target? = p else { return; }
+    target.* = Resource { value: 2u32 }
+}
+"#;
+    let (errors, notes) = check_case(&dir, "owned", owned);
+    assert!(
+        errors > 0 && notes.contains("E7301") && notes.contains("kill("),
+        "{notes}"
+    );
+}
+
+#[test]
 fn issue_0251_optional_and_error_result_overwrite_invalidates_layout() {
     let dir = fresh_temp_dir("issue-0251");
 
