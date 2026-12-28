@@ -252,7 +252,7 @@ where
 }
 
 impl Deserialize<.csv> for CsvTable {
-    fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    fn deserialize(input: Slice<u8>) -> &input !DecideAllocErr(allocator) !DeserializeErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

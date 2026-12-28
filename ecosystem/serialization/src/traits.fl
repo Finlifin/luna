@@ -93,7 +93,7 @@ pub trait Deserialize where format: Symbol {
         null
     }
 
-    fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    fn deserialize(input: Slice<u8>) -> &input !DecideAllocErr(allocator) !DeserializeErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

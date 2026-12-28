@@ -1,9 +1,12 @@
 use builtin.fmt.{ByteWriter, Display}
+use builtin.mem.MaybeUninit;
 use config.{ConfigErr, ConfigLoad}
 use dom.YamlDoc;
 use emitter.{IndentedWriter, emit_yaml_doc_writer, emit_yaml_node, write_yaml_f64, write_yaml_scalar_str, write_yaml_spaces}
 use errors.{alloc_err_to_deserialize_err, deliver_domain_alloc, yaml_err_to_config_err, yaml_err_to_deserialize_err}
 use grammar.YamlByte;
+use meta;
+use meta.reflection.FieldOf;
 use parser.{parse_yaml_alloc, parse_yaml_slice_alloc}
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
@@ -84,6 +87,115 @@ where
     }
 }
 
+comptime struct YamlCodecFieldAttrs {
+    pub rename: ?str = null,
+    pub skip: bool = false,
+    pub skip_if_null: bool = false,
+    pub default_fn: ?str = null,
+}
+
+pure comptime fn yaml_field_at(fields: meta.List<F>, idx: Integer) -> F where F: Type {
+    fields[idx]
+}
+
+pure comptime fn yaml_codec_field_attrs(obj: meta.Object, implicit __src__: meta.SourceSpan) -> YamlCodecFieldAttrs {
+    obj.decode_attrs(YamlCodecFieldAttrs, .domain_prefix = "serialization_")
+}
+
+pure comptime fn yaml_codec_wire_name(f: FieldOf<S>, implicit __src__: meta.SourceSpan) -> str where S: Type {
+    yaml_codec_field_attrs(f.attrs()).rename.unwrap_or(f.name()'tag_name)
+}
+
+pure comptime fn yaml_codec_is_skipped(f: FieldOf<S>, implicit __src__: meta.SourceSpan) -> bool where S: Type {
+    yaml_codec_field_attrs(f.attrs()).skip
+}
+
+pure comptime fn yaml_field_bit_u64(idx: Integer) -> u64 {
+    meta.math.wrapping_shl(1u64, idx.as(u32))
+}
+
+fn decode_yaml_struct_direct(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr T
+where
+    T: Type,
+    requires Type.predicates.is_struct(T),
+    DA: Type,
+    requires DA :- Allocator,
+    quote da: lift *DA,
+{
+    const fields = T.fields(.include_private = true);
+    const field_count = fields.len();
+    inline if field_count > 64 {
+        meta.compilation.err("yaml_kit struct decode supports at most 64 fields")
+    } else {
+        let entry_count? = doc.map_len(node_id) else { return error DeserializeErr.TypeMismatch; }
+        var out = unsafe { MaybeUninit<T>.uninit() };
+        do {
+        let out_ptr = unsafe { out.as_mut_ptr() }
+        var init_mask = 0u64;
+        for idx in 0usize..entry_count {
+            let (key_str, val_id)? = doc.map_entry(node_id, idx) else { return error DeserializeErr.SyntaxError; }
+            var matched = false;
+            inline for i in 0..field_count {
+                const f = yaml_field_at(fields, i);
+                const sym: Symbol = f.name();
+                const bit: u64 = yaml_field_bit_u64(i);
+                inline if not yaml_codec_is_skipped(f) and Type.predicates.has_field(T, sym) {
+                    if not matched {
+                        const wire_key: str = yaml_codec_wire_name(f);
+                        if key_str == wire_key {
+                            const F = meta.structs.FieldType(T, sym);
+                            let fptr = meta.structs.field_ptr(out_ptr, sym);
+                            inline if F :- YamlDecode {
+                                let decoded = F.decode_yaml<DA, da>(doc, val_id)!;
+                                unsafe {
+                                    builtin.mem.write(fptr, decoded);
+                                }
+                                init_mask = builtin.math.bit_or(init_mask, bit);
+                            } else {
+                                meta.compilation.err("YAML struct field type must implement YamlDecode")
+                            }
+                            matched = true;
+                        }
+                    }
+                }
+            }
+        }
+        inline for i in 0..field_count {
+            const f = yaml_field_at(fields, i);
+            const sym: Symbol = f.name();
+            const bit: u64 = yaml_field_bit_u64(i);
+            inline if Type.predicates.has_field(T, sym) {
+                if builtin.math.bit_and(init_mask, bit) == 0u64 {
+                    const F = meta.structs.FieldType(T, sym);
+                    let fptr = meta.structs.field_ptr(out_ptr, sym);
+                    inline if yaml_codec_is_skipped(f) {
+                        inline if F :- Default {
+                            unsafe {
+                                builtin.mem.write(fptr, F.default());
+                            }
+                        } else {
+                            return error DeserializeErr.MissingField;
+                        }
+                    } else {
+                        inline if F :- YamlDecode {
+                            let missing = F.default_when_missing()!;
+                            unsafe {
+                                builtin.mem.write(fptr, missing);
+                            }
+                        } else {
+                            return error DeserializeErr.MissingField;
+                        }
+                    }
+                }
+            }
+        }
+        }
+        unsafe { out.assume_init() }
+    }
+}
+
+-- Direct zero-buffer `YamlDecode` bridge for derived YAML structs (avoids
+-- re-serializing nodes into a temporary byte buffer and escaping local borrows).
 impl YamlDecode for T
 where
     T: Type,
@@ -96,20 +208,10 @@ where
         requires DA :- Allocator,
         quote da: lift *DA,
     {
-        var tmp = Vec<u8, .A = DA, .allocator = da>.new();
-        emit_yaml_node(doc, node_id, tmp.ref, 2usize, 0usize, true, 0usize, 64usize)! {
-            AllocErr.OutOfMemory => return error DeserializeErr.AllocFailed,
-            AllocErr.InvalidLayout => return error DeserializeErr.AllocFailed,
-            SerializeErr.DepthLimitExceeded => return error DeserializeErr.DepthLimitExceeded,
-            _ => return error DeserializeErr.SyntaxError,
-        }
-        inline if std.mem.Id<da> == std.mem.Id<DefaultAllocator.default> {
-            T.as(Deserialize<.yaml>).deserialize(tmp.as_slice())
+        inline if Type.predicates.is_struct(T) {
+            decode_yaml_struct_direct<T, DA, da>(doc, node_id)
         } else {
-            T.as(Deserialize<.yaml>).deserialize<.A = DA, .allocator = da>(tmp.as_slice())! {
-                AllocErr.OutOfMemory => return error DeserializeErr.AllocFailed,
-                AllocErr.InvalidLayout => return error DeserializeErr.AllocFailed,
-            }
+            return error DeserializeErr.TypeMismatch;
         }
     }
 }
@@ -566,13 +668,21 @@ where
     deliver_domain_alloc<allocator>(SerializeErr, to_yaml_string_alloc<.A = A, .alloc = allocator>(value, indent, max_depth))
 }
 
-fn from_yaml_str_alloc(comptime T: Type, input: str, options: YamlOptions) -> ![AllocErr, DeserializeErr] T
+fn from_yaml_str_alloc(comptime T: Type, input: str, options: YamlOptions) -> &input ![AllocErr, DeserializeErr] T
 where
     requires T :- YamlDecode,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    inline if T :- Deserialize<.yaml> {
+        let bytes = unsafe { Slice<u8>.from_raw_parts(input.ptr().addr(), input.byte_length().as(usize)) }
+        inline if std.mem.Id<allocator> == std.mem.Id<DefaultAllocator.default> {
+            return T.as(Deserialize<.yaml>).deserialize(bytes)!;
+        } else {
+            return T.as(Deserialize<.yaml>).deserialize<.A = A, .allocator = allocator>(bytes)!;
+        }
+    }
     let doc = parse_yaml_alloc<.A = A, .allocator = allocator>(input, .options = options).use(yaml_err_to_deserialize_err)!;
     let root? = doc.root_id() else { return error DeserializeErr.UnexpectedEof; }
     T.decode_yaml(doc.ref, root)
@@ -587,7 +697,7 @@ pub fn from_yaml_str(
         resolve_merge_keys: true,
         allow_duplicate_keys: false,
     },
-) -> !DecideAllocErr(allocator) !DeserializeErr T
+) -> &input !DecideAllocErr(allocator) !DeserializeErr T
 where
     requires T :- YamlDecode,
     .A: Type = DefaultAllocator,
@@ -597,13 +707,20 @@ where
     deliver_domain_alloc<allocator>(DeserializeErr, from_yaml_str_alloc<.A = A, .allocator = allocator>(T, input, options))
 }
 
-fn from_yaml_slice_alloc(comptime T: Type, input: Slice<u8>, options: YamlOptions) -> ![AllocErr, DeserializeErr] T
+fn from_yaml_slice_alloc(comptime T: Type, input: Slice<u8>, options: YamlOptions) -> &input ![AllocErr, DeserializeErr] T
 where
     requires T :- YamlDecode,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    inline if T :- Deserialize<.yaml> {
+        inline if std.mem.Id<allocator> == std.mem.Id<DefaultAllocator.default> {
+            return T.as(Deserialize<.yaml>).deserialize(input)!;
+        } else {
+            return T.as(Deserialize<.yaml>).deserialize<.A = A, .allocator = allocator>(input)!;
+        }
+    }
     let doc = parse_yaml_slice_alloc<.A = A, .allocator = allocator>(input, .options = options).use(yaml_err_to_deserialize_err)!;
     let root? = doc.root_id() else { return error DeserializeErr.UnexpectedEof; }
     T.decode_yaml(doc.ref, root)
@@ -618,7 +735,7 @@ pub fn from_yaml_slice(
         resolve_merge_keys: true,
         allow_duplicate_keys: false,
     },
-) -> !DecideAllocErr(allocator) !DeserializeErr T
+) -> &input !DecideAllocErr(allocator) !DeserializeErr T
 where
     requires T :- YamlDecode,
     .A: Type = DefaultAllocator,

@@ -441,7 +441,10 @@ impl ByteWriter for JsonRawSink {
     }
 
     ^inline_always
-    fn write_byte(*self, byte: u8) -> !AllocErr void {
+    fn write_byte(*self, byte: u8) -> !AllocErr void
+    where
+        outcomes modify(self, self.*'reach) and heap_effect(),
+    {
         if self.pending_err.* is err? do {
             self.pending_err.* = null;
             return error err;
@@ -605,7 +608,7 @@ pub fn sink_write_words2(out: *W, w0: u64, w1: u64, total_len: usize) -> !W.Err 
 pub unsafe fn sink_write_escaped_bytes(out: *W, src: *u8, len: usize) -> !W.Err void
 where
     W :- ByteWriter,
-    outcomes modify(out) and read(src) and heap_effect(),
+    outcomes modify(out, out.*'reach) and read(src) and heap_effect(),
 {
     inline if W == JsonRawSink {
         return out.write_byte(0) while not JsonRawSink.try_write_escaped_fast(out, src, len);

@@ -2665,7 +2665,7 @@ struct WrappedCount {
 }
 
 impl Deserialize<.json> for WrappedCount {
-    fn deserialize(input: Slice<u8>) -> !std.mem.DecideAllocErr(allocator) !DeserializeErr Self
+    fn deserialize(input: Slice<u8>) -> &input !std.mem.DecideAllocErr(allocator) !DeserializeErr Self
     where
         .A: Type = std.mem.DefaultAllocator,
         requires A :- Allocator,

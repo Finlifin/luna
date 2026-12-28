@@ -2922,7 +2922,7 @@ pub derive fn from_json for Deserialize<.json> {
         }
     }
 
-    fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    fn deserialize(input: Slice<u8>) -> &input !DecideAllocErr(allocator) !DeserializeErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -2980,7 +2980,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
         }
     }
 
-    fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    fn deserialize(input: Slice<u8>) -> &input !DecideAllocErr(allocator) !DeserializeErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

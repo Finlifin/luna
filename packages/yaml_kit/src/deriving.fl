@@ -219,7 +219,7 @@ pub derive fn deserialize_yaml(
     .max_alias_expansions: usize = 1024usize,
     .resolve_merge_keys: bool = true,
 ) for Deserialize<.yaml> {
-    fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    fn deserialize(input: Slice<u8>) -> &input !DecideAllocErr(allocator) !DeserializeErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
