@@ -1,0 +1,41 @@
+use std.prelude.*;
+
+struct Pair {
+    first: u16,
+    enabled: bool,
+    other: u32,
+}
+
+struct Envelope {
+    id: u8,
+    pair: Pair,
+}
+
+fn choose(p: *Pair) -> u32 {
+    p match {
+        { enabled: true, other, ... } => other.*,
+        { enabled: false, first, ... } => first.*.as(u32),
+    }
+}
+
+fn through_let(p: *Pair) -> u32 {
+    let { enabled: true, other, ... } = p else { return 0u32; }
+    other.*
+}
+
+fn address(p: *Envelope) -> &p.pair.other *u32 {
+    p match {
+        { pair: { other, ... }, ... } => other
+    }
+}
+
+test record_fields_borrow_in_place_and_compare_by_value {
+    var a = Envelope { id: 1u8, pair: Pair { first: 7u16, enabled: true, other: 23u32 } }
+    var b = Pair { first: 11u16, enabled: false, other: 29u32 }
+    std.panic.assert_eq(choose(a.pair.ref), 23u32);
+    std.panic.assert_eq(choose(b.ref), 11u32);
+    std.panic.assert_eq(through_let(a.pair.ref), 23u32);
+    std.panic.assert_eq(through_let(b.ref), 0u32);
+    address(a.ref).* = 41u32;
+    std.panic.assert_eq(choose(a.pair.ref), 41u32);
+}

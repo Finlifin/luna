@@ -1741,7 +1741,15 @@ impl:aggregates FlowLowerer {
         let owner = self.pattern_row(kind)!;
         let elem = layout_member_term(self.fc.*, self.info.*, owner, field);
         if owner != kind {
-            return error LoweringErr.InvalidLowering while self.packed_record(owner);
+            if nominal_decl_for_term(self.fc.*, self.info.*, owner) is decl? do {
+                return error LoweringErr.InvalidLowering while decl.kind
+                    matches .packed_bit
+                    or .packed_byte;
+                if decl.kind == .transparent {
+                    return error LoweringErr.InvalidLowering while field != 0usize;
+                    return self.emit_pattern_address(rid, base, elem, 0u64, span, origin);
+                }
+            }
             let record = self.layouts.*.layout_of(owner)! {
                 _ => return error LoweringErr.InvalidLowering,
             }

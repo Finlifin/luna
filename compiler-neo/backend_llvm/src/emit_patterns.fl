@@ -193,6 +193,13 @@ impl:patterns Writer {
             } else {
                 base = self.variant_payload(v, owner, target, kind)!;
             }
+        } else if
+            (op == RawPatOp.record or op == RawPatOp.anon_record)
+                and m.pool.*.tag_of(t) == RawTermTag.pointer
+        {
+            return error LlvmBackendErr.VerificationFailed while kind_of(v) != .pointer;
+            borrowed = true;
+            kind = TermId.from_raw(m.pool.*.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!;
         }
 
         if op == RawPatOp.record or op == RawPatOp.variant_op {

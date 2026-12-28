@@ -438,15 +438,18 @@ impl:control Lower {
                 let source = ExprId.new(part.owner).ok_or(invalid)!;
                 return self.specialize(self.body.*.ty_of(source).ok_or(invalid)!);
             },
-            .tuple or .record or .anon_record => {
-                return projection.field_type(fc, t, part.field).ok_or(invalid);
-            },
-            .variant_op => {
+            .tuple => return projection.field_type(fc, t, part.field).ok_or(invalid),
+            .record or .anon_record or .variant_op => {
                 let owner = self.pattern_subject(t)!;
                 let borrowed = owner != t.core;
                 let subject = if borrowed { TypeRef.with_env(owner, t.env) } else { t }
-                let payload = projection.field_type(fc, subject, part.tag).ok_or(invalid)!;
-                let member = if pool.tag_of(payload.core) == RawTermTag.record {
+                let variant = part.op == RawPatOp.variant_op;
+                let payload = if variant {
+                    projection.field_type(fc, subject, part.tag).ok_or(invalid)!
+                } else {
+                    subject
+                }
+                let member = if not variant or pool.tag_of(payload.core) == RawTermTag.record {
                     projection.field_type(fc, payload, part.field).ok_or(invalid)!
                 } else {
                     return error invalid while part.field != 0u32;

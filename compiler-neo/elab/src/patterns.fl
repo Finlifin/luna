@@ -2579,7 +2579,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         ),
     {
         let raw_subject = subject;
-        let peeled = self.value_operand(subject).ok_or(ElabErr.InvalidType)!;
+        let borrowed = self.pointee(raw_subject);
+        let peeled = self.value_operand(borrowed.unwrap_or(subject)).ok_or(ElabErr.InvalidType)!;
         let subject = self.proven_concrete_type(peeled).unwrap_or(peeled);
         let decl = self.nominal(subject.core);
         if named {
@@ -2622,8 +2623,15 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             return error ElabErr.InvalidPattern while field.index >= keys.len()
                 or parts.get(field.index).unwrap().is_some();
             let value = if tag == .property { self.child(item, 0usize)! } else { child }
-            self.partial_move(subject, field.t, value)!;
-            parts.set(field.index, self.pattern(value, field.t, domains)!);
+            let target = if borrowed.is_some() {
+                return error self.packed_address() while self.packed_field(subject);
+                self.pointer_to(field.t)
+            } else {
+                self.partial_move(subject, field.t, value)!;
+                field.t
+            }
+            let part = self.pattern(value, target, domains, .projected_address = borrowed.is_some())!;
+            parts.set(field.index, part);
         }
 
         var fields = Vec<PatId>.new();
@@ -5747,6 +5755,19 @@ test encoded_variant_lookup_sees_the_nominal_under_reachability {
         "fn run(x:*i32) -> &x *i32 { borrow(x) match { .some(p) => p, .none => x, } }";
     let body = expr_tests.program(text, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
+}
+
+test record_patterns_project_borrowed_fields_one_layer_at_a_time {
+    var code = 0u16;
+    let record =
+        "struct Pair { yes: bool, other: u32, } "
+        "fn run(p:*Pair) -> u32 { p match { { yes: true, other } => other.*, { yes: false, ... } => 0, } }";
+    let body = expr_tests.program(record, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.read_ptr));
+    let nested =
+        "struct Pair { yes: *bool, } "
+        "fn run(p:*Pair) -> bool { p matches { yes: true } }";
+    std.panic.assert(expr_tests.program(nested, code.ref) matches error ElabErr.InvalidPattern);
 }
 
 test borrowed_fields_compare_literals_without_changing_binding_types {
