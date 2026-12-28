@@ -16,6 +16,7 @@
       signed 7-bit scaled imm alignment and non-overlapping destination registers;
     - Automatic branch relaxation (`CodeBuffer.finish()`) and 32-bit `IpraSummary`.
 -}
+use abi.CallingConv;
 use encode.{CodeBuffer, ResolvedCode}
 use encode_branch.encode_b_word;
 use encode_mem.PairAddrMode;
@@ -105,6 +106,7 @@ pub struct EmitMachConfig {
     pub key: CguAtomKey,
     pub hydrate_group: HydrateGroupId,
     pub target: RegTargetConfig = RegTargetConfig.aarch64_flurry_fast(),
+    pub call_conv: CallingConv = CallingConv.flurry_fast,
     pub features: IsaFeatureMask = IsaFeatureMask.baseline_aarch64(),
     pub interface_hash: Digest128 = Digest128.ZERO,
     pub is_address_taken: bool = false,
@@ -862,6 +864,7 @@ fn try_emit_phys_move(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
     src: PhysLoc,
     dst: PhysLoc,
+    reg_class: RegClass,
     ext: *ExtState,
 ) -> ![AllocErr, Aarch64CodegenErr] void
 where
@@ -938,8 +941,13 @@ where
         src.as_stack_slot().is_some() and dst.as_stack_slot().is_some() => {
             let soff = slot_offset_of(func, src.as_stack_slot().unwrap().as(usize))!;
             let doff = slot_offset_of(func, dst.as_stack_slot().unwrap().as(usize))!;
-            map_enc(code.try_ldr_any_off(8u32, Gpr64.x16, Gpr64.fp.as_sp(), soff))!;
-            map_enc(code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), doff))!;
+            if reg_class == .vec128 {
+                map_enc(code.try_ldr_q_any_off(Vec128.v30, Gpr64.fp.as_sp(), soff))!;
+                map_enc(code.try_str_q_any_off(Vec128.v30, Gpr64.fp.as_sp(), doff))!;
+            } else {
+                map_enc(code.try_ldr_any_off(8u32, Gpr64.x16, Gpr64.fp.as_sp(), soff))!;
+                map_enc(code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), doff))!;
+            }
         },
         else => {},
     }
@@ -1030,7 +1038,7 @@ where
             }
         }
         let m = moves[mi].*;
-        try_emit_phys_move(func, code, m.src, m.dst, ext)!;
+        try_emit_phys_move(func, code, m.src, m.dst, m.reg_class, ext)!;
         mi += 1usize;
     }
 }
@@ -1141,7 +1149,8 @@ fn collect_saved_vecs_m(mask: u32) -> Tuple<Array<Vec128, 8usize>, usize> {
     (regs, cnt)
 }
 
--- Save/restore callee-saved GPRs & 8B `d8..d15` at `[x29 + 16 ..]` (matching `compute_frame_layout` positive offsets!).
+-- Save/restore callee-saved GPRs & full 16B `Q` SIMD regs `v8..v15` at `[x29 + 16 ..]`
+-- (16B-aligned so `STP/LDP Q` and `STR/LDR Q` preserve all 128 bits without `D`-reg truncation).
 fn try_emit_mach_callee_saves(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
     gp_list: Slice<Gpr64>,
@@ -1174,24 +1183,35 @@ where
         }
         off += 8i32;
     }
+    if vec_list.len() > 0usize and (off % 16i32) != 0i32 {
+        off += 8i32;
+    }
     var vi = 0usize;
     while vi + 1usize < vec_list.len() {
         let v0 = vec_list[vi].*;
         let v1 = vec_list[vi + 1usize].*;
-        if is_restore {
-            map_enc(code.try_ldp_d(v0, v1, Gpr64.fp.as_sp(), off))!;
+        if off <= 1008i32 {
+            if is_restore {
+                map_enc(code.try_ldp_q(v0, v1, Gpr64.fp.as_sp(), off))!;
+            } else {
+                map_enc(code.try_stp_q(v0, v1, Gpr64.fp.as_sp(), off))!;
+            }
+        } else if is_restore {
+            map_enc(code.try_addr_plus_off(Gpr64.x16, Gpr64.fp.as_sp(), off))!;
+            map_enc(code.try_ldp_q(v0, v1, Gpr64.x16.as_sp(), 0i32))!;
         } else {
-            map_enc(code.try_stp_d(v0, v1, Gpr64.fp.as_sp(), off))!;
+            map_enc(code.try_addr_plus_off(Gpr64.x16, Gpr64.fp.as_sp(), off))!;
+            map_enc(code.try_stp_q(v0, v1, Gpr64.x16.as_sp(), 0i32))!;
         }
-        off += 16i32;
+        off += 32i32;
         vi += 2usize;
     }
     if vi < vec_list.len() {
         let v0 = vec_list[vi].*;
         if is_restore {
-            map_enc(code.try_ldr_d_uoff(v0, Gpr64.fp.as_sp(), off.as(u32)))!;
+            map_enc(code.try_ldr_q_any_off(v0, Gpr64.fp.as_sp(), off))!;
         } else {
-            map_enc(code.try_str_d_uoff(v0, Gpr64.fp.as_sp(), off.as(u32)))!;
+            map_enc(code.try_str_q_any_off(v0, Gpr64.fp.as_sp(), off))!;
         }
     }
 }
@@ -1501,6 +1521,7 @@ fn try_emit_mach_inst(
     epilogue_label: LabelId,
     cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
     features: IsaFeatureMask,
+    is_darwin: bool,
     total_frame_bytes: u32,
     saved_gprs: Slice<Gpr64>,
     saved_vecs: Slice<Vec128>,
@@ -2599,8 +2620,7 @@ where
             map_enc(code.try_ldr_q_uoff(Vec128.v30, p.as_sp(), 0u32))!;
             code.try_neon_dup_gp(VecElemSize.b8, Vec128.v31, n.as_zr())!;
             code.try_neon_cmeq(VecElemSize.b8, Vec128.v30, Vec128.v30, Vec128.v31)!;
-            map_enc(code.try_neon_umaxv(VecElemSize.b8, Vec128.v30, Vec128.v30))!;
-            map_enc(code.try_neon_umov(VecElemSize.b8, d.as_zr(), Vec128.v30, 0u8))!;
+            map_enc(code.try_neon_msb_mask(VecElemSize.b8, d, Vec128.v30))!;
             ext.mark_zext31(d);
         },
         .neon_bin => {
@@ -2781,7 +2801,30 @@ where
                     or .aarch64_svc4
                     or .aarch64_svc5
                     or .aarch64_svc6 => {
-                        code.try_svc(0u16)!;
+                        let (svc_imm, nr_op_idx): Tuple<u16, ?usize> = if
+                            ops.len() >= 3usize and ops[2usize].*.role == .imm32
+                        {
+                            (
+                                ops[2usize].*.payload.as(u16),
+                                if ops.len() >= 4usize { 3usize } else { null },
+                            )
+                        } else {
+                            (
+                                if is_darwin { 0x80u16 } else { 0u16 },
+                                if ops.len() >= 3usize { 2usize } else { null },
+                            )
+                        }
+                        if svc_imm == 0x80u16 {
+                            if nr_op_idx is ni? do {
+                                if ops[ni].*.is_use() {
+                                    let nr_r = resolve_op_gpr(func, ops[ni].*)!;
+                                    if nr_r != Gpr64.x16 {
+                                        code.try_mov_reg(RegWidth.w64, Gpr64.x16.as_zr(), nr_r.as_zr())!;
+                                    }
+                                }
+                            }
+                        }
+                        code.try_svc(svc_imm)!;
                         ext.clear();
                     },
                     .aarch64_yield_hint => code.try_yield()!,
@@ -3056,6 +3099,7 @@ fn try_emit_block_body(
     epilogue_label: LabelId,
     cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
     features: IsaFeatureMask,
+    is_darwin: bool,
     total_frame_bytes: u32,
     saved_gprs: Slice<Gpr64>,
     saved_vecs: Slice<Vec128>,
@@ -3148,6 +3192,7 @@ where
             epilogue_label,
             cross_fixups,
             features,
+            is_darwin,
             total_frame_bytes,
             saved_gprs,
             saved_vecs,
@@ -3190,7 +3235,7 @@ where
             and read(fa)
             and system(),
 {
-    let layout = compute_frame_layout(func, config.target, .arch = FrameArch.aarch64_aapcs64) match {
+    var layout = compute_frame_layout(func, config.target, .arch = FrameArch.aarch64_aapcs64) match {
         l! => l,
         error MachErr.FrameBoundExceeded { actual, limit } =>
             return error Aarch64CodegenErr.FrameBoundExceeded { actual: actual, limit: limit },
@@ -3205,6 +3250,58 @@ where
     let saved_vec_mask = builtin.math.bit_and(ipra.vec_clobber_mask, config.target.vec_callee_saved_mask);
     let (gp_arr, gp_cnt) = collect_saved_gprs_m(saved_gp_mask);
     let (vec_arr, vec_cnt) = collect_saved_vecs_m(saved_vec_mask);
+
+    -- Callee-saved SIMD registers `v8..v15` are saved at full 16B `Q` width (16B-aligned),
+    -- whereas `luna_mach_ir.FrameLayoutPolicy.aarch64_aapcs64()` reserves 8B per vec.
+    -- Expand the callee-save region and shift any overlapping spill/local slots while
+    -- preserving every slot's alignment and enforcing `certified_max_bytes`.
+    if vec_cnt > 0usize {
+        let gp_base = if layout.realign_bytes != 0u32 { 24u32 } else { 16u32 }
+        let vec_base = tpde_align_up_u32(gp_base + gp_cnt.as(u32) * 8u32, 16u32);
+        let actual_save_end = vec_base + vec_cnt.as(u32) * 16u32;
+        let actual_save_bytes = actual_save_end - gp_base;
+        var has_active = false;
+        var min_slot_off = u32.MAX;
+        var max_slot_end = 0u32;
+        for si in 0usize..func.spill_slots.len() {
+            let desc = func.spill_slots.get(si).unwrap();
+            continue while desc.rbp_offset <= 0i32;
+            has_active = true;
+            let off_u = desc.rbp_offset.as(u32);
+            let sz_u = if desc.size_bytes == 0u32 { 8u32 } else { desc.size_bytes }
+            if off_u < min_slot_off {
+                min_slot_off = off_u;
+            }
+            if off_u + sz_u > max_slot_end {
+                max_slot_end = off_u + sz_u;
+            }
+        }
+        if has_active and min_slot_off < actual_save_end {
+            let shift_align = layout.frame_alignment.max(16u32);
+            let shift = tpde_align_up_u32(actual_save_end - min_slot_off, shift_align);
+            for si in 0usize..func.spill_slots.len() {
+                var desc = func.spill_slots.get(si).unwrap();
+                continue while desc.rbp_offset <= 0i32;
+                desc.rbp_offset += shift.as(i32);
+                func.spill_slots.set(si, desc);
+            }
+            max_slot_end += shift;
+        }
+        let new_fixed = tpde_align_up_u32(actual_save_end.max(max_slot_end), 16u32);
+        let new_total = new_fixed + layout.realign_bytes;
+        if func.budget.*.certified_max_bytes is limit? do {
+            if new_total > limit {
+                return error Aarch64CodegenErr.FrameBoundExceeded { actual: new_total, limit: limit };
+            }
+        }
+        layout.callee_save_bytes = layout.callee_save_bytes.max(actual_save_bytes);
+        layout.aligned_below_rbp = new_fixed - 16u32;
+        layout.sub_imm_bytes = new_total;
+        layout.total_frame_bytes = new_total;
+        ipra.actual_frame_bytes = new_total;
+    }
+
+    let is_darwin = config.call_conv.is_darwin();
 
     let edit_idx = try_index_edits<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func)!;
     var code =
@@ -3364,6 +3461,7 @@ where
             epilogue_label,
             cross_fixups.ref,
             config.features,
+            is_darwin,
             total,
             gp_slice,
             vec_slice,
@@ -3423,6 +3521,7 @@ where
                     epilogue_label,
                     cross_fixups.ref,
                     config.features,
+                    is_darwin,
                     total,
                     gp_slice,
                     vec_slice,
@@ -3455,6 +3554,7 @@ where
                     epilogue_label,
                     cross_fixups.ref,
                     config.features,
+                    is_darwin,
                     total,
                     gp_slice,
                     vec_slice,

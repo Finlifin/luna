@@ -36,6 +36,7 @@ use luna_flow_ir.{
     FLOW_RET_ABI_SRET,
     FlowAtomicOp,
     FlowAtomicOrdering,
+    FlowCallAbi,
     FlowCmpKind,
     FlowCpuHint,
     FlowFloatBinOp,
@@ -45,6 +46,7 @@ use luna_flow_ir.{
     FlowNodeHotRow,
     FlowNodeId,
     FlowOpKind,
+    FlowPacket,
     FlowRegionId,
     FlowScalarConvKind,
     FlowValId,
@@ -364,6 +366,46 @@ impl Aarch64MachOp {
 
 pub fn aarch64_opcode_mnemonic(op: u16) -> str {
     if Aarch64MachOp.from_code(op) is m? do { m.mnemonic() } else { "unknown" }
+}
+
+pure fn svc_arg_count(op: IntrinsicOperation) -> ?usize {
+    op match {
+        .aarch64_svc0 => 0usize,
+        .aarch64_svc1 => 1usize,
+        .aarch64_svc2 => 2usize,
+        .aarch64_svc3 => 3usize,
+        .aarch64_svc4 => 4usize,
+        .aarch64_svc5 => 5usize,
+        .aarch64_svc6 => 6usize,
+        _ => null,
+    }
+}
+
+pure fn tail_call_abi_matches(fn_cc: CallingConv, call_abi: FlowCallAbi) -> bool {
+    let supported_fn = fn_cc matches .flurry_fast or .aapcs64 or .darwin_aapcs64;
+    return false while not supported_fn;
+    call_abi match {
+        .inherited => true,
+        .flurry_fast => fn_cc == .flurry_fast,
+        .platform => fn_cc == .aapcs64 or fn_cc == .darwin_aapcs64,
+        .cold_cc => false,
+    }
+}
+
+fn packet_mem_chain(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    pkt: FlowPacket,
+) -> u16
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    if pkt.state_in.len_usize() > 0usize {
+        graph.packet_state_in(pkt, 0usize).map(|c| c.raw_u32().as(u16)).unwrap_or(0u16)
+    } else {
+        0u16
+    }
 }
 
 pub struct IselConfig {
@@ -736,6 +778,7 @@ where
     region_extras: Vec<RegionExtraVReg, .A = A, .allocator = alloc>,
     builders: Vec<BlockBuild<A, alloc>, .A = A, .allocator = alloc>,
     cur_block: usize,
+    handle_scope_depth: u32,
 }
 
 impl IselState<A, alloc>
@@ -1080,8 +1123,9 @@ where
         op: Aarch64MachOp,
         ops: Slice<MachOperand>,
         .flags: MachInstFlags = MachInstFlags.empty(),
+        .mem_chain: u16 = 0u16,
     ) -> ![AllocErr, Aarch64CodegenErr] MachInstId {
-        let iid = map_mach_err(self.func.try_push_inst(op.code(), ops, .flags = flags))!;
+        let iid = map_mach_err(self.func.try_push_inst(op.code(), ops, .flags = flags, .mem_chain = mem_chain))!;
         self.builders[self.cur_block.*].insts.try_push(iid)!;
         iid
     }
@@ -2235,17 +2279,25 @@ where
                 or .apply_dyn =>
                     self.try_lower_call_indirect(graph, nid, hot, out_slot, .is_cold = is_cold)!,
                 .seq_node or .handle_scope => {
+                    let is_handle = hot.op == .handle_scope;
                     if graph.decode_packet(nid) is pkt? do {
                         if graph.packet_aux(pkt, 0usize) is child_raw? do {
                             if FlowRegionId.new(child_raw) is child_rid? do {
-                                let _ =
+                                if is_handle {
+                                    self.handle_scope_depth.* += 1u32;
+                                }
+                                let child_res =
                                     self
                                         .try_lower_region(
                                             graph,
                                             child_rid,
                                             loop_depth,
                                             .is_cold = is_cold,
-                                        )!;
+                                        );
+                                if is_handle {
+                                    self.handle_scope_depth.* -= 1u32;
+                                }
+                                let _ = child_res!;
                             }
                         }
                     }
@@ -2259,6 +2311,7 @@ where
                 .early_exit => self.try_lower_early_exit(graph, nid)!,
                 .err_elim => self.try_lower_err_elim(graph, nid, out_slot, loop_depth, .is_cold = is_cold)!,
                 .osdc_drop_node => {
+                    -- Proposal 0004: 32B OSDCU DropNode stack slot (pinned side-effectful anchor, never remat).
                     let sid =
                         map_mach_err(
                             self
@@ -2267,14 +2320,14 @@ where
                                     SpillSlotDesc {
                                         size_bytes: 32u32,
                                         align_bytes: 8u32,
-                                        kind: SpillSlotKind.local_var,
+                                        kind: SpillSlotKind.osdc_drop_node,
                                     },
                                 ),
                         )!;
                     self.val_slot.set(out_slot, sid);
                     let v = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
                     var fl = MachInstFlags.empty();
-                    fl.is_remat = true;
+                    fl.has_side_effect = true;
                     let _ =
                         self
                             .try_emit_inst(
@@ -3259,6 +3312,7 @@ where
         src_v: VReg,
         src_disp: i32,
         byte_len: u32,
+        .mem_chain: u16 = 0u16,
     ) -> ![AllocErr, Aarch64CodegenErr] void {
         var off = 0u32;
         var lfl = MachInstFlags.empty();
@@ -3284,6 +3338,7 @@ where
                             MachOperand.imm_i32(src_disp + off.as(i32)),
                         ].as_slice(),
                         .flags = lfl,
+                        .mem_chain = mem_chain,
                     )!;
             let _ =
                 self
@@ -3295,6 +3350,7 @@ where
                             MachOperand.imm_i32(dst_disp + off.as(i32)),
                         ].as_slice(),
                         .flags = sfl,
+                        .mem_chain = mem_chain,
                     )!;
             off += chunk;
         }
@@ -3415,6 +3471,7 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let mem_chain = packet_mem_chain(graph, pkt);
         let ptr_fv = graph.packet_val_in(pkt, 0usize).unwrap();
         let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
         let width_b = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
@@ -3464,7 +3521,7 @@ where
                             MachOperand.slot_ref(sid, RegClass.gpr64),
                         ].as_slice(),
                     )!;
-            self.try_emit_multiword_copy_mach(dst, 0i32, pv, disp, width_b)!;
+            self.try_emit_multiword_copy_mach(dst, 0i32, pv, disp, width_b, .mem_chain = mem_chain)!;
             self.val_vreg.set(out_slot, dst);
             return;
         }
@@ -3488,6 +3545,7 @@ where
                                 MachOperand.imm_i32(eff_w.as(i32)),
                             ].as_slice(),
                             .flags = fl,
+                            .mem_chain = mem_chain,
                         )!;
                 self.val_vreg.set(out_slot, dst);
                 return;
@@ -3508,6 +3566,7 @@ where
                                 MachOperand.imm_i32(scaled.as(i32)),
                             ].as_slice(),
                             .flags = fl,
+                            .mem_chain = mem_chain,
                         )!;
                 self.val_vreg.set(out_slot, dst);
                 return;
@@ -3528,7 +3587,7 @@ where
             MachOperand.use_reg(base_v, RegClass.gpr64),
             MachOperand.imm_i32(eff_disp),
         ];
-        let _ = self.try_emit_inst(mop, ops.as_slice(), .flags = fl)!;
+        let _ = self.try_emit_inst(mop, ops.as_slice(), .flags = fl, .mem_chain = mem_chain)!;
         self.val_vreg.set(out_slot, dst);
     }
 
@@ -3543,6 +3602,7 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let mem_chain = packet_mem_chain(graph, pkt);
         let ptr_fv = graph.packet_val_in(pkt, 0usize).unwrap();
         let vv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 1usize).unwrap())!;
         let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
@@ -3550,7 +3610,7 @@ where
         return while width_b == 0u32;
         if width_b > 8u32 {
             let pv = self.try_get_or_materialize_vreg(graph, ptr_fv)!;
-            self.try_emit_multiword_copy_mach(pv, disp, vv, 0i32, width_b)!;
+            self.try_emit_multiword_copy_mach(pv, disp, vv, 0i32, width_b, .mem_chain = mem_chain)!;
             return;
         }
         var fl = MachInstFlags.empty();
@@ -3572,6 +3632,7 @@ where
                                 MachOperand.imm_i32(eff_w.as(i32)),
                             ].as_slice(),
                             .flags = fl,
+                            .mem_chain = mem_chain,
                         )!;
                 return;
             }
@@ -3591,6 +3652,7 @@ where
                                 MachOperand.imm_i32(scaled.as(i32)),
                             ].as_slice(),
                             .flags = fl,
+                            .mem_chain = mem_chain,
                         )!;
                 return;
             }
@@ -3615,7 +3677,7 @@ where
             MachOperand.use_reg(base_v, RegClass.gpr64),
             MachOperand.imm_i32(eff_disp),
         ];
-        let _ = self.try_emit_inst(mop, ops.as_slice(), .flags = fl)!;
+        let _ = self.try_emit_inst(mop, ops.as_slice(), .flags = fl, .mem_chain = mem_chain)!;
     }
 
     fn try_lower_ptr_arith(
@@ -3732,6 +3794,7 @@ where
                                 MachOperand.imm_i32(disp),
                             ].as_slice(),
                             .flags = fl,
+                            .mem_chain = packet_mem_chain(graph, pkt),
                         )!;
             }
         } else {
@@ -4034,6 +4097,7 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let mem_chain = packet_mem_chain(graph, pkt);
         let mode =
             SimdMemMode.decode(graph.packet_aux(pkt, 0usize).unwrap_or(0u32)).unwrap_or(SimdMemMode.loadu);
         let disp = graph.packet_aux(pkt, 2usize).unwrap_or(0u32)'bitvec.as(i32);
@@ -4047,7 +4111,7 @@ where
                 MachOperand.use_reg(pv, RegClass.gpr64),
                 MachOperand.imm_i32(disp),
             ];
-            let _ = self.try_emit_inst(Aarch64MachOp.str_q, ops.as_slice(), .flags = fl)!;
+            let _ = self.try_emit_inst(Aarch64MachOp.str_q, ops.as_slice(), .flags = fl, .mem_chain = mem_chain)!;
         } else {
             fl.has_mem_read = true;
             let dst = map_mach_err(self.func.try_new_vreg(RegClass.vec128))!;
@@ -4056,7 +4120,7 @@ where
                 MachOperand.use_reg(pv, RegClass.gpr64),
                 MachOperand.imm_i32(disp),
             ];
-            let _ = self.try_emit_inst(Aarch64MachOp.ldr_q, ops.as_slice(), .flags = fl)!;
+            let _ = self.try_emit_inst(Aarch64MachOp.ldr_q, ops.as_slice(), .flags = fl, .mem_chain = mem_chain)!;
             self.val_vreg.set(out_slot, dst);
             self.val_is_vec.set(out_slot, true);
         }
@@ -4074,6 +4138,7 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let mem_chain = packet_mem_chain(graph, pkt);
         let pv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 0usize).unwrap())!;
         let nv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 1usize).unwrap())!;
         let dst = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
@@ -4084,7 +4149,7 @@ where
             MachOperand.use_reg(pv, RegClass.gpr64),
             MachOperand.use_reg(nv, RegClass.gpr64),
         ];
-        let _ = self.try_emit_inst(Aarch64MachOp.byte_scan, ops.as_slice(), .flags = fl)!;
+        let _ = self.try_emit_inst(Aarch64MachOp.byte_scan, ops.as_slice(), .flags = fl, .mem_chain = mem_chain)!;
         self.val_vreg.set(out_slot, dst);
     }
 
@@ -4696,34 +4761,30 @@ where
         if op == .intrinsic_call and aux0 == FLOW_INTRINSIC_AARCH64_MAGIC {
             let op_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
             let iop = IntrinsicOperation.from_code(op_raw);
-            let is_svc = if iop is o? do {
-                o
-                    matches .aarch64_svc0
-                    or .aarch64_svc1
-                    or .aarch64_svc2
-                    or .aarch64_svc3
-                    or .aarch64_svc4
-                    or .aarch64_svc5
-                    or .aarch64_svc6
-            } else {
-                false
-            }
-            if is_svc {
+            let svc_args: ?usize = if iop is o? do { svc_arg_count(o) } else { null }
+            if svc_args is expected_args? do {
+                if pkt.val_in.len_usize() < 1usize + expected_args {
+                    return error Aarch64CodegenErr.MalformedFlowGraph;
+                }
+                let nr_id? = graph.packet_val_in(pkt, 0usize) else {
+                    return error Aarch64CodegenErr.MalformedFlowGraph;
+                }
                 let ret0_fixed = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
                 var ops = Vec<MachOperand, .A = A, .allocator = alloc>.new();
                 ops.try_push(MachOperand.fixed_def_reg(ret0_fixed, RegClass.gpr64, PReg.gp(0u8).unwrap()))!;
                 ops.try_push(MachOperand.imm_i32(op_raw.as(i32)))!;
-                if graph.packet_val_in(pkt, 0usize) is nr_id? do {
-                    let nr_v = self.try_get_or_materialize_vreg(graph, nr_id)!;
+                ops.try_push(MachOperand.imm_i32(self.abi.syscall_imm().as(i32)))!;
+                let nr_v = self.try_get_or_materialize_vreg(graph, nr_id)!;
+                if self.abi.is_darwin() {
+                    -- Darwin ARM64 passes syscall number in `x16` (`svc #0x80`); pass as an
+                    -- ordinary GPR use and move into scratch `x16` right before `svc #0x80`.
+                    ops.try_push(MachOperand.use_reg(nr_v, RegClass.gpr64))!;
+                } else {
+                    -- Linux AArch64 passes syscall number in `x8` (`svc #0`).
                     let nr_c = self.try_copy_gpr(nr_v)!;
                     ops.try_push(MachOperand.fixed_use_reg(nr_c, RegClass.gpr64, PReg.gp(8u8).unwrap()))!;
                 }
-                let n_args = if pkt.val_in.len_usize() > 1usize {
-                    (pkt.val_in.len_usize() - 1usize).min(6usize)
-                } else {
-                    0usize
-                }
-                for ai in 0usize..n_args {
+                for ai in 0usize..expected_args {
                     if graph.packet_val_in(pkt, 1usize + ai) is av_id? do {
                         let av = self.try_get_or_materialize_vreg(graph, av_id)!;
                         let ac = self.try_copy_gpr(av)!;
@@ -4739,6 +4800,9 @@ where
                 var fl = MachInstFlags.empty();
                 fl.is_call = true;
                 fl.has_side_effect = true;
+                fl.defs_flags = true;
+                fl.has_mem_read = true;
+                fl.has_mem_write = true;
                 let _ = self.try_emit_inst(Aarch64MachOp.aarch64_intr, ops.as_slice(), .flags = fl)!;
                 let dst = self.try_copy_gpr(ret0_fixed)!;
                 self.val_vreg.set(out_slot, dst);
@@ -4811,6 +4875,8 @@ where
         if
             op == .apply_direct
                 and hot.flags.is_tail_call()
+                and self.handle_scope_depth.* == 0u32
+                and tail_call_abi_matches(self.abi.cc.*, hot.flags.call_abi())
                 and assigner.final_stack_bytes() == 0u32
                 and not has_fp_arg
                 and not scalar_ret_kind.is_fp_or_simd()
@@ -5220,6 +5286,8 @@ where
         if
             hot.op == .apply_indirect
                 and hot.flags.is_tail_call()
+                and self.handle_scope_depth.* == 0u32
+                and tail_call_abi_matches(self.abi.cc.*, hot.flags.call_abi())
                 and assigner.final_stack_bytes() == 0u32
                 and not has_fp_arg
                 and not scalar_ret_kind.is_fp_or_simd()
@@ -6283,6 +6351,7 @@ where
         region_extras: Vec<RegionExtraVReg, .A = A, .allocator = alloc>.new(),
         builders: Vec<BlockBuild<A, alloc>, .A = A, .allocator = alloc>.new(),
         cur_block: 0usize,
+        handle_scope_depth: 0u32,
     }
 
     st.try_count_region_uses(graph, root_rid, 0usize)!;

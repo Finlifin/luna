@@ -11,6 +11,8 @@ pub use abi.{
     Aarch64AssignedLoc,
     Aarch64CallAssigner,
     Aarch64ParamAbi,
+    Aarch64RetLoc,
+    Aarch64StaticArgLoc,
     Aarch64ValAbiKind,
     AbiRegSpec,
     CallingConv,

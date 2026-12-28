@@ -38,6 +38,19 @@ use tpde_ctx.{TpdeCtx, map_enc, map_enc_only, preg_to_gpr}
 -- Sentinel `aux[0]` tag identifying inline AArch64 hardware intrinsics (`aux[1]` = `IntrinsicOperation.code()`).
 use luna_flow_ir.FLOW_INTRINSIC_AARCH64_MAGIC;
 
+pure fn svc_arg_count(op: IntrinsicOperation) -> ?usize {
+    op match {
+        .aarch64_svc0 => 0usize,
+        .aarch64_svc1 => 1usize,
+        .aarch64_svc2 => 2usize,
+        .aarch64_svc3 => 3usize,
+        .aarch64_svc4 => 4usize,
+        .aarch64_svc5 => 5usize,
+        .aarch64_svc6 => 6usize,
+        _ => null,
+    }
+}
+
 impl:control TpdeCtx<A, alloc>
 where
     A: Type,
@@ -117,26 +130,29 @@ where
             or .aarch64_svc4
             or .aarch64_svc5
             or .aarch64_svc6 => {
-                -- Linux AArch64 syscall ABI: `x8` = syscall nr, `x0..x5` = args, `svc #0`, result in `x0`.
-                self.try_spill_caller_saved()!;
+                -- Linux AArch64 syscall ABI: `x8` = nr, `x0..x5` = args, `svc #0`, result in `x0`.
+                -- Apple Darwin ARM64 syscall ABI: `x16` = nr, `x0..x5` = args, `svc #0x80`, result in `x0`.
+                let expected_args = svc_arg_count(op).unwrap_or(0usize);
+                if pkt.val_in.len_usize() < 1usize + expected_args {
+                    return error Aarch64CodegenErr.MalformedFlowGraph;
+                }
                 let nr_v? = graph.packet_val_in(pkt, 0usize) else {
                     return error Aarch64CodegenErr.MalformedFlowGraph;
                 }
-                let n_args = if pkt.val_in.len_usize() > 1usize {
-                    (pkt.val_in.len_usize() - 1usize).min(6usize)
-                } else {
-                    0usize
-                }
+                self.try_spill_caller_saved()!;
                 let sc_args = [Gpr64.x0, Gpr64.x1, Gpr64.x2, Gpr64.x3, Gpr64.x4, Gpr64.x5];
-                for ai in 0usize..n_args {
+                for ai in 0usize..expected_args {
                     if graph.packet_val_in(pkt, 1usize + ai) is av? do {
                         self.try_materialize_slot_into(self.val_slot_of(av), sc_args[ai].*)!;
                     }
                 }
-                self.try_materialize_slot_into(self.val_slot_of(nr_v), Gpr64.x8)!;
-                self.code.try_svc(0u16)!;
-                self.regs.gpr.mark_used_hw(0u8);
-                self.regs.gpr.mark_used_hw(8u8);
+                -- Materialize syscall number LAST so `x16` scratch used by arg materialization
+                -- never clobbers the Darwin `x16` syscall number.
+                let nr_reg = self.abi.syscall_nr_reg();
+                self.try_materialize_slot_into(self.val_slot_of(nr_v), nr_reg)!;
+                self.code.try_svc(self.abi.syscall_imm())!;
+                self.regs.gpr.mark_used_mask(self.abi.gp_caller_saved.*);
+                self.regs.vec.mark_used_mask(self.abi.vec_caller_saved.*);
                 self.bind_slot_gpr(out_slot, Gpr64.x0, true, false);
                 self.last_written_slot.* = out_slot;
             },

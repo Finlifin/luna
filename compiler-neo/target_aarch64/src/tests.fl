@@ -11,6 +11,8 @@ use abi.{
     Aarch64AssignedLoc,
     Aarch64CallAssigner,
     Aarch64ParamAbi,
+    Aarch64RetLoc,
+    Aarch64StaticArgLoc,
     Aarch64ValAbiKind,
     AbiRegSpec,
     CallingConv,
@@ -45,11 +47,15 @@ use isel.{
 use luna_base.{DeclId, Digest128, DiskHandle, ExtraSlice, ItemRelSpan, PurityTier, SymId}
 use luna_body_ir.IntrinsicOperation;
 use luna_flow_ir.{
+    AbiFieldLeaf,
+    AbiScalarKind,
+    AbiTypeDesc,
     FLOW_RET_ABI_HFA,
     FLOW_RET_ABI_SCALAR,
     FLOW_RET_ABI_SRET,
     FlowAtomicOp,
     FlowAtomicOrdering,
+    FlowCallAbi,
     FlowCmpKind,
     FlowFloatBinOp,
     FlowFloatUnOp,
@@ -3408,4 +3414,1614 @@ test over_aligned_frame_preserves_original_sp {
     std.panic.assert(code_has_masked(b, u32.MAX, 0xF900_0BF1u32)); -- str x17, [sp, #16]
     std.panic.assert(code_has_masked(b, u32.MAX, 0xF940_0BB0u32)); -- ldr x16, [fp, #16]
     std.panic.assert(code_has_masked(b, u32.MAX, 0x9100_021Fu32)); -- mov sp, x16
+}
+
+-- =============================================================================
+-- R3A Closure Regression & Unit Tests (Items 1..5)
+-- =============================================================================
+
+-- Item 1: TPDE prologue rotation MUST use post-relaxation `prologue_label` offset
+-- so branch relaxation inside `[0 .. body_end)` NEVER slices `RET` to offset 0.
+test tpde_branch_relaxation_before_prologue_rotation_preserves_prologue_and_relocs {
+    var (g, ty) = new_test_graph(901u32);
+    let cond_p = g.alloc_region_arg_val().unwrap();
+    let dst_p = g.alloc_region_arg_val().unwrap();
+    let src_p = g.alloc_region_arg_val().unwrap();
+    let root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([cond_p.raw_u32(), dst_p.raw_u32(), src_p.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                    state_out: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root;
+
+    let then_rid =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.gamma,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: root,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                    state_out: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let else_rid =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.gamma,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: root,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                    state_out: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+
+    -- `mem_store` with `width_b = 400_000` emits > 1.1 MiB of copy instructions inside
+    -- `then_rid`, forcing the `CBZ x16, else_lbl` (`imm19`, max +1 MiB) to relax into
+    -- `CBNZ x16, +8; B else_lbl` (+4B expansion) during `CodeBuffer.try_finish()`.
+    let big_store =
+        push_pkt_node(
+            g.ref,
+            then_rid,
+            FlowOpKind.mem_store,
+            ty,
+            [dst_p, src_p].as_slice(),
+            [0u32, 400_000u32].as_slice(),
+        );
+    let c1 = push_const_int(g.ref, then_rid, ty, 11u64);
+    var trow = g.region_row(then_rid).unwrap();
+    trow.nodes = g.push_extra_words([big_store.raw_u32(), c1.raw_u32()].as_slice());
+    trow.results = g.push_extra_words([val_of(c1).raw_u32()].as_slice());
+    update_region(g.ref, then_rid, trow);
+
+    let c2 = push_const_int(g.ref, else_rid, ty, 22u64);
+    var erow = g.region_row(else_rid).unwrap();
+    erow.nodes = g.push_extra_words([c2.raw_u32()].as_slice());
+    erow.results = g.push_extra_words([val_of(c2).raw_u32()].as_slice());
+    update_region(g.ref, else_rid, erow);
+
+    let gbr =
+        push_pkt_node(
+            g.ref,
+            root,
+            FlowOpKind.gamma_branch,
+            ty,
+            [cond_p].as_slice(),
+            [then_rid.raw_u32(), else_rid.raw_u32()].as_slice(),
+        );
+    -- Post-branch external call so we also assert relocation offset stays exact after relaxation + rotation.
+    let call_n =
+        push_pkt_node(
+            g.ref,
+            root,
+            FlowOpKind.apply_direct,
+            ty,
+            [val_of(gbr)].as_slice(),
+            [777u32, FLOW_RET_ABI_SCALAR].as_slice(),
+        );
+    var rrow = g.region_row(root).unwrap();
+    rrow.nodes = g.push_extra_words([gbr.raw_u32(), call_n.raw_u32()].as_slice());
+    rrow.results = g.push_extra_words([val_of(call_n).raw_u32()].as_slice());
+    update_region(g.ref, root, rrow);
+
+    let tcfg = TpdeConfig {
+        key: test_atom_key(901u32),
+        hydrate_group: HydrateGroupId.primary,
+        call_conv: CallingConv.aapcs64,
+        features: IsaFeatureMask.baseline_aarch64(),
+    }
+    let out = compile_flow_tpde_aarch64(g.ref, tcfg).unwrap();
+    let b = out.code.as_slice();
+    std.panic.assert(b.len() > 1_048_576usize);
+    std.panic.assert(out.frame_bytes > 0u32);
+
+    -- Offset 0 MUST be prologue (`STP x29, x30, [sp, #-frame]!` or `SUB sp`), NEVER `RET` (`0xD65F_03C0`)!
+    let w0 = read_u32_le(b, 0usize);
+    std.panic.assert(w0 != 0xD65F_03C0u32);
+    let is_stp_fp_lr_pre = builtin.math.bit_and(w0, 0xFFC0_7FFFu32) == 0xA980_7BFDu32;
+    let is_sub_sp = builtin.math.bit_and(w0, 0xFF80_03FFu32) == 0xD100_03FFu32;
+    std.panic.assert(is_stp_fp_lr_pre or is_sub_sp);
+
+    -- Last instruction MUST be `RET` (`0xD65F_03C0`).
+    std.panic.assert_eq(read_u32_le(b, b.len() - 4usize), 0xD65F_03C0u32);
+
+    -- Verify the relaxed `CBNZ x16, +8` (`0xB500_0050`) + `B <imm26>` pair exists near the start
+    -- of the body and targets `else_lbl` (immediately after `then`'s `B merge` instruction).
+    var found_relaxed = false;
+    let scan_end = b.len().min(256usize);
+    var off = 0usize;
+    while off + 8usize <= scan_end {
+        if read_u32_le(b, off) == 0xB500_0050u32 {
+            let b_word = read_u32_le(b, off + 4usize);
+            std.panic.assert_eq(builtin.math.bit_and(b_word, 0xFC00_0000u32), 0x1400_0000u32);
+            let imm26 = builtin.math.bit_and(b_word, 0x03FF_FFFFu32);
+            let disp_bytes = if imm26 >= 0x0200_0000u32 {
+                (imm26.as(i64) - 0x0400_0000i64) * 4i64
+            } else {
+                imm26.as(i64) * 4i64
+            }
+            std.panic.assert(disp_bytes > 1_048_572i64);
+            let else_off = ((off + 4usize).as(i64) + disp_bytes).as(usize);
+            std.panic.assert(else_off > off + 8usize and else_off < b.len() - 4usize);
+            -- Instruction immediately before `else_lbl` must be `then`'s unconditional `B merge`.
+            let prev_b = read_u32_le(b, else_off - 4usize);
+            std.panic.assert_eq(builtin.math.bit_and(prev_b, 0xFC00_0000u32), 0x1400_0000u32);
+            found_relaxed = true;
+            break;
+        }
+        off += 4usize;
+    }
+    std.panic.assert(found_relaxed);
+
+    -- Verify post-branch `call26` relocation offset matches the exact `BL #0` (`0x9400_0000`) word!
+    std.panic.assert_eq(out.relocs.len(), 1usize);
+    let r = out.relocs.get(0usize).unwrap();
+    std.panic.assert_eq(r.kind, RelocKind.call26);
+    std.panic.assert_eq(r.symbol, MachSymId.new(777u32));
+    std.panic.assert_eq(read_u32_le(b, r.offset.as(usize)), 0x9400_0000u32);
+}
+
+-- Item 2: Static Linux AAPCS64 & Darwin ARM64 ABI classification tests.
+test static_aapcs64_linux_and_darwin_arm64_abi_classification {
+    let linux = AbiRegSpec.aapcs64();
+    let darwin = AbiRegSpec.darwin_aapcs64();
+
+    -- 1. Platform register `x18` exclusion across allocatable, callee-saved, and caller-saved masks.
+    std.panic.assert(linux.reserves_x18());
+    std.panic.assert(darwin.reserves_x18());
+    std.panic.assert_eq(linux.syscall_nr_reg(), Gpr64.x8);
+    std.panic.assert_eq(linux.syscall_imm(), 0u16);
+    std.panic.assert_eq(darwin.syscall_nr_reg(), Gpr64.x16);
+    std.panic.assert_eq(darwin.syscall_imm(), 0x80u16);
+
+    -- 2. Linux 32B `struct __va_list` vs Darwin 8B `char*` `va_list`.
+    let lva = linux.va_list_layout();
+    std.panic.assert_eq(lva.size_bytes, 32u32);
+    std.panic.assert_eq(lva.align_bytes, 8u32);
+    std.panic.assert(not lva.is_pointer);
+    std.panic.assert(not lva.anon_args_on_stack_only);
+    std.panic.assert_eq(lva.gp_save_area_bytes, 64u32);
+    std.panic.assert_eq(lva.fp_save_area_bytes, 128u32);
+
+    let dva = darwin.va_list_layout();
+    std.panic.assert_eq(dva.size_bytes, 8u32);
+    std.panic.assert_eq(dva.align_bytes, 8u32);
+    std.panic.assert(dva.is_pointer);
+    std.panic.assert(dva.anon_args_on_stack_only);
+    std.panic.assert_eq(dva.gp_save_area_bytes, 0u32);
+    std.panic.assert_eq(dva.fp_save_area_bytes, 0u32);
+
+    -- 3. HFA / HVA (`<= 4` uniform float/vector elements in `v0..v3`) vs >4 or heterogeneous composites.
+    let hfa4_f32_leaves = [
+        AbiFieldLeaf { offset: 0u32, scalar: .float_f32 },
+        AbiFieldLeaf { offset: 4u32, scalar: .float_f32 },
+        AbiFieldLeaf { offset: 8u32, scalar: .float_f32 },
+        AbiFieldLeaf { offset: 12u32, scalar: .float_f32 },
+    ];
+    let hva4_v128_leaves = [
+        AbiFieldLeaf { offset: 0u32, scalar: .vec_128 },
+        AbiFieldLeaf { offset: 16u32, scalar: .vec_128 },
+        AbiFieldLeaf { offset: 32u32, scalar: .vec_128 },
+        AbiFieldLeaf { offset: 48u32, scalar: .vec_128 },
+    ];
+    let non_hfa_5f32_leaves = [
+        AbiFieldLeaf { offset: 0u32, scalar: .float_f32 },
+        AbiFieldLeaf { offset: 4u32, scalar: .float_f32 },
+        AbiFieldLeaf { offset: 8u32, scalar: .float_f32 },
+        AbiFieldLeaf { offset: 12u32, scalar: .float_f32 },
+        AbiFieldLeaf { offset: 16u32, scalar: .float_f32 },
+    ];
+    let mixed24_leaves = [
+        AbiFieldLeaf { offset: 0u32, scalar: .float_f64 },
+        AbiFieldLeaf { offset: 8u32, scalar: .int_u64 },
+        AbiFieldLeaf { offset: 16u32, scalar: .float_f64 },
+    ];
+    std.panic.assert(AbiRegSpec.classify_hfa(16u32, hfa4_f32_leaves.as_slice()).is_some());
+    std.panic.assert(AbiRegSpec.classify_hfa(64u32, hva4_v128_leaves.as_slice()).is_some());
+    std.panic.assert(AbiRegSpec.classify_hfa(20u32, non_hfa_5f32_leaves.as_slice()).is_none());
+    std.panic.assert(AbiRegSpec.classify_hfa(24u32, mixed24_leaves.as_slice()).is_none());
+
+    -- HVA return (64B = 4 x vec128) goes directly into `v0..v3` (NOT `x8` sret)!
+    var lr = Aarch64CallAssigner.new(linux);
+    std
+        .panic
+        .assert_eq(
+            lr.classify_return(AbiTypeDesc.aggregate(64u32, 16u32), hva4_v128_leaves.as_slice()),
+            Aarch64RetLoc.fpr { kind: .vec128, first_reg: 0u8, count: 4u8 },
+        );
+    std.panic.assert(not lr.has_sret);
+
+    -- 4. `> 16B` non-HFA indirect return via dedicated `x8` (XR) WITHOUT shifting `x0..x7`
+    --    + caller-copy pointer parameter passing (`x0..x7` then 8B stack slot).
+    var ls = Aarch64CallAssigner.new(linux);
+    let big24 = AbiTypeDesc.aggregate(24u32, 8u32);
+    std
+        .panic
+        .assert_eq(
+            ls.classify_return(big24, mixed24_leaves.as_slice()),
+            Aarch64RetLoc.indirect_sret { sret_reg: Gpr64.x8, size_bytes: 24u32, align_bytes: 8u32 },
+        );
+    std.panic.assert(ls.has_sret);
+    std.panic.assert_eq(ls.next_gp, 0u8);
+    let u64_ty = AbiTypeDesc.scalar_of(.int_u64);
+    let empty_leaves = Slice<AbiFieldLeaf>.empty();
+    -- First user arg still gets `x0` (NEVER shifted to `x1`!).
+    std
+        .panic
+        .assert_eq(
+            ls.classify_param(u64_ty, empty_leaves),
+            Aarch64StaticArgLoc.gpr { first_reg: 0u8, count: 1u8 },
+        );
+    -- `> 16B` non-HFA arg passed by caller-copy pointer in `x1`.
+    std
+        .panic
+        .assert_eq(
+            ls.classify_param(big24, mixed24_leaves.as_slice()),
+            Aarch64StaticArgLoc.indirect_caller_copy {
+                ptr_reg: Gpr64.x1,
+                stack_offset: 0u32,
+                copy_size: 24u32,
+                copy_align: 8u32,
+            },
+        );
+    -- Fill `x2..x7`, then next `> 16B` non-HFA caller-copy pointer spills to 8B stack slot at offset 0.
+    for _ in 0usize..6usize {
+        let _ = ls.classify_param(u64_ty, empty_leaves);
+    }
+    std
+        .panic
+        .assert_eq(
+            ls.classify_param(big24, mixed24_leaves.as_slice()),
+            Aarch64StaticArgLoc.indirect_caller_copy {
+                ptr_reg: null,
+                stack_offset: 0u32,
+                copy_size: 24u32,
+                copy_align: 8u32,
+            },
+        );
+
+    -- 5. Variadic anonymous args: Linux uses `x0..x7` / `v0..v7` vs Darwin uses 8B-aligned stack slots!
+    let f64_ty = AbiTypeDesc.scalar_of(.float_f64);
+    var lv = Aarch64CallAssigner.new(linux);
+    let _ = lv.classify_param(u64_ty, empty_leaves);
+    std
+        .panic
+        .assert_eq(
+            lv.classify_param(u64_ty, empty_leaves, .is_variadic_anon = true),
+            Aarch64StaticArgLoc.gpr { first_reg: 1u8, count: 1u8 },
+        );
+    std
+        .panic
+        .assert_eq(
+            lv.classify_param(f64_ty, empty_leaves, .is_variadic_anon = true),
+            Aarch64StaticArgLoc.fpr { kind: .f64, first_reg: 0u8, count: 1u8 },
+        );
+
+    var dv = Aarch64CallAssigner.new(darwin);
+    let _ = dv.classify_param(u64_ty, empty_leaves);
+    std
+        .panic
+        .assert_eq(
+            dv.classify_param(u64_ty, empty_leaves, .is_variadic_anon = true),
+            Aarch64StaticArgLoc.stack {
+                byte_offset: 0u32,
+                size_bytes: 8u32,
+                align_bytes: 8u32,
+                kind: .gpr,
+                count: 1u8,
+            },
+        );
+    std
+        .panic
+        .assert_eq(
+            dv.classify_param(f64_ty, empty_leaves, .is_variadic_anon = true),
+            Aarch64StaticArgLoc.stack {
+                byte_offset: 8u32,
+                size_bytes: 8u32,
+                align_bytes: 8u32,
+                kind: .f64,
+                count: 1u8,
+            },
+        );
+    std
+        .panic
+        .assert_eq(
+            dv.classify_param(big24, mixed24_leaves.as_slice(), .is_variadic_anon = true),
+            Aarch64StaticArgLoc.indirect_caller_copy {
+                ptr_reg: null,
+                stack_offset: 16u32,
+                copy_size: 24u32,
+                copy_align: 8u32,
+            },
+        );
+    std.panic.assert_eq(dv.next_gp, 1u8);
+    std.panic.assert_eq(dv.next_fp, 0u8);
+
+    -- 6. Sub-word stack packing on Darwin (`u8`, `u16`, `u32`, `u8` -> offsets 0, 2, 4, 8; 16B total)
+    --    vs 8B stack slots on Linux (`0, 8, 16, 24`; 32B total), and same for `f16`/`f32`.
+    let u8_ty = AbiTypeDesc.scalar_of(.int_u8);
+    let u16_ty = AbiTypeDesc.scalar_of(.int_u16);
+    let u32_ty = AbiTypeDesc.scalar_of(.int_u32);
+    var lp = Aarch64CallAssigner.new(linux);
+    var dp = Aarch64CallAssigner.new(darwin);
+    for _ in 0usize..8usize {
+        let _ = lp.classify_param(u64_ty, empty_leaves);
+        let _ = dp.classify_param(u64_ty, empty_leaves);
+    }
+    std
+        .panic
+        .assert_eq(
+            lp.classify_param(u8_ty, empty_leaves),
+            Aarch64StaticArgLoc.stack {
+                byte_offset: 0u32,
+                size_bytes: 8u32,
+                align_bytes: 8u32,
+                kind: .gpr,
+                count: 1u8,
+            },
+        );
+    std
+        .panic
+        .assert_eq(
+            lp.classify_param(u16_ty, empty_leaves),
+            Aarch64StaticArgLoc.stack {
+                byte_offset: 8u32,
+                size_bytes: 8u32,
+                align_bytes: 8u32,
+                kind: .gpr,
+                count: 1u8,
+            },
+        );
+    std
+        .panic
+        .assert_eq(
+            lp.classify_param(u32_ty, empty_leaves),
+            Aarch64StaticArgLoc.stack {
+                byte_offset: 16u32,
+                size_bytes: 8u32,
+                align_bytes: 8u32,
+                kind: .gpr,
+                count: 1u8,
+            },
+        );
+    std
+        .panic
+        .assert_eq(
+            lp.classify_param(u8_ty, empty_leaves),
+            Aarch64StaticArgLoc.stack {
+                byte_offset: 24u32,
+                size_bytes: 8u32,
+                align_bytes: 8u32,
+                kind: .gpr,
+                count: 1u8,
+            },
+        );
+    std.panic.assert_eq(lp.final_stack_bytes(), 32u32);
+
+    std
+        .panic
+        .assert_eq(
+            dp.classify_param(u8_ty, empty_leaves),
+            Aarch64StaticArgLoc.stack {
+                byte_offset: 0u32,
+                size_bytes: 1u32,
+                align_bytes: 1u32,
+                kind: .gpr,
+                count: 1u8,
+            },
+        );
+    std
+        .panic
+        .assert_eq(
+            dp.classify_param(u16_ty, empty_leaves),
+            Aarch64StaticArgLoc.stack {
+                byte_offset: 2u32,
+                size_bytes: 2u32,
+                align_bytes: 2u32,
+                kind: .gpr,
+                count: 1u8,
+            },
+        );
+    std
+        .panic
+        .assert_eq(
+            dp.classify_param(u32_ty, empty_leaves),
+            Aarch64StaticArgLoc.stack {
+                byte_offset: 4u32,
+                size_bytes: 4u32,
+                align_bytes: 4u32,
+                kind: .gpr,
+                count: 1u8,
+            },
+        );
+    std
+        .panic
+        .assert_eq(
+            dp.classify_param(u8_ty, empty_leaves),
+            Aarch64StaticArgLoc.stack {
+                byte_offset: 8u32,
+                size_bytes: 1u32,
+                align_bytes: 1u32,
+                kind: .gpr,
+                count: 1u8,
+            },
+        );
+    std.panic.assert_eq(dp.final_stack_bytes(), 16u32);
+
+    -- 7. Linux AAPCS64 C.8 even-GPR rounding for 16B-aligned `i128` vs Darwin unrounded `NGRN`.
+    let i128_ty = AbiTypeDesc.scalar_of(.int_i128);
+    var l128 = Aarch64CallAssigner.new(linux);
+    let _ = l128.classify_param(u64_ty, empty_leaves);
+    std
+        .panic
+        .assert_eq(
+            l128.classify_param(i128_ty, empty_leaves),
+            Aarch64StaticArgLoc.gpr { first_reg: 2u8, count: 2u8 },
+        );
+    var d128 = Aarch64CallAssigner.new(darwin);
+    let _ = d128.classify_param(u64_ty, empty_leaves);
+    std
+        .panic
+        .assert_eq(
+            d128.classify_param(i128_ty, empty_leaves),
+            Aarch64StaticArgLoc.gpr { first_reg: 1u8, count: 2u8 },
+        );
+}
+
+-- Item 3: `Vec128` 16B callee-save (`STP/LDP Q` & `STR/LDR Q`) and spill preservation.
+test vec128_16b_callee_save_and_spill_preservation {
+    -- Expected exact 128-bit `Q` encoding helper words via `CodeBuffer`.
+    var exp_buf = CodeBuffer.new();
+    let _ = exp_buf.try_stp_q(Vec128.v8, Vec128.v9, Gpr64.fp.as_sp(), 16i32)! {
+        _ => std.panic.panic("try_stp_q failed"),
+    };
+    let _ = exp_buf.try_ldp_q(Vec128.v8, Vec128.v9, Gpr64.fp.as_sp(), 16i32)! {
+        _ => std.panic.panic("try_ldp_q failed"),
+    };
+    let _ = exp_buf.try_stp_q(Vec128.v8, Vec128.v9, Gpr64.fp.as_sp(), 32i32)! {
+        _ => std.panic.panic("try_stp_q failed"),
+    };
+    let _ = exp_buf.try_ldp_q(Vec128.v8, Vec128.v9, Gpr64.fp.as_sp(), 32i32)! {
+        _ => std.panic.panic("try_ldp_q failed"),
+    };
+    let _ = exp_buf.try_str_q_uoff(Vec128.v10, Gpr64.fp.as_sp(), 64u32)! {
+        _ => std.panic.panic("try_str_q_uoff failed"),
+    };
+    let _ = exp_buf.try_ldr_q_uoff(Vec128.v10, Gpr64.fp.as_sp(), 64u32)! {
+        _ => std.panic.panic("try_ldr_q_uoff failed"),
+    };
+    let exp_res = exp_buf.finish().unwrap();
+    let eb = exp_res.as_bytes();
+    let w_stp_q89_16 = read_u32_le(eb, 0usize);
+    let w_ldp_q89_16 = read_u32_le(eb, 4usize);
+    let w_stp_q89_32 = read_u32_le(eb, 8usize);
+    let w_ldp_q89_32 = read_u32_le(eb, 12usize);
+    let w_str_q10_64 = read_u32_le(eb, 16usize);
+    let w_ldr_q10_64 = read_u32_le(eb, 20usize);
+
+    -- Part A: Track-1 TPDE with >= 10 simultaneous live `Vec128` values (touches `v8..v15`)
+    -- and an intervening call forcing 16B `Q` spills/reloads and 16B `Q` callee saves.
+    var (g, ty) = new_test_graph(903u32);
+    let x_p = g.alloc_region_arg_val().unwrap();
+    let root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([x_p.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                    state_out: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root;
+
+    var nodes = Vec<u32>.new();
+    var vec_vals = Vec<FlowValId>.new();
+    -- Create 26 simultaneous live `Vec128` splats so TPDE allocates across caller-saved AND `v8..v15`!
+    for i in 0usize..26usize {
+        let c = push_const_int(g.ref, root, ty, (i + 1usize).as(u64));
+        nodes.push(c.raw_u32());
+        let sp =
+            push_pkt_node(
+                g.ref,
+                root,
+                FlowOpKind.simd_op,
+                ty,
+                [val_of(c)].as_slice(),
+                [SimdSubOp.splat.code(), 8u32].as_slice(),
+            );
+        nodes.push(sp.raw_u32());
+        vec_vals.push(val_of(sp));
+    }
+    -- Call forces spilling caller-saved `Vec128`s to 16B home slots while `v8..v15` survive in callee-saved regs.
+    let cl =
+        push_pkt_node(
+            g.ref,
+            root,
+            FlowOpKind.apply_direct,
+            ty,
+            [x_p].as_slice(),
+            [701u32, FLOW_RET_ABI_SCALAR].as_slice(),
+        );
+    nodes.push(cl.raw_u32());
+    var acc = vec_vals.get(0usize).unwrap();
+    for i in 1usize..vec_vals.len() {
+        let add_n =
+            push_pkt_node(
+                g.ref,
+                root,
+                FlowOpKind.simd_op,
+                ty,
+                [acc, vec_vals.get(i).unwrap()].as_slice(),
+                [SimdSubOp.add.code(), 8u32].as_slice(),
+            );
+        nodes.push(add_n.raw_u32());
+        acc = val_of(add_n);
+    }
+    let ext0 =
+        push_pkt_node(
+            g.ref,
+            root,
+            FlowOpKind.simd_op,
+            ty,
+            [acc].as_slice(),
+            [SimdSubOp.extract_lane.code(), 8u32, 16u32, 0u32].as_slice(),
+        );
+    nodes.push(ext0.raw_u32());
+    var rrow = g.region_row(root).unwrap();
+    rrow.nodes = g.push_extra_words(nodes.as_slice());
+    rrow.results = g.push_extra_words([val_of(ext0).raw_u32()].as_slice());
+    update_region(g.ref, root, rrow);
+
+    let tpde_out =
+        compile_flow_tpde_aarch64(
+            g.ref,
+            TpdeConfig {
+                key: test_atom_key(903u32),
+                hydrate_group: HydrateGroupId.primary,
+                call_conv: CallingConv.aapcs64,
+                features: IsaFeatureMask.baseline_aarch64(),
+            },
+        )
+            .unwrap();
+    std.panic.assert(builtin.math.bit_and(tpde_out.ipra.vec_clobber_mask, 0x0000_FF00u32) != 0u32);
+    let tb = tpde_out.code.as_slice();
+    -- Must emit 128-bit `STP Q`/`LDP Q` (or `STR Q`/`LDR Q`) and NEVER 64-bit `STP D`/`LDP D`/`STR D`/`LDR D`!
+    std.panic.assert(code_has_masked(tb, 0xFFC0_0000u32, 0xAD00_0000u32)); -- STP Qt1, Qt2, [Xn, #imm]
+    std.panic.assert(code_has_masked(tb, 0xFFC0_0000u32, 0xAD40_0000u32)); -- LDP Qt1, Qt2, [Xn, #imm]
+    std.panic.assert(code_has_masked(tb, 0xFFC0_0000u32, 0x3D80_0000u32)); -- STR Qt, [Xn, #uoff]
+    std.panic.assert(code_has_masked(tb, 0xFFC0_0000u32, 0x3DC0_0000u32)); -- LDR Qt, [Xn, #uoff]
+    std.panic.assert(not code_has_masked(tb, 0xFFC0_0000u32, 0x6D00_0000u32)); -- NO STP D!
+    std.panic.assert(not code_has_masked(tb, 0xFFC0_0000u32, 0x6D40_0000u32)); -- NO LDP D!
+    std.panic.assert(not code_has_masked(tb, 0xFFC0_0000u32, 0xFD00_0000u32)); -- NO STR D!
+    std.panic.assert(not code_has_masked(tb, 0xFFC0_0000u32, 0xFD40_0000u32)); -- NO LDR D!
+
+    -- Part B1: Track-2 MachIR with even callee-saved `v8, v9` + 8B local slot -> `STP/LDP q8, q9, [x29, #16]`
+    -- and local slot automatically shifted past `[x29 + 16 .. x29 + 48)` (zero overlap!).
+    var f1 = luna_mach_ir.MachFunc.new(SymId.empty, .call_conv = .c_abi);
+    let b1 = f1.add_block().unwrap();
+    let v8_vr = f1.new_vreg(luna_mach_ir.RegClass.vec128).unwrap();
+    let v9_vr = f1.new_vreg(luna_mach_ir.RegClass.vec128).unwrap();
+    let _ = f1.assign_vreg(v8_vr, luna_mach_ir.PhysLoc.from_reg(luna_mach_ir.PReg.vec_reg(8u8).unwrap()));
+    let _ = f1.assign_vreg(v9_vr, luna_mach_ir.PhysLoc.from_reg(luna_mach_ir.PReg.vec_reg(9u8).unwrap()));
+    let _ =
+        f1
+            .add_spill_slot(
+                luna_mach_ir.SpillSlotDesc {
+                    size_bytes: 8u32,
+                    align_bytes: 8u32,
+                    kind: luna_mach_ir.SpillSlotKind.local_var,
+                },
+            )
+            .unwrap();
+    let mov_v8 =
+        f1
+            .push_inst(
+                Aarch64MachOp.fmov_vv128.code(),
+                [
+                    luna_mach_ir.MachOperand.def_reg(v8_vr, luna_mach_ir.RegClass.vec128),
+                    luna_mach_ir.MachOperand.use_reg(v9_vr, luna_mach_ir.RegClass.vec128),
+                ].as_slice(),
+            )
+            .unwrap();
+    let mov_v9 =
+        f1
+            .push_inst(
+                Aarch64MachOp.fmov_vv128.code(),
+                [
+                    luna_mach_ir.MachOperand.def_reg(v9_vr, luna_mach_ir.RegClass.vec128),
+                    luna_mach_ir.MachOperand.use_reg(v8_vr, luna_mach_ir.RegClass.vec128),
+                ].as_slice(),
+            )
+            .unwrap();
+    var rfl = luna_mach_ir.MachInstFlags.empty();
+    rfl.is_terminator = true;
+    let ret1 =
+        f1
+            .push_inst(
+                Aarch64MachOp.ret.code(),
+                Slice<luna_mach_ir.MachOperand>.empty(),
+                .flags = rfl,
+            )
+            .unwrap();
+    let empty_vr = Slice<luna_mach_ir.VReg>.empty();
+    let empty_blk = Slice<MachBlockId>.empty();
+    f1.set_block_contents(b1, [mov_v8, mov_v9, ret1].as_slice(), empty_vr, empty_blk, empty_blk, empty_vr)
+        .unwrap();
+    let em1 =
+        emit_mach_func_aarch64(
+            f1.ref,
+            EmitMachConfig {
+                key: test_atom_key(904u32),
+                hydrate_group: HydrateGroupId.primary,
+                target: RegTargetConfig.aarch64_aapcs64(),
+                features: IsaFeatureMask.baseline_aarch64(),
+            },
+        )
+            .unwrap();
+    let mb1 = em1.code.as_slice();
+    std.panic.assert(code_has_masked(mb1, u32.MAX, w_stp_q89_16));
+    std.panic.assert(code_has_masked(mb1, u32.MAX, w_ldp_q89_16));
+    std.panic.assert(not code_has_masked(mb1, 0xFFC0_0000u32, 0x6D00_0000u32));
+    std.panic.assert(not code_has_masked(mb1, 0xFFC0_0000u32, 0x6D40_0000u32));
+    std.panic.assert(f1.spill_slots.get(0usize).unwrap().rbp_offset >= 48i32);
+    std.panic.assert(em1.layout.total_frame_bytes >= 64u32);
+
+    -- Part B2: Odd GP (`x19`) + odd Vec (`v8, v9, v10`) + `Vec128` slot-to-slot edit move:
+    -- `x19` at +16, 8B pad, `q8/q9` at +32..+64, `q10` at +64..+80, slots >= 80, slot-to-slot uses `LDR/STR q30`!
+    var f2 = luna_mach_ir.MachFunc.new(SymId.empty, .call_conv = .c_abi);
+    let b2 = f2.add_block().unwrap();
+    let x19_vr = f2.new_vreg(luna_mach_ir.RegClass.gpr64).unwrap();
+    let q8_vr = f2.new_vreg(luna_mach_ir.RegClass.vec128).unwrap();
+    let q9_vr = f2.new_vreg(luna_mach_ir.RegClass.vec128).unwrap();
+    let q10_vr = f2.new_vreg(luna_mach_ir.RegClass.vec128).unwrap();
+    let _ = f2.assign_vreg(x19_vr, luna_mach_ir.PhysLoc.from_reg(luna_mach_ir.PReg.gp(19u8).unwrap()));
+    let _ = f2.assign_vreg(q8_vr, luna_mach_ir.PhysLoc.from_reg(luna_mach_ir.PReg.vec_reg(8u8).unwrap()));
+    let _ = f2.assign_vreg(q9_vr, luna_mach_ir.PhysLoc.from_reg(luna_mach_ir.PReg.vec_reg(9u8).unwrap()));
+    let _ = f2.assign_vreg(q10_vr, luna_mach_ir.PhysLoc.from_reg(luna_mach_ir.PReg.vec_reg(10u8).unwrap()));
+    let s0 =
+        f2
+            .add_spill_slot(
+                luna_mach_ir.SpillSlotDesc {
+                    size_bytes: 16u32,
+                    align_bytes: 16u32,
+                    kind: luna_mach_ir.SpillSlotKind.spill,
+                },
+            )
+            .unwrap();
+    let s1 =
+        f2
+            .add_spill_slot(
+                luna_mach_ir.SpillSlotDesc {
+                    size_bytes: 16u32,
+                    align_bytes: 16u32,
+                    kind: luna_mach_ir.SpillSlotKind.spill,
+                },
+            )
+            .unwrap();
+    let i0 =
+        f2
+            .push_inst(
+                Aarch64MachOp.mov_rr64.code(),
+                [
+                    luna_mach_ir.MachOperand.def_reg(x19_vr, luna_mach_ir.RegClass.gpr64),
+                    luna_mach_ir.MachOperand.use_reg(x19_vr, luna_mach_ir.RegClass.gpr64),
+                ].as_slice(),
+            )
+            .unwrap();
+    let i1 =
+        f2
+            .push_inst(
+                Aarch64MachOp.fmov_vv128.code(),
+                [
+                    luna_mach_ir.MachOperand.def_reg(q8_vr, luna_mach_ir.RegClass.vec128),
+                    luna_mach_ir.MachOperand.use_reg(q9_vr, luna_mach_ir.RegClass.vec128),
+                ].as_slice(),
+            )
+            .unwrap();
+    let i2 =
+        f2
+            .push_inst(
+                Aarch64MachOp.fmov_vv128.code(),
+                [
+                    luna_mach_ir.MachOperand.def_reg(q10_vr, luna_mach_ir.RegClass.vec128),
+                    luna_mach_ir.MachOperand.use_reg(q8_vr, luna_mach_ir.RegClass.vec128),
+                ].as_slice(),
+            )
+            .unwrap();
+    let ret2 =
+        f2
+            .push_inst(
+                Aarch64MachOp.ret.code(),
+                Slice<luna_mach_ir.MachOperand>.empty(),
+                .flags = rfl,
+            )
+            .unwrap();
+    f2.set_block_contents(b2, [i0, i1, i2, ret2].as_slice(), empty_vr, empty_blk, empty_blk, empty_vr)
+        .unwrap();
+    f2
+        .edits
+        .push(
+            luna_mach_ir.EditMove {
+                block: b2,
+                pos_in_block: 1u32,
+                before_inst: true,
+                reg_class: luna_mach_ir.RegClass.vec128,
+                src: luna_mach_ir.PhysLoc.from_stack(s0.raw_u32()).unwrap(),
+                dst: luna_mach_ir.PhysLoc.from_stack(s1.raw_u32()).unwrap(),
+            },
+        );
+    let em2 =
+        emit_mach_func_aarch64(
+            f2.ref,
+            EmitMachConfig {
+                key: test_atom_key(905u32),
+                hydrate_group: HydrateGroupId.primary,
+                target: RegTargetConfig.aarch64_aapcs64(),
+                features: IsaFeatureMask.baseline_aarch64(),
+            },
+        )
+            .unwrap();
+    let mb2 = em2.code.as_slice();
+    std.panic.assert(code_has_masked(mb2, u32.MAX, w_stp_q89_32));
+    std.panic.assert(code_has_masked(mb2, u32.MAX, w_ldp_q89_32));
+    std.panic.assert(code_has_masked(mb2, u32.MAX, w_str_q10_64));
+    std.panic.assert(code_has_masked(mb2, u32.MAX, w_ldr_q10_64));
+    std.panic.assert(f2.spill_slots.get(0usize).unwrap().rbp_offset >= 80i32);
+    std.panic.assert(f2.spill_slots.get(1usize).unwrap().rbp_offset >= 80i32);
+    -- `Vec128` slot-to-slot edit uses `LDR q30` (`rt = 30`) and `STR q30` (`rt = 30`)!
+    std.panic.assert(code_has_masked(mb2, 0xFFC0_001Fu32, 0x3DC0_001Eu32));
+    std.panic.assert(code_has_masked(mb2, 0xFFC0_001Fu32, 0x3D80_001Eu32));
+    std.panic.assert(not code_has_masked(mb2, 0xFFC0_0000u32, 0x6D00_0000u32));
+    std.panic.assert(not code_has_masked(mb2, 0xFFC0_0000u32, 0xFD00_0000u32));
+}
+
+-- Software AArch64 NEON evaluator for the decoded `.byte_scan` instruction sequence
+-- (`LDR Q` + `DUP.16B` + `CMEQ.16B` + `USHR.16B` + `USRA.8H/4S/2D` + `UMOV.B`x2 + `ORR LSL`).
+fn eval_decoded_byte_scan_seq(words: Slice<u32>, mem16: Array<u8, 16usize>, needle: u8) -> u64 {
+    var v = Array<u8, 512usize>.from_repeat(0u8);
+    var gpr = Array<u64, 32usize>.from_repeat(0u64);
+    var out_reg = 0usize;
+    var ran_orr = false;
+    for wi in 0usize..words.len() {
+        let w = words[wi].*;
+        let rd = builtin.math.bit_and(w, 0x1Fu32).as(usize);
+        let rn = builtin.math.bit_and(w.wrapping_shr(5u32), 0x1Fu32).as(usize);
+        let rm = builtin.math.bit_and(w.wrapping_shr(16u32), 0x1Fu32).as(usize);
+        when {
+            -- `LDR Qt, [Xn, #0]`
+            builtin.math.bit_and(w, 0xFFFF_FC00u32) == 0x3DC0_0000u32 => {
+                for i in 0usize..16usize {
+                    v[rd * 16usize + i].* = mem16[i].*;
+                }
+            },
+            -- `DUP Vd.16B, Wn`
+            builtin.math.bit_and(w, 0xFFFF_FC00u32) == 0x4E01_0C00u32 => {
+                for i in 0usize..16usize {
+                    v[rd * 16usize + i].* = needle;
+                }
+            },
+            -- `CMEQ Vd.16B, Vn.16B, Vm.16B`
+            builtin.math.bit_and(w, 0xFFE0_FC00u32) == 0x6E20_8C00u32 => {
+                for i in 0usize..16usize {
+                    v[rd * 16usize + i].* = if v[rn * 16usize + i].* == v[rm * 16usize + i].* {
+                        0xFFu8
+                    } else {
+                        0u8
+                    };
+                }
+            },
+            -- `USHR Vd.16B, Vn.16B, #shift` (`immh = 0001`, `shift = 16 - immhb`)
+            builtin.math.bit_and(w, 0xFF80_FC00u32) == 0x6F00_0400u32 => {
+                let immhb = builtin.math.bit_and(w.wrapping_shr(16u32), 0x7Fu32);
+                std.panic.assert(immhb >= 8u32 and immhb < 16u32);
+                let sh = 16u32 - immhb;
+                for i in 0usize..16usize {
+                    v[rd * 16usize + i].* = v[rn * 16usize + i].*.wrapping_shr(sh);
+                }
+            },
+            -- `USRA Vd.<T>, Vn.<T>, #shift` (handles 8H / 4S / 2D)
+            builtin.math.bit_and(w, 0xFF80_FC00u32) == 0x6F00_1400u32 => {
+                let immhb = builtin.math.bit_and(w.wrapping_shr(16u32), 0x7Fu32);
+                when {
+                    immhb >= 16u32 and immhb < 32u32 => {
+                        let sh = 32u32 - immhb;
+                        for lane in 0usize..8usize {
+                            let off = lane * 2usize;
+                            let src_h = builtin.math.bit_or(
+                                v[rn * 16usize + off].*.as(u16),
+                                v[rn * 16usize + off + 1usize].*.as(u16).wrapping_shl(8u32),
+                            );
+                            let dst_h = builtin.math.bit_or(
+                                v[rd * 16usize + off].*.as(u16),
+                                v[rd * 16usize + off + 1usize].*.as(u16).wrapping_shl(8u32),
+                            );
+                            let res_h = dst_h +% src_h.wrapping_shr(sh);
+                            v[rd * 16usize + off].* = builtin.math.bit_and(res_h, 0xFFu16).as(u8);
+                            v[rd * 16usize + off + 1usize].* = res_h.wrapping_shr(8u32).as(u8);
+                        }
+                    },
+                    immhb >= 32u32 and immhb < 64u32 => {
+                        let sh = 64u32 - immhb;
+                        for lane in 0usize..4usize {
+                            let off = lane * 4usize;
+                            var src_s = 0u32;
+                            var dst_s = 0u32;
+                            for bi in 0usize..4usize {
+                                src_s = builtin.math.bit_or(
+                                    src_s,
+                                    v[rn * 16usize + off + bi].*.as(u32).wrapping_shl((bi * 8usize).as(u32)),
+                                );
+                                dst_s = builtin.math.bit_or(
+                                    dst_s,
+                                    v[rd * 16usize + off + bi].*.as(u32).wrapping_shl((bi * 8usize).as(u32)),
+                                );
+                            }
+                            let res_s = dst_s +% src_s.wrapping_shr(sh);
+                            for bi in 0usize..4usize {
+                                v[rd * 16usize + off + bi].* = builtin
+                                    .math
+                                    .bit_and(res_s.wrapping_shr((bi * 8usize).as(u32)), 0xFFu32)
+                                    .as(u8);
+                            }
+                        }
+                    },
+                    immhb >= 64u32 => {
+                        let sh = 128u32 - immhb;
+                        for lane in 0usize..2usize {
+                            let off = lane * 8usize;
+                            var src_d = 0u64;
+                            var dst_d = 0u64;
+                            for bi in 0usize..8usize {
+                                src_d = builtin.math.bit_or(
+                                    src_d,
+                                    v[rn * 16usize + off + bi].*.as(u64).wrapping_shl((bi * 8usize).as(u32)),
+                                );
+                                dst_d = builtin.math.bit_or(
+                                    dst_d,
+                                    v[rd * 16usize + off + bi].*.as(u64).wrapping_shl((bi * 8usize).as(u32)),
+                                );
+                            }
+                            let res_d = dst_d +% src_d.wrapping_shr(sh);
+                            for bi in 0usize..8usize {
+                                v[rd * 16usize + off + bi].* = builtin
+                                    .math
+                                    .bit_and(res_d.wrapping_shr((bi * 8usize).as(u32)), 0xFFu64)
+                                    .as(u8);
+                            }
+                        }
+                    },
+                    else => std.panic.panic("unexpected USRA immhb"),
+                }
+            },
+            -- `UMOV Wd, Vn.B[idx]` (`imm5 = (idx << 1) | 1`)
+            builtin.math.bit_and(w, 0xFFE0_FC00u32) == 0x0E00_3C00u32 => {
+                let imm5 = builtin.math.bit_and(w.wrapping_shr(16u32), 0x1Fu32);
+                std.panic.assert_eq(builtin.math.bit_and(imm5, 1u32), 1u32);
+                let idx = imm5.wrapping_shr(1u32).as(usize);
+                gpr[rd].* = v[rn * 16usize + idx].*.as(u64);
+            },
+            -- `ORR Xd, Xn, Xm, LSL #imm6`
+            builtin.math.bit_and(w, 0xFFE0_0000u32) == 0xAA00_0000u32 => {
+                let imm6 = builtin.math.bit_and(w.wrapping_shr(10u32), 0x3Fu32);
+                gpr[rd].* = builtin.math.bit_or(gpr[rn].*, gpr[rm].*.wrapping_shl(imm6));
+                out_reg = rd;
+                ran_orr = true;
+            },
+            else => {},
+        }
+    }
+    std.panic.assert(ran_orr);
+    gpr[out_reg].*
+}
+
+fn extract_byte_scan_words(code: Slice<u8>) -> Vec<u32> {
+    -- Locate `LDR Q30, [Xn, #0]` followed by `DUP V31.16B, Wm` and capture the 10-word sequence.
+    let n = code.len() / 4usize;
+    var out = Vec<u32>.new();
+    for i in 0usize..n {
+        let w0 = read_u32_le(code, i * 4usize);
+        if builtin.math.bit_and(w0, 0xFFFF_FC1Fu32) == 0x3DC0_001Eu32 and i + 10usize <= n {
+            let w1 = read_u32_le(code, (i + 1usize) * 4usize);
+            if builtin.math.bit_and(w1, 0xFFFF_FC1Fu32) == 0x4E01_0C1Fu32 {
+                for k in 0usize..10usize {
+                    out.push(read_u32_le(code, (i + k) * 4usize));
+                }
+                return out;
+            }
+        }
+    }
+    out
+}
+
+-- Item 4: `.byte_scan` produces an exact 16-bit bitmask across all 16 lanes in both TPDE and MachIR.
+test byte_scan_exact_16bit_bitmask_all_16_lanes_tpde_and_machir {
+    var (g, ty) = new_test_graph(906u32);
+    let p_arg = g.alloc_region_arg_val().unwrap();
+    let n_arg = g.alloc_region_arg_val().unwrap();
+    let root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([p_arg.raw_u32(), n_arg.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                    state_out: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root;
+    let scan =
+        push_pkt_node(
+            g.ref,
+            root,
+            FlowOpKind.byte_scan_vec,
+            ty,
+            [p_arg, n_arg].as_slice(),
+            Slice<u32>.empty(),
+        );
+    var rrow = g.region_row(root).unwrap();
+    rrow.nodes = g.push_extra_words([scan.raw_u32()].as_slice());
+    rrow.results = g.push_extra_words([val_of(scan).raw_u32()].as_slice());
+    update_region(g.ref, root, rrow);
+
+    -- Compile with Track-1 TPDE.
+    let tpde_out =
+        compile_flow_tpde_aarch64(
+            g.ref,
+            TpdeConfig {
+                key: test_atom_key(906u32),
+                hydrate_group: HydrateGroupId.primary,
+                call_conv: CallingConv.aapcs64,
+                features: IsaFeatureMask.baseline_aarch64(),
+            },
+        )
+            .unwrap();
+    let tb = tpde_out.code.as_slice();
+    -- MUST NOT emit `UMAXV` (`0x6E30_A800`), which destroys lane identity!
+    std.panic.assert(not code_has_masked(tb, 0xFFFF_FC00u32, 0x6E30_A800u32));
+    let tpde_seq = extract_byte_scan_words(tb);
+    std.panic.assert_eq(tpde_seq.len(), 10usize);
+
+    -- Compile with Track-2 MachIR (`ISel -> RA -> verify_allocation -> emit_mach`).
+    let reg_target = RegTargetConfig.aarch64_aapcs64();
+    var mf =
+        lower_flow_to_mach_aarch64(
+            g.ref,
+            IselConfig { call_conv: CallingConv.aapcs64, features: IsaFeatureMask.baseline_aarch64() },
+        )
+            .unwrap();
+    let _ra =
+        allocate_hybrid_3tier(
+            mf.ref,
+            reg_target,
+            MicroArchProfile.neoverse_v2,
+            aarch64_post_ra_desc,
+            .verify = true,
+        )
+            .unwrap();
+    verify_allocation(mf.ref, reg_target).unwrap();
+    let em =
+        emit_mach_func_aarch64(
+            mf.ref,
+            EmitMachConfig {
+                key: test_atom_key(906u32),
+                hydrate_group: HydrateGroupId.primary,
+                target: reg_target,
+                call_conv: CallingConv.aapcs64,
+                features: IsaFeatureMask.baseline_aarch64(),
+            },
+        )
+            .unwrap();
+    let mb = em.code.as_slice();
+    std.panic.assert(not code_has_masked(mb, 0xFFFF_FC00u32, 0x6E30_A800u32));
+    let mach_seq = extract_byte_scan_words(mb);
+    std.panic.assert_eq(mach_seq.len(), 10usize);
+
+    -- Verify every single lane `i in 0..16` individually on BOTH TPDE and MachIR decoded sequences!
+    let needle = 0x5Au8;
+    for lane in 0usize..16usize {
+        var mem = Array<u8, 16usize>.from_repeat(0x11u8);
+        mem[lane].* = needle;
+        let expected = 1u64.wrapping_shl(lane.as(u32));
+        std.panic.assert_eq(eval_decoded_byte_scan_seq(tpde_seq.as_slice(), mem, needle), expected);
+        std.panic.assert_eq(eval_decoded_byte_scan_seq(mach_seq.as_slice(), mem, needle), expected);
+    }
+
+    -- Verify multi-lane bitmasks (zero, all-ones, alternating, high-byte, low-byte, mixed).
+    let masks = [0x0000u64, 0xFFFFu64, 0x5555u64, 0xAAAAu64, 0x00FFu64, 0xFF00u64, 0x8001u64, 0x1234u64];
+    for mi in 0usize..masks.len() {
+        let m = masks[mi].*;
+        var mem = Array<u8, 16usize>.from_repeat(0x00u8);
+        for lane in 0usize..16usize {
+            if builtin.math.bit_and(m, 1u64.wrapping_shl(lane.as(u32))) != 0u64 {
+                mem[lane].* = needle;
+            }
+        }
+        std.panic.assert_eq(eval_decoded_byte_scan_seq(tpde_seq.as_slice(), mem, needle), m);
+        std.panic.assert_eq(eval_decoded_byte_scan_seq(mach_seq.as_slice(), mem, needle), m);
+    }
+}
+
+-- Item 5: `.aarch64_svc0..6` closure in both TPDE and MachIR for Linux (`x8` + `svc #0`)
+-- and Darwin (`x16` + `svc #0x80`), return in `x0`, and proper clobber preservation.
+test aarch64_svc0_through_svc6_linux_and_darwin_tpde_and_machir {
+    let svc_ops = [
+        IntrinsicOperation.aarch64_svc0,
+        IntrinsicOperation.aarch64_svc1,
+        IntrinsicOperation.aarch64_svc2,
+        IntrinsicOperation.aarch64_svc3,
+        IntrinsicOperation.aarch64_svc4,
+        IntrinsicOperation.aarch64_svc5,
+        IntrinsicOperation.aarch64_svc6,
+    ];
+    let ccs = [CallingConv.aapcs64, CallingConv.darwin_aapcs64];
+
+    for ci in 0usize..ccs.len() {
+        let cc = ccs[ci].*;
+        let is_darwin = cc.is_darwin();
+        let expected_svc_word = if is_darwin { 0xD400_1001u32 } else { 0xD400_0001u32 }
+        let forbidden_svc_word = if is_darwin { 0xD400_0001u32 } else { 0xD400_1001u32 }
+
+        for arity in 0usize..7usize {
+            var (g, ty) = new_test_graph((920usize + ci * 10usize + arity).as(u32));
+            let live_p = g.alloc_region_arg_val().unwrap();
+            let root =
+                g
+                    .append_region(
+                        FlowRegionRow {
+                            kind: RegionKind.fn_region,
+                            purity_bound: PurityTier.p1,
+                            owner_node: null,
+                            parent: null,
+                            args: g.push_extra_words([live_p.raw_u32()].as_slice()),
+                            results: ExtraSlice.EMPTY,
+                            state_in: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                            state_out: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                            nodes: ExtraSlice.EMPTY,
+                        },
+                    );
+            g.root_region = root;
+
+            var nodes = Vec<u32>.new();
+            -- Live value across `svc` (`live_p + 7`) to prove clobber preservation!
+            let c7 = push_const_int(g.ref, root, ty, 7u64);
+            nodes.push(c7.raw_u32());
+            let live_v =
+                push_pkt_node(
+                    g.ref,
+                    root,
+                    FlowOpKind.int_binary,
+                    ty,
+                    [live_p, val_of(c7)].as_slice(),
+                    [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code(), 64u32, 0u32].as_slice(),
+                );
+            nodes.push(live_v.raw_u32());
+
+            -- Syscall number (`0x40` = 64) + `arity` arguments (`10..10+arity`).
+            let nr_c = push_const_int(g.ref, root, ty, 64u64);
+            nodes.push(nr_c.raw_u32());
+            var svc_in = Vec<FlowValId>.new();
+            svc_in.push(val_of(nr_c));
+            for ai in 0usize..arity {
+                let ac = push_const_int(g.ref, root, ty, (10usize + ai).as(u64));
+                nodes.push(ac.raw_u32());
+                svc_in.push(val_of(ac));
+            }
+            let svc_n =
+                push_pkt_node(
+                    g.ref,
+                    root,
+                    FlowOpKind.intrinsic_call,
+                    ty,
+                    svc_in.as_slice(),
+                    [FLOW_INTRINSIC_AARCH64_MAGIC, svc_ops[arity].*.code()].as_slice(),
+                );
+            nodes.push(svc_n.raw_u32());
+
+            -- Combine `svc` return (`x0`) with `live_v` so both return value and preserved value are used.
+            let sum_n =
+                push_pkt_node(
+                    g.ref,
+                    root,
+                    FlowOpKind.int_binary,
+                    ty,
+                    [val_of(svc_n), val_of(live_v)].as_slice(),
+                    [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code(), 64u32, 0u32].as_slice(),
+                );
+            nodes.push(sum_n.raw_u32());
+            var rrow = g.region_row(root).unwrap();
+            rrow.nodes = g.push_extra_words(nodes.as_slice());
+            rrow.results = g.push_extra_words([val_of(sum_n).raw_u32()].as_slice());
+            update_region(g.ref, root, rrow);
+
+            -- 1. Track-1 TPDE verification.
+            let tpde_out =
+                compile_flow_tpde_aarch64(
+                    g.ref,
+                    TpdeConfig {
+                        key: test_atom_key((920usize + ci * 10usize + arity).as(u32)),
+                        hydrate_group: HydrateGroupId.primary,
+                        call_conv: cc,
+                        features: IsaFeatureMask.baseline_aarch64(),
+                    },
+                )
+                    .unwrap();
+            let tb = tpde_out.code.as_slice();
+            std.panic.assert(code_has_masked(tb, u32.MAX, expected_svc_word));
+            std.panic.assert(not code_has_masked(tb, u32.MAX, forbidden_svc_word));
+            -- Syscall nr 64 (`0x40`): `movz x8, #64` (`0xD280_0808`) on Linux vs `movz x16, #64` (`0xD280_0810`) on Darwin!
+            let exp_nr_movz = if is_darwin { 0xD280_0810u32 } else { 0xD280_0808u32 }
+            std.panic.assert(code_has_masked(tb, u32.MAX, exp_nr_movz));
+            -- Caller-saved GPRs clobbered (`x0..x17`), `x18` NEVER touched!
+            std.panic.assert_eq(builtin.math.bit_and(tpde_out.ipra.gpr_clobber_mask, 0x0003_FFFFu32), 0x0003_FFFFu32);
+            std.panic.assert_eq(builtin.math.bit_and(tpde_out.ipra.gpr_clobber_mask, 1u32.wrapping_shl(18u32)), 0u32);
+
+            -- 2. Track-2 MachIR (`ISel -> RA -> verify_allocation -> emit_mach`) verification.
+            let reg_target = RegTargetConfig.aarch64_aapcs64();
+            var mf =
+                lower_flow_to_mach_aarch64(
+                    g.ref,
+                    IselConfig { call_conv: cc, features: IsaFeatureMask.baseline_aarch64() },
+                )
+                    .unwrap();
+            let _ra =
+                allocate_hybrid_3tier(
+                    mf.ref,
+                    reg_target,
+                    if is_darwin { MicroArchProfile.apple_m1 } else { MicroArchProfile.neoverse_v2 },
+                    aarch64_post_ra_desc,
+                    .verify = true,
+                )
+                    .unwrap();
+            verify_allocation(mf.ref, reg_target).unwrap();
+            let em =
+                emit_mach_func_aarch64(
+                    mf.ref,
+                    EmitMachConfig {
+                        key: test_atom_key((920usize + ci * 10usize + arity).as(u32)),
+                        hydrate_group: HydrateGroupId.primary,
+                        target: reg_target,
+                        call_conv: cc,
+                        features: IsaFeatureMask.baseline_aarch64(),
+                    },
+                )
+                    .unwrap();
+            let mb = em.code.as_slice();
+            std.panic.assert(code_has_masked(mb, u32.MAX, expected_svc_word));
+            std.panic.assert(not code_has_masked(mb, u32.MAX, forbidden_svc_word));
+            if is_darwin {
+                -- Darwin MachIR MUST move syscall nr into `x16` (`MOV x16, Xm`: `ORR x16, xzr, Xm`, `0xAA00_03F0`)!
+                std.panic.assert(code_has_masked(mb, 0xFFE0_FFFFu32, 0xAA00_03F0u32));
+            }
+            std.panic.assert_eq(builtin.math.bit_and(em.ipra.gpr_clobber_mask, 1u32.wrapping_shl(18u32)), 0u32);
+        }
+    }
+}
+
+-- Extra Audit P0 #7b + P1 TCO Soundness + P1 `mem_chain` Propagation Tests.
+test audit_osdc_drop_handle_scope_tco_cc_and_mem_chain_propagation {
+    -- 1. P0 #7b: `.osdc_drop_node` MUST allocate `SpillSlotKind.osdc_drop_node` (32B, align 8)
+    --    and emit `has_side_effect = true`, `is_remat = false` (never remat `local_var`).
+    do {
+        var (g, ty) = new_test_graph(960u32);
+        let root =
+            g
+                .append_region(
+                    FlowRegionRow {
+                        kind: RegionKind.fn_region,
+                        purity_bound: PurityTier.p1,
+                        owner_node: null,
+                        parent: null,
+                        args: ExtraSlice.EMPTY,
+                        results: ExtraSlice.EMPTY,
+                        state_in: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                        state_out: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                        nodes: ExtraSlice.EMPTY,
+                    },
+                );
+        g.root_region = root;
+        let dn =
+            push_pkt_node(
+                g.ref,
+                root,
+                FlowOpKind.osdc_drop_node,
+                ty,
+                Slice<FlowValId>.empty(),
+                Slice<u32>.empty(),
+            );
+        var rrow = g.region_row(root).unwrap();
+        rrow.nodes = g.push_extra_words([dn.raw_u32()].as_slice());
+        rrow.results = g.push_extra_words([val_of(dn).raw_u32()].as_slice());
+        update_region(g.ref, root, rrow);
+
+        let mf =
+            lower_flow_to_mach_aarch64(
+                g.ref,
+                IselConfig { call_conv: CallingConv.flurry_fast, features: IsaFeatureMask.baseline_aarch64() },
+            )
+                .unwrap();
+        std.panic.assert_eq(mf.spill_slot_count(), 1usize);
+        let sdesc = mf.spill_slots.get(0usize).unwrap();
+        std.panic.assert_eq(sdesc.kind, luna_mach_ir.SpillSlotKind.osdc_drop_node);
+        std.panic.assert_eq(sdesc.size_bytes, 32u32);
+        std.panic.assert_eq(sdesc.align_bytes, 8u32);
+        var found_anchor = false;
+        for ii in 0usize..mf.inst_count() {
+            let row = mf.inst_row(luna_mach_ir.MachInstId.from_index(ii).unwrap()).unwrap();
+            if row.opcode == Aarch64MachOp.addr_slot.code() {
+                std.panic.assert(row.flags.has_side_effect);
+                std.panic.assert(not row.flags.is_remat);
+                found_anchor = true;
+            }
+        }
+        std.panic.assert(found_anchor);
+    };
+
+    -- 2. P1 TCO Soundness: `handle_scope` MUST block sibling tail call (`bl_sym` instead of `b_sym`),
+    --    and calling-convention mismatch (`flurry_fast` caller -> `.platform` callee) MUST block TCO!
+    do {
+        var (g_hs, ty) = new_test_graph(961u32);
+        let p0 = g_hs.alloc_region_arg_val().unwrap();
+        let root =
+            g_hs
+                .append_region(
+                    FlowRegionRow {
+                        kind: RegionKind.fn_region,
+                        purity_bound: PurityTier.p1,
+                        owner_node: null,
+                        parent: null,
+                        args: g_hs.push_extra_words([p0.raw_u32()].as_slice()),
+                        results: ExtraSlice.EMPTY,
+                        state_in: g_hs.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                        state_out: g_hs.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                        nodes: ExtraSlice.EMPTY,
+                    },
+                );
+        g_hs.root_region = root;
+        let child =
+            g_hs
+                .append_region(
+                    FlowRegionRow {
+                        kind: RegionKind.handle,
+                        purity_bound: PurityTier.p1,
+                        owner_node: null,
+                        parent: root,
+                        args: ExtraSlice.EMPTY,
+                        results: ExtraSlice.EMPTY,
+                        state_in: g_hs.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                        state_out: g_hs.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                        nodes: ExtraSlice.EMPTY,
+                    },
+                );
+        let st = [StateChainId.root_io];
+        let out_tys = [ty];
+        let c_data =
+            g_hs
+                .encode_packet(
+                    [p0].as_slice(),
+                    st.as_slice(),
+                    out_tys.as_slice(),
+                    st.as_slice(),
+                    [888u32, FLOW_RET_ABI_SCALAR].as_slice(),
+                );
+        let tcall =
+            g_hs
+                .append_node(
+                    FlowNodeHotRow {
+                        op: FlowOpKind.apply_direct,
+                        flags: FlowNodeFlags.STATEFUL_PACKET.with_tail_call(true),
+                        region: child,
+                        result_ty: ty,
+                        data: c_data,
+                    },
+                    FlowNodeColdRow {
+                        span: ItemRelSpan.SYNTHETIC,
+                        origin_inst: null,
+                        dialect_op: null,
+                        proof_tag: 0u32,
+                    },
+                    RuntimeEnvId.empty,
+                );
+        var crow = g_hs.region_row(child).unwrap();
+        crow.nodes = g_hs.push_extra_words([tcall.raw_u32()].as_slice());
+        crow.results = g_hs.push_extra_words([val_of(tcall).raw_u32()].as_slice());
+        update_region(g_hs.ref, child, crow);
+
+        let hs =
+            push_pkt_node(
+                g_hs.ref,
+                root,
+                FlowOpKind.handle_scope,
+                ty,
+                Slice<FlowValId>.empty(),
+                [child.raw_u32()].as_slice(),
+            );
+        var rrow = g_hs.region_row(root).unwrap();
+        rrow.nodes = g_hs.push_extra_words([hs.raw_u32()].as_slice());
+        rrow.results = g_hs.push_extra_words([val_of(tcall).raw_u32()].as_slice());
+        update_region(g_hs.ref, root, rrow);
+
+        let mf_hs =
+            lower_flow_to_mach_aarch64(
+                g_hs.ref,
+                IselConfig { call_conv: CallingConv.flurry_fast, features: IsaFeatureMask.baseline_aarch64() },
+            )
+                .unwrap();
+        var saw_bl = false;
+        var saw_b_sym = false;
+        for ii in 0usize..mf_hs.inst_count() {
+            let row = mf_hs.inst_row(luna_mach_ir.MachInstId.from_index(ii).unwrap()).unwrap();
+            if row.opcode == Aarch64MachOp.bl_sym.code() {
+                saw_bl = true;
+            }
+            if row.opcode == Aarch64MachOp.b_sym.code() {
+                saw_b_sym = true;
+            }
+        }
+        std.panic.assert(saw_bl);
+        std.panic.assert(not saw_b_sym);
+    };
+
+    -- Calling-convention mismatch blocks TCO (`flurry_fast` caller -> `.platform` callee),
+    -- while matching convention (`flurry_fast` -> `.flurry_fast`) emits sibling `b_sym`!
+    do {
+        var (g_cc, ty) = new_test_graph(962u32);
+        let p0 = g_cc.alloc_region_arg_val().unwrap();
+        let root =
+            g_cc
+                .append_region(
+                    FlowRegionRow {
+                        kind: RegionKind.fn_region,
+                        purity_bound: PurityTier.p1,
+                        owner_node: null,
+                        parent: null,
+                        args: g_cc.push_extra_words([p0.raw_u32()].as_slice()),
+                        results: ExtraSlice.EMPTY,
+                        state_in: g_cc.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                        state_out: g_cc.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                        nodes: ExtraSlice.EMPTY,
+                    },
+                );
+        g_cc.root_region = root;
+        let st = [StateChainId.root_io];
+        let out_tys = [ty];
+        let c_data =
+            g_cc
+                .encode_packet(
+                    [p0].as_slice(),
+                    st.as_slice(),
+                    out_tys.as_slice(),
+                    st.as_slice(),
+                    [889u32, FLOW_RET_ABI_SCALAR].as_slice(),
+                );
+        let tcall =
+            g_cc
+                .append_node(
+                    FlowNodeHotRow {
+                        op: FlowOpKind.apply_direct,
+                        flags: FlowNodeFlags.STATEFUL_PACKET.with_tail_call(true).with_call_abi(FlowCallAbi.platform),
+                        region: root,
+                        result_ty: ty,
+                        data: c_data,
+                    },
+                    FlowNodeColdRow {
+                        span: ItemRelSpan.SYNTHETIC,
+                        origin_inst: null,
+                        dialect_op: null,
+                        proof_tag: 0u32,
+                    },
+                    RuntimeEnvId.empty,
+                );
+        var rrow = g_cc.region_row(root).unwrap();
+        rrow.nodes = g_cc.push_extra_words([tcall.raw_u32()].as_slice());
+        rrow.results = g_cc.push_extra_words([val_of(tcall).raw_u32()].as_slice());
+        update_region(g_cc.ref, root, rrow);
+
+        -- Mismatch: `flurry_fast` caller vs `.platform` callee -> MUST NOT tail call!
+        let mf_mis =
+            lower_flow_to_mach_aarch64(
+                g_cc.ref,
+                IselConfig { call_conv: CallingConv.flurry_fast, features: IsaFeatureMask.baseline_aarch64() },
+            )
+                .unwrap();
+        var mis_bl = false;
+        var mis_tail = false;
+        for ii in 0usize..mf_mis.inst_count() {
+            let row = mf_mis.inst_row(luna_mach_ir.MachInstId.from_index(ii).unwrap()).unwrap();
+            if row.opcode == Aarch64MachOp.bl_sym.code() {
+                mis_bl = true;
+            }
+            if row.opcode == Aarch64MachOp.b_sym.code() {
+                mis_tail = true;
+            }
+        }
+        std.panic.assert(mis_bl);
+        std.panic.assert(not mis_tail);
+
+        -- Match: `aapcs64` caller vs `.platform` callee -> emits sibling `b_sym`!
+        let mf_ok =
+            lower_flow_to_mach_aarch64(
+                g_cc.ref,
+                IselConfig { call_conv: CallingConv.aapcs64, features: IsaFeatureMask.baseline_aarch64() },
+            )
+                .unwrap();
+        var ok_tail = false;
+        for ii in 0usize..mf_ok.inst_count() {
+            let row = mf_ok.inst_row(luna_mach_ir.MachInstId.from_index(ii).unwrap()).unwrap();
+            if row.opcode == Aarch64MachOp.b_sym.code() {
+                ok_tail = true;
+            }
+        }
+        std.panic.assert(ok_tail);
+    };
+
+    -- 3. P1 `mem_chain` propagation: disjoint `StateChainId`s on `mem_load`, `mem_store`,
+    --    `simd_mem`, and `byte_scan_vec` propagate exact non-zero `mem_chain` onto MachInsts!
+    do {
+        var (g_mc, ty) = new_test_graph(963u32);
+        let p0 = g_mc.alloc_region_arg_val().unwrap();
+        let p1 = g_mc.alloc_region_arg_val().unwrap();
+        let ch_a = g_mc.push_state_chain(luna_flow_ir.StateChainKind.mem_disjoint(1u32));
+        let ch_b = g_mc.push_state_chain(luna_flow_ir.StateChainKind.mem_disjoint(2u32));
+        let ch_c = g_mc.push_state_chain(luna_flow_ir.StateChainKind.mem_disjoint(3u32));
+        let root =
+            g_mc
+                .append_region(
+                    FlowRegionRow {
+                        kind: RegionKind.fn_region,
+                        purity_bound: PurityTier.p1,
+                        owner_node: null,
+                        parent: null,
+                        args: g_mc.push_extra_words([p0.raw_u32(), p1.raw_u32()].as_slice()),
+                        results: ExtraSlice.EMPTY,
+                        state_in: g_mc.push_extra_words([ch_a.raw_u32(), ch_b.raw_u32(), ch_c.raw_u32()].as_slice()),
+                        state_out: g_mc.push_extra_words([ch_a.raw_u32(), ch_b.raw_u32(), ch_c.raw_u32()].as_slice()),
+                        nodes: ExtraSlice.EMPTY,
+                    },
+                );
+        g_mc.root_region = root;
+        let out_tys = [ty];
+        let ld_data =
+            g_mc
+                .encode_packet(
+                    [p0].as_slice(),
+                    [ch_a].as_slice(),
+                    out_tys.as_slice(),
+                    [ch_a].as_slice(),
+                    [0u32, 8u32].as_slice(),
+                );
+        let ld_n =
+            g_mc
+                .append_node(
+                    FlowNodeHotRow {
+                        op: FlowOpKind.mem_load,
+                        flags: FlowNodeFlags.STATEFUL_PACKET,
+                        region: root,
+                        result_ty: ty,
+                        data: ld_data,
+                    },
+                    FlowNodeColdRow {
+                        span: ItemRelSpan.SYNTHETIC,
+                        origin_inst: null,
+                        dialect_op: null,
+                        proof_tag: 0u32,
+                    },
+                    RuntimeEnvId.empty,
+                );
+        let st_data =
+            g_mc
+                .encode_packet(
+                    [p1, val_of(ld_n)].as_slice(),
+                    [ch_b].as_slice(),
+                    out_tys.as_slice(),
+                    [ch_b].as_slice(),
+                    [0u32, 8u32].as_slice(),
+                );
+        let st_n =
+            g_mc
+                .append_node(
+                    FlowNodeHotRow {
+                        op: FlowOpKind.mem_store,
+                        flags: FlowNodeFlags.STATEFUL_PACKET,
+                        region: root,
+                        result_ty: ty,
+                        data: st_data,
+                    },
+                    FlowNodeColdRow {
+                        span: ItemRelSpan.SYNTHETIC,
+                        origin_inst: null,
+                        dialect_op: null,
+                        proof_tag: 0u32,
+                    },
+                    RuntimeEnvId.empty,
+                );
+        let bs_data =
+            g_mc
+                .encode_packet(
+                    [p0, val_of(ld_n)].as_slice(),
+                    [ch_c].as_slice(),
+                    out_tys.as_slice(),
+                    [ch_c].as_slice(),
+                    Slice<u32>.empty(),
+                );
+        let bs_n =
+            g_mc
+                .append_node(
+                    FlowNodeHotRow {
+                        op: FlowOpKind.byte_scan_vec,
+                        flags: FlowNodeFlags.STATEFUL_PACKET,
+                        region: root,
+                        result_ty: ty,
+                        data: bs_data,
+                    },
+                    FlowNodeColdRow {
+                        span: ItemRelSpan.SYNTHETIC,
+                        origin_inst: null,
+                        dialect_op: null,
+                        proof_tag: 0u32,
+                    },
+                    RuntimeEnvId.empty,
+                );
+        var rrow = g_mc.region_row(root).unwrap();
+        rrow.nodes = g_mc.push_extra_words([ld_n.raw_u32(), st_n.raw_u32(), bs_n.raw_u32()].as_slice());
+        rrow.results = g_mc.push_extra_words([val_of(bs_n).raw_u32()].as_slice());
+        update_region(g_mc.ref, root, rrow);
+
+        let mf_mc =
+            lower_flow_to_mach_aarch64(
+                g_mc.ref,
+                IselConfig { call_conv: CallingConv.aapcs64, features: IsaFeatureMask.baseline_aarch64() },
+            )
+                .unwrap();
+        var saw_ld_chain = false;
+        var saw_st_chain = false;
+        var saw_bs_chain = false;
+        for ii in 0usize..mf_mc.inst_count() {
+            let row = mf_mc.inst_row(luna_mach_ir.MachInstId.from_index(ii).unwrap()).unwrap();
+            if row.opcode == Aarch64MachOp.ldr_m64.code() {
+                std.panic.assert_eq(row.mem_chain, ch_a.raw_u32().as(u16));
+                saw_ld_chain = true;
+            }
+            if row.opcode == Aarch64MachOp.str_m64.code() {
+                std.panic.assert_eq(row.mem_chain, ch_b.raw_u32().as(u16));
+                saw_st_chain = true;
+            }
+            if row.opcode == Aarch64MachOp.byte_scan.code() {
+                std.panic.assert_eq(row.mem_chain, ch_c.raw_u32().as(u16));
+                saw_bs_chain = true;
+            }
+        }
+        std.panic.assert(saw_ld_chain);
+        std.panic.assert(saw_st_chain);
+        std.panic.assert(saw_bs_chain);
+    }
 }

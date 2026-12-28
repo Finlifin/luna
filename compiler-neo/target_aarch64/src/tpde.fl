@@ -234,42 +234,37 @@ where
         off += 8i32;
     }
 
-    -- AAPCS64 callee-saved FP regs `d8..d15` (8B low-64 bits each, paired via `STP D`/`LDP D`!).
+    -- Save/restore full 16-byte `Q` callee-saved SIMD registers `v8..v15` so 128-bit
+    -- `Vec128` values live across calls are never truncated to 64-bit `D` registers.
+    if vec_list.len() > 0usize and (off % 16i32) != 0i32 {
+        off += 8i32;
+    }
     var vi = 0usize;
     while vi + 1usize < vec_list.len() {
         let v0 = vec_list[vi].*;
         let v1 = vec_list[vi + 1usize].*;
-        if off <= 504i32 {
+        if off <= 1008i32 {
             if is_restore {
-                map_enc(code.try_ldp_d(v0, v1, Gpr64.fp.as_sp(), off))!;
+                map_enc(code.try_ldp_q(v0, v1, Gpr64.fp.as_sp(), off))!;
             } else {
-                map_enc(code.try_stp_d(v0, v1, Gpr64.fp.as_sp(), off))!;
+                map_enc(code.try_stp_q(v0, v1, Gpr64.fp.as_sp(), off))!;
             }
         } else if is_restore {
             map_enc(code.try_addr_plus_off(Gpr64.x16, Gpr64.fp.as_sp(), off))!;
-            map_enc(code.try_ldp_d(v0, v1, Gpr64.x16.as_sp(), 0i32))!;
+            map_enc(code.try_ldp_q(v0, v1, Gpr64.x16.as_sp(), 0i32))!;
         } else {
             map_enc(code.try_addr_plus_off(Gpr64.x16, Gpr64.fp.as_sp(), off))!;
-            map_enc(code.try_stp_d(v0, v1, Gpr64.x16.as_sp(), 0i32))!;
+            map_enc(code.try_stp_q(v0, v1, Gpr64.x16.as_sp(), 0i32))!;
         }
-        off += 16i32;
+        off += 32i32;
         vi += 2usize;
     }
     if vi < vec_list.len() {
         let v0 = vec_list[vi].*;
-        if off >= 0i32 and (off.as(u32) / 8u32) <= 4095u32 {
-            if is_restore {
-                map_enc(code.try_ldr_d_uoff(v0, Gpr64.fp.as_sp(), off.as(u32)))!;
-            } else {
-                map_enc(code.try_str_d_uoff(v0, Gpr64.fp.as_sp(), off.as(u32)))!;
-            }
+        if is_restore {
+            map_enc(code.try_ldr_q_any_off(v0, Gpr64.fp.as_sp(), off))!;
         } else {
-            map_enc(code.try_addr_plus_off(Gpr64.x16, Gpr64.fp.as_sp(), off))!;
-            if is_restore {
-                map_enc(code.try_ldr_d_uoff(v0, Gpr64.x16.as_sp(), 0u32))!;
-            } else {
-                map_enc(code.try_str_d_uoff(v0, Gpr64.x16.as_sp(), 0u32))!;
-            }
+            map_enc(code.try_str_q_any_off(v0, Gpr64.fp.as_sp(), off))!;
         }
     }
 }
@@ -452,12 +447,15 @@ where
     let save_base = tpde_align_up_u32(ctx.frame.cursor, 16u32);
     ctx.frame.cursor = save_base;
     let has_stack_params = not ctx.incoming_stack_params.is_empty();
+    -- Each callee-saved SIMD reg (`v8..v15`) saves the full 16B `Q` register at 16B alignment
+    -- (add an 8B pad slot after an odd GP save count before the 16B-aligned `Q` save region).
+    let vec_pad_slots = if vec_cnt > 0usize and (gp_cnt % 2usize) != 0usize { 1u32 } else { 0u32 }
     let finalized =
         ctx
             .frame
             .finalize_frame(
-                gp_cnt.as(u32),
-                vec_cnt.as(u32),
+                gp_cnt.as(u32) + vec_pad_slots,
+                vec_cnt.as(u32) * 2u32,
                 ctx.has_calls or has_stack_params,
             );
     let total_frame_bytes = finalized.total_frame_bytes;
@@ -499,9 +497,11 @@ where
     }
     ctx.code.try_ret()!;
 
-    -- Emit prologue AFTER body (so exact `total_frame_bytes` & callee saves are known!),
-    -- then rotate `[body_end .. end)` to offset 0 after resolving all PC-relative fixups!
-    let body_end = ctx.code.len();
+    -- Bind `prologue_label` right after `RET` and BEFORE emitting the prologue so
+    -- `ctx.code.try_finish()` branch relaxation shifts `prologue_label` to the exact
+    -- post-relaxation end of the body+epilogue before rotating `[body_end .. end)` to offset 0!
+    let prologue_label = map_enc(ctx.code.try_alloc_label())!;
+    map_enc_only(ctx.code.bind_label(prologue_label))!;
     if total_frame_bytes > 0u32 {
         if total_frame_bytes <= 512u32 {
             map_enc(
@@ -564,7 +564,13 @@ where
     let bb_layout = ctx.bb_layout;
     let resolved = map_enc(ctx.code.try_finish())!;
 
-    -- Rotate prologue to front of section (all intra-function PC-relative branches stay valid!).
+    -- Read post-relaxation `body_end` from `prologue_label` and rotate prologue to offset 0
+    -- (all intra-function PC-relative branches inside `[0 .. body_end)` stay exact!).
+    let body_end_off? = resolved.label_offset(prologue_label) else {
+        return error Aarch64CodegenErr.EncodeFailure(.UnboundLabel);
+    }
+    let body_end = body_end_off.index();
+    let body_end_u32 = body_end.as(u32);
     let emitted = resolved.as_bytes();
     let prefix_bytes = (emitted.len() - body_end).as(u32);
     var sec_bytes = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(emitted.len())!;
@@ -579,7 +585,11 @@ where
     var prod_relocs = Vec<CompactReloc, .A = A, .allocator = alloc>.try_with_capacity(raw_relocs.len())!;
     for i in 0usize..raw_relocs.len() {
         var r = raw_relocs[i].*;
-        r.offset += prefix_bytes;
+        if r.offset < body_end_u32 {
+            r.offset += prefix_bytes;
+        } else {
+            r.offset -= body_end_u32;
+        }
         out_relocs.try_push(r)!;
         let target_h = if r.symbol is sym? do {
             DiskHandle.imported_at(sym.raw_u32()).unwrap_or(DiskHandle.local_at(0u32).unwrap())

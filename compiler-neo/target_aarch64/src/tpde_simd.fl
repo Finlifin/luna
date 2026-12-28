@@ -216,8 +216,7 @@ where
         map_enc(self.code.try_ldr_q_uoff(Vec128.v30, pr.as_sp(), 0u32))!;
         self.code.try_neon_dup_gp(VecElemSize.b8, Vec128.v31, nr.as_zr())!;
         self.code.try_neon_cmeq(VecElemSize.b8, Vec128.v30, Vec128.v30, Vec128.v31)!;
-        map_enc(self.code.try_neon_umaxv(VecElemSize.b8, Vec128.v30, Vec128.v30))!;
-        map_enc(self.code.try_neon_umov(VecElemSize.b8, dst.as_zr(), Vec128.v30, 0u8))!;
+        map_enc(self.code.try_neon_msb_mask(VecElemSize.b8, dst, Vec128.v30))!;
     }
 
     fn try_emit_simd_op(

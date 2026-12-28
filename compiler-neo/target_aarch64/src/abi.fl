@@ -6,7 +6,11 @@
 -}
 use builtin.fmt.{ByteWriter, Debug, Display}
 use luna_flow_ir.{
+    AbiFieldLeaf,
     AbiHfaElemKind,
+    AbiHfaInfo,
+    AbiScalarKind,
+    AbiTypeDesc,
     CAbiKind,
     CallAbiClassifier,
     FlowGraph,
@@ -16,6 +20,8 @@ use luna_flow_ir.{
     FlowValId,
     SimdMemMode,
     SimdSubOp,
+    VaListLayout,
+    classify_aapcs64_hfa,
 }
 use luna_pool.TermId;
 use regs.{Gpr64, Vec128}
@@ -229,14 +235,29 @@ impl AbiRegSpec {
         count >= 1u8 and count <= 4u8
     }
 
+    pub fn classify_hfa(size: u32, leaves: Slice<AbiFieldLeaf>) -> ?AbiHfaInfo =
+        classify_aapcs64_hfa(size, leaves);
+
     pub fn new_c_classifier(self) -> CallAbiClassifier = CallAbiClassifier.new(self.cc.to_c_abi());
+
+    pub pure fn va_list_layout(self) -> VaListLayout = self.cc.to_c_abi().va_list_layout();
 
     pub pure fn is_c_abi(self) -> bool = self.cc.is_c_abi();
 
     pub pure fn is_darwin(self) -> bool = self.cc.is_darwin();
 
-    -- Invariant: `x18` (platform register on Darwin/Windows) is NEVER allocatable.
-    pub pure fn reserves_x18(self) -> bool = (self.gp_allocatable and Gpr64.x18.bit_mask()) == 0u32'bitvec;
+    -- Linux AAPCS64 uses `x8` + `svc #0`; Apple Darwin ARM64 uses `x16` + `svc #0x80`.
+    pub pure fn syscall_nr_reg(self) -> Gpr64 = if self.is_darwin() { Gpr64.x16 } else { Gpr64.x8 }
+
+    pub pure fn syscall_imm(self) -> u16 = if self.is_darwin() { 0x80u16 } else { 0u16 }
+
+    -- Invariant: `x18` (platform register on Darwin/Windows) is NEVER allocatable or clobbered/saved.
+    pub pure fn reserves_x18(self) -> bool {
+        let m18 = Gpr64.x18.bit_mask();
+        (self.gp_allocatable and m18) == 0u32'bitvec
+            and (self.gp_callee_saved and m18) == 0u32'bitvec
+            and (self.gp_caller_saved and m18) == 0u32'bitvec
+    }
 
     -- Mach-O uses a leading `_` symbol prefix on Darwin; ELF64 Linux uses none.
     pub pure fn symbol_prefix(self) -> str = if self.cc == .darwin_aapcs64 { "_" } else { "" }
@@ -451,6 +472,8 @@ impl Aarch64ParamAbi {
     pub pure fn gpr_pair(.align_bytes: u8 = 16u8) -> Self =
         Self { kind: .gpr, count: 2u8, align_bytes: align_bytes, is_variadic_anon: false }
 
+    pub pure fn f16() -> Self = Self { kind: .f16, count: 1u8, align_bytes: 2u8, is_variadic_anon: false }
+
     pub pure fn f32() -> Self = Self { kind: .f32, count: 1u8, align_bytes: 4u8, is_variadic_anon: false }
 
     pub pure fn f64() -> Self = Self { kind: .f64, count: 1u8, align_bytes: 8u8, is_variadic_anon: false }
@@ -458,11 +481,17 @@ impl Aarch64ParamAbi {
     pub pure fn vec128() -> Self =
         Self { kind: .vec128, count: 1u8, align_bytes: 16u8, is_variadic_anon: false }
 
+    pub pure fn hfa_f16(count: u8) -> Self =
+        Self { kind: .f16, count: count.clamp(1u8, 4u8), align_bytes: 2u8, is_variadic_anon: false }
+
     pub pure fn hfa_f32(count: u8) -> Self =
         Self { kind: .f32, count: count.clamp(1u8, 4u8), align_bytes: 4u8, is_variadic_anon: false }
 
     pub pure fn hfa_f64(count: u8) -> Self =
         Self { kind: .f64, count: count.clamp(1u8, 4u8), align_bytes: 8u8, is_variadic_anon: false }
+
+    pub pure fn hva_v64(count: u8) -> Self =
+        Self { kind: .vec64, count: count.clamp(1u8, 4u8), align_bytes: 8u8, is_variadic_anon: false }
 
     pub pure fn hva_v128(count: u8) -> Self =
         Self { kind: .vec128, count: count.clamp(1u8, 4u8), align_bytes: 16u8, is_variadic_anon: false }
@@ -493,6 +522,27 @@ pub enum Aarch64AssignedLoc {
 
 derive Clone, Copy, Eq, Debug for Aarch64AssignedLoc;
 
+{- Static AAPCS64 / Darwin ARM64 return-value classification result. -}
+pub enum Aarch64RetLoc {
+    ignore_zst,
+    gpr { first_reg: u8, count: u8 },
+    fpr { kind: Aarch64ValAbiKind, first_reg: u8, count: u8 },
+    indirect_sret { sret_reg: Gpr64, size_bytes: u32, align_bytes: u32 },
+}
+
+derive Clone, Copy, Eq, Debug for Aarch64RetLoc;
+
+{- Static AAPCS64 / Darwin ARM64 parameter classification result (including caller-copy composites). -}
+pub enum Aarch64StaticArgLoc {
+    ignore_zst,
+    gpr { first_reg: u8, count: u8 },
+    fpr { kind: Aarch64ValAbiKind, first_reg: u8, count: u8 },
+    stack { byte_offset: u32, size_bytes: u32, align_bytes: u32, kind: Aarch64ValAbiKind, count: u8 },
+    indirect_caller_copy { ptr_reg: ?Gpr64, stack_offset: u32, copy_size: u32, copy_align: u32 },
+}
+
+derive Clone, Copy, Eq, Debug for Aarch64StaticArgLoc;
+
 pure fn abi_align_up_u32(val: u32, align: u32) -> u32 {
     let a = if align == 0u32 { 1u32 } else { align }
     let rem = val % a;
@@ -503,13 +553,15 @@ pure fn abi_align_up_u32(val: u32, align: u32) -> u32 {
     Deterministic AAPCS64 / Darwin AAPCS64 parameter & outgoing-call argument assigner.
     Shared by BOTH Track-1 TPDE and Track-2 max-opt ISel/emitter so caller and callee
     always agree on `x0..x7` (NGRN), `v0..v7` (NSRN), dedicated `x8` sret (unshifted),
-    HFA/HVA consecutive `v` allocation + C.3 saturation, and Darwin stack variadics.
+    HFA/HVA consecutive `v` allocation + C.3 saturation, caller-copy >16B composites,
+    sub-word Darwin stack packing vs 8B Linux slots, and Darwin stack variadics.
 -}
 pub struct Aarch64CallAssigner {
     pub abi_spec: AbiRegSpec,
     pub next_gp: u8,
     pub next_fp: u8,
     pub stack_offset: u32,
+    pub has_sret: bool = false,
 }
 
 derive Clone, Copy, Eq for Aarch64CallAssigner;
@@ -521,6 +573,7 @@ impl Aarch64CallAssigner {
             next_gp: 0u8,
             next_fp: 0u8,
             stack_offset: 0u32,
+            has_sret: false,
         }
     }
 
@@ -533,6 +586,194 @@ impl Aarch64CallAssigner {
         let off = abi_align_up_u32(self.stack_offset.*, slot_align);
         self.stack_offset.* = off + slot_size;
         off
+    }
+
+    -- Classify a return value under static Linux AAPCS64 or Apple Darwin ARM64 ABI.
+    -- `> 16B` non-HFA/HVA aggregates use dedicated `x8` (XR) WITHOUT shifting `x0..x7`.
+    pub fn classify_return(*self, ty: AbiTypeDesc, leaves: Slice<AbiFieldLeaf>) -> Aarch64RetLoc {
+        return .ignore_zst while ty.size == 0u32;
+        let abi_spec = self.abi_spec.*;
+
+        if not ty.is_aggregate {
+            if ty.scalar is sk? do {
+                if sk.hfa_elem_kind() is elem? do {
+                    return .fpr {
+                        kind: Aarch64ValAbiKind.from_hfa_elem_kind(elem),
+                        first_reg: 0u8,
+                        count: 1u8,
+                    };
+                }
+                let count: u8 = if ty.size > 8u32 { 2u8 } else { 1u8 }
+                return .gpr { first_reg: 0u8, count: count };
+            }
+        }
+
+        if classify_aapcs64_hfa(ty.size, leaves) is hfa? do {
+            return .fpr {
+                kind: Aarch64ValAbiKind.from_hfa_elem_kind(hfa.elem),
+                first_reg: 0u8,
+                count: hfa.count,
+            };
+        }
+        if ty.size <= 16u32 {
+            let count: u8 = if ty.size <= 8u32 { 1u8 } else { 2u8 }
+            return .gpr { first_reg: 0u8, count: count };
+        }
+        -- AAPCS64 >16B non-HFA/HVA indirect return: dedicated `x8` (XR), never consumes `x0..x7`!
+        self.has_sret.* = true;
+        .indirect_sret { sret_reg: abi_spec.sret_reg, size_bytes: ty.size, align_bytes: ty.align }
+    }
+
+    -- Classify a parameter under static Linux AAPCS64 or Apple Darwin ARM64 ABI.
+    pub fn classify_param(
+        *self,
+        ty: AbiTypeDesc,
+        leaves: Slice<AbiFieldLeaf>,
+        .is_variadic_anon: bool = false,
+    ) -> Aarch64StaticArgLoc {
+        return .ignore_zst while ty.size == 0u32;
+        let abi_spec = self.abi_spec.*;
+        let al = ty.align.max(1u32);
+
+        -- Apple Darwin ARM64 passes all anonymous variadic args on 8B-aligned stack slots
+        -- without consuming `x0..x7` or `v0..v7` (while Linux AAPCS64 passes them in registers
+        -- backed by the 32-byte `struct __va_list` save areas).
+        if is_variadic_anon and abi_spec.variadic_anon_on_stack {
+            if ty.is_aggregate and ty.size > 16u32 and classify_aapcs64_hfa(ty.size, leaves).is_none() {
+                let ptr_off = self.alloc_stack(8u32, 8u32, false);
+                return .indirect_caller_copy {
+                    ptr_reg: null,
+                    stack_offset: ptr_off,
+                    copy_size: ty.size,
+                    copy_align: al,
+                };
+            }
+            let (kind, count): Tuple<Aarch64ValAbiKind, u8> = if not ty.is_aggregate {
+                if ty.scalar is sk? do {
+                    if sk.hfa_elem_kind() is elem? do {
+                        (Aarch64ValAbiKind.from_hfa_elem_kind(elem), 1u8)
+                    } else {
+                        (.gpr, if ty.size > 8u32 { 2u8 } else { 1u8 })
+                    }
+                } else {
+                    (.gpr, 1u8)
+                }
+            } else if classify_aapcs64_hfa(ty.size, leaves) is hfa? do {
+                (Aarch64ValAbiKind.from_hfa_elem_kind(hfa.elem), hfa.count)
+            } else {
+                (.gpr, if ty.size > 8u32 { 2u8 } else { 1u8 })
+            }
+            let eff_al = al.max(8u32);
+            let eff_sz = ty.size.max(8u32);
+            let off = self.alloc_stack(eff_sz, eff_al, false);
+            return .stack {
+                byte_offset: off,
+                size_bytes: eff_sz,
+                align_bytes: eff_al,
+                kind: kind,
+                count: count,
+            };
+        }
+
+        -- Non-aggregate scalars: strict GP vs FP/SIMD separation + Darwin sub-word stack packing.
+        if not ty.is_aggregate {
+            if ty.scalar is sk? do {
+                if sk.hfa_elem_kind() is elem? do {
+                    let kind = Aarch64ValAbiKind.from_hfa_elem_kind(elem);
+                    if self.next_fp.* < abi_spec.fp_arg_count {
+                        let first = self.next_fp.*;
+                        self.next_fp.* = first + 1u8;
+                        return .fpr { kind: kind, first_reg: first, count: 1u8 };
+                    }
+                    let pack = abi_spec.stack_subword_packed;
+                    let off = self.alloc_stack(ty.size, al, pack);
+                    return .stack {
+                        byte_offset: off,
+                        size_bytes: if pack { ty.size } else { abi_align_up_u32(ty.size, 8u32) },
+                        align_bytes: if pack { al } else { al.max(8u32) },
+                        kind: kind,
+                        count: 1u8,
+                    };
+                }
+
+                let need_gp: u8 = if ty.size > 8u32 { 2u8 } else { 1u8 }
+                var gp_start = self.next_gp.*;
+                -- AAPCS64 C.8: 16B-aligned `i128`/`u128` rounds NGRN up to even on Linux (not Darwin).
+                if not abi_spec.is_darwin() and need_gp == 2u8 and al >= 16u32 and (gp_start % 2u8) != 0u8 {
+                    gp_start += 1u8;
+                }
+                if gp_start + need_gp <= abi_spec.gp_arg_count {
+                    self.next_gp.* = gp_start + need_gp;
+                    return .gpr { first_reg: gp_start, count: need_gp };
+                }
+                self.next_gp.* = abi_spec.gp_arg_count;
+                let pack = abi_spec.stack_subword_packed and need_gp == 1u8;
+                let off = self.alloc_stack(ty.size, al, pack);
+                return .stack {
+                    byte_offset: off,
+                    size_bytes: if pack { ty.size } else { abi_align_up_u32(ty.size, 8u32) },
+                    align_bytes: if pack { al } else { al.max(8u32) },
+                    kind: .gpr,
+                    count: need_gp,
+                };
+            }
+        }
+
+        -- Aggregates: HFA/HVA (<= 4 uniform float/vector elements in v0..v7), <= 16B in GPRs,
+        -- and > 16B non-HFA/HVA via caller-copy pointer in `x0..x7` or 8B stack slot.
+        if classify_aapcs64_hfa(ty.size, leaves) is hfa? do {
+            let kind = Aarch64ValAbiKind.from_hfa_elem_kind(hfa.elem);
+            if self.next_fp.* + hfa.count <= abi_spec.fp_arg_count {
+                let first = self.next_fp.*;
+                self.next_fp.* = first + hfa.count;
+                return .fpr { kind: kind, first_reg: first, count: hfa.count };
+            }
+            -- AAPCS64 C.3: once an HFA/HVA spills, saturate NSRN so smaller later FP args also spill.
+            self.next_fp.* = abi_spec.fp_arg_count;
+            let off = self.alloc_stack(ty.size, al, false);
+            return .stack {
+                byte_offset: off,
+                size_bytes: abi_align_up_u32(ty.size, 8u32),
+                align_bytes: al.max(8u32),
+                kind: kind,
+                count: hfa.count,
+            };
+        }
+
+        if ty.size <= 16u32 {
+            let need_gp: u8 = if ty.size <= 8u32 { 1u8 } else { 2u8 }
+            var gp_start = self.next_gp.*;
+            if not abi_spec.is_darwin() and al >= 16u32 and (gp_start % 2u8) != 0u8 {
+                gp_start += 1u8;
+            }
+            if gp_start + need_gp <= abi_spec.gp_arg_count {
+                self.next_gp.* = gp_start + need_gp;
+                return .gpr { first_reg: gp_start, count: need_gp };
+            }
+            self.next_gp.* = abi_spec.gp_arg_count;
+            let off = self.alloc_stack(ty.size, al, false);
+            return .stack {
+                byte_offset: off,
+                size_bytes: abi_align_up_u32(ty.size, 8u32),
+                align_bytes: al.max(8u32),
+                kind: .gpr,
+                count: need_gp,
+            };
+        }
+
+        -- AAPCS64 B.4 / C.14: >16B non-HFA/HVA composite -> caller copies to stack & passes pointer!
+        if self.next_gp.* < abi_spec.gp_arg_count {
+            let r = self.next_gp.*;
+            self.next_gp.* = r + 1u8;
+            return .indirect_caller_copy {
+                ptr_reg: abi_spec.gp_args[r.as(usize)].*,
+                stack_offset: 0u32,
+                copy_size: ty.size,
+                copy_align: al,
+            };
+        }
+        let ptr_off = self.alloc_stack(8u32, 8u32, false);
+        .indirect_caller_copy { ptr_reg: null, stack_offset: ptr_off, copy_size: ty.size, copy_align: al }
     }
 
     pub fn assign(*self, p: Aarch64ParamAbi) -> Aarch64AssignedLoc {

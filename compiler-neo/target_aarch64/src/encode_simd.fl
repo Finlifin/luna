@@ -966,7 +966,7 @@ where
         outcomes self.emit_outcomes(alloc),
     {
         let tmp = Vec128.v31;
-        let high = Gpr64.x16;
+        let high = if dst == Gpr64.x16 { Gpr64.x17 } else { Gpr64.x16 }
         let bits = sz.lane_bytes() * 8u32;
         self.try_neon_ushr_imm(sz, tmp, src, (bits - 1u32).as(u8))!;
         var group = bits;
