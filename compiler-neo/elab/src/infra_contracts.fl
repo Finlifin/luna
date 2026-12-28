@@ -1824,13 +1824,13 @@ impl:lower_contract_ops Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerP
                         false
                     }
                     let body_mark = self.unit.*.body.checkpoint();
-                    let issues_mark = self.issues.len();
+                    let issues_mark = self.tx.issues.len();
                     let lowered = self.effect_word(item, 0u32);
                     lowered match {
                         expr! => effects.push(expr),
                         error (.TypeMismatch if is_trait_decl) => {
                             self.unit.*.body.rollback(body_mark);
-                            self.issues.truncate(issues_mark);
+                            self.tx.issues.truncate(issues_mark);
                         },
                         error err => return error err,
                     }
@@ -2211,11 +2211,11 @@ fn branch_domains(
             return while subject.has_runtime_env();
             let axis = selector.as(u32) + 16u32;
             if truth and axis == type_members.PRODUCT {
-                state.tuple_domains.push(subject.core);
+                state.tx.tuple_domains.push(subject.core);
             }
             if state.checking_inline.* or state.observing_inline.* {
                 state
-                    .shape_tests
+                    .tx.shape_tests
                     .push(shape_guards.Test { subject: subject.core, axis: axis, positive: truth });
             }
         },
@@ -2225,7 +2225,7 @@ fn branch_domains(
             let axis = selector.as(u32);
             if state.checking_inline.* or state.observing_inline.* {
                 state
-                    .shape_tests
+                    .tx.shape_tests
                     .push(shape_guards.Test { subject: subject.core, axis: axis, positive: truth });
             }
         },
@@ -2256,14 +2256,14 @@ fn push_occurrence_facts(
         },
         _ => {},
     }
-    var i = state.null_checks.len();
+    var i = state.tx.null_checks.len();
     while i > 0usize {
         i -= 1usize;
-        let nc = state.null_checks.get(i).unwrap();
+        let nc = state.tx.null_checks.get(i).unwrap();
         continue while nc.expr != condition;
         if nc.non_null_on_true == truth and nc.version == state.local_version(nc.slot) {
             state
-                .occurrence_facts
+                .tx.occurrence_facts
                 .push(exprs.OccurrenceFact { slot: nc.slot, version: nc.version, refined: nc.inner });
         }
         return;
@@ -2278,10 +2278,10 @@ impl:check_branch_ops Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
         item: HirNodeId,
         want: ?TypeRef,
     ) -> !ElabErr ExprId {
-        let occ_mark = self.occurrence_facts.len();
+        let occ_mark = self.tx.occurrence_facts.len();
         push_occurrence_facts(self, condition, truth, 0u32);
         let checked = check_branch_inner(self, condition, truth, item, want);
-        self.occurrence_facts.truncate(occ_mark);
+        self.tx.occurrence_facts.truncate(occ_mark);
         checked
     }
 }
@@ -2498,40 +2498,10 @@ where
     -- check each alternative with its own assumptions as before.
     for i in 0usize..disjuncts.len() {
         let state = request.state.*;
-        let mark = state.unit.*.begin_trial();
+        let tx = state.begin_expr_trial();
         if i == 0usize and not inline_type_guard(state, disjuncts.as_slice()) {
-            state.unit.*.rollback_trial(mark);
+            state.rollback_expr_trial(tx);
             continue;
-        }
-        let warnings = state.unreachable.len();
-        let issues = state.issues.len();
-        let checks = state.null_checks.len();
-        let indices = state.indices.len();
-        let saved_site = state.site.*;
-        let input = state.input.default_owner.*;
-        let scope = state.scope_start.*;
-        let floor = state.loop_floor.*;
-        let returns = state.returns.*;
-        let context = state.result_context.*;
-        let failed = state.failed_reads.*;
-        let unavailable = state.unavailable.len();
-        let facts = state.facts.len();
-        let types = state.observed_types.len();
-        let captures = state.quote_captures.len();
-        let generators = state.generator_sources.len();
-        let fragments = state.fragments.len();
-        var exits = Vec<control.LoopScope>.new();
-        for j in 0usize..state.loops.len() {
-            exits.push(state.loops.get(j).unwrap());
-        }
-        let frames = state.frame_marks();
-        var versions = Vec<u32>.new();
-        for j in 0usize..state.local_versions.len() {
-            versions.push(state.local_versions.get(j).unwrap());
-        }
-        var aliased = Vec<bool>.new();
-        for j in 0usize..state.aliased_locals.len() {
-            aliased.push(state.aliased_locals.get(j).unwrap());
         }
 
         let probe = if i == 0usize {
@@ -2542,45 +2512,15 @@ where
         }
         let restored = request.state.*;
         if i == 0usize and probe matches _! {
-            restored.unit.*.commit_trial(mark);
+            restored.commit_expr_trial(tx);
             return probe;
         }
 
-        restored.restore_input(input);
-        restored.unit.*.rollback_trial(mark);
-        restored.unreachable.truncate(warnings);
-        restored.null_checks.truncate(checks);
-        restored.indices.truncate(indices);
-        restored.site.* = saved_site;
-        restored.scope_start.* = scope;
-        restored.loop_floor.* = floor;
-        restored.returns.* = returns;
-        restored.result_context.* = context;
-        restored.failed_reads.* = failed;
-        restored.unavailable.truncate(unavailable);
-        restored.facts.truncate(facts);
-        restored.observed_types.truncate(types);
-        restored.quote_captures.truncate(captures);
-        restored.generator_sources.truncate(generators);
-        restored.fragments.truncate(fragments);
-        restored.loops.truncate(exits.len());
-        for j in 0usize..exits.len() {
-            restored.loops.set(j, exits.get(j).unwrap());
-        }
-        restored.restore_frames(frames.as_slice());
-        restored.local_versions.truncate(versions.len());
-        for j in 0usize..versions.len() {
-            restored.local_versions.set(j, versions.get(j).unwrap());
-        }
-        restored.aliased_locals.truncate(aliased.len());
-        for j in 0usize..aliased.len() {
-            restored.aliased_locals.set(j, aliased.get(j).unwrap());
-        }
-
+        let keep_issues = i != 0usize and probe.is_err();
+        restored.rollback_expr_trial(tx, .keep_issues = keep_issues);
         if i != 0usize {
             let _ = probe!;
         }
-        restored.issues.truncate(issues);
     }
 
     let last = disjuncts.as_slice()[disjuncts.len() - 1usize].*;
@@ -2649,12 +2589,12 @@ where
         }
     }
 
-    let products = state.tuple_domains.len();
-    let tests_before = state.shape_tests.len();
+    let products = state.tx.tuple_domains.len();
+    let tests_before = state.tx.shape_tests.len();
     branch_domains(state, condition, truth, 0u32)! {
         err => {
-            state.tuple_domains.truncate(products);
-            state.shape_tests.truncate(tests_before);
+            state.tx.tuple_domains.truncate(products);
+            state.tx.shape_tests.truncate(tests_before);
             return error err;
         },
     }
@@ -2663,16 +2603,16 @@ where
     var trait_tests = Vec<ExprId>.new();
     collect_branch_facts(state, condition, truth, branch_facts.ref, trait_tests.ref, 0u32)! {
         err => {
-            state.tuple_domains.truncate(products);
-            state.shape_tests.truncate(tests_before);
+            state.tx.tuple_domains.truncate(products);
+            state.tx.shape_tests.truncate(tests_before);
             return error err;
         },
     }
 
     if branch_facts.is_empty() and trait_tests.is_empty() {
         let branch = request.state.*.check(item, want);
-        request.state.*.tuple_domains.truncate(products);
-        request.state.*.shape_tests.truncate(tests_before);
+        request.state.*.tx.tuple_domains.truncate(products);
+        request.state.*.tx.shape_tests.truncate(tests_before);
         return branch;
     }
 
@@ -2692,8 +2632,8 @@ where
                     state.unit.*.type_tests.push(single.fact);
                     let checked = check_receiver_branch(state, subject, item, want);
                     request.state.*.unit.*.type_tests.truncate(tests_mark);
-                    request.state.*.tuple_domains.truncate(products);
-                    request.state.*.shape_tests.truncate(tests_before);
+                    request.state.*.tx.tuple_domains.truncate(products);
+                    request.state.*.tx.shape_tests.truncate(tests_before);
                     return checked;
                 }
             }
@@ -2703,7 +2643,7 @@ where
     let type_tests_mark = state.unit.*.type_tests.len();
     let ptc_mark = state.unit.*.ptc.checkpoint();
     let overlay_mark = state.unit.*.overlay.checkpoint();
-    let facts_mark = state.facts.len();
+    let facts_mark = state.tx.facts.len();
     let cond_span = state.input.*.span(state.site.*);
 
     for i in 0usize..branch_facts.len() {
@@ -2716,7 +2656,7 @@ where
                 state.unit.*.ptc.assume(.ty_neq(entry.fact.lhs.core, entry.fact.rhs.core));
             }
             state
-                .facts
+                .tx.facts
                 .push(
                     diagnostics.Refinement {
                         left: entry.fact.lhs.core,
@@ -2767,14 +2707,14 @@ where
     let checked: !ElabErr ExprId = if setup_err is err? do { error err } else { state.check(item, want) }
 
     let restored = request.state.*;
-    for k in facts_mark..restored.facts.len() {
-        restored.facts[k].active.* = false;
+    for k in facts_mark..restored.tx.facts.len() {
+        restored.tx.deactivate_fact(k);
     }
     restored.unit.*.ptc.rollback(ptc_mark);
     restored.unit.*.overlay.rollback(overlay_mark);
     restored.unit.*.type_tests.truncate(type_tests_mark);
-    restored.tuple_domains.truncate(products);
-    restored.shape_tests.truncate(tests_before);
+    restored.tx.tuple_domains.truncate(products);
+    restored.tx.shape_tests.truncate(tests_before);
     checked
 }
 

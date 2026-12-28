@@ -220,6 +220,9 @@ where
             locals: LocalMark {
                 slots: self.slots.len(),
                 uninitialized: self.uninitialized.len(),
+                type_tests: self.type_tests.len(),
+                static_formals: self.static_formals.len(),
+                used_spec_override: self.used_spec_override.*,
                 const_cases: self.const_cases.len(),
                 case_subst: self.case_subst.len(),
                 expected: self.expected.*,
@@ -244,6 +247,8 @@ where
             self.deferred_diags.storage_view(),
             self.field_access.storage_view(),
             self.uninitialized.storage_view(),
+            self.type_tests.storage_view(),
+            self.static_formals.storage_view(),
             self.const_cases.storage_view(),
             self.case_subst.storage_view(),
             self.scheduler.state_view(),
@@ -265,6 +270,9 @@ where
         self.pending_effect.* = locals.pending;
         self.slots.truncate(locals.slots);
         self.uninitialized.truncate(locals.uninitialized);
+        self.type_tests.truncate(locals.type_tests);
+        self.static_formals.truncate(locals.static_formals);
+        self.used_spec_override.* = locals.used_spec_override;
         self.const_cases.truncate(locals.const_cases);
         self.case_subst.truncate(locals.case_subst);
         self.expected.* = locals.expected;

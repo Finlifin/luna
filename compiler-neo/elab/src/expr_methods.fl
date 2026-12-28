@@ -744,7 +744,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
             return not slot.is_mutable and (not slot.is_param or self.quote_scope.*.is_some());
         }
-        return true while self.checking_inline.* and self.observed_types.contains(term);
+        return true while self.checking_inline.* and self.tx.observed_types.contains(term);
         return false while tag == RawTermTag.function;
 
         if luna_pool.data_is_term(tag) {
@@ -990,8 +990,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if infra_inherent.evidence(binder.ref, t.core, null)! is known? do {
             return true while known matches .category(.product);
         }
-        for i in 0usize..self.tuple_domains.len() {
-            let other = self.tuple_domains.get(i).unwrap();
+        for i in 0usize..self.tx.tuple_domains.len() {
+            let other = self.tx.tuple_domains.get(i).unwrap();
             return true while other == t.core
                 or self.unit.*.ptc.prove(.ty_eq(other, t.core), .pool = fc.pool) matches .proved(_);
         }
@@ -1395,12 +1395,12 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             { self.reduce_type_call(receiver)! } else { receiver }
             if fc.pool.sort(local.core) == .ty {
                 let key = n.name.ok_or(ElabErr.InvalidCall)!;
-                let issues_mark = self.issues.len();
+                let issues_mark = self.tx.issues.len();
                 let res = self.lookup_method(id, base, qualified, key, local, null);
                 if res is inv! do {
                     return inv;
                 } else if (res matches error .UnknownName) and qualified.is_none() {
-                    self.issues.truncate(issues_mark);
+                    self.tx.issues.truncate(issues_mark);
                     let src =
                         self
                             .emit(
@@ -1474,13 +1474,13 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             carrier
         }
         let receiver: ?ExprId = if static_call { null } else { source }
-        let issues_mark = self.issues.len();
+        let issues_mark = self.tx.issues.len();
         let looked = self.lookup_method(id, base, qualified, name, t, receiver);
         if looked is inv! do {
             return inv;
         }
         if static_call and qualified.is_none() and (looked matches error .UnknownName) {
-            self.issues.truncate(issues_mark);
+            self.tx.issues.truncate(issues_mark);
             let domain = self.value_type(source);
             let args = Slice<TypeRef>.empty();
             if self.method_at(n, domain, name, source, null, args)! is invocation? do {

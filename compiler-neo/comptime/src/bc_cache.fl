@@ -1,0 +1,317 @@
+{-
+    Persistent thread-safe bytecode cache (`ComptimeBcCache`) keyed by
+    `(session, decl, revision, instance)`. Avoids recompiling `BodyIr -> ComptimeBc`
+    across repeated top-level comptime calls and nested/loop invocations.
+-}
+use engine.{ComptimeBc, ComptimeErr, compile_body_to_bc}
+use luna_base.{DeclId, Digest128, FastHasher128, StableHasher}
+use luna_body_ir.BodyIr;
+use luna_pool.TermId;
+use std.mem.Allocator;
+use std.prelude.*;
+use std.sync.{AtomicOrdering, AtomicU64, RwLock, Send, Sync}
+
+pub struct BcCacheKey {
+    pub session: u64,
+    pub decl: DeclId,
+    pub revision: Digest128,
+    pub instance: ?TermId = null,
+}
+
+derive Clone, Copy, Eq, Debug for BcCacheKey;
+
+impl BcCacheKey {
+    fn hash_key(self) -> u64 {
+        var h = StableHasher.new();
+        h.write_u64(self.session);
+        h.write_u32(self.decl.raw_u32());
+        let bytes = self.revision.bytes;
+        for i in 0usize..16usize {
+            h.write_u8(bytes[i].*);
+        }
+        let inst = if self.instance is t? do { t.raw_u32() } else { u32.MAX }
+        h.write_u32(inst);
+        h.finish()
+    }
+}
+
+pub struct BcCacheStats {
+    pub compiles: u64 = 0u64,
+    pub hits: u64 = 0u64,
+    pub entries: usize = 0usize,
+}
+
+derive Clone, Copy, Eq, Debug for BcCacheStats;
+
+struct BcBucket {
+    hash: u64,
+    slot: u32,
+}
+
+derive Clone, Copy for BcBucket;
+
+struct BcCacheEntry {
+    key: BcCacheKey,
+    code: ComptimeBc,
+}
+
+struct BcCacheStorage {
+    buckets: Vec<BcBucket>,
+    items: Vec<BcCacheEntry>,
+}
+
+impl BcCacheStorage {
+    spec fn buffers(*self) -> MemoryView = union_view(self.buckets.buffer(), self.items.buffer());
+}
+
+unsafe impl Send for BcCacheStorage {}
+
+unsafe impl Sync for BcCacheStorage {}
+
+pub struct ComptimeBcCache {
+    storage: std.mem.Box<RwLock<BcCacheStorage>>,
+    compiles: AtomicU64,
+    hits: AtomicU64,
+}
+
+unsafe impl Send for ComptimeBcCache {}
+
+unsafe impl Sync for ComptimeBcCache {}
+
+pub fn body_digest(body: *BodyIr<.A = A, .allocator = a>) -> Digest128
+where
+    A :- Allocator,
+    quote a: lift *A,
+{
+    var h = FastHasher128.new();
+    h.write_u32(body.owner.*.raw_u32());
+    h.write_u32(body.param_count.*.as(u32));
+    h.write_u32(body.env_param_count.*.as(u32));
+    h.write_u8(body.flags.*'bitvec.as(u8));
+    let root = if body.root.* is r? do { r.raw_u32() } else { u32.MAX }
+    h.write_u32(root);
+    if body.impl_frame.* is frame? do {
+        h.write_u8(if frame.nested { 1u8 } else { 2u8 });
+        h.write_u64(frame.prefix().as(u64));
+    } else {
+        h.write_u8(0u8);
+    }
+    let contracts = body.contracts.*;
+    let res_local = if contracts.result_local is l? do { l.raw_u32() } else { u32.MAX }
+    h.write_u32(res_local);
+    h.write_u32(contracts.entry_snapshots.start());
+    h.write_u32(contracts.entry_snapshots.len());
+    h.write_u32(contracts.requires_exprs.start());
+    h.write_u32(contracts.requires_exprs.len());
+    h.write_u32(contracts.ensures_exprs.start());
+    h.write_u32(contracts.ensures_exprs.len());
+
+    let ops = body.ops_slice();
+    let data = body.data_slice();
+    let cores = body.cores_slice();
+    h.write_u64(ops.len().as(u64));
+    for i in 0usize..ops.len() {
+        h.write_u8(ops[i].*.code());
+        h.write_u64(data[i].*);
+        h.write_u32(cores[i].*.raw_u32());
+    }
+
+    let extra = body.extra_slice();
+    h.write_u64(extra.len().as(u64));
+    for i in 0usize..extra.len() {
+        h.write_u32(extra[i].*);
+    }
+
+    let locals = body.locals_slice();
+    h.write_u64(locals.len().as(u64));
+    for i in 0usize..locals.len() {
+        let local = locals[i].*;
+        h.write_u32(local.ty.core.raw_u32());
+        h.write_u32(local.ty.env.raw_u32());
+        h.write_u8(if local.is_mutable { 1u8 } else { 0u8 });
+        h.write_u8(if local.is_comptime { 1u8 } else { 0u8 });
+        h.write_u8(if local.is_param { 1u8 } else { 0u8 });
+        h.write_u8(if local.is_env_param { 1u8 } else { 0u8 });
+    }
+
+    let pat_ops = body.pat_ops_slice();
+    let pat_data = body.pat_data_slice();
+    h.write_u64(pat_ops.len().as(u64));
+    for i in 0usize..pat_ops.len() {
+        h.write_u8(pat_ops[i].*.code());
+        h.write_u64(pat_data[i].*);
+    }
+
+    let pat_extra = body.pat_extra_slice();
+    h.write_u64(pat_extra.len().as(u64));
+    for i in 0usize..pat_extra.len() {
+        h.write_u32(pat_extra[i].*);
+    }
+
+    h.finish_128()
+}
+
+fn find_entry(storage: *BcCacheStorage, hash: u64, key: BcCacheKey) -> ?usize {
+    let cap = storage.buckets.len();
+    return null while cap == 0usize;
+    let mask = cap - 1usize;
+    var probe = math.bit_and(hash.as(usize), mask);
+    for _ in 0usize..cap {
+        let b = storage.buckets.get(probe).unwrap();
+        return null while b.slot == u32.MAX;
+        if b.hash == hash {
+            let idx = b.slot.as(usize);
+            let entry = storage.items.get_ref(idx).unwrap();
+            return idx while entry.key.* == key;
+        }
+        probe = math.bit_and(probe + 1usize, mask);
+    }
+    null
+}
+
+fn count_bc_entries(storage: *BcCacheStorage) -> usize = storage.items.len();
+
+fn rehash_buckets(storage: *BcCacheStorage, new_cap: usize) {
+    var next = Vec<BcBucket>.with_capacity(new_cap);
+    for _ in 0usize..new_cap {
+        next.push(BcBucket { hash: 0u64, slot: u32.MAX });
+    }
+    let mask = new_cap - 1usize;
+    for i in 0usize..storage.items.len() {
+        let h = storage.items.get_ref(i).unwrap().key.*.hash_key();
+        var probe = math.bit_and(h.as(usize), mask);
+        while next[probe].slot.* != u32.MAX {
+            probe = math.bit_and(probe + 1usize, mask);
+        }
+        next[probe].* = BcBucket { hash: h, slot: i.as(u32) };
+    }
+    storage.buckets.* = next;
+}
+
+fn insert_bc_storage(storage: *BcCacheStorage, hash: u64, key: BcCacheKey, code: ComptimeBc) {
+    return while find_entry(storage, hash, key).is_some();
+    let n = storage.items.len();
+    let cap = storage.buckets.len();
+    if cap == 0usize or (n + 1usize) * 2usize > cap {
+        let next_cap = if cap == 0usize { 16usize } else { cap * 2usize }
+        rehash_buckets(storage, next_cap);
+    }
+    let mask = storage.buckets.len() - 1usize;
+    var probe = math.bit_and(hash.as(usize), mask);
+    while storage.buckets[probe].slot.* != u32.MAX {
+        probe = math.bit_and(probe + 1usize, mask);
+    }
+    storage.buckets[probe].* = BcBucket { hash: hash, slot: n.as(u32) };
+    storage.items.push(BcCacheEntry { key: key, code: code });
+}
+
+fn insert_bc_entry(lock: *RwLock<BcCacheStorage>, key: BcCacheKey, code: ComptimeBc) {
+    let hash = key.hash_key();
+    let guard = lock.write();
+    insert_bc_storage(guard.as_ptr(), hash, key, code);
+}
+
+impl ComptimeBcCache {
+    pub fn new() -> Self {
+        Self {
+            storage: std
+                .mem
+                .Box<RwLock<BcCacheStorage>>
+                .new(
+                    RwLock<BcCacheStorage>
+                        .new(
+                            BcCacheStorage {
+                                buckets: Vec<BcBucket>.new(),
+                                items: Vec<BcCacheEntry>.new(),
+                            },
+                        ),
+                ),
+            compiles: AtomicU64.new(0u64),
+            hits: AtomicU64.new(0u64),
+        }
+    }
+
+    -- Internal `BcCacheStorage` never exposes views to callers; all queries return
+    -- owned `ComptimeBc` snapshots under the private `RwLock`.
+    fn lock_ptr(*self) -> *RwLock<BcCacheStorage> {
+        unsafe { builtin.mem.raw_ptr(RwLock<BcCacheStorage>, self.storage.address()) }
+    }
+
+    pub fn lookup(*self, key: BcCacheKey) -> ?ComptimeBc
+    where
+        outcomes read(self) and modify(self.hits) and io_effect(),
+    {
+        let hash = key.hash_key();
+        let guard = self.lock_ptr().read();
+        let storage = unsafe { guard.as_ptr() }
+        let idx = find_entry(storage, hash, key)?;
+        let entry = storage.items.get_ref(idx).unwrap();
+        let _ = self.hits.fetch_add(1u64, AtomicOrdering.relaxed);
+        entry.code.snapshot()
+    }
+
+    pub fn store(*self, key: BcCacheKey, code: ComptimeBc)
+    where
+        outcomes modify(self) and io_effect(),
+    {
+        insert_bc_entry(self.lock_ptr(), key, code);
+    }
+
+    pub fn get_or_compile(
+        *self,
+        session: u64,
+        body: *BodyIr<.A = A, .allocator = a>,
+        .revision: ?Digest128 = null,
+        .instance: ?TermId = null,
+    ) -> !ComptimeErr ComptimeBc
+    where
+        A :- Allocator,
+        quote a: lift *A,
+        outcomes read(body) and modify(self) and io_effect(),
+    {
+        self.get_or_compile_local(session, body, .revision = revision, .instance = instance)
+    }
+
+    fn get_or_compile_local(
+        *self,
+        session: u64,
+        body: *BodyIr<.A = A, .allocator = a>,
+        .revision: ?Digest128 = null,
+        .instance: ?TermId = null,
+    ) -> !ComptimeErr ComptimeBc
+    where
+        A :- Allocator,
+        quote a: lift *A,
+    {
+        let rev = if revision is r? do { r } else { body_digest(body) }
+        let key = BcCacheKey {
+            session: session,
+            decl: body.owner.*,
+            revision: rev,
+            instance: instance,
+        }
+        if self.lookup(key) is cached? do {
+            return cached;
+        }
+        let compiled = compile_body_to_bc(body)!;
+        let _ = self.compiles.fetch_add(1u64, AtomicOrdering.relaxed);
+        let snap = compiled.ref.snapshot();
+        insert_bc_entry(self.lock_ptr(), key, snap);
+        compiled
+    }
+
+    pub fn stats(*self) -> BcCacheStats {
+        let guard = self.lock_ptr().read();
+        let entries = count_bc_entries(unsafe { guard.as_ptr() });
+        BcCacheStats {
+            compiles: self.compiles.load(AtomicOrdering.relaxed),
+            hits: self.hits.load(AtomicOrdering.relaxed),
+            entries: entries,
+        }
+    }
+
+    pub fn len(*self) -> usize {
+        let guard = self.lock_ptr().read();
+        count_bc_entries(unsafe { guard.as_ptr() })
+    }
+}

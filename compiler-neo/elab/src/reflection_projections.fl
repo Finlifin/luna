@@ -931,8 +931,8 @@ fn captured_selector(
     let body = state.unit.*.body.body;
     let view = BodyExprView<.body = body> { id: selector }
     let .local_read(slot) = view else { return false; }
-    for i in scope.captures..state.quote_captures.len() {
-        return true while state.quote_captures.get(i) == slot;
+    for i in scope.captures..state.tx.quote_captures.len() {
+        return true while state.tx.quote_captures.get(i) == slot;
     }
     false
 }
@@ -1016,7 +1016,7 @@ fn position(
     -- where the same field must pass the exact pointee check below.
     if state.checking_inline.* {
         if state.pointee(result) is target? do {
-            return null while state.observed_types.contains(target.core);
+            return null while state.tx.observed_types.contains(target.core);
         }
     }
     return error ElabErr.TypeMismatch while state.pointee(result) != field;

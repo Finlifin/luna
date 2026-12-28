@@ -159,10 +159,10 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     fn depends_on_failure(*self, id: HirNodeId) -> bool {
         return false while self.kind(id) != .resolved_local;
         let name? = self.node(id).name else { return false; }
-        var i = self.unavailable.len();
+        var i = self.tx.unavailable.len();
         while i > 0usize {
             i -= 1usize;
-            let item = self.unavailable.get(i).unwrap();
+            let item = self.tx.unavailable.get(i).unwrap();
             continue while item.name != name or item.owner != self.source_owner();
 
             -- A newly declared local shadows the failed binding. An older
@@ -196,7 +196,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             if tag matches .binding or .as_bind {
                 if node.name is name? do {
                     self
-                        .unavailable
+                        .tx.unavailable
                         .push(
                             FailedBinding {
                                 owner: self.source_owner(),
@@ -243,7 +243,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let alternatives = self.alternatives.*;
         let holes = self.holes.*;
         let template_exit = self.template_exit.*;
-        let indices = self.indices.len();
+        let indices = self.tx.indices.len();
         let input = self.input.default_owner.*;
         let returns = self.returns.*;
         let first = self.scope_start.*;
@@ -275,7 +275,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 self.alternatives.* = alternatives;
                 self.holes.* = holes;
                 self.template_exit.* = template_exit;
-                self.indices.truncate(indices);
+                self.tx.indices.truncate(indices);
                 self.returns.* = returns;
                 self.scope_start.* = first;
                 self.loop_floor.* = floor;
@@ -319,15 +319,15 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     fn block(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let evidence = self.unit.*.ptc.checkpoint();
-        let fragments = self.fragments.len();
-        let classifiers = self.classifiers.len();
-        let observed = self.observed_types.len();
+        let fragments = self.tx.fragments.len();
+        let classifiers = self.tx.classifiers.len();
+        let observed = self.tx.observed_types.len();
         let cases = self.unit.*.const_cases.len();
         let result = self.block_body(n, tag, want);
         self.unit.*.const_cases.truncate(cases);
-        self.observed_types.truncate(observed);
-        self.classifiers.truncate(classifiers);
-        self.fragments.truncate(fragments);
+        self.tx.observed_types.truncate(observed);
+        self.tx.classifiers.truncate(classifiers);
+        self.tx.fragments.truncate(fragments);
         self.unit.*.ptc.rollback(evidence);
         result
     }
@@ -497,8 +497,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var result: ?ExprId = null;
         var out = ty(TermId.ty_void);
         var failed: ?ElabErr = null;
-        let facts = self.facts.len();
-        let bindings = self.unavailable.len();
+        let facts = self.tx.facts.len();
+        let bindings = self.tx.unavailable.len();
 
         for i in 0usize..n.children.len_usize() {
             let id = self.child(n, i)!;
@@ -549,8 +549,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         self.unit.*.slots.truncate(mark);
         self.unit.*.overlay.rollback(overlay);
-        self.facts.truncate(facts);
-        self.unavailable.truncate(bindings);
+        self.tx.facts.truncate(facts);
+        self.tx.unavailable.truncate(bindings);
 
         if failed is err? do {
             return error err;
@@ -644,7 +644,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     fc.pool.tag_of(term) == RawTermTag.comptime_call
                         and fc.pool.extra_word(term, 1usize) == TermId.ty_type.raw_u32()
                 {
-                    self.observed_types.push(term);
+                    self.tx.observed_types.push(term);
                     return self
                         .emit(self.node(id), RawOp.type_value, term.raw_u32().as(u64), ty(TermId.ty_type));
                 }
@@ -966,8 +966,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let before_yes_sched = u.scheduler.checkpoint();
         let before_yes_slots = u.slots.len();
         let before_yes_uninit = u.uninitialized.len();
-        let before_yes_issues = self.issues.len();
-        let before_yes_unreachable = self.unreachable.len();
+        let before_yes_issues = self.tx.issues.len();
+        let before_yes_unreachable = self.tx.unreachable.len();
 
         var yes = self.check_branch(condition, true, success, null)! {
             err => {
@@ -1000,8 +1000,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 u.inf.rollback(before_yes_inf);
                 u.overlay.rollback(before_yes_ov);
                 u.body.rollback(before_yes_body);
-                self.issues.truncate(before_yes_issues);
-                self.unreachable.truncate(before_yes_unreachable);
+                self.tx.issues.truncate(before_yes_issues);
+                self.tx.unreachable.truncate(before_yes_unreachable);
                 self.site.* = condition_id;
                 yes = self.check_branch(condition, true, success, b)!;
                 self.site.* = condition_id;
@@ -1023,8 +1023,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 let e_sched = u.scheduler.checkpoint();
                 let e_slots = u.slots.len();
                 let e_uninit = u.uninitialized.len();
-                let e_issues = self.issues.len();
-                let e_unreachable = self.unreachable.len();
+                let e_issues = self.tx.issues.len();
+                let e_unreachable = self.tx.unreachable.len();
                 self.site.* = condition_id;
                 let attempt = self.check_branch(condition, false, else_id, a);
                 u.ptc.rollback(e_ptc);
@@ -1039,8 +1039,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     u.inf.rollback(e_inf);
                     u.overlay.rollback(e_ov);
                     u.body.rollback(e_body);
-                    self.issues.truncate(e_issues);
-                    self.unreachable.truncate(e_unreachable);
+                    self.tx.issues.truncate(e_issues);
+                    self.tx.unreachable.truncate(e_unreachable);
                     self.site.* = condition_id;
                     let retry_ptc = u.ptc.checkpoint();
                     let r_sched = u.scheduler.checkpoint();
@@ -1068,8 +1068,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                             u.inf.rollback(e_inf);
                             u.overlay.rollback(e_ov);
                             u.body.rollback(e_body);
-                            self.issues.truncate(e_issues);
-                            self.unreachable.truncate(e_unreachable);
+                            self.tx.issues.truncate(e_issues);
+                            self.tx.unreachable.truncate(e_unreachable);
                             self.site.* = condition_id;
                             no = self.check_branch(condition, false, else_id, a)!;
                         }
@@ -1081,8 +1081,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         u.inf.rollback(e_inf);
                         u.overlay.rollback(e_ov);
                         u.body.rollback(e_body);
-                        self.issues.truncate(e_issues);
-                        self.unreachable.truncate(e_unreachable);
+                        self.tx.issues.truncate(e_issues);
+                        self.tx.unreachable.truncate(e_unreachable);
                         self.site.* = condition_id;
                         no = self.check_branch(condition, false, else_id, a)!;
                     }

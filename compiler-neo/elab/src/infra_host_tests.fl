@@ -480,3 +480,104 @@ test flat_binding_validation_uses_roles_and_precise_byte_domains {
             );
     std.panic.assert(fake_role matches error ElabErr.TypeMismatch);
 }
+
+test host_bc_cache_reuses_bytecode_and_instance_never_poisons_memo {
+    var memo = ComptimeMemo.new();
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let hir =
+        frontend(
+            "pub pure comptime fn add_one(x: u32) -> u32 { x + 1u32 } "
+            "pub pure comptime fn sum_calls(n: u32) -> u32 { "
+            "    var i: u32 = 0u32; var acc: u32 = 0u32; "
+            "    while i < n { acc = acc + add_one(i); i = i + 1u32; } "
+            "    acc "
+            "} "
+            "pub pure comptime fn id_type() -> Type where T { T }",
+            fc.ref.strings,
+        );
+    let ingested = ingest_file(fc.ref, hir.ref);
+    let input = UnitInput.new(hir.ref, ingested).unwrap();
+    var pt = PerThread<fc.ref>.new(0u16);
+    register(input, pt.ref);
+
+    let add_id = infra_tests.find(fc.ref, input, "add_one");
+    let sum_id = infra_tests.find(fc.ref, input, "sum_calls");
+    let id_fn = infra_tests.find(fc.ref, input, "id_type");
+    let pub_add = elaborate_and_publish_body(pt.ref, input, add_id)# {
+        emit_diag(_) => std.panic.panic("add_one elaboration failed"),
+    }
+    pub_add.unwrap();
+    let sum_body = (elaborate_fn_body(pt.ref, input, sum_id)# {
+        emit_diag(_) => std.panic.panic("sum_calls elaboration failed"),
+    })
+        .unwrap();
+    let id_body = (elaborate_fn_body(pt.ref, input, id_fn)# {
+        emit_diag(_) => std.panic.panic("id_type elaboration failed"),
+    })
+        .unwrap();
+
+    -- Two distinct top-level calls to `sum_calls` (5 and 8 loop iterations each)
+    -- must compile `sum_calls` once and `add_one` once across all 13 nested calls.
+    let arg5 = [fc.ref.pool.alloc_term(RawTermTag.val_int, 5u32)];
+    var cap1 = VmBudget.default_budget();
+    let r5 = eval_frozen(pt.ref, sum_body.ref, arg5.as_slice(), cap1.ref, .memo = memo.ref)# {
+        emit_diag(_) => std.panic.panic("sum_calls(5) failed"),
+    }
+    std.panic.assert_eq(fc.ref.pool.data_of(r5.unwrap()), 15u32);
+
+    let arg8 = [fc.ref.pool.alloc_term(RawTermTag.val_int, 8u32)];
+    var cap2 = VmBudget.default_budget();
+    let r8 = eval_frozen(pt.ref, sum_body.ref, arg8.as_slice(), cap2.ref, .memo = memo.ref)# {
+        emit_diag(_) => std.panic.panic("sum_calls(8) failed"),
+    }
+    std.panic.assert_eq(fc.ref.pool.data_of(r8.unwrap()), 36u32);
+
+    let bc_stats = memo.bc_stats();
+    std.panic.assert_eq(bc_stats.compiles, 2u64);
+    std.panic.assert(bc_stats.hits >= 2u64);
+    let memo_before_generic = memo.len();
+
+    -- Calling `host.evaluate_instance` directly with a non-null `ComptimeMemo`
+    -- must enforce `instance.is_none()` and never poison `ComptimeMemo`.
+    var unit = unit_elab.UnitElab.new(id_fn);
+    let ctx = host.FoldContext<fc.ref> {
+        pt: pt.ref,
+        unit: unit.ref,
+        body: id_body.ref,
+        input: null,
+    }
+    let inst_bool = fc.ref.pool.application(.val_fn, id_fn, [TermId.ty_bool].as_slice());
+    let inst_u64 = fc.ref.pool.application(.val_fn, id_fn, [TermId.ty_u64].as_slice());
+    var gen_sink: ?luna_fcu.SynthDefinition = null;
+    var cap_g1 = VmBudget.default_budget();
+    let g1 =
+        host
+            .evaluate_instance<fc.ref, pt.ref, id_body.ref>(
+                ctx.ref,
+                Vec<TermId>.new(),
+                0usize,
+                cap_g1.ref,
+                memo.ref,
+                gen_sink.ref,
+                inst_bool,
+            )
+            .unwrap();
+    std.panic.assert_eq(g1, TermId.ty_bool);
+    std.panic.assert_eq(memo.len(), memo_before_generic);
+
+    var cap_g2 = VmBudget.default_budget();
+    let g2 =
+        host
+            .evaluate_instance<fc.ref, pt.ref, id_body.ref>(
+                ctx.ref,
+                Vec<TermId>.new(),
+                0usize,
+                cap_g2.ref,
+                memo.ref,
+                gen_sink.ref,
+                inst_u64,
+            )
+            .unwrap();
+    std.panic.assert_eq(g2, TermId.ty_u64);
+    std.panic.assert_eq(memo.len(), memo_before_generic);
+}

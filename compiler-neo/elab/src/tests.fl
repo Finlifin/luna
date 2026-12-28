@@ -383,3 +383,173 @@ test multi_worker_scheduler_and_lock_free_upstream_stress {
     }
     let _ = std.fs.remove_file(up_path.as_str());
 }
+
+test failed_speculative_probe_rolls_back_type_tests_and_expr_tx_state {
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let hir = expr_tests.frontend("fn probe_target(x: ?u32) -> u32 { 0u32 }", fc.ref.strings);
+    let range = ingest.ingest_file(fc.ref, hir.ref);
+    let uin = input.UnitInput.new(hir.ref, range).unwrap();
+    let owner = uin.decl(0usize).unwrap();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
+    var unit = UnitElab.new(owner);
+    let site = uin.owner(owner).unwrap().node;
+    var state = exprs.Expressions<fc.ref, exprs.RuntimeOwner> {
+        pt: pt.ref,
+        input: uin,
+        unit: unit.ref,
+        returns: TypeRef.pure_core(TermId.ty_u32),
+        site: site,
+        frames: Vec<closures.Frame>.new(),
+    }
+
+    let span = DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 1u32);
+    let slot0 = LocalIdx.new(0u32).unwrap();
+    let slot1 = LocalIdx.new(1u32).unwrap();
+    let e0 = luna_body_ir.ExprId.new(0u32).unwrap();
+    let e1 = luna_body_ir.ExprId.new(1u32).unwrap();
+
+    -- Seed baseline state that must survive failed speculative probes intact.
+    unit
+        .type_tests
+        .push(
+            unit_elab.TypeTest {
+                lhs: TypeRef.pure_core(TermId.ty_u32),
+                rhs: TypeRef.pure_core(TermId.ty_u32),
+                equal: true,
+            },
+        );
+    state
+        .tx
+        .occurrence_facts
+        .push(exprs.OccurrenceFact { slot: slot0, version: 0u32, refined: TypeRef.pure_core(TermId.ty_u32) });
+    state
+        .tx
+        .null_checks
+        .push(
+            exprs.NullCheck {
+                expr: e0,
+                slot: slot0,
+                version: 0u32,
+                non_null_on_true: true,
+                inner: TypeRef.pure_core(TermId.ty_u32),
+            },
+        );
+    state.tx.shape_tests.push(shape_guards.Test { subject: TermId.ty_u32, axis: 1u32, positive: true });
+    state
+        .tx
+        .issues
+        .push(CompilerDiag.new(luna_base.diag_codes.E2202, .error_sev, span, "baseline"));
+    state
+        .tx
+        .facts
+        .push(
+            diagnostics.Refinement {
+                left: TermId.ty_u32,
+                right: TermId.ty_u32,
+                condition: span,
+                equal: true,
+                active: true,
+            },
+        );
+    state.ref.bump_local(slot0);
+    state.ref.mark_aliased(slot0);
+    state.tx.aliased_locals.push(false);
+    std.panic.assert_eq(state.ref.local_version(slot0), 1u32);
+    std.panic.assert_eq(state.tx.aliased_locals.len(), 2usize);
+    std.panic.assert(state.tx.aliased_locals[0usize].* and not state.tx.aliased_locals[1usize].*);
+
+    -- Outer speculative probe mutates every tracked structure, including in-place edits.
+    let outer_tx = state.ref.begin_expr_trial();
+    unit
+        .type_tests
+        .push(
+            unit_elab.TypeTest {
+                lhs: TypeRef.pure_core(TermId.ty_i32),
+                rhs: TypeRef.pure_core(TermId.ty_bool),
+                equal: false,
+            },
+        );
+    state
+        .tx
+        .occurrence_facts
+        .push(exprs.OccurrenceFact { slot: slot1, version: 0u32, refined: TypeRef.pure_core(TermId.ty_bool) });
+    state
+        .tx
+        .null_checks
+        .push(
+            exprs.NullCheck {
+                expr: e1,
+                slot: slot1,
+                version: 0u32,
+                non_null_on_true: false,
+                inner: TypeRef.pure_core(TermId.ty_bool),
+            },
+        );
+    state.tx.shape_tests.push(shape_guards.Test { subject: TermId.ty_bool, axis: 2u32, positive: false });
+    state
+        .tx
+        .issues
+        .push(CompilerDiag.new(luna_base.diag_codes.E2901, .error_sev, span, "speculative outer"));
+    state
+        .tx
+        .facts
+        .push(
+            diagnostics.Refinement {
+                left: TermId.ty_bool,
+                right: TermId.ty_u64,
+                condition: span,
+                equal: false,
+                active: true,
+            },
+        );
+    state.tx.deactivate_fact(0usize);
+    state.ref.bump_local(slot0);
+    state.ref.mark_aliased(slot1);
+    state.ref.bump_aliased();
+    std.panic.assert_eq(unit.type_tests.len(), 2usize);
+    std.panic.assert_eq(state.tx.occurrence_facts.len(), 2usize);
+    std.panic.assert_eq(state.tx.null_checks.len(), 2usize);
+    std.panic.assert_eq(state.tx.shape_tests.len(), 2usize);
+    std.panic.assert_eq(state.tx.issues.len(), 2usize);
+    std.panic.assert_eq(state.tx.facts.len(), 2usize);
+    std.panic.assert(not state.tx.facts[0usize].active.*);
+    std.panic.assert_eq(state.ref.local_version(slot0), 3u32);
+    std.panic.assert(state.tx.aliased_locals[1usize].*);
+
+    -- Nested speculative probe inside the outer probe rolls back only its own edits.
+    let inner_tx = state.ref.begin_expr_trial();
+    unit
+        .type_tests
+        .push(
+            unit_elab.TypeTest {
+                lhs: TypeRef.pure_core(TermId.ty_u8),
+                rhs: TypeRef.pure_core(TermId.ty_u16),
+                equal: true,
+            },
+        );
+    state
+        .tx
+        .issues
+        .push(CompilerDiag.new(luna_base.diag_codes.E2901, .error_sev, span, "speculative inner"));
+    state.ref.bump_local(slot0);
+    std.panic.assert_eq(unit.type_tests.len(), 3usize);
+    std.panic.assert_eq(state.ref.local_version(slot0), 4u32);
+    state.ref.rollback_expr_trial(inner_tx);
+    std.panic.assert_eq(unit.type_tests.len(), 2usize);
+    std.panic.assert_eq(state.tx.issues.len(), 2usize);
+    std.panic.assert_eq(state.ref.local_version(slot0), 3u32);
+
+    -- Rolling back the outer speculative probe restores every field to exact baseline.
+    state.ref.rollback_expr_trial(outer_tx);
+    std.panic.assert_eq(unit.trial_depth, 0u32);
+    std.panic.assert_eq(unit.type_tests.len(), 1usize);
+    std.panic.assert_eq(state.tx.occurrence_facts.len(), 1usize);
+    std.panic.assert_eq(state.tx.null_checks.len(), 1usize);
+    std.panic.assert_eq(state.tx.shape_tests.len(), 1usize);
+    std.panic.assert_eq(state.tx.issues.len(), 1usize);
+    std.panic.assert_eq(state.tx.facts.len(), 1usize);
+    std.panic.assert(state.tx.facts[0usize].active.*);
+    std.panic.assert_eq(state.ref.local_version(slot0), 1u32);
+    std.panic.assert_eq(state.tx.aliased_locals.len(), 2usize);
+    std.panic.assert(state.tx.aliased_locals[0usize].* and not state.tx.aliased_locals[1usize].*);
+}

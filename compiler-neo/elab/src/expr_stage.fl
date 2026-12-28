@@ -508,7 +508,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             } else {
                 -- The fold itself failed. Record its cause alongside the
                 -- expression so callers do not synthesize a second error.
-                self.issues.push(diag);
+                self.tx.issues.push(diag);
                 failed = true;
             }
         }
@@ -857,7 +857,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn private_source(*self, w: *CodeWitness) -> &self !ElabErr *BodyIr {
         let index = w.source_slot.*.as(usize);
         return error ElabErr.InvalidDeclaration while index == 0usize;
-        let src? = self.generator_sources.get_ref(index - 1usize) else {
+        let src? = self.tx.generator_sources.get_ref(index - 1usize) else {
             return error ElabErr.InvalidDeclaration;
         }
         return error ElabErr.InvalidDeclaration while src.owner.* != w.owner.*;
@@ -909,9 +909,9 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
 
             -- A runtime `const` holding a contextual code/pattern fragment was
-            -- materialized into `self.fragments` before its temporary IR rolled back.
-            for f in 0usize..self.fragments.len() {
-                continue while self.fragments.get_ref(f).unwrap().local.* != slot;
+            -- materialized into `self.tx.fragments` before its temporary IR rolled back.
+            for f in 0usize..self.tx.fragments.len() {
+                continue while self.tx.fragments.get_ref(f).unwrap().local.* != slot;
                 if not hydrated.contains(f) {
                     hydrated.push(f);
                 }
@@ -930,7 +930,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let pt = self.pt.*;
         let unit = self.unit.*;
         var events = Vec<host.Event>.new();
-        self.generator_sources.clear();
+        self.tx.generator_sources.clear();
         let input = self.input.*;
         let body = unit.body.body;
         let answer =
@@ -941,7 +941,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 events.ref,
                 input.ref,
                 implicit_site,
-                self.generator_sources,
+                self.tx.generator_sources,
                 allow_data,
             );
         self.unit.*.budgets.steps.* = budget.max_steps;
@@ -984,15 +984,15 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let body = self.unit.*.body.body;
         let view = BodyExprView<.body = body> { id: code }
         if view is .local_read(slot) do {
-            for i in 0usize..self.fragments.len() {
-                let item = self.fragments.get_ref(i).unwrap();
+            for i in 0usize..self.tx.fragments.len() {
+                let item = self.tx.fragments.get_ref(i).unwrap();
                 continue while item.local.* != slot;
                 return error ElabErr.TypeMismatch while not item.proof.is_pattern.*
                     or item.proof.ty.* != t.core
                     or ty(item.proof.result.*) != subject;
                 self.unit.*.body.rollback(mark);
                 let ports = self.declare_pattern_ports(n, t.core, site, origin)!;
-                let frozen = self.fragments.get_ref(i).unwrap();
+                let frozen = self.tx.fragments.get_ref(i).unwrap();
                 return copy_pattern_into(
                     self,
                     self.unit.*.body,
@@ -1080,15 +1080,15 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn hydrate_fragment_binding(*self, n: HirNode, index: usize) -> !ElabErr ExprId {
-        let target_local = self.fragments.get_ref(index).unwrap().local.*;
-        let is_pat = self.fragments.get_ref(index).unwrap().proof.is_pattern.*;
-        let frag_ty = self.fragments.get_ref(index).unwrap().proof.ty.*;
-        let port_count = self.fragments.get_ref(index).unwrap().proof.ports.len();
+        let target_local = self.tx.fragments.get_ref(index).unwrap().local.*;
+        let is_pat = self.tx.fragments.get_ref(index).unwrap().proof.is_pattern.*;
+        let frag_ty = self.tx.fragments.get_ref(index).unwrap().proof.ty.*;
+        let port_count = self.tx.fragments.get_ref(index).unwrap().proof.ports.len();
         var words = Vec<BodyOperand>.new();
         words.push(.word(port_count.as(u32)));
         var fresh_ports = Vec<CodePort>.new();
         for j in 0usize..port_count {
-            let port = self.fragments.get_ref(index).unwrap().proof.ports.get(j).unwrap();
+            let port = self.tx.fragments.get_ref(index).unwrap().proof.ports.get(j).unwrap();
             let fresh = self
                 .unit
                 .*
@@ -1109,7 +1109,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.push(.local(fresh));
             fresh_ports.push(CodePort { name: port.name, local: fresh, ty: port.ty });
         }
-        let frozen = self.fragments.get_ref(index).unwrap();
+        let frozen = self.tx.fragments.get_ref(index).unwrap();
         let head: BodyOperand = if is_pat {
             let pat =
                 copy_pattern_into(
@@ -1275,7 +1275,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.unit.*.body.rollback(mark);
         let local = self.declare(name, t, false, true)!;
         self
-            .fragments
+            .tx.fragments
             .push(
                 LocalFragment {
                     local: local,

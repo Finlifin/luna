@@ -145,6 +145,27 @@ fn run_walk(
         bc.code.push(word(body.param_count.*.as(u32)));
     }
 
+    let res = run_walk_frame(vm, body, bc, args, root, expression, scoped_types, f, source_slot)#;
+    if vm is machine? do {
+        machine.leave(f);
+    }
+    res
+}
+
+fn run_walk_frame(
+    vm: ?*Vm,
+    body: *BodyIr<.A = A, .allocator = a>,
+    bc: *ComptimeBc,
+    args: Vec<ComptimeVal>,
+    root: ExprId,
+    expression: ?ExprId,
+    scoped_types: Slice<luna_body_ir.ExprId>,
+    f: Frame,
+    source_slot: u32,
+) -> #[
+    comptime_host_observe,
+    comptime_side_effect,
+] !ComptimeErr ComptimeVal where A :- Allocator, quote a: lift *A {
     let locals = body.locals_slice();
     for i in 0usize..locals.len() {
         let ty = locals[i].ty.core.*;
@@ -205,8 +226,7 @@ fn run_walk(
     }
 
     let result = walk.result;
-    if vm is machine? do {
-        machine.leave(f);
+    if vm.is_some() {
         result.ok_or(ComptimeErr.InvalidBody)
     } else {
         let _ = walk.jump(HALT, 0u32, 0u32)!;
@@ -344,27 +364,74 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
         let machine? = self.vm.* else { return emit(self.bc.*, inst, tail); }
         if inst.op == 40u8 or inst.op == 41u8 or inst.op == 155u8 {
             let closure = machine.is_closure(self.frame.*, inst)!;
-            let argv = machine.arguments(self.frame.*, tail)!;
-            let ret = if closure is value? do {
-                self.invoke_closure(machine, value, argv.ref)#!
+            var argv = machine.arguments(self.frame.*, tail)!;
+            let call_res: !ComptimeErr ComptimeVal = if closure is value? do {
+                self.invoke_closure(machine, value, argv.ref)#
             } else {
-                let target = machine.callable(self.frame.*, inst)!;
-                let bound = machine.instance_of(self.frame.*, inst)!;
-
-                if target == self.body.*.owner.* and bound == self.frame.*.instance {
-                    -- Promote recursion to the iterative bytecode stack before
-                    -- another tree walk could consume the host thread stack.
-                    let code = engine.compile_body_to_bc(self.body.*)!;
-                    tier1.run(machine, code.ref, argv.as_slice(), .instance = bound)#!
+                let target_res = machine.callable(self.frame.*, inst);
+                if target_res is target! do {
+                    let bound_res = machine.instance_of(self.frame.*, inst);
+                    if bound_res is bound! do {
+                        if target == self.body.*.owner.* and bound == self.frame.*.instance {
+                            -- Promote recursion to the iterative bytecode stack before
+                            -- another tree walk could consume the host thread stack.
+                            let code_res = if machine.workspace.* is cache? do {
+                                cache.get_or_compile_bc_local(machine.pool.*.session_id(), self.body.*)
+                            } else {
+                                engine.compile_body_to_bc(self.body.*)
+                            }
+                            if code_res is code! do {
+                                tier1.run(machine, code.ref, argv.as_slice(), .instance = bound)#
+                            } else if code_res is error err do {
+                                error err
+                            } else {
+                                error ComptimeErr.InvalidBody
+                            }
+                        } else {
+                            machine.external(target, argv.as_slice(), .instance = bound)#
+                        }
+                    } else if bound_res is error err do {
+                        error err
+                    } else {
+                        error ComptimeErr.InvalidBody
+                    }
+                } else if target_res is error err do {
+                    error err
                 } else {
-                    machine.external(target, argv.as_slice(), .instance = bound)#!
+                    error ComptimeErr.InvalidBody
                 }
             }
 
-            for i in 0usize..argv.len() {
-                let arg = argv.get(i).unwrap();
+            if call_res is error err do {
+                var idx = argv.len();
+                while idx > 0usize {
+                    idx -= 1usize;
+                    let arg = argv.get(idx).unwrap();
+                    if arg.as_slot_ref().is_some() {
+                        let _ = machine.release_receiver(arg);
+                    }
+                }
+                return error err;
+            }
+            let ret = call_res!;
+
+            var idx = argv.len();
+            while idx > 0usize {
+                idx -= 1usize;
+                let arg = argv.get(idx).unwrap();
                 if arg.as_slot_ref().is_some() {
-                    machine.release_receiver(arg)!;
+                    machine.release_receiver(arg)! {
+                        err => {
+                            while idx > 0usize {
+                                idx -= 1usize;
+                                let rem = argv.get(idx).unwrap();
+                                if rem.as_slot_ref().is_some() {
+                                    let _ = machine.release_receiver(rem);
+                                }
+                            }
+                            return error err;
+                        },
+                    }
                 }
             }
 

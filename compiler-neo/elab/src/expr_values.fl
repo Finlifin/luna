@@ -203,7 +203,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     diagnostics.label(d.ref, file.span(edge), "field visibility declared here");
                     diagnostics
                         .help(d.ref, "use a public accessor or access the field from its defining scope");
-                    self.issues.push(d);
+                    self.tx.issues.push(d);
 
                     return error ElabErr.InvalidExpression;
                 }
@@ -811,8 +811,8 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
     fn field_arguments(*self) -> !ElabErr Vec<TypeRef> {
         let decl? = self.input.default_owner.* else { return Vec<TypeRef>.new(); }
-        return Vec<TypeRef>.new() while self.field_defaults.is_empty();
-        let (instance, _) = self.field_defaults.get(self.field_defaults.len() - 1usize).unwrap();
+        return Vec<TypeRef>.new() while self.tx.field_defaults.is_empty();
+        let (instance, _) = self.tx.field_defaults.get(self.tx.field_defaults.len() - 1usize).unwrap();
         return Vec<TypeRef>.new() while self.nominal(instance.core) != decl;
         var values = Vec<TypeRef>.new();
         let core = instance.core;
@@ -839,8 +839,8 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             continue while not (field.element matches .clause(.field)) or field.name != key;
 
             let source? = file.hir.child(edge, 1usize) else { return null; }
-            for j in 0usize..self.field_defaults.len() {
-                let (instance, name) = self.field_defaults.get(j).unwrap();
+            for j in 0usize..self.tx.field_defaults.len() {
+                let (instance, name) = self.tx.field_defaults.get(j).unwrap();
 
                 return error self
                     .reject(
@@ -856,7 +856,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let previous = self.scope_start.*;
             let bound = self.spec_call.*;
             let mark = self.unit.*.slots.len();
-            self.field_defaults.push((t, key));
+            self.tx.field_defaults.push((t, key));
             let caller = self.input.default_owner.*;
             var definition = self.input.*.for_decl(decl).unwrap();
             definition.default_owner = decl;
@@ -870,7 +870,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             self.spec_call.* = bound;
             self.scope_start.* = previous;
             self.unit.*.slots.truncate(mark);
-            let _ = self.field_defaults.pop();
+            let _ = self.tx.field_defaults.pop();
             self.site.* = site;
 
             return result!;

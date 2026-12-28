@@ -5,13 +5,15 @@
     running user code or handling a host effect.
 -}
 use arena.ComptimeArena;
-use engine.{ComptimeErr, VmBudget, compile_body_to_bc, comptime_host_observe, comptime_side_effect, values}
+use bc_cache.{BcCacheKey, BcCacheStats, ComptimeBcCache}
+use engine.{ComptimeBc, ComptimeErr, VmBudget, comptime_host_observe, comptime_side_effect, values}
 use kernel.Vm;
 use luna_base.{DeclId, Digest128, StableHasher}
 use luna_body_ir.BodyIr;
 use luna_fcu.{Fcu, Observation, PerThread}
 use luna_pool.{RawTermTag, SemanticPool, TermId}
 use std.collections.HashMap;
+use std.mem.Allocator;
 use std.prelude.*;
 use std.sync.{RwLock, Send, Sync}
 
@@ -43,6 +45,7 @@ unsafe impl Sync for Entries {}
 
 pub struct ComptimeMemo {
     entries: RwLock<Entries>,
+    bc_cache: ComptimeBcCache,
 }
 
 unsafe impl Send for ComptimeMemo {}
@@ -54,7 +57,51 @@ impl ComptimeMemo {
         Self {
             entries: RwLock<Entries>
                 .new(Entries { heads: HashMap<u64, usize>.new(), calls: Vec<MemoizedCall>.new() }),
+            bc_cache: ComptimeBcCache.new(),
         }
+
+    pub fn lookup_bc(*self, key: BcCacheKey) -> ?ComptimeBc
+    where
+        outcomes read(self) and modify(self.bc_cache) and io_effect(),
+    = self.bc_cache.lookup(key);
+
+    pub fn store_bc(*self, key: BcCacheKey, code: ComptimeBc)
+    where
+        outcomes modify(self) and io_effect(),
+    {
+        self.bc_cache.store(key, code);
+    }
+
+    pub fn get_or_compile_bc(
+        *self,
+        session: u64,
+        body: *BodyIr<.A = A, .allocator = a>,
+        .revision: ?Digest128 = null,
+        .instance: ?TermId = null,
+    ) -> !ComptimeErr ComptimeBc
+    where
+        A :- Allocator,
+        quote a: lift *A,
+        outcomes read(body) and modify(self) and io_effect(),
+    {
+        self.bc_cache.get_or_compile(session, body, .revision = revision, .instance = instance)
+    }
+
+    fn get_or_compile_bc_local(
+        *self,
+        session: u64,
+        body: *BodyIr<.A = A, .allocator = a>,
+        .revision: ?Digest128 = null,
+        .instance: ?TermId = null,
+    ) -> !ComptimeErr ComptimeBc
+    where
+        A :- Allocator,
+        quote a: lift *A,
+    {
+        self.bc_cache.get_or_compile_local(session, body, .revision = revision, .instance = instance)
+    }
+
+    pub fn bc_stats(*self) -> BcCacheStats = self.bc_cache.stats();
 
     fn acquire(*self, limit: usize) -> ComptimeArena {
         let guard = self.entries.write();
@@ -243,13 +290,14 @@ pub fn eval_memoized(
     budget: *VmBudget,
     revision: Digest128,
     deps: Slice<Observation>,
+    .instance: ?TermId = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId
 where
     quote fcu: *Fcu,
     outcomes
         modify(cache, pt, fcu, body, budget.max_steps)
             and read(budget, args, deps)
-            and kill(pt.scratch(), cache.entries)
+            and kill(pt.scratch(), cache.entries, cache.bc_cache)
             and io_effect(),
 {
     -- The caller can replay dependencies from this thread's own
@@ -270,6 +318,7 @@ where
             revision,
             replay.ref,
             observed.ref,
+            .instance = instance,
             .local = pt.pool_local,
         )#;
     for i in 0usize..observed.len() {
@@ -287,12 +336,15 @@ fn compute(
     revision: Digest128,
     deps: *Vec<Observation>,
     observed: *Vec<Observation>,
+    .instance: ?TermId = null,
     .local: ?*luna_pool.PoolLocal = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId {
     let root? = body.root.* else { return error ComptimeErr.InvalidBody; }
     let ty? = body.ty_of(root) else { return error ComptimeErr.InvalidBody; }
     let flags = body.flags.*;
-    var eligible = not flags.has_runtime_envs and not ty.has_runtime_env();
+    -- Generic instantiations bind lexical type parameters outside `args` and
+    -- must never enter or read the uninstantiated declaration memo table.
+    var eligible = instance.is_none() and not flags.has_runtime_envs and not ty.has_runtime_env();
 
     for i in 0usize..args.len() {
         eligible = eligible and closed(pool, args[i].*, 0usize);
@@ -338,14 +390,24 @@ fn compute(
     let compiled = flags.has_loops or body.expr_count() > 64usize;
 
     if compiled {
-        code = compile_body_to_bc(body)!;
+        code = cache.get_or_compile_bc_local(session, body, .revision = revision)!;
     }
 
     var vm = Vm.new(pool, budget.*, .workspace = cache, .local = local);
+    var result_type = ty.core;
+    if instance is inst_key? do {
+        var prefix = 0usize;
+        if body.impl_frame.* is frame? do {
+            if frame.nested {
+                prefix = frame.prefix();
+            }
+        }
+        result_type = vm.instance_result(decl, ty.core, inst_key, prefix)!;
+    }
     let output = if compiled {
-        tier1.run(vm.ref, code.ref, argv.as_slice())#
+        tier1.run(vm.ref, code.ref, argv.as_slice(), .instance = instance)#
     } else {
-        tier0.run(vm.ref, body, code.ref, argv)#
+        tier0.run(vm.ref, body, code.ref, argv, .instance = instance)#
     }
 
     budget.max_steps.* -= vm.spent;
@@ -353,7 +415,7 @@ fn compute(
     let spent = vm.spent;
     observed.extend_from_slice(vm.observed.as_slice());
 
-    let term = vm.finish(output, ty.core, cache)!;
+    let term = vm.finish(output, result_type, cache)!;
     if eligible and replayable and closed(pool, term, 0usize) {
         let published = Query {
             session: session,

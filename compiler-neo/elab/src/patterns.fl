@@ -116,7 +116,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let scope? = self.alternatives.* else {
             let slot = self.declare(name, subject, mutable, false)!;
             if self.observing_pattern.* {
-                self.observed_slots.push(slot);
+                self.tx.observed_slots.push(slot);
             }
             return slot;
         }
@@ -805,7 +805,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 "supply one pattern per payload field, using `_` for unused values"
             }
             diagnostics.help(d.ref, hint);
-            self.issues.push(d);
+            self.tx.issues.push(d);
             return error ElabErr.InvalidPattern;
         }
         var fields = Vec<?PatId>.new();
@@ -4511,7 +4511,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                             warning.ref,
                             "remove the redundant arm or place a more specific pattern first",
                         );
-                    self.unreachable.push(warning);
+                    self.tx.unreachable.push(warning);
                 }
             }
         }
@@ -4741,8 +4741,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let e_sched = u.scheduler.checkpoint();
                 let e_slots = u.slots.len();
                 let e_uninit = u.uninitialized.len();
-                let e_issues = self.issues.len();
-                let e_unreachable = self.unreachable.len();
+                let e_issues = self.tx.issues.len();
+                let e_unreachable = self.tx.unreachable.len();
                 let attempt = self.check(else_id, a);
                 self.unit.*.ptc.rollback(e_ptc);
                 if attempt is checked! do {
@@ -4756,8 +4756,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     self.unit.*.inf.rollback(e_inf);
                     self.unit.*.overlay.rollback(e_ov);
                     self.unit.*.body.rollback(e_body);
-                    self.issues.truncate(e_issues);
-                    self.unreachable.truncate(e_unreachable);
+                    self.tx.issues.truncate(e_issues);
+                    self.tx.unreachable.truncate(e_unreachable);
                     let retry_ptc = self.unit.*.ptc.checkpoint();
                     let r_sched = self.unit.*.scheduler.checkpoint();
                     let retry = self.check(else_id, null);
@@ -4781,8 +4781,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                             self.unit.*.inf.rollback(e_inf);
                             self.unit.*.overlay.rollback(e_ov);
                             self.unit.*.body.rollback(e_body);
-                            self.issues.truncate(e_issues);
-                            self.unreachable.truncate(e_unreachable);
+                            self.tx.issues.truncate(e_issues);
+                            self.tx.unreachable.truncate(e_unreachable);
                             self.check(else_id, a)!
                         }
                     } else {
@@ -4793,8 +4793,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         self.unit.*.inf.rollback(e_inf);
                         self.unit.*.overlay.rollback(e_ov);
                         self.unit.*.body.rollback(e_body);
-                        self.issues.truncate(e_issues);
-                        self.unreachable.truncate(e_unreachable);
+                        self.tx.issues.truncate(e_issues);
+                        self.tx.unreachable.truncate(e_unreachable);
                         self.check(else_id, a)!
                     }
                 } else {
@@ -4980,8 +4980,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let before_yes_staged = u.staged.checkpoint();
         let before_yes_sched = u.scheduler.checkpoint();
         let before_yes_uninit = u.uninitialized.len();
-        let before_yes_issues = self.issues.len();
-        let before_yes_unreachable = self.unreachable.len();
+        let before_yes_issues = self.tx.issues.len();
+        let before_yes_unreachable = self.tx.unreachable.len();
 
         var domains = PatternDomains {}
         var p = self.pattern(pat_id, self.value_type(value), domains.ref)! {
@@ -5020,8 +5020,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 self.unit.*.inf.rollback(before_yes_inf);
                 self.unit.*.overlay.rollback(before_yes_ov);
                 self.unit.*.body.rollback(before_yes_body);
-                self.issues.truncate(before_yes_issues);
-                self.unreachable.truncate(before_yes_unreachable);
+                self.tx.issues.truncate(before_yes_issues);
+                self.tx.unreachable.truncate(before_yes_unreachable);
                 domains = PatternDomains {}
                 p = self.pattern(pat_id, self.value_type(value), domains.ref)!;
                 yes = self.check(yes_id, b)!;
@@ -5044,8 +5044,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let e_sched = self.unit.*.scheduler.checkpoint();
                 let e_slots = self.unit.*.slots.len();
                 let e_uninit = self.unit.*.uninitialized.len();
-                let e_issues = self.issues.len();
-                let e_unreachable = self.unreachable.len();
+                let e_issues = self.tx.issues.len();
+                let e_unreachable = self.tx.unreachable.len();
                 let attempt = self.check(else_id, a);
                 self.unit.*.ptc.rollback(e_ptc);
                 if attempt is checked! do {
@@ -5059,8 +5059,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     self.unit.*.inf.rollback(e_inf);
                     self.unit.*.overlay.rollback(e_ov);
                     self.unit.*.body.rollback(e_body);
-                    self.issues.truncate(e_issues);
-                    self.unreachable.truncate(e_unreachable);
+                    self.tx.issues.truncate(e_issues);
+                    self.tx.unreachable.truncate(e_unreachable);
                     let retry_ptc = self.unit.*.ptc.checkpoint();
                     let r_sched = self.unit.*.scheduler.checkpoint();
                     let retry = self.check(else_id, null);
@@ -5084,8 +5084,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                             self.unit.*.inf.rollback(e_inf);
                             self.unit.*.overlay.rollback(e_ov);
                             self.unit.*.body.rollback(e_body);
-                            self.issues.truncate(e_issues);
-                            self.unreachable.truncate(e_unreachable);
+                            self.tx.issues.truncate(e_issues);
+                            self.tx.unreachable.truncate(e_unreachable);
                             self.check(else_id, a)!
                         }
                     } else {
@@ -5096,8 +5096,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         self.unit.*.inf.rollback(e_inf);
                         self.unit.*.overlay.rollback(e_ov);
                         self.unit.*.body.rollback(e_body);
-                        self.issues.truncate(e_issues);
-                        self.unreachable.truncate(e_unreachable);
+                        self.tx.issues.truncate(e_issues);
+                        self.tx.unreachable.truncate(e_unreachable);
                         self.check(else_id, a)!
                     }
                 } else {
@@ -5230,9 +5230,9 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         } else {
             self.check_selector(source, null, stage_selector, .deliver_value = true)!
         }
-        let mark = self.observed_slots.len();
+        let mark = self.tx.observed_slots.len();
         let result = self.match_arms(n, tag, want, value, observing);
-        self.observed_slots.truncate(mark);
+        self.tx.observed_slots.truncate(mark);
         result
     }
 

@@ -219,3 +219,396 @@ test dynamic_callee_digest_replays_to_new_callers_and_invalidates_on_change {
     std.panic.assert_eq(second, nested_call(pt.ref, cache.ref, body.ref, fresh, 31u64, 0u32));
     std.panic.assert_eq(cache.len(), 1usize);
 }
+
+fn loop_adder_body(owner_raw: u32) -> BodyIr {
+    var b = luna_body_ir.BodyIrBuilder.new(luna_base.DeclId.new(owner_raw).unwrap());
+    let t = execution_tests.ty(TermId.ty_u32);
+    let void = execution_tests.ty(TermId.ty_unit);
+    let n_param =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: t,
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let i_var =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: t,
+                    is_mutable: true,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let acc_var =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: t,
+                    is_mutable: true,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let zero = b.push_expr(RawOp.lit_u64, 0u64, t);
+    let one = b.push_expr(RawOp.lit_u64, 1u64, t);
+    let init_i = b.push_expr(RawOp.let_op, luna_body_ir.pack2(i_var.raw_u32(), zero.raw_u32()), void);
+    let init_acc = b.push_expr(RawOp.let_op, luna_body_ir.pack2(acc_var.raw_u32(), zero.raw_u32()), void);
+    let i_read = b.local_read(i_var).unwrap();
+    let n_read = b.local_read(n_param).unwrap();
+    let acc_read = b.local_read(acc_var).unwrap();
+    let cond = b.binary(RawOp.int_lt, i_read, n_read, execution_tests.ty(TermId.ty_bool)).unwrap();
+    let next_acc = b.binary(RawOp.int_add, acc_read, i_read, t).unwrap();
+    let set_acc =
+        b.push_expr(RawOp.assign_local, luna_body_ir.pack2(acc_var.raw_u32(), next_acc.raw_u32()), void);
+    let next_i = b.binary(RawOp.int_add, i_read, one, t).unwrap();
+    let set_i = b.push_expr(RawOp.assign_local, luna_body_ir.pack2(i_var.raw_u32(), next_i.raw_u32()), void);
+    let body_stmts = [set_acc, set_i];
+    let step = b.block(body_stmts.as_slice(), zero, void).unwrap();
+    let done = b.push_expr(RawOp.break_op, luna_body_ir.pack2(0u32, acc_read.raw_u32() + 1u32), t);
+    let arms = [luna_body_ir.BodyOperand.expr(step), luna_body_ir.BodyOperand.expr(done)];
+    let branch = b.packet_expr(RawOp.if_op, .expr(cond), arms.as_slice(), void).unwrap();
+    let cycle = b.push_expr(RawOp.loop_op, luna_body_ir.pack2(0u32, branch.raw_u32()), t);
+    let stmts = [init_i, init_acc];
+    let root = b.block(stmts.as_slice(), cycle, t).unwrap();
+    b.finish(root).unwrap()
+}
+
+fn loop_calling_helper_body(owner_raw: u32, helper_raw: u32) -> BodyIr {
+    var b = luna_body_ir.BodyIrBuilder.new(luna_base.DeclId.new(owner_raw).unwrap());
+    let t = execution_tests.ty(TermId.ty_u32);
+    let void = execution_tests.ty(TermId.ty_unit);
+    let n_param =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: t,
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let i_var =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: t,
+                    is_mutable: true,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let acc_var =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: t,
+                    is_mutable: true,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let zero = b.push_expr(RawOp.lit_u64, 0u64, t);
+    let one = b.push_expr(RawOp.lit_u64, 1u64, t);
+    let init_i = b.push_expr(RawOp.let_op, luna_body_ir.pack2(i_var.raw_u32(), zero.raw_u32()), void);
+    let init_acc = b.push_expr(RawOp.let_op, luna_body_ir.pack2(acc_var.raw_u32(), zero.raw_u32()), void);
+    let i_read = b.local_read(i_var).unwrap();
+    let n_read = b.local_read(n_param).unwrap();
+    let acc_read = b.local_read(acc_var).unwrap();
+    let cond = b.binary(RawOp.int_lt, i_read, n_read, execution_tests.ty(TermId.ty_bool)).unwrap();
+    let callee = b.push_expr(RawOp.function, helper_raw.as(u64), execution_tests.ty(TermId.ty_any));
+    let call_args = [i_read];
+    let helped = b.call(callee, call_args.as_slice(), t).unwrap();
+    let next_acc = b.binary(RawOp.int_add, acc_read, helped, t).unwrap();
+    let set_acc =
+        b.push_expr(RawOp.assign_local, luna_body_ir.pack2(acc_var.raw_u32(), next_acc.raw_u32()), void);
+    let next_i = b.binary(RawOp.int_add, i_read, one, t).unwrap();
+    let set_i = b.push_expr(RawOp.assign_local, luna_body_ir.pack2(i_var.raw_u32(), next_i.raw_u32()), void);
+    let body_stmts = [set_acc, set_i];
+    let step = b.block(body_stmts.as_slice(), zero, void).unwrap();
+    let done = b.push_expr(RawOp.break_op, luna_body_ir.pack2(0u32, acc_read.raw_u32() + 1u32), t);
+    let arms = [luna_body_ir.BodyOperand.expr(step), luna_body_ir.BodyOperand.expr(done)];
+    let branch = b.packet_expr(RawOp.if_op, .expr(cond), arms.as_slice(), void).unwrap();
+    let cycle = b.push_expr(RawOp.loop_op, luna_body_ir.pack2(0u32, branch.raw_u32()), t);
+    let stmts = [init_i, init_acc];
+    let root = b.block(stmts.as_slice(), cycle, t).unwrap();
+    b.finish(root).unwrap()
+}
+
+fn helper_inc_body(owner_raw: u32) -> BodyIr {
+    var b = luna_body_ir.BodyIrBuilder.new(luna_base.DeclId.new(owner_raw).unwrap());
+    let t = execution_tests.ty(TermId.ty_u32);
+    let x =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: t,
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let read = b.local_read(x).unwrap();
+    let one = b.push_expr(RawOp.lit_u64, 1u64, t);
+    let root = b.binary(RawOp.int_add, read, one, t).unwrap();
+    b.finish(root).unwrap()
+}
+
+test bc_cache_compiles_once_across_repeated_and_nested_loop_calls {
+    var pool = luna_pool.SemanticPool.new();
+    var cache = ComptimeMemo.new();
+    let top_body = loop_adder_body(40u32);
+
+    -- 5 top-level calls with 5 distinct arguments must compile `top_body` only once.
+    for n in 1u32..6u32 {
+        let arg = [pool.alloc_term(luna_pool.RawTermTag.val_int, n)];
+        var budget = VmBudget.default_budget();
+        let out =
+            (engine
+                .eval_body_comptime(
+                    pool.ref,
+                    top_body.ref,
+                    arg.as_slice(),
+                    budget.ref,
+                    .workspace = cache.ref,
+                )# {
+                comptime_host_observe(_req, _k) => std.panic.panic("unexpected host observe"),
+                comptime_side_effect(_op) => std.panic.panic("unexpected side effect"),
+            })
+                .unwrap();
+        let expected = (n * (n - 1u32)) / 2u32;
+        std.panic.assert_eq(pool.data_of(out), expected);
+    }
+    let stats_top = cache.bc_stats();
+    std.panic.assert_eq(stats_top.compiles, 1u64);
+    std.panic.assert_eq(stats_top.hits, 4u64);
+    std.panic.assert_eq(stats_top.entries, 1usize);
+
+    -- Nested loop calling `helper` 10 times across 2 top-level invocations:
+    -- `vm.loaded_codes` must avoid host round-trips on iterations 1..9, and
+    -- `ComptimeMemo`'s persistent `ComptimeBcCache` must compile `caller` and `helper` once each.
+    let caller_body = loop_calling_helper_body(41u32, 42u32);
+    let helper_body = helper_inc_body(42u32);
+    var host_bc = bc_cache.ComptimeBcCache.new();
+    var host_ensure_loads = 0u32;
+    let session = pool.session_id();
+    for run_idx in 0usize..2usize {
+        let n = if run_idx == 0usize { 10u32 } else { 8u32 }
+        let arg = [pool.alloc_term(luna_pool.RawTermTag.val_int, n)];
+        var budget = VmBudget.default_budget();
+        let out =
+            (engine
+                .eval_body_comptime(
+                    pool.ref,
+                    caller_body.ref,
+                    arg.as_slice(),
+                    budget.ref,
+                    .workspace = cache.ref,
+                )# {
+                comptime_host_observe(req, _k) => {
+                    let .ensure_body(id) = req else { std.panic.panic("unexpected host req"); }
+                    std.panic.assert_eq(id, luna_base.DeclId.new(42u32).unwrap());
+                    host_ensure_loads += 1u32;
+                    let bc = host_bc.get_or_compile(session, helper_body.ref).unwrap();
+                    resume engine.HostObserveReply.bytecode(bc);
+                },
+                comptime_side_effect(_op) => std.panic.panic("unexpected side effect"),
+            })
+                .unwrap();
+        -- sum_{i=0}^{n-1} (i + 1) = n * (n + 1) / 2
+        std.panic.assert_eq(pool.data_of(out), (n * (n + 1u32)) / 2u32);
+    }
+    -- Exactly 1 host load per VM invocation (not 10 + 8 = 18!).
+    std.panic.assert_eq(host_ensure_loads, 2u32);
+    let stats_top_all = cache.bc_stats();
+    -- Total unique compiled top-level functions: top_body(40), caller_body(41) == 2.
+    std.panic.assert_eq(stats_top_all.compiles, 2u64);
+    std.panic.assert_eq(stats_top_all.entries, 2usize);
+    -- Hits: 4 (top_body) + 1 (caller_body 2nd run) == 5.
+    std.panic.assert_eq(stats_top_all.hits, 5u64);
+    let stats_helper = host_bc.stats();
+    -- Helper compiled once across 2 VM runs * 18 nested loop invocations.
+    std.panic.assert_eq(stats_helper.compiles, 1u64);
+    std.panic.assert_eq(stats_helper.hits, 1u64);
+    std.panic.assert_eq(stats_helper.entries, 1usize);
+}
+
+test tier1_error_unwinds_depth_frames_and_receiver_borrow_locks {
+    let t = execution_tests.ty(TermId.ty_u32);
+    let unit = execution_tests.ty(TermId.ty_unit);
+    let mut_local = luna_body_ir.LocalMeta {
+        name: luna_base.SymId.empty,
+        ty: t,
+        is_mutable: true,
+        is_comptime: true,
+        is_param: false,
+        is_env_param: false,
+    }
+    -- Failing method taking a mutable value receiver and dividing by zero.
+    let failing_method = do {
+        var b = luna_body_ir.BodyIrBuilder.new(luna_base.DeclId.new(51u32).unwrap());
+        var meta = mut_local;
+        meta.is_param = true;
+        let _receiver = b.push_local(meta).unwrap();
+        let one = b.push_expr(RawOp.lit_u64, 1u64, t);
+        let zero = b.push_expr(RawOp.lit_u64, 0u64, t);
+        let boom = b.binary(RawOp.int_div_trunc, one, zero, t).unwrap();
+        b.finish(boom).unwrap()
+    }
+    -- Caller passes its local `x` by value-receiver borrow (`REF_ARG`) to `failing_method`.
+    let caller_body = do {
+        var b = luna_body_ir.BodyIrBuilder.new(luna_base.DeclId.new(50u32).unwrap());
+        let local = b.push_local(mut_local).unwrap();
+        let token = b.local_read(local).unwrap();
+        let init_val = b.push_expr(RawOp.lit_u64, 7u64, t);
+        let init = b.push_expr(RawOp.let_op, luna_body_ir.pack2(local.raw_u32(), init_val.raw_u32()), unit);
+        let fun = b.push_expr(RawOp.function, 51u64, execution_tests.ty(TermId.ty_any));
+        let args = [
+            luna_body_ir.BodyOperand.word(1u32),
+            .word(0u32),
+            .word(0u32),
+            .word(1u32),
+            .expr(token),
+        ];
+        let call = b.packet_expr(RawOp.call, .expr(fun), args.as_slice(), t).unwrap();
+        let lines = [init];
+        let root = b.block(lines.as_slice(), call, t).unwrap();
+        b.finish(root).unwrap()
+    }
+
+    var pool = luna_pool.SemanticPool.new();
+    let caller_bc = engine.compile_body_to_bc(caller_body.ref).unwrap();
+    let method_bc = engine.compile_body_to_bc(failing_method.ref).unwrap();
+    var vm = kernel.Vm.new(pool.ref, VmBudget.default_budget());
+
+    -- Push an outer sentinel slot at depth 0 and borrow it inside `failing_method` directly
+    -- to verify outer borrow locks are also unlocked when `tier1.run` errors out.
+    let sentinel = vm.slots.push(ComptimeVal.from_u64(99u64).unwrap(), TermId.ty_u32, 0u16).unwrap();
+    std.panic.assert_eq(sentinel, 0u32);
+
+    -- Case 1: Nested call fails mid-execution with DivideByZero while holding receiver borrow.
+    let res1 = tier1.run(vm.ref, caller_bc.ref, Slice<ComptimeVal>.empty())# {
+        comptime_host_observe(req, _k) => {
+            let .ensure_body(id) = req else { std.panic.panic("unexpected req"); }
+            std.panic.assert_eq(id, luna_base.DeclId.new(51u32).unwrap());
+            resume engine.HostObserveReply.bytecode(method_bc.ref.snapshot());
+        },
+        comptime_side_effect(_op) => std.panic.panic("unexpected side effect"),
+    }
+    std.panic.assert(res1 matches error ComptimeErr.DivideByZero);
+    std.panic.assert_eq(vm.depth, 0u32);
+    std.panic.assert_eq(vm.tier1_active, 0u32);
+    std.panic.assert_eq(vm.slots.len(), 1usize);
+    std.panic.assert_eq(vm.regs.len(), 0usize);
+    std.panic.assert_eq(vm.projected.len(), 0usize);
+
+    -- Case 2: Invoke fails on `CallDepthExceeded` BEFORE callee frame starts (pending receiver borrow).
+    vm.budget.max_call_depth = 1u32;
+    let res2 = tier1.run(vm.ref, caller_bc.ref, Slice<ComptimeVal>.empty())# {
+        comptime_host_observe(_req, _k) => std.panic.panic("should fail depth check before load_code"),
+        comptime_side_effect(_op) => std.panic.panic("unexpected side effect"),
+    }
+    std.panic.assert(res2 matches error ComptimeErr.CallDepthExceeded);
+    std.panic.assert_eq(vm.depth, 0u32);
+    std.panic.assert_eq(vm.tier1_active, 0u32);
+    std.panic.assert_eq(vm.slots.len(), 1usize);
+    std.panic.assert_eq(vm.regs.len(), 0usize);
+    std.panic.assert_eq(vm.projected.len(), 0usize);
+
+    -- Case 3: Invoke fails on `HostFailed` during `load_code` (pending receiver borrow).
+    vm.budget.max_call_depth = 16u32;
+    vm.loaded_codes.clear();
+    let res3 = tier1.run(vm.ref, caller_bc.ref, Slice<ComptimeVal>.empty())# {
+        comptime_host_observe(_req, _k) => resume engine.HostObserveReply.rejected(ComptimeErr.HostFailed),
+        comptime_side_effect(_op) => std.panic.panic("unexpected side effect"),
+    }
+    std.panic.assert(res3 matches error ComptimeErr.HostFailed);
+    std.panic.assert_eq(vm.depth, 0u32);
+    std.panic.assert_eq(vm.tier1_active, 0u32);
+    std.panic.assert_eq(vm.slots.len(), 1usize);
+    std.panic.assert_eq(vm.regs.len(), 0usize);
+    std.panic.assert_eq(vm.projected.len(), 0usize);
+
+    -- Outer sentinel slot remains completely unlocked and writable after all 3 error paths.
+    let borrow_tok = vm.slots.borrow(0usize).unwrap();
+    vm.slots.release(borrow_tok).unwrap();
+    vm.slots.assign(0usize, ComptimeVal.from_u64(123u64).unwrap()).unwrap();
+}
+
+test eval_memoized_never_caches_or_poisons_generic_instances {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u16);
+    var cache = ComptimeMemo.new();
+    let owner = luna_base.DeclId.new(60u32).unwrap();
+    var b = luna_body_ir.BodyIrBuilder.new(owner);
+    let formal = fc.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let root =
+        b.push_expr(RawOp.type_value, formal.raw_u32().as(u64), execution_tests.ty(TermId.ty_type));
+    let body = b.finish(root).unwrap();
+
+    let inst_bool = fc.ref.pool.application(.val_fn, owner, [TermId.ty_bool].as_slice());
+    let inst_u64 = fc.ref.pool.application(.val_fn, owner, [TermId.ty_u64].as_slice());
+    let rev = Digest128.hash_str("generic_id");
+    var cap1 = VmBudget.default_budget();
+    let r1 =
+        (eval_memoized(
+            cache.ref,
+            pt.ref,
+            body.ref,
+            Slice<TermId>.empty(),
+            cap1.ref,
+            rev,
+            Slice<Observation>.empty(),
+            .instance = inst_bool,
+        )# {
+            comptime_host_observe(_req, _k) => std.panic.panic("unexpected host observe"),
+            comptime_side_effect(_op) => std.panic.panic("unexpected side effect"),
+        })
+            .unwrap();
+    std.panic.assert_eq(r1, TermId.ty_bool);
+    std.panic.assert_eq(cache.len(), 0usize);
+
+    var cap2 = VmBudget.default_budget();
+    let r2 =
+        (eval_memoized(
+            cache.ref,
+            pt.ref,
+            body.ref,
+            Slice<TermId>.empty(),
+            cap2.ref,
+            rev,
+            Slice<Observation>.empty(),
+            .instance = inst_u64,
+        )# {
+            comptime_host_observe(_req, _k) => std.panic.panic("unexpected host observe"),
+            comptime_side_effect(_op) => std.panic.panic("unexpected side effect"),
+        })
+            .unwrap();
+    std.panic.assert_eq(r2, TermId.ty_u64);
+    std.panic.assert_eq(cache.len(), 0usize);
+}

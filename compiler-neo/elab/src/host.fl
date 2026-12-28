@@ -7,6 +7,7 @@ use input.UnitInput;
 use luna_base.{DeclId, DiagCode, DiagSpan, ItemRelSpan, SymId}
 use luna_body_ir.BodyIr;
 use luna_comptime.{
+    BcCacheKey,
     ComptimeErr,
     ComptimeMemo,
     ComptimeSideEffect,
@@ -38,15 +39,55 @@ fn load_published_bc(
     id: DeclId,
     has_instance: bool,
     .allow_inline: bool = false,
+    .memo: ?*ComptimeMemo = null,
 ) -> ?HostObserveReply {
     let source_meta = fc.decls.source(id);
+    let session = fc.pool.session_id();
+    if memo is cache? do {
+        if source_meta is src? do {
+            let key = BcCacheKey {
+                session: session,
+                decl: id,
+                revision: src.owner.body_hash,
+                instance: null,
+            }
+            if cache.lookup_bc(key) is cached? do {
+                if src.owner.modifiers.is_pure {
+                    return .observed_body {
+                        code: cached,
+                        header: src.owner.header_hash,
+                        body: src.owner.body_hash,
+                    }
+                }
+                return HostObserveReply.bytecode(cached);
+            }
+        }
+    }
     let loaded = fc.body_or_load(id)! {
         _ => return null,
     }
     let read = loaded?;
-    if not read.view().flags.*.has_inline_control or (allow_inline and has_instance) {
-        let bc = compile_body_to_bc(read.view())! {
-            _ => return failed(),
+    let has_inline = read.view().flags.*.has_inline_control;
+    if not has_inline or (allow_inline and has_instance) {
+        let bc = if not has_inline {
+            if memo is cache? do {
+                let rev: ?luna_base.Digest128 = if source_meta is src? do {
+                    src.owner.body_hash
+                } else {
+                    null
+                }
+                cache.get_or_compile_bc(session, read.view(), .revision = rev)! {
+                    _ => return failed(),
+                }
+            } else {
+                compile_body_to_bc(read.view())! {
+                    _ => return failed(),
+                }
+            }
+        } else {
+            compile_body_to_bc(read.view())! {
+                _ => return failed(),
+            }
         }
 
         if source_meta is src? do {
@@ -68,12 +109,13 @@ fn load_body(
     unit: *UnitElab,
     .instance: ?TermId = null,
     .sources: ?*Vec<BodyIr> = null,
+    .memo: ?*ComptimeMemo = null,
 ) -> HostObserveReply
 where
     quote fc: *Fcu,
     requires separated(input, fc.body_cache_view()),
 {
-    if load_published_bc(fc, id, instance.is_some()) is reply? do {
+    if load_published_bc(fc, id, instance.is_some(), .memo = memo) is reply? do {
         return reply;
     }
 
@@ -86,7 +128,7 @@ where
     let file_opt: ?UnitInput = if input.* is source? do { source.for_decl(id) } else { null }
     let file? = file_opt else {
         if instance.is_some() {
-            if load_published_bc(fc, id, true, .allow_inline = true) is reply? do {
+            if load_published_bc(fc, id, true, .allow_inline = true, .memo = memo) is reply? do {
                 return reply;
             }
         }
@@ -363,6 +405,7 @@ fn observe(
     input: ?UnitInput,
     .sources: ?*Vec<BodyIr> = null,
     .expression: ?luna_body_ir.ExprId = null,
+    .memo: ?*ComptimeMemo = null,
 ) -> HostObserveReply
 where
     quote fc: *Fcu,
@@ -370,6 +413,13 @@ where
     quote unit: *UnitElab,
     quote body: *BodyIr,
 {
+    let active_memo: ?*ComptimeMemo = if memo.is_some() {
+        memo
+    } else if input is src? do {
+        src.memo
+    } else {
+        null
+    }
     req match {
         .read_text(id) => {
             let s? = fc.strings.get(id) else { return failed(); }
@@ -436,7 +486,15 @@ where
             } else {
                 return failed() while not sigs.is_comptime_decl(fc, declaration);
             }
-            load_body(pt, declaration, input.ref, unit, .instance = instance, .sources = sources)
+            load_body(
+                pt,
+                declaration,
+                input.ref,
+                unit,
+                .instance = instance,
+                .sources = sources,
+                .memo = active_memo,
+            )
         },
 
         .ensure_body(id) => {
@@ -455,7 +513,7 @@ where
             } else {
                 return failed() while not sigs.is_comptime_decl(fc, id);
             }
-            load_body(pt, id, input.ref, unit, .sources = sources)
+            load_body(pt, id, input.ref, unit, .sources = sources, .memo = active_memo)
         },
 
         .decl_attributes(id) => infra_attrs.observe(pt, input, .declaration(id)),
@@ -649,7 +707,14 @@ fn execute(
             Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash),
             Observation.new(.src_header_hash, id.raw_u32().as(u64), src.owner.header_hash),
         ];
-        if root == .declaration and flags.is_pure and flags.is_comptime and session.is_none() {
+        -- Enforce `instance.is_none()` directly at the memoization boundary so
+        -- generic instantiations can never poison `ComptimeMemo`.
+        if root == .declaration
+            and flags.is_pure
+            and flags.is_comptime
+            and session.is_none()
+            and instance.is_none()
+        {
             if memo is cache? do {
                 return eval_memoized(cache, pt, body, args, cap, src.owner.body_hash, deps.as_slice())#;
             }
@@ -727,6 +792,7 @@ struct FoldContext where quote fc: *Fcu {
     unit: *UnitElab,
     body: *BodyIr,
     input: ?UnitInput,
+    memo: ?*ComptimeMemo = null,
 }
 
 -- Keep ownership of the complete substitution across effect resumptions.
@@ -755,11 +821,17 @@ where
 }
 
 impl FoldContext<fc> where quote fc: *Fcu {
-    fn query(*self, req: HostObserveReq, expression: ?luna_body_ir.ExprId) -> HostObserveReply {
+    fn query(
+        *self,
+        req: HostObserveReq,
+        expression: ?luna_body_ir.ExprId,
+        .memo: ?*ComptimeMemo = null,
+    ) -> HostObserveReply {
         let worker = self.pt.*;
         let region = self.unit.*;
         let source = self.body.*;
-        observe<fc, worker, region, source>(req, self.input.*, .expression = expression)
+        let active: ?*ComptimeMemo = if memo.is_some() { memo } else { self.memo.* }
+        observe<fc, worker, region, source>(req, self.input.*, .expression = expression, .memo = active)
     }
 }
 
@@ -874,13 +946,12 @@ where
     } else {
         null
     }
-    if instance.is_some() {
-        active = null;
-    }
     -- Keep callbacks in a stable frame outside the VM. The VM uses
     -- its own arguments, never a borrow of the observation frame.
+    -- `execute` and `eval_memoized` enforce `instance.is_none()` directly, so
+    -- `active` remains available here for arena pooling and `ComptimeBcCache`.
     var observation = RunObservation<fc> {
-        context: FoldContext<fc> { pt: pt, unit: unit, body: body, input: input },
+        context: FoldContext<fc> { pt: pt, unit: unit, body: body, input: input, memo: active },
         events: events,
         limit: budget.max_synth_defs.*,
     }

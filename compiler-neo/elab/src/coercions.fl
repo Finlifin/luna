@@ -462,11 +462,9 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 _ => return null,
             }
             -- Speculative resolution cannot commit inference or diagnostics.
-            let mark = self.unit.*.begin_trial();
-            let saved = self.issues.len();
+            let tx = self.begin_expr_trial();
             let selected = self.inherent_member(ty(all[0usize].*), meta.name, false);
-            self.unit.*.rollback_trial(mark);
-            self.issues.truncate(saved);
+            self.rollback_expr_trial(tx);
             let resolved = selected! {
                 _ => return null,
             }

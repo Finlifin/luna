@@ -429,8 +429,8 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
             return null while known matches .category(.product);
         }
-        for i in 0usize..self.tuple_domains.len() {
-            let other = self.tuple_domains.get(i).unwrap();
+        for i in 0usize..self.tx.tuple_domains.len() {
+            let other = self.tx.tuple_domains.get(i).unwrap();
             return null while other == t.core
                 or self.unit.*.ptc.prove(.ty_eq(other, t.core), .pool = fc.pool) matches .proved(_);
         }
@@ -450,7 +450,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         index: usize,
     ) -> !ElabErr Tuple<ExprId, LoopScope> {
         let mark = self.unit.*.slots.len();
-        let prior = self.indices.len();
+        let prior = self.tx.indices.len();
         let void = ty(TermId.ty_void);
         let advance = self.declare(SymId.empty, void, false, false)!;
         var index_name = SymId.empty;
@@ -469,7 +469,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         var element: ExprId = value;
 
         if item is actual? do {
-            self.indices.push(InlineIndex { slot: slot, domain: integer, value: index.as(i128) });
+            self.tx.indices.push(InlineIndex { slot: slot, domain: integer, value: index.as(i128) });
             let at = self.emit(n, RawOp.lit_u64, index.as(u64), ty(TermId.ty_usize));
             element = self.emit(n, RawOp.index, pack2(value.raw_u32(), at.raw_u32()), actual);
         } else {
@@ -558,7 +558,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             branch = self.branch(n, test_value, branch, null)!;
         }
 
-        self.indices.truncate(prior);
+        self.tx.indices.truncate(prior);
         self.unit.*.slots.truncate(mark);
         let block = self.finish_steps(n, setup.as_slice(), branch)!;
         let step = if scope.has_next { self.wrap_exits(n, advance, block)! } else { block }
@@ -828,7 +828,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
         while i < end or (limits.closed and i == end) {
             self.unit.*.budgets.spend(1u64)!;
-            self.indices.push(InlineIndex { slot: slot, domain: limits.domain, value: i });
+            self.tx.indices.push(InlineIndex { slot: slot, domain: limits.domain, value: i });
 
             let keep = if limits.guard is condition? do { self.inline_condition(condition)! } else { true }
             if keep {
@@ -856,7 +856,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
                 steps.push(body);
             }
-            let _ = self.indices.pop();
+            let _ = self.tx.indices.pop();
             break while i == end;
             i += 1i128;
         }

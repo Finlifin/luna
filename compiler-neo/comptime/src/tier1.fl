@@ -14,6 +14,7 @@ struct Progress {
     pc: usize,
     fuel: u64,
     result: ?ComptimeVal = null,
+    code_slot: ?usize = null,
 }
 
 derive Clone, Copy for Progress;
@@ -22,7 +23,6 @@ struct Caller {
     saved: Progress,
     arguments: Vec<ComptimeVal>,
     destination: u32,
-    loaded: bool,
 }
 
 enum Boundary {
@@ -43,12 +43,24 @@ enum Invocation {
     closure { args: *Vec<ComptimeVal>, value: ComptimeVal },
 }
 
-fn start(vm: *Vm, bc: *ComptimeBc, invocation: Invocation) -> !ComptimeErr Progress {
+fn init_direct_locals(vm: *Vm, bc: *ComptimeBc, f: Frame, owned: *Vec<ComptimeVal>) -> !ComptimeErr void {
+    for j in 1usize..bc.consts.len() {
+        let val: ?ComptimeVal = owned.get(j - 1usize);
+        vm.local(vm.specialize(f, bc.consts.get(j).unwrap())!, val)!;
+    }
+}
+
+fn start(
+    vm: *Vm,
+    bc: *ComptimeBc,
+    invocation: Invocation,
+    .code_slot: ?usize = null,
+) -> !ComptimeErr Progress {
     let fuel = vm.budget.max_steps.*.saturating_mul(64u64).saturating_add(64u64);
     let (args, instance) = invocation match {
         .closure { args, value } => {
             let (frame, entry) = vm.open_closure(bc, value, args)!;
-            return Progress { frame: frame, pc: entry, fuel: fuel }
+            return Progress { frame: frame, pc: entry, fuel: fuel, code_slot: code_slot }
         },
         .direct { args, instance } => (args, instance),
     }
@@ -66,11 +78,13 @@ fn start(vm: *Vm, bc: *ComptimeBc, invocation: Invocation) -> !ComptimeErr Progr
     var f = vm.enter(bc.frame_slots.*.as(usize))!;
     f.instance = instance;
     f.impl_prefix = bc.impl_prefix.*;
-    for j in 1usize..bc.consts.len() {
-        let val: ?ComptimeVal = owned.get(j - 1usize);
-        vm.local(vm.specialize(f, bc.consts.get(j).unwrap())!, val)!;
+    init_direct_locals(vm, bc, f, owned.ref)! {
+        err => {
+            vm.leave(f);
+            return error err;
+        },
     }
-    Progress { frame: f, pc: pc, fuel: fuel }
+    Progress { frame: f, pc: pc, fuel: fuel, code_slot: code_slot }
 }
 
 fn collect_tier1_gc(vm: *Vm, current: *Progress, callers: *Vec<Caller>) -> usize {
@@ -121,13 +135,65 @@ fn collect_tier1_gc(vm: *Vm, current: *Progress, callers: *Vec<Caller>) -> usize
     before.saturating_sub(vm.arena.live_bytes.*)
 }
 
+-- RAII guard guaranteeing that `vm.tier1_active`, `vm.depth`, active frames,
+-- and receiver borrow locks are unwound in strict LIFO order on every exit path.
+struct Tier1State {
+    vm: *Vm,
+    current: ?Progress = null,
+    callers: Vec<Caller> = Vec<Caller>.new(),
+    pending_args: Vec<ComptimeVal> = Vec<ComptimeVal>.new(),
+    active: bool = true,
+}
+
+fn release_receivers_best_effort(vm: *Vm, args: *Vec<ComptimeVal>) {
+    while args.pop() is arg? do {
+        if arg.as_slot_ref().is_some() {
+            let _ = vm.release_receiver(arg);
+        }
+    }
+}
+
+impl Tier1State {
+    fn enter_vm(vm: *Vm) -> Self {
+        vm.tier1_active.* += 1u32;
+        Self { vm: vm }
+    }
+
+    fn active_bc(*self, root_bc: *ComptimeBc) -> *ComptimeBc {
+        let cur = self.current.*.unwrap();
+        if cur.code_slot is slot? do {
+            return self.vm.*.loaded_bc_ptr(slot);
+        }
+        root_bc
+    }
+
+    fn unwind(*self) {
+        return while not self.active.*;
+        self.active.* = false;
+        let vm = self.vm.*;
+        release_receivers_best_effort(vm, self.pending_args);
+        if self.current.* is cur? do {
+            self.current.* = null;
+            vm.leave(cur.frame);
+        }
+        while self.callers.pop() is caller? do {
+            let saved_frame = caller.saved.frame;
+            var args = caller.arguments;
+            release_receivers_best_effort(vm, args.ref);
+            vm.leave(saved_frame);
+        }
+        vm.tier1_active.* -= 1u32;
+    }
+}
+
 fn run(
     vm: *Vm,
     bc: *ComptimeBc,
     args: Slice<ComptimeVal>,
     .instance: ?TermId = null,
+    .code_slot: ?usize = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
-    execute(vm, bc, .direct { args: args, instance: instance })#
+    run_loop(vm, bc, .direct { args: args, instance: instance }, .code_slot = code_slot)#
 }
 
 fn run_closure(
@@ -135,85 +201,98 @@ fn run_closure(
     bc: *ComptimeBc,
     args: *Vec<ComptimeVal>,
     value: ComptimeVal,
+    .code_slot: ?usize = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
-    execute(vm, bc, .closure { args: args, value: value })#
-}
-
-fn execute(
-    vm: *Vm,
-    bc: *ComptimeBc,
-    invocation: Invocation,
-) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
-    vm.tier1_active.* += 1u32;
-    let res = run_loop(vm, bc, invocation)#;
-    vm.tier1_active.* -= 1u32;
-    res
+    run_loop(vm, bc, .closure { args: args, value: value }, .code_slot = code_slot)#
 }
 
 fn run_loop(
     vm: *Vm,
     bc: *ComptimeBc,
     invocation: Invocation,
+    .code_slot: ?usize = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
-    var current = start(vm, bc, invocation)!;
-    var callers = Vec<Caller>.new();
-    var codes = Vec<ComptimeBc>.new();
+    var state = Tier1State.enter_vm(vm);
+    let res = run_state(state.ref, bc, invocation, code_slot)#;
+    state.ref.unwind();
+    res
+}
+
+fn run_state(
+    state: *Tier1State,
+    bc: *ComptimeBc,
+    invocation: Invocation,
+    code_slot: ?usize,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+    let vm = state.vm.*;
+    state.current.* = start(vm, bc, invocation, .code_slot = code_slot)!;
 
     while true {
-        let boundary = if codes.is_empty() {
-            advance(vm, bc, current.ref, callers.ref)#!
-        } else {
-            advance(vm, codes[codes.len() - 1usize], current.ref, callers.ref)#!
+        let cur_bc = state.active_bc(bc);
+        var active = state.current.*.unwrap();
+        let boundary = advance(vm, cur_bc, active.ref, state.callers)#! {
+            err => {
+                state.current.* = active;
+                return error err;
+            },
         }
+        state.current.* = active;
 
         boundary match {
             .finished(ret) => {
-                vm.leave(current.frame);
+                let done = state.current.*.unwrap();
+                state.current.* = null;
+                vm.leave(done.frame);
 
-                let caller? = callers.pop() else { return ret; }
-                if caller.loaded {
-                    codes.truncate(codes.len() - 1usize);
-                }
-
-                current = caller.saved;
-                for i in 0usize..caller.arguments.len() {
-                    let arg = caller.arguments.get(i).unwrap();
-
+                let caller? = state.callers.pop() else { return ret; }
+                let destination = caller.destination;
+                state.current.* = caller.saved;
+                state.pending_args.* = caller.arguments;
+                while state.pending_args.pop() is arg? do {
                     if arg.as_slot_ref().is_some() {
                         vm.release_receiver(arg)!;
                     }
                 }
 
-                vm.put(current.frame, caller.destination, ret)!;
+                vm.put(state.current.*.unwrap().frame, destination, ret)!;
                 if vm.arena.should_gc() {
-                    let _ = collect_tier1_gc(vm, current.ref, callers.ref);
+                    var gc_cur = state.current.*.unwrap();
+                    let _ = collect_tier1_gc(vm, gc_cur.ref, state.callers);
+                    state.current.* = gc_cur;
                 }
             },
             .invoke { target, instance: bound, closure: captured, arguments, destination } => {
+                state.pending_args.* = arguments;
                 return error ComptimeErr.CallDepthExceeded while vm.depth.* >= vm.budget.max_call_depth.*;
 
-                let owner = if codes.is_empty() { bc.owner.* } else { codes[codes.len() - 1usize].owner.* }
-                let load = target != owner or (captured.is_none() and bound != current.frame.instance);
-                if load {
-                    let next = vm.load_code(target, .instance = bound)#!;
-                    codes.push(next);
+                let saved = state.current.*.unwrap();
+                let owner = state.active_bc(bc).owner.*;
+                let same_code = target == owner and (captured.is_some() or bound == saved.frame.instance);
+                let next_slot: ?usize = if same_code {
+                    saved.code_slot
+                } else {
+                    vm.load_code_slot(target, .instance = bound)#!
                 }
 
-                callers
-                    .push(
-                        Caller {
-                            saved: current,
-                            arguments: arguments,
-                            destination: destination,
-                            loaded: load,
-                        },
-                    );
-                let argv = callers[callers.len() - 1usize].arguments;
-                let target_bc = if codes.is_empty() { bc } else { codes[codes.len() - 1usize] }
-                current = if captured is value? do {
-                    start(vm, target_bc, .closure { args: argv, value: value })!
+                var call_args = Vec<ComptimeVal>.with_capacity(state.pending_args.len());
+                call_args.extend_from_slice(state.pending_args.as_slice());
+                state.pending_args.clear();
+                state
+                    .callers
+                    .push(Caller { saved: saved, arguments: call_args, destination: destination });
+                state.current.* = null;
+
+                let argv = state.callers[state.callers.len() - 1usize].arguments;
+                let target_bc = if next_slot is slot? do { vm.loaded_bc_ptr(slot) } else { bc }
+                state.current.* = if captured is value? do {
+                    start(vm, target_bc, .closure { args: argv, value: value }, .code_slot = next_slot)!
                 } else {
-                    start(vm, target_bc, .direct { args: argv.as_slice(), instance: bound })!
+                    start(
+                        vm,
+                        target_bc,
+                        .direct { args: argv.as_slice(), instance: bound },
+                        .code_slot = next_slot,
+                    )!
                 }
             },
         }

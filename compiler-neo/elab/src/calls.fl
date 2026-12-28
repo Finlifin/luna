@@ -1153,7 +1153,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- Inline observation and deferred open inline control can see frozen
         -- arguments from an outer expansion. Keep the signature and its local
         -- alias symbolic together until the branch or loop is specialized.
-        return t while self.checking_inline.* and self.observed_types.contains(t);
+        return t while self.checking_inline.* and self.tx.observed_types.contains(t);
         let pool = fc.pool;
         let d = DeclId.new(pool.extra_word(t, 0usize).unwrap()).ok_or(ElabErr.InvalidDeclaration)!;
         let domain = self.signature_term(t, 1usize)!;
@@ -2701,7 +2701,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             args.as_slice(),
                         ) is d? do
                 {
-                    self.issues.push(d);
+                    self.tx.issues.push(d);
                     return error err;
                 }
                 let msg =
@@ -2728,7 +2728,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
 
                 diagnostics.help(d.ref, "check the number and names of the supplied arguments");
-                self.issues.push(d);
+                self.tx.issues.push(d);
                 return error err;
             },
         }
@@ -2884,7 +2884,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let staged_mark = self.unit.*.staged.checkpoint();
         let slots_mark = self.unit.*.slots.len();
         let uninit_mark = self.unit.*.uninitialized.len();
-        let issues_mark = self.issues.len();
+        let issues_mark = self.tx.issues.len();
 
         let gathered =
             self.gather(sig, clauses.metas.ref, env, clauses.owner, target_decl, args.ref, delayed);
@@ -2917,7 +2917,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 self.unit.*.staged.rollback(staged_mark);
                 self.unit.*.slots.truncate(slots_mark);
                 self.unit.*.uninitialized.truncate(uninit_mark);
-                self.issues.truncate(issues_mark);
+                self.tx.issues.truncate(issues_mark);
                 for i in 0usize..args.len() {
                     args[i].value.* = saved_values.get(i).unwrap();
                     args[i].default_binding.* = null;

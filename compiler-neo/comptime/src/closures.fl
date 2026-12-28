@@ -185,8 +185,9 @@ impl:environment Vm {
         v: ComptimeVal,
         args: *Vec<ComptimeVal>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
-        let bc = self.load_code(id)#!;
-        tier1.run_closure(self, bc.ref, args, v)#
+        let slot = self.load_code_slot(id)#!;
+        let bc = self.loaded_bc_ptr(slot);
+        tier1.run_closure(self, bc, args, v, .code_slot = slot)#
     }
 
     fn open_closure(
@@ -200,19 +201,34 @@ impl:environment Vm {
             > engine.MAX_COMPTIME_FRAME_SLOTS;
         var f = self.enter(bc.frame_slots.*.as(usize))!;
         f.closure = v;
-        for i in 1usize..bc.consts.len() {
-            self.local(bc.consts.get(i).unwrap(), null)!;
+        let entry = init_closure_frame(self, bc, f, args)! {
+            err => {
+                self.leave(f);
+                return error err;
+            },
         }
-        let expr = self.bind(f, args)!;
-        var pc = 1usize;
-        while pc + 5usize <= bc.code.len() {
-            let inst = bc.code.get(pc).unwrap();
-            if inst.op == RawOp.closure.code() and inst.payload.as(u32) == expr {
-                let entry = raw(bc.code.get(pc + 1usize).unwrap()).as(usize);
-                return (f, entry);
-            }
-            pc += 5usize + raw(bc.code.get(pc + 4usize).unwrap()).as(usize);
-        }
-        error ComptimeErr.InvalidBody
+        return (f, entry);
     }
+}
+
+fn init_closure_frame(
+    vm: *Vm,
+    bc: *ComptimeBc,
+    f: Frame,
+    args: *Vec<ComptimeVal>,
+) -> !ComptimeErr usize {
+    for i in 1usize..bc.consts.len() {
+        vm.local(bc.consts.get(i).unwrap(), null)!;
+    }
+    let expr = vm.bind(f, args)!;
+    var pc = 1usize;
+    while pc + 5usize <= bc.code.len() {
+        let inst = bc.code.get(pc).unwrap();
+        if inst.op == RawOp.closure.code() and inst.payload.as(u32) == expr {
+            let entry = raw(bc.code.get(pc + 1usize).unwrap()).as(usize);
+            return entry;
+        }
+        pc += 5usize + raw(bc.code.get(pc + 4usize).unwrap()).as(usize);
+    }
+    error ComptimeErr.InvalidBody
 }

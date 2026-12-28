@@ -196,11 +196,11 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         binder.trait_subject = self.probe_receiver.*;
         -- A fully unrolled loop has no local initializer for its index.
         -- Reuse the same physical slot evidence as a type expression.
-        if not self.indices.is_empty() {
-            binder.inline_indices = self.indices.as_slice();
+        if not self.tx.indices.is_empty() {
+            binder.inline_indices = self.tx.indices.as_slice();
         }
         if self.quote_scope.* is scope_id? do {
-            binder.quote_captures = cmtt.QuoteCaptures { scope: scope_id, locals: self.quote_captures }
+            binder.quote_captures = cmtt.QuoteCaptures { scope: scope_id, locals: self.tx.quote_captures }
         }
         binder.evidence = self.unit.*;
         if self.input.default_owner.*.is_some() {
@@ -209,7 +209,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         let args = self.field_arguments()!;
         if not args.is_empty() {
-            let (instance, _) = self.field_defaults.get(self.field_defaults.len() - 1usize).unwrap();
+            let (instance, _) = self.tx.field_defaults.get(self.tx.field_defaults.len() - 1usize).unwrap();
             if instance.has_runtime_env() {
                 atoms.clear();
                 scope.carriers.clear();

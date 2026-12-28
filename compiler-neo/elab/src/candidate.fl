@@ -22,6 +22,9 @@ use std.prelude.*;
 pub struct LocalMark {
     pub slots: usize,
     pub uninitialized: usize,
+    pub type_tests: usize = 0usize,
+    pub static_formals: usize = 0usize,
+    pub used_spec_override: bool = false,
     pub const_cases: usize,
     pub case_subst: usize,
     pub expected: ?TermId,

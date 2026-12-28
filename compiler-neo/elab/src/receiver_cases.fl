@@ -45,7 +45,7 @@ fn remember(
     return while state.kind(subject) != .ty_self;
     let head = input.hir.child(call, 0usize).unwrap();
     let callee? = input.resolved(head) else { return; }
-    state.classifiers.push(Definition { owner: state.source_owner(), slot: local, callee: callee });
+    state.tx.classifiers.push(Definition { owner: state.source_owner(), slot: local, callee: callee });
 }
 
 struct Entry {
@@ -151,7 +151,7 @@ fn routes(
 ) -> ?Vec<Route> where quote fc: *Fcu, OwnerPhase: Type {
     return null while not state.observing_inline.*
         or state.probe_receiver.*.is_some()
-        or state.classifiers.is_empty();
+        or state.tx.classifiers.is_empty();
     var b = Binder.open(fc, state.input.*, state.source_owner()).ok()?;
     let parent = b.ref.parent()?;
     let scope = b.input.owner(parent)?;
@@ -188,8 +188,8 @@ fn routes(
 
     let active = slot?;
     var callee: ?DeclId = null;
-    for i in 0usize..state.classifiers.len() {
-        let record = state.classifiers.get(i)?;
+    for i in 0usize..state.tx.classifiers.len() {
+        let record = state.tx.classifiers.get(i)?;
         if record.owner == state.source_owner() and record.slot == active {
             callee = record.callee;
         }

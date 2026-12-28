@@ -62,6 +62,292 @@ struct DefaultParamBinding {
 
 derive Clone, Copy for DefaultParamBinding;
 
+struct VersionUndo {
+    idx: usize,
+    prior: u32,
+}
+
+derive Clone, Copy for VersionUndo;
+
+-- O(1) snapshot mark for all rollbackable semantic state carried on `Expressions`.
+struct ExprTxMark {
+    occurrence_facts: usize,
+    null_checks: usize,
+    aliased_locals: usize,
+    aliased_trail: usize,
+    local_versions: usize,
+    version_trail: usize,
+    shape_tests: usize,
+    issues: usize,
+    facts: usize,
+    fact_active_trail: usize,
+    unreachable: usize,
+    unavailable: usize,
+    failed_reads: usize,
+    indices: usize,
+    tuple_domains: usize,
+    field_defaults: usize,
+    default_params: usize,
+    quote_captures: usize,
+    generator_sources: usize,
+    fragments: usize,
+    observed_types: usize,
+    classifiers: usize,
+    observed_slots: usize,
+    spec_active: usize,
+    tx_depth: u32,
+}
+
+derive Clone, Copy for ExprTxMark;
+
+-- Structured container for all rollbackable semantic state in `Expressions`.
+-- Append-only vectors roll back in O(1) via `truncate`; in-place mutations
+-- (`local_versions`, `aliased_locals`, `facts[k].active`) journal undo entries
+-- only while `tx_depth > 0`, giving O(1) `mark()` with zero heap allocation.
+struct ExprTxState {
+    indices: Vec<expr_iteration.InlineIndex> = Vec<expr_iteration.InlineIndex>.new(),
+    shape_tests: Vec<shape_guards.Test> = Vec<shape_guards.Test>.new(),
+    tuple_domains: Vec<TermId> = Vec<TermId>.new(),
+    field_defaults: Vec<Tuple<TypeRef, SymId>> = Vec<Tuple<TypeRef, SymId>>.new(),
+    default_params: Vec<DefaultParamBinding> = Vec<DefaultParamBinding>.new(),
+    quote_captures: Vec<LocalIdx> = Vec<LocalIdx>.new(),
+    generator_sources: Vec<luna_body_ir.BodyIr> = Vec<luna_body_ir.BodyIr>.new(),
+    fragments: Vec<expr_stage.LocalFragment> = Vec<expr_stage.LocalFragment>.new(),
+    issues: Vec<CompilerDiag> = Vec<CompilerDiag>.new(),
+    unavailable: Vec<control.FailedBinding> = Vec<control.FailedBinding>.new(),
+    failed_reads: usize = 0usize,
+    facts: Vec<diagnostics.Refinement> = Vec<diagnostics.Refinement>.new(),
+    unreachable: Vec<CompilerDiag> = Vec<CompilerDiag>.new(),
+    observed_types: Vec<TermId> = Vec<TermId>.new(),
+    classifiers: Vec<receiver_cases.Definition> = Vec<receiver_cases.Definition>.new(),
+    observed_slots: Vec<LocalIdx> = Vec<LocalIdx>.new(),
+    spec_active: Vec<spec_views.ActiveSpec> = Vec<spec_views.ActiveSpec>.new(),
+    local_versions: Vec<u32> = Vec<u32>.new(),
+    aliased_locals: Vec<bool> = Vec<bool>.new(),
+    null_checks: Vec<NullCheck> = Vec<NullCheck>.new(),
+    occurrence_facts: Vec<OccurrenceFact> = Vec<OccurrenceFact>.new(),
+    tx_depth: u32 = 0u32,
+    version_trail: Vec<VersionUndo> = Vec<VersionUndo>.new(),
+    aliased_trail: Vec<usize> = Vec<usize>.new(),
+    fact_active_trail: Vec<usize> = Vec<usize>.new(),
+}
+
+impl ExprTxState {
+    spec fn state_view(*self) -> MemoryView {
+        union_view(
+            self.indices.storage_view(),
+            self.shape_tests.storage_view(),
+            self.tuple_domains.storage_view(),
+            self.field_defaults.storage_view(),
+            self.default_params.storage_view(),
+            self.quote_captures.storage_view(),
+            self.generator_sources.storage_view(),
+            self.fragments.storage_view(),
+            self.issues.storage_view(),
+            self.unavailable.storage_view(),
+            self.facts.storage_view(),
+            self.unreachable.storage_view(),
+            self.observed_types.storage_view(),
+            self.classifiers.storage_view(),
+            self.observed_slots.storage_view(),
+            self.spec_active.storage_view(),
+            self.local_versions.storage_view(),
+            self.aliased_locals.storage_view(),
+            self.null_checks.storage_view(),
+            self.occurrence_facts.storage_view(),
+            self.version_trail.storage_view(),
+            self.aliased_trail.storage_view(),
+            self.fact_active_trail.storage_view(),
+        )
+    }
+
+    fn mark(*self) -> ExprTxMark {
+        self.tx_depth.* += 1u32;
+        ExprTxMark {
+            occurrence_facts: self.occurrence_facts.len(),
+            null_checks: self.null_checks.len(),
+            aliased_locals: self.aliased_locals.len(),
+            aliased_trail: self.aliased_trail.len(),
+            local_versions: self.local_versions.len(),
+            version_trail: self.version_trail.len(),
+            shape_tests: self.shape_tests.len(),
+            issues: self.issues.len(),
+            facts: self.facts.len(),
+            fact_active_trail: self.fact_active_trail.len(),
+            unreachable: self.unreachable.len(),
+            unavailable: self.unavailable.len(),
+            failed_reads: self.failed_reads.*,
+            indices: self.indices.len(),
+            tuple_domains: self.tuple_domains.len(),
+            field_defaults: self.field_defaults.len(),
+            default_params: self.default_params.len(),
+            quote_captures: self.quote_captures.len(),
+            generator_sources: self.generator_sources.len(),
+            fragments: self.fragments.len(),
+            observed_types: self.observed_types.len(),
+            classifiers: self.classifiers.len(),
+            observed_slots: self.observed_slots.len(),
+            spec_active: self.spec_active.len(),
+            tx_depth: self.tx_depth.*,
+        }
+    }
+
+    fn rollback(*self, mark: ExprTxMark, .keep_issues: bool = false)
+    where
+        outcomes modify(self) and kill(self.state_view()) and heap_effect(),
+    {
+        std.panic.assert_eq(self.tx_depth.*, mark.tx_depth);
+        self.tx_depth.* -= 1u32;
+        self.occurrence_facts.truncate(mark.occurrence_facts);
+        self.null_checks.truncate(mark.null_checks);
+        while self.aliased_trail.len() > mark.aliased_trail {
+            let idx = self.aliased_trail.pop().unwrap();
+            if idx < self.aliased_locals.len() {
+                self.aliased_locals[idx].* = false;
+            }
+        }
+        self.aliased_locals.truncate(mark.aliased_locals);
+        while self.version_trail.len() > mark.version_trail {
+            let entry = self.version_trail.pop().unwrap();
+            if entry.idx < self.local_versions.len() {
+                self.local_versions[entry.idx].* = entry.prior;
+            }
+        }
+        self.local_versions.truncate(mark.local_versions);
+        self.shape_tests.truncate(mark.shape_tests);
+        if not keep_issues {
+            self.issues.truncate(mark.issues);
+            while self.fact_active_trail.len() > mark.fact_active_trail {
+                let idx = self.fact_active_trail.pop().unwrap();
+                if idx < self.facts.len() {
+                    self.facts[idx].active.* = true;
+                }
+            }
+            self.facts.truncate(mark.facts);
+        } else {
+            for k in mark.facts..self.facts.len() {
+                self.facts[k].active.* = false;
+            }
+            while self.fact_active_trail.len() > mark.fact_active_trail {
+                let idx = self.fact_active_trail.pop().unwrap();
+                if idx < mark.facts and idx < self.facts.len() {
+                    self.facts[idx].active.* = true;
+                }
+            }
+        }
+        self.unreachable.truncate(mark.unreachable);
+        self.unavailable.truncate(mark.unavailable);
+        self.failed_reads.* = mark.failed_reads;
+        self.indices.truncate(mark.indices);
+        self.tuple_domains.truncate(mark.tuple_domains);
+        self.field_defaults.truncate(mark.field_defaults);
+        self.default_params.truncate(mark.default_params);
+        self.quote_captures.truncate(mark.quote_captures);
+        self.generator_sources.truncate(mark.generator_sources);
+        self.fragments.truncate(mark.fragments);
+        self.observed_types.truncate(mark.observed_types);
+        self.classifiers.truncate(mark.classifiers);
+        self.observed_slots.truncate(mark.observed_slots);
+        self.spec_active.truncate(mark.spec_active);
+        if self.tx_depth.* == 0u32 {
+            self.version_trail.clear();
+            self.aliased_trail.clear();
+            self.fact_active_trail.clear();
+        }
+    }
+
+    fn commit(*self, mark: ExprTxMark) {
+        std.panic.assert_eq(self.tx_depth.*, mark.tx_depth);
+        self.tx_depth.* -= 1u32;
+        if self.tx_depth.* == 0u32 {
+            self.version_trail.clear();
+            self.aliased_trail.clear();
+            self.fact_active_trail.clear();
+        }
+    }
+
+    fn local_version(*self, slot: LocalIdx) -> u32 {
+        let idx = slot.index();
+        return 0u32 while idx >= self.local_versions.len();
+        self.local_versions[idx].*
+    }
+
+    fn bump_local(*self, slot: LocalIdx) {
+        let idx = slot.index();
+        let existed = idx < self.local_versions.len();
+        while self.local_versions.len() <= idx {
+            self.local_versions.push(0u32);
+        }
+        let prev = self.local_versions[idx].*;
+        if existed and self.tx_depth.* > 0u32 {
+            self.version_trail.push(VersionUndo { idx: idx, prior: prev });
+        }
+        self.local_versions[idx].* = prev.wrapping_add(1u32);
+    }
+
+    fn mark_aliased(*self, slot: LocalIdx) {
+        let idx = slot.index();
+        let existed = idx < self.aliased_locals.len();
+        while self.aliased_locals.len() <= idx {
+            self.aliased_locals.push(false);
+        }
+        if not self.aliased_locals[idx].* {
+            if existed and self.tx_depth.* > 0u32 {
+                self.aliased_trail.push(idx);
+            }
+            self.aliased_locals[idx].* = true;
+        }
+    }
+
+    fn bump_aliased(*self) {
+        for idx in 0usize..self.aliased_locals.len() {
+            continue while not self.aliased_locals[idx].*;
+            let existed = idx < self.local_versions.len();
+            while self.local_versions.len() <= idx {
+                self.local_versions.push(0u32);
+            }
+            let prev = self.local_versions[idx].*;
+            if existed and self.tx_depth.* > 0u32 {
+                self.version_trail.push(VersionUndo { idx: idx, prior: prev });
+            }
+            self.local_versions[idx].* = prev.wrapping_add(1u32);
+        }
+    }
+
+    fn deactivate_fact(*self, idx: usize) {
+        if idx < self.facts.len() and self.facts[idx].active.* {
+            if self.tx_depth.* > 0u32 {
+                self.fact_active_trail.push(idx);
+            }
+            self.facts[idx].active.* = false;
+        }
+    }
+}
+
+-- Linear transaction token pairing `UnitElab`'s `TrialTx` with `ExprTxState`
+-- and contextual cursor/scope flags so failed speculative probes leak zero state.
+struct ExprTrialTx {
+    unit_tx: candidate.TrialTx,
+    expr_mark: ExprTxMark,
+    site: HirNodeId,
+    input_owner: ?DeclId,
+    scope_start: usize,
+    loop_floor: usize,
+    returns: ?TypeRef,
+    ambient: ?TypeRef,
+    resume_type: ?TypeRef,
+    result_context: bool,
+    staging: bool,
+    open_selector: bool,
+    checking_inline: bool,
+    checking_inline_loop: bool,
+    observing_inline: bool,
+    frames: Vec<closures.FrameMark>,
+    loops: Vec<control.LoopScope>,
+}
+
+impl Linear for ExprTrialTx {}
+
 struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     pt: *PerThread<fc>,
     input: UnitInput,
@@ -71,24 +357,12 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     ambient: ?TypeRef = null,
     resume_type: ?TypeRef = null,
     site: HirNodeId,
-    indices: Vec<expr_iteration.InlineIndex> = Vec<expr_iteration.InlineIndex>.new(),
-    shape_tests: Vec<shape_guards.Test> = Vec<shape_guards.Test>.new(),
-    tuple_domains: Vec<TermId> = Vec<TermId>.new(),
-    field_defaults: Vec<Tuple<TypeRef, SymId>> = Vec<Tuple<TypeRef, SymId>>.new(),
-    default_params: Vec<DefaultParamBinding> = Vec<DefaultParamBinding>.new(),
+    tx: ExprTxState = ExprTxState {},
     quote_scope: ?cmtt.QuoteScope = null,
-    quote_captures: Vec<LocalIdx> = Vec<LocalIdx>.new(),
     quote_step: ?ExprId = null,
-    generator_sources: Vec<luna_body_ir.BodyIr> = Vec<luna_body_ir.BodyIr>.new(),
-    fragments: Vec<expr_stage.LocalFragment> = Vec<expr_stage.LocalFragment>.new(),
     loops: Vec<control.LoopScope> = Vec<control.LoopScope>.new(),
     loop_floor: usize = 0usize,
-    issues: Vec<CompilerDiag> = Vec<CompilerDiag>.new(),
-    unavailable: Vec<control.FailedBinding> = Vec<control.FailedBinding>.new(),
-    failed_reads: usize = 0usize,
-    facts: Vec<diagnostics.Refinement> = Vec<diagnostics.Refinement>.new(),
     result_context: bool = false,
-    unreachable: Vec<CompilerDiag> = Vec<CompilerDiag>.new(),
 
     impl use diagnostics.reporting;
 
@@ -105,17 +379,13 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     observing_inline: bool = false,
     probe_receiver: ?TermId = null,
     inline_store: ?operators.InlineStore = null,
-    observed_types: Vec<TermId> = Vec<TermId>.new(),
-    classifiers: Vec<receiver_cases.Definition> = Vec<receiver_cases.Definition>.new(),
     checking_contract: bool = false,
     scalar_specs: ?*Vec<DeclId> = null,
     abstract_scalars: bool = false,
     const_eval_depth: u32 = 0u32,
     observing_pattern: bool = false,
-    observed_slots: Vec<LocalIdx> = Vec<LocalIdx>.new(),
     spec_call: ?spec_views.Invocation = null,
     spec_depth: u32 = 0u32,
-    spec_active: Vec<spec_views.ActiveSpec> = Vec<spec_views.ActiveSpec>.new(),
     in_predicate: bool = false,
     itself_value: ?ExprId = null,
     freezing_view: bool = false,
@@ -125,10 +395,6 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     direct_callee: ?HirNodeId = null,
     unsafe_scope: ?usize = null,
     template_exit: ?LocalIdx = null,
-    local_versions: Vec<u32> = Vec<u32>.new(),
-    aliased_locals: Vec<bool> = Vec<bool>.new(),
-    null_checks: Vec<NullCheck> = Vec<NullCheck>.new(),
-    occurrence_facts: Vec<OccurrenceFact> = Vec<OccurrenceFact>.new(),
 
     impl use reflection_products.product_definition_ops;
     impl use reflection_products.concat_definition_ops;
@@ -230,15 +496,15 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let unit = self.unit.*;
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
         binder.evidence = unit;
-        if not self.indices.is_empty() {
-            binder.inline_indices = self.indices.as_slice();
+        if not self.tx.indices.is_empty() {
+            binder.inline_indices = self.tx.indices.as_slice();
         }
         if self.input.default_owner.*.is_some() {
             binder.scope_start = self.scope_start.*;
         }
         binder.trait_subject = self.probe_receiver.*;
         if self.quote_scope.* is scope? do {
-            binder.quote_captures = cmtt.QuoteCaptures { scope: scope, locals: self.quote_captures }
+            binder.quote_captures = cmtt.QuoteCaptures { scope: scope, locals: self.tx.quote_captures }
         }
         let args = self.field_arguments()!;
         if not args.is_empty() {
@@ -279,7 +545,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if
             (specialized or replay)
                 and not unit.subst.is_empty()
-                and self.field_defaults.is_empty()
+                and self.tx.field_defaults.is_empty()
                 and self.probe_receiver.*.is_none()
         {
             var lexical = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
@@ -383,36 +649,127 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         binder.ref.function(row.node, row.modifiers, false)
     }
 
-    fn local_version(*self, slot: LocalIdx) -> u32 {
-        let idx = slot.index();
-        return 0u32 while idx >= self.local_versions.len();
-        self.local_versions[idx].*
+    fn begin_expr_trial(*self) -> ExprTrialTx {
+        var exits = Vec<control.LoopScope>.new();
+        for i in 0usize..self.loops.len() {
+            exits.push(self.loops.get(i).unwrap());
+        }
+        ExprTrialTx {
+            unit_tx: self.unit.*.begin_trial(),
+            expr_mark: self.tx.mark(),
+            site: self.site.*,
+            input_owner: self.input.default_owner.*,
+            scope_start: self.scope_start.*,
+            loop_floor: self.loop_floor.*,
+            returns: self.returns.*,
+            ambient: self.ambient.*,
+            resume_type: self.resume_type.*,
+            result_context: self.result_context.*,
+            staging: self.staging.*,
+            open_selector: self.open_selector.*,
+            checking_inline: self.checking_inline.*,
+            checking_inline_loop: self.checking_inline_loop.*,
+            observing_inline: self.observing_inline.*,
+            frames: self.frame_marks(),
+            loops: exits,
+        }
     }
 
-    fn bump_local(*self, slot: LocalIdx) {
-        let idx = slot.index();
-        while self.local_versions.len() <= idx {
-            self.local_versions.push(0u32);
+    fn rollback_expr_trial(*self, tx: ExprTrialTx, .keep_issues: bool = false) {
+        let ExprTrialTx {
+            unit_tx,
+            expr_mark,
+            site,
+            input_owner,
+            scope_start,
+            loop_floor,
+            returns,
+            ambient,
+            resume_type,
+            result_context,
+            staging,
+            open_selector,
+            checking_inline,
+            checking_inline_loop,
+            observing_inline,
+            frames,
+            loops,
+        } = tx;
+        self.restore_input(input_owner);
+        self.unit.*.rollback_trial(unit_tx);
+        self.tx.rollback(expr_mark, .keep_issues = keep_issues);
+        self.site.* = site;
+        self.scope_start.* = scope_start;
+        self.loop_floor.* = loop_floor;
+        self.returns.* = returns;
+        self.ambient.* = ambient;
+        self.resume_type.* = resume_type;
+        self.result_context.* = result_context;
+        self.staging.* = staging;
+        self.open_selector.* = open_selector;
+        self.checking_inline.* = checking_inline;
+        self.checking_inline_loop.* = checking_inline_loop;
+        self.observing_inline.* = observing_inline;
+        self.loops.truncate(loops.len());
+        for i in 0usize..loops.len() {
+            self.loops.set(i, loops.get(i).unwrap());
         }
-        self.local_versions[idx].* = self.local_versions[idx].*.wrapping_add(1u32);
+        self.restore_frames(frames.as_slice());
+    }
+
+    fn commit_expr_trial(*self, tx: ExprTrialTx) {
+        let ExprTrialTx {
+            unit_tx,
+            expr_mark,
+            site,
+            input_owner,
+            scope_start,
+            loop_floor,
+            returns,
+            ambient,
+            resume_type,
+            result_context,
+            staging,
+            open_selector,
+            checking_inline,
+            checking_inline_loop,
+            observing_inline,
+            frames,
+            loops,
+        } = tx;
+        let _ = (
+            site,
+            input_owner,
+            scope_start,
+            loop_floor,
+            returns,
+            ambient,
+            resume_type,
+            result_context,
+            staging,
+            open_selector,
+            checking_inline,
+            checking_inline_loop,
+            observing_inline,
+        );
+        let _ = frames;
+        let _ = loops;
+        self.unit.*.commit_trial(unit_tx);
+        self.tx.commit(expr_mark);
+    }
+
+    fn local_version(*self, slot: LocalIdx) -> u32 = self.tx.local_version(slot);
+
+    fn bump_local(*self, slot: LocalIdx) {
+        self.tx.bump_local(slot);
     }
 
     fn mark_aliased(*self, slot: LocalIdx) {
-        let idx = slot.index();
-        while self.aliased_locals.len() <= idx {
-            self.aliased_locals.push(false);
-        }
-        self.aliased_locals[idx].* = true;
+        self.tx.mark_aliased(slot);
     }
 
     fn bump_aliased(*self) {
-        for idx in 0usize..self.aliased_locals.len() {
-            continue while not self.aliased_locals[idx].*;
-            while self.local_versions.len() <= idx {
-                self.local_versions.push(0u32);
-            }
-            self.local_versions[idx].* = self.local_versions[idx].*.wrapping_add(1u32);
-        }
+        self.tx.bump_aliased();
     }
 
     fn root_local(*self, start: ExprId) -> ?LocalIdx {
@@ -434,11 +791,11 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn active_narrowing(*self, slot: LocalIdx) -> ?TypeRef {
-        var i = self.occurrence_facts.len();
+        var i = self.tx.occurrence_facts.len();
         let ver = self.local_version(slot);
         while i > 0usize {
             i -= 1usize;
-            let fact = self.occurrence_facts.get(i).unwrap();
+            let fact = self.tx.occurrence_facts.get(i).unwrap();
             continue while fact.slot != slot;
             return fact.refined while fact.version == ver;
             return null;
@@ -624,7 +981,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         if self.local(name) is slot? do {
-            if self.observed_slots.as_slice().contains(slot.ref) {
+            if self.tx.observed_slots.as_slice().contains(slot.ref) {
                 let t = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
                 let capture =
                     not self.frames.is_empty()
@@ -651,8 +1008,8 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             }
 
-            for i in 0usize..self.indices.len() {
-                let bound = self.indices.get(i).unwrap();
+            for i in 0usize..self.tx.indices.len() {
+                let bound = self.tx.indices.get(i).unwrap();
 
                 if bound.slot == slot {
                     return self.inline_integer(n, bound, want);
@@ -700,10 +1057,10 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let kind = self.kind(id);
             if kind == .resolved_param or kind == .resolved_clause_param {
                 let want_clause = kind == .resolved_clause_param;
-                var idx = self.default_params.len();
+                var idx = self.tx.default_params.len();
                 while idx > 0usize {
                     idx -= 1usize;
-                    let bound = self.default_params.get(idx).unwrap();
+                    let bound = self.tx.default_params.get(idx).unwrap();
                     continue while bound.owner != default_owner
                         or bound.name != name
                         or bound.is_clause != want_clause;
@@ -949,14 +1306,14 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.unit.*.budgets.spend(1u64)!;
         return error ElabErr.BudgetExhausted while self.depth.* >= 256usize;
 
-        if not self.unavailable.is_empty() and self.depends_on_failure(id) {
-            self.failed_reads.* += 1usize;
+        if not self.tx.unavailable.is_empty() and self.depends_on_failure(id) {
+            self.tx.failed_reads.* += 1usize;
             return error ElabErr.InvalidExpression;
         }
 
-        let prior_reads = self.failed_reads.*;
+        let prior_reads = self.tx.failed_reads.*;
         self.depth.* += 1usize;
-        let first = self.issues.len();
+        let first = self.tx.issues.len();
         let file = self.input.default_owner.*;
         var context = want;
         if want is t? do {
@@ -984,7 +1341,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         let value = result! {
             err => {
-                if self.issues.len() == first and self.failed_reads.* == prior_reads {
+                if self.tx.issues.len() == first and self.tx.failed_reads.* == prior_reads {
                     self.site.* = id;
                     self.restore_input(file);
                     self.failure(err, .expected = expected);
@@ -994,7 +1351,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             },
         }
 
-        self.issues.truncate(first);
+        self.tx.issues.truncate(first);
         self.site.* = id;
 
         -- Bindings and handler arms deliver the value of a computation.
@@ -1030,7 +1387,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let required? = want else { return value; }
         self.coerce(self.node(id), value, required)! {
             err => {
-                if self.issues.len() == first and self.failed_reads.* == prior_reads {
+                if self.tx.issues.len() == first and self.tx.failed_reads.* == prior_reads {
                     if err == ElabErr.TypeMismatch {
                         self.mismatch(required, self.value_type(value), .argument = argument);
                     } else {
@@ -1044,10 +1401,10 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn owner_failure(*self, err: ElabErr) -> #emit_diag !ElabErr ExprId {
-        if self.issues.is_empty() {
+        if self.tx.issues.is_empty() {
             self.failure(err);
         }
-        drain(self.issues)#;
+        drain(self.tx.issues)#;
         error err
     }
 
@@ -1067,7 +1424,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         self.result_context.* = true;
         let checked = self.check_owner(owner, id, self.returns.*);
-        drain(self.unreachable)#;
+        drain(self.tx.unreachable)#;
         checked! {
             err => return self.owner_failure(err)#,
         }
@@ -1444,10 +1801,10 @@ fn check_contract(
     state.checking_contract.* = true;
     state.lower_contract(owner)! {
         err => {
-            if state.issues.is_empty() {
+            if state.tx.issues.is_empty() {
                 state.failure(err);
             }
-            drain(state.issues)#;
+            drain(state.tx.issues)#;
             return error err;
         },
     }

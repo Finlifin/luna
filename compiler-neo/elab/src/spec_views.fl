@@ -1025,7 +1025,7 @@ fn finish_view_root(
             _ => return null,
         }
     }
-    return null while not state.issues.is_empty();
+    return null while not state.tx.issues.is_empty();
     checked
 }
 
@@ -1091,7 +1091,7 @@ fn finish_effect_root(
     let checked = state.effect_word(root, 0u32)! {
         _ => return null,
     }
-    return null while not state.issues.is_empty();
+    return null while not state.tx.issues.is_empty();
     checked
 }
 
@@ -2016,8 +2016,8 @@ fn spec_is_active(
     state: *Expressions<fc, OwnerPhase>,
     key: ActiveSpec,
 ) -> bool where quote fc: *Fcu, OwnerPhase: Type {
-    for i in 0usize..state.spec_active.len() {
-        return true while state.spec_active.get(i).unwrap() == key;
+    for i in 0usize..state.tx.spec_active.len() {
+        return true while state.tx.spec_active.get(i).unwrap() == key;
     }
     false
 }
@@ -2249,8 +2249,8 @@ impl:replay_ops Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Ty
     ) -> !ElabErr ?ExprId
     where
         requires separated(replay, self.unit.*.scheduler.state_view()),
-        requires separated(replay, self.fragments.buffer()),
-        requires separated(replay, self.generator_sources.buffer()),
+        requires separated(replay, self.tx.fragments.buffer()),
+        requires separated(replay, self.tx.generator_sources.buffer()),
         requires separated(replay, self.input.*.meta_session'reach),
     {
         return null while replay.depth.* >= 128u32;
@@ -3247,11 +3247,11 @@ impl:mounted_body_ops Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
             is_predicate: is_predicate,
             depth: 0u32,
         }
-        self.spec_active.push(key);
+        self.tx.spec_active.push(key);
         self.spec_depth.* += 1u32;
         let res = self.replay_expr(replay.ref, root);
         self.spec_depth.* -= 1u32;
-        let _ = self.spec_active.pop();
+        let _ = self.tx.spec_active.pop();
 
         let expanded = res! {
             err => {
@@ -3939,7 +3939,7 @@ impl:expand_view_body_ops Expressions<fc, OwnerPhase> where quote fc: *Fcu, Owne
             unit.subst.clear();
             unit.subst.extend_from_slice(owned_impl_args.as_slice());
         }
-        self.spec_active.push(active_key);
+        self.tx.spec_active.push(active_key);
         let previous = self.input.default_owner.*;
         self.select_input(file);
         self.input.default_owner.* = call.func;
@@ -3960,7 +3960,7 @@ impl:expand_view_body_ops Expressions<fc, OwnerPhase> where quote fc: *Fcu, Owne
         }
         self.restore_input(previous);
         self.spec_depth.* -= 1u32;
-        let _ = self.spec_active.pop();
+        let _ = self.tx.spec_active.pop();
         self.spec_call.* = bound;
         self.scope_start.* = mark;
         self.unit.*.slots.truncate(slots);

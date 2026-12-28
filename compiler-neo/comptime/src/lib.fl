@@ -2,6 +2,7 @@
     `luna_comptime` — ComptimeVm v2 显式导出入口。
 -}
 pub use arena.{ArenaObjKind, ComptimeArena}
+pub use bc_cache.{BcCacheKey, BcCacheStats, ComptimeBcCache, body_digest}
 pub use decimal.DecimalValue;
 pub use engine.{
     BcInst,

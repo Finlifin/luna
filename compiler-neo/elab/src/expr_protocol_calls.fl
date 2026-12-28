@@ -292,10 +292,10 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
     fn implicit_argument(*self, n: HirNode, t: TypeRef, name: SymId, callee: DeclId) -> !ElabErr ExprId {
         let key = fc.pool.alloc_term(RawTermTag.val_symbol, name.raw_u32());
         let params = [ty(key)];
-        let first = self.issues.len();
+        let first = self.tx.issues.len();
         let call = self.protocol_call(t, .implicit_passing, .runtime_phase, params.as_slice())! {
             err => {
-                return error err while self.issues.len() != first;
+                return error err while self.tx.issues.len() != first;
 
                 let msg =
                     std

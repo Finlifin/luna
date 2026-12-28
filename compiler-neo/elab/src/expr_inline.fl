@@ -976,39 +976,16 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         want: ?TypeRef,
         .empty_iteration: ?expr_iteration.EmptyIteration = null,
     ) -> !ElabErr TypeRef {
-        let mark = self.unit.*.begin_trial();
-        let warnings = self.unreachable.len();
-        var exits = Vec<control.LoopScope>.new();
-
-        for i in 0usize..self.loops.len() {
-            exits.push(self.loops.get(i).unwrap());
-        }
-
-        let frames = self.frame_marks();
-
-        let parent = self.checking_inline.*;
-        let outer = self.observing_inline.*;
+        let tx = self.begin_expr_trial();
         self.checking_inline.* = true;
         self.observing_inline.* = true;
-        let indices = self.indices.len();
         let checked = if empty_iteration is probe? do {
             self.empty_tuple_type(probe)
         } else {
             self.checked_type(id, want)
         }
 
-        self.indices.truncate(indices);
-        self.observing_inline.* = outer;
-        self.checking_inline.* = parent;
-        self.unit.*.rollback_trial(mark);
-        self.unreachable.truncate(warnings);
-        self.loops.truncate(exits.len());
-
-        for i in 0usize..exits.len() {
-            self.loops.set(i, exits.get(i).unwrap());
-        }
-
-        self.restore_frames(frames.as_slice());
+        self.rollback_expr_trial(tx, .keep_issues = checked.is_err());
         checked
     }
 
@@ -1085,7 +1062,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                     );
             }
 
-            self.issues.push(diag);
+            self.tx.issues.push(diag);
             return error ElabErr.InvalidControlFlow;
         }
         let id = self.child(n, 0usize)!;
@@ -1104,7 +1081,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 return checked;
             }
 
-            if not self.unit.*.normalized_instance.* and self.indices.is_empty() {
+            if not self.unit.*.normalized_instance.* and self.tx.indices.is_empty() {
                 let _ = self.observe_type(self.site.*, want)!;
             }
             return self.expand_iteration(iteration);
@@ -1123,17 +1100,10 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             let yes = self.child(control, 1usize)!;
             if not (self.node(yes).element matches .pattern(_) or .clause(.match_arm)) {
                 let condition = self.child(control, 0usize)!;
-                let mark = self.unit.*.begin_trial();
-                let before_site = self.site.*;
-                let frames = self.frame_marks();
-                let saved_issues = self.issues.len();
-                let before_staging = self.staging.*;
-                let before_open = self.open_selector.*;
+                let tx = self.begin_expr_trial();
                 self.staging.* = true;
                 self.open_selector.* = false;
                 let cond_res = self.check(condition, ty(TermId.ty_bool));
-                self.staging.* = before_staging;
-                self.open_selector.* = before_open;
                 let known: ?bool = if cond_res is cond_expr! do {
                     if deferred_loop {
                         self.known_instance_bool(cond_expr, 0u32, self.unit.*.normalized_instance.*)
@@ -1143,10 +1113,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 } else {
                     null
                 }
-                self.unit.*.rollback_trial(mark);
-                self.restore_frames(frames.as_slice());
-                self.site.* = before_site;
-                self.issues.truncate(saved_issues);
+                self.rollback_expr_trial(tx);
                 if known is flag? do {
                     if flag {
                         return self.check(yes, want);
@@ -1165,7 +1132,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         -- A strategy template has no receiver before instantiation. Its
         -- generated method must establish the same generic proof as any
         -- other definition, before specializing or unrolling the body.
-        if not self.unit.*.normalized_instance.* and self.indices.is_empty() {
+        if not self.unit.*.normalized_instance.* and self.tx.indices.is_empty() {
             -- Re-enter the inline node so an outer selector receives
             -- the same provisional proof as a nested selector.
             let _ = self.observe_type(self.site.*, want)!;

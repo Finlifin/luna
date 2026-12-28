@@ -519,7 +519,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         diagnostics
             .label(d.ref, self.input.*.span(fragment), "this fragment determines the context interface");
         diagnostics.help(d.ref, advice);
-        self.issues.push(d);
+        self.tx.issues.push(d);
         reason
     }
 
@@ -616,7 +616,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             if not is_type {
                 let _ = self.runtime_port(meta.ty.core)!;
             }
-            let captures = QuoteCaptures { scope: scope, locals: self.quote_captures }
+            let captures = QuoteCaptures { scope: scope, locals: self.tx.quote_captures }
             captures.include(i, slot);
 
             if is_type {
@@ -644,11 +644,11 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let scope = QuoteScope {
             start: self.scope_start.*,
             end: self.unit.*.slots.len(),
-            captures: self.quote_captures.len(),
+            captures: self.tx.quote_captures.len(),
             infer_bindings: false,
             outer_unsafe: previous_unsafe,
         }
-        scope.reserve_locals(self.quote_captures);
+        scope.reserve_locals(self.tx.quote_captures);
         self.quote_scope.* = scope;
         self.scope_start.* = scope.end;
         self.holes.* = 0u8;
@@ -662,7 +662,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.unsafe_scope.* = previous_unsafe;
         self.scope_start.* = scope.start;
         self.unit.*.slots.truncate(scope.end);
-        self.quote_captures.truncate(scope.captures);
+        self.tx.quote_captures.truncate(scope.captures);
         result
     }
 
@@ -842,9 +842,9 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         -- The code type gives the public port count. Trailing unnamed
         -- bindings describe locals to freeze when constructing this quote.
-        for j in scope.captures..self.quote_captures.len() {
+        for j in scope.captures..self.tx.quote_captures.len() {
             words.push(.symbol(SymId.empty));
-            words.push(.local(self.quote_captures.get(j).unwrap()));
+            words.push(.local(self.tx.quote_captures.get(j).unwrap()));
         }
 
         words.set(0usize, .word(((words.len() - 1usize) / 2usize).as(u32)));
@@ -901,8 +901,8 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- A splice creates a fresh slot outside the generator prefix.
         -- Its insertion must leave room for subsequent type/value lookups.
         let scope = self.quote_scope.*.ok_or(ElabErr.InvalidExpression)!;
-        self.quote_captures.push(slot);
-        scope.reserve_locals(self.quote_captures);
+        self.tx.quote_captures.push(slot);
+        scope.reserve_locals(self.tx.quote_captures);
         let local = self.unit.*.body.local_read(slot, .span = n.span)! {
             _ => return error ElabErr.InvalidExpression,
         }
@@ -1064,14 +1064,14 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     }
                 }
             }
-            for i in 0usize..self.fragments.len() {
-                let item = self.fragments.get_ref(i).unwrap();
+            for i in 0usize..self.tx.fragments.len() {
+                let item = self.tx.fragments.get_ref(i).unwrap();
                 continue while item.local.* != slot;
                 return error ElabErr.TypeMismatch while not fc
                     .pool
                     .code_expr_assignable(item.proof.ty.*, t.core);
                 self.unit.*.body.rollback(mark);
-                let frozen = self.fragments.get_ref(i).unwrap();
+                let frozen = self.tx.fragments.get_ref(i).unwrap();
                 return self
                     .copy_fragment(
                         self.unit.*.body,

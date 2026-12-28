@@ -203,7 +203,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 if LocalIdx.new(raw.as(u32)) is slot? do {
                     if self.operand_type(t) is inner? do {
                         self
-                            .null_checks
+                            .tx.null_checks
                             .push(
                                 NullCheck {
                                     expr: matched,
@@ -437,10 +437,10 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 return error self.reject(.TypeMismatch, luna_base.diag_codes.E2269, msg.as_str());
             }
 
-            let first = self.issues.len();
+            let first = self.tx.issues.len();
             let result = self.protocol_operator(n, protocol, a, b)! {
                 err => {
-                    return error err while self.issues.len() != first
+                    return error err while self.tx.issues.len() != first
                         or err == ElabErr.Ambiguous
                         or err == ElabErr.BudgetExhausted;
                     return error self.reject(err, luna_base.diag_codes.E2269, msg.as_str());
@@ -733,12 +733,12 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 else => null,
             }
 
-            let occ_mark = self.occurrence_facts.len();
+            let occ_mark = self.tx.occurrence_facts.len();
             if short_circuit {
                 infra_contracts.push_occurrence_facts(self, left, conjunction, 0u32);
             }
             let right_res = self.check(b, hint);
-            self.occurrence_facts.truncate(occ_mark);
+            self.tx.occurrence_facts.truncate(occ_mark);
             let right = right_res!;
             return self.apply_binary(n, left, right, .operands = operands);
         }

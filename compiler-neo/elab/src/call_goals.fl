@@ -407,7 +407,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     );
             }
         }
-        self.default_params.append(pending.ref);
+        self.tx.default_params.append(pending.ref);
     }
 
     fn error_payload(*self, value: TypeRef) -> ?TypeRef {
@@ -592,7 +592,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             -- elaborates its operands in the invocation's own phase.
             let previous = self.staging.*;
             self.staging.* = previous or staged;
-            let default_mark = self.default_params.len();
+            let default_mark = self.tx.default_params.len();
             if staged and a.defaulted {
                 let source = self.input.*.for_call(default_owner);
                 self.stage_default_inputs(source.ref, args, i)! {
@@ -614,7 +614,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             metas.as_slice(),
                         )! {
                         err => {
-                            self.default_params.truncate(default_mark);
+                            self.tx.default_params.truncate(default_mark);
                             self.staging.* = previous;
                             self.result_context.* = old;
                             return error err;
@@ -628,8 +628,8 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             -- for the call-site folder rather than reifying that environment.
             if a.static_input and a.semantic.is_none() and not self.staging.* {
                 var closed = true;
-                for idx in default_mark..self.default_params.len() {
-                    let bound = self.default_params.get(idx).unwrap();
+                for idx in default_mark..self.tx.default_params.len() {
+                    let bound = self.tx.default_params.get(idx).unwrap();
                     continue while bound.is_clause;
                     if bound.value is .frozen(v) do {
                         if v.has_runtime_env() {
@@ -641,7 +641,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 self.staging.* = closed;
             }
             let result = self.check_argument(a, expected, self.input.*.for_call(default_owner));
-            self.default_params.truncate(default_mark);
+            self.tx.default_params.truncate(default_mark);
             self.staging.* = previous;
             self.result_context.* = old;
             let value = result!;

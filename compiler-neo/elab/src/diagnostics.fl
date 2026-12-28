@@ -204,7 +204,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if not hint.is_empty() {
             help(d.ref, hint);
         }
-        self.issues.push(d);
+        self.tx.issues.push(d);
         err
     }
 
@@ -223,10 +223,10 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 continue while type_context != (local.ty.core == TermId.ty_type);
                 locals.push(local.name);
             }
-            self.issues.push(unknown(fc, file, id, locals.as_slice(), type_context));
+            self.tx.issues.push(unknown(fc, file, id, locals.as_slice(), type_context));
             return;
         }
-        self.issues.push(err.diagnostic(file.span(id)));
+        self.tx.issues.push(err.diagnostic(file.span(id)));
     }
 
     fn missing_phase(*self, decl: DeclId, phase: luna_base.StagePhase) -> ElabErr {
@@ -238,7 +238,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             label(d.ref, file.span(file.owner(decl).unwrap().node), "selected implementation");
         }
         help(d.ref, "provide the required phase on the selected implementation");
-        self.issues.push(d);
+        self.tx.issues.push(d);
         ElabErr.InvalidCall
     }
 
@@ -287,7 +287,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
         }
 
-        self.issues.push(d);
+        self.tx.issues.push(d);
         ElabErr.InvalidExpression
     }
 
@@ -413,7 +413,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             help(d.ref, "check the spelling and the declaration of the receiver type");
         }
 
-        self.issues.push(d);
+        self.tx.issues.push(d);
         ElabErr.UnknownName
     }
 
@@ -429,7 +429,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         var d = CompilerDiag.new(diag_codes.E2241, .error_sev, self.input.*.span(self.site.*), message);
         self.declared_result(d.ref);
         help(d.ref, "handle the failure here or include it in the enclosing return type");
-        self.issues.push(d);
+        self.tx.issues.push(d);
         err
     }
 
@@ -461,7 +461,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         primary_label(d.ref, "the supplied arguments must satisfy this requirement");
         label(d.ref, cause.span, "required here");
         help(d.ref, "check the supplied types and the constraints available to the caller");
-        self.issues.push(d);
+        self.tx.issues.push(d);
     }
 
     fn argument_issue(
@@ -581,11 +581,11 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     }
 
     fn branch_explanation(*self, d: *CompilerDiag, expected: TermId, found: TermId) {
-        var i = self.facts.len();
+        var i = self.tx.facts.len();
         while i > 0usize {
             i -= 1usize;
 
-            let fact = self.facts.get(i).unwrap();
+            let fact = self.tx.facts.get(i).unwrap();
             continue while not ((fact.left == expected and fact.right == found)
                 or (fact.left == found and fact.right == expected));
             continue while fact.equal == fact.active;
@@ -658,6 +658,6 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 help(d.ref, "use a closure parameter or pass the captured values as explicit arguments"),
             else => {},
         }
-        self.issues.push(d);
+        self.tx.issues.push(d);
     }
 }

@@ -1484,7 +1484,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 self.declared_result(d.ref);
             }
             diagnostics.help(d.ref, "check the error constructor and the expected error row");
-            self.issues.push(d);
+            self.tx.issues.push(d);
             return error ElabErr.TypeMismatch;
         }
         self.emit(n, RawOp.error_convert, pack_sub(1u8, value.raw_u32()), result)

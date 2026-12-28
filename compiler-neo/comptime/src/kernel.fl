@@ -157,9 +157,17 @@ struct Specialization {
 
 derive Clone, Copy for Specialization;
 
+struct LoadedCode {
+    decl: DeclId,
+    instance: ?TermId,
+    bc: std.mem.Box<ComptimeBc>,
+}
+
 struct Vm {
     pool: *SemanticPool,
     pool_local: ?*PoolLocal = null,
+    workspace: ?*memo.ComptimeMemo = null,
+    loaded_codes: Vec<LoadedCode> = Vec<LoadedCode>.new(),
     arena: ComptimeArena,
     slots: ComptimeSlots,
     budget: VmBudget,
@@ -223,6 +231,7 @@ impl Vm {
         Self {
             pool: pool,
             pool_local: local,
+            workspace: workspace,
             arena: arena,
             slots: ComptimeSlots.new(),
             budget: budget,
@@ -929,14 +938,43 @@ impl Vm {
         bc
     }
 
+    fn find_loaded_code(*self, id: DeclId, instance: ?TermId) -> ?usize {
+        for i in 0usize..self.loaded_codes.len() {
+            let entry = self.loaded_codes.get_ref(i).unwrap();
+            return i while entry.decl.* == id and entry.instance.* == instance;
+        }
+        null
+    }
+
+    fn load_code_slot(
+        *self,
+        id: DeclId,
+        .instance: ?TermId = null,
+    ) -> #comptime_host_observe !ComptimeErr usize {
+        if self.find_loaded_code(id, instance) is slot? do {
+            return slot;
+        }
+        let bc = self.load_code(id, .instance = instance)#!;
+        let slot = self.loaded_codes.len();
+        self
+            .loaded_codes
+            .push(LoadedCode { decl: id, instance: instance, bc: std.mem.Box<ComptimeBc>.new(bc) });
+        slot
+    }
+
+    fn loaded_bc_ptr(*self, slot: usize) -> *ComptimeBc {
+        self.loaded_codes.get_ref(slot).unwrap().bc.as_ptr()
+    }
+
     fn external(
         *self,
         id: DeclId,
         args: Slice<ComptimeVal>,
         .instance: ?TermId = null,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
-        let bc = self.load_code(id, .instance = instance)#!;
-        tier1.run(self, bc.ref, args, .instance = instance)#
+        let slot = self.load_code_slot(id, .instance = instance)#!;
+        let bc = self.loaded_bc_ptr(slot);
+        tier1.run(self, bc, args, .instance = instance, .code_slot = slot)#
     }
 
     fn list_type_at(*self, term: TermId, index: usize, depth: u32) -> !ComptimeErr Tuple<usize, ?TermId> {

@@ -110,6 +110,25 @@ where
     pub cold_spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
 }
 
+impl ComptimeBc {
+    pub fn snapshot(*self) -> ComptimeBc {
+        var code = Vec<BcInst>.with_capacity(self.code.len());
+        code.extend_from_slice(self.code.as_slice());
+        var consts = Vec<TermId>.with_capacity(self.consts.len());
+        consts.extend_from_slice(self.consts.as_slice());
+        var cold_spans = Vec<ItemRelSpan>.with_capacity(self.cold_spans.len());
+        cold_spans.extend_from_slice(self.cold_spans.as_slice());
+        ComptimeBc {
+            owner: self.owner.*,
+            impl_prefix: self.impl_prefix.*,
+            frame_slots: self.frame_slots.*,
+            code: code,
+            consts: consts,
+            cold_spans: cold_spans,
+        }
+    }
+}
+
 pub enum HostObserveReq {
     read_text(SymId),
     intern_text(str),
@@ -372,7 +391,11 @@ where
 {
     let flags = body.flags.*;
     if flags.has_loops or body.expr_count() > 64usize {
-        let bc = compile_body_to_bc(body)!;
+        let bc = if workspace is cache? do {
+            cache.get_or_compile_bc_local(pool.session_id(), body)!
+        } else {
+            compile_body_to_bc(body)!
+        }
         return eval_bytecode(
             pool,
             bc.ref,
