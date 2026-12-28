@@ -821,23 +821,21 @@ test module_syntax_errors_retain_only_actionable_edits {
     std.panic.assert_eq(arrow[0usize].code.*, diag_codes.E2006);
     std.panic.assert_eq(arrow[0usize].suggestions[0usize].replacement.as_str(), "->");
     std.panic.assert_eq(arrow[0usize].suggestions[0usize].applicability.as_str(), "maybe-incorrect");
-    for
-        (source, code, replacement) in [
-            ("fn p(a:u32, b:u32) -> bool { a == 0u32 || b > 0u32 }", diag_codes.E2006, "or"),
-            ("fn p(a:u32; b:u32) {}", diag_codes.E2004, ","),
-            ("fn p() { let x = 1u32, x }", diag_codes.E2004, ";"),
-            ("fn p() { let x == 1u32; x }", diag_codes.E2001, "="),
-            ("fn p() { let x：u32 = 1u32; x }", diag_codes.E1007, ":"),
-            ("fn p() { g(x， y); }", diag_codes.E1007, ","),
-            ("fn p() -> bool = !self.a() and not self.b();", diag_codes.E2002, "not "),
-            ("fn p() { g(1u32+2u32); }", diag_codes.E2005, " + "),
-            ("fn p() { g([1u32)); }", diag_codes.E2003, "]"),
-            ("fn p() { let (a, b] = pair; }", diag_codes.E2003, ")"),
-            ("fn p() { g([1u32); }", diag_codes.E2003, "]"),
-            ("fn p() { x match { true -> false, false => true } }", diag_codes.E2001, "=>"),
-            ("fn p() { x match { true => false; false => true } }", diag_codes.E2004, ","),
-        ]
-    {
+    for (source, code, replacement) in [
+        ("fn p(a:u32, b:u32) -> bool { a == 0u32 || b > 0u32 }", diag_codes.E2006, "or"),
+        ("fn p(a:u32; b:u32) {}", diag_codes.E2004, ","),
+        ("fn p() { let x = 1u32, x }", diag_codes.E2004, ";"),
+        ("fn p() { let x == 1u32; x }", diag_codes.E2001, "="),
+        ("fn p() { let x：u32 = 1u32; x }", diag_codes.E1007, ":"),
+        ("fn p() { g(x， y); }", diag_codes.E1007, ","),
+        ("fn p() -> bool = !self.a() and not self.b();", diag_codes.E2002, "not "),
+        ("fn p() { g(1u32+2u32); }", diag_codes.E2005, " + "),
+        ("fn p() { g([1u32)); }", diag_codes.E2003, "]"),
+        ("fn p() { let (a, b] = pair; }", diag_codes.E2003, ")"),
+        ("fn p() { g([1u32); }", diag_codes.E2003, "]"),
+        ("fn p() { x match { true -> false, false => true } }", diag_codes.E2001, "=>"),
+        ("fn p() { x match { true => false; false => true } }", diag_codes.E2004, ","),
+    ] {
         let found = diagnostics_for(source);
         std.panic.assert_eq(found.len(), 1usize);
         std.panic.assert_eq(found[0usize].code.*, code);

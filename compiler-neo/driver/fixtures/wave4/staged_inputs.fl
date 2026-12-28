@@ -4,7 +4,9 @@ pure comptime fn label(T: Type) -> Symbol {
     meta.str_to_symbol(meta.str_concat("id_", meta.int_to_str(meta.reflection.type_id(T).as(Integer))))
 }
 
-struct View where Record, caption: str { row: Record }
+struct View where Record, caption: str {
+    row: Record
+}
 
 pure comptime fn Schema() -> Type {
     var b = meta.StructBuilder.new(.name = .Record);
@@ -17,6 +19,7 @@ pure comptime fn Schema() -> Type {
 }
 
 const Store = Schema();
+
 pure comptime fn agrees() -> bool {
     let row = meta.reflection.struct_field_types(Store)[0];
     let name = meta.reflection.struct_field_names(row)[0];

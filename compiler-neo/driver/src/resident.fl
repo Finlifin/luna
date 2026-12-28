@@ -729,7 +729,9 @@ where
 
 fn apply_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revision, epoch: Baseline) {
     let inputs = dependencies(project.configuration.*, map, project.original_files.*);
-    let _ = world.try_verify_batch(epoch.root, inputs.ref)! { _ => false, }
+    let _ = world.try_verify_batch(epoch.root, inputs.ref)! {
+        _ => false,
+    }
     rev.checked_inputs.* = inputs;
     rev.previous_failures.* = epoch.failures;
     rev.resume_bodies.* = epoch.stopped_at_contracts;
@@ -1022,7 +1024,14 @@ impl Session {
         copy_diagnostics(epoch.messages, diagnostics.ref);
         let restored: ?SourceMap = if epoch.expanded.* { epoch.sources.duplicate() } else { null }
         self.stats.hits.* += 1usize;
-        Hit { slot: slot, analysis: epoch.analysis.*, status: epoch.code.*, text: payload, diagnostics: diagnostics, sources: restored }
+        Hit {
+            slot: slot,
+            analysis: epoch.analysis.*,
+            status: epoch.code.*,
+            text: payload,
+            diagnostics: diagnostics,
+            sources: restored,
+        }
     }
 
     fn store(

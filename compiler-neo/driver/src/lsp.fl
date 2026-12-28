@@ -148,9 +148,8 @@ fn configure(session: *Session, json: *Json, params: ?usize, initial: bool) {
     if initial {
         session.workspace.versioned_edits.* = lsp_actions.supported(json, p);
     }
-    let options? = json.field(p, if initial { "initializationOptions" } else { "settings" }) else {
-        return;
-    }
+    let options? = json
+        .field(p, if initial { "initializationOptions" } else { "settings" }) else { return; }
     if json.field(options, "flurry") is flurry? do {
         if resolution_setting(json, flurry) is ignore? do {
             session.ignore_resolve_errors.* = ignore;

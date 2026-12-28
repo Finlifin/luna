@@ -691,13 +691,14 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let failure = self.child(n, end)!;
             otherwise = self.check(failure, null)!;
             if self.value_type(otherwise.unwrap()).core != TermId.ty_noreturn {
-                return error self.reject(
-                    .TypeMismatch,
-                    luna_base.diag_codes.E2202,
-                    "the `else` branch of a refutable binding must not fall through",
-                    .at = self.input.*.span(failure),
-                    .hint = "leave this path with a control transfer, or use `match` to handle both outcomes",
-                );
+                return error self
+                    .reject(
+                        .TypeMismatch,
+                        luna_base.diag_codes.E2202,
+                        "the `else` branch of a refutable binding must not fall through",
+                        .at = self.input.*.span(failure),
+                        .hint = "leave this path with a control transfer, or use `match` to handle both outcomes",
+                    );
             }
         }
 

@@ -663,7 +663,8 @@ impl Requirements<fc> where quote fc: *Fcu {
                 continue while has(n.flags, 1u16) and not self.binder.*.nominal_slots();
                 if has(n.flags, 1024u16) {
                     return error ElabErr.InvalidCall while index >= self.inputs.len();
-                    let subject = self.binder.*.formal_term(index.as(u32), self.binder.*.domain_sort(edge, n))!;
+                    let subject =
+                        self.binder.*.formal_term(index.as(u32), self.binder.*.domain_sort(edge, n))!;
                     self.checking.* = edge;
                     self.bound.* = null;
                     self.satisfy(subject, self.binder.*.child(edge, 0usize)!, 0u32)!;
@@ -1134,10 +1135,12 @@ impl CallRequirements<fc> where quote fc: *Fcu {
                 err => {
                     if err == ElabErr.TypeMismatch {
                         if req.checking is site? do {
-                            let direct = (current.hir.element(site) matches .clause(.clause_parameter)?)
-                                or infra_contracts.op<fc>(current, site) == ":-";
+                            let direct =
+                                (current.hir.element(site) matches .clause(.clause_parameter)?)
+                                    or infra_contracts.op<fc>(current, site) == ":-";
                             failure.* = Unsatisfied {
-                                owner: id, span: current.span(site),
+                                owner: id,
+                                span: current.span(site),
                                 bound: if direct { req.bound } else { null },
                             }
                         }

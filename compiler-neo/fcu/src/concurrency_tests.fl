@@ -1688,10 +1688,17 @@ test observation_batches_replay_and_retain_identity {
     let unit = AnalUnit.of(.fn_verify, 3u32);
     let prior = Digest128.hash_str("v1");
     let next = Digest128.hash_str("v2");
-    let _ = pt.ensure_unit(unit, |p, _u| do {
-        p.observe(Observation.new(.src_body_hash, 5u64, prior));
-        UnitResult { handle: 10u32, digest: prior }
-    }).unwrap();
+    let _ =
+        pt
+            .ensure_unit(
+                unit,
+                |p, _u|
+                    do {
+                        p.observe(Observation.new(.src_body_hash, 5u64, prior));
+                        UnitResult { handle: 10u32, digest: prior }
+                    }
+            )
+            .unwrap();
     var batch = Vec<Observation>.new();
     batch.push(Observation.new(.src_body_hash, 5u64, prior));
     std.panic.assert(fc.try_verify_batch(unit, batch.ref).unwrap());

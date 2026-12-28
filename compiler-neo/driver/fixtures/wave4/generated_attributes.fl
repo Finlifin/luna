@@ -17,6 +17,7 @@ pure comptime fn Row() -> Type {
 }
 
 const ResultRow = Row();
+
 pub fn main() -> i32 {
     inline if has_empty_attributes(ResultRow) { 42i32 } else { 0i32 }
 }

@@ -374,14 +374,23 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
         if list.is_none() and target.is_some() and values.len() != expected.len {
             let kind = if array { "array" } else { "tuple" }
-            let msg = std.fmt.format(
-                "{} length mismatch: expected {}, found {}", kind, expected.len, values.len(),
-            );
-            return error self.reject(
-                .TypeMismatch, luna_base.diag_codes.E2202, msg.as_str(),
-                .at = self.input.*.span(literal),
-                .hint = "check the declared length and the number of elements after expansion",
-            );
+            let msg =
+                std
+                    .fmt
+                    .format(
+                        "{} length mismatch: expected {}, found {}",
+                        kind,
+                        expected.len,
+                        values.len(),
+                    );
+            return error self
+                .reject(
+                    .TypeMismatch,
+                    luna_base.diag_codes.E2202,
+                    msg.as_str(),
+                    .at = self.input.*.span(literal),
+                    .hint = "check the declared length and the number of elements after expansion",
+                );
         }
         var terms = Vec<TypeRef>.new();
         var fields = Vec<BodyOperand>.new();

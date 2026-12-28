@@ -3,11 +3,18 @@ struct Receiver {
 }
 
 impl Receiver {
-    fn write(*self, comptime label: str, ...params: P) -> P where P { params }
-    fn finish(*self, comptime label: str, ...params: P) -> i32 where P { self.base.* }
+    fn write(*self, comptime label: str, ...params: P) -> P where P {
+        params
+    }
+
+    fn finish(*self, comptime label: str, ...params: P) -> i32 where P {
+        self.base.*
+    }
 }
 
-fn pack(...inputs: T) -> T where T { inputs }
+fn pack(...inputs: T) -> T where T {
+    inputs
+}
 
 pub fn main() -> i32 {
     let empty = pack();

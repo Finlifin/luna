@@ -1,13 +1,28 @@
 use std.prelude.*;
 
-pure comptime fn count() -> Integer { 7 }
+pure comptime fn count() -> Integer {
+    7
+}
 
-pure comptime fn scale() -> Float { 1.5 }
+pure comptime fn scale() -> Float {
+    1.5
+}
 
-pure comptime fn positive() -> Float { 9007199254740993.99 }
-pure comptime fn negative() -> Float { -19.75 }
-pure comptime fn decimal_sum() -> Float { 0.1 + 0.2 }
-pure comptime fn huge() -> Float { 1.0e2000000 }
+pure comptime fn positive() -> Float {
+    9007199254740993.99
+}
+
+pure comptime fn negative() -> Float {
+    -19.75
+}
+
+pure comptime fn decimal_sum() -> Float {
+    0.1 + 0.2
+}
+
+pure comptime fn huge() -> Float {
+    1.0e2000000
+}
 
 fn offset(comptime i: Integer) -> u32 {
     i.as(u32)

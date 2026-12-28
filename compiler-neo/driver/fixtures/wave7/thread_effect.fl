@@ -1,7 +1,10 @@
-fn worker(value: i32) -> i32 { value + 1i32 }
+fn worker(value: i32) -> i32 {
+    value + 1i32
+}
 
 pub fn main() -> i32
-where outcomes std.sync.thread.thread_id_effect() and io_effect()
+where
+    outcomes std.sync.thread.thread_id_effect() and io_effect()
 {
     let task = std.sync.thread.spawn_with(41i32, worker)! {
         _ => return 2i32,

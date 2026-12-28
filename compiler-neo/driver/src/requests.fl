@@ -273,11 +273,14 @@ impl AnalysisProgress {
 
     fn recovery_summary(*self, out: *String) {
         if self.recovery_attempted.* != 0usize or self.recovery_blocked.* != 0usize {
-            std.fmt.format_into(
-                out,
-                " Partial diagnostics only. Bodies examined: {}. Blocked by failed initializers: {}.",
-                self.recovery_attempted.*, self.recovery_blocked.*,
-            );
+            std
+                .fmt
+                .format_into(
+                    out,
+                    " Partial diagnostics only. Bodies examined: {}. Blocked by failed initializers: {}.",
+                    self.recovery_attempted.*,
+                    self.recovery_blocked.*,
+                );
         }
     }
 }

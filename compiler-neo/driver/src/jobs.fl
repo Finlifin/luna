@@ -676,7 +676,18 @@ where
     fc.strings.seal_source();
     let workers = requests.effective_workers(jobs)!;
     let result =
-        analyze_inputs(fc, inputs.as_slice(), workers, cancel, fuel, discard, revision, inc_ctx, analysis, cleanup);
+        analyze_inputs(
+            fc,
+            inputs.as_slice(),
+            workers,
+            cancel,
+            fuel,
+            discard,
+            revision,
+            inc_ctx,
+            analysis,
+            cleanup,
+        );
     timings.analysis_boundary("returned");
     -- A cancelled wave deliberately leaves some job slots empty. Translate
     -- it only after all active workers have joined, before any diagnostics
@@ -904,7 +915,9 @@ where
         let checked = signatures(fc, inputs, pool, cancel);
         indexed! {
             err => {
-                if analysis is status? do { status.blocked_at.* = .implementation_heads; }
+                if analysis is status? do {
+                    status.blocked_at.* = .implementation_heads;
+                }
                 fc.impl_index.* = luna_fcu.FrozenImplIndex.new();
                 return error err;
             },
@@ -920,9 +933,15 @@ where
     -- them before submitting their consumers, reusing clean FCU slots.
     cancellation.checkpoint(cancel)!;
     progress.ref.start("initializers", inputs.len(), .barrier = .initializers);
-    constants.initializers(
-        fc, inputs, fuel, .dirty = dirty, .cancel = cancel, .analysis = analysis,
-    )!;
+    constants
+        .initializers(
+            fc,
+            inputs,
+            fuel,
+            .dirty = dirty,
+            .cancel = cancel,
+            .analysis = analysis,
+        )!;
     cancellation.checkpoint(cancel)!;
 
     progress.ref.start("plan", inputs.len());
@@ -1085,7 +1104,9 @@ where
     }
     progress.ref.start("exits", exits.len(), .barrier = .exits);
     verify_units.certify_exits(pt.ref, inputs, exits.ref)!;
-    if analysis is status? do { status.blocked_at.* = null; }
+    if analysis is status? do {
+        status.blocked_at.* = null;
+    }
 
     -- The complete, checked contract can differ from the provisional header
     -- even when its syntax did not change (for example, an applied bound).

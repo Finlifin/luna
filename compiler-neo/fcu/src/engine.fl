@@ -46,7 +46,8 @@ impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: li
     pub fn try_verify_batch(*self, unit: AnalUnit, batch: *Vec<Observation>) -> !QueryErr bool
     where
         requires separated(batch, self) and separated(batch.buffer(), self.deps.state_view()),
-        outcomes modify(self) and kill(self.deps.state_view()) and read(batch, batch.buffer()) and io_effect(),
+        outcomes
+            modify(self) and kill(self.deps.state_view()) and read(batch, batch.buffer()) and io_effect(),
     {
         let clean = self.deps.verify_batch(unit, batch);
         self.reconcile_slot(unit, clean)

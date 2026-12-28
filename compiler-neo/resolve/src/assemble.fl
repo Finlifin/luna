@@ -57,8 +57,7 @@ fn checkpoint() -> #stop_resolution !ResolveErr void {
 fn module_context(diag: CompilerDiag, first: bool) -> CompilerDiag {
     return diag while not first or diag.severity != .error_sev;
     var annotated = diag;
-    deliver_alloc<
-        DefaultAllocator.default>(
+    deliver_alloc<DefaultAllocator.default>(
         annotated.try_add_note("This module could not be parsed. Fix the source error and check again."),
     );
     annotated

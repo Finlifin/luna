@@ -1,18 +1,19 @@
-enum Action { merge, keep, subtract }
+enum Action {
+    merge,
+    keep,
+    subtract
+}
+
 derive Copy, Clone, Eq for Action;
 
-fn choose() -> i32
-where op: Action
-{
+fn choose() -> i32 where op: Action {
     inline if op == .keep {
         return 39i32;
     }
     3i32
 }
 
-fn name() -> Symbol
-where key: Symbol
-{
+fn name() -> Symbol where key: Symbol {
     key
 }
 

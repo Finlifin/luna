@@ -105,14 +105,24 @@ fn value_candidate(fc: *Fcu, file: UnitInput, name: SymId, type_context: bool) -
     let source? = file.for_decl(decl) else { return false; }
     let item? = source.owner(decl) else { return false; }
     if type_context {
-        return item.item_tag matches .struct_def or .enum_def or .union_def
-            or .newtype_def or .typealias_def or .trait_def or .nf_head;
+        return item.item_tag
+            matches .struct_def
+            or .enum_def
+            or .union_def
+            or .newtype_def
+            or .typealias_def
+            or .trait_def
+            or .nf_head;
     }
     item.item_tag matches .fn_def or .fn_decl or .static_def or .const_def
 }
 
 fn unknown(
-    fc: *Fcu, file: UnitInput, id: HirNodeId, locals: Slice<SymId>, type_context: bool,
+    fc: *Fcu,
+    file: UnitInput,
+    id: HirNodeId,
+    locals: Slice<SymId>,
+    type_context: bool,
 ) -> CompilerDiag {
     -- Failed type applications point to the enclosing expression.
     -- A call stores the spelling and its source span on its callee.
@@ -429,15 +439,25 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let msg = if cause.bound is bound? do {
             let subject = printer.format(bound.actual);
             let iface = printer.decl_name(bound.iface.raw_u32());
-            std.fmt.format(
-                "cannot prove `{} :- {}` for call to `{}`", subject.as_str(), iface, name,
-            )
+            std
+                .fmt
+                .format(
+                    "cannot prove `{} :- {}` for call to `{}`",
+                    subject.as_str(),
+                    iface,
+                    name,
+                )
         } else {
             std.fmt.format("cannot prove a required condition for call to `{}`", name)
         }
-        var d = CompilerDiag.new(
-            diag_codes.E2202, .error_sev, self.input.*.span(call), msg.as_str(),
-        );
+        var d =
+            CompilerDiag
+                .new(
+                    diag_codes.E2202,
+                    .error_sev,
+                    self.input.*.span(call),
+                    msg.as_str(),
+                );
         primary_label(d.ref, "the supplied arguments must satisfy this requirement");
         label(d.ref, cause.span, "required here");
         help(d.ref, "check the supplied types and the constraints available to the caller");
@@ -463,10 +483,15 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 let formal = param(file, owner, .argument, index)?;
                 let t = self.signature_term(sig, 2usize + index).ok()?;
                 let name = printer.parameter_name(owner, .argument, index);
-                let msg = std.fmt.format(
-                    "missing required argument `{}: {}` in call to `{}`",
-                    name, printer.format(exprs.ty(t)).as_str(), function,
-                );
+                let msg =
+                    std
+                        .fmt
+                        .format(
+                            "missing required argument `{}: {}` in call to `{}`",
+                            name,
+                            printer.format(exprs.ty(t)).as_str(),
+                            function,
+                        );
                 var d = CompilerDiag.new(code, .error_sev, input.span(call), msg.as_str());
                 primary_label(d.ref, "supply the missing argument in this call");
                 label(d.ref, file.span(formal), "required parameter declared here");
@@ -526,10 +551,15 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let printer = self.printer();
         let parameter = printer.parameter_name(id, .argument, origin.index);
         let function = printer.decl_name(id.raw_u32());
-        let msg = std.fmt.format(
-            "parameter `{}` of `{}` expects `{}`",
-            parameter, function, printer.format(t).as_str(),
-        );
+        let msg =
+            std
+                .fmt
+                .format(
+                    "parameter `{}` of `{}` expects `{}`",
+                    parameter,
+                    function,
+                    printer.format(t).as_str(),
+                );
         let span = file.span(source);
         primary_label(d, std.fmt.format("argument for `{}`", parameter).as_str());
         label(d, span, msg.as_str());

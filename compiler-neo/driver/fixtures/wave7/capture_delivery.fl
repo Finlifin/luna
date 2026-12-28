@@ -7,40 +7,33 @@ struct Sources {
     right: *i32,
 }
 
-fn get(t: *Ticket<src>) -> i32
-where quote src: *i32
-{
+fn get(t: *Ticket<src>) -> i32 where quote src: *i32 {
     t.bias.* + src.*
 }
 
-fn bump(t: *Ticket<src>) -> i32
-where quote src: *i32
-{
+fn bump(t: *Ticket<src>) -> i32 where quote src: *i32 {
     src.* += 1i32;
     get(t)
 }
 
 fn invoke(t: *Ticket<src>, f: %C fn(*Ticket<src>) -> i32) -> i32
-where quote src: *i32, C: Type.vars.Closure, requires nonescaping_args(f)
+where
+    quote src: *i32,
+    C: Type.vars.Closure,
+    requires nonescaping_args(f),
 {
     f(t)
 }
 
-fn nested(t: *Ticket<src>) -> i32
-where quote src: *i32
-{
+fn nested(t: *Ticket<src>) -> i32 where quote src: *i32 {
     invoke(t, |p| invoke(p, |q| get(q) + src.*))
 }
 
-fn read() -> i32
-where quote src: *i32
-{
+fn read() -> i32 where quote src: *i32 {
     src.*
 }
 
-fn apply(f: %C fn() -> i32) -> i32
-where C: Type.vars.Closure
-{
+fn apply(f: %C fn() -> i32) -> i32 where C: Type.vars.Closure {
     f()
 }
 

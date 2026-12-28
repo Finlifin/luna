@@ -11,4 +11,6 @@ fn add(input: i32) -> i32 {
     input + delta + total()
 }
 
-pub fn main() -> i32 { add(1i32) }
+pub fn main() -> i32 {
+    add(1i32)
+}

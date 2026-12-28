@@ -147,10 +147,12 @@ where
 
                 self.finish(cp, tag)
             },
-            _ if self.ahead(1usize) == TokenKind.punct_eq
+            _
+                if self.ahead(1usize) == TokenKind.punct_eq
                     and (self.prev() matches .kw_let or .kw_var or .kw_const)
                     and luna_lex.lookup_keyword(self.text()).is_some() => {
-                let msg = std.fmt.format("'{}' is a keyword, expected a binding name or pattern", self.text());
+                let msg =
+                    std.fmt.format("'{}' is a keyword, expected a binding name or pattern", self.text());
                 self.complain(msg.as_str())!;
                 self.bump();
                 self.finish(cp, .invalid)

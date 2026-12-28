@@ -337,7 +337,9 @@ fn opaque_drop(
                         .drop_local(x) or .drop_trait_object(x) => x,
                         _ => null,
                     }
-                } else { null }
+                } else {
+                    null
+                }
                 report.call = .destruction(owner);
                 return error VerifyErr.FootprintExceeded(report);
             },

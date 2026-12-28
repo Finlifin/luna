@@ -1616,8 +1616,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             var matched = false;
             for j in 0usize..params.len().min(count) {
                 continue while input.hir.node(params[j].*).unwrap().name != item.name;
-                return error invalid_argument(issue, .duplicate { at: written, index: j })
-                    while reserved.get(j).unwrap();
+                return error invalid_argument(issue, .duplicate { at: written, index: j }) while reserved
+                    .get(j)
+                    .unwrap();
                 reserved.set(j, true);
                 matched = true;
                 break;
@@ -1999,12 +2000,14 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 next = index + 1usize;
             }
             if index >= count {
-                return error invalid_argument(issue, .unknown(written))
-                    while arg.element matches .clause(.named_argument);
+                return error invalid_argument(issue, .unknown(written)) while arg.element
+                    matches .clause(.named_argument);
                 return error invalid_argument(issue, .extra(written));
             }
-            return error invalid_argument(issue, .duplicate { at: written, index: index })
-                while parameter_at(args.as_slice(), index);
+            return error invalid_argument(
+                issue,
+                .duplicate { at: written, index: index },
+            ) while parameter_at(args.as_slice(), index);
             args.push(Argument { source: source, index: index, position: i - 1usize });
         }
 
@@ -2688,7 +2691,16 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         ordered! {
             err => {
                 return error err while err == ElabErr.Ambiguous;
-                if self.argument_issue(issue, candidate, clauses.source(self.input.*), sig, args.as_slice()) is d? do {
+                if
+                    self
+                        .argument_issue(
+                            issue,
+                            candidate,
+                            clauses.source(self.input.*),
+                            sig,
+                            args.as_slice(),
+                        ) is d? do
+                {
                     self.issues.push(d);
                     return error err;
                 }
@@ -3169,7 +3181,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
     fn check_argument(*self, arg: Argument, expected: ?TypeRef, source: UnitInput) -> !ElabErr ExprId {
         let origin = diagnostics.ArgumentOrigin { owner: source.default_owner, index: arg.index }
-        return self.check(arg.source, expected, .argument = origin) while not arg.defaulted and not arg.static_input;
+        return self
+            .check(arg.source, expected, .argument = origin) while not arg.defaulted
+            and not arg.static_input;
         let previous = self.input.default_owner.*;
         let site = self.site.*;
         let mark = self.scope_start.*;

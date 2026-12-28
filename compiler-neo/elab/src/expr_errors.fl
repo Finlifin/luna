@@ -1215,10 +1215,13 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return value while self.erased_row_operand(n, operand, .error_propagate)!;
             let found = self.printer().format(operand);
             let msg = std.fmt.format("`!` requires an error result, found `{}`", found.as_str());
-            return error self.reject(
-                .InvalidType, luna_base.diag_codes.E2241, msg.as_str(),
-                .hint = "check the operand and whether it can produce an error",
-            );
+            return error self
+                .reject(
+                    .InvalidType,
+                    luna_base.diag_codes.E2241,
+                    msg.as_str(),
+                    .hint = "check the operand and whether it can produce an error",
+                );
         }
         if
             self.returns.*.is_none()
@@ -1231,9 +1234,13 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             self.accepts_row(self.returns.*, row)! {
                 err => {
                     let actual = self.printer().format(row);
-                    let msg = std.fmt.format(
-                        "cannot propagate `!` from `{}` into the enclosing return type", actual.as_str(),
-                    );
+                    let msg =
+                        std
+                            .fmt
+                            .format(
+                                "cannot propagate `!` from `{}` into the enclosing return type",
+                                actual.as_str(),
+                            );
                     return error self.propagate_failure(err, msg.as_str());
                 },
             }
@@ -1456,12 +1463,23 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if not self.accepts_member(result, err) and not (self.guarantees_member(result, err)!) {
             let key = self.printer().format(err);
             let expected = self.printer().format(result);
-            let msg = std.fmt.format(
-                "error `{}` is not covered by the expected type `{}`", key.as_str(), expected.as_str(),
-            );
-            var d = luna_base.CompilerDiag.new(
-                luna_base.diag_codes.E2202, .error_sev, self.input.*.span(source), msg.as_str(),
-            );
+            let msg =
+                std
+                    .fmt
+                    .format(
+                        "error `{}` is not covered by the expected type `{}`",
+                        key.as_str(),
+                        expected.as_str(),
+                    );
+            var d =
+                luna_base
+                    .CompilerDiag
+                    .new(
+                        luna_base.diag_codes.E2202,
+                        .error_sev,
+                        self.input.*.span(source),
+                        msg.as_str(),
+                    );
             if self.result_context.* and self.frames.is_empty() {
                 self.declared_result(d.ref);
             }

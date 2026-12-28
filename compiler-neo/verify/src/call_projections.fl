@@ -165,7 +165,8 @@ fn matches_site(
                 or item.place != function;
             let value = site.argument(body, j)!;
             let actual = operand(body, graph, scoped, value)!;
-            continue while not same or actual == item.target
+            continue while not same
+                or actual == item.target
                 or (actual.is_none() and moved_element(fc, body, scope, graph, value, item.target)!);
             same = false;
             mismatch.* = .projection { index: j, expected: item.target }
@@ -177,7 +178,9 @@ fn matches_site(
     }
     -- More than one projection may be legal. Never single out an arbitrary
     -- candidate as the required invocation.
-    if candidates > 1usize { mismatch.* = .alternatives; }
+    if candidates > 1usize {
+        mismatch.* = .alternatives;
+    }
     false
 }
 
@@ -660,7 +663,8 @@ test empty_callback_view_does_not_borrow_its_environment {
         var ranges = Vec<Expansion>.new();
         var pending = OpaqueInputs { whole: d.default_bound }
         let _ =
-            instantiate(fc, lookup.ref, proofs.ref, body.ref, literal, site, d.ref, pending.ref, ranges.ref).unwrap();
+            instantiate(fc, lookup.ref, proofs.ref, body.ref, literal, site, d.ref, pending.ref, ranges.ref)
+                .unwrap();
         std.panic.assert(ranges.is_empty());
         std.panic.assert(d.default_bound);
         std.panic.assert(d.empty_result == (mode == 0u32));
@@ -730,7 +734,8 @@ test unresolved_call_recipe_keeps_the_wrappers_own_footprint {
     var pending = OpaqueInputs {}
     var ranges = Vec<Expansion>.new();
     let (no_sync, no_free) =
-        instantiate(fc, lookup.ref, proofs.ref, body.ref, literal, site, d.ref, pending.ref, ranges.ref).unwrap();
+        instantiate(fc, lookup.ref, proofs.ref, body.ref, literal, site, d.ref, pending.ref, ranges.ref)
+            .unwrap();
     std.panic.assert(not no_sync and not no_free and d.default_bound);
     std.panic.assert(d.facts.len() == 1usize and d.facts.get(0usize) == access);
     std.panic.assert(not pending.observes(0usize) and pending.observes(1usize));

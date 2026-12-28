@@ -744,11 +744,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             } else {
                 "use parentheses for a positional payload"
             }
-            return error self.reject(
-                .InvalidPattern, luna_base.diag_codes.E2202,
-                "variant pattern uses the wrong payload syntax",
-                .at = self.input.*.span(id), .hint = hint,
-            );
+            return error self
+                .reject(
+                    .InvalidPattern,
+                    luna_base.diag_codes.E2202,
+                    "variant pattern uses the wrong payload syntax",
+                    .at = self.input.*.span(id),
+                    .hint = hint,
+                );
         }
         -- A bare tag can ignore the payload. Only positional patterns
         -- bind all the fields, and a view supplies its own payload above.
@@ -758,14 +761,24 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let msg = if v.children.is_empty() {
                 std.fmt.format("variant `.{}` has no payload", variant)
             } else {
-                std.fmt.format(
-                    "payload arity mismatch for `.{}`: expected {}, found {}",
-                    variant, v.children.len(), supplied,
-                )
+                std
+                    .fmt
+                    .format(
+                        "payload arity mismatch for `.{}`: expected {}, found {}",
+                        variant,
+                        v.children.len(),
+                        supplied,
+                    )
             }
-            var d = luna_base.CompilerDiag.new(
-                luna_base.diag_codes.E2202, .error_sev, self.input.*.span(id), msg.as_str(),
-            );
+            var d =
+                luna_base
+                    .CompilerDiag
+                    .new(
+                        luna_base.diag_codes.E2202,
+                        .error_sev,
+                        self.input.*.span(id),
+                        msg.as_str(),
+                    );
             if target_leaf is leaf? do {
                 let current = self.input.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
                 diagnostics.label(d.ref, current.span(leaf), "variant declared here");

@@ -228,7 +228,7 @@ impl Context {
             .local_read(local) => Place.local(self.body, local).ok(),
             .memory(.unary { op: .address_of, value }) => self.actual(value, depth + 1u32),
             .aggregate(.field { op: _, value: owner, index })
-                or .memory(.field { op: _, pointer: owner, index }) =>
+            or .memory(.field { op: _, pointer: owner, index }) =>
                 self.actual(owner, depth + 1u32)?.project(index, id).ok(),
             _ => null,
         }
@@ -350,7 +350,9 @@ impl Context {
         let text = path.name.as_str();
         if self.local(p).is_some() {
             return std.fmt.format("storage reached through `{}`", text) while not path.exact;
-            return std.fmt.format("view `{}`", text) while self.view.is_some() and self.view.unwrap().origin == p;
+            return std
+                .fmt
+                .format("view `{}`", text) while self.view.is_some() and self.view.unwrap().origin == p;
             if self.scope.is_some() and p.root == .env_param {
                 return std.fmt.format("capture `{}`", text);
             }
@@ -598,17 +600,18 @@ fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag 
     let action = e match {
         .UnconsumedLinear(_) or .LinearAcrossEffect(_) => reason,
         .MissingCleanup(_) => "cleanup is required here",
-        .UseAfterMove(_) => issue.kind match {
-            .uninitialized => "this read may occur before initialization",
-            .double_move => "ownership is transferred again here",
-            .use_after_move => "this use needs the original value",
-            .loop_move => "the next iteration needs the value here",
-            .partial_move => "this use requires every field",
-            .move_while_borrowed => "this move would invalidate the borrow",
-            .callback_consumption => "another call must be able to reuse the captures",
-            .callback_escape => "the callback must not let its arguments escape",
-            .callback_retention => "only the result may depend on the arguments",
-        },
+        .UseAfterMove(_) =>
+            issue.kind match {
+                .uninitialized => "this read may occur before initialization",
+                .double_move => "ownership is transferred again here",
+                .use_after_move => "this use needs the original value",
+                .loop_move => "the next iteration needs the value here",
+                .partial_move => "this use requires every field",
+                .move_while_borrowed => "this move would invalidate the borrow",
+                .callback_consumption => "another call must be able to reuse the captures",
+                .callback_escape => "the callback must not let its arguments escape",
+                .callback_retention => "only the result may depend on the arguments",
+            },
         _ => "",
     }
     if not action.is_empty() {
@@ -628,7 +631,11 @@ fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag 
     }
     if issue.local is slot? do {
         if ctx.binding(slot) is span? do {
-            let text = if code == diag_codes.E7409 { "linear value introduced here" } else { "binding declared here" }
+            let text = if code == diag_codes.E7409 {
+                "linear value introduced here"
+            } else {
+                "binding declared here"
+            }
             label(d.ref, span, text);
         }
     }
@@ -776,9 +783,13 @@ fn declared_view(ctx: Context, recipe: TermId) -> ?String {
             let root = signatures.return_root(pool, term).ok()??;
             let path = ctx.direct_path(root);
             return null while not path.exact;
-            if i > 1usize { name.push_str(", "); }
+            if i > 1usize {
+                name.push_str(", ");
+            }
             name.push_str(path.name.as_str());
-            if i == 0usize { name.push_str("("); }
+            if i == 0usize {
+                name.push_str("(");
+            }
         }
         name.push_str(")'call_view");
         return name;
@@ -803,7 +814,9 @@ fn add_dependency(ctx: Context, missing: *String, p: Place) -> bool {
     } else if p.indirect != 0u32 or p.projection.is_some() {
         return false;
     }
-    if not missing.is_empty() { missing.push_str(" "); }
+    if not missing.is_empty() {
+        missing.push_str(" ");
+    }
     missing.push_str("&");
     missing.push_str(path.name.as_str());
     true
@@ -820,7 +833,10 @@ fn reach(ctx: Context, issue: MemoryIssue, d: *CompilerDiag) {
             label(d, annotation, "the declared view does not cover this result");
         }
         if ctx.fc.pool.tag_of(recipe) == .call_view {
-            help(d, "return the result of the callback with the inputs named in the return type, or revise the return contract");
+            help(
+                d,
+                "return the result of the callback with the inputs named in the return type, or revise the return contract",
+            );
             return;
         }
     } else {
@@ -832,7 +848,9 @@ fn reach(ctx: Context, issue: MemoryIssue, d: *CompilerDiag) {
                     declared = String.new();
                     break;
                 }
-                if i > 0usize { declared.push_str(" "); }
+                if i > 0usize {
+                    declared.push_str(" ");
+                }
                 declared.push_str("&");
                 declared.push_str(path.name.as_str());
             }
@@ -859,16 +877,21 @@ fn reach(ctx: Context, issue: MemoryIssue, d: *CompilerDiag) {
         help(d, "declare the view borrowed by the result in the return type, or return an owned value");
         return;
     }
-    let hint = std.fmt.format("if this borrow is intended, add `{}` before the return type", missing.as_str());
+    let hint =
+        std.fmt.format("if this borrow is intended, add `{}` before the return type", missing.as_str());
     help(d, hint.as_str());
     if result is span? do {
         return while span.expansion.is_some() or span.len == 0u32;
         let point = DiagSpan.new(span.file, span.start, 0u32);
         missing.push_str(" ");
-        d.try_add_suggestion(
-            point, missing.as_str(), "declare the returned view's dependencies",
-            .applicability = "maybe-incorrect",
-        ).unwrap();
+        d
+            .try_add_suggestion(
+                point,
+                missing.as_str(),
+                "declare the returned view's dependencies",
+                .applicability = "maybe-incorrect",
+            )
+            .unwrap();
     }
 }
 
@@ -904,7 +927,9 @@ fn invocation(ctx: Context, id: ExprId) -> ?String {
     name.push_str("(");
     for i in 0usize..site.count() {
         let input = callback_input(ctx, site.argument(ctx.body, i).ok()?)?;
-        if i > 0usize { name.push_str(", "); }
+        if i > 0usize {
+            name.push_str(", ");
+        }
         name.push_str(input.as_str());
     }
     name.push_str(")'call_outcomes");
@@ -912,9 +937,12 @@ fn invocation(ctx: Context, id: ExprId) -> ?String {
 }
 
 fn callback_report(ctx: Context, issue: MemoryIssue, index: usize, expected: Place) -> CompilerDiag {
-    let site = calls.Call.read(ctx.body, issue.id)! { _ => null, }
+    let site = calls.Call.read(ctx.body, issue.id)! {
+        _ => null,
+    }
     let arg = if site is call? do { call.argument(ctx.body, index).ok() } else { null }
-    let msg = std.fmt.format("callback argument {} does not match the declared `call_outcomes`", index + 1usize);
+    let msg =
+        std.fmt.format("callback argument {} does not match the declared `call_outcomes`", index + 1usize);
     var d = ctx.start(diag_codes.E7301, arg.unwrap_or(issue.id), msg.as_str());
     if ctx.annotation(false) is span? do {
         label(d.ref, span, "this contract covers the callback with these inputs in this order");
@@ -926,7 +954,10 @@ fn callback_report(ctx: Context, issue: MemoryIssue, index: usize, expected: Pla
     } else {
         primary(d.ref, "this input differs from the one in the callback contract");
     }
-    help(d.ref, "match the argument order in the callback contract, or update the contract to describe this call");
+    help(
+        d.ref,
+        "match the argument order in the callback contract, or update the contract to describe this call",
+    );
     d
 }
 
@@ -935,7 +966,10 @@ fn memory_advice(ctx: Context, e: VerifyErr, issue: MemoryIssue, action: str, d:
     e match {
         .FootprintExceeded(_) => {
             if not expressible(ctx, fact) {
-                help(d, "describe the affected storage using its public view in the outcomes clause, or avoid the operation");
+                help(
+                    d,
+                    "describe the affected storage using its public view in the outcomes clause, or avoid the operation",
+                );
                 return;
             }
             let text =
@@ -1010,12 +1044,17 @@ fn memory_advice(ctx: Context, e: VerifyErr, issue: MemoryIssue, action: str, d:
             if issue.call is .separation { left, right }? do {
                 label(d, ctx.span(left), "this argument needs separate storage");
                 let other = ctx.span(right);
-                d.try_add_label(other, "this argument may refer to the same storage", .is_primary = true).unwrap();
+                d
+                    .try_add_label(other, "this argument may refer to the same storage", .is_primary = true)
+                    .unwrap();
             } else {
                 primary(d, "the arguments may refer to overlapping storage");
             }
-            if fact.place.overlaps(fact.target) or not expressible(ctx, fact)
-                or fact.place.root != .param or fact.target.root != .param
+            if
+                fact.place.overlaps(fact.target)
+                    or not expressible(ctx, fact)
+                    or fact.place.root != .param
+                    or fact.target.root != .param
             {
                 help(d, "pass disjoint storage to the two parameters");
             } else {
@@ -1073,7 +1112,8 @@ fn callback_origin(ctx: Context, d: *CompilerDiag, site: ExprId, actual: ExprId,
         if ctx.fc.metadata(decl) is meta! do {
             let name = ctx.fc.strings.get(meta.name).unwrap_or("");
             if not name.is_empty() {
-                let text = std.fmt.format("`{}` inherits this effect from callback `{}`", wrapper.as_str(), name);
+                let text =
+                    std.fmt.format("`{}` inherits this effect from callback `{}`", wrapper.as_str(), name);
                 label(d, ctx.span(actual), text.as_str());
                 return;
             }
@@ -1092,7 +1132,13 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
         return callback_report(ctx, issue, index, expected);
     }
     if issue.call is .destruction(owner)? do {
-        var d = ctx.start(diag_codes.E7301, issue.id, "destruction may have effects outside the declared outcomes");
+        var d =
+            ctx
+                .start(
+                    diag_codes.E7301,
+                    issue.id,
+                    "destruction may have effects outside the declared outcomes",
+                );
         primary(d.ref, "the value may be dropped here");
         if ctx.annotation(false) is span? do {
             label(d.ref, span, "allowed outcomes declared here");
@@ -1103,7 +1149,13 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
             }
             let name = ctx.name(local);
             if ctx.body.locals_slice()[local.index()].is_param.* and not name.is_empty() {
-                let text = std.fmt.format("if intentional, include `{}'drop_outcomes` in the outcomes clause", name.as_str());
+                let text =
+                    std
+                        .fmt
+                        .format(
+                            "if intentional, include `{}'drop_outcomes` in the outcomes clause",
+                            name.as_str(),
+                        );
                 help(d.ref, text.as_str());
                 return d;
             }
@@ -1112,21 +1164,37 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
         return d;
     }
     if issue.call matches .indirect? {
-        var d = ctx.start(diag_codes.E7301, issue.id, "the declared outcomes do not cover this callback invocation");
+        var d =
+            ctx
+                .start(
+                    diag_codes.E7301,
+                    issue.id,
+                    "the declared outcomes do not cover this callback invocation",
+                );
         if ctx.annotation(false) is span? do {
             label(d.ref, span, "allowed outcomes declared here");
         }
         primary(d.ref, "this call may have additional effects");
         if invocation(ctx, issue.id) is signature? do {
-            let text = std.fmt.format("if intentional, include `{}` in the outcomes clause", signature.as_str());
+            let text =
+                std.fmt.format("if intentional, include `{}` in the outcomes clause", signature.as_str());
             help(d.ref, text.as_str());
         } else {
-            help(d.ref, "use `call_outcomes` to describe the callback and its inputs, or restrict its effects");
+            help(
+                d.ref,
+                "use `call_outcomes` to describe the callback and its inputs, or restrict its effects",
+            );
         }
         return d;
     }
     if issue.call matches .alternatives? {
-        var d = ctx.start(diag_codes.E7301, issue.id, "callback inputs do not match any declared `call_outcomes`");
+        var d =
+            ctx
+                .start(
+                    diag_codes.E7301,
+                    issue.id,
+                    "callback inputs do not match any declared `call_outcomes`",
+                );
         if ctx.annotation(false) is span? do {
             label(d.ref, span, "allowed callback invocations declared here");
         }
@@ -1155,8 +1223,14 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
             _,
         ) => (diag_codes.E7304, std.fmt.format("the return type does not cover the borrow from {}", place)),
 
-        .ReadOnlyWrite(_) if not precise =>
-            (diag_codes.E7301, std.fmt.format("cannot modify read-only storage through `{}`", ctx.path(fact.place).as_str())),
+        .ReadOnlyWrite(_)
+            if not precise =>
+            (
+                diag_codes.E7301,
+                std
+                    .fmt
+                    .format("cannot modify read-only storage through `{}`", ctx.path(fact.place).as_str()),
+            ),
         .ReadOnlyWrite(
             _,
         ) => (diag_codes.E7301, std.fmt.format("cannot apply `{}` to read-only storage", action)),
@@ -1171,17 +1245,40 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
 
         .StackEscape(_) => (diag_codes.E7306, std.fmt.format("address of {} escapes its lifetime", place)),
 
-        .SeparationUnproven(_) if fact.action == .separated and fact.place.overlaps(fact.target) =>
-            (diag_codes.E7307, std.fmt.format("both arguments may share storage through `{}`", ctx.path(fact.place).as_str())),
-        .SeparationUnproven(_) if not precise =>
-            (diag_codes.E7307, std.fmt.format("cannot prove the required storage relationship for {}", place)),
+        .SeparationUnproven(_)
+            if fact.action == .separated
+                and fact.place.overlaps(fact.target) =>
+            (
+                diag_codes.E7307,
+                std
+                    .fmt
+                    .format("both arguments may share storage through `{}`", ctx.path(fact.place).as_str()),
+            ),
+        .SeparationUnproven(_)
+            if not precise =>
+            (
+                diag_codes.E7307,
+                std.fmt.format("cannot prove the required storage relationship for {}", place),
+            ),
         .SeparationUnproven(
             _,
         ) => (diag_codes.E7307, std.fmt.format("cannot prove `{}` for {}", action, place)),
 
-        .FootprintExceeded(_) if not precise and fact.action == .kill =>
-            (diag_codes.E7301, std.fmt.format("the declared outcomes do not allow this operation to invalidate views of `{}`", ctx.path(fact.place).as_str())),
-        .FootprintExceeded(_) if not precise =>
+        .FootprintExceeded(_)
+            if not precise
+                and fact.action
+                    == .kill =>
+            (
+                diag_codes.E7301,
+                std
+                    .fmt
+                    .format(
+                        "the declared outcomes do not allow this operation to invalidate views of `{}`",
+                        ctx.path(fact.place).as_str(),
+                    ),
+            ),
+        .FootprintExceeded(_)
+            if not precise =>
             (diag_codes.E7301, std.fmt.format("access to {} exceeds the declared outcomes", place)),
         .TraitContract(_)
             if issue.missing_purity =>
@@ -1189,9 +1286,16 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
                 diag_codes.E7308,
                 String.from_str("implementation does not preserve the trait method's purity requirement"),
             ),
-        .TraitContract(_) if not precise and fact.action == .connect =>
-            (diag_codes.E7308, std.fmt.format("the trait does not allow {} to escape through this call", place)),
-        .TraitContract(_) if not precise =>
+        .TraitContract(_)
+            if not precise
+                and fact.action
+                    == .connect =>
+            (
+                diag_codes.E7308,
+                std.fmt.format("the trait does not allow {} to escape through this call", place),
+            ),
+        .TraitContract(_)
+            if not precise =>
             (diag_codes.E7308, std.fmt.format("the trait does not allow this access to {}", place)),
         .TraitContract(
             _,
@@ -1217,7 +1321,9 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
 
     let at = if e matches .UndeclaredReachability(_) or .StackEscape(_) {
         issue.created.unwrap_or(issue.id)
-    } else { issue.id }
+    } else {
+        issue.id
+    }
     var d = ctx.start(code, at, msg.as_str());
     if issue.call is .via_callback { actual, source }? do {
         callback_origin(ctx, d.ref, issue.id, actual, source);
@@ -1237,7 +1343,9 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
             "view created here"
         }
 
-        if id != at { label(d.ref, ctx.span(id), text); }
+        if id != at {
+            label(d.ref, ctx.span(id), text);
+        }
     }
     if issue.invalidated is id? do {
         let text = when {
@@ -1251,9 +1359,13 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
                 std.fmt.format("changing {} may invalidate {} here", ctx.dependency(other).as_str(), place);
             label(d.ref, ctx.span(id), relation.as_str());
 
-            if not other.overlaps(fact.place) and ctx.scope.is_none()
-                and other.root == .param and fact.place.root == .param
-                and ctx.source_path(other).exact and ctx.source_path(fact.place).exact
+            if
+                not other.overlaps(fact.place)
+                    and ctx.scope.is_none()
+                    and other.root == .param
+                    and fact.place.root == .param
+                    and ctx.source_path(other).exact
+                    and ctx.source_path(fact.place).exact
             {
                 let hint =
                     std
@@ -1302,7 +1414,9 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
         .TraitContract(_) => "this operation exceeds the trait's contract",
         _ => "",
     }
-    if not operation.is_empty() { primary(d.ref, operation); }
+    if not operation.is_empty() {
+        primary(d.ref, operation);
+    }
     memory_advice(ctx, e, issue, action, d.ref);
     d
 }

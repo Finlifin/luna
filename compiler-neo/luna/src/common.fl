@@ -4,18 +4,18 @@
 -}
 use arguments.Arguments;
 use cli.EXIT_FAIL;
-use luna_driver.{DriverCommand, SemanticRequest}
 use luna_driver.{
+    DiagnosticView,
     DriverEngine,
     DriverResponse,
     Json,
     OutputFormat,
     SessionOptions,
     TargetCpuProfile,
-    DiagnosticView,
-    selected_report,
     json_quote,
+    selected_report,
 }
+use luna_driver.{DriverCommand, SemanticRequest}
 use std.io.Reader;
 use std.prelude.*;
 
@@ -280,9 +280,15 @@ fn options(args: *Arguments) -> ?SessionOptions {
         let line = args.number("diagnostic-line")?;
         return null while not args.has("diagnostic-focus") or line == 0u64 or line > usize.MAX.as(u64);
     }
-    let flags = args.decode(cli.CommonFlags)! { _ => return null, }
-    let diagnostics = args.decode(cli.Diagnostics)! { _ => return null, }
-    let session = args.decode(cli.SessionFlags)! { _ => return null, }
+    let flags = args.decode(cli.CommonFlags)! {
+        _ => return null,
+    }
+    let diagnostics = args.decode(cli.Diagnostics)! {
+        _ => return null,
+    }
+    let session = args.decode(cli.SessionFlags)! {
+        _ => return null,
+    }
     if diagnostics.max_diagnostics is limit? do {
         opts.max_diagnostics = limit.as(usize);
     }
@@ -385,10 +391,16 @@ fn show(
     }
 
     let micros = start.elapsed().as_micros().as(u64);
-    let view = DiagnosticView.select(
-        result.ref, opts.max_diagnostics, .errors_first = opts.errors_first,
-        .target_first = target_first, .focus = focus, .focus_line = focus_line,
-    );
+    let view =
+        DiagnosticView
+            .select(
+                result.ref,
+                opts.max_diagnostics,
+                .errors_first = opts.errors_first,
+                .target_first = target_first,
+                .focus = focus,
+                .focus_line = focus_line,
+            );
     let report = selected_report(result.ref, command, opts.format, view.ref, micros);
     if opts.format matches .json or .jsonl {
         try_print("{}", report.as_str())! {

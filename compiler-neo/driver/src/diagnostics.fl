@@ -242,11 +242,17 @@ fn summary(
             out.push_str(",\"incomplete\":{\"blocked_at\":");
             json_quote(out, barrier.description());
             out.push_str(",\"body_pass_started\":false");
-            if reply.analysis.recovery_attempted.* != 0usize or reply.analysis.recovery_blocked.* != 0usize {
-                std.fmt.format_into(
-                    out, ",\"recovery_attempted\":{},\"recovery_blocked\":{}",
-                    reply.analysis.recovery_attempted.*, reply.analysis.recovery_blocked.*,
-                );
+            if
+                reply.analysis.recovery_attempted.* != 0usize or reply.analysis.recovery_blocked.* != 0usize
+            {
+                std
+                    .fmt
+                    .format_into(
+                        out,
+                        ",\"recovery_attempted\":{},\"recovery_blocked\":{}",
+                        reply.analysis.recovery_attempted.*,
+                        reply.analysis.recovery_blocked.*,
+                    );
             }
             if reply.analysis.entry.* is entry? do {
                 if reply.sources.name(entry).is_some() {
@@ -374,13 +380,21 @@ impl DiagnosticView {
                         diag.severity.* != .error_sev => 4usize,
                         file == id => {
                             if focus_line is line? do {
-                                if line_distance(reply.sources, diag.primary.*, line) == nearest { 0usize } else { 1usize }
-                            } else { 1usize }
+                                if line_distance(reply.sources, diag.primary.*, line) == nearest {
+                                    0usize
+                                } else {
+                                    1usize
+                                }
+                            } else {
+                                1usize
+                            }
                         },
                         target and id.index() >= start and id.index() < end => 2usize,
                         else => 3usize,
                     }
-                    if rank == bucket { order.push(i); }
+                    if rank == bucket {
+                        order.push(i);
+                    }
                 }
                 break while order.len() == count;
             }

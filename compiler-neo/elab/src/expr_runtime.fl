@@ -444,7 +444,11 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             -- the expression together, including field and address origins.
             if tag == .hole {
                 if self.spec_call.* is active? do {
-                    if active.binds_impl and active.func == self.source_owner() and not active.quotes.is_empty() {
+                    if
+                        active.binds_impl
+                            and active.func == self.source_owner()
+                            and not active.quotes.is_empty()
+                    {
                         var binder = sigs.Binder.open(fc, self.input.*, active.func)!;
                         let binding = binder.ref.resolve(source)!;
                         if fc.pool.tag_of(binding) == RawTermTag.hole {

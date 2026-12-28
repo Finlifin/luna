@@ -23,8 +23,13 @@ comptime fn label(row: Type, name: str, .alias: str = name) -> str {
     alias
 }
 
-struct Row { id: i32 }
-struct Table { name: str }
+struct Row {
+    id: i32
+}
+
+struct Table {
+    name: str
+}
 
 comptime fn heading(t: Table) -> str {
     label(Row, t.name)
@@ -32,6 +37,7 @@ comptime fn heading(t: Table) -> str {
 
 const NAME = heading(Table { name: "item" });
 const NUMBER = verify();
+
 pub fn main() -> i32 {
     if NAME == "item" { NUMBER } else { 3i32 }
 }

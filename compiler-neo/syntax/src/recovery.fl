@@ -164,12 +164,17 @@ where
     fn missing_closer(*self, close: TokenKind, .require_body: bool = false) -> bool {
         var nested = 0usize;
         var body = false;
-        let budget = if close == TokenKind.punct_rbracket { self.tree.atoms.len().saturating_sub(self.pos.*) + 1usize } else { 256usize }
+        let budget = if close == TokenKind.punct_rbracket {
+            self.tree.atoms.len().saturating_sub(self.pos.*) + 1usize
+        } else {
+            256usize
+        }
         for offset in 0usize..budget {
             let token = self.at(self.pos.* + offset);
             let k = token.kind;
             if nested == 0usize {
-                return false while k == close or (close == TokenKind.punct_gt and k == TokenKind.sep_gt and token.len == 1u32);
+                return false while k == close
+                    or (close == TokenKind.punct_gt and k == TokenKind.sep_gt and token.len == 1u32);
                 if k matches .punct_rbrace or .punct_rparen or .punct_rbracket or .punct_semi or .eof {
                     return body or not require_body;
                 }
@@ -234,10 +239,20 @@ where
         }
         let start = self.pos.*;
         return false while start == 0usize;
-        if not in_list and self.ahead(1usize) == TokenKind.punct_percent_eq and self.adjacent() and op != TokenKind.punct_gt {
+        if
+            not in_list
+                and self.ahead(1usize) == TokenKind.punct_percent_eq
+                and self.adjacent()
+                and op != TokenKind.punct_gt
+        {
             let span = self.region(start, start + 1usize);
-            var diag = CompilerDiag.new(diag_codes.E2005, .error_sev, span, "unsupported wrapping compound assignment");
-            diag.try_add_help("Assign the result of the wrapping operation explicitly. Evaluate the destination once.")!;
+            var diag =
+                CompilerDiag
+                    .new(diag_codes.E2005, .error_sev, span, "unsupported wrapping compound assignment");
+            diag
+                .try_add_help(
+                    "Assign the result of the wrapping operation explicitly. Evaluate the destination once.",
+                )!;
             self.issues.try_push(diag)!;
             self.pos.* += 2usize;
             return true;

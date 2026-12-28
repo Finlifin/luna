@@ -844,7 +844,8 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                                     decl.raw_u32(),
                                     .local = self.pt.*.pool_local,
                                 );
-                        return self.emit(n, RawOp.lit_term, origin.raw_u32().as(u64), self.pointer_to(pointee_ty));
+                        return self
+                            .emit(n, RawOp.lit_term, origin.raw_u32().as(u64), self.pointer_to(pointee_ty));
                     }
                 }
                 return self.emit(n, RawOp.address_of, value.raw_u32().as(u64), self.pointer_to(pointee_ty));

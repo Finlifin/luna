@@ -298,7 +298,8 @@ where
                 self.finish(cp, tag, .focus = cp.first_token)
             },
 
-            .punct_lparen or .punct_lbracket => self.collection(.qualifier = b == ParseBoundary.qualifier_operand),
+            .punct_lparen
+            or .punct_lbracket => self.collection(.qualifier = b == ParseBoundary.qualifier_operand),
             .punct_lbrace if self.double_brace(.punct_lbrace) => self.token_buffer(),
             .punct_lbrace => self.collection(),
             .punct_pipe => self.closure(b),

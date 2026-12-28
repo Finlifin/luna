@@ -1,7 +1,8 @@
 use std.prelude.*;
 
 fn pair(cursor: *i32) -> Tuple<i32, i32>
-where outcomes modify(cursor)
+where
+    outcomes modify(cursor)
 {
     let n = cursor.*;
     cursor.* += 2i32;
@@ -9,7 +10,8 @@ where outcomes modify(cursor)
 }
 
 fn empty(cursor: *i32) -> Tuple<>
-where outcomes modify(cursor)
+where
+    outcomes modify(cursor)
 {
     cursor.* += 1i32;
     ()
@@ -25,6 +27,12 @@ pub fn main() -> i32 {
     return 1i32 while i != 5i32 or a != 1i32 or b != 2i32 or c != 3i32 or d != 4i32;
     let (e, f) = empty(i.ref).concat(pair(i.ref));
     return 2i32 while i != 8i32 or e != 6i32 or f != 7i32;
-    let (g, h) = push((8i32,), 10i32);
+    let (g, h) =
+        push(
+            (
+                8i32,
+            ),
+            10i32
+        );
     a + b + c + d + e + f + g + h
 }

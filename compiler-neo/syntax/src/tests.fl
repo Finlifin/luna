@@ -252,17 +252,15 @@ test recover_condition_comparisons_only_without_possible_angle_close {
     let bad = "fn f() { while j<limit { let a = j; step(a); } }";
     std.panic.assert_eq(issues(bad).len(), 1usize);
     check_edit(bad, diag_codes.E2005, " < ");
-    for
-        good in [
-            "fn f() { while pred<T>(x) { consume(x); } }",
-            "fn f() { if pred<Node<T>>(x) { call(); } }",
-            "fn f() { if pred<Record { kind: 4 }>(x) { call(); } }",
-            "fn f() { while j < limit { let a = j; step(a); } }",
-            "fn f() { while p is Item { first: x } do { consume(x); } }",
-            "fn f() -> ![ErrA, ErrB] u32 { 0u32 }",
-            "fn f() -> u32 { return if cond { 1u32 } else { 0u32 }; }",
-        ]
-    {
+    for good in [
+        "fn f() { while pred<T>(x) { consume(x); } }",
+        "fn f() { if pred<Node<T>>(x) { call(); } }",
+        "fn f() { if pred<Record { kind: 4 }>(x) { call(); } }",
+        "fn f() { while j < limit { let a = j; step(a); } }",
+        "fn f() { while p is Item { first: x } do { consume(x); } }",
+        "fn f() -> ![ErrA, ErrB] u32 { 0u32 }",
+        "fn f() -> u32 { return if cond { 1u32 } else { 0u32 }; }",
+    ] {
         std.panic.assert(issues(good).is_empty());
     }
 }

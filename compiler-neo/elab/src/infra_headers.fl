@@ -854,7 +854,9 @@ where
                 if failure is at? do {
                     let file = input.for_decl(at.decl).unwrap();
                     if err == ElabErr.UnknownName {
-                        emit_diag(diagnostics.unknown(fc, file, at.node, Slice<luna_base.SymId>.empty(), true))#;
+                        emit_diag(
+                            diagnostics.unknown(fc, file, at.node, Slice<luna_base.SymId>.empty(), true),
+                        )#;
                     } else {
                         emit_diag(diagnostics.signature_issue(fc, file, at, code, message))#;
                     }

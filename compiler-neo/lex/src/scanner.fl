@@ -103,8 +103,7 @@ impl:scan Cursor {
                         var punctuation = CompilerDiag.new(code, .error_sev, span, title.as_str());
                         let help = "Replace the fullwidth punctuation with its ASCII equivalent.";
                         deliver_alloc<DefaultAllocator.default>(punctuation.try_add_help(help));
-                        deliver_alloc<
-                            DefaultAllocator.default>(
+                        deliver_alloc<DefaultAllocator.default>(
                             punctuation
                                 .try_add_suggestion(
                                     span,
@@ -124,8 +123,7 @@ impl:scan Cursor {
                 if fault is .UnterminatedComment(depth) do {
                     let outer = DiagSpan.new(file, span.start, 2u32);
                     var comment = CompilerDiag.new(code, .error_sev, outer, msg);
-                    deliver_alloc<
-                        DefaultAllocator.default>(
+                    deliver_alloc<DefaultAllocator.default>(
                         comment.try_add_label(outer, "block comment starts here", .is_primary = true),
                     );
                     let detail = std.fmt.format("Unclosed block comments at end of file: {}.", depth);
@@ -146,8 +144,7 @@ impl:scan Cursor {
                     }
 
                     let width = (fault == .UnterminatedInterpolation).select(2u32, 1u32);
-                    deliver_alloc<
-                        DefaultAllocator.default>(
+                    deliver_alloc<DefaultAllocator.default>(
                         diag.try_add_label(span, "missing closing delimiter", .is_primary = true),
                     );
                     deliver_alloc<DefaultAllocator.default>(

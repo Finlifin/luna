@@ -1186,7 +1186,9 @@ where
         feed(hash.ref, map.text(FileId.from_raw(i.as(u32)).unwrap()).unwrap());
     }
 
-    let single_target = roots.is_empty() or (roots.len() == 1usize and roots.get(0usize) == graph.packages[graph.primary_index].id.*);
+    let single_target =
+        roots.is_empty()
+            or (roots.len() == 1usize and roots.get(0usize) == graph.packages[graph.primary_index].id.*);
     Project {
         analysis: requests.AnalysisProgress {
             entry: inputs[graph.primary_index].entry.*,

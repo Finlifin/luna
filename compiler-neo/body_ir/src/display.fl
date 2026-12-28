@@ -612,7 +612,12 @@ where
     let open = docs.text("(")!;
     let close = docs.text(")")!;
     var printer = Print<A, alloc> {
-        docs, sections, items, space, open, close,
+        docs,
+        sections,
+        items,
+        space,
+        open,
+        close,
         line: String<.A = A, .allocator = alloc>.new(),
         body: body,
         terms: HashMap<u32, u32, .A = A, .allocator = alloc>.new(),

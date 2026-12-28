@@ -22,7 +22,8 @@ enum Packet {
     data(u16),
 }
 
-static DATA: Table<2usize> = Table<2usize> {
+static DATA: Table<2usize> = Table<
+    2usize> {
     rows: [
         Row { tag: 1u8, item: 2u16, tail: 3u8 },
         Row { tag: 9u8, item: 29u16, tail: 4u8 },

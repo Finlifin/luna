@@ -344,8 +344,10 @@ fn diagnostics(
         -- Attach the check status once to a visible local error, never
         -- to a warning or a synthetic position in an unaffected buffer.
         let incomplete = only_file.is_some() and level == 1u8 and barrier.is_some();
-        let advice = only_file.is_some() and not d.suggestions.is_empty()
-            and not d.message.as_str().contains(d.suggestions[0usize].message.as_str());
+        let advice =
+            only_file.is_some()
+                and not d.suggestions.is_empty()
+                and not d.message.as_str().contains(d.suggestions[0usize].message.as_str());
         if advice or incomplete {
             var message = String.from_str(d.message.as_str());
             if advice {
