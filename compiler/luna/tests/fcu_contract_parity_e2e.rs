@@ -3470,6 +3470,70 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn comptime_type_param_rechecks_computed_receivers_per_instance() {
+    // Execute the caller in the loop interpreter. The second receiver is
+    // checked even if the Object does not contain a value of that type.
+    let program = r#"
+use meta.Object;
+use meta.enums;
+
+enum Shape { first(u32), }
+enum Other { first(bool), }
+
+pure comptime fn read(obj: Object, comptime T: Type) -> ?T {
+    obj.get(.a, T)
+}
+
+pure comptime fn probe(comptime E: Type) -> bool {
+    const field = enums.VariantFieldType(E, 0usize, 0usize);
+    var obj: Object = {};
+    obj = obj.appended(7u32, .key = .a);
+    read(obj, field) match {
+        fv? => {
+            let _ = fv.as(ComptimeClone).clone();
+            true
+        },
+        null => false,
+    }
+}
+
+pure comptime fn exercise() -> bool {
+    var count = 0usize;
+    while count < 2usize {
+        if not probe(Shape) or probe(Other) { return false; }
+        count = count + 1usize;
+    }
+    true
+}
+pub fn main() -> i32 {
+    const ok = exercise();
+    if ok { 0 } else { 1 }
+}
+"#;
+    build_and_run_ok("comptime_recheck_receiver", program);
+    let invalid = program.replace(
+        "enum Other { first(bool), }",
+        "struct Payload { id: u32, }\nenum Other { first(Payload), }",
+    );
+    let tag = "comptime_receiver_missing_impl";
+    let case = TempCase::new(tag);
+    let err = collect_check_err(tag, &case.write("main.fl", &invalid), &invalid);
+    assert!(
+        err.contains("E2237") && err.contains("Payload :- ComptimeClone"),
+        "missing evidence for the second receiver: {err}"
+    );
+
+    let unbounded = program.replace("enums.VariantFieldType(E, 0usize, 0usize)", "E");
+    let tag = "comptime_receiver_without_bound";
+    let case = TempCase::new(tag);
+    let err = collect_check_err(tag, &case.write("main.fl", &unbounded), &unbounded);
+    assert!(
+        err.contains("E2237") && err.contains("E :- ComptimeClone"),
+        "a bare parameter still requires a bound: {err}"
+    );
+}
+
+#[test]
 fn issue_0008_pattern_enum_and_ptr_enum_match_e2e() {
     let positive_source = r#"
 use std.prelude.*;

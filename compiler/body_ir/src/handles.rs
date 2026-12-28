@@ -660,6 +660,9 @@ bitflags! {
         const TRANSPARENT_BODY = 1 << 9;
         /// Contains definition-side inline iteration awaiting re-elaboration.
         const DEFERRED_INLINE_FOR = 1 << 10;
+        /// A computed receiver requires concrete positional inputs. This
+        /// template must be re-elaborated before it can be executed.
+        const DEFERRED_TRAIT_GOAL = 1 << 11;
     }
 }
 

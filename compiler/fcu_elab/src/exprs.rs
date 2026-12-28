@@ -35350,6 +35350,42 @@ fn probe_trait_member(
     None
 }
 
+/// Only a computed type determined by this function's positional comptime
+/// inputs can request replay. A naked type parameter still needs a bound.
+fn can_replay_computed_receiver(elab: &UnitElab<'_, '_, '_>, subject: TermId) -> bool {
+    if elab.body.header.phase() != Some(FunctionPhase::Comptime)
+        || !matches!(elab.pool().view(subject), TermData::ComptimeCall { .. })
+        || !elab
+            .pt
+            .fcu
+            .decls
+            .sigs
+            .get(elab.owner_decl.0)
+            .is_some_and(|sig| sig.type_params.is_empty())
+    {
+        return false;
+    }
+    let mut found = false;
+    let mut foreign = false;
+    semantic_pool::subst_rigids(elab.pool(), elab.tid(), subject, &mut |decl, sort| {
+        if elab.locals.slots.iter().enumerate().any(|(index, slot)| {
+            if !slot.flags.contains(LocalSlotFlags::PARAM | LocalSlotFlags::COMPTIME) {
+                return false;
+            }
+            let input = elab.locals.extra(LocalIdx::from_usize(index)).and_then(|ex| ex.dep_rigid);
+            input.is_some_and(|term| {
+                matches!(elab.pool().view(term), TermData::Rigid { decl: d, sort: s } if d == decl && s == sort)
+            })
+        }) {
+            found = true;
+        } else {
+            foreign = true;
+        }
+        None
+    });
+    found && !foreign
+}
+
 /// Qualification fixes the interface but does not supply an implementation.
 /// A trait declaration may stand in for a method only with receiver evidence.
 fn require_qualified_trait(
@@ -35392,6 +35428,16 @@ fn require_qualified_trait(
     use fcu_tyres::CapabilityOutcome;
     let reason = match outcome {
         CapabilityOutcome::Satisfied(_) => return Ok(()),
+        CapabilityOutcome::Unsatisfied | CapabilityOutcome::Pending(_)
+            if phase == QueryPhase::Comptime
+                && can_replay_computed_receiver(elab, subject.core) =>
+        {
+            elab.body
+                .header
+                .flags
+                .insert(BodyFlags::DEFERRED_TRAIT_GOAL);
+            return Ok(());
+        }
         CapabilityOutcome::Unsatisfied => "trait bound not satisfied",
         CapabilityOutcome::Ambiguous { .. } => "ambiguous trait implementation",
         CapabilityOutcome::Pending(_) => "unresolved trait obligation",

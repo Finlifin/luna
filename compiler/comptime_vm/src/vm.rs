@@ -313,10 +313,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         self.call_type_args.pop();
     }
 
-    /// Outlined cold path: specialize a `HAS_QUOTES` `comptime fn` on concrete `comptime`
+    /// Outlined cold path: specialize a `comptime fn` on concrete `comptime`
     /// positional arguments without inflating `call_decl_val`'s stack frame.
     #[inline(never)]
-    fn try_specialize_quote_comptime_body(
+    fn try_specialize_positional_body(
         &mut self,
         decl: DeclId,
         args: &[VmVal],
@@ -369,6 +369,17 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             .ensure_specialized_comptime_body(decl, &spec_args)
             .ok()
             .flatten()
+    }
+
+    /// Never execute a deferred receiver against an unspecialized trait
+    /// declaration. Re-elaboration must discharge every pending goal.
+    #[inline(never)]
+    fn specialize_deferred_body(&mut self, decl: DeclId, args: &[VmVal]) -> VmResult<Arc<BodyIr>> {
+        self.try_specialize_positional_body(decl, args)
+            .filter(|body| !body.header.flags.contains(BodyFlags::DEFERRED_TRAIT_GOAL))
+            .ok_or_else(|| VmError::HostError(
+                "could not discharge a deferred trait obligation with the given comptime inputs".into()
+            ))
     }
 
     /// Reduce any closed `TermData::ComptimeCall` inside a type term (e.g.
@@ -507,6 +518,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     /// needed by CMTT or reference-returning helpers; callers crossing a `TermId` boundary MUST
     /// call [`Self::freeze_to_term`]).
     pub fn eval_body_val(&mut self, body: &Arc<BodyIr>, args: &[VmVal]) -> VmResult<VmVal> {
+        if body.header.flags.contains(BodyFlags::DEFERRED_TRAIT_GOAL) {
+            let concrete = self.specialize_deferred_body(body.header.decl, args)?;
+            return self.eval_body_val(&concrete, args);
+        }
         let use_tier1 = match self.tier {
             ExecutionTier::Tier0Only => false,
             ExecutionTier::Tier1Only | ExecutionTier::JitBaseline | ExecutionTier::JitOsr => true,
@@ -580,6 +595,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         body: &Arc<BodyIr>,
         args: &[VmVal],
     ) -> VmResult<VmStepOutcome<VmVal>> {
+        if body.header.flags.contains(BodyFlags::DEFERRED_TRAIT_GOAL) {
+            let concrete = self.specialize_deferred_body(body.header.decl, args)?;
+            return self.eval_body_val_step(&concrete, args);
+        }
         let tid = self.host.tid();
         let bc = Arc::new(compile_body_ir(Arc::clone(body), self.host.pool(), tid)?);
         self.push_frame(body, args)?;
@@ -694,7 +713,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             Err(e) => return Err(e),
         };
         let tid = self.host.tid();
-        let bc = if let Some(cache) = self.host.bytecode_cache() {
+        let bc = if body.header.flags.contains(BodyFlags::DEFERRED_TRAIT_GOAL) {
+            let concrete = self.specialize_deferred_body(decl, args)?;
+            return self.eval_body_val_step(&concrete, args);
+        } else if let Some(cache) = self.host.bytecode_cache() {
             cache.get_or_compile(decl, &body, self.host.pool(), tid)?
         } else {
             Arc::new(compile_body_ir(Arc::clone(&body), self.host.pool(), tid)?)
@@ -972,9 +994,16 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 (sb, Vec::new())
             } else {
                 let base_body = self.host.ensure_comptime_body(decl)?;
-                if base_body.header.flags.contains(BodyFlags::HAS_QUOTES)
+                if base_body
+                    .header
+                    .flags
+                    .contains(BodyFlags::DEFERRED_TRAIT_GOAL)
+                {
+                    is_specialized_body = true;
+                    (self.specialize_deferred_body(decl, args)?, Vec::new())
+                } else if base_body.header.flags.contains(BodyFlags::HAS_QUOTES)
                     && !args.is_empty()
-                    && let Some(sb) = self.try_specialize_quote_comptime_body(decl, args)
+                    && let Some(sb) = self.try_specialize_positional_body(decl, args)
                 {
                     is_specialized_body = true;
                     spec_type_arg_count = 0;
@@ -1181,6 +1210,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     // ========================================================================
 
     pub(crate) fn push_frame(&mut self, body: &BodyIr, args: &[VmVal]) -> VmResult<()> {
+        if body.header.flags.contains(BodyFlags::DEFERRED_TRAIT_GOAL) {
+            return Err(VmError::InvalidOperation(
+                "cannot execute a template with pending trait obligations".into(),
+            ));
+        }
         self.budget.enter_call()?;
         let frame_depth = self.frames.len() as u16;
         let slots_cp = self.slots.checkpoint();

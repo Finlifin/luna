@@ -864,11 +864,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                         .ensure_decl_meta(decl)
                                         .map(|m| m.kind != fcu::DeclKind::Const)
                                         .unwrap_or(true);
-                                    let needs_quote_spec = !call_args.is_empty()
+                                    let needs_specialization = !call_args.is_empty()
                                         && self.host.ensure_comptime_body(decl).is_ok_and(|b| {
-                                            b.header.flags.contains(body_ir::BodyFlags::HAS_QUOTES)
+                                            b.header.flags.intersects(
+                                                body_ir::BodyFlags::HAS_QUOTES
+                                                    | body_ir::BodyFlags::DEFERRED_TRAIT_GOAL,
+                                            )
                                         });
-                                    (is_fn && !needs_quote_spec).then_some(decl)
+                                    (is_fn && !needs_specialization).then_some(decl)
                                 }
                                 _ => None,
                             });
