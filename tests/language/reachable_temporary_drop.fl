@@ -1,0 +1,16 @@
+struct Counter {
+    log: *usize,
+}
+
+impl Drop for Counter {
+    fn drop(*self) {
+        self.log.*.* += 1usize;
+    }
+}
+
+test discarding_reachable_temporary_drops_the_underlying_value_once {
+    var log = 0usize;
+    let value: ?Counter = Counter { log: log.ref }
+    let _ = value.unwrap();
+    std.panic.assert_eq(log, 1usize);
+}

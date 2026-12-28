@@ -609,14 +609,6 @@ where
             let projected =
                 self.search.normalize_projection(subject, self.transfer_depth.*.unwrap_or(0u32));
 
-            -- A projection contributes no physical field step. Keep the full
-            -- substituted type used by the witness, including its own env.
-            -- Child projections are handled when that child is expanded.
-            if self.path.is_empty() and subject == annotated {
-                if projected is .normalized(t) or .rigid_projection(t) do {
-                    self.representation.* = t;
-                }
-            }
             projected match {
                 .normalized(value) => subject = value,
                 .rigid_projection(value) => {
@@ -626,6 +618,13 @@ where
                 .budget_exceeded => return error ResourceErr.BudgetExceeded,
                 _ => return error ResourceErr.UnresolvedProjection(subject, projected),
             }
+        }
+
+        -- Neither reach annotations nor associated projections occupy a
+        -- field. Cleanup must use the final evidence subject, including
+        -- its environment, without projecting a second copy of the value.
+        if self.path.is_empty() and subject != annotated {
+            self.representation.* = subject;
         }
         return error ResourceErr.BudgetExceeded while self.path.len() >= 128usize
             or self.search.fuel.* == 0u32;
