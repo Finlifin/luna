@@ -43,6 +43,7 @@ pub struct DeclMeta {
     pub comptime_phase: bool = false,
     pub is_spec: bool = false,
     pub is_final: bool = false,
+    pub is_where_template: bool = false,
     pub value_receiver: bool = false,
     pub has_quote_params: bool = false,
     pub operation_abi: ?u8 = null,
@@ -64,6 +65,12 @@ pub struct DeclSource {
 }
 
 derive Clone, Copy, Eq, Debug for DeclSource;
+
+pub struct WhereTemplatePayload {
+    pub symbols: Vec<SymId>,
+    pub decls: Vec<DeclId>,
+    pub words: Vec<u32>,
+}
 
 use decl_columns.DeclColumns;
 
@@ -531,6 +538,25 @@ impl DenseDeclTable {
         cols.meta[i].is_spec.* = true;
         self.published.publish(cols, id);
         true
+    }
+
+    pub fn set_where_template(
+        *self,
+        id: DeclId,
+        symbols: Slice<SymId>,
+        decls: Slice<DeclId>,
+        words: Slice<u32>,
+    ) -> bool {
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        return false while not cols.set_where_template(id, symbols, decls, words);
+        self.published.publish(cols, id);
+        true
+    }
+
+    pub fn where_template_payload(*self, id: DeclId) -> ?WhereTemplatePayload {
+        let guard = self.storage.read();
+        unsafe { guard.as_ptr() }.where_template_payload(id)
     }
 
     pub fn set_source(*self, id: DeclId, src: DeclSource, .inherent_member: bool = false) -> bool {

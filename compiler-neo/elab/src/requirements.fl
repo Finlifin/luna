@@ -1011,6 +1011,210 @@ where
     )
 }
 
+fn check_where_fixed(binder: *Binder, edge: HirNodeId) -> !ElabErr void {
+    let hir = binder.input.hir.*;
+    let fc = binder.fc.*;
+    let node = hir.node(edge).ok_or(ElabErr.InvalidDeclaration)!;
+    let val_node = hir.child(edge, 1usize).ok_or(ElabErr.InvalidDeclaration)!;
+    let val = binder.resolve(val_node)!;
+
+    var has_dom = false;
+    var dom = TermId.ty_type;
+    if hir.child(edge, 0usize) is dom_node? do {
+        let dn = hir.node(dom_node).unwrap();
+        if not (dn.name.is_none() and (dn.element matches .expr(_)) and dn.children.is_empty()) {
+            dom = binder.resolve(dom_node)!;
+            has_dom = true;
+        }
+    }
+
+    if has(node.flags, 1u16) {
+        return error ElabErr.InvalidType while fc.pool.sort(val) != .runtime_val;
+        if has_dom {
+            let expected = if fc.pool.tag_of(dom) == RawTermTag.lift_op {
+                TermId.from_raw(fc.pool.data_of(dom)).ok_or(ElabErr.InvalidType)!
+            } else {
+                dom
+            }
+            if expected != TermId.ty_any and luna_pool.closed_identity(fc.pool, expected) {
+                if binder.global_carrier(val)! is actual? do {
+                    if luna_pool.closed_identity(fc.pool, actual) {
+                        return error ElabErr.TypeMismatch while actual != expected;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if not has_dom or dom == TermId.ty_type {
+        return error ElabErr.InvalidType while fc.pool.sort(val) != .ty;
+        return;
+    }
+    return error ElabErr.InvalidType while fc.pool.sort(val) == .runtime_val;
+}
+
+-- Check whether a `requires` proposition node depends only on closed ground terms
+-- (no open bound/hole/Self parameters) so it is determined at definition time.
+fn is_determined_proposition(fc: *Fcu, binder: *Binder, goal: HirNodeId) -> bool {
+    let h = binder.input.hir.*;
+    let node? = h.node(goal) else { return false; }
+    let .expr(e) = node.element else { return false; }
+    let tag = h.expr_tag(e).unwrap();
+    if tag == .trait_bound {
+        let lhs? = h.child(goal, 0usize) else { return false; }
+        let rhs? = h.child(goal, 1usize) else { return false; }
+        let subj = binder.resolve(lhs)! {
+            _ => return false,
+        }
+        return false while not luna_pool.closed_identity(fc.pool, subj)
+            or fc.pool.tag_of(subj) == RawTermTag.rigid_type;
+        let rnode = h.node(rhs).unwrap();
+        if rnode.element is .expr(re) do {
+            if h.expr_tag(re) == .nf_call {
+                for i in 1usize..rnode.children.len_usize() {
+                    let arg = h.child(rhs, i).unwrap();
+                    let t = binder.resolve(arg)! {
+                        _ => return false,
+                    }
+                    return false while not luna_pool.closed_identity(fc.pool, t);
+                }
+            }
+        }
+        return true;
+    }
+    if tag == .binary {
+        let op = if node.token is tok? do { fc.strings.get(tok).unwrap_or("") } else { "" }
+        if op == ":-" or op == "==" or op == "!=" {
+            let lhs? = h.child(goal, 0usize) else { return false; }
+            let rhs? = h.child(goal, 1usize) else { return false; }
+            let l = binder.resolve(lhs)! {
+                _ => return false,
+            }
+            return false while not luna_pool.closed_identity(fc.pool, l)
+                or fc.pool.tag_of(l) == RawTermTag.rigid_type;
+            if op == ":-" {
+                return true;
+            }
+            let r = binder.resolve(rhs)! {
+                _ => return false,
+            }
+            return luna_pool.closed_identity(fc.pool, r) and fc.pool.tag_of(r) != RawTermTag.rigid_type;
+        }
+    }
+    false
+}
+
+-- Validate every `.clause(.where_fixed)` binding and every determined (closed)
+-- `.clause(.requires_clause)` across all declarations, even unused ones!
+pub fn validate_determined_requirements(
+    fc: *Fcu,
+    inputs: Slice<UnitInput>,
+) -> #luna_base.emit_diag !ElabErr void
+where
+    outcomes
+        read(inputs)
+            and modify(fc)
+            and kill(fc.pool.intern_view(), fc.body_cache_view())
+            and io_effect(),
+{
+    var failed = false;
+    var pt = PerThread<fc>.new(0u16);
+    for i in 0usize..inputs.len() {
+        let owner_count = inputs[i].*.hir.owner_count();
+        for j in 0usize..owner_count {
+            let file = inputs[i].*;
+            let owner = file.hir.owners_slice()[j].*;
+            continue while owner.item_tag
+                matches .deriver_def
+                or .use_stmt
+                or .impl_use_stmt
+                or .mod_def
+                or .mod_decl
+                or .macro_def
+                or .macro_use
+                or .macro_call;
+            let decl? = file.decl(j) else { continue; }
+            let root = file.hir.node(owner.node).unwrap();
+            var has_work = false;
+            for c in 0usize..root.children.len_usize() {
+                let ch = file.hir.child(owner.node, c).unwrap();
+                if file.hir.element(ch) matches .clause(.where_fixed)? or .clause(.requires_clause)? {
+                    has_work = true;
+                    break;
+                }
+            }
+            continue while not has_work;
+
+            var binder = Binder.open(fc, file, decl)!;
+            var unit = UnitElab.new(decl);
+            let phase: StagePhase = if owner.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
+
+            for c in 0usize..root.children.len_usize() {
+                let edge = file.hir.child(owner.node, c).unwrap();
+                let en = file.hir.node(edge).unwrap();
+                en.element match {
+                    .clause(.where_fixed) => {
+                        check_where_fixed(binder.ref, edge)! {
+                            _ => {
+                                let span = file.span(edge);
+                                luna_base
+                                    .emit_diag(
+                                        luna_base
+                                            .CompilerDiag
+                                            .new(
+                                                luna_base.diag_codes.E2202,
+                                                .error_sev,
+                                                span,
+                                                "specialized `template where` argument does not satisfy its declared domain",
+                                            ),
+                                    )#;
+                                failed = true;
+                            },
+                        }
+                    },
+                    .clause(.requires_clause) => {
+                        for k in 0usize..en.children.len_usize() {
+                            let goal = file.hir.child(edge, k).unwrap();
+                            continue while not is_determined_proposition(fc, binder.ref, goal);
+                            var req = Requirements<fc> {
+                                pt: pt.ref,
+                                u: unit.ref,
+                                binder: binder.ref,
+                                inputs: Slice<TypeRef>.empty(),
+                                receiver: null,
+                                parent_inputs: Slice<TypeRef>.empty(),
+                                phase: phase,
+                                caller_frames: 0u32,
+                            }
+                            req.ref.checking.* = goal;
+                            req.ref.discharge(goal)! {
+                                _ => {
+                                    let span = file.span(goal);
+                                    luna_base
+                                        .emit_diag(
+                                            luna_base
+                                                .CompilerDiag
+                                                .new(
+                                                    luna_base.diag_codes.E2202,
+                                                    .error_sev,
+                                                    span,
+                                                    "determined `requires` clause is not satisfied at declaration definition",
+                                                ),
+                                        )#;
+                                    failed = true;
+                                },
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    return error ElabErr.TypeMismatch while failed;
+}
+
 fn dynamic(
     pt: *PerThread<fc>,
     unit: *UnitElab,

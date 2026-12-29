@@ -16,6 +16,7 @@ use luna_base.{
     ModuleId,
     SymId,
     diag_codes,
+    emit_diag,
 }
 use luna_elab.{UnitInput, ingest_file}
 use luna_fcu.{Fcu, compiler_abi_hash, mount_cache_entry, publish_cache_entry}
@@ -227,6 +228,17 @@ fn publish_upstream_cache(
         _ => return false,
     }
 
+    var up_wt_diags = Vec<CompilerDiag>.new();
+    let up_wt_res = luna_elab.expand_where_templates(up_fc.ref, up_files.as_slice())# {
+        emit_diag(d) => frontend.record(up_wt_diags.ref, d),
+    }
+    let up_wt_failed = (up_wt_res matches error _) or has_errors(up_wt_diags.ref);
+    up_wt_diags.reverse();
+    while up_wt_diags.pop() is d? do {
+        up_fc.ref.report(d);
+    }
+    return false while up_wt_failed;
+
     var problems = Vec<CompilerDiag>.new();
     let markers = collect_structural_markers(up_fc.ref, up_files.as_slice(), standard, paths.as_slice());
     var generated = derivations
@@ -305,6 +317,11 @@ fn publish_upstream_cache(
                     );
             }
         }
+    }
+    for i in 0usize..up_files.len() {
+        let _ =
+            luna_elab
+                .publish_where_templates(up_fc.ref, up_files[i], ranges[i].*, .links = links.ref);
     }
 
     let features = native_attrs.effective_feature_names(project.isa_features.*, project.target_features.*);
@@ -727,6 +744,18 @@ where
     let pre_user_count = all_files.len();
     all_files.append(user_files.ref);
 
+    var mount_wt_diags = Vec<CompilerDiag>.new();
+    let mount_wt_res =
+        luna_elab.expand_where_templates(fc, all_files.as_slice(), .links = links.as_slice())# {
+            emit_diag(d) => frontend.record(mount_wt_diags.ref, d),
+        }
+    let mount_wt_failed = (mount_wt_res matches error _) or has_errors(mount_wt_diags.ref);
+    mount_wt_diags.reverse();
+    while mount_wt_diags.pop() is d? do {
+        fc.report(d);
+    }
+    return error DriverErr.CompilationFailed while mount_wt_failed;
+
     if has_user_derive {
         var problems = Vec<CompilerDiag>.new();
         let markers =
@@ -821,6 +850,11 @@ where
                     ref_names.ref,
                 );
         }
+    }
+    for i in pre_user_count..all_files.len() {
+        let _ =
+            luna_elab
+                .publish_where_templates(fc, all_files[i], all_ranges[i].*, .links = links.ref);
     }
 
     if inc_ctx is ctx? do {
@@ -1348,6 +1382,16 @@ where
     root_pkgs.extend_from_slice(project.roots.as_slice());
 
     let paths = module_paths<scope>(fc)!;
+    var wt_diags = Vec<CompilerDiag>.new();
+    let wt_res = luna_elab.expand_where_templates(fc, files.as_slice())# {
+        emit_diag(d) => frontend.record(wt_diags.ref, d),
+    }
+    let wt_failed = (wt_res matches error _) or has_errors(wt_diags.ref);
+    wt_diags.reverse();
+    while wt_diags.pop() is d? do {
+        fc.report(d);
+    }
+    return error DriverErr.CompilationFailed while wt_failed;
     var problems = Vec<CompilerDiag>.new();
     let markers = collect_structural_markers(fc, files.as_slice(), standard, paths.as_slice());
     cancellation.checkpoint(cancel)!;
@@ -1454,6 +1498,11 @@ where
         }
 
         ranges.push(range);
+    }
+    for i in 0usize..files.len() {
+        let _ =
+            luna_elab
+                .publish_where_templates(fc, files[i], ranges[i].*, .links = links.ref);
     }
 
     if inc_ctx is ctx? do {

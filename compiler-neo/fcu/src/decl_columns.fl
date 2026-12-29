@@ -4,7 +4,7 @@
     guards protect both column growth and publication of related ranges.
 -}
 use body_store.StoredBody;
-use decl_table.{DeclMeta, DeclSource}
+use decl_table.{DeclMeta, DeclSource, WhereTemplatePayload}
 use luna_base.{DeclId, DiagSpan, ExtraSlice, SymId, Visibility}
 use luna_body_ir.{BodyIr, BodyIrBudget}
 use luna_hir.{FileHir, HirOwnerRecord}
@@ -114,6 +114,8 @@ struct DeclColumns {
 
     -- Persisted alongside declarations so mounted summaries keep trait-projected views.
     effect_members: Vec<ExtraSlice>,
+    where_templates: Vec<?ExtraSlice>,
+    where_template_words: Vec<u32>,
     contracts: Vec<?Contract>,
     contract_extra: Vec<u32>,
     layouts: Vec<?TypeLayout>,
@@ -148,6 +150,8 @@ impl DeclColumns {
             summaries: Vec<?FnVerificationSummary>.new(),
             verified_ranges: Vec<?ExtraSlice>.new(),
             effect_members: Vec<ExtraSlice>.new(),
+            where_templates: Vec<?ExtraSlice>.new(),
+            where_template_words: Vec<u32>.new(),
             contracts: Vec<?Contract>.new(),
             contract_extra: Vec<u32>.new(),
             layouts: Vec<?TypeLayout>.new(),
@@ -200,6 +204,7 @@ impl DeclColumns {
             self.summaries.buffer(),
             self.verified_ranges.buffer(),
             self.effect_members.buffer(),
+            self.where_templates.buffer(),
             self.contracts.buffer(),
             self.layouts.buffer(),
             self.body_indices.buffer(),
@@ -253,6 +258,7 @@ impl DeclColumns {
         self.summaries.try_reserve(1usize)!;
         self.verified_ranges.try_reserve(1usize)!;
         self.effect_members.try_reserve(1usize)!;
+        self.where_templates.try_reserve(1usize)!;
         self.contracts.try_reserve(1usize)!;
         self.layouts.try_reserve(1usize)!;
         self.body_indices.try_reserve(1usize)!;
@@ -283,6 +289,7 @@ impl DeclColumns {
         self.summaries.push(null);
         self.verified_ranges.push(null);
         self.effect_members.push(ExtraSlice.EMPTY);
+        self.where_templates.push(null);
         self.contracts.push(null);
         self.layouts.push(null);
         self.body_indices.push(null);
@@ -370,6 +377,7 @@ impl DeclColumns {
             self.meta[index].is_struct.* = owner.item_tag == .struct_def;
             self.meta[index].is_spec.* = owner.modifiers.is_spec;
             self.meta[index].is_final.* = owner.modifiers.is_final;
+            self.meta[index].is_where_template.* = owner.item_tag == .where_template;
             if owner.item_tag == .static_def {
                 self.meta[index].is_static.* = true;
                 self.meta[index].is_mutable_static.* = owner.modifiers.is_mutable;
@@ -418,6 +426,67 @@ impl DeclColumns {
         let i? = self.local_index(id) else { return false; }
         self.signatures[i].* = core;
         true
+    }
+
+    fn set_where_template(
+        *self,
+        id: DeclId,
+        symbols: Slice<SymId>,
+        decls: Slice<DeclId>,
+        words: Slice<u32>,
+    ) -> bool {
+        let i? = self.local_index(id) else { return false; }
+        var copied_syms = Vec<u32>.with_capacity(symbols.len());
+        for k in 0usize..symbols.len() {
+            copied_syms.push(symbols[k].*.raw_u32());
+        }
+        var copied_decls = Vec<u32>.with_capacity(decls.len());
+        for k in 0usize..decls.len() {
+            copied_decls.push(decls[k].*.raw_u32());
+        }
+        var copied_words = Vec<u32>.with_capacity(words.len());
+        copied_words.extend_from_slice(words);
+        let start = self.where_template_words.len();
+        let total = 3usize + copied_syms.len() + copied_decls.len() + copied_words.len();
+        return false while total > u32.MAX.as(usize) - start;
+        self.where_template_words.reserve(total);
+        self.where_template_words.push(copied_syms.len().as(u32));
+        self.where_template_words.push(copied_decls.len().as(u32));
+        self.where_template_words.push(copied_words.len().as(u32));
+        self.where_template_words.extend_from_slice(copied_syms.as_slice());
+        self.where_template_words.extend_from_slice(copied_decls.as_slice());
+        self.where_template_words.extend_from_slice(copied_words.as_slice());
+        self.where_templates[i].* = ExtraSlice.new(start.as(u32), total.as(u32)).unwrap();
+        self.meta[i].is_where_template.* = true;
+        true
+    }
+
+    fn where_template_payload(*self, id: DeclId) -> ?WhereTemplatePayload {
+        let i? = self.local_index(id) else { return null; }
+        let range = self.where_templates.get(i)??;
+        return null while range.len_usize() < 3usize;
+        let base = range.start_usize();
+        let n_syms = self.where_template_words.get(base)?.as(usize);
+        let n_decls = self.where_template_words.get(base + 1usize)?.as(usize);
+        let n_words = self.where_template_words.get(base + 2usize)?.as(usize);
+        return null while 3usize + n_syms + n_decls + n_words != range.len_usize();
+        var symbols = Vec<SymId>.with_capacity(n_syms);
+        var decls = Vec<DeclId>.with_capacity(n_decls);
+        var words = Vec<u32>.with_capacity(n_words);
+        var pos = base + 3usize;
+        for _ in 0usize..n_syms {
+            symbols.push(SymId.new(self.where_template_words.get(pos)?)?);
+            pos += 1usize;
+        }
+        for _ in 0usize..n_decls {
+            decls.push(DeclId.new(self.where_template_words.get(pos)?)?);
+            pos += 1usize;
+        }
+        for _ in 0usize..n_words {
+            words.push(self.where_template_words.get(pos)?);
+            pos += 1usize;
+        }
+        WhereTemplatePayload { symbols: symbols, decls: decls, words: words }
     }
 
     fn set_fields(

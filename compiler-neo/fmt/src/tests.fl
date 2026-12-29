@@ -563,3 +563,33 @@ test generated_commas_and_chained_projections_reach_a_stable_layout {
     std.panic.assert(output.as_str().contains("st_nid.raw_u32(),"));
     std.panic.assert(output.as_str().contains(".as_slice()"));
 }
+
+test where_template_and_where_use_format_losslessly_and_idempotently {
+    let src =
+        "pub template where alloc_params {\n"
+        "    .A: Type = DefaultAllocator,\n"
+        "    requires A :- Allocator,\n"
+        "    quote .allocator: lift *A = DefaultAllocator.default,\n"
+        "}\n\n"
+        "pub struct Vec\n"
+        "where T, use std.mem.alloc_params\n"
+        "{\n"
+        "    raw_addr: usize,\n"
+        "}\n\n"
+        "fn fixed() -> usize where use std.mem.alloc_params<> { 0usize }\n\n"
+        "impl Vec<T, .A = A, .allocator = alloc> where T, use std.mem.alloc_binding {\n"
+        "    pub fn append(*self, other: *Vec<T, .A = B, .allocator = b>) -> void\n"
+        "    where\n"
+        "        use std.mem.alloc_binding as { A = B, alloc = b },\n"
+        "        outcomes modify(other),\n"
+        "    {\n"
+        "        ()\n"
+        "    }\n"
+        "}\n";
+    let first = formatted(src);
+    let second = formatted(first.as_str());
+    std.panic.assert_eq(first.as_str(), second.as_str());
+    std.panic.assert(first.as_str().contains("pub template where alloc_params {"));
+    std.panic.assert(first.as_str().contains("use std.mem.alloc_params<>"));
+    std.panic.assert(first.as_str().contains("use std.mem.alloc_binding as { A = B, alloc = b },"));
+}

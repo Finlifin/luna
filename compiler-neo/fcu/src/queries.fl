@@ -3,7 +3,7 @@
     upstream sections. Callers retain the lane on every ImplEntry so
     that substitution and constraint offsets cannot change domains.
 -}
-use decl_table.{BodyRead, DeclMeta}
+use decl_table.{BodyRead, DeclMeta, WhereTemplatePayload}
 use fcu.Fcu;
 use flimg.FlimgErr;
 use flimg_body.MappedBody;
@@ -378,6 +378,11 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
     pub fn direct_view(*self, id: DeclId) -> !FlimgErr ?TermId {
         let image? = self.upstream(id) else { return self.decls.direct_view(id); }
         image.direct_view(self.pool, id.raw_u32() - image.decl_base.*)
+    }
+
+    pub fn where_template_payload(*self, id: DeclId) -> !FlimgErr ?WhereTemplatePayload {
+        let image? = self.upstream(id) else { return self.decls.where_template_payload(id); }
+        image.where_template_payload(self.pool, id.raw_u32() - image.decl_base.*)
     }
 
     pub fn metadata(*self, id: DeclId) -> !FlimgErr DeclMeta {

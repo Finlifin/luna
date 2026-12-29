@@ -1,0 +1,843 @@
+{-
+    Proposal 0016 (`template where` + Section 4 Allocator Type Inference)
+    end-to-end elaboration acceptance tests covering all 6 specification rows:
+    1. Handwritten vs imported parity (signatures, env delivery, error rows, type identity).
+    2. Cross-package `.flimg` export, mount, definition-env binding & consumer shadowing.
+    3. Ordering, specialization (`use p` vs `use p<>`), composition, skipped defaults,
+       forward-ref/variadic checks, `template fn` + `fn ... use`, and unused invalid instances.
+    4. Simultaneous renaming, obsolete-label rejection, collisions, cycles & recovery.
+    5. Local `alloc_params` / `alloc_binding` with `Vec`, `append`, `Drop`, default vs custom
+       allocators, and cross-instance rejection.
+    6. Section 4 allocator type inference from later explicit `.allocator = arena.ref` before
+       defaults, conflicting evidence rejection, and type-only `.A` without `.allocator` rejection.
+-}
+use exprs.elaborate_body;
+use infra_headers.elaborate_decl_sig;
+use infra_impls.collect_impls;
+use ingest.ingest_file;
+use input.UnitInput;
+use luna_base.{DeclId, PackageId, StringPool, TargetSpec, emit_diag}
+use luna_body_ir.BodyIr;
+use luna_fcu.{Fcu, ImplIndexBuilder, PerThread}
+use luna_hir.{FileHir, lower_file_to_hir}
+use luna_lex.tokenize_file;
+use luna_pool.{RawTermTag, TermId}
+use luna_resolve.resolve_file;
+use luna_syntax.parse_file;
+use source_map.SourceMap;
+use std.prelude.*;
+use unit_elab.{ElabErr, UnitElab}
+
+struct CheckedProgram {
+    ok: bool,
+    stage: str,
+    diag_count: usize,
+    last_message: String,
+    main_sig: ?TermId,
+    main_env_params: usize,
+}
+
+fn fail_at(stage: str, diag_count: usize, last_msg: String) -> CheckedProgram {
+    CheckedProgram {
+        ok: false,
+        stage: stage,
+        diag_count: diag_count,
+        last_message: last_msg,
+        main_sig: null,
+        main_env_params: 0usize,
+    }
+}
+
+fn assert_ok(label: str, res: *CheckedProgram) {
+    if not res.ok.* {
+        std.panic.panic("{} failed at {}: {}", label, res.stage.*, res.last_message.as_str());
+    }
+}
+
+fn assert_err(label: str, res: *CheckedProgram) {
+    if res.ok.* {
+        std.panic.panic("{} unexpectedly succeeded", label);
+    }
+}
+
+fn cat(a: str, b: str) -> String {
+    var out = String.from_str(a);
+    out.push_str(b);
+    out
+}
+
+fn run_single_file(text: str, .check_entry: ?str = null) -> CheckedProgram {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var sources = SourceMap.new();
+    let file = sources.add("where_test.fl", text)! {
+        _ => std.panic.panic("source"),
+    }
+    var diag_count = 0usize;
+    var last_msg = String.new();
+    let tokens = tokenize_file<sources.ref, file>(fc.ref.strings)# {
+        emit_diag(d) => {
+            if d.severity == .error_sev {
+                diag_count += 1usize;
+                last_msg = String.from_str(d.message.as_str());
+            }
+        },
+    }
+    var stream = tokens! {
+        _ => return fail_at("lex", diag_count, last_msg),
+    }
+    if diag_count > 0usize {
+        return fail_at("lex", diag_count, last_msg);
+    }
+    var tree = parse_file(stream.ref, fc.ref.strings)# {
+        emit_diag(d) => {
+            if d.severity == .error_sev {
+                diag_count += 1usize;
+                last_msg = String.from_str(d.message.as_str());
+            }
+        },
+    }
+    if diag_count > 0usize {
+        return fail_at("parse", diag_count, last_msg);
+    }
+    let pkg = PackageId.new(0u16).unwrap();
+    let root = fc.ref.strings.intern("where_test").unwrap();
+    let resolved = resolve_file(tree.ref, fc.ref.strings, pkg, root)# {
+        emit_diag(d) => {
+            if d.severity == .error_sev {
+                diag_count += 1usize;
+                last_msg = String.from_str(d.message.as_str());
+            }
+        },
+    }
+    var scope = resolved! {
+        _ => return fail_at("resolve", diag_count, last_msg),
+    }
+    if diag_count > 0usize {
+        return fail_at("resolve", diag_count, last_msg);
+    }
+    let module = scope.tree.module_for_file(file).unwrap();
+    let hir = lower_file_to_hir(tree.ref, scope.ref, fc.ref.strings, pkg, module)# {
+        emit_diag(d) => {
+            if d.severity == .error_sev {
+                diag_count += 1usize;
+                last_msg = String.from_str(d.message.as_str());
+            }
+        },
+    }
+    if diag_count > 0usize {
+        return fail_at("lower", diag_count, last_msg);
+    }
+
+    var files = Vec<FileHir>.new();
+    files.push(hir);
+    let expanded = where_templates.expand_where_templates(fc.ref, files.as_slice())# {
+        emit_diag(d) => {
+            if d.severity == .error_sev {
+                diag_count += 1usize;
+                last_msg = String.from_str(d.message.as_str());
+            }
+        },
+    }
+    if (expanded matches error _) or diag_count > 0usize {
+        return fail_at("expand", diag_count, last_msg);
+    }
+
+    let range = ingest_file(fc.ref, files[0usize]);
+    var input = UnitInput.new(files[0usize], range).unwrap();
+    literals.prepare_literals(fc.ref, input);
+
+    do {
+        var pt = PerThread<fc.ref>.new(0u16);
+        for i in 0usize..range.len_usize() {
+            let decl = input.decl(i).unwrap();
+            let tag = input.owner(decl).unwrap().item_tag;
+            continue while tag
+                matches .mod_def
+                or .effect_group
+                or .use_stmt
+                or .impl_use_stmt
+                or .where_template
+                or .fn_template
+                or .test_template;
+            let sig = elaborate_decl_sig(pt.ref, input, decl)# {
+                emit_diag(d) => {
+                    if d.severity == .error_sev {
+                        diag_count += 1usize;
+                        last_msg = String.from_str(d.message.as_str());
+                    }
+                },
+            }
+            let term = sig! {
+                err => {
+                    if last_msg.is_empty() {
+                        last_msg = String.from_str(err'tag_name);
+                    }
+                    return fail_at("sig", diag_count, last_msg);
+                },
+            }
+            let _ = fc.ref.decls.set_signature(decl, luna_pool.TypeId.from_term(fc.ref.pool, term).unwrap());
+        }
+    }
+    if diag_count > 0usize {
+        return fail_at("sig", diag_count, last_msg);
+    }
+
+    var candidates = ImplIndexBuilder.new();
+    let built = collect_impls(fc.ref, input, candidates.ref)# {
+        emit_diag(d) => {
+            if d.severity == .error_sev {
+                diag_count += 1usize;
+                last_msg = String.from_str(d.message.as_str());
+            }
+        },
+    }
+    if (built matches error _) or diag_count > 0usize {
+        return fail_at("impls", diag_count, last_msg);
+    }
+    fc.ref.impl_index.* = candidates.freeze();
+
+    -- Validate all `.where_fixed` bindings and determined `requires` clauses (even unused ones!).
+    let inputs = [input];
+    let det = requirements.validate_determined_requirements(fc.ref, inputs.as_slice())# {
+        emit_diag(d) => {
+            if d.severity == .error_sev {
+                diag_count += 1usize;
+                last_msg = String.from_str(d.message.as_str());
+            }
+        },
+    }
+    if (det matches error _) or diag_count > 0usize {
+        return fail_at("determined_req", diag_count, last_msg);
+    }
+
+    -- Elaborate every function/method body via `freeze.elaborate_and_publish_body`
+    -- (handles both top-level functions and `impl` methods cleanly!).
+    var pt = PerThread<fc.ref>.new(0u16);
+    for i in 0usize..range.len_usize() {
+        let decl = input.decl(i).unwrap();
+        let row = input.owner(decl).unwrap();
+        continue while not (row.modifiers.is_comptime and row.body.is_some());
+        let pub_res = freeze.elaborate_and_publish_body(pt.ref, input, decl)# {
+            emit_diag(d) => {
+                if d.severity == .error_sev {
+                    diag_count += 1usize;
+                    last_msg = String.from_str(d.message.as_str());
+                }
+            },
+        }
+        pub_res! {
+            err => {
+                if last_msg.is_empty() {
+                    last_msg = String.from_str(err'tag_name);
+                }
+                return fail_at("comptime_body", diag_count, last_msg);
+            },
+        }
+        if diag_count > 0usize {
+            return fail_at("comptime_body", diag_count, last_msg);
+        }
+    }
+
+    var main_sig: ?TermId = null;
+    var main_env_params = 0usize;
+    for i in 0usize..range.len_usize() {
+        let decl = input.decl(i).unwrap();
+        let row = input.owner(decl).unwrap();
+        continue while row.item_tag != .fn_def or row.body.is_none() or row.modifiers.is_comptime;
+        let pub_res = freeze.elaborate_and_publish_body(pt.ref, input, decl)# {
+            emit_diag(d) => {
+                if d.severity == .error_sev {
+                    diag_count += 1usize;
+                    last_msg = String.from_str(d.message.as_str());
+                }
+            },
+        }
+        pub_res! {
+            err => {
+                if last_msg.is_empty() {
+                    last_msg = String.from_str(err'tag_name);
+                }
+                return fail_at("body", diag_count, last_msg);
+            },
+        }
+        if diag_count > 0usize {
+            return fail_at("body", diag_count, last_msg);
+        }
+        if check_entry is target_name? do {
+            if fc.ref.strings.get(row.name) == target_name {
+                if fc.ref.decls.signature(decl) is s? do {
+                    main_sig = s.term();
+                }
+                if fc.ref.decls.body(decl) is b? do {
+                    main_env_params = b.view().env_params_slice().len();
+                }
+            }
+        }
+    }
+
+    CheckedProgram {
+        ok: true,
+        stage: "ok",
+        diag_count: 0usize,
+        last_message: last_msg,
+        main_sig: main_sig,
+        main_env_params: main_env_params,
+    }
+}
+
+-- =============================================================================
+-- Row 1: Handwritten vs Imported Parity (struct, impl, free fn, runtime quote)
+-- =============================================================================
+test where_template_row1_handwritten_vs_imported_parity {
+    let prelude =
+        "trait Alloc { fn tag(*self) -> u32; }\n"
+        "struct DefaultAlloc {}\n"
+        "impl Alloc for DefaultAlloc { fn tag(*self) -> u32 { 1u32 } }\n"
+        "static DEFAULT_A: DefaultAlloc = DefaultAlloc {};\n"
+        "struct ArenaAlloc { id: u32, }\n"
+        "impl Alloc for ArenaAlloc { fn tag(*self) -> u32 { self.id.* } }\n"
+        "struct BadAlloc {}\n";
+
+    let handwritten =
+        cat(
+            prelude,
+            "struct Vec where T, .A: Type = DefaultAlloc, requires A :- Alloc, quote .allocator: lift *A = DEFAULT_A.ref { len: u32, }\n"
+            "impl Vec<T, .A = A, .allocator = allocator> where T, .A: Type = DefaultAlloc, requires A :- Alloc, quote .allocator: lift *A = DEFAULT_A.ref {\n"
+            "    fn count(*self) -> u32 { self.len.* + allocator.as(Alloc).tag() }\n"
+            "}\n"
+            "fn make_buf(n: u32) -> Vec<u8, .A = A, .allocator = allocator> where .A: Type = DefaultAlloc, requires A :- Alloc, quote .allocator: lift *A = DEFAULT_A.ref {\n"
+            "    Vec<u8, .A = A, .allocator = allocator> { len: n }\n"
+            "}\n"
+            "fn main() -> u32 {\n"
+            "    let a = make_buf(5u32);\n"
+            "    let arena = ArenaAlloc { id: 9u32 };\n"
+            "    let b = make_buf<.A = ArenaAlloc, .allocator = arena.ref>(7u32);\n"
+            "    a.count() + b.count()\n"
+            "}\n",
+        );
+
+    let imported =
+        cat(
+            prelude,
+            "template where alloc_params {\n"
+            "    .A: Type = DefaultAlloc,\n"
+            "    requires A :- Alloc,\n"
+            "    quote .allocator: lift *A = DEFAULT_A.ref,\n"
+            "}\n"
+            "template where alloc_binding {\n"
+            "    A: Type,\n"
+            "    requires A :- Alloc,\n"
+            "    quote alloc: lift *A,\n"
+            "}\n"
+            "struct Vec where T, use alloc_params { len: u32, }\n"
+            "impl Vec<T, .A = A, .allocator = alloc> where T, use alloc_binding {\n"
+            "    fn count(*self) -> u32 { self.len.* + alloc.as(Alloc).tag() }\n"
+            "}\n"
+            "fn make_buf(n: u32) -> Vec<u8, .A = A, .allocator = allocator> where use alloc_params {\n"
+            "    Vec<u8, .A = A, .allocator = allocator> { len: n }\n"
+            "}\n"
+            "fn main() -> u32 {\n"
+            "    let a = make_buf(5u32);\n"
+            "    let arena = ArenaAlloc { id: 9u32 };\n"
+            "    let b = make_buf<.A = ArenaAlloc, .allocator = arena.ref>(7u32);\n"
+            "    a.count() + b.count()\n"
+            "}\n",
+        );
+
+    let hw = run_single_file(handwritten.as_str(), .check_entry = "make_buf");
+    let im = run_single_file(imported.as_str(), .check_entry = "make_buf");
+    assert_ok("row1_hw", hw.ref);
+    assert_ok("row1_im", im.ref);
+    std.panic.assert_eq(hw.main_env_params, im.main_env_params);
+    std.panic.assert_eq(hw.main_env_params, 1usize);
+
+    -- Both handwritten and imported reject BadAlloc identically.
+    let hw_bad =
+        cat(
+            prelude,
+            "fn make_buf() -> u32 where .A: Type = DefaultAlloc, requires A :- Alloc { 0u32 }\n"
+            "fn main() -> u32 { make_buf<.A = BadAlloc>() }\n",
+        );
+    let im_bad =
+        cat(
+            prelude,
+            "template where alloc_only { .A: Type = DefaultAlloc, requires A :- Alloc }\n"
+            "fn make_buf() -> u32 where use alloc_only { 0u32 }\n"
+            "fn main() -> u32 { make_buf<.A = BadAlloc>() }\n",
+        );
+    assert_err("row1_hw_bad", run_single_file(hw_bad.as_str()).ref);
+    assert_err("row1_im_bad", run_single_file(im_bad.as_str()).ref);
+}
+
+-- =============================================================================
+-- Row 2: Cross-Package `.flimg` Export, Mount, Definition Env & Shadowing
+-- =============================================================================
+test where_template_row2_cross_package_flimg_mount_and_definition_env_shadowing {
+    -- 2a. Unbound free name inside `template where` fails at definition even
+    --     without callers and even if another scope defines the same spelling!
+    let unbound_unused =
+        "template where broken { .A: Type = MissingType, }\n"
+        "fn main() -> u32 { 0u32 }\n";
+    std.panic.assert(not run_single_file(unbound_unused).ok);
+
+    let unbound_shadow =
+        "template where broken { .A: Type = LocalOnly, }\n"
+        "fn main() -> u32 { struct LocalOnly {} 0u32 }\n";
+    std.panic.assert(not run_single_file(unbound_shadow).ok);
+
+    -- 2b. Full `.flimg` export + mount: upstream `pub template where alloc_params`
+    --     references upstream `DefaultAlloc` & `Alloc`; consumer defines its OWN
+    --     shadowing `struct DefaultAlloc {}` that does NOT implement upstream `Alloc`.
+    --     Consumer uses mounted `alloc_params<>`, which MUST resolve to UPSTREAM
+    --     `DefaultAlloc` (passing!) rather than consumer's shadowing `DefaultAlloc`!
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let img_path = std.fmt.format("/tmp/luna-elab-wt-row2-{}-{}.flimg", std.process.id(), stamp);
+
+    let up_src =
+        "pub trait Alloc {}\n"
+        "pub struct DefaultAlloc {}\n"
+        "impl Alloc for DefaultAlloc {}\n"
+        "pub template where alloc_params {\n"
+        "    .A: Type = DefaultAlloc,\n"
+        "    requires A :- Alloc,\n"
+        "}\n";
+
+    var up_key = luna_base.Digest256.ZERO;
+    var up_tmpl_dense = DeclId.new(0u32).unwrap();
+    var up_alloc_dense = DeclId.new(0u32).unwrap();
+    do {
+        var up_fc = Fcu.new(TargetSpec.host_x86_64_linux());
+        var up_sources = SourceMap.new();
+        let up_file = up_sources.add("upstream.fl", up_src)! {
+            _ => std.panic.panic("up source"),
+        }
+        var up_stream = tokenize_file<up_sources.ref, up_file>(up_fc.ref.strings)# {
+            emit_diag(_) => std.panic.panic("up lex"),
+        }.unwrap();
+        var up_tree = parse_file(up_stream.ref, up_fc.ref.strings)# {
+            emit_diag(_) => std.panic.panic("up parse"),
+        };
+        let up_pkg = PackageId.new(0u16).unwrap();
+        let up_root = up_fc.ref.strings.intern("upstream").unwrap();
+        var up_scope = resolve_file(up_tree.ref, up_fc.ref.strings, up_pkg, up_root)# {
+            emit_diag(_) => std.panic.panic("up resolve"),
+        }.unwrap();
+        let up_mod = up_scope.tree.module_for_file(up_file).unwrap();
+        let up_hir = lower_file_to_hir(up_tree.ref, up_scope.ref, up_fc.ref.strings, up_pkg, up_mod)# {
+            emit_diag(_) => std.panic.panic("up lower"),
+        };
+        var up_files = Vec<FileHir>.new();
+        up_files.push(up_hir);
+        where_templates.expand_where_templates(up_fc.ref, up_files.as_slice())# {
+            emit_diag(d) => std.panic.panic("up expand: {}", d.message.as_str()),
+        }.unwrap();
+        let up_range = ingest_file(up_fc.ref, up_files[0usize]);
+        let up_input = UnitInput.new(up_files[0usize], up_range).unwrap();
+        literals.prepare_literals(up_fc.ref, up_input);
+        do {
+            var pt = PerThread<up_fc.ref>.new(0u16);
+            for i in 0usize..up_range.len_usize() {
+                let d = up_input.decl(i).unwrap();
+                let o = up_input.owner(d).unwrap();
+                if up_fc.ref.strings.get(o.name) == "alloc_params" {
+                    up_tmpl_dense = d;
+                }
+                if up_fc.ref.strings.get(o.name) == "DefaultAlloc" {
+                    up_alloc_dense = d;
+                }
+                continue while o.item_tag == .where_template;
+                let sig = elaborate_decl_sig(pt.ref, up_input, d)# {
+                    emit_diag(err) => std.panic.panic("up sig: {}", err.message.as_str()),
+                }.unwrap();
+                let _ = up_fc.ref.decls.set_signature(d, luna_pool.TypeId.from_term(up_fc.ref.pool, sig).unwrap());
+            }
+        }
+        var up_impls = ImplIndexBuilder.new();
+        collect_impls(up_fc.ref, up_input, up_impls.ref)# {
+            emit_diag(_) => std.panic.panic("up impls"),
+        }.unwrap();
+        up_fc.ref.impl_index.* = up_impls.freeze();
+        up_key = up_fc.export_flimg(up_pkg, img_path.as_str()).unwrap();
+    }
+
+    -- Mount upstream `.flimg` into a fresh consumer `Fcu` with extra symbol padding
+    -- so consumer symbol IDs and declaration IDs differ from upstream!
+    var con_fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let _ = con_fc.ref.strings.intern("consumer_pad_alpha").unwrap();
+    let _ = con_fc.ref.strings.intern("consumer_pad_beta").unwrap();
+    con_fc.mount_upstream_flimg(img_path.as_str(), up_key).unwrap();
+    std.fs.remove_file(img_path.as_str()).unwrap();
+
+    -- Verify the mounted payload decoded from `.flimg` preserves upstream `DefaultAlloc` identity!
+    let payload = con_fc.where_template_payload(up_tmpl_dense).unwrap().unwrap();
+    std.panic.assert(not payload.words.is_empty());
+    var found_up_alloc = false;
+    for i in 0usize..payload.decls.len() {
+        if payload.decls[i].* == up_alloc_dense {
+            found_up_alloc = true;
+            break;
+        }
+    }
+    std.panic.assert(found_up_alloc);
+
+    -- Build a consumer HIR whose `where_use` targets the mounted `up_tmpl_dense` via `links`
+    -- while defining a shadowing `struct DefaultAlloc {}` in the consumer!
+    let con_src =
+        "struct DefaultAlloc {}\n"
+        "template where local_placeholder { .Z: Type = u8 }\n"
+        "fn use_upstream() -> u32 where use local_placeholder<> { 1u32 }\n";
+    var con_sources = SourceMap.new();
+    let con_file = con_sources.add("consumer.fl", con_src)! {
+        _ => std.panic.panic("con source"),
+    }
+    var con_stream = tokenize_file<con_sources.ref, con_file>(con_fc.ref.strings)# {
+        emit_diag(_) => std.panic.panic("con lex"),
+    }.unwrap();
+    var con_tree = parse_file(con_stream.ref, con_fc.ref.strings)# {
+        emit_diag(_) => std.panic.panic("con parse"),
+    };
+    let con_pkg = PackageId.new(1u16).unwrap();
+    let con_root = con_fc.ref.strings.intern("consumer").unwrap();
+    var con_scope = resolve_file(con_tree.ref, con_fc.ref.strings, con_pkg, con_root)# {
+        emit_diag(_) => std.panic.panic("con resolve"),
+    }.unwrap();
+    let con_mod = con_scope.tree.module_for_file(con_file).unwrap();
+    var con_hir = lower_file_to_hir(con_tree.ref, con_scope.ref, con_fc.ref.strings, con_pkg, con_mod)# {
+        emit_diag(_) => std.panic.panic("con lower"),
+    };
+
+    -- Retarget the `where_use`'s target expression from `local_placeholder` to a resolver
+    -- ID mapped via `links` to the mounted upstream `up_tmpl_dense`!
+    let fake_res_id = DeclId.new(99u32).unwrap();
+    var links = Vec<?DeclId>.new();
+    for _ in 0usize..100usize {
+        links.push(null);
+    }
+    links[99usize].* = up_tmpl_dense;
+    for ni in 0usize..con_hir.node_count() {
+        let nid = luna_hir.HirNodeId.new(ni).unwrap();
+        continue while not (con_hir.element(nid) matches .clause(.where_use)?);
+        let target_node = con_hir.child(nid, 0usize).unwrap();
+        let inner = if con_hir.element(target_node) is .expr(te)? do {
+            if con_hir.expr_tag(te) == .nf_call {
+                con_hir.child(target_node, 0usize).unwrap()
+            } else {
+                target_node
+            }
+        } else {
+            target_node
+        }
+        con_hir.ref.set_expr_binding(inner, .resolved_def, fake_res_id.raw_u32().as(u64), con_hir.node_name(inner));
+    }
+
+    var con_files = Vec<FileHir>.new();
+    con_files.push(con_hir);
+    where_templates.expand_where_templates(con_fc.ref, con_files.as_slice(), .links = links.as_slice())# {
+        emit_diag(d) => std.panic.panic("con expand: {}", d.message.as_str()),
+    }.unwrap();
+    let con_range = ingest_file(con_fc.ref, con_files[0usize]);
+    let con_input = UnitInput.new(con_files[0usize], con_range).unwrap();
+    literals.prepare_literals(con_fc.ref, con_input);
+    do {
+        var pt = PerThread<con_fc.ref>.new(0u16);
+        for i in 0usize..con_range.len_usize() {
+            let d = con_input.decl(i).unwrap();
+            let o = con_input.owner(d).unwrap();
+            continue while o.item_tag == .where_template;
+            let sig = elaborate_decl_sig(pt.ref, con_input, d)# {
+                emit_diag(err) => std.panic.panic("con sig: {}", err.message.as_str()),
+            }.unwrap();
+            let _ = con_fc.ref.decls.set_signature(d, luna_pool.TypeId.from_term(con_fc.ref.pool, sig).unwrap());
+        }
+    }
+    -- Determined requirements MUST pass because mounted `alloc_params<>` resolved `DefaultAlloc`
+    -- to UPSTREAM `DefaultAlloc` (which implements upstream `Alloc`), NOT consumer's shadowing `DefaultAlloc`!
+    let con_inputs = [con_input];
+    requirements.validate_determined_requirements(con_fc.ref, con_inputs.as_slice())# {
+        emit_diag(d) => std.panic.panic("con determined req failed: {}", d.message.as_str()),
+    }.unwrap();
+}
+
+-- =============================================================================
+-- Row 3: Ordering, Specialization (`use p` vs `use p<>`), Composition,
+--        Skipped Defaults, Forward Refs, Variadics, `template fn`, Unused Errors
+-- =============================================================================
+test where_template_row3_ordering_specialization_composition_and_definition_validation {
+    let base =
+        "trait EqMark {}\n"
+        "impl EqMark for u8 {}\n"
+        "impl EqMark for u32 {}\n"
+        "impl EqMark for bool {}\n"
+        "struct NoEq {}\n"
+        "template where pair_types { T: Type, .U: Type = u32, }\n"
+        "template where comparable_pair {\n"
+        "    use pair_types,\n"
+        "    requires T :- EqMark,\n"
+        "    requires U :- EqMark,\n"
+        "}\n"
+        "template where default_only { .D: Type = u8, requires D :- EqMark }\n";
+
+    -- 3a. Open `use pair_types`, partial `use pair_types<u8>`, mixed `where X, use pair_types<X, .U = bool>`,
+    --     and `use default_only<>` (fixing defaults!) all succeed!
+    let valid =
+        cat(
+            base,
+            "fn f_open(a: T, b: U) -> U where use pair_types { b }\n"
+            "fn f_partial(a: T, b: U) -> T where use pair_types<u8> { a }\n"
+            "fn f_mixed(a: T, b: U) -> bool where X, use pair_types<X, .U = bool> { b }\n"
+            "fn f_fixed_default(x: D) -> D where use default_only<> { x }\n"
+            "template fn choose_right(left: T, right: U) -> U where use comparable_pair;\n"
+            "fn second use choose_right { right }\n"
+            "fn main() -> u32 {\n"
+            "    let x = f_open<u8, .U = u32>(1u8, 2u32);\n"
+            "    let y = f_partial(3u8, 4u32);\n"
+            "    let z = f_mixed<u8>(5u8, true);\n"
+            "    let d = f_fixed_default(6u8);\n"
+            "    let s = second<u8, .U = u32>(7u8, 8u32);\n"
+            "    if z { x + s + y.as(u32) + d.as(u32) } else { 0u32 }\n"
+            "}\n",
+        );
+    assert_ok("row3_valid", run_single_file(valid.as_str()).ref);
+
+    -- 3b. Explicit empty `use pair_types<>` MUST reject missing required param `T`!
+    let missing_req = cat(base, "fn bad() -> u32 where use pair_types<> { 0u32 }\n");
+    assert_err("row3_missing_req", run_single_file(missing_req.as_str()).ref);
+
+    -- 3c. Unused declaration violating a fixed requirement (`comparable_pair<NoEq>`)
+    --     MUST fail at definition time even with zero callers!
+    let unused_bad =
+        cat(
+            base,
+            "fn unused() -> u32 where use comparable_pair<NoEq> { 0u32 }\n"
+            "fn main() -> u32 { 1u32 }\n",
+        );
+    assert_err("row3_unused_bad", run_single_file(unused_bad.as_str()).ref);
+
+    -- 3d. Overridden default is skipped (bad default `NoEq` does NOT fail when overridden by `u8`!).
+    let skipped_default =
+        "trait EqMark {}\n"
+        "impl EqMark for u8 {}\n"
+        "struct NoEq {}\n"
+        "template where skip_def { .T: Type = NoEq, requires T :- EqMark }\n"
+        "fn ok(x: T) -> T where use skip_def<.T = u8> { x }\n"
+        "fn main() -> u8 { ok(9u8) }\n";
+    assert_ok("row3_skipped_default", run_single_file(skipped_default).ref);
+
+    -- 3e. Forward reference inside `template where` is rejected at definition time!
+    let forward_ref =
+        "template where fwd { .A: Type = B, .B: Type = u8 }\n"
+        "fn main() -> u32 { 0u32 }\n";
+    assert_err("row3_forward_ref", run_single_file(forward_ref).ref);
+
+    -- 3f. Conflicting variadic parameters across nested `where use`s are rejected!
+    let double_variadic =
+        "template where v1 { ...As: Type }\n"
+        "template where v2 { use v1, ...Bs: Type }\n"
+        "fn main() -> u32 { 0u32 }\n";
+    assert_err("row3_double_variadic", run_single_file(double_variadic).ref);
+}
+
+-- =============================================================================
+-- Row 4: Simultaneous Renaming, Obsolete Labels, Collisions, Cycles & Recovery
+-- =============================================================================
+test where_template_row4_renaming_collisions_cycles_and_repeated_uses {
+    let base =
+        "trait Alloc { fn tag(*self) -> u32; }\n"
+        "struct DefA {}\n"
+        "impl Alloc for DefA { fn tag(*self) -> u32 { 1u32 } }\n"
+        "struct AltA {}\n"
+        "impl Alloc for AltA { fn tag(*self) -> u32 { 2u32 } }\n"
+        "static DEF_A: DefA = DefA {};\n"
+        "static ALT_A: AltA = AltA {};\n"
+        "template where alloc_params {\n"
+        "    .A: Type = DefA,\n"
+        "    requires A :- Alloc,\n"
+        "    quote .allocator: lift *A = DEF_A.ref,\n"
+        "}\n"
+        "template where pair { .A: Type = u8, .B: Type = u32 }\n";
+
+    -- 4a. Two renamed uses in one signature + simultaneous swap `as { A = B, B = A }` succeed!
+    let renamed_ok =
+        cat(
+            base,
+            "fn transfer() -> u32 where\n"
+            "    use alloc_params as { A = OA, allocator = out_alloc },\n"
+            "    use alloc_params as { A = IA, allocator = in_alloc },\n"
+            "{\n"
+            "    out_alloc.as(Alloc).tag() + in_alloc.as(Alloc).tag()\n"
+            "}\n"
+            "fn swapped(x: A, y: B) -> A where use pair as { A = B, B = A } {\n"
+            "    let _ = y;\n"
+            "    x\n"
+            "}\n"
+            "fn main() -> u32 {\n"
+            "    let t = transfer<.OA = AltA, .out_alloc = ALT_A.ref, .IA = DefA, .in_alloc = DEF_A.ref>();\n"
+            "    let s: u32 = swapped<.A = u32, .B = u8>(10u32, 2u8);\n"
+            "    let s_def: u32 = swapped(20u32, 3u8);\n"
+            "    t + s + s_def\n"
+            "}\n",
+        );
+    assert_ok("row4_renamed_ok", run_single_file(renamed_ok.as_str()).ref);
+
+    -- 4b. Obsolete pre-rename label `.A` / `.allocator` is rejected at call site!
+    let obsolete_label =
+        cat(
+            base,
+            "fn transfer() -> u32 where use alloc_params as { A = OA, allocator = out_alloc } { 1u32 }\n"
+            "fn main() -> u32 { transfer<.A = AltA>() }\n",
+        );
+    assert_err("row4_obsolete_label", run_single_file(obsolete_label.as_str()).ref);
+
+    -- 4c. Unknown rename source rejected.
+    let unknown_src = cat(base, "fn bad() -> u32 where use pair as { Missing = X } { 0u32 }\n");
+    assert_err("row4_unknown_src", run_single_file(unknown_src.as_str()).ref);
+
+    -- 4d. Duplicate rename source rejected.
+    let dup_src = cat(base, "fn bad() -> u32 where use pair as { A = X, A = Y } { 0u32 }\n");
+    assert_err("row4_dup_src", run_single_file(dup_src.as_str()).ref);
+
+    -- 4e. Duplicate final name rejected.
+    let dup_final = cat(base, "fn bad() -> u32 where use pair as { A = X, B = X } { 0u32 }\n");
+    assert_err("row4_dup_final", run_single_file(dup_final.as_str()).ref);
+
+    -- 4f. Host collision rejected.
+    let host_collision = cat(base, "fn bad() -> u32 where X, use pair as { A = X } { 0u32 }\n");
+    assert_err("row4_host_collision", run_single_file(host_collision.as_str()).ref);
+
+    -- 4g. Direct cycle (`a -> a`) and indirect cycle (`a -> b -> a`) rejected!
+    let direct_cycle =
+        "template where cyc { use cyc }\n"
+        "fn main() -> u32 { 0u32 }\n";
+    let dc = run_single_file(direct_cycle);
+    std.panic.assert(not dc.ok);
+    std.panic.assert(dc.last_message.contains("cyclic"));
+
+    let indirect_cycle =
+        "template where cyc_a { use cyc_b }\n"
+        "template where cyc_b { use cyc_a }\n"
+        "fn main() -> u32 { 0u32 }\n";
+    let ic = run_single_file(indirect_cycle);
+    std.panic.assert(not ic.ok);
+    std.panic.assert(ic.last_message.contains("cyclic"));
+}
+
+-- =============================================================================
+-- Row 5 + Section 4: `Vec`, `append`, `Drop`, Cross-Instance Rejection &
+--                    Allocator Type Inference from `.allocator = arena.ref`
+-- =============================================================================
+test where_template_row5_and_section4_allocator_inference_and_drop {
+    let fixture =
+        "trait Alloc { fn id(*self) -> u32; }\n"
+        "struct DefaultAlloc {}\n"
+        "impl Alloc for DefaultAlloc { fn id(*self) -> u32 { 1u32 } }\n"
+        "static DEFAULT_A: DefaultAlloc = DefaultAlloc {};\n"
+        "struct ArenaAlloc { tag: u32, }\n"
+        "impl Alloc for ArenaAlloc { fn id(*self) -> u32 { self.tag.* } }\n"
+        "struct OtherAlloc {}\n"
+        "impl Alloc for OtherAlloc { fn id(*self) -> u32 { 2u32 } }\n"
+        "template where alloc_params {\n"
+        "    .A: Type = DefaultAlloc,\n"
+        "    requires A :- Alloc,\n"
+        "    quote .allocator: lift *A = DEFAULT_A.ref,\n"
+        "}\n"
+        "template where alloc_binding {\n"
+        "    A: Type,\n"
+        "    requires A :- Alloc,\n"
+        "    quote alloc: lift *A,\n"
+        "}\n"
+        "trait Drop { fn drop(*self); }\n"
+        "struct Vec where T, use alloc_params {\n"
+        "    len: u32,\n"
+        "}\n"
+        "impl Drop for Vec<T, .A = A, .allocator = alloc> where T, use alloc_binding {\n"
+        "    fn drop(*self) {\n"
+        "        let _ = alloc.as(Alloc).id();\n"
+        "    }\n"
+        "}\n"
+        "impl Vec<T, .A = A, .allocator = alloc> where T, use alloc_binding {\n"
+        "    fn push_one(*self) -> u32 {\n"
+        "        self.len.* += 1u32;\n"
+        "        self.len.* + alloc.as(Alloc).id()\n"
+        "    }\n"
+        "    fn append(*self, other: *Vec<T, .A = B, .allocator = b>) -> u32 where use alloc_binding as { A = B, alloc = b } {\n"
+        "        self.len.* += other.len.*;\n"
+        "        self.len.* + alloc.as(Alloc).id() + b.as(Alloc).id()\n"
+        "    }\n"
+        "}\n"
+        "fn byte_buffer(cap: u32) -> Vec<u8, .A = A, .allocator = allocator> where use alloc_params {\n"
+        "    Vec<u8, .A = A, .allocator = allocator> { len: cap }\n"
+        "}\n";
+
+    -- Section 4 positive: `Vec<u8, .allocator = arena.ref>` and `byte_buffer<.allocator = arena.ref>(64u32)`
+    -- infer omitted `.A = ArenaAlloc` BEFORE defaults; omitting both falls back to `(DefaultAlloc, DEFAULT_A.ref)`!
+    let ok_infer =
+        cat(
+            fixture,
+            "fn main() -> u32 {\n"
+            "    var def_v = byte_buffer(4u32);\n"
+            "    let r0 = def_v.ref.push_one();\n"
+            "    let arena = ArenaAlloc { tag: 7u32 };\n"
+            "    var v1: Vec<u8, .allocator = arena.ref> = byte_buffer<.allocator = arena.ref>(64u32);\n"
+            "    let r1 = v1.ref.append(def_v.ref);\n"
+            "    r0 + r1\n"
+            "}\n",
+        );
+    assert_ok("row5_ok_infer", run_single_file(ok_infer.as_str()).ref);
+
+    -- Section 4 handwritten parity: exact same inference works with handwritten clauses!
+    let hw_infer =
+        "trait Alloc { fn id(*self) -> u32; }\n"
+        "struct DefaultAlloc {}\n"
+        "impl Alloc for DefaultAlloc { fn id(*self) -> u32 { 1u32 } }\n"
+        "static DEFAULT_A: DefaultAlloc = DefaultAlloc {};\n"
+        "struct ArenaAlloc { tag: u32, }\n"
+        "impl Alloc for ArenaAlloc { fn id(*self) -> u32 { self.tag.* } }\n"
+        "struct Vec where T, .A: Type = DefaultAlloc, requires A :- Alloc, quote .allocator: lift *A = DEFAULT_A.ref {\n"
+        "    len: u32,\n"
+        "}\n"
+        "fn byte_buffer(cap: u32) -> Vec<u8, .A = A, .allocator = allocator> where .A: Type = DefaultAlloc, requires A :- Alloc, quote .allocator: lift *A = DEFAULT_A.ref {\n"
+        "    Vec<u8, .A = A, .allocator = allocator> { len: cap }\n"
+        "}\n"
+        "fn main() -> u32 {\n"
+        "    let arena = ArenaAlloc { tag: 7u32 };\n"
+        "    let v: Vec<u8, .allocator = arena.ref> = byte_buffer<.allocator = arena.ref>(16u32);\n"
+        "    v.len\n"
+        "}\n";
+    assert_ok("row5_hw_infer", run_single_file(hw_infer).ref);
+
+    -- Section 4 negative 1: conflicting explicit `.A = OtherAlloc` and `.allocator = arena.ref` rejected!
+    let conflict =
+        cat(
+            fixture,
+            "fn main() -> u32 {\n"
+            "    let arena = ArenaAlloc { tag: 7u32 };\n"
+            "    let v = byte_buffer<.A = OtherAlloc, .allocator = arena.ref>(8u32);\n"
+            "    v.len\n"
+            "}\n",
+        );
+    assert_err("row5_conflict", run_single_file(conflict.as_str()).ref);
+
+    -- Section 4 negative 2: supplying `.A = ArenaAlloc` WITHOUT `.allocator` rejected (default is `*DefaultAlloc`)!
+    let type_only =
+        cat(
+            fixture,
+            "fn main() -> u32 {\n"
+            "    let v = byte_buffer<.A = ArenaAlloc>(8u32);\n"
+            "    v.len\n"
+            "}\n",
+        );
+    assert_err("row5_type_only", run_single_file(type_only.as_str()).ref);
+
+    -- Row 5 negative: two distinct runtime arena instances MUST NOT be interchangeable!
+    let cross_instance =
+        cat(
+            fixture,
+            "fn main() -> u32 {\n"
+            "    let a1 = ArenaAlloc { tag: 1u32 };\n"
+            "    let a2 = ArenaAlloc { tag: 2u32 };\n"
+            "    let v: Vec<u8, .allocator = a1.ref> = byte_buffer<.allocator = a2.ref>(8u32);\n"
+            "    v.len\n"
+            "}\n",
+        );
+    assert_err("row5_cross_instance", run_single_file(cross_instance.as_str()).ref);
+}

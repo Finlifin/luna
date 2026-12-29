@@ -85,6 +85,7 @@ pub enum BindingTarget {
     named_impl(DeclId),
     named_derive(DeclId),
     macro_def(DeclId),
+    where_template(DeclId),
 }
 
 derive Clone, Copy, Eq, Hash, Debug for BindingTarget;
@@ -1420,6 +1421,10 @@ pub fn encode_flres(
                 body.put_u8(5u8);
                 body.put_u32(d.raw_u32());
             },
+            .where_template(d) => {
+                body.put_u8(6u8);
+                body.put_u32(d.raw_u32());
+            },
         }
         body.put_vis(slot.entry.decl_vis);
         body.put_vis(slot.entry.entry_vis);
@@ -1897,6 +1902,7 @@ where
             3u8 => .named_impl(DeclId.new(raw_target).ok_or(FlresErr.InvalidRecord)!),
             4u8 => .named_derive(DeclId.new(raw_target).ok_or(FlresErr.InvalidRecord)!),
             5u8 => .macro_def(DeclId.new(raw_target).ok_or(FlresErr.InvalidRecord)!),
+            6u8 => .where_template(DeclId.new(raw_target).ok_or(FlresErr.InvalidRecord)!),
             _ => return error FlresErr.InvalidRecord,
         }
         let decl_vis = r.read_vis()!;

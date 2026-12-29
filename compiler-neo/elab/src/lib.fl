@@ -60,3 +60,6 @@ pub use spec_views.{
     view_decision,
 }
 pub use synth_methods.{SynthImplDraft, SynthMethod}
+pub use requirements.validate_determined_requirements;
+pub use where_templates.{expand_where_templates, publish_where_templates}
+use where_template_tests;

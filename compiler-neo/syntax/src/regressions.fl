@@ -1024,3 +1024,67 @@ test final_is_contextual_and_marks_only_trait_implementations_and_associated_mem
     std.panic.assert(not issues("final impl Box {}").is_empty());
     std.panic.assert(not issues("final impl use local;").is_empty());
 }
+
+test where_template_and_where_use_preserve_angles_and_renames {
+    let src =
+        "pub template where alloc_params {\n"
+        "    .A: Type = DefaultAllocator,\n"
+        "    requires A :- Allocator,\n"
+        "    quote .allocator: lift *A = DefaultAllocator.default,\n"
+        "}\n"
+        "template where composed {\n"
+        "    use alloc_params,\n"
+        "    requires A :- Copy,\n"
+        "}\n"
+        "pub struct Vec\n"
+        "where T, use std.mem.alloc_params\n"
+        "{\n"
+        "    len: usize,\n"
+        "}\n"
+        "fn fixed() -> usize where use std.mem.alloc_params<> { 0usize }\n"
+        "fn renamed() -> usize where use alloc_params<u8, .allocator = a> as { A = B, allocator = b } { 0usize }\n"
+        "template fn choose_right(left: T, right: U) -> U where use composed;\n"
+        "fn second use choose_right { right }\n";
+    var map = SourceMap.new();
+    let file = map.add("where_templates.fl", src)! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    let (tree, errs) = collect(tokens.ref, strings.ref, ParseConfig.default_config());
+    std.panic.assert_eq(errs, 0usize);
+    std.panic.assert_eq(count_tag(tree.ref, AstTag.item_where_template), 2usize);
+    std.panic.assert_eq(count_tag(tree.ref, AstTag.clause_where_use), 5usize);
+    std.panic.assert_eq(count_tag(tree.ref, AstTag.aux_where_rename), 2usize);
+
+    -- Verify `use p` (no angle brackets) vs `use p<>` (expr_nf_call with 1 child) are distinct.
+    var open_uses = 0usize;
+    var empty_angle_uses = 0usize;
+    var arg_angle_uses = 0usize;
+    for i in 0usize..tree.len() {
+        let id = AstId.new(i.as(u32)).unwrap();
+        continue while tree.tag(id) != AstTag.clause_where_use;
+        let head = tree.child(id, 0usize).unwrap();
+        if tree.tag(head) == AstTag.expr_nf_call {
+            if tree.child_count(head) == 1usize {
+                empty_angle_uses += 1usize;
+            } else {
+                arg_angle_uses += 1usize;
+            }
+        } else {
+            open_uses += 1usize;
+        }
+    }
+    std.panic.assert_eq(open_uses, 3usize);
+    std.panic.assert_eq(empty_angle_uses, 1usize);
+    std.panic.assert_eq(arg_angle_uses, 1usize);
+
+    -- Reject empty template where, empty rename list, and disallowed contract items inside template where.
+    std.panic.assert(not issues("template where empty {}").is_empty());
+    std.panic.assert(not issues("fn f() where use p as {} {}").is_empty());
+    std.panic.assert(not issues("template where bad { ensures true }").is_empty());
+    std.panic.assert(not issues("template where bad { outcomes read(x) }").is_empty());
+    std.panic.assert(not issues("pure template where bad { T }").is_empty());
+}

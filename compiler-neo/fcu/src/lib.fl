@@ -38,7 +38,7 @@ pub use wait_graph.{LayoutEdge, WaitGraph, layout_cycle}
 pub use engine.DiagnosticBatch;
 pub use images.{compiler_abi_hash, flimg_path}
 use tests;
-pub use decl_table.{BodyRead, BodySource, DeclMeta, DeclSource, DenseDeclTable}
+pub use decl_table.{BodyRead, BodySource, DeclMeta, DeclSource, DenseDeclTable, WhereTemplatePayload}
 pub use flimg_reader.MappedFlimg;
 use flimg_terms;
 use image_tests;

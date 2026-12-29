@@ -744,6 +744,97 @@ struct ArgumentBinding {
 }
 
 impl ArgumentBinding {
+    -- Proposal 0016 Section 4: when a later explicitly supplied argument has an
+    -- independently known pointer type `*B` and its formal domain is `*A` (or
+    -- `lift *A`), infer the omitted type parameter `A` before filling defaults.
+    -- Conflicting evidence across multiple later arguments is rejected.
+    fn infer_omitted_type_from_later_explicit(
+        *self,
+        formal_owner: HirNodeId,
+        current_child: usize,
+        target_slot: usize,
+        include_params: bool,
+        runtime_inputs: bool,
+        names: Slice<SymId>,
+        owned_named: Slice<TermId>,
+        addresses: Slice<AddressArgument>,
+    ) -> !ElabErr ?TermId {
+        let fc = self.caller.*.fc.*;
+        let h = self.formal.*.input.*.hir;
+        let member = h.node(formal_owner).unwrap();
+        var local_names = Vec<SymId>.new();
+        local_names.extend_from_slice(names);
+        var local_named = Vec<TermId>.new();
+        local_named.extend_from_slice(owned_named);
+        var local_addrs = Vec<AddressArgument>.new();
+        local_addrs.extend_from_slice(addresses);
+        var inferred: ?TermId = null;
+
+        for k in current_child + 1usize..member.children.len_usize() {
+            let edge_k = h.child(formal_owner, k).unwrap();
+            let param_k = h.node(edge_k).unwrap();
+            let relevant_k = param_k.element match {
+                .clause(.clause_parameter) => not runtime_inputs or not has(param_k.flags, 1u16),
+                .clause(.parameter) => include_params,
+                _ => false,
+            }
+            continue while not relevant_k;
+
+            -- Only consider explicitly supplied named arguments (e.g. `.allocator = arena.ref`).
+            var found_idx: ?usize = null;
+            for j in 0usize..local_names.len() {
+                if param_k.name == local_names.get(j).unwrap() {
+                    found_idx = j;
+                    break;
+                }
+            }
+            let j? = found_idx else { continue; }
+            let actual = local_named.get(j).unwrap();
+            let addr = address_at(local_addrs.as_slice(), true, j);
+
+            -- Inspect formal domain: peel `lift_op`, expect `*A` where `A == bound(0, target_slot, 0)`.
+            let formal_dom = self.formal.*.parameter(edge_k)!;
+            let raw_dom = if fc.pool.tag_of(formal_dom) == RawTermTag.lift_op {
+                TermId.from_raw(fc.pool.data_of(formal_dom)).ok_or(ElabErr.InvalidType)!
+            } else {
+                formal_dom
+            }
+            continue while fc.pool.tag_of(raw_dom) != RawTermTag.pointer;
+            let pointee_formal = TermId.from_raw(fc.pool.data_of(raw_dom)).ok_or(ElabErr.InvalidType)!;
+            continue while fc.pool.tag_of(pointee_formal) != RawTermTag.bound;
+            let (b_depth, b_index, b_sort) = fc.pool.bound_parts(pointee_formal);
+            continue while b_depth != 0u32 or b_index != target_slot.as(u32) or b_sort != 0u32;
+
+            -- Obtain the independently known carrier type `*B` of the explicit argument.
+            var carrier_ref: ?TypeRef = if addr is a? do { TypeRef.pure_core(a) } else { null }
+            if carrier_ref.is_none() {
+                if self.caller.*.runtime_scope.* is live? do {
+                    if fc.pool.tag_of(actual) == RawTermTag.hole {
+                        let ordinal = fc.pool.data_of(actual)'bitvec[0..16].as(usize);
+                        carrier_ref = live.carriers.get(ordinal);
+                    }
+                }
+            }
+            let raw_carrier? = carrier_ref else { continue; }
+            var peeled = raw_carrier;
+            for _ in 0usize..128usize {
+                break while fc.pool.tag_of(peeled.core) != RawTermTag.refinement
+                    or fc.pool.extra_slice(peeled.core).len() != 3u32
+                    or fc.pool.extra_word(peeled.core, 1usize) != TermId.ty_reachability.raw_u32();
+                let base = TermId.from_raw(fc.pool.extra_word(peeled.core, 0usize).unwrap()).unwrap();
+                peeled = TypeRef.with_env(base, peeled.env);
+            }
+            continue while fc.pool.tag_of(peeled.core) != RawTermTag.pointer;
+            let candidate = TermId.from_raw(fc.pool.data_of(peeled.core)).ok_or(ElabErr.InvalidType)!;
+            if inferred is prev? do {
+                return error ElabErr.TypeMismatch while prev != candidate;
+            } else {
+                inferred = candidate;
+            }
+        }
+        inferred
+    }
+
     fn bind_owned_arguments(
         *self,
         formal_owner: HirNodeId,
@@ -792,6 +883,30 @@ impl ArgumentBinding {
                 chosen = owned_named.as_slice()[j].*;
                 address = address_at(addresses, true, j);
                 used += 1usize;
+            }
+
+            if chosen.is_none() {
+                if
+                    not has(parameter.flags, 1u16)
+                        and not has(parameter.flags, 256u16)
+                        and self.formal.*.domain_sort(edge, parameter) == 0u32
+                {
+                    if
+                        self
+                            .infer_omitted_type_from_later_explicit(
+                                formal_owner,
+                                i,
+                                substitutions.len(),
+                                include_params,
+                                runtime_inputs,
+                                names.as_slice(),
+                                owned_named.as_slice(),
+                                addresses,
+                            )! is inferred? do
+                    {
+                        chosen = inferred;
+                    }
+                }
             }
 
             if chosen.is_none() {

@@ -720,6 +720,13 @@ where
 
         return error ElabErr.InvalidDeclaration while not found;
     }
+    if not failed {
+        requirements.validate_determined_requirements(fc, inputs)#! {
+            _ => {
+                failed = true;
+            },
+        }
+    }
     return error ElabErr.TypeMismatch while failed;
 }
 

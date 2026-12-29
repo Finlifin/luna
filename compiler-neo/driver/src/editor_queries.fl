@@ -154,7 +154,7 @@ where
     let label = pool.get(id).unwrap();
     target match {
         .module_ref(_) or .package_ref(_) => choices.push(label, 9u32, "module"),
-        .decl(d) or .named_impl(d) or .named_derive(d) or .macro_def(d) => {
+        .decl(d) or .named_impl(d) or .named_derive(d) or .macro_def(d) or .where_template(d) => {
             let row? = lookup.definition(d) else {
                 choices.push(label, 6u32, "");
                 return;

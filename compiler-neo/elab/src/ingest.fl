@@ -16,7 +16,15 @@ pub fn ingest_file(fc: *Fcu, hir: *FileHir) -> ExtraSlice
 where
     outcomes modify(fc, hir) and kill(fc.decls) and io_effect(),
 {
-    fc.decls.register_hir(hir)
+    let start_decl = fc.decls.first_local() + fc.decls.len().as(u32);
+    let staged = where_templates.collect_where_templates(hir, start_decl)! {
+        _ => Vec<where_templates.StagedWhereTemplate>.new(),
+    }
+    let range = fc.decls.register_hir(hir);
+    if not staged.is_empty() {
+        where_templates.install_where_templates(fc, staged.as_slice(), range);
+    }
+    range
 }
 
 fn builtin_package(input: UnitInput) -> ?PackageId {

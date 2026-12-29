@@ -60,6 +60,9 @@ where
 
     fn bind_parameters(*self, node: AstId) -> !AllocErr bool {
         let ast = self.ast.*;
+        -- Clause templates bind parameters strictly left-to-right so
+        -- forward references inside a template definition are rejected.
+        return true while ast.tag(node) == AstTag.item_where_template;
         var generic = false;
         let start = self.locals.len();
         for i in 0usize..ast.child_count(node) {
@@ -71,6 +74,7 @@ where
                         self.declare_local(start, name, .resolved_clause_param, self.name_site(child))!;
                     }
                 },
+                .clause_where_use? => generic = true,
                 .param_node? => {
                     let mode = self.parameter_mode(child);
                     generic = generic or mode.is_comptime or mode.is_quote;
@@ -81,6 +85,37 @@ where
         generic
     }
 
+    fn where_use_target_position(*self, node: AstId) -> bool {
+        let n = self.stack.len();
+        return false while n == 0usize;
+        let parent = self.stack.get(n - 1usize).unwrap();
+        if parent.tag == AstTag.clause_where_use {
+            return self.ast.*.child(parent.node, 0usize) == node;
+        }
+        if parent.tag == AstTag.expr_nf_call and n >= 2usize {
+            let grand = self.stack.get(n - 2usize).unwrap();
+            return grand.tag == AstTag.clause_where_use
+                and self.ast.*.child(grand.node, 0usize) == parent.node
+                and self.ast.*.child(parent.node, 0usize) == node;
+        }
+        false
+    }
+
+    fn fn_template_inst_target_position(*self, node: AstId) -> bool {
+        let n = self.stack.len();
+        return false while n == 0usize;
+        let parent = self.stack.get(n - 1usize).unwrap();
+        if parent.tag matches .item_fn_template_inst or .item_test_template_inst {
+            return self.ast.*.body(parent.node) != node;
+        }
+        if parent.tag == AstTag.expr_nf_call and n >= 2usize {
+            let grand = self.stack.get(n - 2usize).unwrap();
+            return (grand.tag matches .item_fn_template_inst or .item_test_template_inst)
+                and self.ast.*.child(parent.node, 0usize) == node;
+        }
+        false
+    }
+
     -- Guard expressions, sequential patterns and arm bodies see only
     -- bindings established to their left. An else branch sees none.
     -- Block-scoped `use` statements bind imported declarations for all
@@ -88,6 +123,22 @@ where
     -- the block frame exits.
     fn bind_for_child(*self, frame: Frame) -> !AllocErr void {
         let index = frame.next;
+
+        if frame.tag == AstTag.item_where_template and index > 0usize {
+            if self.ast.*.child(frame.node, index - 1usize) is prev? do {
+                if self.ast.*.tag(prev) == AstTag.clause_param {
+                    if self.ast.*.symbol(prev) is name? do {
+                        self
+                            .declare_local(
+                                frame.saved,
+                                name,
+                                .resolved_clause_param,
+                                self.name_site(prev),
+                            )!;
+                    }
+                }
+            }
+        }
 
         -- Labels share lexical precedence with imports and variables, but
         -- never consume a parameter or value slot. Enter once before any
@@ -243,8 +294,13 @@ where
         frame: Frame,
         glob: bool,
     ) -> !AllocErr void {
+        var is_wt = false;
         let (tag, raw) = target match {
             .decl(d) or .macro_def(d) => (HirExprTag.resolved_def, d.raw_u32()),
+            .where_template(d) => {
+                is_wt = true;
+                (HirExprTag.resolved_def, d.raw_u32())
+            },
             .named_impl(d) or .named_derive(d) => {
                 return while self.resolved.*.tree.mount_of(d).is_some();
                 (HirExprTag.resolved_def, d.raw_u32())
@@ -296,7 +352,14 @@ where
         self
             .storage
             .try_push(
-                Storage { name: name, tag: tag, raw: raw, local_start: self.locals.len(), glob: glob },
+                Storage {
+                    name: name,
+                    tag: tag,
+                    raw: raw,
+                    local_start: self.locals.len(),
+                    glob: glob,
+                    is_where_template: is_wt,
+                },
             )
     }
 
@@ -560,6 +623,11 @@ where
     }
 
     fn lexical_name(*self, name: SymId) -> ?Tuple<HirExprTag, u64> {
+        let (tag, raw, _)? = self.lexical_name_full(name) else { return null; }
+        (tag, raw)
+    }
+
+    fn lexical_name_full(*self, name: SymId) -> ?Tuple<HirExprTag, u64, bool> {
         var storage: ?Storage = null;
         var start = 0usize;
         var j = self.storage.len();
@@ -576,19 +644,40 @@ where
             i -= 1usize;
             let local = self.locals.get(i).unwrap();
             if local.name == name {
-                return (local.tag, i.as(u64));
+                return (local.tag, i.as(u64), false);
             }
         }
         if storage is target? do {
-            return (target.tag, target.raw.as(u64));
+            return (target.tag, target.raw.as(u64), target.is_where_template);
         }
         null
     }
 
     fn reference(*self, frame: Frame, name: SymId) -> !AllocErr Tuple<HirExprTag, u64> {
-        if self.lexical_name(name) is (tag, raw)? do {
+        if self.lexical_name_full(name) is (tag, raw, is_wt)? do {
             if tag == .invalid {
                 self.complain(frame.node, "ambiguous name from block imports", .code = diag_codes.E4011)!;
+                return (tag, raw);
+            }
+            let in_where_use = self.where_use_target_position(frame.node);
+            if is_wt {
+                if not in_where_use {
+                    let msg = if self.fn_template_inst_target_position(frame.node) {
+                        "`fn ... use` requires a function template, not a `template where`"
+                    } else {
+                        "`template where` can only be used inside a `where` clause via `use`"
+                    }
+                    self.complain(frame.node, msg, .code = diag_codes.E4003)!;
+                    return (HirExprTag.invalid, 0u64);
+                }
+            } else if in_where_use {
+                self
+                    .complain(
+                        frame.node,
+                        "`where use` requires a `template where` declaration",
+                        .code = diag_codes.E4003,
+                    )!;
+                return (HirExprTag.invalid, 0u64);
             }
             return (tag, raw);
         }
@@ -661,8 +750,31 @@ where
             },
         }
 
+        let in_where_use = self.where_use_target_position(frame.node);
         target match {
+            .where_template(decl)? => {
+                if not in_where_use {
+                    let msg = if self.fn_template_inst_target_position(frame.node) {
+                        "`fn ... use` requires a function template, not a `template where`"
+                    } else {
+                        "`template where` can only be used inside a `where` clause via `use`"
+                    }
+                    self.complain(frame.node, msg, .code = diag_codes.E4003)!;
+                    return (HirExprTag.invalid, 0u64);
+                }
+                (HirExprTag.resolved_def, decl.raw_u32().as(u64))
+            },
+
             .package_ref(pkg)? => {
+                if in_where_use {
+                    self
+                        .complain(
+                            frame.node,
+                            "`where use` requires a `template where` declaration",
+                            .code = diag_codes.E4003,
+                        )!;
+                    return (HirExprTag.invalid, 0u64);
+                }
                 let root? = self.resolved.*.tree.package_root(pkg) else {
                     self.complain(frame.node, "missing dependency root", .code = diag_codes.E4010)!;
 
@@ -671,8 +783,28 @@ where
                 (HirExprTag.resolved_module, root.raw_u32().as(u64))
             },
 
-            .module_ref(child)? => (HirExprTag.resolved_module, child.raw_u32().as(u64)),
+            .module_ref(child)? => {
+                if in_where_use {
+                    self
+                        .complain(
+                            frame.node,
+                            "`where use` requires a `template where` declaration",
+                            .code = diag_codes.E4003,
+                        )!;
+                    return (HirExprTag.invalid, 0u64);
+                }
+                (HirExprTag.resolved_module, child.raw_u32().as(u64))
+            },
             .named_impl(decl)? or .named_derive(decl)? => {
+                if in_where_use {
+                    self
+                        .complain(
+                            frame.node,
+                            "`where use` requires a `template where` declaration",
+                            .code = diag_codes.E4003,
+                        )!;
+                    return (HirExprTag.invalid, 0u64);
+                }
                 if self.resolved.*.tree.mount_of(decl).is_some() {
                     self
                         .complain(
@@ -685,7 +817,18 @@ where
                 (HirExprTag.resolved_def, decl.raw_u32().as(u64))
             },
 
-            .decl(decl)? or .macro_def(decl)? => (HirExprTag.resolved_def, decl.raw_u32().as(u64)),
+            .decl(decl)? or .macro_def(decl)? => {
+                if in_where_use {
+                    self
+                        .complain(
+                            frame.node,
+                            "`where use` requires a `template where` declaration",
+                            .code = diag_codes.E4003,
+                        )!;
+                    return (HirExprTag.invalid, 0u64);
+                }
+                (HirExprTag.resolved_def, decl.raw_u32().as(u64))
+            },
             _ if module.is_some() => {
                 let diag =
                     self

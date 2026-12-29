@@ -13,6 +13,8 @@ pure fn clause_kind(tag: AstTag) -> ?HirClauseTag {
         .clause_outcomes => .outcomes_clause,
         .clause_outcome_case => .outcome_case,
         .clause_param => .clause_parameter,
+        .clause_where_use => .where_use,
+        .aux_where_rename => .where_rename,
         .param_node => .parameter,
         .aux_field_def => .field,
         .aux_enum_variant => .enum_variant,
@@ -90,6 +92,10 @@ where
             .param_node or .clause_param => {
                 let mode = self.parameter_mode(frame.node);
                 mode'bitvec.as(u16)
+            },
+            .clause_where_use => {
+                let head? = ast.child(frame.node, 0usize) else { return 0u16; }
+                (ast.tag(head) == AstTag.expr_nf_call).select(1u16, 0u16)
             },
 
             .aux_field_def

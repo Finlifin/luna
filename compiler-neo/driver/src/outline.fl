@@ -199,7 +199,8 @@ impl Locals {
 fn import_target(scope: *ResolvedPackageSet, module: ModuleId, name: SymId) -> ?Target {
     let target = scope.tree.local(module, name)?.target;
     target match {
-        .decl(d) or .named_impl(d) or .named_derive(d) or .macro_def(d) => .declared(d),
+        .decl(d) or .named_impl(d) or .named_derive(d) or .macro_def(d) or .where_template(d) =>
+            .declared(d),
         _ => null,
     }
 }

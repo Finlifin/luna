@@ -165,7 +165,7 @@ impl Index {
         let owners = h.owners_slice();
         for i in 0usize..owners.len() {
             let owner = owners[i].*;
-            continue while not (owner.item_tag matches .fn_def or .fn_decl or .nf_head);
+            continue while not (owner.item_tag matches .fn_def or .fn_decl or .nf_head or .where_template);
             let children? = h.child_range(owner.node) else { continue; }
             let first = self.parameters.len();
             for j in 0usize..children.len_usize() {

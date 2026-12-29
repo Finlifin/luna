@@ -429,6 +429,14 @@ impl Revision {
         -- HIR belongs to the last checked source snapshot.
         let equal = self.identical.get(physical).unwrap_or(unchanged);
         return null while relink or not equal or cached.file != file or cached.module != module;
+        -- Files with `where use` edges were expanded in-place against upstream
+        -- `template where` definitions; re-lower them whenever any file changed
+        -- so updated template defaults, labels, or constraints re-expand cleanly.
+        if not cached.where_uses_slice().is_empty() {
+            for k in 0usize..self.identical.len() {
+                return null while not self.identical[k].*;
+            }
+        }
         self.reused_hirs.* += 1usize;
         cached
     }
