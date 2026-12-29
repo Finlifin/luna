@@ -1,8 +1,8 @@
-use cpu.Cpu;
-use isa.Isa;
-use llvm.{Cost, Schedule, cost}
+use model.cpu.Cpu;
+use model.isa.Isa;
+use model.target.{Form, HardwareErr, Target}
+use providers.llvm.schedule.{Cost, Schedule, cost}
 use std.prelude.*;
-use target.{Form, HardwareErr, Target}
 
 fn tuning(isa: Isa, cpu: Cpu) -> Target {
     Target.resolve(isa, cpu)! {

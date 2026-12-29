@@ -1,4 +1,4 @@
-use cpu.Cpu;
+use model.cpu.Cpu;
 use std.prelude.*;
 
 test gcc_tuning_parameters_keep_units_and_model_identity {

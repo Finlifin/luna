@@ -1,11 +1,11 @@
-pub use arm.ArmForm;
-pub use cpu.Cpu;
-pub use gcc.{GCC_VERSION, GccCacheParams}
-pub use isa.{Architecture, Feature, Isa}
-pub use llvm.{Cost, LLVM_VERSION, Schedule}
-pub use target.{Evidence, Form, HardwareErr, Target}
-pub use x86.X86Form;
+pub use arch.aarch64.forms.ArmForm;
+pub use arch.x86_64.forms.X86Form;
+pub use model.cpu.Cpu;
+pub use model.isa.{Architecture, Feature, Isa}
+pub use model.target.{Evidence, Form, HardwareErr, Target}
+pub use providers.gcc.tuning.{GCC_VERSION, GccCacheParams}
+pub use providers.llvm.schedule.{Cost, LLVM_VERSION, Schedule}
 
-use gcc_tests;
-use isa_tests;
-use tests;
+use tests.gcc as gcc_tests;
+use tests.isa as isa_tests;
+use tests.target_queries as model_tests;

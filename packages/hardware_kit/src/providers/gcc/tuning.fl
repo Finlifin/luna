@@ -1,6 +1,6 @@
-use cpu.Cpu;
+use arch.x86_64.forms.X86Form;
+use model.cpu.Cpu;
 use std.prelude.*;
-use x86.X86Form;
 
 -- Observed with x86_64-pc-linux-gnu and an explicit baseline ISA.
 pub const GCC_VERSION: str = "16.2.1 20260810";

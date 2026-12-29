@@ -50,7 +50,7 @@ silently substitutes one for a missing value.
 
 ## Maintaining the tables
 
-The [x86](src/x86.fl) and [AArch64](src/arm.fl) modules own their typed
+The [x86](src/arch/x86_64/forms.fl) and [AArch64](src/arch/aarch64/forms.fl) modules own their typed
 form enums and rows. Each row records the probe in an adjacent comment.
 Keep register and memory operands, widths, immediate classes and addressing
 modes separate. Extend the enum and add the matching row in the same
@@ -107,7 +107,7 @@ Use LLVM selectors `x86-64`, `skylake`, `znver4`, `znver5`, `generic`,
 
 ### Replaying the GCC observations
 
-The [GCC module](src/gcc.fl) records results of small independent probes
+The [GCC module](src/providers/gcc/tuning.fl) records results of small independent probes
 with GCC 16.2.1 20260810 for x86_64-pc-linux-gnu. No GCC source, generated
 automaton or raw compiler dump is bundled. Repeat the following with
 `generic`, `skylake`, `znver4` and `znver5` as the tune. Check the ISA

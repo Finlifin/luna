@@ -2,8 +2,8 @@
     Selected estimates from LLVM 21.1.8 llvm-mca, adapted to typed Flurry
     forms and reduced fractions. See LICENSE-LLVM and README.md.
 -}
-use isa.Feature;
-use llvm.{Cost, Schedule, cost}
+use model.isa.Feature;
+use providers.llvm.schedule.{Cost, Schedule, cost}
 use std.prelude.*;
 
 pub enum X86Form {

@@ -1,4 +1,4 @@
-use isa.Architecture;
+use model.isa.Architecture;
 use std.prelude.*;
 
 pub enum Cpu {
@@ -44,5 +44,5 @@ impl Cpu {
     }
 }
 
-impl use llvm.llvm_schedule;
-impl use gcc.gcc_tuning;
+impl use providers.llvm.schedule.llvm_schedule;
+impl use providers.gcc.tuning.gcc_tuning;

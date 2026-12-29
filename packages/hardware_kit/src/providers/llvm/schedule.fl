@@ -1,4 +1,4 @@
-use cpu.Cpu;
+use model.cpu.Cpu;
 use std.prelude.*;
 
 pub const LLVM_VERSION: str = "21.1.8";

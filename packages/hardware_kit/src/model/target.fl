@@ -1,9 +1,9 @@
-use arm.ArmForm;
-use cpu.Cpu;
-use isa.{Architecture, Feature, Isa}
-use llvm.Cost;
+use arch.aarch64.forms.ArmForm;
+use arch.x86_64.forms.X86Form;
+use model.cpu.Cpu;
+use model.isa.{Architecture, Feature, Isa}
+use providers.llvm.schedule.Cost;
 use std.prelude.*;
-use x86.X86Form;
 
 pub enum Form {
     x86(X86Form),
