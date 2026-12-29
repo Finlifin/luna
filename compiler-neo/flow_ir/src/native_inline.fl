@@ -126,18 +126,24 @@ fn rewrite_val_uses(
         continue while hot.flags.is_dead or not hot.flags.is_packet;
         let pkt? = graph.decode_packet(nid) else { continue; }
 
+        var has_hit = false;
+        for vi in 0usize..pkt.val_in.len_usize() {
+            if graph.packet_val_in(pkt, vi).unwrap() == old_val {
+                has_hit = true;
+                break;
+            }
+        }
+        continue while not has_hit;
+
         scratch.ref.clear_packet();
-        var changed = false;
         for vi in 0usize..pkt.val_in.len_usize() {
             let fv = graph.packet_val_in(pkt, vi).unwrap();
             if fv == old_val {
                 scratch.vin.push(new_val);
-                changed = true;
             } else {
                 scratch.vin.push(fv);
             }
         }
-        continue while not changed;
 
         for si in 0usize..pkt.state_in.len_usize() {
             scratch.sin.push(graph.packet_state_in(pkt, si).unwrap());
@@ -4046,6 +4052,222 @@ fn lower_pair_err_elim_for_splice(pool: *SemanticPool, callee: *FlowGraph) -> !L
     any_changed
 }
 
+-- Fast O(spliced_nodes) local legality gate used inside deferred-verification
+-- `SpliceBatch` transactions; full `verify_flow_graph` runs once at batch commit.
+fn verify_local_splice_legality(
+    caller: *FlowGraph,
+    target_region: FlowRegionId,
+    apply_nid: FlowNodeId,
+    prev_node_count: usize,
+) -> bool {
+    let apply_hot? = caller.hot_row(apply_nid) else { return false; }
+    return false while not apply_hot.flags.is_dead;
+    let trow? = caller.region_row(target_region) else { return false; }
+    return false while trow.state_in.len() != trow.state_out.len()
+        or trow.nodes.end_usize() > caller.extra_len();
+    let region_count = caller.region_count();
+    let total_nodes = caller.node_count();
+    for i in prev_node_count..total_nodes {
+        let nid? = FlowNodeId.from_index(i) else { return false; }
+        let hot? = caller.hot_row(nid) else { return false; }
+        continue while hot.flags.is_dead;
+        return false while hot.region.index() >= region_count;
+        let rrow? = caller.region_row(hot.region) else { return false; }
+        return false while ops.purity_rank(hot.flags.purity()) < ops.purity_rank(rrow.purity_bound);
+        if hot.flags.is_packet {
+            return false while caller.decode_packet(nid).is_none();
+        }
+    }
+    true
+}
+
+-- Deferred-verification batch transaction for multi-site caller inlining.
+-- Call sites inside a batch pass `.verify = false` to run O(spliced) local legality checks
+-- per site and one full `verify_flow_graph` at `finish_or_rollback`. If batch verification
+-- fails, the entire batch rolls back (including `pending` imports) so the caller can retry
+-- sites individually with `.verify = true`.
+pub struct SpliceBatch {
+    batch_tx: tx.FlowTx,
+    pub pending_base: usize,
+    pub spliced_count: u32,
+}
+
+impl Linear for SpliceBatch {}
+
+impl SpliceBatch {
+    pub fn begin(caller: *FlowGraph, pending: *Vec<SymId>) -> Self {
+        Self {
+            batch_tx: caller.begin_tx(),
+            pending_base: pending.len(),
+            spliced_count: 0u32,
+        }
+    }
+
+    pub fn record_splice(*self) {
+        self.spliced_count.* += 1u32;
+    }
+
+    pub fn finish_or_rollback(self, caller: *FlowGraph, pending: *Vec<SymId>) -> bool
+    where
+        outcomes
+            caller.mutate_outcomes(DefaultAllocator.default)
+                and modify(pending)
+                and kill(pending.storage_view()),
+    {
+        let SpliceBatch { batch_tx, pending_base, spliced_count } = self;
+        if spliced_count == 0u32 {
+            batch_tx.commit(caller);
+            return true;
+        }
+        let vres = verify_flow_graph(caller);
+        if vres is _! do {
+            batch_tx.commit(caller);
+            return true;
+        }
+        pending.truncate(pending_base);
+        batch_tx.rollback(caller);
+        false
+    }
+
+    pub fn rollback(self, caller: *FlowGraph, pending: *Vec<SymId>)
+    where
+        outcomes
+            caller.mutate_outcomes(DefaultAllocator.default)
+                and modify(pending)
+                and kill(pending.storage_view()),
+    {
+        let SpliceBatch { batch_tx, pending_base, spliced_count: _ } = self;
+        pending.truncate(pending_base);
+        batch_tx.rollback(caller);
+    }
+}
+
+pub fn callee_needs_return_normalization(
+    callee_graph: *FlowGraph,
+    .private_effect: bool = false,
+) -> bool
+where
+    outcomes read(callee_graph, callee_graph.all_views()) and system(),
+{
+    let fold_cap = if private_effect { 8192usize } else { 512usize };
+    (callee_graph.region_count() > 1usize or graph_has_pair_err_elim(callee_graph))
+        and callee_graph.node_count() <= fold_cap
+}
+
+-- Parallel-safe, read-only callee return-guard & pair-err normalization.
+-- Returns `null` when `callee_graph` is already single-region without pair `err_elim`
+-- (zero snapshot cost); otherwise normalizes a private `try_snapshot()` without ever
+-- mutating the shared frozen `callee_graph`.
+pub fn try_normalize_callee_snapshot(
+    pool: *SemanticPool,
+    callee_graph: *FlowGraph,
+    .lower_pair_err: bool = true,
+    .private_effect: bool = false,
+) -> &empty_view() !LoweringErr ?FlowGraph
+where
+    requires separated(pool, callee_graph),
+    outcomes
+        read(callee_graph, callee_graph.all_views())
+            and modify(pool)
+            and std.mem.alloc_effect(DefaultAllocator.default)
+            and system(),
+{
+    return null while not callee_needs_return_normalization(callee_graph, .private_effect = private_effect);
+    var copy = callee_graph.try_snapshot()! {
+        _ => return error LoweringErr.InvalidLowering,
+    }
+    if lower_pair_err {
+        let _ = lower_pair_err_elim_for_splice(pool, copy.ref)!;
+    }
+    let fold_iters = if private_effect { 64usize } else { 32usize }
+    for _ in 0usize..fold_iters {
+        let changed = fold_return_guard(pool, copy.ref)!;
+        break while not changed;
+    }
+    copy
+}
+
+-- Parallel-safe variant of `try_splice_callee_graph` that NEVER mutates `callee_graph`.
+-- Independent SCC callers can invoke this concurrently on the same shared frozen callee:
+-- single-region callees splice with zero copies; multi-region/pair-err callees normalize
+-- inside a caller-private snapshot.
+pub fn try_splice_callee_graph_ro(
+    pool: *SemanticPool,
+    caller: *FlowGraph,
+    apply_nid: FlowNodeId,
+    callee_graph: *FlowGraph,
+    callee_summary: *InlineSummary,
+    gate_cfg: InlineGateConfig,
+    call_in_loop: bool,
+    callee_imports: Slice<SymId>,
+    caller_imports: Slice<SymId>,
+    pending: *Vec<SymId>,
+    .allow_wrapper: bool = true,
+    .call_limit: usize = 1usize,
+    .private_effect: bool = false,
+    .verify: bool = true,
+) -> !LoweringErr bool
+where
+    requires inline_graphs_separated(pool, caller, callee_graph),
+    outcomes
+        caller.mutate_outcomes(DefaultAllocator.default)
+            and read(callee_graph, callee_graph.all_views(), callee_summary, caller_imports, callee_imports)
+            and modify(pending)
+            and kill(pending.storage_view())
+            and modify(pool)
+            and system(),
+{
+    return false while not is_hot_inline_profitable(callee_summary, gate_cfg, call_in_loop);
+    let apply_hot? = caller.hot_row(apply_nid) else { return false; }
+    return false while apply_hot.flags.is_dead or apply_hot.op != .apply_direct;
+    let apply_pkt? = caller.decode_packet(apply_nid) else { return false; }
+    let sret = caller.packet_aux(apply_pkt, 1usize).unwrap_or(0u32) == FLOW_RET_ABI_SRET;
+    if callee_needs_return_normalization(callee_graph, .private_effect = private_effect) {
+        let lower_pair = not sret and not forwards_call_error(caller, apply_nid);
+        var private_callee = callee_graph.try_snapshot()! {
+            _ => return error LoweringErr.InvalidLowering,
+        }
+        if lower_pair {
+            let _ = lower_pair_err_elim_for_splice(pool, private_callee.ref)!;
+        }
+        let fold_iters = if private_effect { 64usize } else { 32usize }
+        for _ in 0usize..fold_iters {
+            let changed = fold_return_guard(pool, private_callee.ref)!;
+            break while not changed;
+        }
+        return splice_single_exit_ro(
+            pool,
+            caller,
+            apply_nid,
+            private_callee.ref,
+            callee_summary,
+            call_in_loop,
+            callee_imports,
+            caller_imports,
+            pending,
+            .allow_wrapper = allow_wrapper,
+            .call_limit = call_limit,
+            .private_effect = private_effect,
+            .verify = verify,
+        );
+    }
+    splice_single_exit_ro(
+        pool,
+        caller,
+        apply_nid,
+        callee_graph,
+        callee_summary,
+        call_in_loop,
+        callee_imports,
+        caller_imports,
+        pending,
+        .allow_wrapper = allow_wrapper,
+        .call_limit = call_limit,
+        .private_effect = private_effect,
+        .verify = verify,
+    )
+}
+
 pub fn try_splice_callee_graph(
     pool: *SemanticPool,
     caller: *FlowGraph,
@@ -4060,6 +4282,7 @@ pub fn try_splice_callee_graph(
     .allow_wrapper: bool = true,
     .call_limit: usize = 1usize,
     .private_effect: bool = false,
+    .verify: bool = true,
 ) -> !LoweringErr bool
 where
     requires inline_graphs_separated(pool, caller, callee_graph),
@@ -4093,11 +4316,12 @@ where
                 .guarded = true,
                 .call_limit = call_limit,
                 .private_effect = private_effect,
+                .verify = verify,
             );
         tx.rollback(callee_graph);
         return attempt;
     }
-    splice_single_exit(
+    splice_single_exit_ro(
         pool,
         caller,
         apply_nid,
@@ -4110,6 +4334,7 @@ where
         .allow_wrapper = allow_wrapper,
         .call_limit = call_limit,
         .private_effect = private_effect,
+        .verify = verify,
     )
 }
 
@@ -4127,6 +4352,7 @@ fn splice_single_exit(
     .guarded: bool = false,
     .call_limit: usize = 1usize,
     .private_effect: bool = false,
+    .verify: bool = true,
 ) -> !LoweringErr bool
 where
     requires inline_graphs_separated(pool, caller, callee_graph),
@@ -4149,6 +4375,45 @@ where
             break while not changed;
         }
     }
+    splice_single_exit_ro(
+        pool,
+        caller,
+        apply_nid,
+        callee_graph,
+        callee_summary,
+        call_in_loop,
+        callee_imports,
+        caller_imports,
+        pending,
+        .allow_wrapper = allow_wrapper,
+        .call_limit = call_limit,
+        .private_effect = private_effect,
+        .verify = verify,
+    )
+}
+
+fn splice_single_exit_ro(
+    pool: *SemanticPool,
+    caller: *FlowGraph,
+    apply_nid: FlowNodeId,
+    callee_graph: *FlowGraph,
+    callee_summary: *InlineSummary,
+    call_in_loop: bool,
+    callee_imports: Slice<SymId>,
+    caller_imports: Slice<SymId>,
+    pending: *Vec<SymId>,
+    .allow_wrapper: bool = true,
+    .call_limit: usize = 1usize,
+    .private_effect: bool = false,
+    .verify: bool = true,
+) -> !LoweringErr bool
+where
+    requires inline_graphs_separated(pool, caller, callee_graph),
+{
+    let apply_hot? = caller.hot_row(apply_nid) else { return false; }
+    return false while apply_hot.flags.is_dead or apply_hot.op != .apply_direct;
+    let apply_pkt? = caller.decode_packet(apply_nid) else { return false; }
+    let sret = caller.packet_aux(apply_pkt, 1usize).unwrap_or(0u32) == FLOW_RET_ABI_SRET;
     if sret {
         let slot? = caller.packet_val_in(apply_pkt, 0usize) else { return false; }
         return false while not slot.is_node_out();
@@ -4227,6 +4492,7 @@ where
         imports.set(src, dst.as(u32));
     }
     pending.append(additions.ref);
+    let prev_nodes = caller.node_count();
     let tx = caller.begin_tx();
 
     let res =
@@ -4244,8 +4510,15 @@ where
     res match {
         spliced! => {
             if spliced {
-                let vres = verify_flow_graph(caller);
-                if vres is _! do {
+                let ok = if verify {
+                    verify_flow_graph(caller) match {
+                        _! => true,
+                        error _ => false,
+                    }
+                } else {
+                    verify_local_splice_legality(caller, target_region, apply_nid, prev_nodes)
+                }
+                if ok {
                     tx.commit(caller);
                     return true;
                 }
@@ -4284,6 +4557,7 @@ pub fn try_splice_single_call(
     callee: *InlineSummary,
     gate_cfg: InlineGateConfig,
     call_in_loop: bool,
+    .verify: bool = true,
 ) -> !LoweringErr bool
 where
     outcomes caller.mutate_outcomes(DefaultAllocator.default) and modify(pool, callee),
@@ -4304,6 +4578,7 @@ where
     }
 
     let target_region = apply_hot.region;
+    let prev_nodes = caller.node_count();
     let tx = caller.begin_tx();
 
     let res =
@@ -4319,8 +4594,15 @@ where
     res match {
         spliced! => {
             if spliced {
-                let vres = verify_flow_graph(caller);
-                if vres is _! do {
+                let ok = if verify {
+                    verify_flow_graph(caller) match {
+                        _! => true,
+                        error _ => false,
+                    }
+                } else {
+                    verify_local_splice_legality(caller, target_region, apply_nid, prev_nodes)
+                }
+                if ok {
                     tx.commit(caller);
                     return true;
                 }
@@ -4542,9 +4824,17 @@ where
         return null while sites > max_sites
             or summary.inst_cost.saturating_mul(sites.as(u32)) > max_total_cost;
     }
+    let initial_live = live;
+    let initial_frame = caller.call_facts.local_frame_est_bytes.*;
+    let scan_end = caller.graph.node_count();
     var changed = false;
     var pending = Vec<SymId>.new();
-    for i in 0usize..caller.graph.node_count() {
+
+    -- Batch all call sites under one deferred-verification transaction so multi-site
+    -- callers verify once at commit instead of O(K * N); on batch failure roll back
+    -- and retry per site with immediate `verify_flow_graph`.
+    var batch = SpliceBatch.begin(caller.graph, pending.ref);
+    for i in 0usize..scan_end {
         let nid = FlowNodeId.from_index(i).unwrap();
         let hot? = caller.graph.hot_row(nid) else { continue; }
         continue while hot.flags.is_dead or hot.op != .apply_direct;
@@ -4570,7 +4860,7 @@ where
         }
         let before = caller.graph.node_count();
         let spliced =
-            try_splice_callee_graph(
+            try_splice_callee_graph_ro(
                 pool,
                 caller.graph,
                 nid,
@@ -4589,11 +4879,74 @@ where
                     4usize
                 },
                 .private_effect = true,
-            )!;
+                .verify = false,
+            ) match {
+                ok! => ok,
+                error e => {
+                    batch.rollback(caller.graph, pending.ref);
+                    return error e;
+                },
+            }
         if spliced {
+            batch.ref.record_splice();
             changed = true;
             live += caller.graph.node_count() - before;
             caller.call_facts.local_frame_est_bytes.* = frame.saturating_add(delta);
+        }
+    }
+    if not batch.finish_or_rollback(caller.graph, pending.ref) {
+        changed = false;
+        live = initial_live;
+        caller.call_facts.local_frame_est_bytes.* = initial_frame;
+        for i in 0usize..scan_end {
+            let nid = FlowNodeId.from_index(i).unwrap();
+            let hot? = caller.graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead or hot.op != .apply_direct;
+            let pkt? = caller.graph.decode_packet(nid) else { continue; }
+            let idx? = caller.graph.packet_aux(pkt, 0usize) else { continue; }
+            continue while caller.import_syms.get(idx.as(usize)) != callee.sym.*;
+            let in_loop = loop_callee or region_is_inside_loop(caller.graph, hot.region);
+            let frame = caller.call_facts.local_frame_est_bytes.*;
+            let budget = if sites == 1usize {
+                8192u32
+            } else {
+                site_budget(live, in_loop).max(summary.inst_cost)
+            }
+            let cfg = InlineGateConfig {
+                caller_features: features,
+                caller_budget: FrameBudget { current_est_bytes: frame, certified_max_bytes: ceiling },
+                caller_is_cold: false,
+                current_depth: 1u32,
+                cost_budget: budget,
+            }
+            let before = caller.graph.node_count();
+            let spliced =
+                try_splice_callee_graph_ro(
+                    pool,
+                    caller.graph,
+                    nid,
+                    callee.graph,
+                    summary.ref,
+                    cfg,
+                    in_loop,
+                    callee.import_syms.as_slice(),
+                    caller.import_syms.as_slice(),
+                    pending.ref,
+                    .call_limit = if sites == 1usize {
+                        128usize
+                    } else if in_loop {
+                        16usize
+                    } else {
+                        4usize
+                    },
+                    .private_effect = true,
+                    .verify = true,
+                )!;
+            if spliced {
+                changed = true;
+                live += caller.graph.node_count() - before;
+                caller.call_facts.local_frame_est_bytes.* = frame.saturating_add(delta);
+            }
         }
     }
     caller.import_syms.append(pending.ref);
@@ -4609,7 +4962,7 @@ where
             _ => return error LoweringErr.InvalidLowering,
         }
         if live <= 4096usize {
-            let _ = run_flow_sccp_and_copy_prop(caller.graph, SccpConfig.DEFAULT)! {
+            let _ = run_flow_sccp_and_copy_prop(caller.graph, SccpConfig.for_pointer_bytes(ptr_bytes))! {
                 _ => return error LoweringErr.InvalidLowering,
             }
         }
@@ -4658,16 +5011,18 @@ pub fn try_specialized_call(
     imports: Slice<SymId>,
     caller_imports: Slice<SymId>,
     pending: *Vec<SymId>,
+    .verify: bool = true,
+    .pointer_bytes: u32 = 8u32,
 ) -> !LoweringErr bool
 where
     requires inline_graphs_separated(pool, caller, source),
     outcomes
         caller.mutate_outcomes(DefaultAllocator.default)
-            and source.mutate_outcomes(DefaultAllocator.default)
+            and read(source, source.all_views(), summary, caller_imports, imports)
             and modify(pending)
             and kill(pending.storage_view())
-            and modify(pool, summary)
-            and read(caller_imports, imports),
+            and modify(pool)
+            and system(),
 {
     return false while source.region_count() <= 1usize
         or summary.is_recursive.*
@@ -4742,7 +5097,7 @@ where
     body.try_update_region_row(root, entry)! {
         _ => return error LoweringErr.InvalidLowering,
     }
-    let changes = run_flow_sccp_and_copy_prop(body.ref, SccpConfig.DEFAULT)! {
+    let changes = run_flow_sccp_and_copy_prop(body.ref, SccpConfig.for_pointer_bytes(pointer_bytes))! {
         _ => return false,
     }
     return false while changes.gammas_folded == 0u32
@@ -4761,7 +5116,7 @@ where
             0u32,
         );
     return false while reduced.inst_cost >= summary.inst_cost.*;
-    try_splice_callee_graph(
+    try_splice_callee_graph_ro(
         pool,
         caller,
         site,
@@ -4772,6 +5127,7 @@ where
         imports,
         caller_imports,
         pending,
+        .verify = verify,
     )
 }
 
@@ -4817,4 +5173,447 @@ test cumulative_inline_budget_reserves_loop_capacity {
     std.panic.assert_eq(site_budget(busy, false), 0u32);
     std.panic.assert_eq(site_budget(busy, true), 8u32);
     std.panic.assert_eq(site_budget(CALLER_GROWTH_LIMIT + 1usize, true), 0u32);
+}
+
+test splice_batch_and_readonly_callee_normalization_preserve_shared_callee {
+    var pool = SemanticPool.new();
+    let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let ty_bool = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let sym_callee = SymId.new(401u32).unwrap();
+    let sym_caller = SymId.new(402u32).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+
+    -- Build a multi-region callee with a return guard so normalization is genuinely exercised:
+    --   fn callee(x: i64) -> i64 { if x == 0 { return 10; } return x + 1; }
+    var callee = FlowGraph.new(tests.test_phys_key(5081u32), sym_callee);
+    let c_io = [StateChainId.root_io];
+    let c_io_w = callee.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+    let c_root =
+        callee
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p1,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: c_io_w,
+                    state_out: c_io_w,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    callee.root_region = c_root;
+    let c_arg = callee.alloc_typed_arg(ty_i64);
+    let c_zero =
+        callee
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: c_root,
+                    result_ty: ty_i64,
+                    data: 0u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c_cmp =
+        callee
+            .append_node(
+                FlowNodeHotRow {
+                    op: .scalar_cmp,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: c_root,
+                    result_ty: ty_bool,
+                    data: callee.encode_packet(
+                        [c_arg, FlowValId.out_at(c_zero.raw_u32()).unwrap()].as_slice(),
+                        Slice<StateChainId>.empty(),
+                        [ty_bool].as_slice(),
+                        Slice<StateChainId>.empty(),
+                        [FlowCmpKind.eq.code()].as_slice(),
+                    ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let then_r =
+        callee
+            .append_region(
+                FlowRegionRow {
+                    kind: .gamma,
+                    purity_bound: .p1,
+                    owner_node: null,
+                    parent: c_root,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: c_io_w,
+                    state_out: c_io_w,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let else_r =
+        callee
+            .append_region(
+                FlowRegionRow {
+                    kind: .gamma,
+                    purity_bound: .p1,
+                    owner_node: null,
+                    parent: c_root,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: c_io_w,
+                    state_out: c_io_w,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let c_ten =
+        callee
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: then_r,
+                    result_ty: ty_i64,
+                    data: 10u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c_early_ret =
+        callee
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: then_r,
+                    result_ty: ty_i64,
+                    data: callee.encode_packet(
+                        [FlowValId.out_at(c_ten.raw_u32()).unwrap()].as_slice(),
+                        Slice<StateChainId>.empty(),
+                        Slice<TypeId>.empty(),
+                        Slice<StateChainId>.empty(),
+                        EarlyExitKind.ret_val.control_header().as_slice(),
+                    ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c_br =
+        callee
+            .append_node(
+                FlowNodeHotRow {
+                    op: .gamma_branch,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: c_root,
+                    result_ty: TypeId.from_term(pool.ref, TermId.ty_unit).unwrap(),
+                    data: callee.encode_packet(
+                        [FlowValId.out_at(c_cmp.raw_u32()).unwrap()].as_slice(),
+                        c_io.as_slice(),
+                        Slice<TypeId>.empty(),
+                        c_io.as_slice(),
+                        [then_r.raw_u32(), else_r.raw_u32()].as_slice(),
+                    ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c_one =
+        callee
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: c_root,
+                    result_ty: ty_i64,
+                    data: 1u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c_add =
+        callee
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: c_root,
+                    result_ty: ty_i64,
+                    data: callee.encode_packet(
+                        [c_arg, FlowValId.out_at(c_one.raw_u32()).unwrap()].as_slice(),
+                        Slice<StateChainId>.empty(),
+                        [ty_i64].as_slice(),
+                        Slice<StateChainId>.empty(),
+                        [ops.FlowIntBinOp.int_add.code(), ops.OverflowMode.wrapping.code()].as_slice(),
+                    ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c_ret =
+        callee
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: c_root,
+                    result_ty: ty_i64,
+                    data: callee.encode_packet(
+                        [FlowValId.out_at(c_add.raw_u32()).unwrap()].as_slice(),
+                        Slice<StateChainId>.empty(),
+                        Slice<TypeId>.empty(),
+                        Slice<StateChainId>.empty(),
+                        EarlyExitKind.ret_val.control_header().as_slice(),
+                    ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var then_row = callee.region_row(then_r).unwrap();
+    then_row.owner_node = c_br;
+    then_row.nodes = callee.push_extra_words([c_ten.raw_u32(), c_early_ret.raw_u32()].as_slice());
+    callee.try_update_region_row(then_r, then_row)! {
+        _ => std.panic.panic("update region row failed"),
+    };
+    var else_row = callee.region_row(else_r).unwrap();
+    else_row.owner_node = c_br;
+    callee.try_update_region_row(else_r, else_row)! {
+        _ => std.panic.panic("update region row failed"),
+    };
+    var c_root_row = callee.region_row(c_root).unwrap();
+    c_root_row.args = callee.push_extra_words([c_arg.raw_u32()].as_slice());
+    c_root_row.nodes =
+        callee
+            .push_extra_words(
+                [c_zero.raw_u32(), c_cmp.raw_u32(), c_br.raw_u32(), c_one.raw_u32(), c_add.raw_u32(), c_ret.raw_u32()]
+                    .as_slice(),
+            );
+    c_root_row.results =
+        callee.push_extra_words([FlowValId.out_at(c_add.raw_u32()).unwrap().raw_u32()].as_slice());
+    callee.try_update_region_row(c_root, c_root_row)! {
+        _ => std.panic.panic("update region row failed"),
+    };
+    verify_flow_graph(callee.ref).unwrap();
+
+    std.panic.assert(callee_needs_return_normalization(callee.ref));
+    let callee_epoch_before = callee.epoch;
+    let callee_nodes_before = callee.node_count();
+    let callee_extra_before = callee.extra_len();
+
+    -- Build a caller with TWO call sites to `callee`:
+    --   fn caller(a: i64, b: i64) -> i64 { callee(a) + callee(b) }
+    var caller = FlowGraph.new(tests.test_phys_key(5082u32), sym_caller);
+    let io_w = caller.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+    let m_root =
+        caller
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p0,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: io_w,
+                    state_out: io_w,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    caller.root_region = m_root;
+    let arg_a = caller.alloc_typed_arg(ty_i64);
+    let arg_b = caller.alloc_typed_arg(ty_i64);
+    let io = [StateChainId.root_io];
+    let call1 =
+        caller
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_direct,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: m_root,
+                    result_ty: ty_i64,
+                    data: caller.encode_packet(
+                        [arg_a].as_slice(),
+                        io.as_slice(),
+                        [ty_i64].as_slice(),
+                        io.as_slice(),
+                        [0u32, FLOW_RET_ABI_SCALAR].as_slice(),
+                    ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let call2 =
+        caller
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_direct,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: m_root,
+                    result_ty: ty_i64,
+                    data: caller.encode_packet(
+                        [arg_b].as_slice(),
+                        io.as_slice(),
+                        [ty_i64].as_slice(),
+                        io.as_slice(),
+                        [0u32, FLOW_RET_ABI_SCALAR].as_slice(),
+                    ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let sum_node =
+        caller
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: m_root,
+                    result_ty: ty_i64,
+                    data: caller.encode_packet(
+                        [FlowValId.out_at(call1.raw_u32()).unwrap(), FlowValId.out_at(call2.raw_u32()).unwrap()]
+                            .as_slice(),
+                        Slice<StateChainId>.empty(),
+                        [ty_i64].as_slice(),
+                        Slice<StateChainId>.empty(),
+                        [ops.FlowIntBinOp.int_add.code(), ops.OverflowMode.wrapping.code()].as_slice(),
+                    ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let m_ret =
+        caller
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: m_root,
+                    result_ty: ty_i64,
+                    data: caller.encode_packet(
+                        [FlowValId.out_at(sum_node.raw_u32()).unwrap()].as_slice(),
+                        Slice<StateChainId>.empty(),
+                        Slice<TypeId>.empty(),
+                        Slice<StateChainId>.empty(),
+                        EarlyExitKind.ret_val.control_header().as_slice(),
+                    ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var m_row = caller.region_row(m_root).unwrap();
+    m_row.args = caller.push_extra_words([arg_a.raw_u32(), arg_b.raw_u32()].as_slice());
+    m_row.nodes =
+        caller.push_extra_words([call1.raw_u32(), call2.raw_u32(), sum_node.raw_u32(), m_ret.raw_u32()].as_slice());
+    caller.try_update_region_row(m_root, m_row)! {
+        _ => std.panic.panic("update region row failed"),
+    };
+    verify_flow_graph(caller.ref).unwrap();
+
+    var summary =
+        build_inline_summary(
+            callee.ref,
+            .always,
+            FlowIsaMask.BASELINE,
+            0u32,
+            false,
+            MAX_INLINE_ALWAYS_SLICE_NODES,
+        );
+    let gate_cfg = InlineGateConfig {
+        caller_features: FlowIsaMask.BASELINE,
+        caller_budget: FrameBudget { current_est_bytes: 0u32, certified_max_bytes: null },
+        caller_is_cold: false,
+        current_depth: 0u32,
+        cost_budget: DEFAULT_INLINE_COST_BUDGET,
+    }
+    let caller_imps = [sym_callee];
+    var pending = Vec<SymId>.new();
+
+    -- 0. Standalone `try_normalize_callee_snapshot` produces a normalized private copy
+    --    without mutating the shared `callee` graph.
+    let norm_snap = try_normalize_callee_snapshot(pool.ref, callee.ref).unwrap().unwrap();
+    verify_flow_graph(norm_snap.ref).unwrap();
+    std.panic.assert_eq(callee.epoch, callee_epoch_before);
+    std.panic.assert_eq(callee.node_count(), callee_nodes_before);
+    std.panic.assert_eq(callee.extra_len(), callee_extra_before);
+
+    -- 1. Deferred-verify `SpliceBatch` + read-only `try_splice_callee_graph_ro` splices BOTH calls
+    --    and verifies once at batch commit, without touching `callee`'s epoch or buffers!
+    var batch = SpliceBatch.begin(caller.ref, pending.ref);
+    let ok1 =
+        try_splice_callee_graph_ro(
+            pool.ref,
+            caller.ref,
+            call1,
+            callee.ref,
+            summary.ref,
+            gate_cfg,
+            false,
+            Slice<SymId>.empty(),
+            caller_imps.as_slice(),
+            pending.ref,
+            .verify = false,
+        )
+            .unwrap();
+    std.panic.assert(ok1);
+    batch.ref.record_splice();
+
+    let ok2 =
+        try_splice_callee_graph_ro(
+            pool.ref,
+            caller.ref,
+            call2,
+            callee.ref,
+            summary.ref,
+            gate_cfg,
+            false,
+            Slice<SymId>.empty(),
+            caller_imps.as_slice(),
+            pending.ref,
+            .verify = false,
+        )
+            .unwrap();
+    std.panic.assert(ok2);
+    batch.ref.record_splice();
+    std.panic.assert_eq(batch.spliced_count, 2u32);
+    std.panic.assert(batch.finish_or_rollback(caller.ref, pending.ref));
+
+    -- Shared `callee` MUST be strictly untouched (zero mutation, zero epoch bump)!
+    std.panic.assert_eq(callee.epoch, callee_epoch_before);
+    std.panic.assert_eq(callee.node_count(), callee_nodes_before);
+    std.panic.assert_eq(callee.extra_len(), callee_extra_before);
+
+    -- Both original calls in `caller` are dead and the graph verifies cleanly.
+    std.panic.assert(caller.hot_row(call1).unwrap().flags.is_dead);
+    std.panic.assert(caller.hot_row(call2).unwrap().flags.is_dead);
+    verify_flow_graph(caller.ref).unwrap();
+
+    -- 2. Verify `SpliceBatch.finish_or_rollback` rolls back graph & `pending` when verification fails.
+    let nodes_saved = caller.node_count();
+    let bad_batch = SpliceBatch.begin(caller.ref, pending.ref);
+    pending.push(sym_caller);
+    -- Append an orphan node not in any region.nodes so `verify_flow_graph` fails.
+    let _orphan =
+        caller
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: m_root,
+                    result_ty: ty_i64,
+                    data: 99u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var bad_batch_mut = bad_batch;
+    bad_batch_mut.ref.record_splice();
+    std.panic.assert(not bad_batch_mut.finish_or_rollback(caller.ref, pending.ref));
+    std.panic.assert_eq(caller.node_count(), nodes_saved);
+    std.panic.assert_eq(pending.len(), 0usize);
+    verify_flow_graph(caller.ref).unwrap();
 }
