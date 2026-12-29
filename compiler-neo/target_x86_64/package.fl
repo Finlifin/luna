@@ -19,5 +19,6 @@ pub const PACKAGE = {
         luna_pipeline: { path: "../pipeline" },
         luna_flow_ir: { path: "../flow_ir" },
         luna_mach_ir: { path: "../mach_ir" },
+        hardware_llvm_tables: { path: "../../packages/hardware_kit/generated" },
     },
 }

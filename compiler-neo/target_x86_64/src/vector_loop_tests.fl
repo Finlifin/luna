@@ -50,7 +50,7 @@ fn region(g: *FlowGraph, kind: RegionKind, parent: ?FlowRegionId, args: Slice<u3
         .append_region(
             FlowRegionRow {
                 kind: kind,
-                purity_bound: .p5,
+                purity_bound: .p1,
                 parent: parent,
                 owner_node: null,
                 args: fields,

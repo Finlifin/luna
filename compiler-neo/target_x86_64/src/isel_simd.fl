@@ -34,8 +34,13 @@ pure fn isel_simd_lane_bytes(lane_bits: u32) -> u32 {
 }
 
 pure fn isel_simd_effective_lanes(lanes_aux: u32, lane_b: u32) -> u32 {
-    let max_lanes = 32u32 / lane_b;
-    if lanes_aux == 0u32 or lanes_aux > max_lanes { max_lanes } else { lanes_aux }
+    let default_lanes = 32u32 / lane_b;
+    let max_lanes = 64u32 / lane_b;
+    when {
+        lanes_aux == 0u32 => default_lanes,
+        lanes_aux > max_lanes => max_lanes,
+        else => lanes_aux,
+    }
 }
 
 impl:simd IselState<A, alloc>
@@ -44,7 +49,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    -- Block-local CSE for pointer-backed vector loads (`vmovdqu_ym`/`vmovdqu_xm` from `[base + disp]`).
+    -- Block-local CSE for pointer-backed vector loads (`vmovdqu8_zm`/`vmovdqu_ym`/`vmovdqu_xm` from `[base + disp]`).
     -- Stops immediately at any memory write, call, side effect, or terminator to preserve aliasing soundness.
     fn lookup_cached_vec_load(
         *self,
@@ -55,16 +60,13 @@ where
     ) -> ?VReg {
         let len = insts.len();
         let scan_min = if len > 32usize { len - 32usize } else { 0usize }
-        let vcls = self.simd_vec_class();
-        let want_u = if width_bytes <= 16u32 or not self.features.avx2.* {
-            X86MachOp.vmovdqu_xm.code()
-        } else {
-            X86MachOp.vmovdqu_ym.code()
-        }
-        let want_a = if width_bytes <= 16u32 or not self.features.avx2.* {
-            X86MachOp.vmovdqa_xm.code()
-        } else {
-            X86MachOp.vmovdqa_ym.code()
+        let vcls = self.simd_vec_class_for(width_bytes);
+        let (want_u, want_a) = when {
+            width_bytes > 32u32 and self.has_avx512bw() =>
+                (X86MachOp.vmovdqu8_zm.code(), X86MachOp.vmovdqa64_zm.code()),
+            width_bytes <= 16u32 or not self.features.avx2.* =>
+                (X86MachOp.vmovdqu_xm.code(), X86MachOp.vmovdqa_xm.code()),
+            else => (X86MachOp.vmovdqu_ym.code(), X86MachOp.vmovdqa_ym.code()),
         }
         var i = len;
         while i > scan_min {
@@ -130,16 +132,36 @@ where
     }
 
     -- Reuse an in-block `vmovdqu` load for pointer-backed `Simd` values so repeated SIMD ops on the
-    -- same argument avoid redundant memory reloads; falls back to `try_get_val_as_vec256`.
+    -- same argument avoid redundant memory reloads; falls back to `try_get_val_as_vec256` / `try_get_val_as_vec512`.
+    fn try_get_cached_vec512(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        fv: FlowValId,
+    ) -> ![AllocErr, X86CodegenErr] VReg {
+        if self.lookup_existing_val_vreg(fv) is existing? do {
+            let ecls = self.func.vreg_class(existing);
+            if ecls == RegClass.vec512 {
+                return existing;
+            }
+            if self.lookup_cached_vec_load(insts, existing, 0i32, 64u32) is hit? do {
+                return hit;
+            }
+        }
+        self.try_get_val_as_vec512(insts, fv)
+    }
+
     fn try_get_cached_vec256(
         *self,
         insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
         fv: FlowValId,
         .width_bytes: u32 = 32u32,
     ) -> ![AllocErr, X86CodegenErr] VReg {
+        if width_bytes > 32u32 and self.has_avx512bw() {
+            return self.try_get_cached_vec512(insts, fv);
+        }
         if self.lookup_existing_val_vreg(fv) is existing? do {
             let ecls = self.func.vreg_class(existing);
-            if ecls == RegClass.vec256 or ecls == RegClass.vec128 {
+            if ecls == RegClass.vec512 or ecls == RegClass.vec256 or ecls == RegClass.vec128 {
                 return existing;
             }
             if self.lookup_cached_vec_load(insts, existing, 0i32, width_bytes) is hit? do {
@@ -1707,6 +1729,1490 @@ where
         }
     }
 
+    -- =========================================================================
+    -- 512-Bit AVX-512F/BW Lowering (`RegClass.vec512` + `RegClass.kmask`)
+    -- =========================================================================
+    fn try_zmm_temp(*self) -> !X86CodegenErr VReg {
+        self.func.try_new_vreg(RegClass.vec512)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+    }
+
+    fn try_kmask_temp(*self) -> !X86CodegenErr VReg {
+        self.func.try_new_vreg(RegClass.kmask)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+    }
+
+    fn try_emit_vec_zzz(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        op: X86MachOp,
+        dst: VReg,
+        s1: VReg,
+        s2: VReg,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let id = self
+            .func
+            .try_push_inst(
+                op.code(),
+                [
+                    MachOperand.def_reg(dst, RegClass.vec512),
+                    MachOperand.use_reg(s1, RegClass.vec512),
+                    MachOperand.use_reg(s2, RegClass.vec512),
+                ].as_slice(),
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+    }
+
+    fn try_emit_vec_zzi(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        op: X86MachOp,
+        dst: VReg,
+        src: VReg,
+        imm: i32,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let id = self
+            .func
+            .try_push_inst(
+                op.code(),
+                [
+                    MachOperand.def_reg(dst, RegClass.vec512),
+                    MachOperand.use_reg(src, RegClass.vec512),
+                    MachOperand.imm_i32(imm),
+                ].as_slice(),
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+    }
+
+    fn try_emit_cmp_kzz(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        op: X86MachOp,
+        k_dst: VReg,
+        s1: VReg,
+        s2: VReg,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let id = self
+            .func
+            .try_push_inst(
+                op.code(),
+                [
+                    MachOperand.def_reg(k_dst, RegClass.kmask),
+                    MachOperand.use_reg(s1, RegClass.vec512),
+                    MachOperand.use_reg(s2, RegClass.vec512),
+                ].as_slice(),
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+    }
+
+    fn try_emit_cmp_kzzi(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        op: X86MachOp,
+        k_dst: VReg,
+        s1: VReg,
+        s2: VReg,
+        imm: i32,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let id = self
+            .func
+            .try_push_inst(
+                op.code(),
+                [
+                    MachOperand.def_reg(k_dst, RegClass.kmask),
+                    MachOperand.use_reg(s1, RegClass.vec512),
+                    MachOperand.use_reg(s2, RegClass.vec512),
+                    MachOperand.imm_i32(imm),
+                ].as_slice(),
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+    }
+
+    fn try_emit_kmovq_rk(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        dst: VReg,
+        k_src: VReg,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let id = self
+            .func
+            .try_push_inst(
+                X86MachOp.kmovq_rk.code(),
+                [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(k_src, RegClass.kmask)]
+                    .as_slice(),
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+    }
+
+    fn try_emit_kmovq_kr(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        k_dst: VReg,
+        src: VReg,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let id = self
+            .func
+            .try_push_inst(
+                X86MachOp.kmovq_kr.code(),
+                [MachOperand.def_reg(k_dst, RegClass.kmask), MachOperand.use_reg(src, RegClass.gpr64)]
+                    .as_slice(),
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+    }
+
+    fn try_emit_zmm_mask_expand(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        dst: VReg,
+        k_src: VReg,
+        lane_bits: u32,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        -- Expand opmask `k_src` into all-ones/zero lanes in `dst` using only AVX-512F + AVX-512BW
+        -- (no AVX-512DQ `vpmovm2d/q` required!).
+        when {
+            lane_bits <= 8u32 => {
+                let id = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.vpmovm2b_zk.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.vec512),
+                            MachOperand.use_reg(k_src, RegClass.kmask),
+                        ].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+            },
+            lane_bits <= 16u32 => {
+                let id = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.vpmovm2w_zk.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.vec512),
+                            MachOperand.use_reg(k_src, RegClass.kmask),
+                        ].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+            },
+            else => {
+                let z = self.try_zmm_temp()!;
+                let ones = self.try_zmm_temp()!;
+                var rf = MachInstFlags.empty();
+                rf.is_remat = true;
+                let zid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.vpxor_zero_z.code(),
+                        [MachOperand.def_reg(z, RegClass.vec512)].as_slice(),
+                        .flags = rf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let oid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.vpternlogd_ones_z.code(),
+                        [MachOperand.def_reg(ones, RegClass.vec512)].as_slice(),
+                        .flags = rf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(zid)!;
+                insts.try_push(oid)!;
+                let bop = if lane_bits >= 64u32 { X86MachOp.vpblendmq_zzzk } else { X86MachOp.vpblendmd_zzzk }
+                let bid = self
+                    .func
+                    .try_push_inst(
+                        bop.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.vec512),
+                            MachOperand.use_reg(z, RegClass.vec512),
+                            MachOperand.use_reg(ones, RegClass.vec512),
+                            MachOperand.use_reg(k_src, RegClass.kmask),
+                        ].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(bid)!;
+            },
+        }
+    }
+
+    fn try_emit_zmm_broadcast_byte(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        imm_val: u64,
+    ) -> ![AllocErr, X86CodegenErr] VReg {
+        let g = self.try_emit_load_imm64(insts, imm_val)!;
+        let z = self.try_zmm_temp()!;
+        let id = self
+            .func
+            .try_push_inst(
+                X86MachOp.vpbroadcastb_zr.code(),
+                [MachOperand.def_reg(z, RegClass.vec512), MachOperand.use_reg(g, RegClass.gpr64)].as_slice(),
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+        z
+    }
+
+    fn try_lower_simd_op_avx512(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        pkt: FlowPacket,
+        sub: u32,
+        lane_bits: u32,
+        lanes_aux: u32,
+        packet_lane: u32,
+        eff_lanes: u32,
+        imm_u32: u32,
+        v0: FlowValId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        when {
+            sub == 0u32 => {
+                -- `0=splat`: zero (`vpxor_zero_z`), all-ones (`vpternlogd_ones_z`), or `vpbroadcast{b,w,d,q}_zr`.
+                let dst = self.try_get_node_vreg(out_slot, RegClass.vec512)!;
+                if self.node_const_u64_of(v0) is cv? do {
+                    let lane_mask = when {
+                        lane_bits >= 64u32 => 0xFFFF_FFFF_FFFF_FFFFu64,
+                        lane_bits >= 32u32 => 0xFFFF_FFFFu64,
+                        lane_bits >= 16u32 => 0xFFFFu64,
+                        else => 0xFFu64,
+                    }
+                    let masked = builtin.math.bit_and(cv, lane_mask);
+                    if masked == 0u64 {
+                        var zf = MachInstFlags.empty();
+                        zf.is_remat = true;
+                        let zid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.vpxor_zero_z.code(),
+                                [MachOperand.def_reg(dst, RegClass.vec512)].as_slice(),
+                                .flags = zf,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(zid)!;
+                        return;
+                    }
+                    if masked == lane_mask {
+                        var of = MachInstFlags.empty();
+                        of.is_remat = true;
+                        let oid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.vpternlogd_ones_z.code(),
+                                [MachOperand.def_reg(dst, RegClass.vec512)].as_slice(),
+                                .flags = of,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(oid)!;
+                        return;
+                    }
+                }
+                let s_r = self.try_get_val_vreg(v0, RegClass.gpr64)!;
+                let bc_op = when {
+                    lane_bits >= 64u32 => X86MachOp.vpbroadcastq_zr,
+                    lane_bits >= 32u32 => X86MachOp.vpbroadcastd_zr,
+                    lane_bits >= 16u32 => X86MachOp.vpbroadcastw_zr,
+                    else => X86MachOp.vpbroadcastb_zr,
+                }
+                let id = self
+                    .func
+                    .try_push_inst(
+                        bc_op.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.vec512),
+                            MachOperand.use_reg(s_r, RegClass.gpr64),
+                        ].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+            },
+            sub == 13u32 => {
+                -- `13=msb_mask`: direct `vpmovb2m k, zmm` + `kmovq r64, k`.
+                let s_z = self.try_get_cached_vec512(insts, v0)!;
+                let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+                let k = self.try_kmask_temp()!;
+                let id0 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.vpmovb2m_kz.code(),
+                        [
+                            MachOperand.def_reg(k, RegClass.kmask),
+                            MachOperand.use_reg(s_z, RegClass.vec512),
+                        ].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id0)!;
+                self.try_emit_kmovq_rk(insts, dst, k)!;
+            },
+            sub == 16u32 => {
+                -- `16=extract_lane`: byte 0..63 from ZMM -> GPR64.
+                let lane = builtin.math.bit_and(imm_u32, 63u32);
+                let s_z = self.try_get_cached_vec512(insts, v0)!;
+                let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+                let id = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.vextract_byte_rzi.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(s_z, RegClass.vec512),
+                            MachOperand.imm_i32(lane.as(i32)),
+                        ].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+                self.node_is_sext32.set(out_slot, true);
+                self.node_is_zext32.set(out_slot, true);
+            },
+            sub == 17u32 => {
+                -- `17=bit_not`: single-instruction `vpternlogd dst, src, src, 0x55`.
+                let s_z = self.try_get_cached_vec512(insts, v0)!;
+                let dst = self.try_get_node_vreg(out_slot, RegClass.vec512)!;
+                let id = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.vpternlogd_not_zz.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.vec512),
+                            MachOperand.use_reg(s_z, RegClass.vec512),
+                        ].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+            },
+            sub == 14u32 => {
+                -- `14=srl_nibble`: `(v >> 4) & 0x0F` per byte on full 512-bit ZMM.
+                let s_z = self.try_get_cached_vec512(insts, v0)!;
+                let dst = self.try_get_node_vreg(out_slot, RegClass.vec512)!;
+                let shifted = self.try_zmm_temp()!;
+                self.try_emit_vec_zzi(insts, X86MachOp.vpsrld_zzi, shifted, s_z, 4i32)!;
+                let m0f = self.try_emit_zmm_broadcast_byte(insts, 0x0Fu64)!;
+                self.try_emit_vec_zzz(insts, X86MachOp.vpandq_zzz, dst, shifted, m0f)!;
+            },
+            sub == 15u32 or sub == 30u32 => {
+                -- `15=select` (ZMM MSB mask -> `vpmovb2m` + `vpblendmb`) or `30=select_bitmask` (`kmovq` + `vpblendm*`).
+                let tv? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let fv? = graph.packet_val_in(pkt, 2usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let t_z = self.try_get_cached_vec512(insts, tv)!;
+                let f_z = self.try_get_cached_vec512(insts, fv)!;
+                let dst = self.try_get_node_vreg(out_slot, RegClass.vec512)!;
+                let k = self.try_kmask_temp()!;
+                if sub == 30u32 {
+                    let mask_r = self.try_get_val_vreg(v0, RegClass.gpr64)!;
+                    self.try_emit_kmovq_kr(insts, k, mask_r)!;
+                } else {
+                    let m_z = self.try_get_cached_vec512(insts, v0)!;
+                    let mid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.vpmovb2m_kz.code(),
+                            [
+                                MachOperand.def_reg(k, RegClass.kmask),
+                                MachOperand.use_reg(m_z, RegClass.vec512),
+                            ].as_slice(),
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(mid)!;
+                }
+                let bop = if sub == 15u32 {
+                    X86MachOp.vpblendmb_zzzk
+                } else {
+                    when {
+                        lane_bits >= 64u32 => X86MachOp.vpblendmq_zzzk,
+                        lane_bits >= 32u32 => X86MachOp.vpblendmd_zzzk,
+                        lane_bits >= 16u32 => X86MachOp.vpblendmw_zzzk,
+                        else => X86MachOp.vpblendmb_zzzk,
+                    }
+                }
+                let bid = self
+                    .func
+                    .try_push_inst(
+                        bop.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.vec512),
+                            MachOperand.use_reg(f_z, RegClass.vec512),
+                            MachOperand.use_reg(t_z, RegClass.vec512),
+                            MachOperand.use_reg(k, RegClass.kmask),
+                        ].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(bid)!;
+            },
+            sub >= 18u32 and sub <= 27u32 => {
+                -- `18..=27`: `*_mask` comparisons fused directly to `vpcmpeqb/vpcmpgtb/vpcmpub/vpcmpb` + `kmovq r64, k`!
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let a_z = self.try_get_cached_vec512(insts, v0)!;
+                let b_z = self.try_get_cached_vec512(insts, v1)!;
+                let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+                let k = self.try_kmask_temp()!;
+                if lane_bits <= 8u32 {
+                    sub match {
+                        18u32 => self.try_emit_cmp_kzz(insts, X86MachOp.vpcmpeqb_kzz, k, a_z, b_z)!,
+                        19u32 => self.try_emit_cmp_kzzi(insts, X86MachOp.vpcmpub_kzzi, k, a_z, b_z, 4i32)!,
+                        20u32 => self.try_emit_cmp_kzzi(insts, X86MachOp.vpcmpub_kzzi, k, a_z, b_z, 1i32)!,
+                        21u32 => self.try_emit_cmp_kzzi(insts, X86MachOp.vpcmpub_kzzi, k, a_z, b_z, 2i32)!,
+                        22u32 => self.try_emit_cmp_kzzi(insts, X86MachOp.vpcmpub_kzzi, k, a_z, b_z, 6i32)!,
+                        23u32 => self.try_emit_cmp_kzzi(insts, X86MachOp.vpcmpub_kzzi, k, a_z, b_z, 5i32)!,
+                        24u32 => self.try_emit_cmp_kzz(insts, X86MachOp.vpcmpgtb_kzz, k, b_z, a_z)!,
+                        25u32 => self.try_emit_cmp_kzzi(insts, X86MachOp.vpcmpb_kzzi, k, a_z, b_z, 2i32)!,
+                        26u32 => self.try_emit_cmp_kzz(insts, X86MachOp.vpcmpgtb_kzz, k, a_z, b_z)!,
+                        _ => self.try_emit_cmp_kzzi(insts, X86MachOp.vpcmpb_kzzi, k, a_z, b_z, 5i32)!,
+                    }
+                    self.try_emit_kmovq_rk(insts, dst, k)!;
+                } else {
+                    -- Multi-byte 512-bit lanes (`u16x32`/`u32x16`/`u64x8`): eq/ne/gt/lt/le/ge via opmask.
+                    let eq_op = when {
+                        lane_bits >= 64u32 => X86MachOp.vpcmpeqq_kzz,
+                        lane_bits >= 32u32 => X86MachOp.vpcmpeqd_kzz,
+                        else => X86MachOp.vpcmpeqw_kzz,
+                    }
+                    let gt_op = when {
+                        lane_bits >= 64u32 => X86MachOp.vpcmpgtq_kzz,
+                        lane_bits >= 32u32 => X86MachOp.vpcmpgtd_kzz,
+                        else => X86MachOp.vpcmpgtw_kzz,
+                    }
+                    let invert = sub matches 19u32 or 20u32 or 22u32 or 25u32 or 27u32;
+                    sub match {
+                        18u32 or 19u32 => self.try_emit_cmp_kzz(insts, eq_op, k, a_z, b_z)!,
+                        24u32 or 27u32 => self.try_emit_cmp_kzz(insts, gt_op, k, b_z, a_z)!,
+                        25u32 or 26u32 => self.try_emit_cmp_kzz(insts, gt_op, k, a_z, b_z)!,
+                        _ => {
+                            let (lhs_c, rhs_c) = if lane_bits >= 64u32 {
+                                let sb_g = self.try_emit_load_imm64(insts, 0x8000_0000_0000_0000u64)!;
+                                let sb_z = self.try_zmm_temp()!;
+                                let bid = self
+                                    .func
+                                    .try_push_inst(
+                                        X86MachOp.vpbroadcastq_zr.code(),
+                                        [
+                                            MachOperand.def_reg(sb_z, RegClass.vec512),
+                                            MachOperand.use_reg(sb_g, RegClass.gpr64),
+                                        ].as_slice(),
+                                    )! {
+                                    _ => return error X86CodegenErr.MachIrFailure,
+                                }
+                                insts.try_push(bid)!;
+                                let ax = self.try_zmm_temp()!;
+                                let bx = self.try_zmm_temp()!;
+                                self.try_emit_vec_zzz(insts, X86MachOp.vpxorq_zzz, ax, a_z, sb_z)!;
+                                self.try_emit_vec_zzz(insts, X86MachOp.vpxorq_zzz, bx, b_z, sb_z)!;
+                                if sub == 20u32 or sub == 23u32 { (ax, bx) } else { (bx, ax) }
+                            } else {
+                                let mn_op = if lane_bits >= 32u32 {
+                                    X86MachOp.vpminud_zzz
+                                } else {
+                                    X86MachOp.vpminuw_zzz
+                                }
+                                let mn = self.try_zmm_temp()!;
+                                self.try_emit_vec_zzz(insts, mn_op, mn, a_z, b_z)!;
+                                let cmp_rhs = if sub == 20u32 or sub == 23u32 { b_z } else { a_z };
+                                (mn, cmp_rhs)
+                            }
+                            if lane_bits >= 64u32 {
+                                -- Unsigned 64-bit: `20(lt)/23(ge)` via `gt(ax, bx)` (with flip); reuse `eq_op`/`gt_op`.
+                                if sub == 20u32 or sub == 23u32 {
+                                    self.try_emit_cmp_kzz(insts, gt_op, k, rhs_c, lhs_c)!;
+                                } else {
+                                    self.try_emit_cmp_kzz(insts, gt_op, k, lhs_c, rhs_c)!;
+                                }
+                            } else {
+                                self.try_emit_cmp_kzz(insts, eq_op, k, lhs_c, rhs_c)!;
+                            }
+                        },
+                    }
+                    let real_inv = if lane_bits >= 64u32 and (sub == 20u32 or sub == 21u32 or sub == 22u32 or sub == 23u32) {
+                        sub == 21u32 or sub == 23u32
+                    } else {
+                        invert
+                    }
+                    if real_inv {
+                        let raw_m = self.func.try_new_vreg(RegClass.gpr64)! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        self.try_emit_kmovq_rk(insts, raw_m, k)!;
+                        let mask_bits = ((1u64.wrapping_shl(eff_lanes)) - 1u64).as(i32);
+                        let x_in = self.try_copy_gpr(insts, raw_m)!;
+                        var xf = MachInstFlags.empty();
+                        xf.is_two_addr = true;
+                        xf.defs_flags = true;
+                        let xid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.xor_ri32_w32.code(),
+                                [
+                                    MachOperand.def_reg(dst, RegClass.gpr64),
+                                    MachOperand.tied_use(x_in, RegClass.gpr64, 0u8),
+                                    MachOperand.imm_i32(mask_bits),
+                                ].as_slice(),
+                                .flags = xf,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(xid)!;
+                    } else {
+                        self.try_emit_kmovq_rk(insts, dst, k)!;
+                    }
+                }
+            },
+            sub == 12u32 => {
+                -- `12=simd_swizzle_dyn`: full 64-byte cross-lane lookup for `u8x64` using 4x `vshufi64x2` + `vpshufb_zzz`!
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let dst = self.try_get_node_vreg(out_slot, RegClass.vec512)!;
+                if packet_lane == 1u32 {
+                    let tbl_z = self.try_get_cached_vec512(insts, v0)!;
+                    let idx_z = self.try_get_cached_vec512(insts, v1)!;
+                    let v16 = self.try_emit_zmm_broadcast_byte(insts, 16u64)!;
+                    let q_imms = [0x00i32, 0x55i32, 0xAAi32, 0xFFi32];
+                    var cur_idx = idx_z;
+                    var acc = idx_z;
+                    for qi in 0usize..4usize {
+                        let q_tbl = self.try_zmm_temp()!;
+                        let sid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.vshufi64x2_zzzi.code(),
+                                [
+                                    MachOperand.def_reg(q_tbl, RegClass.vec512),
+                                    MachOperand.use_reg(tbl_z, RegClass.vec512),
+                                    MachOperand.use_reg(tbl_z, RegClass.vec512),
+                                    MachOperand.imm_i32(q_imms[qi].*),
+                                ].as_slice(),
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(sid)!;
+                        let k_oob = self.try_kmask_temp()!;
+                        self.try_emit_cmp_kzzi(insts, X86MachOp.vpcmpub_kzzi, k_oob, cur_idx, v16, 5i32)!;
+                        let oob_z = self.try_zmm_temp()!;
+                        self.try_emit_zmm_mask_expand(insts, oob_z, k_oob, 8u32)!;
+                        let clamped = self.try_zmm_temp()!;
+                        self.try_emit_vec_zzz(insts, X86MachOp.vporq_zzz, clamped, cur_idx, oob_z)!;
+                        let part = self.try_zmm_temp()!;
+                        self.try_emit_vec_zzz(insts, X86MachOp.vpshufb_zzz, part, q_tbl, clamped)!;
+                        if qi == 0usize {
+                            acc = part;
+                        } else if qi == 3usize {
+                            self.try_emit_vec_zzz(insts, X86MachOp.vporq_zzz, dst, acc, part)!;
+                        } else {
+                            let next_acc = self.try_zmm_temp()!;
+                            self.try_emit_vec_zzz(insts, X86MachOp.vporq_zzz, next_acc, acc, part)!;
+                            acc = next_acc;
+                        }
+                        if qi < 3usize {
+                            let next_idx = self.try_zmm_temp()!;
+                            self.try_emit_vec_zzz(insts, X86MachOp.vpsubb_zzz, next_idx, cur_idx, v16)!;
+                            cur_idx = next_idx;
+                        }
+                    }
+                } else {
+                    let tbl_ptr = self.try_get_val_as_gpr64_or_vec_slot(insts, v0)!;
+                    let idx_ptr = self.try_get_val_as_gpr64_or_vec_slot(insts, v1)!;
+                    let slot_id = self
+                        .func
+                        .try_add_spill_slot(
+                            SpillSlotDesc {
+                                size_bytes: 64u32,
+                                align_bytes: 64u32,
+                                kind: SpillSlotKind.local_var,
+                            },
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    let out_ptr = self.func.try_new_vreg(RegClass.gpr64)! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    let lid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.lea_disp.code(),
+                            [
+                                MachOperand.def_reg(out_ptr, RegClass.gpr64),
+                                MachOperand.slot_ref(slot_id, RegClass.gpr64),
+                            ].as_slice(),
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(lid)!;
+                    let dst_c = self.try_copy_gpr(insts, out_ptr)!;
+                    let tbl_c = self.try_copy_gpr(insts, tbl_ptr)!;
+                    let idx_c = self.try_copy_gpr(insts, idx_ptr)!;
+                    var mf = MachInstFlags.empty();
+                    mf.has_mem_read = true;
+                    mf.has_mem_write = true;
+                    mf.defs_flags = true;
+                    let sid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.simd_swizzle_mem.code(),
+                            [
+                                MachOperand.fixed_use_reg(dst_c, RegClass.gpr64, PReg.gp(7u8).unwrap()),
+                                MachOperand.fixed_use_reg(tbl_c, RegClass.gpr64, PReg.gp(6u8).unwrap()),
+                                MachOperand.fixed_use_reg(idx_c, RegClass.gpr64, PReg.gp(2u8).unwrap()),
+                                MachOperand.imm_i32(packet_lane.as(i32)),
+                                MachOperand.imm_i32(eff_lanes.as(i32)),
+                                MachOperand.clobber(PReg.gp(0u8).unwrap(), RegClass.gpr64),
+                                MachOperand.clobber(PReg.gp(1u8).unwrap(), RegClass.gpr64),
+                                MachOperand.clobber(PReg.gp(8u8).unwrap(), RegClass.gpr64),
+                            ].as_slice(),
+                            .flags = mf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(sid)!;
+                    var rf = MachInstFlags.empty();
+                    rf.has_mem_read = true;
+                    let rld = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.vmovdqu8_zm.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.vec512),
+                                MachOperand.use_reg(out_ptr, RegClass.gpr64),
+                                MachOperand.imm_i32(0i32),
+                            ].as_slice(),
+                            .flags = rf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(rld)!;
+                }
+            },
+            sub == 28u32 or sub == 29u32 or (sub >= 42u32 and sub <= 45u32) => {
+                let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+                let slot_ptr = self.try_get_val_as_gpr64_or_vec_slot(insts, v0)!;
+                let mode = sub match {
+                    28u32 => 0i32,
+                    29u32 => 1i32,
+                    42u32 => 2i32,
+                    43u32 => 3i32,
+                    44u32 => 4i32,
+                    _ => 5i32,
+                }
+                let ptr_c = self.try_copy_gpr(insts, slot_ptr)!;
+                let res_tmp = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                var rf = MachInstFlags.empty();
+                rf.has_mem_read = true;
+                rf.defs_flags = true;
+                let rid2 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.simd_reduce_mem.code(),
+                        [
+                            MachOperand.fixed_def_reg(res_tmp, RegClass.gpr64, PReg.gp(0u8).unwrap()),
+                            MachOperand.fixed_use_reg(ptr_c, RegClass.gpr64, PReg.gp(6u8).unwrap()),
+                            MachOperand.imm_i32(mode),
+                            MachOperand.imm_i32(packet_lane.as(i32)),
+                            MachOperand.imm_i32(eff_lanes.as(i32)),
+                            MachOperand.clobber(PReg.gp(1u8).unwrap(), RegClass.gpr64),
+                            MachOperand.clobber(PReg.gp(2u8).unwrap(), RegClass.gpr64),
+                        ].as_slice(),
+                        .flags = rf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(rid2)!;
+                var cf = MachInstFlags.empty();
+                cf.is_copy = true;
+                let cid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_rr64.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(res_tmp, RegClass.gpr64),
+                        ].as_slice(),
+                        .flags = cf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(cid)!;
+            },
+            sub >= 1u32 and sub <= 3u32 => {
+                -- `1=cmpeq`, `2=cmpgt_s`, `3=cmplt_u` returning full 512-bit byte/lane mask vector.
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let a_z = self.try_get_cached_vec512(insts, v0)!;
+                let b_z = self.try_get_cached_vec512(insts, v1)!;
+                let dst = self.try_get_node_vreg(out_slot, RegClass.vec512)!;
+                let k = self.try_kmask_temp()!;
+                sub match {
+                    1u32 => {
+                        let cop = when {
+                            lane_bits >= 64u32 => X86MachOp.vpcmpeqq_kzz,
+                            lane_bits >= 32u32 => X86MachOp.vpcmpeqd_kzz,
+                            lane_bits >= 16u32 => X86MachOp.vpcmpeqw_kzz,
+                            else => X86MachOp.vpcmpeqb_kzz,
+                        }
+                        self.try_emit_cmp_kzz(insts, cop, k, a_z, b_z)!;
+                    },
+                    2u32 => {
+                        let cop = when {
+                            lane_bits >= 64u32 => X86MachOp.vpcmpgtq_kzz,
+                            lane_bits >= 32u32 => X86MachOp.vpcmpgtd_kzz,
+                            lane_bits >= 16u32 => X86MachOp.vpcmpgtw_kzz,
+                            else => X86MachOp.vpcmpgtb_kzz,
+                        }
+                        self.try_emit_cmp_kzz(insts, cop, k, a_z, b_z)!;
+                    },
+                    _ => {
+                        if lane_bits <= 8u32 {
+                            self.try_emit_cmp_kzzi(insts, X86MachOp.vpcmpub_kzzi, k, a_z, b_z, 1i32)!;
+                        } else if lane_bits >= 64u32 {
+                            let sb_g = self.try_emit_load_imm64(insts, 0x8000_0000_0000_0000u64)!;
+                            let sb_z = self.try_zmm_temp()!;
+                            let bid = self
+                                .func
+                                .try_push_inst(
+                                    X86MachOp.vpbroadcastq_zr.code(),
+                                    [
+                                        MachOperand.def_reg(sb_z, RegClass.vec512),
+                                        MachOperand.use_reg(sb_g, RegClass.gpr64),
+                                    ].as_slice(),
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            insts.try_push(bid)!;
+                            let ax = self.try_zmm_temp()!;
+                            let bx = self.try_zmm_temp()!;
+                            self.try_emit_vec_zzz(insts, X86MachOp.vpxorq_zzz, ax, a_z, sb_z)!;
+                            self.try_emit_vec_zzz(insts, X86MachOp.vpxorq_zzz, bx, b_z, sb_z)!;
+                            self.try_emit_cmp_kzz(insts, X86MachOp.vpcmpgtq_kzz, k, bx, ax)!;
+                        } else {
+                            let mn_op = if lane_bits >= 32u32 {
+                                X86MachOp.vpminud_zzz
+                            } else {
+                                X86MachOp.vpminuw_zzz
+                            }
+                            let eq_op = if lane_bits >= 32u32 {
+                                X86MachOp.vpcmpeqd_kzz
+                            } else {
+                                X86MachOp.vpcmpeqw_kzz
+                            }
+                            let mn = self.try_zmm_temp()!;
+                            let k_ge = self.try_kmask_temp()!;
+                            self.try_emit_vec_zzz(insts, mn_op, mn, a_z, b_z)!;
+                            self.try_emit_cmp_kzz(insts, eq_op, k_ge, mn, b_z)!;
+                            let nid2 = self
+                                .func
+                                .try_push_inst(
+                                    X86MachOp.knotq_kk.code(),
+                                    [
+                                        MachOperand.def_reg(k, RegClass.kmask),
+                                        MachOperand.use_reg(k_ge, RegClass.kmask),
+                                    ].as_slice(),
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            insts.try_push(nid2)!;
+                        }
+                    },
+                }
+                self.try_emit_zmm_mask_expand(insts, dst, k, lane_bits)!;
+            },
+            sub >= 4u32 and sub <= 11u32 or sub == 40u32 or sub == 41u32 => {
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let a_z = self.try_get_cached_vec512(insts, v0)!;
+                let b_z = self.try_get_cached_vec512(insts, v1)!;
+                let dst = self.try_get_node_vreg(out_slot, RegClass.vec512)!;
+                if lane_bits >= 64u32 and (sub == 10u32 or sub == 11u32 or sub == 40u32 or sub == 41u32) {
+                    let is_unsigned = sub == 10u32 or sub == 11u32;
+                    let is_min = sub == 10u32 or sub == 40u32;
+                    let k = self.try_kmask_temp()!;
+                    if is_unsigned {
+                        let sb_g = self.try_emit_load_imm64(insts, 0x8000_0000_0000_0000u64)!;
+                        let sb_z = self.try_zmm_temp()!;
+                        let bid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.vpbroadcastq_zr.code(),
+                                [
+                                    MachOperand.def_reg(sb_z, RegClass.vec512),
+                                    MachOperand.use_reg(sb_g, RegClass.gpr64),
+                                ].as_slice(),
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(bid)!;
+                        let ax = self.try_zmm_temp()!;
+                        let bx = self.try_zmm_temp()!;
+                        self.try_emit_vec_zzz(insts, X86MachOp.vpxorq_zzz, ax, a_z, sb_z)!;
+                        self.try_emit_vec_zzz(insts, X86MachOp.vpxorq_zzz, bx, b_z, sb_z)!;
+                        if is_min {
+                            self.try_emit_cmp_kzz(insts, X86MachOp.vpcmpgtq_kzz, k, ax, bx)!;
+                        } else {
+                            self.try_emit_cmp_kzz(insts, X86MachOp.vpcmpgtq_kzz, k, bx, ax)!;
+                        }
+                    } else if is_min {
+                        self.try_emit_cmp_kzz(insts, X86MachOp.vpcmpgtq_kzz, k, a_z, b_z)!;
+                    } else {
+                        self.try_emit_cmp_kzz(insts, X86MachOp.vpcmpgtq_kzz, k, b_z, a_z)!;
+                    }
+                    let mid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.vpblendmq_zzzk.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.vec512),
+                                MachOperand.use_reg(a_z, RegClass.vec512),
+                                MachOperand.use_reg(b_z, RegClass.vec512),
+                                MachOperand.use_reg(k, RegClass.kmask),
+                            ].as_slice(),
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(mid)!;
+                } else {
+                    let mop = sub match {
+                        4u32 => X86MachOp.vpandq_zzz,
+                        5u32 => X86MachOp.vporq_zzz,
+                        6u32 => X86MachOp.vpxorq_zzz,
+                        7u32 => X86MachOp.vpandnq_zzz,
+                        8u32 =>
+                            when {
+                                lane_bits >= 64u32 => X86MachOp.vpaddq_zzz,
+                                lane_bits >= 32u32 => X86MachOp.vpaddd_zzz,
+                                lane_bits >= 16u32 => X86MachOp.vpaddw_zzz,
+                                else => X86MachOp.vpaddb_zzz,
+                            },
+                        9u32 =>
+                            when {
+                                lane_bits >= 64u32 => X86MachOp.vpsubq_zzz,
+                                lane_bits >= 32u32 => X86MachOp.vpsubd_zzz,
+                                lane_bits >= 16u32 => X86MachOp.vpsubw_zzz,
+                                else => X86MachOp.vpsubb_zzz,
+                            },
+                        10u32 =>
+                            when {
+                                lane_bits >= 32u32 => X86MachOp.vpminud_zzz,
+                                lane_bits >= 16u32 => X86MachOp.vpminuw_zzz,
+                                else => X86MachOp.vpminub_zzz,
+                            },
+                        11u32 =>
+                            when {
+                                lane_bits >= 32u32 => X86MachOp.vpmaxud_zzz,
+                                lane_bits >= 16u32 => X86MachOp.vpmaxuw_zzz,
+                                else => X86MachOp.vpmaxub_zzz,
+                            },
+                        40u32 =>
+                            when {
+                                lane_bits >= 32u32 => X86MachOp.vpminsd_zzz,
+                                lane_bits >= 16u32 => X86MachOp.vpminsw_zzz,
+                                else => X86MachOp.vpminsb_zzz,
+                            },
+                        _ =>
+                            when {
+                                lane_bits >= 32u32 => X86MachOp.vpmaxsd_zzz,
+                                lane_bits >= 16u32 => X86MachOp.vpmaxsw_zzz,
+                                else => X86MachOp.vpmaxsb_zzz,
+                            },
+                    }
+                    self.try_emit_vec_zzz(insts, mop, dst, a_z, b_z)!;
+                }
+            },
+            sub == 31u32 or sub == 32u32 => {
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let a_z = self.try_get_cached_vec512(insts, v0)!;
+                let b_z = self.try_get_cached_vec512(insts, v1)!;
+                let dst = self.try_get_node_vreg(out_slot, RegClass.vec512)!;
+                let mop = if sub == 32u32 { X86MachOp.vpmuludq_zzz } else { X86MachOp.vpmulld_zzz }
+                self.try_emit_vec_zzz(insts, mop, dst, a_z, b_z)!;
+            },
+            sub >= 33u32 and sub <= 35u32 => {
+                if lane_bits < 32u32 or (sub == 35u32 and lane_bits >= 64u32) {
+                    return error X86CodegenErr.UnsupportedFlowOp;
+                }
+                let s_z = self.try_get_cached_vec512(insts, v0)!;
+                let dst = self.try_get_node_vreg(out_slot, RegClass.vec512)!;
+                let sop = sub match {
+                    33u32 => if lane_bits >= 64u32 { X86MachOp.vpsllq_zzi } else { X86MachOp.vpslld_zzi },
+                    34u32 => if lane_bits >= 64u32 { X86MachOp.vpsrlq_zzi } else { X86MachOp.vpsrld_zzi },
+                    _ => X86MachOp.vpsrad_zzi,
+                }
+                self.try_emit_vec_zzi(insts, sop, dst, s_z, builtin.math.bit_and(imm_u32, 255u32).as(i32))!;
+            },
+            sub >= 51u32 and sub <= 54u32 => {
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let a_z = self.try_get_cached_vec512(insts, v0)!;
+                let b_z = self.try_get_cached_vec512(insts, v1)!;
+                let dst = self.try_get_node_vreg(out_slot, RegClass.vec512)!;
+                let double = lane_bits == 64u32;
+                let fop = sub match {
+                    51u32 => if double { X86MachOp.vaddpd_zzz } else { X86MachOp.vaddps_zzz },
+                    52u32 => if double { X86MachOp.vsubpd_zzz } else { X86MachOp.vsubps_zzz },
+                    53u32 => if double { X86MachOp.vmulpd_zzz } else { X86MachOp.vmulps_zzz },
+                    _ => if double { X86MachOp.vdivpd_zzz } else { X86MachOp.vdivps_zzz },
+                }
+                self.try_emit_vec_zzz(insts, fop, dst, a_z, b_z)!;
+            },
+            else => return error X86CodegenErr.UnsupportedFlowOp,
+        }
+    }
+
+    -- Safe 2x256-bit AVX2 fallback for 64B vectors when `avx512bw` is NOT enabled (e.g. `x86-64-v3`).
+    fn try_lower_simd_op_avx2_512(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        pkt: FlowPacket,
+        sub: u32,
+        lane_bits: u32,
+        lanes_aux: u32,
+        packet_lane: u32,
+        eff_lanes: u32,
+        imm_u32: u32,
+        v0: FlowValId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let vcls = RegClass.vec256;
+        when {
+            sub == 0u32 => {
+                let dst_lo = self.try_get_node_vreg(out_slot, vcls)!;
+                let dst_hi = self.func.try_new_vreg(vcls)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let s_r = self.try_get_val_vreg(v0, RegClass.gpr64)!;
+                let bc_op = when {
+                    lane_bits >= 64u32 => X86MachOp.vpbroadcastq_yr,
+                    lane_bits >= 32u32 => X86MachOp.vpbroadcastd_yr,
+                    lane_bits >= 16u32 => X86MachOp.vpbroadcastw_yr,
+                    else => X86MachOp.vpbroadcastb_yr,
+                }
+                let id0 = self
+                    .func
+                    .try_push_inst(
+                        bc_op.code(),
+                        [MachOperand.def_reg(dst_lo, vcls), MachOperand.use_reg(s_r, RegClass.gpr64)]
+                            .as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let id1 = self
+                    .func
+                    .try_push_inst(
+                        bc_op.code(),
+                        [MachOperand.def_reg(dst_hi, vcls), MachOperand.use_reg(s_r, RegClass.gpr64)]
+                            .as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id0)!;
+                insts.try_push(id1)!;
+                self.try_set_node_vec128_hi(out_slot, dst_hi)!;
+            },
+            sub == 13u32 => {
+                -- `msb_mask`: `lo_m = vpmovmskb(lo)`, `hi_m = vpmovmskb(hi)`, `dst = lo_m | (hi_m << 32)`.
+                let (a_lo, a_hi) = self.try_get_val_as_vec256_pair(insts, v0)!;
+                let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+                let lo_m = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let hi_m = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let hi_sh = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let m0 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.vpmovmskb_ry.code(),
+                        [
+                            MachOperand.def_reg(lo_m, RegClass.gpr64),
+                            MachOperand.use_reg(a_lo, vcls),
+                            MachOperand.imm_i32(32i32),
+                        ].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let m1 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.vpmovmskb_ry.code(),
+                        [
+                            MachOperand.def_reg(hi_m, RegClass.gpr64),
+                            MachOperand.use_reg(a_hi, vcls),
+                            MachOperand.imm_i32(32i32),
+                        ].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(m0)!;
+                insts.try_push(m1)!;
+                var bf = MachInstFlags.empty();
+                bf.is_two_addr = true;
+                bf.defs_flags = true;
+                let sh_in = self.try_copy_gpr(insts, hi_m)!;
+                let sh = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.shl_ri8.code(),
+                        [
+                            MachOperand.def_reg(hi_sh, RegClass.gpr64),
+                            MachOperand.tied_use(sh_in, RegClass.gpr64, 0u8),
+                            MachOperand.imm_i32(32i32),
+                        ].as_slice(),
+                        .flags = bf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(sh)!;
+                let or_in = self.try_copy_gpr(insts, lo_m)!;
+                let or_id = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.or_rr64.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.tied_use(or_in, RegClass.gpr64, 0u8),
+                            MachOperand.use_reg(hi_sh, RegClass.gpr64),
+                        ].as_slice(),
+                        .flags = bf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(or_id)!;
+            },
+            sub >= 18u32 and sub <= 27u32 => {
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let (a_lo, a_hi) = self.try_get_val_as_vec256_pair(insts, v0)!;
+                let (b_lo, b_hi) = self.try_get_val_as_vec256_pair(insts, v1)!;
+                let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+                let invert = sub matches 19u32 or 20u32 or 22u32 or 25u32 or 27u32;
+                let c_lo = self.try_mask_temp()!;
+                let c_hi = self.try_mask_temp()!;
+                for half in 0usize..2usize {
+                    let av = if half == 0usize { a_lo } else { a_hi }
+                    let bv = if half == 0usize { b_lo } else { b_hi }
+                    let cv = if half == 0usize { c_lo } else { c_hi }
+                    sub match {
+                        18u32 or 19u32 => self.try_emit_vec_yyy(insts, X86MachOp.vpcmpeqb_yyy, cv, av, bv)!,
+                        20u32 or 23u32 or 21u32 or 22u32 => {
+                            let mn = self.try_mask_temp()!;
+                            self.try_emit_vec_yyy(insts, X86MachOp.vpminub_yyy, mn, av, bv)!;
+                            let cmp_rhs = if sub == 20u32 or sub == 23u32 { bv } else { av }
+                            self.try_emit_vec_yyy(insts, X86MachOp.vpcmpeqb_yyy, cv, mn, cmp_rhs)!;
+                        },
+                        24u32 or 27u32 => self.try_emit_vec_yyy(insts, X86MachOp.vpcmpgtb_yyy, cv, bv, av)!,
+                        _ => self.try_emit_vec_yyy(insts, X86MachOp.vpcmpgtb_yyy, cv, av, bv)!,
+                    }
+                }
+                let lo_m = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let hi_m = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let hi_sh = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let m0 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.vpmovmskb_ry.code(),
+                        [
+                            MachOperand.def_reg(lo_m, RegClass.gpr64),
+                            MachOperand.use_reg(c_lo, vcls),
+                            MachOperand.imm_i32(32i32),
+                        ].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let m1 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.vpmovmskb_ry.code(),
+                        [
+                            MachOperand.def_reg(hi_m, RegClass.gpr64),
+                            MachOperand.use_reg(c_hi, vcls),
+                            MachOperand.imm_i32(32i32),
+                        ].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(m0)!;
+                insts.try_push(m1)!;
+                var bf = MachInstFlags.empty();
+                bf.is_two_addr = true;
+                bf.defs_flags = true;
+                let sh_in = self.try_copy_gpr(insts, hi_m)!;
+                let sh = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.shl_ri8.code(),
+                        [
+                            MachOperand.def_reg(hi_sh, RegClass.gpr64),
+                            MachOperand.tied_use(sh_in, RegClass.gpr64, 0u8),
+                            MachOperand.imm_i32(32i32),
+                        ].as_slice(),
+                        .flags = bf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(sh)!;
+                let joined = if invert {
+                    self.func.try_new_vreg(RegClass.gpr64)! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                } else {
+                    dst
+                }
+                let or_in = self.try_copy_gpr(insts, lo_m)!;
+                let or_id = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.or_rr64.code(),
+                        [
+                            MachOperand.def_reg(joined, RegClass.gpr64),
+                            MachOperand.tied_use(or_in, RegClass.gpr64, 0u8),
+                            MachOperand.use_reg(hi_sh, RegClass.gpr64),
+                        ].as_slice(),
+                        .flags = bf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(or_id)!;
+                if invert {
+                    let n_in = self.try_copy_gpr(insts, joined)!;
+                    var nf = MachInstFlags.empty();
+                    nf.is_two_addr = true;
+                    let nid2 = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.not_r64.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.tied_use(n_in, RegClass.gpr64, 0u8),
+                            ].as_slice(),
+                            .flags = nf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(nid2)!;
+                }
+            },
+            sub >= 1u32 and sub <= 3u32 => {
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let (a_lo, a_hi) = self.try_get_val_as_vec256_pair(insts, v0)!;
+                let (b_lo, b_hi) = self.try_get_val_as_vec256_pair(insts, v1)!;
+                let dst_lo = self.try_get_node_vreg(out_slot, vcls)!;
+                let dst_hi = self.func.try_new_vreg(vcls)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                if sub == 3u32 and lane_bits <= 32u32 {
+                    let mn_op = when {
+                        lane_bits >= 32u32 => X86MachOp.vpminud_yyy,
+                        lane_bits >= 16u32 => X86MachOp.vpminuw_yyy,
+                        else => X86MachOp.vpminub_yyy,
+                    }
+                    let eq_op = when {
+                        lane_bits >= 32u32 => X86MachOp.vpcmpeqd_yyy,
+                        lane_bits >= 16u32 => X86MachOp.vpcmpeqw_yyy,
+                        else => X86MachOp.vpcmpeqb_yyy,
+                    }
+                    let ones = self.try_mask_temp()!;
+                    var of = MachInstFlags.empty();
+                    of.is_remat = true;
+                    let oid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.vpcmpeqd_ones_y.code(),
+                            [MachOperand.def_reg(ones, vcls)].as_slice(),
+                            .flags = of,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(oid)!;
+                    let mn_lo = self.try_mask_temp()!;
+                    let eq_lo = self.try_mask_temp()!;
+                    self.try_emit_vec_yyy(insts, mn_op, mn_lo, a_lo, b_lo)!;
+                    self.try_emit_vec_yyy(insts, eq_op, eq_lo, mn_lo, b_lo)!;
+                    self.try_emit_vec_yyy(insts, X86MachOp.vpxor_yyy, dst_lo, eq_lo, ones)!;
+                    let mn_hi = self.try_mask_temp()!;
+                    let eq_hi = self.try_mask_temp()!;
+                    self.try_emit_vec_yyy(insts, mn_op, mn_hi, a_hi, b_hi)!;
+                    self.try_emit_vec_yyy(insts, eq_op, eq_hi, mn_hi, b_hi)!;
+                    self.try_emit_vec_yyy(insts, X86MachOp.vpxor_yyy, dst_hi, eq_hi, ones)!;
+                } else {
+                    let cop = if sub == 1u32 {
+                        when {
+                            lane_bits >= 64u32 => X86MachOp.vpcmpeqq_yyy,
+                            lane_bits >= 32u32 => X86MachOp.vpcmpeqd_yyy,
+                            lane_bits >= 16u32 => X86MachOp.vpcmpeqw_yyy,
+                            else => X86MachOp.vpcmpeqb_yyy,
+                        }
+                    } else {
+                        when {
+                            lane_bits >= 64u32 => X86MachOp.vpcmpgtq_yyy,
+                            lane_bits >= 32u32 => X86MachOp.vpcmpgtd_yyy,
+                            lane_bits >= 16u32 => X86MachOp.vpcmpgtw_yyy,
+                            else => X86MachOp.vpcmpgtb_yyy,
+                        }
+                    }
+                    self.try_emit_vec_yyy(insts, cop, dst_lo, a_lo, b_lo)!;
+                    self.try_emit_vec_yyy(insts, cop, dst_hi, a_hi, b_hi)!;
+                }
+                self.try_set_node_vec128_hi(out_slot, dst_hi)!;
+            },
+            sub >= 4u32 and sub <= 11u32 or sub == 40u32 or sub == 41u32 => {
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let (a_lo, a_hi) = self.try_get_val_as_vec256_pair(insts, v0)!;
+                let (b_lo, b_hi) = self.try_get_val_as_vec256_pair(insts, v1)!;
+                let dst_lo = self.try_get_node_vreg(out_slot, vcls)!;
+                let dst_hi = self.func.try_new_vreg(vcls)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let mop = sub match {
+                    4u32 => X86MachOp.vpand_yyy,
+                    5u32 => X86MachOp.vpor_yyy,
+                    6u32 => X86MachOp.vpxor_yyy,
+                    7u32 => X86MachOp.vpandn_yyy,
+                    8u32 =>
+                        when {
+                            lane_bits >= 64u32 => X86MachOp.vpaddq_yyy,
+                            lane_bits >= 32u32 => X86MachOp.vpaddd_yyy,
+                            lane_bits >= 16u32 => X86MachOp.vpaddw_yyy,
+                            else => X86MachOp.vpaddb_yyy,
+                        },
+                    9u32 =>
+                        when {
+                            lane_bits >= 64u32 => X86MachOp.vpsubq_yyy,
+                            lane_bits >= 32u32 => X86MachOp.vpsubd_yyy,
+                            lane_bits >= 16u32 => X86MachOp.vpsubw_yyy,
+                            else => X86MachOp.vpsubb_yyy,
+                        },
+                    10u32 =>
+                        when {
+                            lane_bits >= 32u32 => X86MachOp.vpminud_yyy,
+                            lane_bits >= 16u32 => X86MachOp.vpminuw_yyy,
+                            else => X86MachOp.vpminub_yyy,
+                        },
+                    11u32 =>
+                        when {
+                            lane_bits >= 32u32 => X86MachOp.vpmaxud_yyy,
+                            lane_bits >= 16u32 => X86MachOp.vpmaxuw_yyy,
+                            else => X86MachOp.vpmaxub_yyy,
+                        },
+                    40u32 =>
+                        when {
+                            lane_bits >= 32u32 => X86MachOp.vpminsd_yyy,
+                            lane_bits >= 16u32 => X86MachOp.vpminsw_yyy,
+                            else => X86MachOp.vpminsb_yyy,
+                        },
+                    _ =>
+                        when {
+                            lane_bits >= 32u32 => X86MachOp.vpmaxsd_yyy,
+                            lane_bits >= 16u32 => X86MachOp.vpmaxsw_yyy,
+                            else => X86MachOp.vpmaxsb_yyy,
+                        },
+                }
+                self.try_emit_vec_yyy(insts, mop, dst_lo, a_lo, b_lo)!;
+                self.try_emit_vec_yyy(insts, mop, dst_hi, a_hi, b_hi)!;
+                self.try_set_node_vec128_hi(out_slot, dst_hi)!;
+            },
+            sub == 15u32 => {
+                let tv? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let fv? = graph.packet_val_in(pkt, 2usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let (m_lo, m_hi) = self.try_get_val_as_vec256_pair(insts, v0)!;
+                let (t_lo, t_hi) = self.try_get_val_as_vec256_pair(insts, tv)!;
+                let (f_lo, f_hi) = self.try_get_val_as_vec256_pair(insts, fv)!;
+                let dst_lo = self.try_get_node_vreg(out_slot, vcls)!;
+                let dst_hi = self.func.try_new_vreg(vcls)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                self.try_emit_simd_blend_full(insts, dst_lo, f_lo, t_lo, m_lo)!;
+                self.try_emit_simd_blend_full(insts, dst_hi, f_hi, t_hi, m_hi)!;
+                self.try_set_node_vec128_hi(out_slot, dst_hi)!;
+            },
+            sub == 17u32 => {
+                let (a_lo, a_hi) = self.try_get_val_as_vec256_pair(insts, v0)!;
+                let dst_lo = self.try_get_node_vreg(out_slot, vcls)!;
+                let dst_hi = self.func.try_new_vreg(vcls)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let ones = self.try_mask_temp()!;
+                var of = MachInstFlags.empty();
+                of.is_remat = true;
+                let oid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.vpcmpeqd_ones_y.code(),
+                        [MachOperand.def_reg(ones, vcls)].as_slice(),
+                        .flags = of,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(oid)!;
+                self.try_emit_vec_yyy(insts, X86MachOp.vpxor_yyy, dst_lo, a_lo, ones)!;
+                self.try_emit_vec_yyy(insts, X86MachOp.vpxor_yyy, dst_hi, a_hi, ones)!;
+                self.try_set_node_vec128_hi(out_slot, dst_hi)!;
+            },
+            sub == 12u32 => {
+                -- Safe memory-backed 64B swizzle fallback on AVX2 without AVX-512BW.
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let tbl_ptr = self.try_get_val_as_gpr64_or_vec_slot(insts, v0)!;
+                let idx_ptr = self.try_get_val_as_gpr64_or_vec_slot(insts, v1)!;
+                let slot_id = self
+                    .func
+                    .try_add_spill_slot(
+                        SpillSlotDesc {
+                            size_bytes: 64u32,
+                            align_bytes: 32u32,
+                            kind: SpillSlotKind.local_var,
+                        },
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let out_ptr = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let lid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.lea_disp.code(),
+                        [
+                            MachOperand.def_reg(out_ptr, RegClass.gpr64),
+                            MachOperand.slot_ref(slot_id, RegClass.gpr64),
+                        ].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(lid)!;
+                let dst_c = self.try_copy_gpr(insts, out_ptr)!;
+                let tbl_c = self.try_copy_gpr(insts, tbl_ptr)!;
+                let idx_c = self.try_copy_gpr(insts, idx_ptr)!;
+                var mf = MachInstFlags.empty();
+                mf.has_mem_read = true;
+                mf.has_mem_write = true;
+                mf.defs_flags = true;
+                let sid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.simd_swizzle_mem.code(),
+                        [
+                            MachOperand.fixed_use_reg(dst_c, RegClass.gpr64, PReg.gp(7u8).unwrap()),
+                            MachOperand.fixed_use_reg(tbl_c, RegClass.gpr64, PReg.gp(6u8).unwrap()),
+                            MachOperand.fixed_use_reg(idx_c, RegClass.gpr64, PReg.gp(2u8).unwrap()),
+                            MachOperand.imm_i32(packet_lane.as(i32)),
+                            MachOperand.imm_i32(eff_lanes.as(i32)),
+                            MachOperand.clobber(PReg.gp(0u8).unwrap(), RegClass.gpr64),
+                            MachOperand.clobber(PReg.gp(1u8).unwrap(), RegClass.gpr64),
+                            MachOperand.clobber(PReg.gp(8u8).unwrap(), RegClass.gpr64),
+                        ].as_slice(),
+                        .flags = mf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(sid)!;
+                let dst_lo = self.try_get_node_vreg(out_slot, vcls)!;
+                let dst_hi = self.func.try_new_vreg(vcls)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                var rf = MachInstFlags.empty();
+                rf.has_mem_read = true;
+                let r0 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.vmovdqu_ym.code(),
+                        [
+                            MachOperand.def_reg(dst_lo, vcls),
+                            MachOperand.use_reg(out_ptr, RegClass.gpr64),
+                            MachOperand.imm_i32(0i32),
+                        ].as_slice(),
+                        .flags = rf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let r1 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.vmovdqu_ym.code(),
+                        [
+                            MachOperand.def_reg(dst_hi, vcls),
+                            MachOperand.use_reg(out_ptr, RegClass.gpr64),
+                            MachOperand.imm_i32(32i32),
+                        ].as_slice(),
+                        .flags = rf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(r0)!;
+                insts.try_push(r1)!;
+                self.try_set_node_vec128_hi(out_slot, dst_hi)!;
+            },
+            else => return error X86CodegenErr.UnsupportedFlowOp,
+        }
+    }
+
     fn try_lower_simd_op(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -1719,7 +3225,7 @@ where
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
-        -- `#212` §2: Portable + AVX2/SSE2 SIMD op (`aux = [SimdSubOp, lane_bits, lanes, imm_u32]`).
+        -- `#212` §2: Portable + AVX-512BW / AVX2 / SSE2 SIMD op (`aux = [SimdSubOp, lane_bits, lanes, imm_u32]`).
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let feats = self.features.*;
         let sub = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
@@ -1731,6 +3237,42 @@ where
         let vcls = self.simd_vec_class();
         let imm_u32 = graph.packet_aux(pkt, 3usize).unwrap_or(0u32);
         let v0? = graph.packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
+        if packet_bytes > 32u32 {
+            if self.has_avx512bw() {
+                self
+                    .try_lower_simd_op_avx512(
+                        graph,
+                        insts,
+                        pkt,
+                        sub,
+                        lane_bits,
+                        lanes_aux,
+                        packet_lane,
+                        eff_lanes,
+                        imm_u32,
+                        v0,
+                        out_slot,
+                    )!;
+                return;
+            }
+            if feats.avx2 {
+                self
+                    .try_lower_simd_op_avx2_512(
+                        graph,
+                        insts,
+                        pkt,
+                        sub,
+                        lane_bits,
+                        lanes_aux,
+                        packet_lane,
+                        eff_lanes,
+                        imm_u32,
+                        v0,
+                        out_slot,
+                    )!;
+                return;
+            }
+        }
         if not feats.avx2 and packet_bytes > 16u32 {
             self
                 .try_lower_simd_op_sse2_256(
@@ -2915,7 +4457,7 @@ where
         aligned: bool,
         mem_chain: u16,
     ) -> ![AllocErr, X86CodegenErr] void {
-        let vcls = self.simd_vec_class();
+        let vcls = self.simd_vec_class_for(width_b);
         var rf = MachInstFlags.empty();
         rf.has_mem_read = true;
         let ptr_slot = ptr_v.slot_index();
@@ -2923,10 +4465,12 @@ where
             if checked_add_disp(self.node_sib_disp.get(ptr_slot).unwrap(), disp) is sdisp? do {
                 let si = self.node_sib_idx.get(ptr_slot).unwrap().unwrap();
                 let sc = self.node_sib_scale.get(ptr_slot).unwrap();
-                let sib_op = if width_b <= 16u32 {
-                    if aligned { X86MachOp.vmovdqa_xm_sib } else { X86MachOp.vmovdqu_xm_sib }
-                } else {
-                    if aligned { X86MachOp.vmovdqa_ym_sib } else { X86MachOp.vmovdqu_ym_sib }
+                let sib_op = when {
+                    width_b > 32u32 and self.has_avx512bw() =>
+                        if aligned { X86MachOp.vmovdqa64_zm_sib } else { X86MachOp.vmovdqu8_zm_sib },
+                    width_b <= 16u32 =>
+                        if aligned { X86MachOp.vmovdqa_xm_sib } else { X86MachOp.vmovdqu_xm_sib },
+                    else => if aligned { X86MachOp.vmovdqa_ym_sib } else { X86MachOp.vmovdqu_ym_sib },
                 }
                 let id = self
                     .func
@@ -2957,10 +4501,11 @@ where
         } else {
             (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, disp)
         }
-        let op = if width_b <= 16u32 {
-            if aligned { X86MachOp.vmovdqa_xm } else { X86MachOp.vmovdqu_xm }
-        } else {
-            if aligned { X86MachOp.vmovdqa_ym } else { X86MachOp.vmovdqu_ym }
+        let op = when {
+            width_b > 32u32 and self.has_avx512bw() =>
+                if aligned { X86MachOp.vmovdqa64_zm } else { X86MachOp.vmovdqu8_zm },
+            width_b <= 16u32 => if aligned { X86MachOp.vmovdqa_xm } else { X86MachOp.vmovdqu_xm },
+            else => if aligned { X86MachOp.vmovdqa_ym } else { X86MachOp.vmovdqu_ym },
         }
         let id = self
             .func
@@ -2989,7 +4534,7 @@ where
         aligned: bool,
         mem_chain: u16,
     ) -> ![AllocErr, X86CodegenErr] void {
-        let vcls = self.simd_vec_class();
+        let vcls = self.simd_vec_class_for(width_b);
         var wf = MachInstFlags.empty();
         wf.has_mem_write = true;
         let ptr_slot = ptr_v.slot_index();
@@ -2997,10 +4542,12 @@ where
             if checked_add_disp(self.node_sib_disp.get(ptr_slot).unwrap(), disp) is sdisp? do {
                 let si = self.node_sib_idx.get(ptr_slot).unwrap().unwrap();
                 let sc = self.node_sib_scale.get(ptr_slot).unwrap();
-                let sib_op = if width_b <= 16u32 {
-                    if aligned { X86MachOp.vmovdqa_mx_sib } else { X86MachOp.vmovdqu_mx_sib }
-                } else {
-                    if aligned { X86MachOp.vmovdqa_my_sib } else { X86MachOp.vmovdqu_my_sib }
+                let sib_op = when {
+                    width_b > 32u32 and self.has_avx512bw() =>
+                        if aligned { X86MachOp.vmovdqa64_mz_sib } else { X86MachOp.vmovdqu8_mz_sib },
+                    width_b <= 16u32 =>
+                        if aligned { X86MachOp.vmovdqa_mx_sib } else { X86MachOp.vmovdqu_mx_sib },
+                    else => if aligned { X86MachOp.vmovdqa_my_sib } else { X86MachOp.vmovdqu_my_sib },
                 }
                 let id = self
                     .func
@@ -3031,10 +4578,11 @@ where
         } else {
             (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, disp)
         }
-        let op = if width_b <= 16u32 {
-            if aligned { X86MachOp.vmovdqa_mx } else { X86MachOp.vmovdqu_mx }
-        } else {
-            if aligned { X86MachOp.vmovdqa_my } else { X86MachOp.vmovdqu_my }
+        let op = when {
+            width_b > 32u32 and self.has_avx512bw() =>
+                if aligned { X86MachOp.vmovdqa64_mz } else { X86MachOp.vmovdqu8_mz },
+            width_b <= 16u32 => if aligned { X86MachOp.vmovdqa_mx } else { X86MachOp.vmovdqu_mx },
+            else => if aligned { X86MachOp.vmovdqa_my } else { X86MachOp.vmovdqu_my },
         }
         let id = self
             .func
@@ -3072,8 +4620,10 @@ where
             .packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
         let mode = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         let width_b = graph.packet_aux(pkt, 1usize).unwrap_or(32u32);
+        let use_512 = width_b > 32u32 and self.has_avx512bw();
+        let split_512_avx2 = width_b > 32u32 and self.features.avx2.* and not self.has_avx512bw();
         let split_256_sse2 = not self.features.avx2.* and width_b > 16u32;
-        let vcls = self.simd_vec_class();
+        let vcls = self.simd_vec_class_for(width_b);
         let disp = graph.packet_aux(pkt, 2usize).unwrap_or(0u32)'bitvec.as(i32);
         let mem_chain = if pkt.state_in.len_usize() > 0usize {
             graph.packet_state_in(pkt, 0usize).map(|c| c.raw_u32().as(u16)).unwrap_or(0u16)
@@ -3081,7 +4631,24 @@ where
             0u16
         }
         if mode == 0u32 or mode == 1u32 {
-            if split_256_sse2 {
+            if split_512_avx2 {
+                let dst_lo = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
+                let dst_hi = self.func.try_new_vreg(RegClass.vec256)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                self.try_emit_simd_load_addr(insts, dst_lo, ptr_v, disp, 32u32, mode == 1u32, mem_chain)!;
+                self
+                    .try_emit_simd_load_addr(
+                        insts,
+                        dst_hi,
+                        ptr_v,
+                        disp + 32i32,
+                        32u32,
+                        mode == 1u32,
+                        mem_chain,
+                    )!;
+                self.try_set_node_vec128_hi(out_slot, dst_hi)!;
+            } else if split_256_sse2 {
                 let dst_lo = self.try_get_node_vreg(out_slot, RegClass.vec128)!;
                 let dst_hi = self.func.try_new_vreg(RegClass.vec128)! {
                     _ => return error X86CodegenErr.MachIrFailure,
@@ -3106,7 +4673,20 @@ where
             let vec_v? = graph.packet_val_in(pkt, 1usize) else {
                 return error X86CodegenErr.MalformedFlowGraph;
             }
-            if split_256_sse2 {
+            if split_512_avx2 {
+                let (lo_v, hi_v) = self.try_get_val_as_vec256_pair(insts, vec_v)!;
+                self.try_emit_simd_store_addr(insts, ptr_v, lo_v, disp, 32u32, mode == 3u32, mem_chain)!;
+                self
+                    .try_emit_simd_store_addr(
+                        insts,
+                        ptr_v,
+                        hi_v,
+                        disp + 32i32,
+                        32u32,
+                        mode == 3u32,
+                        mem_chain,
+                    )!;
+            } else if split_256_sse2 {
                 let (lo_v, hi_v) = self.try_get_val_as_vec128_pair(insts, vec_v)!;
                 self.try_emit_simd_store_addr(insts, ptr_v, lo_v, disp, 16u32, mode == 3u32, mem_chain)!;
                 self
@@ -3133,7 +4713,63 @@ where
             }
             let lane_bits = graph.packet_aux(pkt, 3usize).unwrap_or(8u32);
             let lb = isel_simd_lane_bytes(lane_bits);
-            let eff_w = if width_b <= 16u32 { 16u32 } else { 32u32 }
+            -- Hardware page-fault-safe EVEX 64B byte masked load/store under AVX-512BW!
+            if use_512 and lb == 1u32 {
+                let base_r = self.try_get_val_vreg(ptr_v, RegClass.gpr64)!;
+                let mask_r = self.try_get_val_vreg(mask_v, RegClass.gpr64)!;
+                let k = self.try_kmask_temp()!;
+                self.try_emit_kmovq_kr(insts, k, mask_r)!;
+                if mode == 4u32 {
+                    let pass_z = self.try_get_cached_vec512(insts, vec_v)!;
+                    let dst = self.try_get_node_vreg(out_slot, RegClass.vec512)!;
+                    var rf = MachInstFlags.empty();
+                    rf.has_mem_read = true;
+                    let mid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.vmovdqu8_zm_masked.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.vec512),
+                                MachOperand.use_reg(pass_z, RegClass.vec512),
+                                MachOperand.use_reg(base_r, RegClass.gpr64),
+                                MachOperand.use_reg(k, RegClass.kmask),
+                                MachOperand.imm_i32(disp),
+                            ].as_slice(),
+                            .flags = rf,
+                            .mem_chain = mem_chain,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(mid)!;
+                } else {
+                    let src_z = self.try_get_cached_vec512(insts, vec_v)!;
+                    var wf = MachInstFlags.empty();
+                    wf.has_mem_write = true;
+                    wf.has_side_effect = true;
+                    let mid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.vmovdqu8_mz_masked.code(),
+                            [
+                                MachOperand.use_reg(base_r, RegClass.gpr64),
+                                MachOperand.use_reg(src_z, RegClass.vec512),
+                                MachOperand.use_reg(k, RegClass.kmask),
+                                MachOperand.imm_i32(disp),
+                            ].as_slice(),
+                            .flags = wf,
+                            .mem_chain = mem_chain,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(mid)!;
+                }
+                return;
+            }
+            let eff_w = when {
+                width_b > 32u32 => 64u32,
+                width_b <= 16u32 => 16u32,
+                else => 32u32,
+            }
             let lanes = eff_w / lb;
             let raw_ptr = self.try_get_val_vreg(ptr_v, RegClass.gpr64)!;
             let mem_ptr = if disp != 0i32 {
@@ -3188,7 +4824,37 @@ where
                 insts.try_push(lid)!;
                 var wf = MachInstFlags.empty();
                 wf.has_mem_write = true;
-                if split_256_sse2 {
+                if split_512_avx2 {
+                    let (p_lo, p_hi) = self.try_get_val_as_vec256_pair(insts, vec_v)!;
+                    let init_s0 = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.vmovdqu_my.code(),
+                            [
+                                MachOperand.use_reg(out_ptr, RegClass.gpr64),
+                                MachOperand.use_reg(p_lo, RegClass.vec256),
+                                MachOperand.imm_i32(0i32),
+                            ].as_slice(),
+                            .flags = wf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    let init_s1 = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.vmovdqu_my.code(),
+                            [
+                                MachOperand.use_reg(out_ptr, RegClass.gpr64),
+                                MachOperand.use_reg(p_hi, RegClass.vec256),
+                                MachOperand.imm_i32(32i32),
+                            ].as_slice(),
+                            .flags = wf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(init_s0)!;
+                    insts.try_push(init_s1)!;
+                } else if split_256_sse2 {
                     let (p_lo, p_hi) = self.try_get_val_as_vec128_pair(insts, vec_v)!;
                     let init_s0 = self
                         .func
@@ -3220,7 +4886,11 @@ where
                     insts.try_push(init_s1)!;
                 } else {
                     let pass_v = self.try_get_cached_vec256(insts, vec_v, .width_bytes = width_b)!;
-                    let init_st_op = if eff_w <= 16u32 { X86MachOp.vmovdqu_mx } else { X86MachOp.vmovdqu_my }
+                    let init_st_op = when {
+                        use_512 => X86MachOp.vmovdqu8_mz,
+                        eff_w <= 16u32 => X86MachOp.vmovdqu_mx,
+                        else => X86MachOp.vmovdqu_my,
+                    }
                     let init_s = self
                         .func
                         .try_push_inst(
@@ -3265,7 +4935,40 @@ where
                 insts.try_push(mid)!;
                 var rf = MachInstFlags.empty();
                 rf.has_mem_read = true;
-                if split_256_sse2 {
+                if split_512_avx2 {
+                    let dst_hi = self.func.try_new_vreg(RegClass.vec256)! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    let rld0 = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.vmovdqu_ym.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.vec256),
+                                MachOperand.use_reg(out_ptr, RegClass.gpr64),
+                                MachOperand.imm_i32(0i32),
+                            ].as_slice(),
+                            .flags = rf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    let rld1 = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.vmovdqu_ym.code(),
+                            [
+                                MachOperand.def_reg(dst_hi, RegClass.vec256),
+                                MachOperand.use_reg(out_ptr, RegClass.gpr64),
+                                MachOperand.imm_i32(32i32),
+                            ].as_slice(),
+                            .flags = rf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(rld0)!;
+                    insts.try_push(rld1)!;
+                    self.try_set_node_vec128_hi(out_slot, dst_hi)!;
+                } else if split_256_sse2 {
                     let dst_hi = self.func.try_new_vreg(RegClass.vec128)! {
                         _ => return error X86CodegenErr.MachIrFailure,
                     }
@@ -3299,7 +5002,11 @@ where
                     insts.try_push(rld1)!;
                     self.try_set_node_vec128_hi(out_slot, dst_hi)!;
                 } else {
-                    let rld_op = if eff_w <= 16u32 { X86MachOp.vmovdqu_xm } else { X86MachOp.vmovdqu_ym }
+                    let rld_op = when {
+                        use_512 => X86MachOp.vmovdqu8_zm,
+                        eff_w <= 16u32 => X86MachOp.vmovdqu_xm,
+                        else => X86MachOp.vmovdqu_ym,
+                    }
                     let rld = self
                         .func
                         .try_push_inst(

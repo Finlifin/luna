@@ -1,7 +1,17 @@
 {-
     `luna_target_x86_64` — explicit public API re-exports (no wildcard `pub use`).
 -}
-pub use schedule.{x86_post_ra_desc, x86_pre_ra_latency}
+pub use schedule.{
+    llvm_predicate_satisfied_by,
+    verify_x86_mach_op_legality,
+    x86_core_op_costs,
+    x86_mach_op_llvm_inst,
+    x86_mach_op_required_features,
+    x86_post_ra_desc,
+    x86_post_ra_desc_for,
+    x86_pre_ra_latency,
+    x86_pre_ra_latency_for,
+}
 pub use abi.{
     AbiRegSpec,
     CallingConv,
@@ -117,6 +127,7 @@ pub use tpde.{
 }
 
 use enum_ordinal_tests;
+use hardware_schedule_tests;
 use r3b_closure_tests;
 use simd_swizzle_sse2_tests;
 use tests;

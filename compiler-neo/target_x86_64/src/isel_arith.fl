@@ -2870,7 +2870,7 @@ where
 
             -- Guard `w >= 64` -> `all_ones` (`cmp w_r, 64; cmovae m1, all_ones`)
             var cmpf = MachInstFlags.empty();
-            cmpf.is_macro_fusible = true;
+            cmpf.is_macro_fusible = self.tuning.macrofusion.*;
             cmpf.defs_flags = true;
             let cm1 = self
                 .func
@@ -3579,7 +3579,7 @@ where
     ) -> ![AllocErr, X86CodegenErr] void {
         let dst = self.try_get_node_vreg(slot, RegClass.gpr64)!;
         var flags = MachInstFlags.empty();
-        flags.is_macro_fusible = op.is_integer_cmp();
+        flags.is_macro_fusible = self.tuning.macrofusion.* and op.is_integer_cmp();
         flags.defs_flags = true;
         let cmp = self.func.try_push_inst(op.code(), [lhs, rhs].as_slice(), .flags = flags)! {
             _ => return error X86CodegenErr.MachIrFailure,

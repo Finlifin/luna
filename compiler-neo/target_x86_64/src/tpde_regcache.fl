@@ -14,7 +14,7 @@ use abi.{AbiRegSpec, SysVPairLayout}
 use encode.CodeBuffer;
 use errors.{X86CodegenErr, X86EncodeErr}
 use fixup.LabelId;
-use isa.IsaFeatureMask;
+use isa.{IsaFeatureMask, WriteMask}
 use luna_flow_ir.{FlowGraph, FlowNodeId, FlowRegionId, FlowValId}
 use luna_mach_ir.{
     RegTargetConfig,
@@ -28,8 +28,8 @@ use luna_mach_ir.{
     TpdeValueTable,
     tpde_align_up_u32,
 }
-use luna_pipeline.{BB_FLAG_CAN_FALLTHROUGH, BB_FLAG_LOOP_HEADER, BbLayoutEntry}
-use regs.{Gpr64, MemAddr, XmmReg, YmmReg}
+use luna_pipeline.{BB_FLAG_CAN_FALLTHROUGH, BB_FLAG_LOOP_HEADER, BbLayoutEntry, TuningFlags}
+use regs.{Gpr64, MemAddr, XmmReg, YmmReg, ZmmReg}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use tpde.TpdeRegLock;
@@ -153,6 +153,7 @@ where
     regs: TpdeRegFile,
     abi: AbiRegSpec,
     features: IsaFeatureMask,
+    tuning: TuningFlags,
     sysv_ret_pair: ?SysVPairLayout,
     vals: TpdeValueTable<.A = A, .allocator = alloc>,
     frame: TpdeFrameAllocator<.A = A, .allocator = alloc>,
@@ -202,8 +203,42 @@ where
 
     fn const_i32_of(*self, fv: FlowValId) -> ?i32 = self.vals.const_i32_of(self.val_slot_of(fv));
 
+    fn has_avx512bw(*self) -> bool = self.features.avx512f.* and self.features.avx512bw.*;
+
     fn ensure_vec_home_off(*self, slot_idx: usize) -> !AllocErr i32 =
         self.vals.try_ensure_vec_home(slot_idx, self.frame);
+
+    fn ensure_vec_home_off_bytes(*self, slot_idx: usize, vec_bytes: u32) -> !AllocErr i32 =
+        self.vals.try_ensure_vec_home(slot_idx, self.frame, .vec_bytes = vec_bytes, .vec_align = 16u32);
+
+    fn try_load_vec_to_zmm(*self, val_slot: usize, dst_z: ZmmReg) -> ![AllocErr, X86CodegenErr] void {
+        self.try_ensure_slot(val_slot)!;
+        let sl = self.vals.get_slot(val_slot).unwrap();
+        let addr = if sl.is_vec_home() and sl.frame_off != 0i32 {
+            MemAddr.disp(Gpr64.rbp, sl.frame_off)
+        } else {
+            self.try_materialize_slot_into(val_slot, Gpr64.r11)!;
+            MemAddr.disp(Gpr64.r11, 0i32)
+        }
+        self.code.try_vmovdqu8_zm(dst_z, addr, WriteMask.none)!;
+    }
+
+    fn try_load_vec_half_to_ymm(
+        *self,
+        val_slot: usize,
+        dst_y: YmmReg,
+        byte_off: i32,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        self.try_ensure_slot(val_slot)!;
+        let sl = self.vals.get_slot(val_slot).unwrap();
+        let addr = if sl.is_vec_home() and sl.frame_off != 0i32 {
+            MemAddr.disp(Gpr64.rbp, sl.frame_off + byte_off)
+        } else {
+            self.try_materialize_slot_into(val_slot, Gpr64.r11)!;
+            MemAddr.disp(Gpr64.r11, byte_off)
+        }
+        self.code.try_vmovdqu_ym(dst_y, addr)!;
+    }
 
     -- ABI slot pointers can reference exactly 16 bytes, even though
     -- every register-cache vector home has space for 32.
