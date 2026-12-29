@@ -1,6 +1,6 @@
 # Flurry for Visual Studio Code (`vscode-flurry`)
 
-Official Visual Studio Code language extension for the **Flurry** programming language (`.fl`), powered by `luna lsp` from either [Stage-0](../../compiler/anar) or [Neo](../../compiler-neo).
+Official Visual Studio Code language extension for the **Flurry** programming language (`.fl`), powered by [Neo](../../compiler-neo) through `luna serve lsp --stdio`. The extension probes the selected executable at startup and also supports `luna lsp --stdio` on [Stage-0](../../compiler/anar) and older Neo builds.
 
 ## Features
 
@@ -65,7 +65,7 @@ document changes or reopens before the reply arrives.
 | Setting | Default | Description |
 |---|---|---|
 | `flurry.anar.enable` | `true` | Enable the `luna lsp` language server. |
-| `flurry.anar.path` | `""` | Explicit path to `luna`, launched as `luna lsp --stdio` (auto-discovers `target/cargo/{release,debug}`, `target/{release,debug}`, dev cache, and `PATH` when empty). |
+| `flurry.anar.path` | `""` | Explicit path to `luna`, launched with the detected LSP command (auto-discovers `target/cargo/{release,debug}`, `target/{release,debug}`, dev cache, and `PATH` when empty). |
 | `flurry.anar.sysroot` | `""` | Explicit path to Flurry's `library/` directory (auto-discovered when empty). |
 | `flurry.anar.extraArgs` | `[]` | Additional CLI flags passed to `luna lsp`. |
 | `flurry.diagnostics.ignoreNameResolutionErrors` | `false` | Suppress name-resolution diagnostics (`E4xxx`, e.g. unresolved identifiers/imports) while keeping lexical, syntax, and HIR diagnostics. |

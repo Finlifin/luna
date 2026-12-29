@@ -1,6 +1,6 @@
 "use strict";
 
-const { spawn } = require("child_process");
+const { spawn, execFile } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const vscode = require("vscode");
@@ -64,6 +64,7 @@ let lastRawDiagnostics = new Map();
 let crashTimestamps = [];
 /** @type {string} */
 let activeServerLabel = "luna";
+let launchGeneration = 0;
 /** @type {string} */
 let activeServerBinary = "";
 /** @type {string | null} */
@@ -244,6 +245,7 @@ async function activate(context) {
 }
 
 async function deactivate() {
+  launchGeneration++;
   externalChanges.dispose();
   disposeFeatureProviders();
   lastRawDiagnostics.clear();
@@ -278,6 +280,7 @@ async function restartLanguageServer(context, notifyUser) {
  * @param {boolean} notifyUser
  */
 async function startLanguageServer(context, notifyUser) {
+  const generation = ++launchGeneration;
   const cfg = vscode.workspace.getConfiguration("flurry");
   if (!cfg.get("anar.enable", true)) {
     updateStatusBar("$(circle-slash) Flurry: LSP disabled", "luna lsp language server is disabled");
@@ -319,12 +322,13 @@ async function startLanguageServer(context, notifyUser) {
 
   const extraArgs = cfg.get("anar.extraArgs", []);
   const ignoreResolve = cfg.get("diagnostics.ignoreNameResolutionErrors", false);
-  const args = serverArguments(sysrootPath, extraArgs, ignoreResolve);
 
   const workspaceFolders = vscode.workspace.workspaceFolders || [];
   const cwd =
     workspaceFolders.length > 0 ? workspaceFolders[0].uri.fsPath : context.extensionPath;
 
+  const args = await launchArguments(binaryPath, cwd, sysrootPath, extraArgs, ignoreResolve);
+  if (generation !== launchGeneration) return;
   logLine(`[info] Starting luna lsp: ${binaryPath} ${args.join(" ")}`);
   updateStatusBar("$(sync~spin) Flurry: starting", `Starting ${binaryPath}`);
 
@@ -1050,14 +1054,26 @@ function handlePublishDiagnostics(params) {
   applyDiagnosticsForUri(params.uri, rawList);
 }
 
+// Probe the selected executable, including renamed local bootstrap builds.
+// Stage-0 and older Neo releases expose a top-level lsp command.
+async function launchArguments(binary, cwd, sysroot, extra, ignoreResolve = false) {
+  const nested = await new Promise((resolve) => {
+    execFile(binary, ["serve", "lsp", "--help"], { cwd, timeout: 3000 }, (error, stdout) =>
+      resolve(!error && /\bluna serve lsp\b/.test(stdout))
+    );
+  });
+  return serverArguments(sysroot, extra, ignoreResolve, nested);
+}
+
 /** Build the single CLI's LSP subcommand without invoking a shell. */
-function serverArguments(sysrootPath, extraArgs, ignoreNameResolutionErrors = false) {
-  const args = ["lsp", "--stdio"];
+function serverArguments(sysrootPath, extraArgs, ignoreNameResolutionErrors = false, nested = false) {
+  const args = nested ? ["serve", "lsp", "--stdio"] : ["lsp", "--stdio"];
   if (sysrootPath) {
     args.push("--sysroot", sysrootPath);
   }
   if (ignoreNameResolutionErrors) {
-    args.push("--ignore-resolve-errors");
+    if (nested) args.push("-Z", "lsp-ignore-resolve-errors");
+    else args.push("--ignore-resolve-errors");
   }
   if (Array.isArray(extraArgs)) {
     for (const arg of extraArgs) {
@@ -1444,6 +1460,7 @@ module.exports = {
   isLegacyAnarBinary,
   resolveLunaBinary,
   serverArguments,
+  launchArguments,
   resolveSysroot,
   isNameResolutionDiagnostic,
   filterLspDiagnostics,

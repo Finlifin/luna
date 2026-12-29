@@ -18,7 +18,7 @@ function loadExtension(vscode, LspClient, spawn) {
     if (parent?.filename === file) {
       if (name === "vscode") return vscode;
       if (name === "./lsp_client") return { ...rpc, LspClient };
-      if (name === "child_process") return { spawn };
+      if (name === "child_process") return { spawn, execFile: (_, args, opts, done) => done(null, "Usage: luna serve lsp") };
     }
     return load.call(this, name, parent, main);
   };
@@ -150,6 +150,7 @@ module.exports = async function testEditSnapshots() {
   const extension = loadExtension(vscode, Client, spawn);
   try {
     await extension.activate({ extensionPath: __dirname, subscriptions: [] });
+    assert.deepStrictEqual(client.args.slice(0, 3), ["serve", "lsp", "--stdio"]);
     let owner = open("api.fl");
     let peer = open("caller.fl");
     const plan = { changes: { [owner.uri]: textEdits, [peer.uri]: textEdits } };

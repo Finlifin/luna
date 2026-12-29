@@ -366,6 +366,10 @@ async function testExtensionModuleLoadsWithStubVscode() {
       ext.serverArguments("/tmp/library", [], true),
       ["lsp", "--stdio", "--sysroot", "/tmp/library", "--ignore-resolve-errors"]
     );
+    assert.deepStrictEqual(
+      ext.serverArguments("/tmp/library", [], true, true),
+      ["serve", "lsp", "--stdio", "--sysroot", "/tmp/library", "-Z", "lsp-ignore-resolve-errors"]
+    );
     const sysroot = ext.resolveSysroot(EXT_ROOT, "");
     assert.strictEqual(sysroot, path.join(REPO_ROOT, "library"));
 
@@ -458,7 +462,7 @@ async function testLiveLunaRoundtripIfAvailable() {
 
   console.log(`[smoke_test] testing live luna lsp: ${lunaBin}`);
   const { LspClient } = require(path.join(EXT_ROOT, "src", "lsp_client.js"));
-  const { serverArguments } = require(path.join(EXT_ROOT, "src", "extension.js"));
+  const { launchArguments } = require(path.join(EXT_ROOT, "src", "extension.js"));
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vscode-flurry-smoke-"));
   const filePath = path.join(tmpDir, "main.fl");
   const unformatted = "--- Compute square.\npub fn   square(x: i32) -> i32 {\n    x * x\n}\n";
@@ -467,7 +471,7 @@ async function testLiveLunaRoundtripIfAvailable() {
 
   const client = new LspClient({
     command: lunaBin,
-    args: serverArguments(path.join(REPO_ROOT, "library"), []),
+    args: await launchArguments(lunaBin, tmpDir, path.join(REPO_ROOT, "library"), []),
     cwd: tmpDir,
     logger: (line) => console.error(line),
   });
