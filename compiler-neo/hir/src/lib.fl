@@ -16,6 +16,7 @@ pub use ir.{
     HirPatTag,
     HirTakeViewKind,
     LocalUse,
+    WhereUseEdge,
 }
 pub use lower.lower_file_to_hir;
 pub use lower_clause.ParameterFlags;

@@ -16,6 +16,9 @@ fn kind_for(tag: HirItemTag) -> ?AnalUnitKind {
         .typealias_def => .alias_def,
         .fn_def
         or .fn_decl
+        or .fn_template
+        or .test_template
+        or .where_template
         or .effect_def
         or .test_def
         or .case_def

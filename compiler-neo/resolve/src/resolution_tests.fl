@@ -1610,3 +1610,56 @@ test private_nominal_leaf_reports_access_error_during_recovery {
     std.panic.assert_eq(diags.len(), 1usize);
     std.panic.assert_eq(diags[0usize].code.*, diag_codes.E4012);
 }
+
+test where_template_visibility_reexports_flres_and_impl_use_rejection {
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
+    let dep = PackageId.new(0u16).unwrap();
+    let app = PackageId.new(1u16).unwrap();
+    let dep_file =
+        sources
+            .add(
+                "dep/lib.fl",
+                "mod inner { pub template where alloc_params { T } private template where secret { T } } "
+                "pub use inner.alloc_params as public_params;",
+            );
+    let app_file =
+        sources
+            .add(
+                "app/lib.fl",
+                "use dep.public_params; struct Vec where use public_params { x: T, }",
+            );
+    var consumer = PackageSources.new(app, sym(strings.ref, "app"), app_file);
+    consumer.add_dependency(sym(strings.ref, "dep"), dep);
+    let inputs = [PackageSources.new(dep, sym(strings.ref, "dep"), dep_file), consumer];
+    var resolved = build(inputs.as_slice(), sources.ref, strings.ref).unwrap();
+    let app_root = resolved.tree.package_root(app).unwrap();
+    let bound = resolved.tree.lookup(app_root, sym(strings.ref, "public_params")).unwrap().unwrap();
+    std.panic.assert(bound matches .where_template(_));
+
+    -- Round-trip `.flres` preserves `BindingTarget.where_template`.
+    let meta = scopes.FlresMeta {
+        abi_hash: luna_base.Digest128.ZERO,
+        upstream_key: luna_base.Digest256.blake3_str("where_template_flres"),
+        flimg_merkle: luna_base.Digest256.blake3_str("where_template_img"),
+        standalone: false,
+        sysroot_count: 0u32,
+        upstream_decl_end: resolved.next_decl_raw,
+        protocols: Vec<scopes.FlresProtocolEntry>.new(),
+        deferred_sources: Vec<scopes.FlresDeferredSource>.new(),
+        package_names: Vec<SymId>.new(),
+        module_paths: Vec<SymId>.new(),
+    }
+    let bytes = scopes.encode_flres(resolved.ref, meta.ref, sources.ref, strings.ref).unwrap();
+    var pool2 = StringPool.new();
+    var map2 = SourceMap.new();
+    var cached = scopes.decode_flres(bytes.as_slice(), map2.ref, pool2.ref).unwrap();
+    let decoded_bound = cached.base.tree.lookup(app_root, sym(pool2.ref, "public_params")).unwrap().unwrap();
+    std.panic.assert_eq(decoded_bound, bound);
+
+    -- `impl use` must reject a `template where`.
+    let bad_mount = diagnostics_for("template where p { T } struct S { impl use p; }");
+    std.panic.assert(not bad_mount.is_empty());
+    std.panic.assert_eq(bad_mount[0usize].code.*, diag_codes.E4003);
+    std.panic.assert(bad_mount[0usize].message.contains("template where"));
+}

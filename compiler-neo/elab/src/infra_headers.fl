@@ -622,6 +622,41 @@ fn header(
             binder.resolve(explicit)
         },
 
+        .where_template => {
+            -- Validate every parameter domain & default in the template's definition environment.
+            let h = input.hir;
+            let root = h.node(owner.node).unwrap();
+            for i in 0usize..root.children.len_usize() {
+                let edge = h.child(owner.node, i).unwrap();
+                let node = h.node(edge).unwrap();
+                node.element match {
+                    .clause(.clause_parameter) => {
+                        if h.child(edge, 0usize) is dom? do {
+                            let _ = binder.ref.resolve(dom)!;
+                        }
+                        if h.child(edge, 1usize) is def_val? do {
+                            let _ = binder.ref.resolve(def_val)!;
+                        }
+                    },
+                    .clause(.where_fixed) => {
+                        requirements.check_where_fixed(binder.ref, edge)!;
+                    },
+                    _ => {},
+                }
+            }
+            TermId.ty_unit
+        },
+
+        .fn_template or .test_template =>
+            binder
+                .function(
+                    owner.node,
+                    owner.modifiers,
+                    false,
+                    .abi = attrs.abi,
+                    .c_tail = tail,
+                ),
+
         _ => error ElabErr.Unsupported,
     }
 }
@@ -657,6 +692,17 @@ where
     pt.observe(Observation.new(.src_header_hash, id.raw_u32().as(u64), owner.header_hash));
     if owner.item_tag matches .const_def or .static_def or .typealias_def {
         pt.observe(Observation.new(.src_body_hash, id.raw_u32().as(u64), owner.body_hash));
+    }
+    let uses = input.hir.where_uses_slice();
+    for ui in 0usize..uses.len() {
+        let edge = uses[ui].*;
+        continue while edge.owner != owner.item_id;
+        let dep_id = input.relocate(edge.target).unwrap_or(edge.target);
+        if input.for_decl(dep_id) is dep_file? do {
+            if dep_file.owner(dep_id) is dep_owner? do {
+                pt.observe(Observation.new(.src_header_hash, dep_id.raw_u32().as(u64), dep_owner.header_hash));
+            }
+        }
     }
 
     var reported = false;

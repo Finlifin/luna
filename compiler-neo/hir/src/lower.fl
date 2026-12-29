@@ -172,6 +172,7 @@ struct Storage {
     raw: u32,
     local_start: usize,
     glob: bool = false,
+    is_where_template: bool = false,
 }
 
 derive Clone, Copy for Storage;

@@ -239,7 +239,7 @@ fn plan_node(
         dot.chain.* = start.index();
     }
 
-    mark.clause.* = tag >= AstTag.clause_requires and tag <= AstTag.clause_param;
+    mark.clause.* = tag >= AstTag.clause_requires and tag <= AstTag.clause_where_use;
     if
         tag
             matches .expr_let
@@ -272,6 +272,31 @@ fn plan_node(
                     next.compact.* = true;
                 }
             }
+        }
+    }
+
+    if tag == AstTag.item_where_template {
+        for c in 0usize..tree.child_count(id) {
+            let child = tree.child(id, c).unwrap();
+            let ctag = tree.tag(child).unwrap();
+            continue while ctag < AstTag.clause_requires or ctag > AstTag.clause_where_use;
+            let cfirst = tree.first_token(child).unwrap().index();
+            marks.get_ref(cfirst).unwrap().field.* = true;
+        }
+    }
+
+    if tag == AstTag.clause_where_use {
+        for c in 1usize..tree.child_count(id) {
+            let child = tree.child(id, c).unwrap();
+            continue while tree.tag(child) != AstTag.aux_where_rename;
+            let first_rename = tree.first_token(child).unwrap().index();
+            if
+                first_rename > 0usize
+                    and marks.get(first_rename - 1usize).unwrap().kind == TokenKind.punct_lbrace
+            {
+                marks.get_ref(first_rename - 1usize).unwrap().compact.* = true;
+            }
+            break;
         }
     }
 
@@ -671,7 +696,7 @@ fn impl_header(
     for j in (pos + 1usize)..count {
         let clause = tree.child(id, j).unwrap();
         let kind = tree.tag(clause).unwrap();
-        break while kind < AstTag.clause_requires or kind > AstTag.clause_param;
+        break while kind < AstTag.clause_requires or kind > AstTag.clause_where_use;
 
         -- Contract clauses already force a separate where group.
         return while kind != AstTag.clause_param;

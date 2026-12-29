@@ -1393,3 +1393,81 @@ test nested_type_relative_imports_bind_the_inner_token_and_keep_impl_projections
     }
     std.panic.assert(hits >= 3usize and alias and projection);
 }
+
+test where_template_lowering_preserves_angles_renames_and_rejects_position_mismatches {
+    var strings = StringPool.new();
+    let src =
+        "pub template where pair_types { T, .U: Type = T, }\n"
+        "pub struct Open where use pair_types { a: T, b: U, }\n"
+        "pub struct EmptyAngles where use pair_types<> { x: u8, }\n"
+        "pub struct Renamed where use pair_types<u8> as { U = V } { x: V, }\n";
+    let hir = build(src, strings.ref);
+
+    var templates = 0usize;
+    var open_uses = 0usize;
+    var angle_uses = 0usize;
+    var renames = 0usize;
+    for i in 0usize..hir.owner_count() {
+        if hir.owners_slice()[i].item_tag.* == HirItemTag.where_template {
+            templates += 1usize;
+        }
+    }
+    for i in 0usize..hir.node_count() {
+        let node = hir.node(HirNodeId.new(i).unwrap()).unwrap();
+        node.element match {
+            .clause(.where_use) => {
+                if node.flags == 1u16 {
+                    angle_uses += 1usize;
+                } else {
+                    open_uses += 1usize;
+                }
+            },
+            .clause(.where_rename) => {
+                std.panic.assert_eq(strings.get(node.name.unwrap()).unwrap(), "U");
+                std.panic.assert_eq(strings.get(node.token.unwrap()).unwrap(), "V");
+                renames += 1usize;
+            },
+            _ => {},
+        }
+    }
+    std.panic.assert_eq(templates, 1usize);
+    std.panic.assert_eq(open_uses, 1usize);
+    std.panic.assert_eq(angle_uses, 2usize);
+    std.panic.assert_eq(renames, 1usize);
+
+    -- Round-trip snapshot serialization preserves where_template, where_use, and where_rename.
+    var words = Vec<u32>.new();
+    snapshot.append_hir_words(hir.ref, words.ref);
+    var remap = Vec<luna_base.SymId>.new();
+    for s in 0usize..strings.len() {
+        remap.push(luna_base.SymId.new(s.as(u32)).unwrap());
+    }
+    let decoded = snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), remap.as_slice());
+    std.panic.assert(decoded.is_some());
+
+    -- Position mismatches are diagnosed directly at lowering.
+    for bad in [
+        "template where p { T } fn f() -> p { () }",
+        "template where p { T } fn f() { let _ = p; }",
+        "template where p { T } fn f use p { () }",
+        "struct S {} fn f() where use S {}",
+        "template fn tf(x: u8) -> u8; fn f() where use tf {}",
+        "mod m {} fn f() where use m {}",
+    ] {
+        let errs = lower_issues(bad);
+        std.panic.assert(not errs.is_empty());
+        std.panic.assert_eq(errs[0usize].code.*, diag_codes.E4003);
+    }
+
+    -- Sequential clause binding inside template where does not bind forward references.
+    let fwd = build("template where bad_fwd { .U: Type = T, T }", strings.ref);
+    var saw_path_t = false;
+    for i in 0usize..fwd.node_count() {
+        let node = fwd.node(HirNodeId.new(i).unwrap()).unwrap();
+        let .expr(e) = node.element else { continue; }
+        if fwd.expr_tag(e) == HirExprTag.path and node.name == strings.lookup("T") {
+            saw_path_t = true;
+        }
+    }
+    std.panic.assert(saw_path_t);
+}

@@ -7,7 +7,7 @@
     independently.
 -}
 use decl_columns.DeclColumns;
-use decl_table.DeclMeta;
+use decl_table.{DeclMeta, WhereTemplatePayload}
 use flimg.FlimgErr;
 use flimg_reader.{MappedFlimg, uint}
 use flimg_swiss.{Swiss, export_hash}
@@ -89,12 +89,21 @@ fn check_roles(raw_attributes: u32, flags: u32, abi_sym: u32, fields: u32) -> !F
                 and code != role(.transparent)
                 and (code != role(.structure) or attributes < STRUCT_DECL));
     }
-    return error FlimgErr.InvalidRecord while flags >= 128u32;
-    return error FlimgErr.InvalidRecord while flags >= 64u32
+    return error FlimgErr.InvalidRecord while flags >= 256u32;
+    let is_where_template = flags >= 128u32;
+    let low_flags = flags % 128u32;
+    return error FlimgErr.InvalidRecord while is_where_template
         and (attributes >= SPEC_DECL
             or attributes % PUBLIC_MEMBER >= C_VARIADIC
             or attributes % PACKAGE_SOURCE != 0u32
-            or flags % 64u32 >= 8u32
+            or low_flags >= 8u32
+            or abi_sym != u32.MAX
+            or fields != 0u32);
+    return error FlimgErr.InvalidRecord while low_flags >= 64u32
+        and (attributes >= SPEC_DECL
+            or attributes % PUBLIC_MEMBER >= C_VARIADIC
+            or attributes % PACKAGE_SOURCE != 0u32
+            or low_flags % 64u32 >= 8u32
             or abi_sym != u32.MAX
             or fields != 0u32);
     return error FlimgErr.InvalidRecord while abi_sym != u32.MAX and abi_sym >= 0x8000_0000u32;
@@ -418,6 +427,9 @@ fn declarations(
         if row.is_final {
             flags += 64u32;
         }
+        if row.is_where_template {
+            flags += 128u32;
+        }
         out.word(flags);
         let sig = table.signatures.get(i).unwrap();
         out
@@ -661,6 +673,52 @@ fn declarations(
             }
         }
     }
+
+    -- Portable `template where` payloads follow `effect_members` with
+    -- relocated symbol and declaration tables so downstream packages keep
+    -- definition-site identities across `.flimg` boundaries.
+    var wt_size = 0u32;
+    for i in 0usize..table.len() {
+        let range? = table.where_templates.get(i).unwrap() else { continue; }
+        return error FlimgErr.InvalidRecord while range.len() < 3u32;
+        wt_size = wt_size.checked_add(range.len()).ok_or(FlimgErr.ImageTooLarge)!;
+    }
+    out.word(wt_size);
+    var wt_base = 0u32;
+    for i in 0usize..table.len() {
+        if table.where_templates.get(i).unwrap() is range? do {
+            out.word(wt_base);
+            out.word(range.len());
+            wt_base = wt_base.checked_add(range.len()).ok_or(FlimgErr.ImageTooLarge)!;
+        } else {
+            out.word(u32.MAX);
+            out.word(0u32);
+        }
+    }
+    for i in 0usize..table.len() {
+        let range? = table.where_templates.get(i).unwrap() else { continue; }
+        let start = range.start_usize();
+        let n_syms = table.where_template_words.get(start).unwrap().as(usize);
+        let n_decls = table.where_template_words.get(start + 1usize).unwrap().as(usize);
+        let n_words = table.where_template_words.get(start + 2usize).unwrap().as(usize);
+        return error FlimgErr.InvalidRecord while 3usize + n_syms + n_decls + n_words != range.len_usize();
+        out.word(n_syms.as(u32));
+        out.word(n_decls.as(u32));
+        out.word(n_words.as(u32));
+        var pos = start + 3usize;
+        for _ in 0usize..n_syms {
+            out.word(plan.symbol(table.where_template_words.get(pos).unwrap())!);
+            pos += 1usize;
+        }
+        for _ in 0usize..n_decls {
+            out.word(plan.decl(table.where_template_words.get(pos).unwrap())!);
+            pos += 1usize;
+        }
+        for _ in 0usize..n_words {
+            out.word(table.where_template_words.get(pos).unwrap());
+            pos += 1usize;
+        }
+    }
     (plan, out)
 }
 
@@ -726,6 +784,8 @@ struct DeclTailOffsets {
     direct_start: usize,
     members_base: usize,
     member_count: u32,
+    where_base: usize,
+    where_count: u32,
 }
 
 derive Clone, Copy for DeclTailOffsets;
@@ -803,8 +863,11 @@ impl:decl_access MappedFlimg {
         let members_min = members_end + 4u64 + d.entry_count * 8u64;
         return error FlimgErr.InvalidRecord while members_min > d.byte_len;
         let member_count = self.word(.decl_table, members_end.as(usize))!;
-        return error FlimgErr.InvalidRecord while member_count % 2u32 != 0u32
-            or members_min + 4u64 * member_count.as(u64) != d.byte_len;
+        let where_end = members_min + 4u64 * member_count.as(u64);
+        let where_min = where_end + 4u64 + d.entry_count * 8u64;
+        return error FlimgErr.InvalidRecord while member_count % 2u32 != 0u32 or where_min > d.byte_len;
+        let where_count = self.word(.decl_table, where_end.as(usize))!;
+        return error FlimgErr.InvalidRecord while where_min + 4u64 * where_count.as(u64) != d.byte_len;
         self
             .decl_tail_offsets
             .set(
@@ -815,6 +878,8 @@ impl:decl_access MappedFlimg {
                     direct_start: direct_start.as(usize),
                     members_base: (members_end + 4u64).as(usize),
                     member_count: member_count,
+                    where_base: (where_end + 4u64).as(usize),
+                    where_count: where_count,
                 },
             )! {
             _ => {},
@@ -1030,6 +1095,55 @@ impl:decl_access MappedFlimg {
         decode_term_in(pool, self.image_idx.*, raw)!
     }
 
+    pub fn where_template_payload(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: u32,
+    ) -> !FlimgErr ?WhereTemplatePayload where A :- Allocator, quote a: lift *A {
+        let _ = self.decl_view(index)!;
+        let count = self.section(.decl_table).entry_count.as(usize);
+        let tail = self.decl_tail_offsets.get_copy().ok_or(FlimgErr.InvalidRecord)!;
+        let entry = self.view(.decl_table, tail.where_base + 8usize * index.as(usize), 8usize)!;
+        let start = col(entry, 0usize);
+        let len = col(entry, 1usize);
+        return null while start == u32.MAX and len == 0u32;
+        return error FlimgErr.InvalidRecord while len < 3u32;
+        let range = ExtraSlice.new(start, len).ok_or(FlimgErr.InvalidRecord)!;
+        return error FlimgErr.InvalidRecord while range.end_usize() > tail.where_count.as(usize);
+        let data =
+            self
+                .view(
+                    .decl_table,
+                    tail.where_base + 8usize * count + range.start_usize() * 4usize,
+                    range.len_usize() * 4usize,
+                )!;
+        let n_syms = col(data, 0usize).as(usize);
+        let n_decls = col(data, 1usize).as(usize);
+        let n_words = col(data, 2usize).as(usize);
+        return error FlimgErr.InvalidRecord while 3usize + n_syms + n_decls + n_words != range.len_usize();
+        var symbols = Vec<SymId>.with_capacity(n_syms);
+        var decls = Vec<DeclId>.with_capacity(n_decls);
+        var words = Vec<u32>.with_capacity(n_words);
+        var pos = 3usize;
+        for _ in 0usize..n_syms {
+            let sym =
+                pool.mapped_symbol_in(self.image_idx.*, col(data, pos)).ok_or(FlimgErr.InvalidHandle)!;
+            symbols.push(sym);
+            pos += 1usize;
+        }
+        for _ in 0usize..n_decls {
+            let decl =
+                pool.mapped_decl_in(self.image_idx.*, col(data, pos)).ok_or(FlimgErr.InvalidHandle)!;
+            decls.push(decl);
+            pos += 1usize;
+        }
+        for _ in 0usize..n_words {
+            words.push(col(data, pos));
+            pos += 1usize;
+        }
+        WhereTemplatePayload { symbols: symbols, decls: decls, words: words }
+    }
+
     pub fn effect_members(
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
@@ -1183,7 +1297,8 @@ impl:decl_access MappedFlimg {
             transparent: flags % 4u32 >= 2u32,
             public_member: public_member,
             is_spec: is_spec,
-            is_final: flags >= 64u32,
+            is_final: (flags % 128u32) >= 64u32,
+            is_where_template: flags >= 128u32,
             is_struct: raw_attrs % INHERENT_MEMBER >= STRUCT_DECL,
             minimum_alignment: minimum_alignment,
             has_field_alignment: has_field_alignment,
@@ -1634,7 +1749,13 @@ test final_headers_and_reserved_bits_are_checked_independently {
     std.panic.assert(check_roles(0u32, 72u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(0u32, 64u32, 1u32, 0u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(0u32, 64u32, u32.MAX, 1u32) matches error FlimgErr.InvalidRecord);
-    std.panic.assert(check_roles(0u32, 128u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
+    -- In v19 bit seven marks `template where` declarations (no storage, layout, ABI or fields).
+    -- Bit eight and above remain reserved.
+    check_roles(0u32, 128u32, u32.MAX, 0u32).unwrap();
+    check_roles(PACKAGE_SOURCE, 129u32, u32.MAX, 0u32).unwrap();
+    std.panic.assert(check_roles(0u32, 128u32, 1u32, 0u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(0u32, 128u32, u32.MAX, 1u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(0u32, 256u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(0u32, 0u32, 0x8000_0000u32, 0u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(C_VARIADIC, 0u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
 }
@@ -1673,10 +1794,13 @@ test indexed_vector_is_unique_even_with_valid_image_checksums {
     for row in 0usize..2usize {
         decls.word(u32.MAX);
     }
-    decls.word(0u32);
-    for row in 0usize..2usize {
-        decls.word(u32.MAX);
+    -- effect_members and where_templates columns.
+    for _ in 0usize..2usize {
         decls.word(0u32);
+        for row in 0usize..2usize {
+            decls.word(u32.MAX);
+            decls.word(0u32);
+        }
     }
     archive.add(decls).unwrap();
     archive.add(Section.new(.export_swiss_table, 0usize)).unwrap();
@@ -1978,4 +2102,59 @@ test v5_abi_and_builtin_symbol_roundtrip_above_26bit_cap {
     }
 
     std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test where_template_payload_round_trips_and_relocates_across_flimg_mount {
+    let path_a = std.fmt.format("/tmp/luna-wt-a-{}.flimg", std.process.id());
+    let path_b = std.fmt.format("/tmp/luna-wt-b-{}.flimg", std.process.id());
+    let key_a = do {
+        var up = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+        let alloc_name = up.ref.strings.intern("DefaultAllocator").unwrap();
+        let tmpl_name = up.ref.strings.intern("alloc_params").unwrap();
+        let param_name = up.ref.strings.intern("A").unwrap();
+        let alloc_decl = up.ref.decls.add(.name = alloc_name, .exported = true);
+        let tmpl_decl = up.ref.decls.add(.name = tmpl_name, .exported = true);
+        let syms = [param_name, alloc_name];
+        let decls = [alloc_decl];
+        let words = [101u32, 202u32, 303u32];
+        std
+            .panic
+            .assert(
+                up
+                    .ref
+                    .decls
+                    .set_where_template(tmpl_decl, syms.as_slice(), decls.as_slice(), words.as_slice()),
+            );
+        let k1 = up.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path_a.as_str()).unwrap();
+        let k2 = up.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path_b.as_str()).unwrap();
+        -- Determinism: repeated exports produce identical Merkle roots.
+        std.panic.assert_eq(k1, k2);
+        k1
+    }
+
+    var consumer = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    -- Pre-intern unrelated symbols so symbol IDs in consumer differ from upstream.
+    let _ = consumer.ref.strings.intern("consumer_padding_1").unwrap();
+    let _ = consumer.ref.strings.intern("consumer_padding_2").unwrap();
+    consumer.mount_upstream_flimg(path_a.as_str(), key_a).unwrap();
+    std.fs.remove_file(path_a.as_str()).unwrap();
+    std.fs.remove_file(path_b.as_str()).unwrap();
+
+    let alloc_id = DeclId.new(0u32).unwrap();
+    let tmpl_id = DeclId.new(1u32).unwrap();
+    let meta = consumer.metadata(tmpl_id).unwrap();
+    std.panic.assert(meta.is_where_template and meta.exported);
+    std.panic.assert_eq(consumer.ref.strings.get(meta.name).unwrap(), "alloc_params");
+
+    let payload = consumer.where_template_payload(tmpl_id).unwrap().unwrap();
+    std.panic.assert_eq(payload.symbols.len(), 2usize);
+    std.panic.assert_eq(consumer.ref.strings.get(payload.symbols[0usize].*).unwrap(), "A");
+    std.panic.assert_eq(consumer.ref.strings.get(payload.symbols[1usize].*).unwrap(), "DefaultAllocator");
+    std.panic.assert_eq(payload.decls.len(), 1usize);
+    std.panic.assert_eq(payload.decls[0usize].*, alloc_id);
+    std.panic.assert_eq(payload.words.len(), 3usize);
+    std.panic.assert_eq(payload.words[0usize].*, 101u32);
+    std.panic.assert_eq(payload.words[1usize].*, 202u32);
+    std.panic.assert_eq(payload.words[2usize].*, 303u32);
+    std.panic.assert(consumer.where_template_payload(alloc_id).unwrap().is_none());
 }

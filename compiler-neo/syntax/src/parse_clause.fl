@@ -125,6 +125,7 @@ where
             self.attrs()!;
 
             let tag = self.peek() match {
+                .kw_use => AstTag.clause_where_use,
                 .kw_requires => AstTag.clause_requires,
                 .kw_ensures => AstTag.clause_ensures,
                 .kw_decreases => AstTag.clause_decreases,
@@ -132,7 +133,9 @@ where
                 _ => AstTag.clause_param,
             }
 
-            if tag == AstTag.clause_param {
+            if tag == AstTag.clause_where_use {
+                self.where_use(cp)!;
+            } else if tag == AstTag.clause_param {
                 self.decl_clause(cp)!;
             } else {
                 self.bump();
@@ -159,7 +162,11 @@ where
         }
     }
 
-    fn decl_clause(*self, cp: ParseCheckpoint) -> !AllocErr void {
+    fn decl_clause(
+        *self,
+        cp: ParseCheckpoint,
+        .boundary: ParseBoundary = .stop_before_outer_block,
+    ) -> !AllocErr void {
         self.eat(.kw_quote);
         let optional = if self.dots() {
             self.pos.* += 3usize;
@@ -170,15 +177,72 @@ where
         let focus = self.tok();
         let name = self.name()!;
         if self.eat(.punct_colon) or self.eat(.punct_colon_minus) {
-            self.expr(0u8, .stop_before_outer_block)!;
+            self.expr(0u8, boundary)!;
         }
 
         -- A mandatory last clause leaves "=" for the function body.
         if optional {
             self.require(.punct_eq)!;
-            self.expr(0u8, .stop_before_outer_block)!;
+            self.expr(0u8, boundary)!;
         }
         self.finish(cp, .clause_param, .name = name, .focus = focus)
+    }
+
+    fn where_use(*self, cp: ParseCheckpoint) -> !AllocErr void {
+        let use_tok = self.tok();
+        self.bump();
+
+        let path_cp = self.mark();
+        if self.peek() == TokenKind.ident {
+            self.leaf(.expr_ident)!;
+        } else {
+            self.complain("expected a clause template path")!;
+            self.finish(path_cp, .invalid)!;
+        }
+
+        while self.peek() == TokenKind.punct_dot {
+            self.bump();
+            self.member(path_cp, .expr_projection)!;
+        }
+
+        if self.peek() == TokenKind.punct_lt {
+            let lt_tok = self.tok();
+            self.bump();
+            self.arguments(.punct_lt)!;
+            self.finish(path_cp, .expr_nf_call, .focus = lt_tok)!;
+        }
+
+        if self.eat(.kw_as) {
+            self.require(.punct_lbrace)!;
+            var rcount = 0usize;
+            while not self.list_end(.punct_rbrace) {
+                let rcp = self.mark();
+                let left_sym = self.sym();
+                if self.peek() == TokenKind.ident {
+                    self.leaf(.expr_ident)!;
+                } else {
+                    self.complain("expected exported template clause name")!;
+                    self.finish(self.mark(), .invalid)!;
+                }
+                let eq_tok = self.tok();
+                self.require(.punct_eq)!;
+                if self.peek() == TokenKind.ident {
+                    self.leaf(.expr_ident)!;
+                } else {
+                    self.complain("expected target binding name")!;
+                    self.finish(self.mark(), .invalid)!;
+                }
+                self.finish(rcp, .aux_where_rename, .name = left_sym, .focus = eq_tok)!;
+                rcount += 1usize;
+                self.comma(rcp.first_token.index(), .punct_rbrace)!;
+            }
+            if rcount == 0usize {
+                self.complain("expected at least one rename entry in 'as { ... }'")!;
+            }
+            self.require(.punct_rbrace)!;
+        }
+
+        self.finish(cp, .clause_where_use, .focus = use_tok)
     }
 
     fn outcome_cases(*self) -> !AllocErr void {

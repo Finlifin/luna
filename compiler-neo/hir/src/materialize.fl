@@ -52,7 +52,14 @@ where
             return (HirExprTag.take_view, (take.operand.raw_u32()'bitvec ++ code'bitvec).as(u64));
         }
         if frame.tag == AstTag.expr_ident and node.name.is_some() {
-            if self.stack.last().is_some_and(|parent| parent.tag == AstTag.aux_path) {
+            if
+                self
+                    .stack
+                    .last()
+                    .is_some_and(
+                        |parent| parent.tag == AstTag.aux_path or parent.tag == AstTag.aux_where_rename,
+                    )
+            {
                 return (HirExprTag.path, node.name.unwrap().raw_u32().as(u64));
             }
             return self.reference(frame, node.name.unwrap());
@@ -112,6 +119,10 @@ where
         let ast = self.ast.*;
         if frame.tag == AstTag.aux_path {
             return self.path_marks(frame.node);
+        }
+        if frame.tag == AstTag.aux_where_rename {
+            let rhs? = ast.child(frame.node, 1usize) else { return null; }
+            return ast.symbol(rhs);
         }
         let tok = frame.tag match {
             .expr_lit

@@ -1604,3 +1604,126 @@ test editor_regenerates_after_an_external_strategy_change {
     let fixed = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(fixed.exit_code, 0i32);
 }
+
+test where_template_dependency_edits_invalidate_incrementally_and_outline_works {
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let entry = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let api = std.path.join_paths(root.as_str(), "src/api.fl");
+    let site = std.path.join_paths(root.as_str(), "src/unrelated.fl");
+    let req = SemanticRequest { path: root.as_str(), file: api.as_str() }
+
+    let base_api =
+        "pub trait Alloc {}\n"
+        "pub struct DefAlloc {}\n"
+        "impl Alloc for DefAlloc {}\n"
+        "pub struct AltAlloc {}\n"
+        "impl Alloc for AltAlloc {}\n"
+        "pub struct BadAlloc {}\n"
+        "pub trait Extra {}\n"
+        "pub template where alloc_clause {\n"
+        "    .A: Type = DefAlloc,\n"
+        "    requires A :- Alloc,\n"
+        "}\n";
+    let consumer =
+        "use api.{Alloc, DefAlloc, AltAlloc, alloc_clause}\n"
+        "pub struct Buf where T, use alloc_clause { len: u32, }\n"
+        "pub fn make(n: u32) -> Buf<u8, .A = AltAlloc> where use alloc_clause { Buf<u8, .A = AltAlloc> { len: n } }\n"
+        "pub fn default_buf() -> Buf<u8> { Buf<u8> { len: 1u32 } }\n"
+        "pub fn run() -> u32 { let b = make<.A = DefAlloc>(3u32); let d = default_buf(); b.len + d.len }\n";
+
+    var engine = session();
+    engine.set_overlay(entry.as_str(), "pub mod api; pub mod unrelated;").unwrap();
+    engine.set_overlay(api.as_str(), base_api).unwrap();
+    engine.set_overlay(site.as_str(), consumer).unwrap();
+
+    -- 1. Baseline check + outline recognizes `template where` cleanly.
+    let first = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(first.exit_code, 0i32);
+    let outlined = engine.execute_semantic(.outline_cmd, req).unwrap();
+    std.panic.assert_eq(outlined.exit_code, 0i32);
+    std.panic.assert(outlined.payload.contains("alloc_clause"));
+
+    -- 2. Edit dependency template DEFAULT to violate `A :- Alloc` -> incremental check rejects.
+    let bad_default_api =
+        "pub trait Alloc {}\n"
+        "pub struct DefAlloc {}\n"
+        "impl Alloc for DefAlloc {}\n"
+        "pub struct AltAlloc {}\n"
+        "impl Alloc for AltAlloc {}\n"
+        "pub struct BadAlloc {}\n"
+        "pub trait Extra {}\n"
+        "pub template where alloc_clause {\n"
+        "    .A: Type = BadAlloc,\n"
+        "    requires A :- Alloc,\n"
+        "}\n";
+    engine.set_overlay(api.as_str(), bad_default_api).unwrap();
+    let bad_default = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(bad_default.exit_code, 1i32);
+
+    -- Verify clean check agrees with incremental check.
+    var clean1 = session();
+    clean1.set_overlay(entry.as_str(), "pub mod api; pub mod unrelated;").unwrap();
+    clean1.set_overlay(api.as_str(), bad_default_api).unwrap();
+    clean1.set_overlay(site.as_str(), consumer).unwrap();
+    std.panic.assert_eq(clean1.execute_semantic(.check_cmd, req).unwrap().exit_code, 1i32);
+
+    -- Recover after reverting default.
+    engine.set_overlay(api.as_str(), base_api).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+
+    -- 3. Edit dependency template CONSTRAINT -> incremental check rejects & recovers.
+    let bad_constraint_api =
+        "pub trait Alloc {}\n"
+        "pub struct DefAlloc {}\n"
+        "impl Alloc for DefAlloc {}\n"
+        "pub struct AltAlloc {}\n"
+        "impl Alloc for AltAlloc {}\n"
+        "pub struct BadAlloc {}\n"
+        "pub trait Extra {}\n"
+        "pub template where alloc_clause {\n"
+        "    .A: Type = DefAlloc,\n"
+        "    requires A :- Alloc,\n"
+        "    requires A :- Extra,\n"
+        "}\n";
+    engine.set_overlay(api.as_str(), bad_constraint_api).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 1i32);
+    engine.set_overlay(api.as_str(), base_api).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+
+    -- 4. Edit dependency template LABEL (`.A` -> `.MyAlloc`) -> incremental check rejects & recovers.
+    let bad_label_api =
+        "pub trait Alloc {}\n"
+        "pub struct DefAlloc {}\n"
+        "impl Alloc for DefAlloc {}\n"
+        "pub struct AltAlloc {}\n"
+        "impl Alloc for AltAlloc {}\n"
+        "pub struct BadAlloc {}\n"
+        "pub trait Extra {}\n"
+        "pub template where alloc_clause {\n"
+        "    .MyAlloc: Type = DefAlloc,\n"
+        "    requires MyAlloc :- Alloc,\n"
+        "}\n";
+    engine.set_overlay(api.as_str(), bad_label_api).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 1i32);
+    engine.set_overlay(api.as_str(), base_api).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+
+    -- 5. Semantic-preserving internal refactor (factoring via nested `template where`) succeeds.
+    let refactored_api =
+        "pub trait Alloc {}\n"
+        "pub struct DefAlloc {}\n"
+        "impl Alloc for DefAlloc {}\n"
+        "pub struct AltAlloc {}\n"
+        "impl Alloc for AltAlloc {}\n"
+        "pub struct BadAlloc {}\n"
+        "pub trait Extra {}\n"
+        "template where inner_alloc {\n"
+        "    .A: Type = DefAlloc,\n"
+        "    requires A :- Alloc,\n"
+        "}\n"
+        "pub template where alloc_clause {\n"
+        "    use inner_alloc,\n"
+        "}\n";
+    engine.set_overlay(api.as_str(), refactored_api).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+}

@@ -288,6 +288,18 @@ impl Import {
     fn install_mount(*self, tree: *ModuleTree, slot: Slot) -> #emit_diag !ResolveErr void {
         let target = slot.entry.target match {
             .named_impl(id) or .named_derive(id) => id,
+            .where_template(_) => {
+                report_import(
+                    tree,
+                    report(
+                        diag_codes.E4003,
+                        self.span.*,
+                        "`impl use` requires a named implementation, not a `template where`",
+                        "Use `where use ...` inside a `where` clause to import a clause template, or mount an `impl:name`.",
+                    ),
+                )#;
+                return error ResolveErr.InvalidPath;
+            },
             _ => {
                 report_import(
                     tree,

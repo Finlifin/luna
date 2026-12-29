@@ -95,7 +95,10 @@ fn measure(marks: *Vec<Mark>, input: str) {
             }
         }
 
-        if mark.kind == TokenKind.kw_where {
+        if
+            mark.kind == TokenKind.kw_where
+                and (i == 0usize or marks.get(i - 1usize).unwrap().kind != TokenKind.kw_template)
+        {
             start_where(marks, i, barriers);
         }
 

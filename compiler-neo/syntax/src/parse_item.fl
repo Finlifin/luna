@@ -164,6 +164,12 @@ where
                         header,
                         template_head.select(AstTag.item_test_template, AstTag.item_test),
                     )!,
+            .kw_where if template_head => {
+                if flags != FnModifiers.NONE {
+                    self.complain("clause templates do not accept function modifiers")!;
+                }
+                self.where_template(cp, header)!;
+            },
             .kw_effect => self.callable(cp, header, .item_effect)!,
             .kw_case => self.callable(cp, header, .item_case)!,
             .kw_predicate => self.callable(cp, header, .item_predicate)!,
@@ -409,5 +415,56 @@ where
         self.clauses()!;
         self.members(tag)!;
         self.finish(cp, tag, .name = key, .focus = focus, .header = header)
+    }
+
+    fn where_template(*self, cp: ParseCheckpoint, header: Header) -> !AllocErr void {
+        let focus = self.tok();
+        let key = self.name()!;
+        self.require(.punct_lbrace)!;
+        var count = 0usize;
+        while not self.list_end(.punct_rbrace) {
+            let item_cp = self.mark();
+            self.attrs()!;
+            self.peek() match {
+                .kw_use => self.where_use(item_cp)!,
+                .kw_requires => {
+                    self.bump();
+                    let label = if self.eat(.punct_colon) { self.name()! } else { null }
+                    self.expr(0u8, .unrestricted)!;
+                    self.finish(item_cp, .clause_requires, .name = label)!;
+                },
+                .kw_ensures or .kw_decreases or .kw_outcomes => {
+                    self
+                        .complain(
+                            "clause templates only allow declaration clauses, requires clauses, and nested uses",
+                        )!;
+                    let kind = self.peek() match {
+                        .kw_ensures => AstTag.clause_ensures,
+                        .kw_decreases => AstTag.clause_decreases,
+                        _ => AstTag.clause_outcomes,
+                    }
+                    self.bump();
+                    let label = if kind != AstTag.clause_outcomes and self.eat(.punct_colon) {
+                        self.name()!
+                    } else {
+                        null
+                    }
+                    if kind == AstTag.clause_outcomes and self.peek() == TokenKind.kw_case {
+                        self.outcome_cases()!;
+                    } else {
+                        self.expr(0u8, .unrestricted)!;
+                    }
+                    self.finish(item_cp, kind, .name = label)!;
+                },
+                _ => self.decl_clause(item_cp, .boundary = .unrestricted)!,
+            }
+            count += 1usize;
+            self.comma(item_cp.first_token.index(), .punct_rbrace)!;
+        }
+        if count == 0usize {
+            self.complain("expected at least one clause in template where")!;
+        }
+        self.require(.punct_rbrace)!;
+        self.finish(cp, .item_where_template, .name = key, .focus = focus, .header = header)
     }
 }

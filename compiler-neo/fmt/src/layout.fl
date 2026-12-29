@@ -547,6 +547,7 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let text = self.slice(self.start(i), self.end(i));
         let clause =
             mark.kind == TokenKind.kw_where
+                and (i == 0usize or self.kind(i - 1usize) != TokenKind.kw_template)
                 and not mark.multiline
                 and mark.list_end.is_some()
                 and self.lines.current.*.is_some();
@@ -600,7 +601,10 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
         self.last.* = edge;
         self.last_end.* = self.end(i);
-        if mark.kind == TokenKind.kw_where {
+        if
+            mark.kind == TokenKind.kw_where
+                and (i == 0usize or self.kind(i - 1usize) != TokenKind.kw_template)
+        {
             self.clauses.* = mark.multiline;
         }
         i
