@@ -91,7 +91,7 @@ where
                 }
             }
         } else {
-            inline if enum_encoding(Self) == 2u8 {
+            inline if enum_encoding(Self) == 2u8 or enums.fieldless(Self) {
                 unsafe { read(self) }
             } else {
                 const variants = Self.variants();

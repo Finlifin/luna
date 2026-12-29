@@ -200,6 +200,131 @@ fn walk_variants(
     }
 }
 
+const DUPLICATE_LEAF_SENTINEL: u32 = u32.MAX - 1u32;
+
+struct RootVariantMember {
+    node: HirNodeId,
+    is_group: bool,
+    ambiguous: bool = false,
+}
+
+derive Copy, Clone for RootVariantMember;
+
+-- Cached per-enum leaf order and name/node lookup tables built once per
+-- elaboration unit so repeated variant lookups stay O(1) while preserving
+-- exact encoding order, grouped path resolution, and duplicate ambiguity.
+pub struct LeafVariantIndex {
+    pub leaves: Vec<HirNodeId>,
+    by_name: std.collections.HashMap<luna_base.SymId, u32>,
+    by_node: std.collections.HashMap<HirNodeId, u32>,
+    root_members: std.collections.HashMap<luna_base.SymId, RootVariantMember>,
+}
+
+impl LeafVariantIndex {
+    pub fn build(file: UnitInput, root: HirNodeId) -> !ElabErr Self {
+        var list = Vec<HirNodeId>.new();
+        leaves(file, root, list.ref, 0u32)!;
+        return error ElabErr.BudgetExhausted while list.len() >= DUPLICATE_LEAF_SENTINEL.as(usize);
+
+        let h = file.hir;
+        var by_name = std.collections.HashMap<luna_base.SymId, u32>.with_capacity(list.len());
+        var by_node = std.collections.HashMap<HirNodeId, u32>.with_capacity(list.len());
+        for i in 0usize..list.len() {
+            let id = list.get(i).unwrap();
+            let ordinal = i.as(u32);
+            if by_node.contains_key(id) {
+                let _ = by_node.insert(id, DUPLICATE_LEAF_SENTINEL);
+            } else {
+                let _ = by_node.insert(id, ordinal);
+            }
+            if h.node(id).unwrap().name is sym? do {
+                if by_name.contains_key(sym) {
+                    let _ = by_name.insert(sym, DUPLICATE_LEAF_SENTINEL);
+                } else {
+                    let _ = by_name.insert(sym, ordinal);
+                }
+            }
+        }
+
+        let parent = h.node(root).ok_or(ElabErr.InvalidDeclaration)!;
+        var root_members = std
+            .collections
+            .HashMap<luna_base.SymId, RootVariantMember>
+            .with_capacity(parent.children.len_usize());
+        for i in 0usize..parent.children.len_usize() {
+            let id = h.child(root, i).ok_or(ElabErr.InvalidDeclaration)!;
+            let member = h.node(id).ok_or(ElabErr.InvalidDeclaration)!;
+            continue while not (member.element matches .clause(.enum_variant));
+            let sym? = member.name else { continue; }
+            if root_members.contains_key(sym) {
+                let _ = root_members.insert(
+                    sym,
+                    RootVariantMember { node: id, is_group: member.flags == 1u16, ambiguous: true },
+                );
+            } else {
+                let _ = root_members.insert(
+                    sym,
+                    RootVariantMember { node: id, is_group: member.flags == 1u16, ambiguous: false },
+                );
+            }
+        }
+
+        Self {
+            leaves: list,
+            by_name: by_name,
+            by_node: by_node,
+            root_members: root_members,
+        }
+    }
+
+    pub fn lookup(
+        *self,
+        scope: UnitInput,
+        name: luna_base.SymId,
+        target: ?HirNodeId,
+    ) -> !ElabErr ?Tuple<u32, HirNodeId> {
+        if target is target_id? do {
+            let slot? = self.by_node.get(target_id) else { return null; }
+            let entry = scope.hir.node(target_id).unwrap();
+            return null while entry.name != name;
+            return error ElabErr.Ambiguous while slot == DUPLICATE_LEAF_SENTINEL;
+            return (slot, target_id);
+        }
+        let slot? = self.by_name.get(name) else { return null; }
+        return error ElabErr.Ambiguous while slot == DUPLICATE_LEAF_SENTINEL;
+        (slot, self.leaves.get(slot.as(usize)).unwrap())
+    }
+
+    pub fn ordinal_of(*self, id: HirNodeId) -> ?u32 {
+        let slot = self.by_node.get(id)?;
+        return slot while slot != DUPLICATE_LEAF_SENTINEL;
+        for i in 0usize..self.leaves.len() {
+            return i.as(u32) while self.leaves.get(i).unwrap() == id;
+        }
+        null
+    }
+
+    pub fn resolve_path(
+        *self,
+        file: UnitInput,
+        path: Slice<luna_base.SymId>,
+    ) -> !ElabErr ?EnumPathMatch {
+        return null while path.is_empty();
+        let first? = self.root_members.get(path[0usize].*) else { return null; }
+        return error ElabErr.Ambiguous while first.ambiguous;
+        if path.len() == 1usize {
+            return if first.is_group {
+                EnumPathMatch.group(first.node)
+            } else {
+                EnumPathMatch.leaf(first.node)
+            }
+        }
+        return null while not first.is_group;
+        let rest = path.slice(1usize, path.len()).unwrap();
+        resolve_variant_path(file, first.node, rest)
+    }
+}
+
 -- A variant has one logical list of payload fields. In particular,
 -- selector bits and unnamed pattern segments never occupy field slots.
 struct VariantField {
@@ -1017,4 +1142,114 @@ test associated_slots_retain_their_phase_after_mount {
         .panic
         .assert(luna_resolution.signature_phase(reader.ref, staged, computed).unwrap() == .comptime_phase);
     std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test leaf_variant_index_preserves_order_groups_ambiguity_and_scales_to_large_enums {
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    var fc = Fcu.new(target);
+    let grouped_src =
+        "enum Grouped {\n"
+        "    alpha,\n"
+        "    left.{ shared, only_left },\n"
+        "    right.{ shared, only_right },\n"
+        "    omega,\n"
+        "}\n";
+    let file = expr_tests.frontend(grouped_src, fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    let decl = infra_tests.find(fc.ref, input, "Grouped");
+    let owner = input.owner(decl).unwrap();
+
+    var linear = Vec<HirNodeId>.new();
+    leaves(input, owner.node, linear.ref, 0u32).unwrap();
+    let index = LeafVariantIndex.build(input, owner.node).unwrap();
+
+    -- Exact leaf count and encoding order match `leaves(...)`.
+    std.panic.assert_eq(index.leaves.len(), linear.len());
+    std.panic.assert_eq(index.leaves.len(), 6usize);
+    for i in 0usize..linear.len() {
+        let leaf = linear.get(i).unwrap();
+        std.panic.assert_eq(index.leaves.get(i).unwrap(), leaf);
+        std.panic.assert_eq(index.ordinal_of(leaf), i.as(u32));
+    }
+
+    let s_alpha = fc.ref.strings.intern("alpha").unwrap();
+    let s_shared = fc.ref.strings.intern("shared").unwrap();
+    let s_only_left = fc.ref.strings.intern("only_left").unwrap();
+    let s_only_right = fc.ref.strings.intern("only_right").unwrap();
+    let s_omega = fc.ref.strings.intern("omega").unwrap();
+    let s_left = fc.ref.strings.intern("left").unwrap();
+    let s_right = fc.ref.strings.intern("right").unwrap();
+    let s_missing = fc.ref.strings.intern("missing").unwrap();
+
+    -- Unique unqualified lookups return exact ordinals and node IDs.
+    std.panic.assert_eq(index.ref.lookup(input, s_alpha, null).unwrap(), (0u32, linear.get(0usize).unwrap()));
+    std
+        .panic
+        .assert_eq(index.ref.lookup(input, s_only_left, null).unwrap(), (2u32, linear.get(2usize).unwrap()));
+    std
+        .panic
+        .assert_eq(index.ref.lookup(input, s_only_right, null).unwrap(), (4u32, linear.get(4usize).unwrap()));
+    std.panic.assert_eq(index.ref.lookup(input, s_omega, null).unwrap(), (5u32, linear.get(5usize).unwrap()));
+    std.panic.assert(index.ref.lookup(input, s_missing, null).unwrap().is_none());
+
+    -- Duplicate leaf name without explicit `.target` still reports `ElabErr.Ambiguous`.
+    std.panic.assert(index.ref.lookup(input, s_shared, null) matches error ElabErr.Ambiguous);
+
+    -- Explicit `.target` disambiguates duplicates and rejects mismatched names.
+    let left_shared = linear.get(1usize).unwrap();
+    let right_shared = linear.get(3usize).unwrap();
+    std.panic.assert_eq(index.ref.lookup(input, s_shared, left_shared).unwrap(), (1u32, left_shared));
+    std.panic.assert_eq(index.ref.lookup(input, s_shared, right_shared).unwrap(), (3u32, right_shared));
+    std.panic.assert(index.ref.lookup(input, s_alpha, right_shared).unwrap().is_none());
+
+    -- Path resolution agrees with `resolve_variant_path` on root, group, nested, and missing paths.
+    let p_alpha = [s_alpha];
+    let p_left = [s_left];
+    let p_left_shared = [s_left, s_shared];
+    let p_right_shared = [s_right, s_shared];
+    let p_missing = [s_missing];
+    std
+        .panic
+        .assert_eq(
+            index.ref.resolve_path(input, p_alpha.as_slice()).unwrap(),
+            resolve_variant_path(input, owner.node, p_alpha.as_slice()).unwrap(),
+        );
+    std
+        .panic
+        .assert_eq(
+            index.ref.resolve_path(input, p_left.as_slice()).unwrap(),
+            resolve_variant_path(input, owner.node, p_left.as_slice()).unwrap(),
+        );
+    std
+        .panic
+        .assert_eq(
+            index.ref.resolve_path(input, p_left_shared.as_slice()).unwrap(),
+            EnumPathMatch.leaf(left_shared),
+        );
+    std
+        .panic
+        .assert_eq(
+            index.ref.resolve_path(input, p_right_shared.as_slice()).unwrap(),
+            EnumPathMatch.leaf(right_shared),
+        );
+    std.panic.assert(index.ref.resolve_path(input, p_missing.as_slice()).unwrap().is_none());
+
+    -- Large enum O(1) lookup verification (2000 variants).
+    var big_src = String.from_str("enum Big {\n");
+    for i in 0usize..2000usize {
+        big_src.push_str(std.fmt.format("    v{},\n", i).as_str());
+    }
+    big_src.push_str("}\n");
+    let big_file = expr_tests.frontend(big_src.as_str(), fc.ref.strings);
+    let big_input = UnitInput.new(big_file.ref, ingest.ingest_file(fc.ref, big_file.ref)).unwrap();
+    let big_decl = infra_tests.find(fc.ref, big_input, "Big");
+    let big_owner = big_input.owner(big_decl).unwrap();
+    let big_index = LeafVariantIndex.build(big_input, big_owner.node).unwrap();
+    std.panic.assert_eq(big_index.leaves.len(), 2000usize);
+    for i in 0usize..2000usize {
+        let sym = fc.ref.strings.intern(std.fmt.format("v{}", i).as_str()).unwrap();
+        let (ord, nid) = big_index.ref.lookup(big_input, sym, null).unwrap().unwrap();
+        std.panic.assert_eq(ord, i.as(u32));
+        std.panic.assert_eq(nid, big_index.leaves.get(i).unwrap());
+    }
 }

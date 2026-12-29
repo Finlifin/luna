@@ -189,6 +189,8 @@ struct Vm {
     observed: Vec<luna_fcu.Observation> = Vec<luna_fcu.Observation>.new(),
     tier1_active: u32 = 0u32,
     tier0_active: u32 = 0u32,
+    gc_inhibit: u32 = 0u32,
+    gc_extra_roots: Vec<ComptimeVal> = Vec<ComptimeVal>.new(),
     build_origins: Vec<engine.BuildObjectOrigin> = Vec<engine.BuildObjectOrigin>.new(),
     target_origins: Vec<Tuple<ComptimeVal, u16>> = Vec<Tuple<ComptimeVal, u16>>.new(),
 
@@ -424,6 +426,12 @@ impl Vm {
                 roots.push(st.payload);
             }
         }
+        for i in 0usize..self.gc_extra_roots.len() {
+            let v = self.gc_extra_roots[i].*;
+            if v.is_arena_handle() or v.as_code().is_some() {
+                roots.push(v);
+            }
+        }
         for i in 0usize..extra.len() {
             let v = extra[i].*;
             if v.is_arena_handle() or v.as_code().is_some() {
@@ -434,6 +442,10 @@ impl Vm {
         let remap = self.arena.compact(self.pool.*, roots.as_slice());
         let rslice = remap.as_slice();
         return remap while rslice.is_empty();
+
+        for i in 0usize..self.gc_extra_roots.len() {
+            self.gc_extra_roots[i].* = arena.remap_val(self.gc_extra_roots[i].*, rslice);
+        }
 
         for i in 0usize..self.slots.cells.len() {
             if self.slots.cells[i].val.* is v? do {
@@ -870,7 +882,10 @@ impl Vm {
             values.push(ComptimeVal.from_term_id(item));
         }
 
-        let value = self.external(decl, values.as_slice(), .instance = instance)#!;
+        self.gc_inhibit.* += 1u32;
+        let value_res = self.external(decl, values.as_slice(), .instance = instance)#;
+        self.gc_inhibit.* -= 1u32;
+        let value = value_res!;
         let answer = self.arena.freeze_to_term(pool, value, domain, .local = self.pool_local.*)!;
         return error ComptimeErr.InvalidValue while domain == TermId.ty_type and pool.sort(answer) != .ty;
         answer

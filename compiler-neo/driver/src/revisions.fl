@@ -22,6 +22,7 @@ struct Revision {
     syntax_budget: usize = 0usize,
     previous_tree: ?luna_resolve.ModuleTree = null,
     previous_sources: ?source_map.SourceMap = null,
+    saved_sources: ?source_map.SourceMap = null,
     identical: Vec<bool> = Vec<bool>.new(),
     generated: Vec<usize> = Vec<usize>.new(),
     hirs: Vec<FileHir> = Vec<FileHir>.new(),
@@ -45,6 +46,9 @@ struct Revision {
     previous_pre_wt: std.collections.HashMap<u32, Vec<u32>> = std.collections.HashMap<u32, Vec<u32>>.new(),
     pre_wt: std.collections.HashMap<u32, Vec<u32>> = std.collections.HashMap<u32, Vec<u32>>.new(),
     changed: Vec<bool> = Vec<bool>.new(),
+    span_shifted: Vec<bool> = Vec<bool>.new(),
+    build_drifted: bool = false,
+    had_retry: bool = false,
     previous: Vec<outline.Hit> = Vec<outline.Hit>.new(),
     awaiting_body: Vec<DeclId> = Vec<DeclId>.new(),
     additional: Vec<bool> = Vec<bool>.new(),
@@ -100,6 +104,29 @@ fn reject(reason: str, index: usize) -> bool {
         eprintln("[resident] rebuild={} index={}", reason, index);
     }
     false
+}
+
+fn decl_bytes_identical(
+    old_map: *source_map.SourceMap,
+    new_map: *source_map.SourceMap,
+    old_span: ?luna_base.DiagSpan,
+    new_span: ?luna_base.DiagSpan,
+) -> bool {
+    let a? = old_span else { return false; }
+    let b? = new_span else { return false; }
+    return false while a.expansion != b.expansion or a.len != b.len;
+    let len = a.len.as(usize);
+    let a_start = a.start.as(usize);
+    let b_start = b.start.as(usize);
+    let old_text? = old_map.text(a.file) else { return false; }
+    let new_text? = new_map.text(b.file) else { return false; }
+    let old_bytes = luna_base.str_as_bytes(old_text);
+    let new_bytes = luna_base.str_as_bytes(new_text);
+    return false while a_start + len > old_bytes.len() or b_start + len > new_bytes.len();
+    for k in 0usize..len {
+        return false while old_bytes[a_start + k].* != new_bytes[b_start + k].*;
+    }
+    true
 }
 
 -- Frozen structure products are local to a generating declaration.
@@ -377,11 +404,12 @@ impl Revision {
         self.source_count.* = count;
         let mapped = self.map_expansions(tree, map.len());
         let old? = previous else { return Vec<FileHir>.new(); }
-        let comparable = if previous_map is before? do {
-            if before.ref.is_empty() {
+        var old_sources = previous_map;
+        let comparable = if old_sources.ref is before? do {
+            if before.is_empty() {
                 tree.expansions.is_empty()
             } else {
-                self.matching_sources(before.ref, map)
+                self.matching_sources(before, map)
             }
         } else {
             tree.expansions.is_empty()
@@ -397,6 +425,7 @@ impl Revision {
         }
         self.binding_prefix.* = prefix.unwrap();
         self.reuse_index.* = true;
+        self.saved_sources.* = old_sources;
         let saved? = self.previous_hirs else { return Vec<FileHir>.new(); }
         if saved.is_empty() or saved.len() > count {
             self.previous_hirs.* = null;
@@ -554,7 +583,10 @@ impl Revision {
     }
 
     fn retraced(*self, index: usize) -> bool =
-        not self.incremental.* or self.changed[index].* or self.additional.get(index).unwrap_or(false);
+        not self.incremental.*
+            or self.changed[index].*
+            or self.span_shifted.get(index).unwrap_or(false)
+            or self.additional.get(index).unwrap_or(false);
 
     fn trace(
         *self,
@@ -575,7 +607,7 @@ impl Revision {
         let resumed = self.resume_bodies.* and not self.stopped_at_contracts.*;
         for i in 0usize..count {
             files.push(FileReads { file: i, count: count });
-            additional.push(resumed);
+            additional.push(resumed or self.span_shifted.get(i).unwrap_or(false));
         }
         for i in 0usize..inputs.len() {
             cancellation.checkpoint(cancel)!;
@@ -829,8 +861,77 @@ impl Revision {
         true
     }
 
-    fn prepare(*self, fc: *Fcu, files: *Vec<FileHir>, count: usize) {
+    fn all_dirty_trivia_only(
+        *self,
+        fc: *Fcu,
+        files: *Vec<FileHir>,
+        renames: Slice<Tuple<DeclId, luna_base.SymId>>,
+        old_sources: ?*source_map.SourceMap,
+        new_sources: ?*source_map.SourceMap,
+    ) -> bool {
+        return false while self.resume_bodies.*
+            or self.build_drifted.*
+            or self.had_retry.*
+            or not self.contract_files.is_empty()
+            or not self.pending_bodies.is_empty()
+            or not self.generated.is_empty()
+            or not renames.is_empty();
+        let prev_map? = old_sources else { return false; }
+        let cur_map? = new_sources else { return false; }
+
+        var any_dirty = false;
+        var cursor = 0usize;
+        for i in 0usize..files.len() {
+            let file = files[i];
+            let owners = file.owners_slice();
+            if not self.changed[i].* {
+                cursor += owners.len();
+                continue;
+            }
+            any_dirty = true;
+            return false while file.pkg.*.index() >= self.binding_prefix.*;
+            let origin = self.physical(file.file.*);
+            let text_equal = self.identical.get(origin).unwrap_or(false);
+            for j in 0usize..owners.len() {
+                let id? = DeclId.from_index(cursor) else { return false; }
+                cursor += 1usize;
+                let prior? = fc.decls.source(id) else { return false; }
+                let old = prior.owner;
+                let new = owners[j].*;
+                return false while old.name != new.name
+                    or old.header_hash != new.header_hash
+                    or old.body_hash != new.body_hash;
+                if
+                    not text_equal
+                        and (new.item_tag
+                            matches .fn_def
+                            or .fn_decl
+                            or .test_def
+                            or .case_def
+                            or .predicate_def)
+                        and fc.decls.has_cached_body(id)
+                {
+                    return false while not decl_bytes_identical(
+                        prev_map,
+                        cur_map,
+                        prior.declaration,
+                        file.diag_span(new.node),
+                    );
+                }
+            }
+        }
+        any_dirty
+    }
+
+    fn prepare(
+        *self,
+        fc: *Fcu,
+        files: *Vec<FileHir>,
+        count: usize,
+        .sources: ?*source_map.SourceMap = null,
+    ) {
         self.source_count.* = count;
+        let old_sources = self.saved_sources.take();
         return while self.changed.is_empty();
         var renames = Vec<Tuple<DeclId, luna_base.SymId>>.new();
         self
@@ -843,6 +944,18 @@ impl Revision {
                 let file = self.physical(files[i].file.*);
                 let dirty = self.changed[file].*;
                 self.changed.push(dirty);
+            }
+
+            let prev_opt: ?*source_map.SourceMap = if old_sources.ref is prev? do { prev } else { null }
+            if self.all_dirty_trivia_only(fc, files, renames.as_slice(), prev_opt, sources) {
+                self.span_shifted.clear();
+                for i in 0usize..files.len() {
+                    let was_dirty = self.changed[i].*;
+                    self.span_shifted.push(was_dirty);
+                    if was_dirty {
+                        self.changed[i].* = false;
+                    }
+                }
             }
 
             -- The previous synchronous analysis has joined all workers.
@@ -862,6 +975,7 @@ impl Revision {
         outcomes modify(self, file) and fc.decls_outcomes() and kill(fc.deps.state_view()) and io_effect(),
     {
         let dirty = self.changed[i].*;
+        let shifted = self.span_shifted.get(i).unwrap_or(false);
         if not dirty and i < self.source_count.* {
             self.reused_files.* += 1usize;
         }
@@ -870,33 +984,76 @@ impl Revision {
         var sources = Vec<DeclSource>.new();
         for j in 0usize..range.len_usize() {
             let id = input.decl(j).unwrap();
-
             if not dirty {
                 if fc.decls.summary(id).is_some() {
                     self.reused_bodies.* += 1usize;
                 }
-                continue;
+                continue while not shifted;
             }
 
             let owner = file.owners_slice()[j].*;
-            let start = file.diag_span(owner.node).unwrap().start;
+            let decl_span = file.diag_span(owner.node);
+            let start = decl_span.unwrap().start;
             let rel = file.node(owner.node).unwrap().span;
             let origin = if rel.is_expansion() { start } else { start - rel.rel_start() }
             let source = DeclSource {
-                declaration: file.diag_span(owner.node),
+                declaration: decl_span,
                 pkg: file.pkg.*,
                 byte_origin: origin,
                 file: file.file.*,
                 owner: owner,
             }
-
             sources.push(source);
         }
+
+        if not dirty {
+            return true while not shifted;
+            for j in 0usize..sources.len() {
+                return false while j > u32.MAX.as(usize);
+                let raw? = range.start().checked_add(j.as(u32)) else { return false; }
+                let id? = DeclId.new(raw) else { return false; }
+                let source = sources.get(j).unwrap();
+                let prior? = fc.decls.source(id) else { return false; }
+                continue while prior.declaration == source.declaration
+                    and prior.byte_origin == source.byte_origin
+                    and prior.owner == source.owner;
+                var refreshed = source;
+                refreshed.trait_impl = prior.trait_impl;
+                return false while not fc.decls.set_source(id, refreshed);
+            }
+            return true;
+        }
+
+        let can_keep_consts = not self.build_drifted.* and file.pkg.*.index() < self.binding_prefix.*;
         for j in 0usize..sources.len() {
             return false while j > u32.MAX.as(usize);
             let raw? = range.start().checked_add(j.as(u32)) else { return false; }
             let id? = DeclId.new(raw) else { return false; }
-            return false while not fc.refresh_source(id, sources.get(j).unwrap(), .reuse_body_slot = true);
+            let source = sources.get(j).unwrap();
+            let owner = source.owner;
+
+            if can_keep_consts and (owner.item_tag matches .const_def or .static_def) {
+                if fc.decls.source(id) is prior? do {
+                    let same_const =
+                        prior.owner.name == owner.name
+                            and prior.owner.header_hash == owner.header_hash
+                            and prior.owner.body_hash == owner.body_hash;
+                    let cached_const =
+                        fc.units.status(luna_fcu.AnalUnit.of(.const_val, id.raw_u32())) == .done
+                            and fc.decls.signature(id).is_some()
+                            and (fc.const_value(id)! {
+                                _ => null,
+                            })
+                                .is_some();
+                    if same_const and cached_const {
+                        var kept = source;
+                        kept.trait_impl = prior.trait_impl;
+                        return false while not fc.decls.set_source(id, kept);
+                        continue;
+                    }
+                }
+            }
+            return false while not fc.refresh_source(id, source, .reuse_body_slot = true);
         }
         true
     }

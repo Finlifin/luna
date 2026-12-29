@@ -29,28 +29,30 @@ where
                 }
             }
         } else {
-            const variants = Self.variants();
             let lv = enums.enum_variant_index(self);
             state.as(Hasher).write_usize(lv);
-            inline for vi in 0..variants.len() {
-                const v = variants.get(vi) match {
-                    x? => x,
-                    null => compilation.err("variant index out of bounds"),
-                }
-                const vfields = v.fields();
-                inline if vfields.len() > 0 {
-                    if lv == v.index() {
-                        inline for fi in 0..vfields.len() {
-                            const vf = vfields.get(fi) match {
-                                x? => x,
-                                null => compilation.err("variant field index out of bounds"),
+            inline if not enums.fieldless(Self) {
+                const variants = Self.variants();
+                inline for vi in 0..variants.len() {
+                    const v = variants.get(vi) match {
+                        x? => x,
+                        null => compilation.err("variant index out of bounds"),
+                    }
+                    const vfields = v.fields();
+                    inline if vfields.len() > 0 {
+                        if lv == v.index() {
+                            inline for fi in 0..vfields.len() {
+                                const vf = vfields.get(fi) match {
+                                    x? => x,
+                                    null => compilation.err("variant field index out of bounds"),
+                                }
+                                vf.ptr(self) match {
+                                    fp? => fp.as(Hash).hash(state),
+                                    null => {},
+                                }
                             }
-                            vf.ptr(self) match {
-                                fp? => fp.as(Hash).hash(state),
-                                null => {},
-                            }
+                            return;
                         }
-                        return;
                     }
                 }
             }

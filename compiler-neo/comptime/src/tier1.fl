@@ -89,7 +89,7 @@ fn start(
 }
 
 fn collect_tier1_gc(vm: *Vm, current: *Progress, callers: *Vec<Caller>) -> usize {
-    return 0usize while vm.tier1_active.* != 1u32 or vm.tier0_active.* != 0u32;
+    return 0usize while vm.tier1_active.* != 1u32 or vm.gc_inhibit.* != 0u32;
     let before = vm.arena.live_bytes.*;
     var extra = Vec<ComptimeVal>.new();
     if current.frame.closure.* is c? do {

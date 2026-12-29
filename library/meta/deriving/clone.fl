@@ -22,6 +22,9 @@ where
             }
             structs.comptime_construct_struct(Self, acc)
         } else {
+            if enums.fieldless(Self) {
+                return self;
+            }
             const variants = Self.variants();
             let fvals = enums.comptime_enum_variant_field_values(self);
             for vi in 0..variants.len() {

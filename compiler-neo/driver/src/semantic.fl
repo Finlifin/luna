@@ -1602,7 +1602,7 @@ where
     if revision is edit? do {
         let before = fc.decls.len();
         let synthetic = fc.decls.synth_count();
-        edit.prepare(fc, files.ref, project.original_files.*);
+        edit.prepare(fc, files.ref, project.original_files.*, .sources = sources);
         if timings.is_enabled() {
             var dirty = 0usize;
             for k in 0usize..edit.changed.len() {
@@ -1649,7 +1649,11 @@ where
         -- The interner is carried forward whenever a revision is
         -- refreshed. Tokens, operator suffixes and decoded strings in
         -- clean HIR inputs are already interned against that same pool.
-        let prepare = if revision is edit? do { not edit.incremental.* or edit.changed[i].* } else { true }
+        let prepare = if revision is edit? do {
+            not edit.incremental.* or edit.changed[i].* or edit.span_shifted.get(i).unwrap_or(false)
+        } else {
+            true
+        }
         if prepare {
             luna_elab.prepare_literals(fc, input);
         }
@@ -2144,7 +2148,17 @@ fn process_request(
 
     if cache {
         var image = Fcu.new(opts.target);
-        let tier = if vfs.is_none() { select_upstream_tier(project.ref) } else { null }
+        let tier: ?UpstreamTier = if vfs.is_none() {
+            select_upstream_tier(project.ref)
+        } else if
+            project.sysroot_count > 0usize
+                and project.primary.index() >= project.sysroot_count
+                and not sysroot_has_overlay(project.ref, sources.ref, vfs)
+        {
+            UpstreamTier { upstream_count: project.sysroot_count, key: project.sysroot_key }
+        } else {
+            null
+        }
         if cached_from(image.ref, req, project.key, cmd, .jobs = opts.jobs, .tier = tier)! is hot? do {
             -- Validate any persisted `.flobs` build observations before accepting.
             let obs_path = std.fmt.format("{}/{}.flobs", req.cache_dir, upstream_hex(project.key).as_str());
@@ -2294,14 +2308,21 @@ fn process_request(
     }
 
     -- A whole-project miss can still use the upstream image. When an overlay is
-    -- active outside sysroot, only the content-addressed sysroot prefix may mount
-    -- so overlaid user packages always elaborate fresh from `sources`.
+    -- active outside sysroot in a non-resident CLI check/build, only the
+    -- content-addressed sysroot prefix may mount so overlaid user packages always
+    -- elaborate fresh from `sources`. Resident/editor worlds stay unmounted so
+    -- navigation and incremental revisions survive across edits.
+    let allow_upstream_mount =
+        edit.warm_revisions == 0usize
+            and not editor
+            and (state.is_none() or not req.cache_dir.is_empty() or native);
     let overlay_sysroot_only =
         vfs.is_some()
+            and allow_upstream_mount
             and project.sysroot_count > 0usize
             and project.primary.index() >= project.sysroot_count
             and not sysroot_has_overlay(project.ref, sources.ref, vfs);
-    if (vfs.is_none() or overlay_sysroot_only) and edit.warm_revisions == 0usize {
+    if (vfs.is_none() or overlay_sysroot_only) and allow_upstream_mount {
         if upstream_cache_dir is udir? do {
             let selected_tier: ?UpstreamTier = if overlay_sysroot_only {
                 UpstreamTier {

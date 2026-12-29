@@ -336,3 +336,250 @@ test owned_aggregate_reuses_rows_and_matches_borrowed_budget {
     std.panic.assert(result matches error ComptimeErr.ArenaBudgetExhausted);
     std.panic.assert_eq(small.live_bytes, 0usize);
 }
+
+test tier0_to_tier1_call_collects_garbage_and_preserves_outer_handles_while_enforcing_budget {
+    var pool = SemanticPool.new();
+    let list_ty = luna_pool.TypeRef.pure_core(TermId.ty_any);
+    let i_ty = luna_pool.TypeRef.pure_core(TermId.ty_i64);
+    let b_ty = luna_pool.TypeRef.pure_core(TermId.ty_bool);
+    let u_ty = luna_pool.TypeRef.pure_core(TermId.ty_unit);
+
+    let caller_decl = luna_base.DeclId.new(10u32).unwrap();
+    let callee_decl = luna_base.DeclId.new(11u32).unwrap();
+    let runaway_decl = luna_base.DeclId.new(12u32).unwrap();
+
+    -- Callee (executed in tier1 via `Vm.external` from tier0): takes an arena
+    -- list argument, churns 120 transient lists in a loop, and returns the sum
+    -- of the preserved input element and final loop element.
+    var cb = luna_body_ir.BodyIrBuilder.new(callee_decl);
+    let in_loc =
+        cb
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: list_ty,
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let c_loc =
+        cb
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: i_ty,
+                    is_mutable: true,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let l_loc =
+        cb
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: list_ty,
+                    is_mutable: true,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let c0 = cb.push_expr(luna_body_ir.RawOp.lit_i64, 0u64, i_ty);
+    let c1 = cb.push_expr(luna_body_ir.RawOp.lit_i64, 1u64, i_ty);
+    let c120 = cb.push_expr(luna_body_ir.RawOp.lit_i64, 120u64, i_ty);
+    let init_c =
+        cb.push_expr(luna_body_ir.RawOp.let_op, luna_body_ir.pack2(c_loc.raw_u32(), c0.raw_u32()), u_ty);
+    let init_arr = cb
+        .packet_expr(
+            luna_body_ir.RawOp.array,
+            .word(1u32),
+            [luna_body_ir.BodyOperand.expr(c0)].as_slice(),
+            list_ty,
+        )
+        .unwrap();
+    let init_l =
+        cb
+            .push_expr(
+                luna_body_ir.RawOp.let_op,
+                luna_body_ir.pack2(l_loc.raw_u32(), init_arr.raw_u32()),
+                u_ty,
+            );
+
+    let rc = cb.local_read(c_loc).unwrap();
+    let cond = cb.binary(luna_body_ir.RawOp.int_lt, rc, c120, b_ty).unwrap();
+    let s1 = cb
+        .packet_expr(
+            luna_body_ir.RawOp.array,
+            .word(1u32),
+            [luna_body_ir.BodyOperand.expr(rc)].as_slice(),
+            list_ty,
+        )
+        .unwrap();
+    let c2 = cb.binary(luna_body_ir.RawOp.list_concat, s1, s1, list_ty).unwrap();
+    let c4 = cb.binary(luna_body_ir.RawOp.list_concat, c2, c2, list_ty).unwrap();
+    let c8 = cb.binary(luna_body_ir.RawOp.list_concat, c4, c4, list_ty).unwrap();
+    let st_l =
+        cb
+            .push_expr(
+                luna_body_ir.RawOp.assign_local,
+                luna_body_ir.pack2(l_loc.raw_u32(), c8.raw_u32()),
+                u_ty,
+            );
+    let inc = cb.binary(luna_body_ir.RawOp.int_add, rc, c1, i_ty).unwrap();
+    let st_c =
+        cb
+            .push_expr(
+                luna_body_ir.RawOp.assign_local,
+                luna_body_ir.pack2(c_loc.raw_u32(), inc.raw_u32()),
+                u_ty,
+            );
+    let step_blk = cb.block([st_l, st_c].as_slice(), c0, i_ty).unwrap();
+    let brk = cb.push_expr(luna_body_ir.RawOp.break_op, luna_body_ir.pack2(0u32, c0.raw_u32()), u_ty);
+    let branch = cb
+        .packet_expr(
+            luna_body_ir.RawOp.if_op,
+            .expr(cond),
+            [luna_body_ir.BodyOperand.expr(step_blk), .expr(brk)].as_slice(),
+            u_ty,
+        )
+        .unwrap();
+    let lp = cb.push_expr(luna_body_ir.RawOp.loop_op, luna_body_ir.pack2(0u32, branch.raw_u32()), u_ty);
+    let rin = cb.local_read(in_loc).unwrap();
+    let in0 = cb.binary(luna_body_ir.RawOp.index, rin, c0, i_ty).unwrap();
+    let rl = cb.local_read(l_loc).unwrap();
+    let last0 = cb.binary(luna_body_ir.RawOp.index, rl, c0, i_ty).unwrap();
+    let total = cb.binary(luna_body_ir.RawOp.int_add, in0, last0, i_ty).unwrap();
+    let callee_root = cb.block([init_c, init_l, lp].as_slice(), total, i_ty).unwrap();
+    let callee_body = cb.finish(callee_root).unwrap();
+
+    -- Caller (executed in tier0): builds an arena list `outer = [42]`, passes it
+    -- to `callee`, then reads `outer[0]` AFTER the call to confirm tier0 handles
+    -- were rooted and remapped across tier1 GC compaction.
+    var kb = luna_body_ir.BodyIrBuilder.new(caller_decl);
+    let outer_loc =
+        kb
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: list_ty,
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let v42 = kb.push_expr(luna_body_ir.RawOp.lit_i64, 42u64, i_ty);
+    let v0 = kb.push_expr(luna_body_ir.RawOp.lit_i64, 0u64, i_ty);
+    let outer_lit = kb
+        .packet_expr(
+            luna_body_ir.RawOp.array,
+            .word(1u32),
+            [luna_body_ir.BodyOperand.expr(v42)].as_slice(),
+            list_ty,
+        )
+        .unwrap();
+    let init_outer =
+        kb
+            .push_expr(
+                luna_body_ir.RawOp.let_op,
+                luna_body_ir.pack2(outer_loc.raw_u32(), outer_lit.raw_u32()),
+                u_ty,
+            );
+    let fn_val = kb.push_expr(luna_body_ir.RawOp.function, callee_decl.raw_u32().as(u64), list_ty);
+    let arg_outer = kb.local_read(outer_loc).unwrap();
+    let call_res = kb.call(fn_val, [arg_outer].as_slice(), i_ty).unwrap();
+    let after_outer = kb.local_read(outer_loc).unwrap();
+    let read_after = kb.binary(luna_body_ir.RawOp.index, after_outer, v0, i_ty).unwrap();
+    let final_sum = kb.binary(luna_body_ir.RawOp.int_add, call_res, read_after, i_ty).unwrap();
+    let caller_root = kb.block([init_outer].as_slice(), final_sum, i_ty).unwrap();
+    let caller_body = kb.finish(caller_root).unwrap();
+
+    var tight = engine.VmBudget.default_budget();
+    tight.max_arena_bytes = 4096usize;
+    let ok_res = engine.eval_tier0(pool.ref, caller_body.ref, Slice<TermId>.empty(), tight.ref)# {
+        engine.comptime_host_observe(req, k) => {
+            let reply = req match {
+                .ensure_body(d) if d == callee_decl =>
+                    engine.HostObserveReply.bytecode(engine.compile_body_to_bc(callee_body.ref).unwrap()),
+                _ => engine.HostObserveReply.rejected(ComptimeErr.HostFailed),
+            }
+            resume reply;
+        },
+        engine.comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+    -- Expected: callee returns 42 + 119 = 161, plus outer[0] = 42 -> 203.
+    std.panic.assert_eq(pool.data_of(ok_res.unwrap()), 203u32);
+
+    -- Runaway callee: genuinely accumulates live list growth until exceeding budget.
+    var rb = luna_body_ir.BodyIrBuilder.new(runaway_decl);
+    let r_loc =
+        rb
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: list_ty,
+                    is_mutable: true,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let r1 = rb.push_expr(luna_body_ir.RawOp.lit_i64, 1u64, i_ty);
+    let r_arr = rb
+        .packet_expr(
+            luna_body_ir.RawOp.array,
+            .word(1u32),
+            [luna_body_ir.BodyOperand.expr(r1)].as_slice(),
+            list_ty,
+        )
+        .unwrap();
+    let r_init =
+        rb.push_expr(luna_body_ir.RawOp.let_op, luna_body_ir.pack2(r_loc.raw_u32(), r_arr.raw_u32()), u_ty);
+    let grow = rb
+        .binary(
+            luna_body_ir.RawOp.list_concat,
+            rb.local_read(r_loc).unwrap(),
+            rb.local_read(r_loc).unwrap(),
+            list_ty,
+        )
+        .unwrap();
+    let r_store =
+        rb
+            .push_expr(
+                luna_body_ir.RawOp.assign_local,
+                luna_body_ir.pack2(r_loc.raw_u32(), grow.raw_u32()),
+                u_ty,
+            );
+    let r_lp = rb.push_expr(luna_body_ir.RawOp.loop_op, luna_body_ir.pack2(0u32, r_store.raw_u32()), u_ty);
+    let r_root = rb.block([r_init, r_lp].as_slice(), r1, i_ty).unwrap();
+    let r_body = rb.finish(r_root).unwrap();
+
+    var rk = luna_body_ir.BodyIrBuilder.new(caller_decl);
+    let r_fn = rk.push_expr(luna_body_ir.RawOp.function, runaway_decl.raw_u32().as(u64), list_ty);
+    let r_call = rk.call(r_fn, Slice<luna_body_ir.ExprId>.empty(), i_ty).unwrap();
+    let rk_body = rk.finish(r_call).unwrap();
+
+    var runaway_budget = engine.VmBudget.default_budget();
+    runaway_budget.max_arena_bytes = 4096usize;
+    let exhausted = engine.eval_tier0(pool.ref, rk_body.ref, Slice<TermId>.empty(), runaway_budget.ref)# {
+        engine.comptime_host_observe(req, k) => {
+            let reply = req match {
+                .ensure_body(d) if d == runaway_decl =>
+                    engine.HostObserveReply.bytecode(engine.compile_body_to_bc(r_body.ref).unwrap()),
+                _ => engine.HostObserveReply.rejected(ComptimeErr.HostFailed),
+            }
+            resume reply;
+        },
+        engine.comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+    std.panic.assert(exhausted matches error ComptimeErr.ArenaBudgetExhausted);
+}

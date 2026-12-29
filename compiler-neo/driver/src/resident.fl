@@ -781,6 +781,7 @@ fn apply_baseline(
     rev.checked_inputs.* = inputs;
     rev.previous_failures.* = epoch.failures;
     rev.resume_bodies.* = epoch.stopped_at_contracts;
+    rev.had_retry.* = epoch.retry_from.is_some();
     let suffix = if epoch.contract_files.is_empty() and epoch.incomplete.is_empty() {
         epoch.retry_from.unwrap_or(usize.MAX)
     } else {
@@ -805,6 +806,9 @@ fn apply_baseline(
     if mount is active_mount? do {
         if not build_obs.is_empty() {
         let drifted = active_mount.invalidated_observations(build_obs);
+        if not drifted.is_empty() {
+            rev.build_drifted.* = true;
+        }
         for di in 0usize..drifted.len() {
             let obs = drifted[di];
             var marked = false;
@@ -1570,4 +1574,136 @@ test editor_watermarks_bound_growth_independently_of_revision_age {
     let broken = live.execute_semantic(.check_cmd, request).unwrap();
     std.panic.assert_eq(broken.exit_code, 1i32);
     std.panic.assert_eq(live.check_stats().watermark_rebuilds, 2usize);
+}
+
+test resident_comment_edit_reuses_unchanged_constants_and_shifts_diagnostics {
+    var opts = requests.SessionOptions.default_options();
+    opts.no_sysroot = true;
+    opts.format = .json;
+    var live = engine.DriverEngine.new(opts);
+    live.ref.state.editor.* = true;
+
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let entry = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let file_a = std.path.join_paths(root.as_str(), "src/api.fl");
+    let file_b = std.path.join_paths(root.as_str(), "src/unrelated.fl");
+    let req = SemanticRequest { path: root.as_str() }
+
+    let entry_src =
+        "pub mod api;\n"
+        "pub mod unrelated;\n"
+        "pub fn total() -> u32 { api.read() + unrelated.other() }\n";
+    let a_src =
+        "pub const TABLE_SUM: u32 = 10u32 + 20u32 + 12u32;\n"
+        "pub fn read() -> u32 { TABLE_SUM }\n";
+    let b_src =
+        "pub const OTHER_SUM: u32 = 7u32 * 6u32;\n"
+        "pub fn other() -> u32 { OTHER_SUM }\n";
+
+    live.set_overlay(entry.as_str(), entry_src).unwrap();
+    live.set_overlay(file_a.as_str(), a_src).unwrap();
+    live.set_overlay(file_b.as_str(), b_src).unwrap();
+
+    let first = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(first.exit_code, 0i32, .message = "first exit");
+    std.panic.assert(first.diagnostics.is_empty(), .message = "first diags");
+
+    -- Comment-only edit at line 1 of file A reuses ALL files (including file A
+    -- and untouched file B) without re-evaluating constants, while updating
+    -- declaration spans accurately.
+    let comment = "-- top comment\n";
+    let a_commented = std.fmt.format("{}{}", comment, a_src);
+    let before_comment = live.check_stats();
+    live.set_overlay(file_a.as_str(), a_commented.as_str()).unwrap();
+    let after_comment = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(after_comment.exit_code, 0i32, .message = "comment exit");
+    std.panic.assert(after_comment.diagnostics.is_empty(), .message = "comment diags");
+    std.panic.assert_eq(live.check_stats().reused_files, before_comment.reused_files + 3usize, .message = "comment reused_files");
+    std.panic.assert(live.check_stats().reused_bodies > before_comment.reused_bodies, .message = "comment reused_bodies");
+
+    let def_ask = SemanticRequest {
+        path: root.as_str(),
+        file: file_a.as_str(),
+        offset: a_commented.as_str().find("TABLE_SUM }").unwrap().as(usize),
+    }
+    let def_res = live.execute_semantic(.query_cmd(.def_q), def_ask).unwrap();
+    let expected_start = a_commented.as_str().find("TABLE_SUM: u32").unwrap();
+    let shifted_const_start = std.fmt.format("\"byte_start\":{},", expected_start);
+    std.panic.assert(def_res.payload.contains(shifted_const_start.as_str()), .message = "shifted def_q span");
+    std.panic.assert(def_res.payload.contains("\"line\":2,"), .message = "shifted def_q line");
+
+    -- Editing a runtime function body in file A keeps untouched file B AND
+    -- file A's unchanged `TABLE_SUM` constant cached.
+    let a_body_edit =
+        std
+            .fmt
+            .format(
+                "{}pub const TABLE_SUM: u32 = 10u32 + 20u32 + 12u32;\n"
+                "pub fn read() -> u32 {{ TABLE_SUM + 1u32 }}\n",
+                comment,
+            );
+    let before_body = live.check_stats();
+    live.set_overlay(file_a.as_str(), a_body_edit.as_str()).unwrap();
+    let body_res = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(body_res.exit_code, 0i32, .message = "body exit");
+    std.panic.assert(live.check_stats().reused_files > before_body.reused_files, .message = "body reused_files");
+
+    -- Introducing a real error in file A and shifting it with a comment moves
+    -- the diagnostic span accurately by the inserted bytes while still reusing
+    -- untouched file B.
+    let a_broken =
+        "pub const TABLE_SUM: u32 = 10u32 + 20u32 + 12u32;\n"
+        "pub fn read() -> u32 { false }\n";
+    live.set_overlay(file_a.as_str(), a_broken).unwrap();
+    let err1 = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(err1.exit_code, 1i32, .message = "err1 exit");
+    std.panic.assert_eq(err1.diagnostics.len(), 1usize, .message = "err1 len");
+    let start1 = err1.diagnostics[0usize].primary.start.*;
+
+    let shift = "-- shift\n";
+    let a_broken_shifted = std.fmt.format("{}{}", shift, a_broken);
+    let before_shift = live.check_stats();
+    live.set_overlay(file_a.as_str(), a_broken_shifted.as_str()).unwrap();
+    let err2 = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(err2.exit_code, 1i32, .message = "err2 exit");
+    std.panic.assert_eq(err2.diagnostics.len(), 1usize, .message = "err2 len");
+    std.panic.assert_eq(err2.diagnostics[0usize].primary.start.*, start1 + shift.len().as(u32), .message = "err2 shift");
+    std.panic.assert(live.check_stats().reused_files > before_shift.reused_files, .message = "err2 reused_files");
+
+    -- Changing the constant's value itself re-evaluates and diagnoses errors.
+    let a_bad_const =
+        "pub const TABLE_SUM: u32 = false;\n"
+        "pub fn read() -> u32 { TABLE_SUM }\n";
+    live.set_overlay(file_a.as_str(), a_bad_const).unwrap();
+    let bad_const = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(bad_const.exit_code, 1i32, .message = "bad_const exit");
+    std.panic.assert(not bad_const.diagnostics.is_empty(), .message = "bad_const diags");
+}
+
+test resident_large_fieldless_enum_derives_clone_copy_eq_without_arena_exhaustion {
+    let path = std.fmt.format("/tmp/neo-large-enum-derive-{}.fl", std.process.id());
+    var src = String.from_str("pub enum HugeOp {\n");
+    for i in 0usize..1500usize {
+        src.push_str(std.fmt.format("    op_{},\n", i).as_str());
+    }
+    src.push_str(
+        "}\n"
+        "derive Clone, Copy, Eq for HugeOp;\n"
+        "^attrs.layout.base_type(u16)\n"
+        "^attrs.layout.width(16)\n"
+        "^attrs.layout.discrete_tag\n"
+        "pub enum ScheduleTag {\n"
+        "    id: 1..1024,\n"
+        "}\n"
+        "derive Clone, Copy, Eq for ScheduleTag;\n"
+        "pub fn same(a: HugeOp, b: HugeOp) -> bool { a.clone() == b }\n",
+    );
+    var opts = requests.SessionOptions.default_options();
+    opts.no_cache = true;
+    var driver = engine.DriverEngine.new(opts);
+    driver.set_overlay(path.as_str(), src.as_str()).unwrap();
+    let req = SemanticRequest { path: path.as_str(), sysroot: "library" }
+    let res = driver.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(res.exit_code, 0i32);
+    std.panic.assert(res.diagnostics.is_empty());
 }
