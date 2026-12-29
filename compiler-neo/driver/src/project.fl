@@ -1073,8 +1073,6 @@ fn read_graph(
         req.sysroot
     } else if not env_sysroot.is_empty() {
         env_sysroot.as_str()
-    } else if std.fs.path_exists("library/builtin/lib.fl") {
-        "library"
     } else {
         null
     }
@@ -1087,7 +1085,14 @@ fn read_graph(
     -- (`build.package.Package`, `pure comptime fn`, `build.util`, etc.), evaluate
     -- through the real 5-package bootstrap configuration evaluator in `config_eval`.
     if not single and member.is_none() and not opts.workspace_all {
-        if sysroot is sys_dir? do {
+        let cfg_sysroot: ?str = if sysroot is s? do {
+            s
+        } else if not opts.no_sysroot and std.fs.path_exists("library/builtin/lib.fl") {
+            "library"
+        } else {
+            null
+        }
+        if cfg_sysroot is sys_dir? do {
             let pkg_dir: str = if leaf == "package.fl" {
                 if Path.new(path).parent() is p? do { p.as_str() } else { "." }
             } else {
