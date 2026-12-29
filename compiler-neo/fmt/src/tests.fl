@@ -593,3 +593,26 @@ test where_template_and_where_use_format_losslessly_and_idempotently {
     std.panic.assert(first.as_str().contains("use std.mem.alloc_params<>"));
     std.panic.assert(first.as_str().contains("use std.mem.alloc_binding as { A = B, alloc = b },"));
 }
+
+test import_reorder_round_trip_canonicalizes_all_six_alias_glob_permutations {
+    let expected =
+        "use a.f;\n"
+        "use f as x;\n"
+        "use z.*;\n\n"
+        "mod a {\n    pub fn f() -> u32 {\n        1u32\n    }\n}\n\n"
+        "mod z {\n    pub fn f() -> u32 {\n        2u32\n    }\n}\n";
+    let body = "\nmod a { pub fn f() -> u32 { 1u32 } }\nmod z { pub fn f() -> u32 { 2u32 } }\n";
+    let perms = [
+        "use z.*;\nuse f as x;\nuse a.f;\n",
+        "use z.*;\nuse a.f;\nuse f as x;\n",
+        "use f as x;\nuse z.*;\nuse a.f;\n",
+        "use f as x;\nuse a.f;\nuse z.*;\n",
+        "use a.f;\nuse z.*;\nuse f as x;\n",
+        "use a.f;\nuse f as x;\nuse z.*;\n",
+    ];
+    for i in 0usize..perms.len() {
+        let input = std.fmt.format("{}{}", perms[i].*, body);
+        let output = formatted(input.as_str());
+        std.panic.assert_eq(output.as_str(), expected);
+    }
+}

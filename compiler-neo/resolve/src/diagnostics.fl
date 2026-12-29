@@ -6,6 +6,7 @@
 use luna_base.{CompilerDiag, DiagCode, DiagSpan, ModuleId, StringPool, SymId, best_did_you_mean, diag_codes}
 use ordered_map.OrderedSet;
 use scopes.{BindingTarget, ExportSlotKey, ModuleTree, Slot}
+use std.collections.HashMap;
 use std.mem.{Allocator, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
@@ -70,11 +71,7 @@ impl:diagnostics ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, qu
             let _ = sources.insert(current);
             break while qualified.is_some();
             self.implicit_rows.collect(current, packages.ref);
-            var edge = self.glob_head(current);
-            while edge != u32.MAX {
-                let _ = sources.insert(self.globs[edge.as(usize)].source.*);
-                edge = self.glob_next[edge.as(usize)].*;
-            }
+            self.collect_glob_sources(current, sources.ref);
             let meta? = self.get(current) else { break; }
             let parent? = meta.parent else {
                 names.push(meta.name);
@@ -196,13 +193,39 @@ impl:diagnostics ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, qu
     ) -> ?CompilerDiag {
         var current = caller;
         while true {
+            var visited = HashMap<u32, u8>.new();
+            let _ = visited.insert(current.raw_u32(), 2u8);
+            var queue = Vec<Tuple<ModuleId, ModuleId>>.new();
             var cursor = self.glob_head(current);
             while cursor != u32.MAX {
                 let edge = self.globs[cursor.as(usize)].*;
                 cursor = self.glob_next[cursor.as(usize)].*;
-                let key = ExportSlotKey { module: edge.source, name: name }
-                let slot? = self.slots.get(key) else { continue; }
-                return inaccessible(span, text, slot) while not self.visible(current, edge.source, slot);
+                continue while edge.source == current;
+                queue.push((current, edge.source));
+            }
+            var head = 0usize;
+            while head < queue.len() {
+                let (prev, target) = queue[head].*;
+                head += 1usize;
+                let level: u8 = if self.descendant(prev, target) { 2u8 } else { 1u8 }
+                continue while level <= visited.get(target.raw_u32()).unwrap_or(0u8);
+                let _ = visited.insert(target.raw_u32(), level);
+
+                let key = ExportSlotKey { module: target, name: name }
+                if self.slots.get(key) is slot? do {
+                    let ok = self.visible(prev, target, slot)
+                        and self.accessible(current, slot.owner, slot.entry.decl_vis);
+                    return inaccessible(span, text, slot) while not ok;
+                    continue;
+                }
+
+                var edge_idx = self.glob_head(target);
+                while edge_idx != u32.MAX {
+                    let edge = self.globs[edge_idx.as(usize)].*;
+                    edge_idx = self.glob_next[edge_idx.as(usize)].*;
+                    continue while not self.accessible(prev, target, edge.vis);
+                    queue.push((target, edge.source));
+                }
             }
             current = self.get(current)?.parent?;
         }
@@ -229,27 +252,78 @@ impl:diagnostics ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, qu
                 "Qualify the name with its module or use an explicit import alias.",
             );
         var seen = OrderedSet<BindingTarget>.new();
+        var sites = Vec<DiagSpan>.new();
 
         while true {
             if self.slots.get(ExportSlotKey { module: current, name: name }) is hit? do {
                 return inaccessible(span, text, hit);
             }
 
+            var visited = HashMap<u32, u8>.new();
+            let _ = visited.insert(current.raw_u32(), 2u8);
+            var queue = Vec<Tuple<ModuleId, ModuleId>>.new();
             var cursor = self.glob_head(current);
             while cursor != u32.MAX {
                 let edge = self.globs[cursor.as(usize)].*;
                 cursor = self.glob_next[cursor.as(usize)].*;
+                continue while edge.source == current;
+                queue.push((current, edge.source));
+            }
+            var head = 0usize;
+            while head < queue.len() {
+                let (prev, target) = queue[head].*;
+                head += 1usize;
+                let level: u8 = if self.descendant(prev, target) { 2u8 } else { 1u8 }
+                continue while level <= visited.get(target.raw_u32()).unwrap_or(0u8);
+                let _ = visited.insert(target.raw_u32(), level);
 
-                let key = ExportSlotKey { module: edge.source, name: name }
-                let slot? = self.slots.get(key) else { continue; }
-                continue while not self.visible(current, edge.source, slot)
-                    or not seen.insert(slot.entry.target);
-                label(d.ref, slot.declaration.or_opt(slot.imported), "candidate declared here");
+                let key = ExportSlotKey { module: target, name: name }
+                if self.slots.get(key) is slot? do {
+                    let ok = self.visible(prev, target, slot)
+                        and self.accessible(current, slot.owner, slot.entry.decl_vis);
+                    if ok and seen.insert(slot.entry.target) {
+                        if slot.declaration.or_opt(slot.imported) is site? do {
+                            sites.push(site);
+                        }
+                    }
+                    continue;
+                }
+
+                var edge_idx = self.glob_head(target);
+                while edge_idx != u32.MAX {
+                    let edge = self.globs[edge_idx.as(usize)].*;
+                    edge_idx = self.glob_next[edge_idx.as(usize)].*;
+                    continue while not self.accessible(prev, target, edge.vis);
+                    queue.push((target, edge.source));
+                }
             }
 
             break while not seen.is_empty() or qualified.is_some();
             let parent? = self.get(current).unwrap().parent else { break; }
             current = parent;
+        }
+
+        -- Emit candidate labels in canonical span order so reordering
+        -- conflicting globs produces identical diagnostics.
+        sites
+            .as_slice()
+            .sort_by(
+                |l, r| do {
+                    let lf = l.file.*.index();
+                    let rf = r.file.*.index();
+                    let fc = lf.cmp(rf.ref);
+                    if fc != .equal {
+                        return fc;
+                    }
+                    let sc = l.start.cmp(r.start);
+                    if sc != .equal {
+                        return sc;
+                    }
+                    l.len.cmp(r.len)
+                },
+            );
+        for i in 0usize..sites.len() {
+            label(d.ref, sites[i].*, "candidate declared here");
         }
         d
     }
