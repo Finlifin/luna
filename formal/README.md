@@ -1,6 +1,8 @@
 # Flurry 的 Lean 语义模型
 
-这里研究已实例化 host IIR 的**有限、顺序、标量片段**。Lean 4.36.0 和随附的 Std 即可在本目录执行 `lake build`。默认目标包含所有定理及反例，警告按错误处理。没有对 luna 添加构建依赖。
+[Neo 原生后端模型](Neo.md)使用独立入口 `Flurry.Neo`，目前处于源码编写阶段，尚未运行 Lean 检查。
+
+原有模型研究已实例化 host IIR 的**有限、顺序、标量片段**。Lean 4.36.0 和随附的 Std 即可在本目录执行 `lake build`。默认入口 `Flurry.lean` 导入原有模型的定理及反例，警告按错误处理。没有对 luna 添加构建依赖。
 
 从 [Examples.lean](Flurry/Examples.lean) 的 `strong_failure` 开始读。外部准备操作可能成功或交付 `AllocErr`，调用方只在成功时写描述符。证明同时给出两条路径的见证、各自的堆与完整轨迹。`publish_framed` 将结论推广到有额外资源的调用者。`default_delivery` 单独验证默认分配器身份已选定后的中止分支。例子抽象了分配器内部，不构成对实际 `std.mem` 的证明。
 
