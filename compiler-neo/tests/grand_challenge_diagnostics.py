@@ -33,7 +33,7 @@ EDITS = [
 def exercise(binary, root):
     def parse(path, raw, *, valid):
         path.write_bytes(raw)
-        result = execute(binary, "dump", "ast", path, "--format", "json", "--no-ansi")
+        result = execute(binary, "dev", "dump", "ast", path, "--format", "json", "--color", "never")
         assert result.returncode == int(not valid), (path, result.stderr[:500])
         report = json.loads(result.stdout)
         if valid:

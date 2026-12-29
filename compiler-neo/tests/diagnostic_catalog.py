@@ -69,8 +69,11 @@ def verify_static():
 
 
 def explain(binary, *args):
-    return json.loads(subprocess.check_output(
+    parsed = json.loads(subprocess.check_output(
         [binary, "explain", *args, "--format", "json"], cwd=ROOT, timeout=30))
+    if isinstance(parsed, dict) and parsed.get("command") == "explain" and "data" in parsed:
+        return parsed["data"]
+    return parsed
 
 
 def check_examples(stage1, directory, entry):

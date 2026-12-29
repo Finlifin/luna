@@ -1,5 +1,5 @@
 // Validate the driver/fixtures/wave7/wasm_program.fl artifact produced by
-// build --target=wasm32-unknown-unknown --backend=wasm --emit=wasm.
+// build --target wasm32 --emit wasm -Z backend=wasm.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 

@@ -10,7 +10,7 @@ Used by `run_phase1_bench.py` for:
    gate >= 20x) and single-function warm incremental hot-patch latency
    (`--touch-single-fn`, gate < 5 ms via `luna_hydrate` Path 1 `Wild`).
 2. `--mode streaming-rss`: Path 2 (parallel in-memory) vs Path 3 (bounded-memory
-   streaming `--hydrate-mem-budget`) SHA-256 bit-identity & peak RSS ceiling.
+   streaming `-Z hydrate-mem-budget`) SHA-256 bit-identity & peak RSS ceiling.
 """
 
 from __future__ import annotations

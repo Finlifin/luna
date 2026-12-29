@@ -613,23 +613,17 @@ class HarnessConfig:
 
 
 def strip_hydrate_flags(flags: list[str]) -> list[str]:
-    """Remove any existing `--hydrate-*` flags before appending mode-specific Stage-1 hydrator flags.
-
-    Stage-1 `semantic_args.fl` rejects combining `--hydrate-streaming` with `--hydrate-mode=parallel`
-    or `--hydrate-mode=hotpatch`, so normalizing before mode override avoids CLI conflicts.
-    """
+    """Remove any existing `-Z hydrate*` flags before appending mode-specific Stage-1 hydrator flags."""
     out: list[str] = []
     i = 0
     while i < len(flags):
         tok = flags[i]
-        if tok in ("--hydrate-mode", "--hydrate-mem-budget"):
-            i += 2
-            continue
-        if (
-            tok.startswith("--hydrate-mode=")
-            or tok.startswith("--hydrate-mem-budget=")
-            or tok == "--hydrate-streaming"
-        ):
+        if tok == "-Z" and i + 1 < len(flags):
+            nxt = flags[i + 1]
+            if nxt.startswith("hydrate=") or nxt.startswith("hydrate-mem-budget="):
+                i += 2
+                continue
+        if tok.startswith("-Zhydrate=") or tok.startswith("-Zhydrate-mem-budget="):
             i += 1
             continue
         out.append(tok)
@@ -812,8 +806,8 @@ def mode_debug_speed(cfg: HarnessConfig) -> dict[str, Any]:
     tpde_hp_bin = out_root / "scale.tpde.hotpatch"
     llvm_bin = out_root / "scale.llvm"
 
-    tpde_cold_flags = [*strip_hydrate_flags(cfg.native_tpde_flags), "--hydrate-mode=parallel"]
-    tpde_hp_flags = [*strip_hydrate_flags(cfg.native_tpde_flags), "--hydrate-mode=hotpatch"]
+    tpde_cold_flags = [*strip_hydrate_flags(cfg.native_tpde_flags), "-Z", "hydrate=parallel"]
+    tpde_hp_flags = [*strip_hydrate_flags(cfg.native_tpde_flags), "-Z", "hydrate=hotpatch"]
 
     tpde_cmd = build_cmd(
         cfg.native_luna, proj_dir, tpde_bin, tpde_cache, cfg.sysroot, cfg.jobs, tpde_cold_flags
@@ -1034,11 +1028,13 @@ def mode_streaming_rss(cfg: HarnessConfig) -> dict[str, Any]:
     bin_p3_jn = out_root / "out.path3.stream"
 
     base_maxopt = strip_hydrate_flags(cfg.native_maxopt_flags)
-    p2_flags = [*base_maxopt, "--hydrate-mode=parallel"]
+    p2_flags = [*base_maxopt, "-Z", "hydrate=parallel"]
     p3_flags = [
         *base_maxopt,
-        "--hydrate-mode=streaming",
-        f"--hydrate-mem-budget={cfg.budget_mib}MiB",
+        "-Z",
+        "hydrate=streaming",
+        "-Z",
+        f"hydrate-mem-budget={cfg.budget_mib}MiB",
     ]
     jn_jobs = max(2, cfg.jobs)
 
@@ -1420,18 +1416,17 @@ def mode_self_test() -> dict[str, Any]:
     # 7. Verify Stage-1 CLI alignment & hydrate-flag normalization + all-gates scoreboard
     cleaned = strip_hydrate_flags(
         [
-            "--backend=max-opt",
-            "--opt-level",
-            "3",
-            "--target-cpu",
+            "-Z",
+            "backend=max-opt",
+            "-O3",
+            "--cpu",
             "native",
-            "--hydrate-mode=parallel",
-            "--hydrate-streaming",
-            "--hydrate-mem-budget",
-            "256MiB",
+            "-Z",
+            "hydrate=parallel",
+            "-Zhydrate-mem-budget=256MiB",
         ]
     )
-    assert cleaned == ["--backend=max-opt", "--opt-level", "3", "--target-cpu", "native"]
+    assert cleaned == ["-Z", "backend=max-opt", "-O3", "--cpu", "native"]
     sample_cmd = build_cmd(
         Path("stage1/luna"),
         WORKLOADS_DIR / "utf8_validate.fl",
@@ -1439,7 +1434,7 @@ def mode_self_test() -> dict[str, Any]:
         Path("/tmp/cache"),
         REPO_ROOT / "library",
         DEFAULT_JOBS,
-        [*cleaned, "--hydrate-mode=streaming", "--hydrate-mem-budget=512MiB"],
+        [*cleaned, "-Z", "hydrate=streaming", "-Z", "hydrate-mem-budget=512MiB"],
     )
     assert sample_cmd[sample_cmd.index("--cache-dir") + 1] == "/tmp/cache"
     uncached = build_cmd(
@@ -1454,7 +1449,7 @@ def mode_self_test() -> dict[str, Any]:
     assert "--no-cache" in uncached and "--cache-dir" not in uncached
     assert sample_cmd[:2] == ["stage1/luna", "build"]
     assert "-j" in sample_cmd and sample_cmd[sample_cmd.index("-j") + 1] == "1"
-    assert "--hydrate-mode=streaming" in sample_cmd and "--hydrate-mem-budget=512MiB" in sample_cmd
+    assert "hydrate=streaming" in sample_cmd and "hydrate-mem-budget=512MiB" in sample_cmd
     assert FLPATCH_MAGIC == b"LFLP"
     sb = summarize_all_gates(
         diff_res={"passed": True},
@@ -1553,10 +1548,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--scale-funcs", type=int, default=1000, help="Synthetic CGU count (100, 1000, 10000)")
     p.add_argument("--budget-mib", type=int, default=512, help="Streaming hydration memory budget in MiB")
     p.add_argument("--rodata-bytes", type=int, default=4096, help="Extra rodata bytes/fn for streaming-rss")
-    p.add_argument("--native-tpde-flags", type=str, default="--backend=tpde --opt-level 0")
-    p.add_argument("--native-maxopt-flags", type=str, default="--backend=max-opt --opt-level 3 --target-cpu native")
-    p.add_argument("--llvm-debug-flags", type=str, default="--opt-level 0")
-    p.add_argument("--llvm-opt-flags", type=str, default="--opt-level 3 --target-cpu native")
+    p.add_argument("--native-tpde-flags", type=str, default="-Z backend=tpde -O0")
+    p.add_argument("--native-maxopt-flags", type=str, default="-Z backend=max-opt -O3 --cpu native")
+    p.add_argument("--llvm-debug-flags", type=str, default="-O0")
+    p.add_argument("--llvm-opt-flags", type=str, default="-O3 --cpu native")
     p.add_argument("--binaries", type=Path, nargs="*", default=[], help="Explicit binaries for --mode zero-deps")
     p.add_argument("--allow-libc", action="store_true", help="Allow libc/PT_INTERP for FFI binaries in zero-deps")
     p.add_argument("--json-out", type=Path, default=None, help="Write full JSON report to path")

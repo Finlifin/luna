@@ -18,19 +18,17 @@ pub fn main() -> i32 {
     let root = "compiler-neo/driver/fixtures/wave6_query";
     let source = "compiler-neo/driver/fixtures/wave6_query/src/lib.fl:6:6";
     let pipeline = "compiler-neo/driver/fixtures/wave4/pipeline.fl";
-    let dump = run(program, ["dump", "--format", "json", "iir", pipeline]);
+    let dump = run(program, ["dev", "dump", "--format", "json", "iir", pipeline]);
     std.panic.assert(dump.contains("\"output\":\"(iir-program"));
-    let emitted = run(program, ["dump", pipeline, "--emit", "iir", "--format=json"]);
-    std.panic.assert_eq(dump.as_str(), emitted.as_str());
-    let summary = run(program, ["inspect", "--format", "json", "summary", "entry", pipeline]);
-    std.panic.assert(summary.contains("\"output\":\"(summary"));
-    let tree = run(program, ["tree", "--format", "json", "--no-ansi", root]);
+    let summary = run(program, ["query", "verify", "-C", pipeline, "entry", "--format", "json"]);
+    std.panic.assert(summary.contains("\"schema_version\":1"));
+    let tree = run(program, ["pkg", "tree", "-C", root, "--format", "json", "--color", "never"]);
     std.panic.assert(tree.contains("\"ok\":true") and tree.contains("sample"));
-    let symbols = run(program, ["outline", root, "--format", "json"]);
+    let symbols = run(program, ["query", "outline", root, "--format", "json"]);
     std.panic.assert(symbols.contains("\"name\":\"load\""));
     let definition = run(program, ["query", "def", source, "--format=concise"]);
     std.panic.assert(definition.contains("src/api.fl:1:8"));
-    let references = run(program, ["query", "refs", "load", root, "--format", "jsonl"]);
+    let references = run(program, ["query", "refs", "-C", root, "load", "--format", "jsonl"]);
     std
         .panic
         .assert(
@@ -44,7 +42,7 @@ pub fn main() -> i32 {
             ["query", "type", "compiler-neo/driver/fixtures/wave6_query/src/lib.fl:6:11", "--format=json"],
         );
     std.panic.assert(literal.contains("\"detail\":\"u32\""));
-    let patch = run(program, ["refactor", "rename", "load", "fetch", root]);
+    let patch = run(program, ["refactor", "rename", "-C", root, "--dry-run", "load", "fetch"]);
     std
         .panic
         .assert(
@@ -56,6 +54,7 @@ pub fn main() -> i32 {
         run(
             program,
             [
+                "query",
                 "expand",
                 "/tmp/query-virtual.fl",
                 "--overlay",
@@ -68,9 +67,12 @@ pub fn main() -> i32 {
     let explain = run(program, ["explain", "E1001", "--format=json"]);
     std.panic.assert(explain.contains("\"stage\":\"lex\""));
     let symbol =
-        run(program, ["demangle", "_FL3FP4_demoM4_mathN4_bumpG0_Hu2lg3vc4ejhe5isyhjcos5aap6ocasxb"]);
+        run(
+            program,
+            ["dev", "demangle", "_FL3FP4_demoM4_mathN4_bumpG0_Hu2lg3vc4ejhe5isyhjcos5aap6ocasxb"],
+        );
     std.panic.assert_eq(symbol.as_str(), "demo.math.bump\n");
-    let image = run(program, ["symbolize", "--object", program, "--lookup", "main", "--format", "json"]);
+    let image = run(program, ["dev", "symbolize", program, "--lookup", "main", "--format", "json"]);
     std.panic.assert(image.contains("\"symbol\":\"main\"") and image.contains("\"address\":"));
     0i32
 }

@@ -121,8 +121,8 @@ def run(opts, binary, args, label, jobs, *, valid_exits=(0,)):
 def build(opts, label, backend, jobs, cache):
     exe = opts.out / f'{label}.elf'
     args = ['build', str(opts.out / 'project'), '--sysroot', str(opts.sysroot),
-            '--cache-dir', str(cache), '-j', str(jobs), '--backend=' + backend,
-            '--opt-level', str(opts.opt_level), '-o', str(exe)]
+            '--cache-dir', str(cache), '-j', str(jobs), '-Z', 'backend=' + backend,
+            f'-O{opts.opt_level}', '-o', str(exe)]
     log, cpu = run(opts, opts.luna, args, label, jobs)
     elapsed, rss = re.search(r'elapsed=([\d.]+)s peak_rss=(\d+) MiB', log).groups()
     timings = re.search(r'total: ([\d.]+) ms, units: (\d+), products: (\d+)', log)

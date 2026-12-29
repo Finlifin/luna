@@ -11,7 +11,7 @@ from diagnostics_e2e import execute, schema
 
 def check(binary, path, source, *, reject=False):
     path.write_text(source)
-    proc = execute(binary, "check", path, "--format", "json", "--no-ansi", "-j", "2")
+    proc = execute(binary, "check", path, "--format", "json", "--color", "never", "-j", "2")
     report = json.loads(proc.stdout)
     schema(report, source)
     assert proc.returncode == int(reject), (path, report)
