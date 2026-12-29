@@ -20,7 +20,7 @@ def run(binary, root):
     second.write_text("pub fn other() {}\n")
 
     def check(*flags, valid=False):
-        result = execute(binary, "check", package, "--format", "json", "--no-ansi", "-j", "2", *flags)
+        result = execute(binary, "check", package, "--format", "json", "--color", "never", "-j", "2", *flags)
         report = json.loads(result.stdout)
         schema(report)
         assert result.returncode == int(not valid), report
@@ -38,9 +38,9 @@ def run(binary, root):
         if code.startswith("E1"):
             # The single-file frontend also sees the scanner's diagnostics.
             # A recovered token must not cause a second parser error there.
-            dump = execute(binary, "dump", "ast", first, "--format", "json", "--no-ansi")
+            dump = execute(binary, "dev", "dump", "ast", first, "--format", "json", "--color", "never")
             parsed = json.loads(dump.stdout)
-            schema(parsed, source, "dump")
+            schema(parsed, source, "dev dump")
             assert dump.returncode == 1 and parsed["error_count"] == 1, parsed
             single, = parsed["diagnostics"]
             for key in ("code", "message", "primary_span", "suggestions"):

@@ -8,6 +8,15 @@ fn lookup(ctx: *Context, m: *Module) -> &(ctx, m) !LlvmErr Function {
     let fn_find_operation =
         cont_rt
             .declare(m, "flurry_find_operation", t.ptr, [t.ptr, t.i64].as_slice(), .visibility = .local)!;
+    fn_find_operation.attribute(.nounwind)!;
+    fn_find_operation.attribute(.nofree)!;
+    fn_find_operation.attribute(.nosync)!;
+    fn_find_operation.attribute(.cold)!;
+    fn_find_operation.attribute(.noinline)!;
+    fn_find_operation.parameter_attribute(0u32, .nonnull)!;
+    fn_find_operation.parameter_attribute(0u32, .nocapture)!;
+    fn_find_operation.parameter_attribute(0u32, .readonly)!;
+    fn_find_operation.parameter_attribute(0u32, .align(8u32))!;
     build_flurry_find_operation(t, fn_find_operation, trap_fn)!;
     fn_find_operation
 }

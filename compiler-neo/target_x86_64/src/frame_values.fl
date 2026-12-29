@@ -6,7 +6,7 @@
 -}
 use isel.X86MachOp;
 use luna_base.ExtraSlice;
-use luna_mach_ir.{MachBlockId, MachFunc, MachInstFlags, MachOperand, RegClass, SpillSlotId}
+use luna_mach_ir.{MachBlockId, MachFunc, MachInstFlags, MachInstId, MachOperand, RegClass, SpillSlotId}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -505,17 +505,30 @@ fn try_forward_frame_values(
     -- allow packed 32-bit fields (`off = 0, 4, 8`) to coexist while invalidating
     -- the sibling half on any overlapping write so wider loads never see stale bytes.
     var words = Array<?Word, 64usize>.from_repeat(null);
+    var rebuilt = Vec<MachInstId, .A = A, .allocator = alloc>.new();
     for bi in 0usize..func.block_count() {
         let predecessor = unique_predecessor(func, bi);
         let range = func.blocks[bi].insts.*;
+        var block_rebuilt = false;
+        rebuilt.clear();
         for pos in range.start_usize()..range.end_usize() {
             let id = func.block_insts[pos].*;
             var row = func.inst_row(id).unwrap();
-            continue while row.operands.len_usize() != 3usize;
+            if row.operands.len_usize() != 3usize {
+                if block_rebuilt {
+                    rebuilt.try_push(id)!;
+                }
+                continue;
+            }
             let start = row.operands.start_usize();
             let read = row.flags.has_mem_read;
             let base = func.operands[start + read.select(1usize, 0usize)].*;
-            continue while base.role != .mem_slot or not locals[base.payload.as(usize)].eligible.*;
+            if base.role != .mem_slot or not locals[base.payload.as(usize)].eligible.* {
+                if block_rebuilt {
+                    rebuilt.try_push(id)!;
+                }
+                continue;
+            }
             let width = width_of(X86MachOp.from_code(row.opcode).unwrap());
             let off = func.operands[start + 2usize].payload.*;
             let word_pair = (base.payload.as(usize) * 7usize + off.as(usize) / 8usize) % 32usize;
@@ -554,6 +567,9 @@ fn try_forward_frame_values(
                         }
                     }
                 }
+                if block_rebuilt {
+                    rebuilt.try_push(id)!;
+                }
                 continue;
             }
             let dst = func.operands[start].*;
@@ -587,9 +603,273 @@ fn try_forward_frame_values(
                     func.operands.set(start + 1usize, src);
                 }
                 let _ = func.hot.set(id.index(), row);
-            } else {
-                locals[base.payload.as(usize)].read.* = true;
+                if block_rebuilt {
+                    rebuilt.try_push(id)!;
+                }
+                continue;
             }
+
+            -- Combine two adjacent 4-byte stores `(lo32, hi32)` into an 8-byte register load
+            -- to eliminate x86-64 Store-To-Load Forwarding (STLF) stalls on packed 16B/24B structs
+            -- (e.g. `{ data: u64, len: u32, tag: u32 }` in DOM/AST builders) and unlock dead-store elision!
+            var combined_ok = false;
+            if dst_ok and dst.reg_class == .gpr64 and width == 8u32 and rel_lo == 0u32 {
+                if words[lo_idx].* is lo? and words[hi_idx].* is hi? do {
+                    if
+                        (lo.block == bi or predecessor == lo.block)
+                            and (hi.block == bi or predecessor == hi.block)
+                            and lo.slot == base.payload
+                            and hi.slot == base.payload
+                            and lo.offset == off
+                            and lo.width == 4u32
+                            and hi.offset == off + 4u32
+                            and hi.width == 4u32
+                    {
+                        let lo_ok =
+                            lo.src.role == .imm32
+                                or (lo.src.role == .use_vreg
+                                    and lo.src.reg_class == .gpr64
+                                    and not lo.src.is_kill());
+                        let hi_ok =
+                            hi.src.role == .imm32
+                                or (hi.src.role == .use_vreg
+                                    and hi.src.reg_class == .gpr64
+                                    and not hi.src.is_kill());
+                        if lo_ok and hi_ok {
+                            let next_uses_flags = if pos + 1usize < range.end_usize() {
+                                func
+                                    .inst_row(func.block_insts[pos + 1usize].*)
+                                    .map(|nr| nr.flags.uses_flags)
+                                    .unwrap_or(true)
+                            } else {
+                                false
+                            }
+                            if lo.src.role == .imm32 and hi.src.role == .imm32 {
+                                let imm64 = builtin.math.bit_or(
+                                    hi.src.payload.as(u64).wrapping_shl(32u32),
+                                    lo.src.payload.as(u64),
+                                );
+                                if imm64 <= 0x7FFF_FFFFu64 {
+                                    row.opcode = X86MachOp.mov_ri32.code();
+                                    row.mem_chain = 0u16;
+                                    row.flags = MachInstFlags.empty();
+                                    row.flags.is_remat = true;
+                                    row.operands = ExtraSlice.new(start.as(u32), 2u32).unwrap();
+                                    func.operands.set(start + 1usize, MachOperand.imm_i32(imm64.as(i32)));
+                                } else {
+                                    let pool_idx = func.imm64_pool.len().as(u32);
+                                    func.imm64_pool.try_push(imm64)!;
+                                    row.opcode = X86MachOp.mov_ri64.code();
+                                    row.mem_chain = 0u16;
+                                    row.flags = MachInstFlags.empty();
+                                    row.operands = ExtraSlice.new(start.as(u32), 2u32).unwrap();
+                                    func
+                                        .operands
+                                        .set(
+                                            start + 1usize,
+                                            MachOperand {
+                                                role: .imm64_idx,
+                                                reg_class: .gpr64,
+                                                aux_u8: 0u8,
+                                                flags: 0u8,
+                                                payload: pool_idx,
+                                            },
+                                        );
+                                }
+                                let _ = func.hot.set(id.index(), row);
+                                if block_rebuilt {
+                                    rebuilt.try_push(id)!;
+                                }
+                                combined_ok = true;
+                            } else if lo.src.role == .use_vreg and hi.src.role == .imm32 and hi.src.payload == 0u32 {
+                                let zop = if zero_extended(func, lo.src, 4u32) {
+                                    X86MachOp.mov_rr64
+                                } else {
+                                    X86MachOp.mov_rr32
+                                }
+                                row.opcode = zop.code();
+                                row.mem_chain = 0u16;
+                                row.flags = MachInstFlags.empty();
+                                row.flags.is_copy = zop == .mov_rr64;
+                                row.operands = ExtraSlice.new(start.as(u32), 2u32).unwrap();
+                                func.operands.set(start + 1usize, lo.src);
+                                let _ = func.hot.set(id.index(), row);
+                                if block_rebuilt {
+                                    rebuilt.try_push(id)!;
+                                }
+                                combined_ok = true;
+                            } else if not next_uses_flags {
+                                if dst.as_vreg() is dst_v? do {
+                                    var seq = Vec<MachInstId, .A = A, .allocator = alloc>.new();
+                                    var seq_ok = true;
+                                    var oflags = MachInstFlags.empty();
+                                    oflags.defs_flags = true;
+                                    if lo.src.role == .use_vreg and hi.src.role == .imm32 {
+                                        if func.try_new_vreg(RegClass.gpr64) is tmp_lo! and func.try_new_vreg(RegClass.gpr64) is tmp_hi! do {
+                                            let pool_idx = func.imm64_pool.len().as(u32);
+                                            func.imm64_pool.try_push(hi.src.payload.as(u64).wrapping_shl(32u32))!;
+                                            let r_lo =
+                                                func
+                                                    .try_push_inst(
+                                                        X86MachOp.mov_rr32.code(),
+                                                        [MachOperand.def_reg(tmp_lo, RegClass.gpr64), lo.src]
+                                                            .as_slice(),
+                                                    );
+                                            let r_hi =
+                                                func
+                                                    .try_push_inst(
+                                                        X86MachOp.mov_ri64.code(),
+                                                        [
+                                                            MachOperand.def_reg(tmp_hi, RegClass.gpr64),
+                                                            MachOperand {
+                                                                role: .imm64_idx,
+                                                                reg_class: .gpr64,
+                                                                aux_u8: 0u8,
+                                                                flags: 0u8,
+                                                                payload: pool_idx,
+                                                            },
+                                                        ].as_slice(),
+                                                    );
+                                            let r_or =
+                                                func
+                                                    .try_push_inst(
+                                                        X86MachOp.or_rr64.code(),
+                                                        [
+                                                            MachOperand.def_reg(dst_v, RegClass.gpr64),
+                                                            MachOperand.tied_use(tmp_lo, RegClass.gpr64, 0u8),
+                                                            MachOperand.use_reg(tmp_hi, RegClass.gpr64),
+                                                        ].as_slice(),
+                                                        .flags = oflags,
+                                                    );
+                                            if r_lo is i0! and r_hi is i1! and r_or is i2! do {
+                                                seq.try_push(i0)!;
+                                                seq.try_push(i1)!;
+                                                seq.try_push(i2)!;
+                                            } else {
+                                                seq_ok = false;
+                                            }
+                                        } else {
+                                            seq_ok = false;
+                                        }
+                                    } else if hi.src.role == .use_vreg {
+                                        var cflags = MachInstFlags.empty();
+                                        cflags.is_copy = true;
+                                        if func.try_new_vreg(RegClass.gpr64) is tmp_hcp! do {
+                                            let r_hcp =
+                                                func
+                                                    .try_push_inst(
+                                                        X86MachOp.mov_rr64.code(),
+                                                        [MachOperand.def_reg(tmp_hcp, RegClass.gpr64), hi.src]
+                                                            .as_slice(),
+                                                        .flags = cflags,
+                                                    );
+                                            if lo.src.role == .imm32 and lo.src.payload == 0u32 {
+                                                let r_shl =
+                                                    func
+                                                        .try_push_inst(
+                                                            X86MachOp.shl_ri8.code(),
+                                                            [
+                                                                MachOperand.def_reg(dst_v, RegClass.gpr64),
+                                                                MachOperand.tied_use(tmp_hcp, RegClass.gpr64, 0u8),
+                                                                MachOperand.imm_i32(32i32),
+                                                            ].as_slice(),
+                                                            .flags = oflags,
+                                                        );
+                                                if r_hcp is i0! and r_shl is i1! do {
+                                                    seq.try_push(i0)!;
+                                                    seq.try_push(i1)!;
+                                                } else {
+                                                    seq_ok = false;
+                                                }
+                                            } else if func.try_new_vreg(RegClass.gpr64) is tmp_hi! and func.try_new_vreg(RegClass.gpr64) is tmp_lo! do {
+                                                let r_shl =
+                                                    func
+                                                        .try_push_inst(
+                                                            X86MachOp.shl_ri8.code(),
+                                                            [
+                                                                MachOperand.def_reg(tmp_hi, RegClass.gpr64),
+                                                                MachOperand.tied_use(tmp_hcp, RegClass.gpr64, 0u8),
+                                                                MachOperand.imm_i32(32i32),
+                                                            ].as_slice(),
+                                                            .flags = oflags,
+                                                        );
+                                                let r_lo = if lo.src.role == .imm32 {
+                                                    var rfl = MachInstFlags.empty();
+                                                    rfl.is_remat = true;
+                                                    func
+                                                        .try_push_inst(
+                                                            X86MachOp.mov_ri32.code(),
+                                                            [MachOperand.def_reg(tmp_lo, RegClass.gpr64), lo.src]
+                                                                .as_slice(),
+                                                            .flags = rfl,
+                                                        )
+                                                } else {
+                                                    func
+                                                        .try_push_inst(
+                                                            X86MachOp.mov_rr32.code(),
+                                                            [MachOperand.def_reg(tmp_lo, RegClass.gpr64), lo.src]
+                                                                .as_slice(),
+                                                        )
+                                                }
+                                                let r_or =
+                                                    func
+                                                        .try_push_inst(
+                                                            X86MachOp.or_rr64.code(),
+                                                            [
+                                                                MachOperand.def_reg(dst_v, RegClass.gpr64),
+                                                                MachOperand.tied_use(tmp_lo, RegClass.gpr64, 0u8),
+                                                                MachOperand.use_reg(tmp_hi, RegClass.gpr64),
+                                                            ].as_slice(),
+                                                            .flags = oflags,
+                                                        );
+                                                if r_hcp is i0! and r_shl is i1! and r_lo is i2! and r_or is i3! do {
+                                                    seq.try_push(i0)!;
+                                                    seq.try_push(i1)!;
+                                                    seq.try_push(i2)!;
+                                                    seq.try_push(i3)!;
+                                                } else {
+                                                    seq_ok = false;
+                                                }
+                                            } else {
+                                                seq_ok = false;
+                                            }
+                                        } else {
+                                            seq_ok = false;
+                                        }
+                                    } else {
+                                        seq_ok = false;
+                                    }
+                                    if seq_ok and not seq.is_empty() {
+                                        if not block_rebuilt {
+                                            for prev_pos in range.start_usize()..pos {
+                                                rebuilt.try_push(func.block_insts[prev_pos].*)!;
+                                            }
+                                            block_rebuilt = true;
+                                        }
+                                        for si in 0usize..seq.len() {
+                                            rebuilt.try_push(seq[si].*)!;
+                                        }
+                                        combined_ok = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if not combined_ok {
+                locals[base.payload.as(usize)].read.* = true;
+                if block_rebuilt {
+                    rebuilt.try_push(id)!;
+                }
+            }
+        }
+        if block_rebuilt {
+            let new_start = func.block_insts.len().as(u32);
+            for ri in 0usize..rebuilt.len() {
+                func.block_insts.try_push(rebuilt[ri].*)!;
+            }
+            func.blocks[bi].insts.* = ExtraSlice.new(new_start, rebuilt.len().as(u32)).unwrap();
         }
     }
 

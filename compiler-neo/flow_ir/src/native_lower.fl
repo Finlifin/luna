@@ -340,6 +340,64 @@ fn layout_member_term(fc: *Fcu, info: *CodegenInfo, base_term: TermId, field_idx
     inst.core
 }
 
+fn project_component_ref(pool: *SemanticPool, owner: TypeRef, part: TermId) -> TypeRef {
+    return TypeRef.pure_core(part) while not owner.has_runtime_env();
+    pool.try_instantiate(TypeRef.with_env(part, owner.env), Slice<TypeRef>.empty())! {
+        _ => TypeRef.with_env(part, owner.env),
+    }
+}
+
+fn layout_member_ref(fc: *Fcu, info: *CodegenInfo, owner: TypeRef, field_idx: usize) -> TypeRef {
+    let pool = fc.pool;
+    let base_term = owner.core;
+    let tag = pool.tag_of(base_term);
+    if tag == RawTermTag.record {
+        if pool.extra_word(base_term, field_idx * 2usize + 2usize) is raw? do {
+            return project_component_ref(pool, owner, TermId.from_raw(raw).unwrap_or(TermId.ty_u64));
+        }
+        return TypeRef.pure_core(TermId.ty_u64);
+    }
+    let d? = nominal_decl_for_term(fc, info, base_term) else { return TypeRef.pure_core(TermId.ty_u64); }
+    if d.kind == .array or d.kind == .vector {
+        if pool.extra_word(base_term, 2usize) is raw? do {
+            return project_component_ref(pool, owner, TermId.from_raw(raw).unwrap_or(TermId.ty_u64));
+        }
+        return TypeRef.pure_core(TermId.ty_u64);
+    }
+    if d.kind == .product {
+        var remaining = field_idx;
+        let extra_len = pool.extra_slice(base_term).len_usize();
+        for i in 2usize..extra_len {
+            let rw? = pool.extra_word(base_term, i) else { break; }
+            let arg_term? = TermId.from_raw(rw) else { break; }
+            let items = pool.product_items(arg_term)! {
+                _ => return TypeRef.pure_core(TermId.ty_u64),
+            }
+            if remaining < items.len() {
+                return project_component_ref(pool, owner, items.get(remaining).unwrap());
+            }
+            remaining -= items.len();
+        }
+        return TypeRef.pure_core(TermId.ty_u64);
+    }
+    return TypeRef.pure_core(TermId.ty_u64) while field_idx >= d.fields.len_usize();
+    let input? = info.fields.get(d.fields.start_usize() + field_idx) else {
+        return TypeRef.pure_core(TermId.ty_u64);
+    }
+    return TypeRef.pure_core(input) while tag == RawTermTag.nominal_nullary;
+    let count? = pool.extra_word(base_term, 1usize) else { return TypeRef.pure_core(input); }
+    var args = Vec<TypeRef>.new();
+    for i in 0usize..count.as(usize) {
+        let rw? = pool.extra_word(base_term, 2usize + i) else { continue; }
+        if TermId.from_raw(rw) is at? do {
+            args.push(project_component_ref(pool, owner, at));
+        }
+    }
+    pool.try_instantiate(TypeRef.pure_core(input), args.as_slice())! {
+        _ => TypeRef.pure_core(input),
+    }
+}
+
 fn closure_fn_offset(world: *PoolLayoutWorld, fc: *Fcu, core: TermId) -> i32 {
     if fc.pool.tag_of(core) == RawTermTag.contextual_closure {
         return layout_field_byte_offset(world, fc, core, 1u32);

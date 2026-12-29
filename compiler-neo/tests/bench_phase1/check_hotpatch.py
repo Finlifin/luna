@@ -14,10 +14,10 @@ def measure(opts, label, *, fresh=False):
     # relinking, which cannot exercise the verified patch fast path.
     exe = opts.out / ('oracle' if fresh else 'app')
     cache = opts.out / ('fresh-cache' if fresh else 'cache')
-    library = ['--no-sysroot'] if opts.no_sysroot else ['--sysroot', str(opts.sysroot)]
+    library = ['-Z', 'no-sysroot'] if opts.no_sysroot else ['--sysroot', str(opts.sysroot)]
     args = ['build', str(opts.out / 'project'), *library,
-            '--cache-dir', str(cache), '-j', '2', '--backend=tpde',
-            '--opt-level', '0', '--hydrate-mode=hotpatch', '-o', str(exe)]
+            '--cache-dir', str(cache), '-j', '2', '-Z', 'backend=tpde',
+            '-O0', '-Z', 'hydrate=hotpatch', '-o', str(exe)]
     log, _ = run(opts, opts.luna, args, label, 2)
     counts = re.findall(r'total: [\d.]+ ms, units: (\d+), products: (\d+)', log)
     if len(counts) != 1:

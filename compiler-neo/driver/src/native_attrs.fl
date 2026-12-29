@@ -267,6 +267,7 @@ fn linux_aarch64_cpu_profile(info: str) -> TargetCpuProfile {
 fn resolve_cpu(options: SessionOptions) -> SessionOptions {
     return options while options.target_cpu != .native_cpu or options.backend == .wasm;
     var opts = options;
+    opts.native_cpu_requested = true;
     if options.target.arch == .x86_64 {
         opts.target_cpu = .baseline;
         inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
@@ -437,13 +438,15 @@ pub pure fn effective_isa_features(
     if target.arch == .wasm32 {
         var isa = PipelineIsaMask.WASM32_MAX_PHASE1;
         if enable_mask != 0u32 or disable_mask != 0u32 {
-            isa.wasm_simd128 = apply_feature_bit(isa.wasm_simd128, FEAT_WASM_SIMD128, enable_mask, disable_mask);
-            isa.wasm_bulk_mem = apply_feature_bit(
-                isa.wasm_bulk_mem,
-                FEAT_WASM_BULK_MEM,
-                enable_mask,
-                disable_mask,
-            );
+            isa.wasm_simd128 =
+                apply_feature_bit(isa.wasm_simd128, FEAT_WASM_SIMD128, enable_mask, disable_mask);
+            isa.wasm_bulk_mem =
+                apply_feature_bit(
+                    isa.wasm_bulk_mem,
+                    FEAT_WASM_BULK_MEM,
+                    enable_mask,
+                    disable_mask,
+                );
         }
         return isa;
     }
@@ -682,17 +685,25 @@ fn append_llvm_feat(out: *String, bit: u32, llvm_name: str, en: u32, dis: u32) {
 }
 
 fn llvm_target_features_for(opts: SessionOptions) -> Tuple<str, String> {
-    let (cpu_name, base_feats) = opts.target_cpu match {
-        .baseline => ("", ""),
-        .x86_64_v3 => ("x86-64-v3", "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c"),
-        .x86_64_v3_avx512f => ("x86-64-v4", "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+avx512f"),
-        .native_cpu => ("native", ""),
-        .armv8_a => ("generic", ""),
-        .armv8_2_a => ("generic", "+v8.2a,+lse,+fullfp16"),
-        .armv8_4_a => ("generic", "+v8.4a,+lse,+dotprod,+rcpc"),
-        .neoverse_n1 => ("neoverse-n1", ""),
-        .neoverse_v2 => ("neoverse-v2", ""),
-        .apple_m1 => ("apple-m1", ""),
+    let (cpu_name, base_feats) = if opts.target_cpu == .native_cpu or opts.native_cpu_requested {
+        ("native", "")
+    } else {
+        opts.target_cpu match {
+            .baseline => ("", ""),
+            .x86_64_v3 => ("x86-64-v3", "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c"),
+            .x86_64_v3_avx512f =>
+                (
+                    "x86-64-v4",
+                    "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+avx512f,+avx512bw,+avx512cd,+avx512dq,+avx512vl",
+                ),
+            .native_cpu => ("native", ""),
+            .armv8_a => ("generic", ""),
+            .armv8_2_a => ("generic", "+v8.2a,+lse,+fullfp16"),
+            .armv8_4_a => ("generic", "+v8.4a,+lse,+dotprod,+rcpc"),
+            .neoverse_n1 => ("neoverse-n1", ""),
+            .neoverse_v2 => ("neoverse-v2", ""),
+            .apple_m1 => ("apple-m1", ""),
+        }
     }
     var feats = String.from_str(base_feats);
     let en = opts.feature_enable_mask;

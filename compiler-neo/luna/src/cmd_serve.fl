@@ -1,0 +1,61 @@
+{-
+    `cmd_serve` — Registration and dispatch for `serve {lsp, mcp, rpc}`.
+    `stdout` belongs exclusively to the JSON-RPC / LSP / MCP wire protocol.
+-}
+use cli.{ServeProtocol, Tree}
+use errors.{CliErr, CliError, invalid_value}
+use luna_driver.{DriverEngine, ResidentWatermarks, serve_stdio}
+use options.{
+    DiagOpts,
+    TargetOpts,
+    build_session_options,
+    parse_global,
+    parse_session,
+    register_global,
+    register_session,
+}
+use std.mem.AllocErr;
+use std.prelude.*;
+
+fn register(tree: *Tree) -> !AllocErr void {
+    let serve = tree.command("serve", "Start a resident compiler server (LSP, MCP, or RPC)", .group, .group = true, .section = "Servers")!;
+    register_global(tree, serve)!;
+
+    let lsp = tree.command("lsp", "Start the Language Server Protocol server", .run_serve(.lsp_stdio), .parent = serve)!;
+    let mcp = tree.command("mcp", "Start the Model Context Protocol server", .run_serve(.mcp_stdio), .parent = serve)!;
+    let rpc = tree.command("rpc", "Start the JSON-RPC resident compiler server", .run_serve(.rpc_json), .parent = serve)!;
+
+    let nodes = [lsp, mcp, rpc];
+    for i in 0usize..3usize {
+        let node = nodes[i].*;
+        register_global(tree, node)!;
+        register_session(tree, node)!;
+        tree.flag(node, "stdio", "Communicate over standard input and output")!;
+    }
+}
+
+fn dispatch(protocol: ServeProtocol, parsed: *cli_kit.ParsedMatches, err: *CliError) -> !CliErr i32 {
+    let global = parse_global(parsed, .json, err)!;
+    if global.format != .json {
+        return error invalid_value(err, "--format", parsed.value("format").unwrap_or(""), "json (only JSON wire format is supported by `serve`)");
+    }
+    let session = parse_session(parsed, global.ref.z, err)!;
+    let opts = build_session_options(global.ref, DiagOpts {}, session, TargetOpts {});
+
+    var engine = DriverEngine.new(opts);
+    let mode = protocol match {
+        .lsp_stdio => "lsp",
+        .mcp_stdio => "mcp",
+        .rpc_json => "rpc",
+    }
+    if mode == "lsp" {
+        engine.ref.set_resident_watermarks(ResidentWatermarks.editor_watermarks());
+    }
+    serve_stdio(
+        engine.ref,
+        mode,
+        .cache_dir = session.cache_dir,
+        .sysroot = session.sysroot,
+        .ignore_resolve_errors = mode == "lsp" and global.z.lsp_ignore_resolve_errors,
+    )
+}

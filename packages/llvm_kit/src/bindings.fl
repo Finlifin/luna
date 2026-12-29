@@ -255,6 +255,9 @@ typealias LLVMCreatePassBuilderOptionsFn =
 typealias LLVMDisposePassBuilderOptionsFn =
     ^attrs.abi(.c)
     unsafe fn(Handle) -> void;
+typealias LLVMPassBuilderOptionsSetBoolFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i32) -> void;
 typealias LLVMRunPassesFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, c.ConstPtr<u8>, Handle, Handle) -> ?Handle;
@@ -466,8 +469,7 @@ typealias LLVMDIBuilderCreateCompileUnitFn =
         usize,
         c.ConstPtr<u8>,
         usize,
-    )
-        -> Handle;
+    ) -> Handle;
 typealias LLVMDIBuilderCreateFileFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, c.ConstPtr<u8>, usize, c.ConstPtr<u8>, usize) -> Handle;
@@ -795,6 +797,12 @@ pub struct Llvm {
     LLVMGetTargetMachineTriple: Binding<LLVMGetTargetMachineTripleFn>,
     LLVMCreatePassBuilderOptions: Binding<LLVMCreatePassBuilderOptionsFn>,
     LLVMDisposePassBuilderOptions: Binding<LLVMDisposePassBuilderOptionsFn>,
+    LLVMPassBuilderOptionsSetVerifyEach: Binding<LLVMPassBuilderOptionsSetBoolFn>,
+    LLVMPassBuilderOptionsSetLoopInterleaving: Binding<LLVMPassBuilderOptionsSetBoolFn>,
+    LLVMPassBuilderOptionsSetLoopVectorization: Binding<LLVMPassBuilderOptionsSetBoolFn>,
+    LLVMPassBuilderOptionsSetSLPVectorization: Binding<LLVMPassBuilderOptionsSetBoolFn>,
+    LLVMPassBuilderOptionsSetLoopUnrolling: Binding<LLVMPassBuilderOptionsSetBoolFn>,
+    LLVMPassBuilderOptionsSetMergeFunctions: Binding<LLVMPassBuilderOptionsSetBoolFn>,
     LLVMRunPasses: Binding<LLVMRunPassesFn>,
     LLVMConsumeError: Binding<LLVMConsumeErrorFn>,
     LLVMWriteBitcodeToMemoryBuffer: Binding<LLVMWriteBitcodeToMemoryBufferFn>,
@@ -965,15 +973,16 @@ impl Llvm {
                 Self.open_first(names.as_slice())
             },
             build.target.is_unix() => {
-                let names = [
-                    "libLLVM.so",
-                    "libLLVM-24.so",
-                    "libLLVM-23.so",
-                    "libLLVM-22.so",
-                    "libLLVM-21.so",
-                    "libLLVM-20.so",
-                    "libLLVM-19.so",
-                ];
+                let names =
+                    [
+                        "libLLVM.so",
+                        "libLLVM-24.so",
+                        "libLLVM-23.so",
+                        "libLLVM-22.so",
+                        "libLLVM-21.so",
+                        "libLLVM-20.so",
+                        "libLLVM-19.so",
+                    ];
                 Self.open_first(names.as_slice())
             },
             else => error LlvmErr.Unsupported,
@@ -1367,6 +1376,24 @@ impl Llvm {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMDisposePassBuilderOptions: lib.require("LLVMDisposePassBuilderOptions", LLVMDisposePassBuilderOptionsFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMPassBuilderOptionsSetVerifyEach: lib.require("LLVMPassBuilderOptionsSetVerifyEach", LLVMPassBuilderOptionsSetBoolFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMPassBuilderOptionsSetLoopInterleaving: lib.require("LLVMPassBuilderOptionsSetLoopInterleaving", LLVMPassBuilderOptionsSetBoolFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMPassBuilderOptionsSetLoopVectorization: lib.require("LLVMPassBuilderOptionsSetLoopVectorization", LLVMPassBuilderOptionsSetBoolFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMPassBuilderOptionsSetSLPVectorization: lib.require("LLVMPassBuilderOptionsSetSLPVectorization", LLVMPassBuilderOptionsSetBoolFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMPassBuilderOptionsSetLoopUnrolling: lib.require("LLVMPassBuilderOptionsSetLoopUnrolling", LLVMPassBuilderOptionsSetBoolFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMPassBuilderOptionsSetMergeFunctions: lib.require("LLVMPassBuilderOptionsSetMergeFunctions", LLVMPassBuilderOptionsSetBoolFn)! {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMRunPasses: lib.require("LLVMRunPasses", LLVMRunPassesFn)! {

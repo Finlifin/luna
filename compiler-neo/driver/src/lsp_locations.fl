@@ -23,10 +23,13 @@ struct Anchor {
 derive Clone, Copy for Anchor;
 
 fn anchor(items: *Json, i: usize) -> &items ?Anchor {
+    let start = items.natural(i, "byte_start")?;
+    let end = items.natural(i, "byte_end")?;
+    return null while end < start;
     Anchor {
         file: items.text(i, "file")?,
-        start: items.natural(i, "start")?,
-        len: items.natural(i, "len")?,
+        start: start,
+        len: end - start,
         name: items.text(i, "name")?,
     }
 }
@@ -56,6 +59,7 @@ impl Locations {
     fn add(
         *self,
         session: *Session,
+        engine: *DriverEngine,
         items: *Json,
         list: usize,
         replacement: str,
@@ -65,6 +69,7 @@ impl Locations {
     where
         requires separated(self, items),
         requires separated(self, session),
+        requires separated(self, engine),
     {
         let rename = not replacement.is_empty();
         let aliases = lsp.linked(session);
@@ -100,14 +105,14 @@ impl Locations {
             }
             if rename {
                 out.push_str("{\"range\":");
-                lsp.item_range(items, i, out)!;
+                lsp.item_range(engine, items, i, out)!;
                 out.push_str(",\"newText\":");
                 json_quote(out, replacement);
             } else {
                 out.push_str("{\"uri\":");
                 json_quote(out, lsp.client_uri(hit.file, aliases).as_str());
                 out.push_str(",\"range\":");
-                lsp.item_range(items, i, out)!;
+                lsp.item_range(engine, items, i, out)!;
             }
             out.push_str("}");
         }
@@ -184,7 +189,7 @@ where
         let entries = rows.field(0usize, "items").ok_or(RpcErr.Internal)!;
         -- Directory watches may overapproximate the input set.
         continue while rows.first(entries).is_none();
-        locations.ref.add(session, rows.ref, entries, req.replacement.*, include, .owner = owner)!;
+        locations.ref.add(session, engine, rows.ref, entries, req.replacement.*, include, .owner = owner)!;
         found_owner = found_owner or path == root;
         found_caller = found_caller or path == req.path.*;
     }

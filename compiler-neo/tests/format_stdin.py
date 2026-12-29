@@ -28,9 +28,9 @@ def check(binary: Path, cwd: Path) -> None:
         assert result.returncode == code, (args, result)
         return result.stdout
 
-    assert run("--emit", "stdout", "--stdin-filepath", live, "-") == formatted
+    assert run("--stdout", "--stdin-filepath", live, "-") == formatted
     assert run("-", "--stdin-filepath", virtual) == formatted
-    assert run("--emit", "files", "--stdin-filepath", live.relative_to(cwd), "-") == formatted
+    assert run("--stdin-filepath", live.relative_to(cwd), "-") == formatted
     assert run("--stdin-filepath", ignored, "-") == source
     assert run("-", "--check", "--stdin-filepath", ignored) == ""
     assert run("--check", "--stdin-filepath", live, "-", stdin=formatted) == ""

@@ -1,755 +1,385 @@
-use arguments.{Arguments, Outcome}
-use cli.Tree;
-use luna_driver.DriverCommand;
+{-
+    `tests` — Comprehensive CLI matrix tests for the redesigned `compiler-neo/luna`
+    command tree, orthogonal option groups, `-Z` registry, validation errors,
+    build mode/codegen precedence, target short names, and JSON envelopes.
+-}
+use cli.{CliAction, ParseResult, build_tree, parse_argv}
+use cli_kit.ArgvList;
+use errors.{CliError, EXIT_USAGE}
+use luna_driver.{DiagnosticView, DriverCommand, DriverResponse, OutputFormat}
+use options.BuildPlan;
 use std.prelude.*;
 
-fn parse(tree: *Tree, tail: Array<str, N>) -> Outcome where N: usize {
-    var tokens = Vec<String>.new();
-    tokens.push(String.from_str("luna"));
-    for i in 0usize..N {
-        tokens.push(String.from_str(tail[i].*));
-    }
-    arguments.parse(tree, tokens.ref).unwrap()
+fn fail_msg(msg: str) -> NoReturn {
+    eprintln("{}", msg);
+    std.panic.panic("cli test assertion failed")
 }
 
-fn command(tail: Array<str, N>) -> Arguments where N: usize {
-    let tree = cli.tree().unwrap();
-    let .command(input) = parse(tree.ref, tail) else {
-        std.panic.panic("invalid command {}", tail[0usize].*);
-    }
-    input
-}
-
-fn invalid(tail: Array<str, N>) -> bool where N: usize {
-    let tree = cli.tree().unwrap();
-    parse(tree.ref, tail) match {
-        .invalid => true,
-        .command(input) => common.request(input.ref).is_none(),
-        _ => false,
+fn argv_of(line: str) -> ArgvList {
+    ArgvList.from_cmdline(line)! {
+        _ => fail_msg("failed to parse test cmdline"),
     }
 }
 
-test cli_subcommand_classification {
-    let tree = cli.tree().unwrap();
-    std.panic.assert(parse(tree.ref, ["--help"]) matches .help(0usize));
-    std.panic.assert(parse(tree.ref, ["--version"]) matches .version);
-    std.panic.assert(command(["check"]).action matches .run_driver(_));
-    std.panic.assert(command(["lsp"]).action matches .run_serve(_));
-    std.panic.assert(parse(tree.ref, ["--bogus"]) matches .invalid);
+fn parse_line_result(line: str) -> ParseResult {
+    let tree = build_tree().unwrap();
+    let argv = argv_of(line);
+    parse_argv(tree.ref, argv.ref).unwrap()
 }
 
-test shared_options_precede_selectors {
-    let args = command(["dump", "--format", "json", "iir", "a.fl"]);
-    let plan = common.request(args.ref).unwrap();
-    std.panic.assert_eq(plan.opts.format, .json);
-    std.panic.assert_eq(plan.command, DriverCommand.dump_cmd(.iir));
-    std.panic.assert_eq(plan.req.path, "a.fl");
-    let post = command(["dump", "a.fl", "--emit=llvm"]);
-    std.panic.assert_eq(common.request(post.ref).unwrap().command, DriverCommand.dump_cmd(.llvm));
-    let pre = command(["dump", "--emit", "asm", "a.fl"]);
-    std.panic.assert_eq(common.request(pre.ref).unwrap().command, DriverCommand.dump_cmd(.asm));
-    let inputs = command(["dump", "--sysroot", "asm", "-j", "2", "iir", "a.fl"]);
-    let request = common.request(inputs.ref).unwrap();
-    std.panic.assert_eq(request.req.sysroot, "asm");
-    std.panic.assert_eq(request.req.path, "a.fl");
-    std.panic.assert_eq(request.opts.jobs, 2u16);
-    std.panic.assert(invalid(["dump", "hir", "a.fl", "--emit", "asm"]));
-    let inspect = command(["inspect", "--format", "json", "summary", "foo", "a.fl"]);
-    let req = common.request(inspect.ref).unwrap();
-    std.panic.assert_eq(req.command, DriverCommand.inspect_cmd(.verify_insp));
-    std.panic.assert_eq(req.opts.format, .json);
-    let pkg = command(["tree", "--format", "json", "--no-ansi", "--locked", "dir"]);
-    let tree = common.request(pkg.ref).unwrap();
-    std.panic.assert(tree.opts.no_ansi and tree.opts.locked and tree.opts.format == .json);
-}
-
-test shared_flags_preserve_subprocess_arguments {
-    let input =
-        command(
-            [
-                "run",
-                "--format=jsonl",
-                "--no-ansi",
-                "--max-diagnostics",
-                "2",
-                "src.fl",
-                "--",
-                "--format=text",
-            ],
-        );
-    let run = common.request(input.ref).unwrap();
-    std.panic.assert(run.opts.no_ansi and run.opts.format == .jsonl);
-    std.panic.assert_eq(run.opts.max_diagnostics, 2usize);
-    std.panic.assert_eq(run.req.path, "src.fl");
-    std.panic.assert_eq(run.run_args.len(), 1usize);
-    std.panic.assert_eq(run.run_args.get(0usize), "--format=text");
-    let link =
-        command(
-            ["dump", "--link-arg", "--format=text", "--link-arg", "--", "--format", "json", "llvm", "a.fl"],
-        );
-    let plan = common.request(link.ref).unwrap();
-    std.panic.assert_eq(plan.opts.format, .json);
-    std.panic.assert_eq(plan.command, DriverCommand.dump_cmd(.llvm));
-    std.panic.assert_eq(plan.link_args.get(0usize), "--format=text");
-    std.panic.assert_eq(plan.link_args.get(1usize), "--");
-}
-
-test fmt_stdin_context_requires_a_single_dash_input {
-    let input = command(["fmt", "--emit", "stdout", "--stdin-filepath", "src/virtual.fl", "-"]);
-    let plan = common.request(input.ref).unwrap();
-    std.panic.assert_eq(plan.req.path, "-");
-    std.panic.assert_eq(plan.mode, .stdout);
-    std.panic.assert_eq(input.ref.text("stdin-filepath"), "src/virtual.fl");
-    let files = command(["fmt", "-", "--emit", "files"]);
-    std.panic.assert_eq(common.request(files.ref).unwrap().mode, .stdout);
-    let check = command(["fmt", "-", "--check", "--stdin-filepath=src/virtual.fl"]);
-    std.panic.assert_eq(common.request(check.ref).unwrap().mode, .check);
-
-    std.panic.assert(invalid(["fmt", "--stdin-filepath", "virtual.fl"]));
-    std.panic.assert(invalid(["fmt", "--stdin-filepath", "virtual.fl", "a.fl"]));
-    std.panic.assert(invalid(["fmt", "a.fl", "-"]));
-    std.panic.assert(invalid(["fmt", "-", "a.fl"]));
-    std.panic.assert(invalid(["fmt", "-", "-"]));
-}
-
-test read_only_file_options {
-    let ast = command(["dump", "path.fl", "--emit", "ast"]);
-    let request = common.request(ast.ref).unwrap();
-    std.panic.assert_eq(request.req.path, "path.fl");
-    std.panic.assert(request.command matches .dump_cmd(.ast));
-    let hir = command(["dump", "--emit", "hir", "path.fl"]);
-    std.panic.assert(common.request(hir.ref).unwrap().command matches .dump_cmd(.hir));
-    let list = command(["fmt", "--check", "-l", "a.fl"]);
-    std.panic.assert(common.request(list.ref).unwrap().mode == .list);
-    std.panic.assert(invalid(["fmt", "--emit", "stdout", "-l", "a.fl"]));
-    std.panic.assert(invalid(["dump", "--emit"]));
-    let multi_fmt = command(["fmt", "a.fl", "b.fl"]);
-    let multi_plan = common.request(multi_fmt.ref).unwrap();
-    std.panic.assert_eq(multi_plan.mode, .write);
-    std.panic.assert_eq(multi_plan.req.path, "a.fl");
-    std.panic.assert_eq(multi_fmt.parsed.count("path"), 2usize);
-    let check_multi = command(["fmt", "--check", "dir1", "dir2"]);
-    std.panic.assert_eq(common.request(check_multi.ref).unwrap().mode, .check);
-}
-
-test package_cli_options_reject_conflicts_and_duplicates {
-    std.panic.assert(invalid(["init", "--lib", "--umbrella"]));
-    std.panic.assert(invalid(["tree", "-p", "codec", "--workspace"]));
-    std.panic.assert(invalid(["tree", "--depth", "3", "--depth=2"]));
-    let add = command(["add", "../codec", "--alias", "bytes", "--version=^1.2", "--dev"]);
-    let cmd = common.request(add.ref).unwrap();
-    std.panic.assert_eq(cmd.req.package.version, "^1.2");
-    std.panic.assert_eq(cmd.req.package.alias, "bytes");
-    std.panic.assert(cmd.req.package.dev);
-}
-
-test semantic_command_line {
-    let input = command(["check", "--threads=4", "--cache-dir", "cache", "pkg"]);
-    let cmd = common.request(input.ref).unwrap();
-    std.panic.assert_eq(cmd.opts.jobs, 4u16);
-    std.panic.assert_eq(cmd.req.path, "pkg");
-    std.panic.assert(invalid(["comptime", "--entry", "f", "--fuel", "bad", "main.fl"]));
-    let eval = command(["eval", "-1", "--comptime", "--pkg", "abc"]);
-    std.panic.assert_eq(common.request(eval.ref).unwrap().req.expression, "-1");
-}
-
-test inspect_and_codegen_arguments {
-    let input = command(["dump", "iir", "a.fl", "--opt-level=2", "--entry", "emit", "-j", "4"]);
-    let cmd = common.request(input.ref).unwrap();
-    std.panic.assert_eq(cmd.opts.opt_level, 2u8);
-    std.panic.assert_eq(cmd.opts.jobs, 4u16);
-    std.panic.assert_eq(cmd.req.entry, "emit");
-    std.panic.assert(invalid(["dump", "iir", "a.fl", "--opt-level", "4"]));
-    let inspect = command(["inspect", "summary", "choose", "a.fl"]);
-    let parsed = common.request(inspect.ref).unwrap();
-    std.panic.assert_eq(parsed.req.entry, "choose");
-    std.panic.assert_eq(parsed.req.path, "a.fl");
-}
-
-test native_arguments_and_forwarding {
-    let build = command(["build", "p.fl", "--emit=bitcode", "-o", "p.bc", "--release", "--lto=thin"]);
-    let cli = common.request(build.ref).unwrap();
-    std.panic.assert_eq(cli.command, DriverCommand.build_cmd(.thinlto_bitcode));
-    std.panic.assert_eq(cli.req.output, "p.bc");
-    std.panic.assert(cli.opts.opt_level == 3u8 and cli.opts.thin_lto);
-    let execute = command(["run", "a.fl", "-lm", "-L", "libs", "--", "--release", "2"]);
-    let exec = common.request(execute.ref).unwrap();
-    std.panic.assert_eq(exec.link_args.len(), 3usize);
-    std.panic.assert_eq(exec.link_args.get(0usize), "-lm");
-    std.panic.assert_eq(exec.link_args.get(1usize), "-L");
-    std.panic.assert_eq(exec.link_args.get(2usize), "libs");
-    std.panic.assert_eq(exec.run_args.get(0usize), "--release");
-    std.panic.assert_eq(exec.opts.opt_level, 0u8);
-    std.panic.assert(invalid(["build", "a.fl", "--emit", "asm", "--emit", "llvm"]));
-}
-
-test every_command_and_nested_path_has_generated_help {
-    let tree = cli.tree().unwrap();
-    let root = tree.ref.help(0usize).unwrap();
-    std.panic.assert(root.as_str().contains("Usage: luna"));
-    var count = 0usize;
-    for i in 1usize..tree.ref.len() {
-        let name = tree.ref.name(i).unwrap();
-        let text = tree.ref.help(i).unwrap();
-        std.panic.assert(text.as_str().contains("--help"));
-        std.panic.assert(text.as_str().contains(name));
-        if tree.ref.parent(i) == 0usize and tree.ref.action(i).unwrap() != .show_help {
-            count += 1usize;
-            std.panic.assert(root.as_str().contains(name));
-            let .help(at) = parse(tree.ref, [name, "--help"]) else { std.panic.panic("help"); }
-            std.panic.assert_eq(at, i);
-        }
+fn parse_inv(line: str) -> cli_kit.Invocation<CliAction> {
+    let .command(inv) = parse_line_result(line) else {
+        let msg = std.fmt.format("expected command for `{}`", line);
+        fail_msg(msg.as_str())
     }
-    std.panic.assert_eq(count, 26usize);
-    let .help(id) = parse(tree.ref, ["query", "def", "--help"]) else { std.panic.panic("nested help"); }
-    let .help(alias) = parse(tree.ref, ["help", "query", "def"]) else { std.panic.panic("help topic"); }
-    std.panic.assert_eq(id, alias);
-    let help = tree.ref.help(id).unwrap();
-    std.panic.assert(help.as_str().contains("Usage: luna query def"));
-    std.panic.assert(help.as_str().contains("--max-results"));
+    inv
 }
 
-test repeatable_options_survive_subcommand_selection {
-    let input =
-        command(
-            [
-                "--overlay",
-                "x=a",
-                "dump",
-                "--overlay-json=b",
-                "-Ldir",
-                "llvm",
-                "a.fl",
-                "--link-arg",
-                "--help",
-                "--overlay",
-                "z=c",
-                "-lm",
-            ],
-        );
-    let plan = common.request(input.ref).unwrap();
-    std.panic.assert_eq(plan.link_args.len(), 3usize);
-    std.panic.assert_eq(plan.link_args.get(0usize), "-Ldir");
-    std.panic.assert_eq(plan.link_args.get(1usize), "--help");
-    std.panic.assert_eq(plan.link_args.get(2usize), "-lm");
-    std.panic.assert_eq(input.value("overlay", .index = 0usize), "x=a");
-    std.panic.assert_eq(input.value("overlay", .index = 1usize), "b");
-    std.panic.assert_eq(input.value("overlay", .index = 2usize), "z=c");
-    std.panic.assert(input.ref.parsed.spelling("overlay", 1usize) == "--overlay-json");
-}
-
-test command_boundaries_preserve_opaque_operands {
-    let input = command(["run", "app.fl", "--link-arg", "--", "--", "", "--", "--help", "-j0"]);
-    let plan = common.request(input.ref).unwrap();
-    std.panic.assert_eq(plan.link_args.get(0usize), "--");
-    std.panic.assert_eq(plan.run_args.len(), 4usize);
-    std.panic.assert_eq(plan.run_args.get(0usize), "");
-    std.panic.assert_eq(plan.run_args.get(1usize), "--");
-    std.panic.assert_eq(plan.run_args.get(2usize), "--help");
-    std.panic.assert_eq(plan.run_args.get(3usize), "-j0");
-
-    std.panic.assert(invalid(["unknown", "check"]));
-    std.panic.assert(invalid(["unknown", "--help"]));
-    std.panic.assert(invalid(["query", "extra", "def", "f.fl:1:1"]));
-    std.panic.assert(invalid(["run", "app.fl", "extra"]));
-    std.panic.assert(invalid(["build", "--no-cache", "--cache-dir", "cache"]));
-}
-
-test compiler_flags_and_linker_operands_in_one_cluster {
-    let input = command(["build", "app.fl", "-gLlibs", "-lm", "-O2"]);
-    let plan = common.request(input.ref).unwrap();
-    std.panic.assert_eq(plan.link_args.len(), 2usize);
-    std.panic.assert_eq(plan.link_args.get(0usize), "-Llibs");
-    std.panic.assert_eq(plan.link_args.get(1usize), "-lm");
-    std.panic.assert(plan.opts.debug == .full and plan.opts.opt_level == 2u8);
-}
-
-test proposal_0013_native_backend_hydrate_and_emit_cli_options {
-    -- Matches compiler-neo/tests/bench_phase1/run_phase1_bench.py invocations 1-to-1!
-    let tpde = command(["build", "a.fl", "-o", "a.tpde", "--backend=tpde", "--opt-level", "0"]);
-    let tpde_plan = common.request(tpde.ref).unwrap();
-    std.panic.assert_eq(tpde_plan.opts.backend, .tpde);
-    std.panic.assert_eq(tpde_plan.opts.opt_level, 0u8);
-    std.panic.assert_eq(tpde_plan.req.output, "a.tpde");
-
-    let maxopt =
-        command(
-            [
-                "build",
-                "a.fl",
-                "-o",
-                "a.opt",
-                "--backend=max-opt",
-                "--opt-level",
-                "3",
-                "--target-cpu",
-                "native",
-                "--hydrate-mode=parallel",
-            ],
-        );
-    let opt_plan = common.request(maxopt.ref).unwrap();
-    std.panic.assert_eq(opt_plan.opts.backend, .max_opt);
-    std.panic.assert_eq(opt_plan.opts.opt_level, 3u8);
-    std.panic.assert_eq(opt_plan.opts.target_cpu, .native_cpu);
-    std.panic.assert_eq(opt_plan.opts.hydrate_mode, .parallel);
-
-    let stream =
-        command(
-            [
-                "build",
-                "a.fl",
-                "--backend=max-opt",
-                "--opt-level",
-                "3",
-                "--target-cpu",
-                "native",
-                "--hydrate-streaming",
-                "--hydrate-mem-budget=512MiB",
-            ],
-        );
-    let stream_plan = common.request(stream.ref).unwrap();
-    std.panic.assert_eq(stream_plan.opts.hydrate_mode, .streaming);
-    std.panic.assert_eq(stream_plan.opts.hydrate_mem_budget, 536_870_912u64);
-
-    let hp = command(["run", "a.fl", "--backend=tpde", "--hydrate-mode=hotpatch"]);
-    let hp_plan = common.request(hp.ref).unwrap();
-    std.panic.assert_eq(hp_plan.opts.backend, .tpde);
-    std.panic.assert_eq(hp_plan.opts.hydrate_mode, .hotpatch);
-
-    -- Proposal 0013 S-expression & artifact emitters across both `dump` and `build --emit`
-    let d_flow = command(["dump", "flow-ir", "a.fl"]);
-    std.panic.assert_eq(common.request(d_flow.ref).unwrap().command, DriverCommand.dump_cmd(.flow_ir));
-    let d_mach = command(["dump", "mach-ir", "a.fl", "--target-cpu", "x86-64-v3"]);
-    std.panic.assert_eq(common.request(d_mach.ref).unwrap().command, DriverCommand.dump_cmd(.mach_ir));
-    let d_flp = command(["dump", "--emit=flprod", "a.fl"]);
-    std.panic.assert_eq(common.request(d_flp.ref).unwrap().command, DriverCommand.dump_cmd(.flprod));
-    let d_wasm = command(["dump", "wasm", "a.fl"]);
-    std.panic.assert_eq(common.request(d_wasm.ref).unwrap().command, DriverCommand.dump_cmd(.wasm));
-
-    let b_wasm = command(["build", "a.fl", "--backend=wasm", "--emit=wasm", "-o", "a.wasm"]);
-    let b_wasm_plan = common.request(b_wasm.ref).unwrap();
-    std.panic.assert_eq(b_wasm_plan.opts.backend, .wasm);
-    std.panic.assert_eq(b_wasm_plan.command, DriverCommand.build_cmd(.wasm_module));
-    let b_flp = command(["build", "a.fl", "--backend=tpde", "--emit=flprod"]);
-    std
-        .panic
-        .assert_eq(common.request(b_flp.ref).unwrap().command, DriverCommand.build_cmd(.flprod_artifact));
-
-    -- Invalid CLI combinations are cleanly rejected
-    std.panic.assert(invalid(["build", "a.fl", "--backend=bogus"]));
-    std.panic.assert(invalid(["build", "a.fl", "--hydrate-mode=unknown"]));
-    std.panic.assert(invalid(["build", "a.fl", "--hydrate-mode=parallel", "--hydrate-streaming"]));
-    std.panic.assert(invalid(["build", "a.fl", "--hydrate-mem-budget=0"]));
-    std.panic.assert(invalid(["build", "a.fl", "--hydrate-mem-budget=12TiB"]));
-    std.panic.assert(invalid(["build", "a.fl", "--target-cpu=unknown"]));
-}
-
-test target_triple_and_arm64_cpu_profile_cli_options {
-    let arm_build =
-        command(
-            [
-                "build",
-                "a.fl",
-                "--target",
-                "aarch64-unknown-linux-gnu",
-                "--target-cpu",
-                "neoverse-v2",
-            ],
-        );
-    let arm_plan = common.request(arm_build.ref).unwrap();
-    std.panic.assert_eq(arm_plan.opts.target, luna_base.TargetSpec.aarch64_linux_gnu());
-    std.panic.assert_eq(arm_plan.opts.target_cpu, .neoverse_v2);
-
-    let darwin_check = command(["check", "--target=aarch64-apple-darwin", "pkg"]);
-    let darwin_plan = common.request(darwin_check.ref).unwrap();
-    std.panic.assert_eq(darwin_plan.opts.target, luna_base.TargetSpec.aarch64_apple_darwin());
-
-    let m1_build = command(["build", "a.fl", "--target=arm64-apple-darwin", "--target-cpu=apple-m1"]);
-    let m1_plan = common.request(m1_build.ref).unwrap();
-    std.panic.assert_eq(m1_plan.opts.target, luna_base.TargetSpec.aarch64_apple_darwin());
-    std.panic.assert_eq(m1_plan.opts.target_cpu, .apple_m1);
-
-    let x64_darwin = command(["build", "a.fl", "--target", "x86_64-apple-darwin"]);
-    let x64_darwin_plan = common.request(x64_darwin.ref).unwrap();
-    std.panic.assert_eq(x64_darwin_plan.opts.target, luna_base.TargetSpec.x86_64_apple_darwin());
-
-    let darwin_ver = command(["build", "a.fl", "--target=aarch64-apple-darwin23"]);
-    std
-        .panic
-        .assert_eq(
-            common.request(darwin_ver.ref).unwrap().opts.target,
-            luna_base.TargetSpec.aarch64_apple_darwin(),
-        );
-
-    std
-        .panic
-        .assert(
-            invalid(
-                [
-                    "build",
-                    "a.fl",
-                    "--target",
-                    "x86_64-apple-darwin",
-                    "--build-target",
-                    "x86_64",
-                    "macos",
-                    "64",
-                ],
-            ),
-        );
-
-    let v82 = command(["build", "a.fl", "--target-cpu=armv8.2-a"]);
-    std.panic.assert_eq(common.request(v82.ref).unwrap().opts.target_cpu, .armv8_2_a);
-    let v84 = command(["build", "a.fl", "--target-cpu=armv8.4-a"]);
-    std.panic.assert_eq(common.request(v84.ref).unwrap().opts.target_cpu, .armv8_4_a);
-    let n1 = command(["build", "a.fl", "--target-cpu=neoverse-n1"]);
-    std.panic.assert_eq(common.request(n1.ref).unwrap().opts.target_cpu, .neoverse_n1);
-    let v8 = command(["build", "a.fl", "--target-cpu=armv8-a"]);
-    std.panic.assert_eq(common.request(v8.ref).unwrap().opts.target_cpu, .armv8_a);
-
-    std.panic.assert(invalid(["build", "a.fl", "--target", "bogus-triple"]));
-    std.panic.assert(invalid(["check", "--target=unknown", "pkg"]));
-}
-
-test cli_parity_build_target_and_features {
-    let bt =
-        command(
-            [
-                "build",
-                "a.fl",
-                "--build-target",
-                "aarch64",
-                "linux",
-                "64",
-                "--build-mode",
-                "release-fast",
-                "--build-feature",
-                "+avx2,-fma",
-                "--package-build-mode",
-                "app=debug",
-                "--package-build-target",
-                "app",
-                "x86_64",
-                "linux",
-                "64",
-                "--package-build-feature",
-                "app",
-                "sse4_2",
-            ],
-        );
-    let bt_plan = common.request(bt.ref).unwrap();
-    std.panic.assert_eq(bt_plan.opts.target, luna_base.TargetSpec.aarch64_linux_gnu());
-    std.panic.assert_eq(bt_plan.opts.build_mode, .release_fast);
-    std.panic.assert(bt_plan.opts.feature_enable_mask != 0u32);
-    std.panic.assert(bt_plan.opts.feature_disable_mask != 0u32);
-}
-
-test cli_parity_release_emit_bin_example {
-    let rel_o1 = command(["build", "a.fl", "--release", "--opt-level", "1"]);
-    let rel_plan = common.request(rel_o1.ref).unwrap();
-    std.panic.assert_eq(rel_plan.opts.opt_level, 1u8);
-    std.panic.assert_eq(rel_plan.opts.build_mode, .release_safe);
-
-    let emit_exe = command(["build", "a.fl", "--emit", "executable"]);
-    let exe_plan = common.request(emit_exe.ref).unwrap();
-    std.panic.assert(not exe_plan.req.emit_only);
-
-    let bin_cmd = command(["build", "pkg", "--bin", "tool"]);
-    std.panic.assert_eq(common.request(bin_cmd.ref).unwrap().req.bin_target, "tool");
-    let ex_cmd = command(["run", "pkg", "--example", "demo"]);
-    std.panic.assert_eq(common.request(ex_cmd.ref).unwrap().req.example_target, "demo");
-    std.panic.assert(invalid(["build", "pkg", "--bin", "a", "--example", "b"]));
-}
-
-test cli_parity_debug_quiet_member {
-    let dbg =
-        command(
-            [
-                "build",
-                "a.fl",
-                "--debug-info",
-                "lines",
-                "--debug-output",
-                "separate",
-                "--remap-path-prefix",
-                "/src=/build",
-            ],
-        );
-    let dbg_plan = common.request(dbg.ref).unwrap();
-    std.panic.assert_eq(dbg_plan.opts.debug, .lines);
-    std.panic.assert(dbg_plan.opts.separate_debug);
-    std.panic.assert_eq(dbg_plan.remap_prefixes.len(), 1usize);
-    std.panic.assert_eq(dbg_plan.remap_prefixes.get(0usize), "/src=/build");
-
-    let g0 = command(["build", "a.fl", "-g0"]);
-    std.panic.assert_eq(common.request(g0.ref).unwrap().opts.debug, .none);
-
-    let q = command(["check", "-q", "--member", "driver", "compiler-neo"]);
-    let q_plan = common.request(q.ref).unwrap();
-    std.panic.assert(q_plan.opts.quiet);
-    std.panic.assert_eq(q_plan.req.member, "driver");
-}
-
-test cli_parity_inspect_verify {
-    let iv = command(["inspect", "verify", "choose"]);
-    let iv_plan = common.request(iv.ref).unwrap();
-    std.panic.assert_eq(iv_plan.command, DriverCommand.inspect_cmd(.verify_insp));
-    std.panic.assert_eq(iv_plan.req.entry, "choose");
-    std.panic.assert_eq(iv_plan.req.path, ".");
-}
-
-test cli_parity_test_list_timeout {
-    let t = command(["test", "pkg", "--list", "--timeout-ms", "5000"]);
-    let t_plan = common.request(t.ref).unwrap();
-    std.panic.assert(t_plan.req.list_tests);
-    std.panic.assert_eq(t_plan.req.timeout_ms, 5000u64);
-    std.panic.assert_eq(t_plan.req.test_threads, 1u16);
-    let group = command(["test", "pkg", "--test-threads=3"]);
-    std.panic.assert_eq(common.request(group.ref).unwrap().req.test_threads, 3u16);
-    let zero = command(["test", "pkg", "--test-threads=0"]);
-    let large = command(["test", "pkg", "--test-threads=65536"]);
-    std.panic.assert(common.request(zero.ref).is_none());
-    std.panic.assert(common.request(large.ref).is_none());
-}
-
-test cli_parity_rename_write_dry_run {
-    let ren = command(["refactor", "rename", "old", "new", "pkg"]);
-    let ren_req? = common.request(ren.ref) else { std.panic.panic("ren request was null"); }
-    if not ren_req.req.write {
-        std.panic.panic("ren.req.write was false");
+fn plan_of(inv: *cli_kit.Invocation<CliAction>) -> &inv BuildPlan {
+    let .run_driver(cmd) = inv.action.* else {
+        fail_msg("expected driver command")
     }
-    let ren_dry = command(["refactor", "rename", "old", "new", "pkg", "--dry-run"]);
-    let dry_req? = common.request(ren_dry.ref) else { std.panic.panic("ren_dry request was null"); }
-    if dry_req.req.write {
-        std.panic.panic("ren_dry.req.write was true");
+    var err = CliError.empty();
+    cli.plan_driver_command(cmd, inv.parsed, err.ref)! {
+        _ => {
+            let msg = std.fmt.format("unexpected error: {}", err.message.as_str());
+            fail_msg(msg.as_str())
+        },
     }
 }
 
-test cli_parity_darwin_equals_syntax_and_malformed_suffix_rejection {
-    let arm_build =
-        command(
-            ["build", "input.fl", "-o", "out", "--target=aarch64-apple-darwin23", "--target-cpu=apple-m1"],
-        );
-    let arm_plan = common.request(arm_build.ref).unwrap();
-    std.panic.assert_eq(arm_plan.opts.target, luna_base.TargetSpec.aarch64_apple_darwin());
-    std.panic.assert_eq(arm_plan.opts.target_cpu, .apple_m1);
-    std.panic.assert_eq(arm_plan.req.output, "out");
-
-    -- `--target=` and `--target-cpu=` work across check, run, test, and build (Stage-0 parity)
-    let macos_check =
-        command(["check", "input.fl", "--target=arm64-apple-macos14.0", "--target-cpu=apple-m1"]);
-    let macos_plan = common.request(macos_check.ref).unwrap();
-    std.panic.assert_eq(macos_plan.opts.target, luna_base.TargetSpec.aarch64_apple_darwin());
-    std.panic.assert_eq(macos_plan.opts.target_cpu, .apple_m1);
-
-    let x64_run =
-        command(["run", "input.fl", "--target=x86_64-apple-macosx13.5", "--target-cpu=x86-64-v4"]);
-    let x64_run_plan = common.request(x64_run.ref).unwrap();
-    std.panic.assert_eq(x64_run_plan.opts.target, luna_base.TargetSpec.x86_64_apple_darwin());
-    std.panic.assert_eq(x64_run_plan.opts.target_cpu, .x86_64_v3_avx512f);
-
-    let x64_test = command(["test", "pkg", "--target=x86_64-apple-darwin22.6.0", "--target-cpu=native"]);
-    let x64_test_plan = common.request(x64_test.ref).unwrap();
-    std.panic.assert_eq(x64_test_plan.opts.target, luna_base.TargetSpec.x86_64_apple_darwin());
-    std.panic.assert_eq(x64_test_plan.opts.target_cpu, .native_cpu);
-
-    -- Malformed Darwin suffixes and empty `--target=` / `--target-cpu=` are rejected identically to Stage-0
-    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target=aarch64-apple-darwinabc"]));
-    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target=arm64-apple-macos14foo"]));
-    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target=x86_64-apple-darwin."]));
-    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target=aarch64-apple-darwin23."]));
-    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target=aarch64-apple-darwin.23"]));
-    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target=x86_64-apple-macos14..0"]));
-    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target=-apple-darwin"]));
-    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target=aarch64--darwin"]));
-    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target="]));
-    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target-cpu="]));
-    std.panic.assert(invalid(["check", "input.fl", "--target="]));
-    std.panic.assert(invalid(["check", "input.fl", "--target-cpu="]));
+fn plan_cmd(line: str) -> DriverCommand {
+    let inv = parse_inv(line);
+    plan_of(inv.ref).command
 }
 
-test cli_parity_workspace_filter_cache_sysroot_release_and_fmt_clean {
-    -- `--workspace` works across check/build/test/tree, rejects `-p`/`--member` conflict and `run --workspace`
-    let ws_check = command(["check", "--workspace", "--release", "--no-cache", "--sysroot=library", "ws"]);
-    let ws_check_plan = common.request(ws_check.ref).unwrap();
-    std.panic.assert(ws_check_plan.opts.workspace_all);
-    std.panic.assert(ws_check_plan.opts.no_cache);
-    std.panic.assert_eq(ws_check_plan.opts.build_mode, .release_safe);
-    std.panic.assert_eq(ws_check_plan.opts.opt_level, 0u8);
-    std.panic.assert_eq(ws_check_plan.req.sysroot, "library");
-
-    let ws_build =
-        command(
-            [
-                "build",
-                "--workspace",
-                "--release",
-                "--backend=max-opt",
-                "--opt-level=2",
-                "--cache-dir=tmp/cache",
-            ],
-        );
-    let ws_build_plan = common.request(ws_build.ref).unwrap();
-    std.panic.assert(ws_build_plan.opts.workspace_all);
-    std.panic.assert_eq(ws_build_plan.opts.backend, .max_opt);
-    std.panic.assert_eq(ws_build_plan.opts.opt_level, 2u8);
-    std.panic.assert_eq(ws_build_plan.opts.build_mode, .release_safe);
-    std.panic.assert_eq(ws_build_plan.req.cache_dir, "tmp/cache");
-
-    let ws_test =
-        command(
-            ["test", "--workspace", "--filter=darwin", "--cache-dir", "tmp/cache", "--sysroot", "library"],
-        );
-    let ws_test_plan = common.request(ws_test.ref).unwrap();
-    std.panic.assert(ws_test_plan.opts.workspace_all);
-    std.panic.assert_eq(ws_test_plan.req.filter, "darwin");
-    std.panic.assert_eq(ws_test_plan.req.cache_dir, "tmp/cache");
-    std.panic.assert_eq(ws_test_plan.req.sysroot, "library");
-
-    -- Empty `--filter ""` and `--filter=` are accepted identically to Stage-0
-    let empty_flt_sep = command(["test", "pkg", "--filter", ""]);
-    std.panic.assert_eq(common.request(empty_flt_sep.ref).unwrap().req.filter, "");
-    let empty_flt_eq = command(["test", "pkg", "--filter="]);
-    std.panic.assert_eq(common.request(empty_flt_eq.ref).unwrap().req.filter, "");
-    std.panic.assert(invalid(["test", "pkg", "--filter"]));
-
-    -- Conflicting workspace/member, cache, sysroot, and check-only flags are rejected
-    std.panic.assert(invalid(["check", "--workspace", "-p", "base", "ws"]));
-    std.panic.assert(invalid(["build", "--workspace", "--member", "base", "ws"]));
-    std.panic.assert(invalid(["test", "--workspace", "-p", "base", "ws"]));
-    std.panic.assert(invalid(["run", "--workspace", "ws"]));
-    std.panic.assert(invalid(["check", "--no-sysroot", "--sysroot", "library", "pkg"]));
-    std.panic.assert(invalid(["check", "--no-cache", "--cache-dir=tmp/cache", "pkg"]));
-    std.panic.assert(invalid(["check", "--opt-level", "2", "pkg"]));
-    std.panic.assert(invalid(["check", "-o", "out", "pkg"]));
-    std.panic.assert(invalid(["check", "--cache-dir=", "pkg"]));
-    std.panic.assert(invalid(["check", "--sysroot=", "pkg"]));
-
-    -- `--build-feature` equals form (`name=true|false|1|0`) matches Stage-0
-    let feat_eq =
-        command(["build", "a.fl", "--build-feature", "avx2=true", "--build-feature", "fma=false"]);
-    let feat_plan = common.request(feat_eq.ref).unwrap();
-    std.panic.assert(feat_plan.opts.feature_enable_mask != 0u32);
-    std.panic.assert(feat_plan.opts.feature_disable_mask != 0u32);
-    std.panic.assert(invalid(["build", "a.fl", "--build-feature", "avx2=maybe"]));
-    std.panic.assert(invalid(["build", "a.fl", "--build-feature", "=true"]));
-
-    -- `fmt` supports default current directory (no positional path) and `--emit files`
-    let fmt_default = command(["fmt"]);
-    let fmt_def_plan = common.request(fmt_default.ref).unwrap();
-    std.panic.assert_eq(fmt_def_plan.mode, .write);
-    std.panic.assert_eq(fmt_def_plan.req.path, ".");
-    let fmt_check_default = command(["fmt", "--check"]);
-    std.panic.assert_eq(common.request(fmt_check_default.ref).unwrap().mode, .check);
-    let fmt_files = command(["fmt", "--emit=files", "src"]);
-    std.panic.assert_eq(common.request(fmt_files.ref).unwrap().mode, .write);
-    std.panic.assert(invalid(["fmt", "--emit", "files", "--check", "src"]));
-
-    -- `clean` supports optional `--cache-dir` / `--cache-dir=` and rejects invalid forms
-    let clean_default = command(["clean"]);
-    std.panic.assert_eq(common.request(clean_default.ref).unwrap().req.cache_dir, "");
-    let clean_dir = command(["clean", "--cache-dir=tmp/c"]);
-    std.panic.assert_eq(common.request(clean_dir.ref).unwrap().req.cache_dir, "tmp/c");
-    std.panic.assert(invalid(["clean", "--cache-dir="]));
-    std.panic.assert(invalid(["clean", "extra_dir"]));
-    std.panic.assert(invalid(["clean", "--no-cache"]));
-
-    -- `new` / `init` flags parity
-    let new_bin = command(["new", "my_app", "--bin", "--name", "my_app", "--namespace", "local"]);
-    let new_plan = common.request(new_bin.ref).unwrap();
-    std.panic.assert_eq(new_plan.req.path, "my_app");
-    std.panic.assert_eq(new_plan.req.package.kind, .binary);
-    std.panic.assert_eq(new_plan.req.package.name, "my_app");
-    std.panic.assert_eq(new_plan.req.package.namespace, "local");
-    std.panic.assert(invalid(["new", "--bin"]));
-    let init_default = command(["init", "--bin"]);
-    let init_plan = common.request(init_default.ref).unwrap();
-    std.panic.assert_eq(init_plan.req.path, ".");
-    std.panic.assert_eq(init_plan.req.package.kind, .binary);
-
-    -- `-V` version flag and help text parity
-    let tree = cli.tree().unwrap();
-    std.panic.assert(parse(tree.ref, ["-V"]) matches .version);
-    let .help(check_node) = parse(tree.ref, ["check", "--help"]) else { std.panic.panic("check help"); }
-    let check_help = tree.ref.help(check_node).unwrap();
-    std.panic.assert(check_help.as_str().contains("--target-cpu"));
-    std.panic.assert(check_help.as_str().contains("--release"));
-    std.panic.assert(check_help.as_str().contains("--workspace"));
-    let .help(run_node) = parse(tree.ref, ["run", "--help"]) else { std.panic.panic("run help"); }
-    let run_help = tree.ref.help(run_node).unwrap();
-    std.panic.assert(not run_help.as_str().contains("--workspace"));
-    let .help(fmt_node) = parse(tree.ref, ["fmt", "--help"]) else { std.panic.panic("fmt help"); }
-    let fmt_help = tree.ref.help(fmt_node).unwrap();
-    std.panic.assert(fmt_help.as_str().contains("files"));
+fn plan_err(line: str) -> CliError {
+    parse_line_result(line) match {
+        .invalid(err) => err,
+        .command(inv) => {
+            var err = CliError.empty();
+            inv.action match {
+                .run_driver(cmd) => {
+                    let res = cli.plan_driver_command(cmd, inv.ref.parsed, err.ref);
+                    if res is _! do {
+                        let msg = std.fmt.format("expected error for `{}` but succeeded", line);
+                        fail_msg(msg.as_str());
+                    }
+                    err
+                },
+                .run_serve(proto) => {
+                    let res = cmd_serve.dispatch(proto, inv.ref.parsed, err.ref);
+                    if res is _! do {
+                        let msg = std.fmt.format("expected serve error for `{}` but succeeded", line);
+                        fail_msg(msg.as_str());
+                    }
+                    err
+                },
+                .help_z => {
+                    let res = options.parse_global(inv.ref.parsed, .text, err.ref);
+                    if res is _! do {
+                        let msg = std.fmt.format("expected help-z error for `{}` but succeeded", line);
+                        fail_msg(msg.as_str());
+                    }
+                    err
+                },
+                _ => {
+                    let msg = std.fmt.format("unexpected action for `{}`", line);
+                    fail_msg(msg.as_str())
+                },
+            }
+        },
+        _ => {
+            let msg = std.fmt.format("expected error for `{}`", line);
+            fail_msg(msg.as_str())
+        },
+    }
 }
 
-test typed_session_flags_and_numeric_boundaries {
-    let input =
-        command(
-            [
-                "--quiet",
-                "--errors-first",
-                "--jobs",
-                "2",
-                "dump",
-                "--max-diagnostics=7",
-                "hir",
-                "-j4",
-                "app.fl",
-            ],
-        );
-    let plan = common.request(input.ref).unwrap();
-    std.panic.assert(plan.opts.quiet);
-    std.panic.assert_eq(plan.opts.jobs, 4u16);
-    std.panic.assert_eq(plan.opts.max_diagnostics, 7usize);
-    std.panic.assert(plan.opts.errors_first);
-    std.panic.assert(invalid(["check", "--jobs", "0"]));
-    std.panic.assert(invalid(["check", "--threads", "129"]));
-    std.panic.assert(invalid(["check", "--max-diagnostics", "18446744073709551616"]));
-    std.panic.assert(invalid(["check", "--threads=4", "--jobs", "2"]));
-    std.panic.assert(invalid(["check", "--build-target", "x86_64", "linux"]));
+fn help_text(line: str) -> String {
+    let tree = build_tree().unwrap();
+    let argv = argv_of(line);
+    let .help(node) = parse_argv(tree.ref, argv.ref).unwrap() else {
+        let msg = std.fmt.format("expected help for `{}`", line);
+        fail_msg(msg.as_str())
+    }
+    tree.ref.help(node).unwrap()
 }
 
-test route_boundaries_and_literal_arguments {
-    let args = command(["run", "-g0", "--link-arg", "--help", "app.fl", "--", "-g0", "--help", "--"]);
-    let plan = common.request(args.ref).unwrap();
-    std.panic.assert_eq(plan.opts.debug, .none);
-    std.panic.assert_eq(plan.link_args.get(0usize), "--help");
-    std.panic.assert_eq(plan.run_args.len(), 3usize);
-    std.panic.assert_eq(plan.run_args.get(0usize), "-g0");
-    std.panic.assert_eq(plan.run_args.get(1usize), "--help");
-    std.panic.assert_eq(plan.run_args.get(2usize), "--");
-    let literal = command(["check", "--", "--help"]);
-    std.panic.assert_eq(common.request(literal.ref).unwrap().req.path, "--help");
-    std.panic.assert(invalid(["dump", "extra", "llvm", "app.fl"]));
-    std.panic.assert(invalid(["serve"]));
-    std.panic.assert(invalid(["query", "def", "a.fl:1:1", "dir", "extra"]));
+test command_topology_and_grouped_help_sections {
+    let root_help = help_text("--help");
+    std.panic.assert(root_help.as_str().contains("Workflow:"));
+    std.panic.assert(root_help.as_str().contains("Packages:"));
+    std.panic.assert(root_help.as_str().contains("Code Intelligence:"));
+    std.panic.assert(root_help.as_str().contains("Servers:"));
+    std.panic.assert(root_help.as_str().contains("Developer Tools:"));
+    for cmd in [
+        "check", "build", "run", "test", "fmt", "new", "init", "clean",
+        "pkg", "query", "refactor", "eval", "explain", "serve", "dev", "help",
+    ] {
+        std.panic.assert(root_help.as_str().contains(cmd));
+    }
+
+    -- Verify every leaf command parses cleanly.
+    std.panic.assert(plan_cmd("check src/lib.fl") == .check_cmd);
+    std.panic.assert(plan_cmd("build app") == .build_cmd(.native_object));
+    let run_inv = parse_inv("run app.fl -- --flag 42");
+    let run = plan_of(run_inv.ref);
+    std.panic.assert(run.command == .run_cmd and run.run_args.len() == 2usize);
+    std.panic.assert(run.run_args[0usize].* == "--flag" and run.run_args[1usize].* == "42");
+    std.panic.assert(plan_cmd("test --filter foo --list --test-threads 4 --timeout-ms 500") == .test_cmd);
+    do { let i = parse_inv("fmt --check src/main.fl"); std.panic.assert(plan_of(i.ref).fmt_mode == .check); };
+    do { let i = parse_inv("fmt --stdout src/main.fl"); std.panic.assert(plan_of(i.ref).fmt_mode == .stdout); };
+    do { let i = parse_inv("fmt -l src/main.fl"); std.panic.assert(plan_of(i.ref).fmt_mode == .list); };
+    std.panic.assert(plan_cmd("new my_pkg --bin --name demo") == .pkg_op_cmd(.new_pkg));
+    std.panic.assert(plan_cmd("init --umbrella") == .pkg_op_cmd(.init_pkg));
+    std.panic.assert(plan_cmd("clean --cache-dir /tmp/c") == .pkg_op_cmd(.clean_cache));
+
+    std.panic.assert(plan_cmd("pkg add ../dep --alias d --version ^1.0 --dev") == .pkg_op_cmd(.add_dep));
+    std.panic.assert(plan_cmd("pkg tree --depth 2 --duplicates") == .pkg_op_cmd(.tree_view));
+    std.panic.assert(plan_cmd("pkg lock --check") == .pkg_op_cmd(.lock_file));
+    let info_inv = parse_inv("pkg info");
+    let info = plan_of(info_inv.ref);
+    std.panic.assert(info.command == .pkg_op_cmd(.metadata_view) and info.opts.format == .json);
+
+    std.panic.assert(plan_cmd("query outline --private --no-expand --max-results 10 src") == .outline_cmd);
+    std.panic.assert(plan_cmd("query expand --item foo --line 3 src") == .expand_cmd);
+    std.panic.assert(plan_cmd("query symbol foo --max-results 5") == .query_cmd(.symbol_q));
+    std.panic.assert(plan_cmd("query def src/a.fl:2:5") == .query_cmd(.def_q));
+    std.panic.assert(plan_cmd("query refs foo --max-results 8") == .query_cmd(.refs_q));
+    std.panic.assert(plan_cmd("query impls Point --why-not Clone") == .query_cmd(.impls_q));
+    std.panic.assert(plan_cmd("query type src/a.fl:2:5") == .query_cmd(.type_q));
+    std.panic.assert(plan_cmd("query item demo.main") == .inspect_cmd(.item_insp));
+    std.panic.assert(plan_cmd("query verify demo.main") == .inspect_cmd(.verify_insp));
+    let ren_inv = parse_inv("refactor rename foo bar --dry-run");
+    let ren = plan_of(ren_inv.ref);
+    std.panic.assert(ren.command == .rename_cmd and not ren.req.write and ren.req.replacement == "bar");
+
+    std.panic.assert(plan_cmd("eval \"21u32 + 21u32\"") == .eval_cmd(.comptime_eval));
+    std.panic.assert(plan_cmd("eval --entry main app.fl") == .eval_cmd(.entry_eval));
+    std.panic.assert(plan_cmd("eval --layout u64") == .eval_cmd(.layout_eval));
+    std.panic.assert(plan_cmd("explain E2202") == .explain_cmd);
+    std.panic.assert(plan_cmd("explain --list --stage elab") == .explain_cmd);
+
+    std.panic.assert(plan_cmd("dev dump flow-ir app.fl -O2 --entry main") == .dump_cmd(.flow_ir));
+    std.panic.assert(plan_cmd("dev demangle -v _FL3F") == .demangle_cmd);
+    std.panic.assert(plan_cmd("dev symbolize a.out --lookup main") == .symbolize_cmd);
+
+    let .command(hz) = parse_line_result("dev help-z") else { fail_msg("help-z") }
+    std.panic.assert(hz.action == .help_z);
+    let .command(lsp) = parse_line_result("serve lsp --stdio") else { fail_msg("serve lsp") }
+    std.panic.assert(lsp.action == .run_serve(.lsp_stdio));
+    let .command(mcp) = parse_line_result("serve mcp --stdio") else { fail_msg("serve mcp") }
+    std.panic.assert(mcp.action == .run_serve(.mcp_stdio));
+    let .command(rpc) = parse_line_result("serve rpc --stdio") else { fail_msg("serve rpc") }
+    std.panic.assert(rpc.action == .run_serve(.rpc_json));
 }
 
-test wasm32_target_defaults_to_wasm_backend_and_features_parse {
-    let wasm_unknown = command(["build", "a.fl", "--target", "wasm32-unknown-unknown"]);
-    let wasm_plan = common.request(wasm_unknown.ref).unwrap();
-    std.panic.assert_eq(wasm_plan.opts.target.arch, .wasm32);
-    std.panic.assert_eq(wasm_plan.opts.backend, .wasm);
+test no_session_option_pollution_on_standalone_tools {
+    let explain_help = help_text("explain --help");
+    std.panic.assert(not explain_help.as_str().contains("--package"));
+    std.panic.assert(not explain_help.as_str().contains("--workspace"));
+    std.panic.assert(not explain_help.as_str().contains("--sysroot"));
+    std.panic.assert(not explain_help.as_str().contains("--cache-dir"));
+    std.panic.assert(not explain_help.as_str().contains("--overlay"));
 
-    let wasm_wasi = command(["build", "a.fl", "--target=wasm32-unknown-wasi"]);
-    let wasi_plan = common.request(wasm_wasi.ref).unwrap();
-    std.panic.assert_eq(wasi_plan.opts.target.arch, .wasm32);
-    std.panic.assert_eq(wasi_plan.opts.backend, .wasm);
+    let demangle_help = help_text("dev demangle --help");
+    std.panic.assert(not demangle_help.as_str().contains("--package"));
+    std.panic.assert(not demangle_help.as_str().contains("--sysroot"));
+    std.panic.assert(not demangle_help.as_str().contains("--cache-dir"));
 
-    let wasm_llvm = command(["build", "a.fl", "--target=wasm32-unknown-unknown", "--backend=llvm"]);
-    std.panic.assert_eq(common.request(wasm_llvm.ref).unwrap().opts.backend, .llvm);
+    let e1 = plan_err("explain --package foo E2202");
+    std.panic.assert_eq(e1.exit_code, EXIT_USAGE);
+    std.panic.assert(e1.message.as_str().contains("--package"));
 
-    let wasm_dump_llvm = command(["dump", "llvm", "a.fl", "--target=wasm32-unknown-unknown"]);
-    std.panic.assert_eq(common.request(wasm_dump_llvm.ref).unwrap().opts.backend, .llvm);
+    let e2 = plan_err("dev demangle --sysroot library main");
+    std.panic.assert_eq(e2.exit_code, EXIT_USAGE);
+    std.panic.assert(e2.message.as_str().contains("--sysroot"));
+}
 
-    let arm_feat = command(["build", "a.fl", "--target=aarch64-unknown-linux-gnu", "--build-feature=+lse,-sve"]);
-    let arm_plan = common.request(arm_feat.ref).unwrap();
-    std.panic.assert(arm_plan.opts.feature_enable_mask != 0u32);
-    std.panic.assert(arm_plan.opts.feature_disable_mask != 0u32);
+test mode_opt_lto_linkage_and_override_precedence {
+    let i_d = parse_inv("build app");
+    let d = plan_of(i_d.ref);
+    std.panic.assert(d.opts.build_mode == .debug and d.opts.opt_level == 0u8 and d.opts.opt_size == 0u8 and not d.opts.thin_lto);
 
-    let wasm_feat = command(["build", "a.fl", "--target=wasm32-unknown-unknown", "--build-feature=-simd128"]);
-    let wasm_feat_plan = common.request(wasm_feat.ref).unwrap();
-    std.panic.assert_eq(wasm_feat_plan.opts.backend, .wasm);
-    std.panic.assert(wasm_feat_plan.opts.feature_disable_mask != 0u32);
+    let i_r = parse_inv("build app --release");
+    let r = plan_of(i_r.ref);
+    std.panic.assert(r.opts.build_mode == .release_safe and r.opts.opt_level == 2u8 and not r.opts.thin_lto);
+
+    let i_rf = parse_inv("build app -m release-fast");
+    let rf = plan_of(i_rf.ref);
+    std.panic.assert(rf.opts.build_mode == .release_fast and rf.opts.opt_level == 3u8 and rf.opts.thin_lto);
+
+    let i_rs = parse_inv("build app --mode release-small");
+    let rs = plan_of(i_rs.ref);
+    std.panic.assert(rs.opts.build_mode == .release_small and rs.opts.opt_level == 2u8 and rs.opts.opt_size == 2u8 and not rs.opts.thin_lto);
+
+    -- Explicit -O and --lto override ONLY codegen without mutating build_mode.
+    let i_ov1 = parse_inv("build app --mode debug -O3 --lto thin");
+    let ov1 = plan_of(i_ov1.ref);
+    std.panic.assert(ov1.opts.build_mode == .debug and ov1.opts.opt_level == 3u8 and ov1.opts.thin_lto);
+
+    let i_ov2 = parse_inv("build app --mode release-fast -O0 --lto off");
+    let ov2 = plan_of(i_ov2.ref);
+    std.panic.assert(ov2.opts.build_mode == .release_fast and ov2.opts.opt_level == 0u8 and not ov2.opts.thin_lto);
+
+    let i_ov3 = parse_inv("build app -Os");
+    let ov3 = plan_of(i_ov3.ref);
+    std.panic.assert(ov3.opts.build_mode == .debug and ov3.opts.opt_level == 2u8 and ov3.opts.opt_size == 1u8);
+}
+
+test target_short_names_triples_and_features {
+    let i_xlin = parse_inv("build app --target x86_64-linux --cpu x86-64-v3 --feature +avx2,-sse4");
+    let xlin = plan_of(i_xlin.ref);
+    std.panic.assert(xlin.opts.target.arch == .x86_64 and xlin.opts.target.os == .linux);
+    std.panic.assert(xlin.opts.target_cpu == .x86_64_v3);
+    std.panic.assert(xlin.opts.feature_enable_mask != 0u32);
+
+    let i_amac = parse_inv("build app --target aarch64-macos");
+    let amac = plan_of(i_amac.ref);
+    std.panic.assert(amac.opts.target.arch == .aarch64 and amac.opts.target.is_macos());
+
+    let i_w32 = parse_inv("build app --target wasm32");
+    let w32 = plan_of(i_w32.ref);
+    std.panic.assert(w32.opts.target.arch == .wasm32 and w32.opts.target.pointer_bits == 32u8);
+    std.panic.assert(w32.opts.backend == .wasm);
+
+    let i_wasi = parse_inv("build app --target wasm32-wasi -Z backend=llvm");
+    let wasi = plan_of(i_wasi.ref);
+    std.panic.assert(wasi.opts.target.arch == .wasm32 and wasi.opts.backend == .llvm);
+
+    let i_full = parse_inv("build app --target aarch64-apple-darwin");
+    let full = plan_of(i_full.ref);
+    std.panic.assert(full.opts.target.arch == .aarch64 and full.opts.target.is_macos());
+}
+
+test zflags_parsing_and_help_z {
+    let i_p = parse_inv("build app -Z backend=max-opt -Zhydrate=streaming -Z hydrate-mem-budget=512MiB -Z fuel=50000 -Z no-sysroot");
+    let p = plan_of(i_p.ref);
+    std.panic.assert(p.opts.backend == .max_opt);
+    std.panic.assert(p.opts.hydrate_mode == .streaming);
+    std.panic.assert_eq(p.opts.hydrate_mem_budget, 512u64 * 1_048_576u64);
+    std.panic.assert_eq(p.req.fuel, 50000u64);
+    std.panic.assert(p.opts.no_sysroot);
+
+    let i_f = parse_inv("check app -Z diag-order=target -Z diag-focus=src/main.fl:15");
+    let focused = plan_of(i_f.ref);
+    std.panic.assert(focused.global.z.diag_order == .target);
+    std.panic.assert_eq(focused.global.z.diag_focus_file.as_str(), "src/main.fl");
+    std.panic.assert_eq(focused.global.z.diag_focus_line, 15u64);
+
+    let hz = zflags.render_help_z();
+    std.panic.assert(hz.as_str().contains("-Z backend="));
+    std.panic.assert(hz.as_str().contains("-Z hydrate="));
+    std.panic.assert(hz.as_str().contains("-Z diag-focus="));
+}
+
+test mutual_exclusions_validation_and_did_you_mean {
+    let e_mode = plan_err("build app --mode debug --release");
+    std.panic.assert(e_mode.message.as_str().contains("--mode") and e_mode.message.as_str().contains("--release"));
+
+    let e_pkg = plan_err("check -p foo --workspace");
+    std.panic.assert(e_pkg.message.as_str().contains("-p/--package") and e_pkg.message.as_str().contains("--workspace"));
+
+    let e_cache = plan_err("check --no-cache --cache-dir /tmp/c");
+    std.panic.assert(e_cache.message.as_str().contains("--no-cache") and e_cache.message.as_str().contains("--cache-dir"));
+
+    let e_sys = plan_err("check -Z no-sysroot --sysroot library");
+    std.panic.assert(e_sys.message.as_str().contains("-Z no-sysroot") and e_sys.message.as_str().contains("--sysroot"));
+
+    let e_sel = plan_err("build --bin a --example b");
+    std.panic.assert(e_sel.message.as_str().contains("--bin") and e_sel.message.as_str().contains("--example"));
+
+    let e_ov = plan_err("check --overlay a.fl=- --overlay-json -");
+    std.panic.assert(e_ov.message.as_str().contains("stdin"));
+
+    let e_feat = plan_err("build --feature avx2=true");
+    std.panic.assert(e_feat.message.as_str().contains("--feature"));
+
+    let e_diag = plan_err("check -Z diag-order=source -Z diag-focus=a.fl");
+    std.panic.assert(e_diag.message.as_str().contains("-Z diag-order=source") and e_diag.message.as_str().contains("-Z diag-focus"));
+
+    let e_line0 = plan_err("check -Z diag-focus=a.fl:0");
+    std.panic.assert(e_line0.message.as_str().contains("-Z diag-focus"));
+
+    let e_z = plan_err("build -Z backnd=tpde");
+    std.panic.assert(e_z.message.as_str().contains("backnd"));
+    std.panic.assert(e_z.hint.as_str().contains("-Z backend") and e_z.hint.as_str().contains("luna dev help-z"));
+
+    let e_typo = plan_err("build --releas");
+    std.panic.assert(e_typo.message.as_str().contains("--releas"));
+    std.panic.assert(e_typo.hint.as_str().contains("--release"));
+
+    let e_sub = plan_err("chekc");
+    std.panic.assert(e_sub.message.as_str().contains("chekc"));
+    std.panic.assert(e_sub.hint.as_str().contains("check"));
+
+    let e_sym = plan_err("dev symbolize a.out --address 0x10 --lookup main");
+    std.panic.assert(e_sym.message.as_str().contains("--address") and e_sym.message.as_str().contains("--lookup"));
+
+    let e_exp = plan_err("explain E1001 --list");
+    std.panic.assert(e_exp.message.as_str().contains("--list"));
+
+    let e_srv = plan_err("serve lsp --format text");
+    std.panic.assert(e_srv.message.as_str().contains("--format"));
+
+    let e_fmt = plan_err("fmt --stdout --check src/main.fl");
+    std.panic.assert(e_fmt.message.as_str().contains("--stdout") and e_fmt.message.as_str().contains("--check"));
+}
+
+test legacy_flags_and_top_level_commands_removed {
+    for legacy in [
+        "build app --opt-level 2",
+        "build app --thin-lto",
+        "build app --debug-info full",
+        "build app --backend tpde",
+        "build app --hydrate-mode parallel",
+        "build app --build-target x86_64 linux 64",
+        "check --member foo",
+        "check --package-name foo",
+        "check --no-ansi",
+        "check --diagnostic-focus a.fl",
+        "comptime a.fl",
+        "outline src",
+        "expand src",
+        "inspect item foo",
+        "dump ast a.fl",
+        "demangle _FL3F",
+        "symbolize a.out 0x10",
+        "lsp",
+        "mcp",
+        "metadata",
+    ] {
+        let err = plan_err(legacy);
+        std.panic.assert_eq(err.exit_code, EXIT_USAGE);
+        std.panic.assert(not err.message.is_empty());
+    }
+}
+
+test json_envelope_has_no_double_escaping_and_one_based_positions {
+    -- Verify structured JSON payload is embedded under `"data": {...}` instead of `"output": "{\"..."`.
+    let inv = parse_inv("query def src/a.fl:2:5 --format json");
+    let plan = plan_of(inv.ref);
+    let reply = DriverResponse {
+        exit_code: 0i32,
+        payload: String.from_str("{\"items\":[{\"file\":\"src/a.fl\",\"line\":2,\"col\":5,\"byte_start\":10,\"byte_end\":14}]}\n"),
+        sources: source_map.SourceMap.new(),
+        diagnostics: Vec<luna_base.CompilerDiag>.new(),
+    }
+    let view = DiagnosticView.select(reply.ref, usize.MAX);
+    let rendered = output.format_json_result(reply.ref, plan.ref, view.ref, 100u64);
+    std.panic.assert(rendered.as_str().contains("\"schema_version\":1"));
+    std.panic.assert(rendered.as_str().contains("\"command\":\"query def\""));
+    std.panic.assert(rendered.as_str().contains("\"ok\":true"));
+    std.panic.assert(rendered.as_str().contains("\"diagnostics\":[]"));
+    std.panic.assert(rendered.as_str().contains("\"data\":{\"items\":["));
+    std.panic.assert(not rendered.as_str().contains("\"output\":\"{\\\""));
+
+    -- Verify 1-based position parser rejects 0-based lines/cols.
+    let pos = cmd_query.parse_position("part:name.fl:2:7").unwrap();
+    std.panic.assert_eq(pos.file, "part:name.fl");
+    std.panic.assert_eq(pos.line, 2usize);
+    std.panic.assert_eq(pos.col, 7usize);
+    std.panic.assert(cmd_query.parse_position("x.fl:0:1").is_none());
+    std.panic.assert(cmd_query.parse_position("x.fl:2:0").is_none());
 }

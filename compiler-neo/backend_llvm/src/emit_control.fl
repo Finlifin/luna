@@ -26,12 +26,14 @@ fn subject_slot(items: Slice<Subject>, source: IirInstId) -> ?SlotRef {
 impl:control Writer {
     fn dispatch(*self, id: IirInstId, s: Switch) -> !LlvmBackendErr Operand {
         let input = self.visit(s.scrutinee)!;
+        let core = self.frame.core(id)!;
         let k = self.frame.kind(id)!;
-        let slot = self.ir.alloc_slot(k);
+        let align = if k == .unit_type { 1u32 } else { self.frame.module.*.layout(core)!.align }
+        let slot = self.ir.alloc_slot_exact(k, align);
         let end = self.fresh();
         self.decision_tree(s, input, self.frame.core(s.scrutinee)!, slot, end, null, .origin = id)!;
         self.join(end);
-        self.ir.load_slot(slot)
+        self.ir.take_temp_slot(slot)
     }
 
     fn literal_test(

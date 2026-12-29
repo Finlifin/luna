@@ -19,7 +19,7 @@ def exercise(binary, root):
     def check(source, success=False):
         path = root / "use.fl"
         path.write_text(source)
-        proc = execute(binary, "check", path, "--format", "json", "--no-ansi",
+        proc = execute(binary, "check", path, "--format", "json", "--color", "never",
                        "--sysroot", sysroot, "--cache-dir", root / "cache")
         assert proc.returncode == int(not success), (proc.stderr[:500], proc.stdout[:500])
         report = json.loads(proc.stdout)

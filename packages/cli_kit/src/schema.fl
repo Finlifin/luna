@@ -260,6 +260,50 @@ where A :- Allocator, quote alloc: lift *A
     value: String<.A = A, .allocator = alloc>,
 }
 
+pub struct ParseDiagnostic
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub kind: CliErr = .InvalidValue,
+    pub node: usize = 0usize,
+    pub token: String<.A = A, .allocator = allocator>,
+    pub arg_name: String<.A = A, .allocator = allocator>,
+}
+
+impl ParseDiagnostic<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn empty() -> Self {
+        Self {
+            kind: .InvalidValue,
+            node: 0usize,
+            token: String<.A = A, .allocator = alloc>.new(),
+            arg_name: String<.A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn record_bytes(*self, kind: CliErr, node: usize, tok: Slice<u8>, arg_name: str) -> !AllocErr void {
+        self.kind.* = kind;
+        self.node.* = node;
+        self.token.* = string_from_bytes<.A = A, .allocator = alloc>(tok)! {
+            CliErr => String<.A = A, .allocator = alloc>.new(),
+        }
+        self.arg_name.* = String<.A = A, .allocator = alloc>.try_from_str(arg_name)!;
+    }
+
+    pub fn record_str(*self, kind: CliErr, node: usize, tok: str, arg_name: str) -> !AllocErr void {
+        self.kind.* = kind;
+        self.node.* = node;
+        self.token.* = String<.A = A, .allocator = alloc>.try_from_str(tok)!;
+        self.arg_name.* = String<.A = A, .allocator = alloc>.try_from_str(arg_name)!;
+    }
+}
+
 pub struct CommandNode
 where
     .A: Type = DefaultAllocator,
@@ -269,6 +313,7 @@ where
     name: String<.A = A, .allocator = allocator>,
     version: String<.A = A, .allocator = allocator>,
     about: String<.A = A, .allocator = allocator>,
+    section: String<.A = A, .allocator = allocator>,
     parent_idx: ?usize,
     subcommand_required: bool,
     args: Vec<OwnedArgSpec<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
@@ -284,14 +329,23 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn new(name: str, version: str, about: str, parent_idx: ?usize, subcommand_required: bool) -> !AllocErr Self {
+    pub fn new(
+        name: str,
+        version: str,
+        about: str,
+        parent_idx: ?usize,
+        subcommand_required: bool,
+        .section: str = "",
+    ) -> !AllocErr Self {
         let n = String<.A = A, .allocator = alloc>.from_str(name)!;
         let v = String<.A = A, .allocator = alloc>.from_str(version)!;
         let a = String<.A = A, .allocator = alloc>.from_str(about)!;
+        let s = String<.A = A, .allocator = alloc>.try_from_str(section)!;
         CommandNode<.A = A, .allocator = alloc> {
             name: n,
             version: v,
             about: a,
+            section: s,
             parent_idx: parent_idx,
             subcommand_required: subcommand_required,
             args: Vec<OwnedArgSpec<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
@@ -410,16 +464,23 @@ where
         node.args.try_push(owned)
     }
 
-    pub fn add_subcommand(*self, name: str, .about: str = "", .parent_idx: usize = 0usize, .subcommand_required: bool = false) -> !AllocErr usize
+    pub fn add_subcommand(
+        *self,
+        name: str,
+        .about: str = "",
+        .parent_idx: usize = 0usize,
+        .subcommand_required: bool = false,
+        .section: str = "",
+    ) -> !AllocErr usize
     where
-        outcomes realloc_effect(self, union_view(self.nodes.buffer(), self.nodes.at_view(parent_idx)), alloc) and read(name, about),
+        outcomes realloc_effect(self, union_view(self.nodes.buffer(), self.nodes.at_view(parent_idx)), alloc) and read(name, about, section),
     {
         let child_idx = self.nodes.len();
         return error AllocErr.InvalidLayout while parent_idx >= child_idx;
 
         -- Reserve before borrowing the parent so appending cannot move it.
         self.nodes.try_reserve(1usize)!;
-        let child = CommandNode<.A = A, .allocator = alloc>.new(name, "", about, parent_idx, subcommand_required)!;
+        let child = CommandNode<.A = A, .allocator = alloc>.new(name, "", about, parent_idx, subcommand_required, .section = section)!;
         let parent? = self.nodes.get_ref(parent_idx) else { return error AllocErr.InvalidLayout; }
         parent.children.try_push(child_idx)!;
         self.nodes.try_push(child)!;
@@ -576,13 +637,14 @@ where
         meta: MatchedArgMeta,
         value: ?Slice<u8>,
         cur_match: *CommandMatch<.A = A, .allocator = alloc>,
+        diag: *ParseDiagnostic<.A = A, .allocator = alloc>,
         .spelling: Slice<u8> = Slice<u8>.empty(),
         .short: bool = false,
     ) -> ![CliErr, AllocErr] void {
         let owned = if value is bytes? do {
             string_from_bytes<.A = A, .allocator = alloc>(bytes)!
         } else { null }
-        self.record_arg_occurrence(node_idx, meta, owned, cur_match, .spelling = spelling, .short = short)
+        self.record_arg_occurrence(node_idx, meta, owned, cur_match, diag, .spelling = spelling, .short = short)
     }
 
     fn record_arg_occurrence(
@@ -591,6 +653,7 @@ where
         meta: MatchedArgMeta,
         value: ?String<.A = A, .allocator = alloc>,
         cur_match: *CommandMatch<.A = A, .allocator = alloc>,
+        diag: *ParseDiagnostic<.A = A, .allocator = alloc>,
         .spelling: Slice<u8> = Slice<u8>.empty(),
         .short: bool = false,
     ) -> ![CliErr, AllocErr] void {
@@ -610,16 +673,27 @@ where
         }
         let bidx = cur_match.ensure_binding(arg.id.as_str())!;
         let binding? = cur_match.bindings.get_ref(bidx) else { return error CliErr.InvalidValue; }
-        return error CliErr.DuplicateFlag while binding.occurrences.* > 0usize and not meta.multiple;
+        if binding.occurrences.* > 0usize and not meta.multiple {
+            diag.record_str(.DuplicateFlag, node_idx, source.as_str(), arg.id.as_str())!;
+            return error CliErr.DuplicateFlag;
+        }
         if value is owned? do {
-            return error CliErr.InvalidValue while not arg.allow_empty.* and owned.is_empty();
+            if not arg.allow_empty.* and owned.is_empty() {
+                diag.record_str(.InvalidValue, node_idx, source.as_str(), arg.id.as_str())!;
+                return error CliErr.InvalidValue;
+            }
             binding.values.try_push(owned)!;
             binding.spellings.try_push(source)!;
         }
         cur_match.bindings[bidx].occurrences.* += 1usize;
     }
 
-    fn finalize_level(*self, node_idx: usize, cur_match: *CommandMatch<.A = A, .allocator = alloc>) -> ![CliErr, AllocErr] void {
+    fn finalize_level(
+        *self,
+        node_idx: usize,
+        cur_match: *CommandMatch<.A = A, .allocator = alloc>,
+        diag: *ParseDiagnostic<.A = A, .allocator = alloc>,
+    ) -> ![CliErr, AllocErr] void {
         let node? = self.nodes.get_ref(node_idx) else { return error CliErr.InvalidValue; }
         for i in 0usize..node.args.len() {
             let arg? = node.args.get_ref(i) else { return error CliErr.InvalidValue; }
@@ -630,6 +704,12 @@ where
                 binding.values.try_push(String<.A = A, .allocator = alloc>.from_str(arg.default_value.as_str())!)!;
                 cur_match.bindings[bidx].from_default.* = true;
             } else if arg.required.* {
+                let label = if arg.is_positional() and not arg.value_name.is_empty() {
+                    arg.value_name.as_str()
+                } else {
+                    arg.id.as_str()
+                }
+                diag.record_str(.MissingArgument, node_idx, "", label)!;
                 return error CliErr.MissingArgument;
             }
         }
@@ -638,9 +718,16 @@ where
     fn operands(
         *self, node: usize, meta: MatchedArgMeta, spans: Slice<ArgSpan>, raw: Slice<u8>,
         index: *usize, level: *CommandMatch<.A = A, .allocator = alloc>, spelling: Slice<u8>, short: bool,
+        diag: *ParseDiagnostic<.A = A, .allocator = alloc>,
     ) -> ![CliErr, AllocErr] void {
-        let first = take_next_arg_slice(spans, raw, index)!;
         let entry = self.nodes.get_ref(node).unwrap().args.get_ref(meta.arg_idx).unwrap();
+        let first = take_next_arg_slice(spans, raw, index)! {
+            CliErr.MissingArgument => {
+                diag.record_bytes(.MissingArgument, node, spelling, entry.value_name.as_str())!;
+                return error CliErr.MissingArgument;
+            },
+            e => return error e,
+        }
         let separators = entry.join.as_str();
         var joined = Vec<u8, .A = A, .allocator = alloc>.new();
         joined.try_extend_from_slice(first)!;
@@ -648,12 +735,19 @@ where
             let sep = separators.byte(i.as(u64)).unwrap();
             return error CliErr.InvalidValue while sep >= 128u8;
             joined.try_push(sep)!;
-            joined.try_extend_from_slice(take_next_arg_slice(spans, raw, index)!)!;
+            let next_part = take_next_arg_slice(spans, raw, index)! {
+                CliErr.MissingArgument => {
+                    diag.record_bytes(.MissingArgument, node, spelling, entry.value_name.as_str())!;
+                    return error CliErr.MissingArgument;
+                },
+                e => return error e,
+            }
+            joined.try_extend_from_slice(next_part)!;
         }
         let owned = String<.A = A, .allocator = alloc>.from_utf8_vec(joined)! {
             _ => return error CliErr.InvalidValue,
         }
-        self.record_arg_occurrence(node, meta, owned, level, .spelling = spelling, .short = short)
+        self.record_arg_occurrence(node, meta, owned, level, diag, .spelling = spelling, .short = short)
     }
 
     fn handle_long_option(
@@ -664,10 +758,14 @@ where
         raw_buf: Slice<u8>,
         idx_ptr: *usize,
         cur_match: *CommandMatch<.A = A, .allocator = alloc>,
+        diag: *ParseDiagnostic<.A = A, .allocator = alloc>,
     ) -> ![CliErr, AllocErr] void {
         let rest = tok.ref.slice(2usize, tok.len()) match {
             s? => s,
-            null => return error CliErr.UnknownFlag,
+            null => {
+                diag.record_bytes(.UnknownFlag, node_idx, tok, "")!;
+                return error CliErr.UnknownFlag;
+            },
         }
         find_eq_in_bytes(rest) match {
             eq_pos? => {
@@ -679,14 +777,19 @@ where
                     s? => s,
                     null => Slice<u8>.empty(),
                 }
+                let flag_tok = tok.ref.slice(0usize, eq_pos + 2usize).unwrap();
                 let meta = self.find_long_arg_bytes(node_idx, lname) match {
                     m? => m,
-                    null => return error CliErr.UnknownFlag,
+                    null => {
+                        diag.record_bytes(.UnknownFlag, node_idx, flag_tok, "")!;
+                        return error CliErr.UnknownFlag;
+                    },
                 }
                 if not meta.takes_value {
+                    diag.record_bytes(.InvalidValue, node_idx, flag_tok, "flag does not take a value")!;
                     return error CliErr.InvalidValue;
                 }
-                return self.record_arg_occurrence_bytes(node_idx, meta, lval, cur_match, .spelling = tok.ref.slice(0usize, eq_pos + 2usize).unwrap());
+                return self.record_arg_occurrence_bytes(node_idx, meta, lval, cur_match, diag, .spelling = flag_tok);
             },
             null => {},
         }
@@ -699,13 +802,14 @@ where
                 if bytes_eq_str(rest, "version") {
                     return error CliErr.VersionRequested;
                 }
+                diag.record_bytes(.UnknownFlag, node_idx, tok, "")!;
                 return error CliErr.UnknownFlag;
             },
         }
         if meta.takes_value {
-            return self.operands(node_idx, meta, spans, raw_buf, idx_ptr, cur_match, tok, false);
+            return self.operands(node_idx, meta, spans, raw_buf, idx_ptr, cur_match, tok, false, diag);
         }
-        self.record_arg_occurrence_bytes(node_idx, meta, null, cur_match)
+        self.record_arg_occurrence_bytes(node_idx, meta, null, cur_match, diag, .spelling = tok)
     }
 
     fn handle_short_cluster(
@@ -716,6 +820,7 @@ where
         raw_buf: Slice<u8>,
         idx_ptr: *usize,
         cur_match: *CommandMatch<.A = A, .allocator = alloc>,
+        diag: *ParseDiagnostic<.A = A, .allocator = alloc>,
     ) -> ![CliErr, AllocErr] void
     where
         requires separated(idx_ptr, cur_match),
@@ -725,11 +830,17 @@ where
         while pos < tlen {
             let b = tok.get(pos) match {
                 v? => v,
-                null => return error CliErr.UnknownFlag,
+                null => {
+                    diag.record_bytes(.UnknownFlag, node_idx, tok, "")!;
+                    return error CliErr.UnknownFlag;
+                },
             }
             let ch = byte_to_ascii_char(b) match {
                 c? => c,
-                null => return error CliErr.UnknownFlag,
+                null => {
+                    diag.record_bytes(.UnknownFlag, node_idx, tok, "")!;
+                    return error CliErr.UnknownFlag;
+                },
             }
             let meta = self.find_short_arg(node_idx, ch) match {
                 m? => m,
@@ -740,11 +851,12 @@ where
                     if ch == 'V' {
                         return error CliErr.VersionRequested;
                     }
+                    diag.record_bytes(.UnknownFlag, node_idx, tok, "")!;
                     return error CliErr.UnknownFlag;
                 },
             }
             if not meta.takes_value {
-                self.record_arg_occurrence_bytes(node_idx, meta, null, cur_match)!;
+                self.record_arg_occurrence_bytes(node_idx, meta, null, cur_match, diag, .spelling = tok.ref.slice(pos, pos + 1usize).unwrap(), .short = true)!;
                 pos = pos + 1usize;
                 continue;
             }
@@ -759,9 +871,9 @@ where
                     s? => s,
                     null => Slice<u8>.empty(),
                 }
-                return self.record_arg_occurrence_bytes(node_idx, meta, attached, cur_match, .short = true, .spelling = tok.ref.slice(pos, tlen).unwrap());
+                return self.record_arg_occurrence_bytes(node_idx, meta, attached, cur_match, diag, .spelling = tok.ref.slice(pos, tlen).unwrap(), .short = true);
             }
-            return self.operands(node_idx, meta, spans, raw_buf, idx_ptr, cur_match, tok.ref.slice(pos, tlen).unwrap(), true);
+            return self.operands(node_idx, meta, spans, raw_buf, idx_ptr, cur_match, tok.ref.slice(pos, tlen).unwrap(), true, diag);
         }
     }
 }

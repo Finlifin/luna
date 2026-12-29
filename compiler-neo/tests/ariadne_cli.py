@@ -87,7 +87,7 @@ def compare(stage1, cache, work):
             reports.append(oracle(diag, {str(source): text, str(module): module.read_text()}))
             plain.extend(diag["rendered"].encode())
         for color in terminal:
-            result = check(*([] if color else ["--no-ansi"]))
+            result = check(*([] if color else ["--color", "never"]))
             # Timing, counts and analysis progress are CLI summaries outside
             # the Ariadne report. Keep every byte of the actual report.
             for line in result.stderr.splitlines(keepends=True):

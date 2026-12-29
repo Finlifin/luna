@@ -20,14 +20,16 @@ CLIENTS["json_roundtrip"] = Path(__file__).resolve().parent / "json_roundtrip"
 def build(compiler, backend, app, work, jobs):
     exe = work / backend / app
     exe.parent.mkdir(exist_ok=True)
-    flags = [] if backend == "llvm" else ["--backend", backend]
-    opt = "0" if backend == "tpde" else "3"
+    if backend == "llvm":
+        flags = ["--opt-level", "3", "--target-cpu", "native"]
+    else:
+        opt = "0" if backend == "tpde" else "3"
+        flags = ["-Z", f"backend={backend}", f"-O{opt}", "--cpu", "native"]
     subprocess.run(
         [sys.executable, "-B", ROOT / "development/luna_safe.py",
          "--max-jobs", jobs, "--max-rss-mib", "12900", "--timeout", "600",
          "--luna-bin", compiler, "--", "build", CLIENTS[app], "--sysroot", "library",
-         "-j", jobs, "--cache-dir", exe.parent / "cache", "--opt-level", opt,
-         "--target-cpu", "native", *flags, "-o", exe],
+         "-j", jobs, "--cache-dir", exe.parent / "cache", *flags, "-o", exe],
         cwd=ROOT, check=True, env={**os.environ, "LUNA_SKIP_AUTO_FMT": "1"},
     )
     return exe

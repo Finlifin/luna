@@ -34,7 +34,7 @@ use luna_iir.{
     Project,
     Store,
 }
-use luna_pool.{BitEncoding, CaptureFields, EnumRepr, NicheKind, RawTermTag, TermId, TypeId}
+use luna_pool.{BitEncoding, CaptureFields, EnumRepr, NicheKind, RawTermTag, RuntimeEnvId, TermId, TypeId}
 use native_lower.{
     FlowLowerer,
     SyntheticFlowUnit,
@@ -354,12 +354,13 @@ impl:aggregates FlowLowerer {
         observed: ?FlowValId,
         span: ItemRelSpan,
         origin: ?IirInstId,
+        .projected: ?RuntimeEnvId = null,
     ) -> !LoweringErr FlowValId {
         let pool = self.fc.*.pool;
         let cases = self.info.*.option_cases;
         for i in 0usize..cases.len() {
             let row = cases.get(i).unwrap();
-            continue while not row.applies(self.unit.*, child, origin);
+            continue while not row.applies(self.unit.*, child, origin, .projected = projected);
             let presence = observed.is_some();
             let key = if presence { row.is_some } else { row.make_null }
             let sym = self.lookup_key_symbol(key);
@@ -1314,6 +1315,7 @@ impl:aggregates FlowLowerer {
         domain: u32,
         span: ItemRelSpan,
         origin: ?IirInstId,
+        .projected: ?RuntimeEnvId = null,
     ) -> !LoweringErr FlowValId {
         let pool = self.fc.*.pool;
         let tag = pool.tag_of(core);
@@ -1337,11 +1339,11 @@ impl:aggregates FlowLowerer {
                     return self.emit_mem_load(rid, input, 0i32, self.ty_u8.*, false, span, origin);
                 }
                 if flow_value_size_bytes(self.fc.*.pool, self.layouts.*, pointee) > 8u32 {
-                    return self.emit_tag_value(rid, input, pointee, domain, span, origin);
+                    return self.emit_tag_value(rid, input, pointee, domain, span, origin, .projected = projected);
                 }
                 let opt_ty = TypeId.from_term(self.fc.*.pool, pointee).unwrap_or(self.ty_u64.*);
                 let loaded = self.emit_mem_load(rid, input, 0i32, opt_ty, false, span, origin);
-                return self.emit_tag_value(rid, loaded, pointee, domain, span, origin);
+                return self.emit_tag_value(rid, loaded, pointee, domain, span, origin, .projected = projected);
             }
             if nominal_decl_for_term(self.fc.*, self.info.*, pointee) is decl? do {
                 if decl.kind == .enumeration and decl.fields.len() > 0u32 {
@@ -1386,7 +1388,7 @@ impl:aggregates FlowLowerer {
             }
             let niche = inner.niche;
             if niche == .option_case_custom {
-                return self.emit_option_case_helper(rid, child, input, span, origin);
+                return self.emit_option_case_helper(rid, child, input, span, origin, .projected = projected);
             }
             if niche == .discrete_sentinel {
                 let dn = self.layouts.*.discrete_niche(child).ok_or(LoweringErr.InvalidLowering)!;

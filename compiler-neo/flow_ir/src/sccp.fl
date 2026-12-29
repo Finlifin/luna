@@ -628,7 +628,13 @@ where
                         } else {
                             phi_operand_lat(node_lat, arg_lat, refinements, tv)
                         }
-                        let el = if boolean and ev == cv {
+                        -- On the false edge (`cv == 0`), `ev == cv` is identically `0` for EVERY
+                        -- scalar integer type (including `u64` loop `iter_active` flags), not only `bool`.
+                        let el = if
+                            ev == cv
+                                and val_type_of(graph, cv) == hot.result_ty
+                                and scalar_int_info(hot.result_ty).is_some()
+                        {
                             LatVal.const_int { value: 0u64, ty: hot.result_ty }
                         } else {
                             phi_operand_lat(node_lat, arg_lat, refinements, ev)
@@ -2235,7 +2241,7 @@ where
 {
     let root? = graph.root_region.* else { return; }
     var row = graph.region_row(root).ok_or(FlowErr.InvalidRegionId)!;
-    return while row.results.len_usize() != 1usize;
+    return while row.results.len_usize() > 1usize;
     let start = row.nodes.start_usize();
     let count = row.nodes.len_usize();
     for k in 0usize..count {
@@ -2245,10 +2251,14 @@ where
         continue while hot.flags.is_dead or hot.op != .early_exit;
         return while k + 1usize == count or hot.flags.is_volatile;
         let pkt? = graph.decode_packet(nid) else { return; }
-        return while pkt.val_in.len_usize() != 1usize
-            or pkt.aux.len_usize() != 1usize
-            or graph.packet_aux(pkt, 0usize) != FLOW_RET_ABI_SCALAR;
-        let val = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+        return while graph.early_exit_kind(pkt) != .ret_val
+            or graph.packet_aux(pkt, 0usize) != FLOW_RET_ABI_SCALAR
+            or pkt.val_in.len_usize() != row.results.len_usize();
+        let val_opt = if row.results.len_usize() == 1usize {
+            graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!
+        } else {
+            null
+        }
         for j in (k + 1usize)..count {
             let raw = graph.extra_word(start + j).ok_or(FlowErr.MalformedPacket)!;
             let dead = FlowNodeId.new(raw).ok_or(FlowErr.InvalidNodeId)!;
@@ -2265,7 +2275,11 @@ where
             }
         }
         row.nodes = row.nodes.shrink_len((k + 1usize).as(u32));
-        row.results = graph.try_push_extra_words([val.raw_u32()].as_slice())!;
+        if val_opt is val? do {
+            row.results = graph.try_push_extra_words([val.raw_u32()].as_slice())!;
+        } else {
+            row.results = ExtraSlice.EMPTY;
+        }
         graph.try_update_region_row(root, row)!;
         return;
     }
@@ -3455,7 +3469,15 @@ where
                 or row.args.len_usize() != pkt.val_in.len_usize();
             let first? = graph.extra_word(row.results.start_usize()) else { continue; }
             let repeat? = FlowValId.new(first) else { continue; }
-            continue while flow_const_int_of(graph, repeat) != 0u64;
+            let is_zero_repeat =
+                flow_const_int_of(graph, repeat) == 0u64
+                    or (resolve_val_lat(
+                        node_lat.as_slice(),
+                        arg_lat.as_slice(),
+                        Slice<PathRefine>.empty(),
+                        repeat,
+                    ) matches .const_int { value: 0u64, ty: _ });
+            continue while not is_zero_repeat;
             let spliced =
                 try_splice_single_region(graph, hot.region, nid, body, Slice<FlowRegionId>.empty())!;
             if spliced {

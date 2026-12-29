@@ -1,0 +1,251 @@
+{-
+    `cmd_build` — Registration and planning for `check`, `build`, `run`, `test`, and `fmt`.
+-}
+use cli.Tree;
+use errors.{CliErr, CliError, conflict, fail_usage, invalid_value}
+use luna_driver.{DriverCommand, SemanticRequest}
+use options.{
+    BuildPlan,
+    DiagOpts,
+    SessionOpts,
+    TargetOpts,
+    apply_mode_and_codegen,
+    build_session_options,
+    collect_link_args,
+    collect_remap_prefixes,
+    parse_artifact,
+    parse_diag,
+    parse_global,
+    parse_overlays,
+    parse_session,
+    parse_target,
+    parse_u64_opt,
+    register_build_full,
+    register_diag,
+    register_global,
+    register_mode_and_selectors,
+    register_overlay,
+    register_session,
+    register_target,
+}
+use std.mem.AllocErr;
+use std.prelude.*;
+
+fn register(tree: *Tree) -> !AllocErr void {
+    -- `luna check [PATH]`
+    let check = tree.command("check", "Type-check and verify without emitting artifacts", .run_driver(.check_cmd), .section = "Workflow")!;
+    register_global(tree, check)!;
+    register_diag(tree, check)!;
+    register_session(tree, check)!;
+    register_overlay(tree, check)!;
+    register_target(tree, check)!;
+    register_mode_and_selectors(tree, check)!;
+    tree.positional(check, "path", "PATH", "Source file or package directory")!;
+
+    -- `luna build [PATH]`
+    let build = tree.command("build", "Compile a package or source file", .run_driver(.build_cmd(.native_object)), .section = "Workflow")!;
+    register_global(tree, build)!;
+    register_diag(tree, build)!;
+    register_session(tree, build)!;
+    register_target(tree, build)!;
+    register_build_full(tree, build)!;
+    tree.positional(build, "path", "PATH", "Source file or package directory")!;
+
+    -- `luna run [PATH] [-- ARGS...]`
+    let run = tree.command("run", "Compile and execute a program (args after `--` are forwarded)", .run_driver(.run_cmd), .forward_tail = true, .section = "Workflow")!;
+    register_global(tree, run)!;
+    register_diag(tree, run)!;
+    register_session(tree, run, .workspace = false)!;
+    register_target(tree, run)!;
+    register_build_full(tree, run, .with_emit_output = false)!;
+    tree.positional(run, "path", "PATH", "Source file or package directory")!;
+
+    -- `luna test [PATH]`
+    let suite = tree.command("test", "Compile and run tests", .run_driver(.test_cmd), .section = "Workflow")!;
+    register_global(tree, suite)!;
+    register_diag(tree, suite)!;
+    register_session(tree, suite)!;
+    register_target(tree, suite)!;
+    register_build_full(tree, suite, .with_emit_output = false, .with_entry = false)!;
+    tree.option(suite, "filter", "PATTERN", "Only run tests matching PATTERN", .allow_empty = true)!;
+    tree.flag(suite, "list", "List matching tests without running them")!;
+    tree.option(suite, "test-threads", "N", "Maximum concurrent isolated test processes")!;
+    tree.option(suite, "timeout-ms", "MS", "Per-test timeout in milliseconds")!;
+    tree.positional(suite, "path", "PATH", "Source file or package directory")!;
+
+    -- `luna fmt [PATHS...]`
+    let fmt = tree.command("fmt", "Format Flurry source files", .run_driver(.format_cmd), .section = "Workflow")!;
+    register_global(tree, fmt)!;
+    tree.flag(fmt, "check", "Check formatting without modifying files")!;
+    tree.flag(fmt, "list", "List files whose formatting differs", .short = 'l')!;
+    tree.flag(fmt, "stdout", "Write formatted output to stdout")!;
+    tree.option(fmt, "stdin-filepath", "PATH", "Virtual file path for stdin (`-`) config and diagnostics")!;
+    tree.positional(fmt, "path", "PATHS", "Files, directories, or `-` for stdin", .many = true)
+}
+
+fn plan_fmt(parsed: *cli_kit.ParsedMatches, err: *CliError) -> !CliErr BuildPlan {
+    let global = parse_global(parsed, .text, err)!;
+    let opts = build_session_options(global.ref, DiagOpts {}, SessionOpts {}, TargetOpts {});
+
+    let count = parsed.count("path");
+    var paths = Vec<str>.new();
+    for i in 0usize..count {
+        paths.push(parsed.value("path", .index = i).unwrap_or(""));
+    }
+
+    let first_path = if paths.is_empty() { global.dir } else { paths[0usize].* }
+    let from_stdin = count == 1usize and first_path == "-";
+    if count > 1usize {
+        for i in 0usize..count {
+            if paths[i].* == "-" {
+                return error fail_usage(
+                    err,
+                    String.from_str("stdin (`-`) cannot be combined with other paths in `luna fmt`"),
+                );
+            }
+        }
+    }
+
+    let stdin_fp = parsed.value("stdin-filepath");
+    if stdin_fp.is_some() and not from_stdin {
+        return error fail_usage(
+            err,
+            String.from_str("`--stdin-filepath` requires `-` as the sole input path"),
+        );
+    }
+
+    let check = options.has_flag(parsed, "check");
+    let list = options.has_flag(parsed, "list");
+    let to_stdout = options.has_flag(parsed, "stdout");
+    if to_stdout and check {
+        return error conflict(err, "--stdout", "--check");
+    }
+    if to_stdout and list {
+        return error conflict(err, "--stdout", "-l/--list");
+    }
+
+    let fmt_mode: luna_driver.FormatMode = when {
+        list => .list,
+        check => .check,
+        to_stdout or from_stdin => .stdout,
+        else => .write,
+    }
+
+    let req = SemanticRequest { path: first_path }
+    BuildPlan {
+        command: .format_cmd,
+        command_name: "fmt",
+        global: global,
+        opts: opts,
+        req: req,
+        fmt_mode: fmt_mode,
+        stdin_filepath: stdin_fp,
+        fmt_paths: paths,
+    }
+}
+
+fn plan(cmd: DriverCommand, parsed: *cli_kit.ParsedMatches, err: *CliError) -> !CliErr BuildPlan {
+    return plan_fmt(parsed, err) while cmd == .format_cmd;
+
+    let global = parse_global(parsed, .text, err)!;
+    let diag = parse_diag(parsed, err)!;
+    let session = parse_session(parsed, global.ref.z, err)!;
+    let target = parse_target(parsed, err)!;
+    let overlays = if cmd == .check_cmd { parse_overlays(parsed, err)! } else { Vec<options.OverlayEntry>.new() }
+
+    var opts = build_session_options(global.ref, diag, session, target);
+    var active_cmd = cmd;
+    var emit_only = false;
+
+    if cmd matches .build_cmd(_) {
+        if parsed.value("emit") is emit_kind? do {
+            if emit_kind == "executable" {
+                active_cmd = .build_cmd(.native_object);
+                emit_only = false;
+            } else {
+                active_cmd = .build_cmd(parse_artifact(emit_kind, err)!);
+                emit_only = true;
+            }
+        }
+    }
+
+    apply_mode_and_codegen(parsed, global.ref.z, active_cmd, opts.ref, err)!;
+
+    let bin_target = parsed.value("bin").unwrap_or("");
+    let example_target = parsed.value("example").unwrap_or("");
+    if not bin_target.is_empty() and not example_target.is_empty() {
+        return error conflict(err, "--bin", "--example");
+    }
+
+    let path = parsed.value("path").unwrap_or(global.dir);
+    var req = SemanticRequest {
+        path: path,
+        sysroot: session.sysroot,
+        cache_dir: session.cache_dir,
+        member: session.package,
+        entry: parsed.value("entry").unwrap_or(""),
+        output: parsed.value("output").unwrap_or(""),
+        emit_only: emit_only,
+        bin_target: bin_target,
+        example_target: example_target,
+        linker: parsed.value("linker").unwrap_or(""),
+        filter: parsed.value("filter").unwrap_or(""),
+        list_tests: options.has_flag(parsed, "list"),
+    }
+
+    if global.z.fuel is f? do {
+        req.fuel = f;
+    }
+
+    if parse_u64_opt(parsed, "test-threads", "--test-threads", err)! is tt? do {
+        if tt == 0u64 or tt > u16.MAX.as(u64) {
+            return error invalid_value(err, "--test-threads", parsed.value("test-threads").unwrap_or(""), "integer in 1..=65535");
+        }
+        req.test_threads = tt.as(u16);
+    }
+
+    if parse_u64_opt(parsed, "timeout-ms", "--timeout-ms", err)! is ms? do {
+        req.timeout_ms = ms;
+    }
+
+    let remap_prefixes = collect_remap_prefixes(parsed, err)!;
+    let link_args = collect_link_args(parsed);
+    if emit_only {
+        if not link_args.is_empty() {
+            return error conflict(err, "--emit (non-executable)", "--link-arg/-L/-l");
+        }
+        if not req.linker.is_empty() {
+            return error conflict(err, "--emit (non-executable)", "--linker");
+        }
+        if opts.thin_lto and active_cmd == .build_cmd(.native_object) {
+            return error conflict(err, "--emit object", "--lto");
+        }
+    }
+
+    var run_args = Vec<str>.new();
+    for i in 0usize..parsed.forwarded_len() {
+        if parsed.forwarded(i) is arg? do {
+            run_args.push(arg);
+        }
+    }
+
+    let cmd_name = active_cmd match {
+        .check_cmd => "check",
+        .build_cmd(_) => "build",
+        .run_cmd => "run",
+        .test_cmd => "test",
+        _ => "build",
+    }
+
+    BuildPlan {
+        command: active_cmd,
+        command_name: cmd_name,
+        global: global,
+        opts: opts,
+        req: req,
+        remap_prefixes: remap_prefixes,
+        link_args: link_args,
+        run_args: run_args,
+        overlays: overlays,
+    }
+}

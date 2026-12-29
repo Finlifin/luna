@@ -21,7 +21,7 @@ def exercise(binary, root):
         path.write_text(text)
         args = ["--sysroot", "library"] if "use std." in text else []
         result = execute(binary, "check", path, *args, "--cache-dir", cache,
-                         "--format", "json", "--no-ansi", "-j", "4",
+                         "--format", "json", "--color", "never", "-j", "4",
                          timeout=240 if args else 90)
         report = json.loads(result.stdout)
         schema(report, text)

@@ -154,7 +154,10 @@ where
                     ),
             .eval_cmd(
                 .comptime_eval,
-            ) => self.execute_semantic(cmd, SemanticRequest { path: "", expression: input_path }),
+            ) or .eval_cmd(.layout_eval) => self.execute_semantic(cmd, SemanticRequest { path: "", expression: input_path }),
+            .eval_cmd(
+                .entry_eval,
+            ) => self.execute_semantic(cmd, SemanticRequest { path: input_path, entry: "main" }),
             _ => self.execute_semantic(cmd, SemanticRequest { path: input_path }),
         }
     }

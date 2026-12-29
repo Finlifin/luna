@@ -125,6 +125,8 @@ test post_ra_elides_redundant_respill_and_tracks_copy_equivalence {
     f.assign_vreg(vb, PhysLoc.from_reg(r_b)).unwrap();
     f.assign_vreg(vc, PhysLoc.from_reg(r_c)).unwrap();
     f.assign_vreg(vclob, PhysLoc.from_reg(r_a)).unwrap();
+    f.set_vreg_orig_alias(vb, va);
+    f.set_vreg_orig_alias(vc, va);
 
     var copy_f = MachInstFlags.empty();
     copy_f.is_copy = true;
@@ -259,4 +261,84 @@ test post_ra_elides_redundant_respill_and_tracks_copy_equivalence {
     let _ = elide_redundant_post_ra_moves(f2.ref, target);
     std.panic.assert_eq(f2.edits.len(), 2usize);
     std.panic.assert_eq(f2.edits[1usize].*.dst, s1_loc);
+
+    -- Negative soundness: a non-aliased `is_copy` instruction defines a distinct canonical vreg
+    -- (`canonical_vreg(vd) != canonical_vreg(vs)`). Forwarding `stack(s0) -> rcx` from `rbx`
+    -- would make `ra_verify` see `holds(vd)` at a use of `vs` (`UseValueMismatch`), so it must
+    -- keep the stack reload and preserve `verify_allocation`.
+    var f3 = MachFunc.new(SymId.empty);
+    let bb3 = f3.add_block().unwrap();
+    let s3 =
+        f3.add_spill_slot(SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: .spill }).unwrap();
+    let s3_loc = PhysLoc.from_stack(s3.raw_u32()).unwrap();
+    let vs = f3.new_vreg(RegClass.gpr64).unwrap();
+    let vd = f3.new_vreg(RegClass.gpr64).unwrap();
+    let vuse = f3.new_vreg(RegClass.gpr64).unwrap();
+    let vkill = f3.new_vreg(RegClass.gpr64).unwrap();
+    f3.assign_vreg(vs, PhysLoc.from_reg(r_a)).unwrap();
+    f3.assign_vreg(vd, PhysLoc.from_reg(r_b)).unwrap();
+    f3.assign_vreg(vuse, PhysLoc.from_reg(r_c)).unwrap();
+    f3.assign_vreg(vkill, PhysLoc.from_reg(r_a)).unwrap();
+    f3.set_vreg_orig_alias(vuse, vs);
+    let i3_def = f3.push_inst(10u16, [MachOperand.def_reg(vs, RegClass.gpr64)].as_slice()).unwrap();
+    let i3_copy =
+        f3
+            .push_inst(
+                11u16,
+                [MachOperand.def_reg(vd, RegClass.gpr64), MachOperand.use_reg(vs, RegClass.gpr64)]
+                    .as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let i3_clob = f3.push_inst(12u16, [MachOperand.def_reg(vkill, RegClass.gpr64)].as_slice()).unwrap();
+    let i3_use =
+        f3
+            .push_inst(
+                13u16,
+                [
+                    MachOperand.use_reg(vd, RegClass.gpr64),
+                    MachOperand.use_reg(vuse, RegClass.gpr64),
+                    MachOperand.use_reg(vkill, RegClass.gpr64),
+                ].as_slice(),
+                .flags = side_f,
+            )
+            .unwrap();
+    f3
+        .set_block_contents(
+            bb3,
+            [i3_def, i3_copy, i3_clob, i3_use].as_slice(),
+            Slice<VReg>.empty(),
+            empty,
+            empty,
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+    f3
+        .edits
+        .push(
+            EditMove {
+                block: bb3,
+                pos_in_block: 0u32,
+                before_inst: false,
+                src: PhysLoc.from_reg(r_a),
+                dst: s3_loc,
+                reg_class: RegClass.gpr64,
+            },
+        );
+    f3
+        .edits
+        .push(
+            EditMove {
+                block: bb3,
+                pos_in_block: 3u32,
+                before_inst: true,
+                src: s3_loc,
+                dst: PhysLoc.from_reg(r_c),
+                reg_class: RegClass.gpr64,
+            },
+        );
+    let _ = elide_redundant_post_ra_moves(f3.ref, target);
+    verify_allocation(f3.ref, target).unwrap();
+    std.panic.assert_eq(f3.edits.len(), 2usize);
+    std.panic.assert_eq(f3.edits[1usize].*.src, s3_loc);
 }

@@ -90,6 +90,44 @@ pub pure fn select_track(backend: BackendKind, target: TargetSpec) -> TargetBack
     }
 }
 
+pub fn parse_target_spec(text: str) -> ?TargetSpec {
+    let normalized = TargetSpec.normalize_triple(text)?;
+    let canonical = normalized.as_str();
+    return TargetSpec.host() while canonical == "native";
+    let mapped = canonical match {
+        "x86_64-linux" => "x86_64-unknown-linux-gnu",
+        "aarch64-linux" => "aarch64-unknown-linux-gnu",
+        "x86_64-windows" => "x86_64-pc-windows-msvc",
+        "wasm32" => "wasm32-unknown-unknown",
+        "wasm32-wasi" => "wasm32-unknown-wasi",
+        "wasm32-wasip1" => "wasm32-unknown-wasip1",
+        "wasm32-wasip2" => "wasm32-unknown-wasip2",
+        _ => canonical,
+    }
+    TargetSpec.from_triple(mapped)
+}
+
+test target_spec_resolves_canonical_short_names_and_triples {
+    std.panic.assert_eq(parse_target_spec("native").unwrap(), TargetSpec.host());
+    let xlin = parse_target_spec("x86_64-linux").unwrap();
+    std.panic.assert(xlin.arch == .x86_64 and xlin.os == .linux and xlin.pointer_bits == 64u8);
+    let alin = parse_target_spec("aarch64-linux").unwrap();
+    std.panic.assert(alin.arch == .aarch64 and alin.os == .linux and alin.pointer_bits == 64u8);
+    let xmac = parse_target_spec("x86_64-macos").unwrap();
+    std.panic.assert(xmac.arch == .x86_64 and xmac.is_macos() and xmac.is_mach_o());
+    let amac = parse_target_spec("aarch64-macos").unwrap();
+    std.panic.assert(amac.arch == .aarch64 and amac.is_macos() and amac.is_mach_o());
+    let xwin = parse_target_spec("x86_64-windows").unwrap();
+    std.panic.assert(xwin.arch == .x86_64 and xwin.os == .windows and xwin.object_format == .coff);
+    let w32 = parse_target_spec("wasm32").unwrap();
+    std.panic.assert(w32.arch == .wasm32 and w32.pointer_bits == 32u8 and w32.object_format == .wasm);
+    let wasi = parse_target_spec("wasm32-wasi").unwrap();
+    std.panic.assert(wasi.arch == .wasm32 and wasi.os == .wasi and wasi.pointer_bits == 32u8);
+    std.panic.assert(parse_target_spec("x86_64-unknown-linux-gnu").unwrap() == xlin);
+    std.panic.assert(parse_target_spec("aarch64-apple-darwin").unwrap() == amac);
+    std.panic.assert(parse_target_spec("wasm32-unknown-wasi").unwrap() == wasi);
+}
+
 pub pure fn native_codegen_supported(target: TargetSpec) -> bool {
     target.arch match {
         .x86_64 or .aarch64 or .wasm32 => true,

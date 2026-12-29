@@ -8,10 +8,8 @@ use std.process.Command;
 
 fn run(program: str, protocol: str, input: *String<>) -> Vec<String<>> {
     var cmd = Command<>.new(program);
+    let _ = cmd.arg("serve");
     let _ = cmd.arg(protocol);
-    if protocol == "serve" {
-        let _ = cmd.arg("rpc");
-    }
     let _ = cmd.arg("--no-cache").stdin(.piped).stdout(.piped).stderr(.piped);
     var child = cmd.spawn().unwrap();
     var writer = child.take_stdin().unwrap();
@@ -229,7 +227,7 @@ fn direct(program: str) {
                 "\"params\":{\"expr\":\"3u32 + 4u32\"}}\n",
             );
     input.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}\n");
-    let messages = run(program, "serve", input.ref);
+    let messages = run(program, "rpc", input.ref);
     std.panic.assert_eq(messages.len(), 2usize);
     std
         .panic

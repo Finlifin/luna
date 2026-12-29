@@ -49,11 +49,12 @@ use luna_pool.{TermId, TypeId}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
--- Only operators with a direct three-operand scalar instruction. Min/max
--- keep the existing NaN policy and remainder uses a separate expansion.
+-- Operators lowered on scalar `vec128` (XMM) operands when AVX is active.
+-- `min`/`max` preserve IEEE `minnum`/`maxnum` NaN selection in `emit_mach_inst`,
+-- while remainder uses a separate expansion.
 pure fn xmm_binary(code: u32) -> bool {
     let op? = FlowFloatBinOp.from_code(code) else { return false; }
-    op matches .add or .sub or .mul or .div
+    op matches .add or .sub or .mul or .div or .min or .max
 }
 
 pub pure fn scalar_int_bit_width(ty: TypeId) -> ?u32 {
@@ -379,6 +380,7 @@ where
     region_extra_owner: Vec<usize, .A = A, .allocator = alloc>,
     region_extra_idx: Vec<usize, .A = A, .allocator = alloc>,
     region_extra_vreg: Vec<VReg, .A = A, .allocator = alloc>,
+    region_arg_scalar_fp: Vec<bool, .A = A, .allocator = alloc>,
 
     -- Whole-function local-stack-address taint & escape tracking + active `handle_scope` nesting depth
     -- for sound sibling tail-call gating.

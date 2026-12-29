@@ -40,7 +40,32 @@ fn find_main(fc: *Fcu, pkg: PackageId) -> !DriverErr ?DeclId {
 
 fn build_mode_name(mode: BuildMode) -> str = mode'tag_name;
 
+-- Match Stage-0 `fcu_default_lto_mode`: automatically engage ThinLTO on -O2/-O3
+-- native Linux ELF executable builds when `clang` + `ld.lld` are available, so
+-- cross-CGU inlining works across module and package boundaries.
+fn effective_thin_lto(req: SemanticRequest, opts: SessionOptions) -> bool {
+    return true while opts.thin_lto;
+    return false while opts.opt_level < 2u8;
+    linker.supports_thin_lto(req, opts.target)
+}
+
 impl Native {
+    fn resolved_llvm_target(*self) -> !DriverErr Tuple<String, String> {
+        let opts = self.options.*;
+        let (cpu_name, feat_str) = native_attrs.llvm_target_features_for(opts);
+        if cpu_name == "native" {
+            let resolved = self.host.*.resolve_native_target(opts.target, .overrides = feat_str.as_str())! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            if resolved is (host_cpu, merged_feats)? do {
+                return (host_cpu, merged_feats);
+            }
+            -- Cross-compiling with `--target-cpu native`: do not leak host CPU/features.
+            return (String.new(), feat_str);
+        }
+        (String.from_str(cpu_name), feat_str)
+    }
+
     fn products(
         *self,
         selected: ?DeclId,
@@ -81,7 +106,7 @@ impl Native {
         info.freeze_projections<fc>(self.bindings.*.world, units.as_slice())! {
             _ => return error DriverErr.CompilationFailed,
         }
-        let (cpu_name, feat_str) = native_attrs.llvm_target_features_for(opts);
+        let (cpu_owned, feat_str) = self.resolved_llvm_target()!;
         let cfg = CodegenConfig {
             target: opts.target,
             opt_level: opts.opt_level,
@@ -94,7 +119,7 @@ impl Native {
             entry: entry,
             test_wrappers: test_wrappers,
             info: info.ref,
-            target_cpu: cpu_name,
+            target_cpu: cpu_owned.as_str(),
             target_features: feat_str.as_str(),
             build_mode: build_mode_name(opts.build_mode),
         }
@@ -196,7 +221,7 @@ where
         return error DriverErr.CompilationFailed;
     }
     let cache = codegen_cache.directory(req.cache_dir, opts.no_cache or (cmd matches .dump_cmd(_)))!;
-    let build = Native {
+    var build = Native {
         sources: sources,
         host: host,
         pkg: pkg,
@@ -236,6 +261,9 @@ where
 
         return error DriverErr.CompilationFailed;
     }
+    let thin = effective_thin_lto(req, opts);
+    build.options.thin_lto = thin;
+    let (link_cpu, _) = build.resolved_llvm_target()!;
     let bytes = build.objects<fc>(id)!;
 
     if cmd == .run_cmd {
@@ -244,11 +272,12 @@ where
                 req,
                 bytes.ref,
                 opts.target,
-                opts.thin_lto,
+                thin,
                 log,
                 .jobs = opts.jobs,
                 .cache_dir = cache.as_str(),
                 .opt_level = opts.opt_level,
+                .target_cpu = link_cpu.as_str(),
             );
     }
 
@@ -258,12 +287,13 @@ where
             req,
             bytes.ref,
             opts.target,
-            opts.thin_lto,
+            thin,
             output.as_str(),
             log,
             .jobs = opts.jobs,
             .cache_dir = cache.as_str(),
             .opt_level = opts.opt_level,
+            .target_cpu = link_cpu.as_str(),
         )!;
     0i32
 }
@@ -281,4 +311,48 @@ test debug_subprograms_use_source_map_coordinates {
     std
         .panic
         .assert(text.contains("line: 5,") and text.contains("line: 9,") and text.contains("line: 13,"));
+}
+
+test native_cpu_resolution_and_default_thin_lto_policy {
+    let req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave5/error.fl" }
+    var opts = SessionOptions.default_options();
+    opts.backend = .llvm;
+    opts.opt_level = 3u8;
+    opts.target_cpu = .native_cpu;
+    opts.no_cache = true;
+
+    let resolved = native_attrs.resolve_cpu(opts);
+    std.panic.assert(resolved.native_cpu_requested);
+    let (llvm_cpu, _) = native_attrs.llvm_target_features_for(resolved);
+    std.panic.assert_eq(llvm_cpu, "native");
+
+    var driver = engine.DriverEngine.new(opts);
+    let dump = driver.execute_semantic(.dump_cmd(.llvm), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let ir = dump.payload.as_str();
+    let backend = LlvmBackend.open().unwrap();
+    if backend.resolve_native_target(opts.target).unwrap() is (host_cpu, _)? do {
+        let needle = std.fmt.format("\"target-cpu\"=\"{}\"", host_cpu.as_str());
+        std.panic.assert(ir.contains(needle.as_str()));
+        std.panic.assert(ir.contains("\"target-features\"=\""));
+    }
+
+    var o0 = opts;
+    o0.opt_level = 0u8;
+    o0.thin_lto = false;
+    std.panic.assert(not effective_thin_lto(req, o0));
+    var o1 = o0;
+    o1.opt_level = 1u8;
+    std.panic.assert(not effective_thin_lto(req, o1));
+    var o3 = o0;
+    o3.opt_level = 3u8;
+    if linker.supports_thin_lto(req, o3.target) {
+        std.panic.assert(effective_thin_lto(req, o3));
+    }
+    var gcc_req = req;
+    gcc_req.linker = "gcc";
+    std.panic.assert(not effective_thin_lto(gcc_req, o3));
+    var darwin = o3;
+    darwin.target = luna_base.TargetSpec.aarch64_apple_darwin();
+    std.panic.assert(not effective_thin_lto(req, darwin));
 }

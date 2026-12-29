@@ -4,7 +4,9 @@
 
 2026-12-13 · Phased implementation · Built for the pure-FCU `luna` single-binary toolchain, complementing [FL3 symbol mangling](0009-symbol-mangling.md) and [native debug information](0010-debug-information.md).
 
-**Current Scope.** This proposal specifies the unified output contract, structured diagnostic schema, modernized `luna test` renderer, virtual file overlays, semantic query and inspection subcommands (`outline`, `query`, `inspect`, `expand`, sliced `dump`, `explain`, `eval`, `refactor`), and native stdio MCP server (`luna mcp`) that allow `luna` to serve human developers and AI coding agents through a single toolchain binary. Every capability builds directly on the existing pure-FCU compilation pipeline (`Fcu`, `SemanticPool`, `DenseDeclTable`, `FnVerificationSummary`, zero-copy `.flimg` package images, and `fcu_iir`) together with `anar::WorkspaceAnalyzer`. No parallel frontend is introduced, and the retired legacy NIR pipeline is not restored.
+**Current Scope.** This proposal specifies the unified output contract, structured diagnostic schema, modernized `luna test` renderer, virtual file overlays, semantic query and inspection subcommands (`query {outline, expand, symbol, def, refs, impls, type, item, verify}`, `dev dump`, `explain`, `eval`, `refactor rename`), and native stdio MCP server (`serve mcp`) that allow `luna` to serve human developers and AI coding agents through a single toolchain binary. Every capability builds directly on the existing pure-FCU compilation pipeline (`Fcu`, `SemanticPool`, `DenseDeclTable`, `FnVerificationSummary`, zero-copy `.flimg` package images, and `fcu_iir`). No parallel frontend is introduced, and the retired legacy NIR pipeline is not restored.
+
+> **CLI Alignment Note (`compiler-neo` Stage-1 `luna`).** The redesigned `compiler-neo` `luna` CLI organizes the command surface into orthogonal namespaces (`pkg {add, tree, lock, info}`, `query {outline, expand, symbol, def, refs, impls, type, item, verify}`, `refactor rename`, `eval`, `explain`, `serve {lsp, mcp, rpc}`, `dev {dump, demangle, symbolize, help-z}`), replaces `--no-ansi` with `--color <auto|always|never>`, replaces `--pkg` with `-C, --dir <PATH>`, replaces `--build-target`/`--target-cpu`/`--member` with `--target`/`--cpu`/`--package`, and consolidates compiler-internal knobs under `-Z <KEY[=VAL]>` (discoverable via `luna dev help-z`). Stage-0 Rust `luna` retains the earlier top-level spellings during bootstrap.
 
 ---
 
@@ -146,27 +148,29 @@ The following flags form the shared CLI contract integrated into `check`, `build
 
 | Option | Values and Default | Behavioral Contract |
 |---|---|---|
-| `--format <fmt>` | `text` \| `json` \| `jsonl` \| `concise` (default `text`; `metadata` retains default `json`; `outline` and `expand` support `flurry` \| `json`) | Selects the primary `stdout` output representation. Selecting `json` or `jsonl` implicitly disables all ANSI escape sequences regardless of TTY status. |
+| `-C, --dir <PATH>` | Directory path (default `.`) | Sets the project root for context-dependent commands (`pkg *`, `query *`, `refactor *`, `eval`). |
+| `--format <fmt>` | `text` \| `concise` \| `json` \| `jsonl` (default `text`; `pkg info` defaults to `json`) | Selects the primary `stdout` output representation. Selecting `json` or `jsonl` implicitly disables all ANSI escape sequences regardless of TTY status and wraps payloads in a single-layer `schema_version: 1` envelope without double-escaping. |
 | `--max-diagnostics <N>` | Positive integer (when omitted, uses command default or full set) | Caps the number of emitted diagnostics. Omitted entries are counted in `truncated_count`, while `error_count` and `warning_count` ALWAYS reflect the true untruncated totals. |
-| `--no-ansi` | Boolean flag | Disables all ANSI color and terminal styling. Automatically implied whenever the `NO_COLOR` environment variable is present or the target stream is not a TTY. |
-| `--quiet` | Boolean flag | Suppresses non-error informational notices and redundant progress output, retaining only essential results or error summaries. |
+| `--color <mode>` | `auto` \| `always` \| `never` (default `auto`) | Controls ANSI color and terminal styling (`--color never` disables all ANSI escapes; `auto` honors `NO_COLOR` and TTY detection). |
+| `-q, --quiet` | Boolean flag | Suppresses non-error informational notices and redundant progress output, retaining only essential results or error summaries. |
+| `-Z <KEY[=VAL]>` | Repeatable internal knob | Sets compiler-internal options (`backend`, `hydrate`, `hydrate-mem-budget`, `fuel`, `no-sysroot`, `diag-order`, `diag-focus`, `lsp-ignore-resolve-errors`); list all keys via `luna dev help-z`. |
 
 **Subcommand Format Matrix:**
 
 | Subcommand | Supported `--format` Values | Default | Supports `--max-diagnostics` | Supports `--overlay` / `--overlay-json` |
 |---|---|---|---|---|
-| `luna check` | `text` \| `json` \| `jsonl` \| `concise` | `text` | Yes | Yes |
-| `luna build` | `text` \| `json` \| `jsonl` \| `concise` | `text` | Yes | No (disk build) |
-| `luna test` | `text` \| `json` \| `jsonl` \| `concise` | `text` | Yes (compile failures) | No (disk test target) |
-| `luna outline` | `flurry` \| `json` | `flurry` | N/A (uses `--max-items`) | Yes |
-| `luna query *` | `text` \| `json` | `text` | N/A (uses `--max-results` where applicable) | Yes |
-| `luna inspect *` | `text` \| `json` | `text` | Yes (verify diagnostics) | Yes |
-| `luna expand` | `flurry` \| `json` | `flurry` | Yes (expansion `E3xxx`) | Yes |
-| `luna dump` | Raw stage text (`--emit ast\|hir\|iir\|llvm\|asm`) | `iir` | N/A (uses `--max-lines`) | Yes |
-| `luna explain` | `text` \| `json` | `text` | N/A | N/A |
-| `luna eval` | `text` \| `json` | `text` | Yes | Yes |
-| `luna refactor rename` | `text` \| `json` | `text` | N/A | No (operates on workspace files, previewable via `--dry-run`) |
-| `luna metadata` | `json` | `json` | N/A | No |
+| `luna check` | `text` \| `concise` \| `json` \| `jsonl` | `text` | Yes | Yes |
+| `luna build` | `text` \| `concise` \| `json` \| `jsonl` | `text` | Yes | No (disk build) |
+| `luna test` | `text` \| `concise` \| `json` \| `jsonl` | `text` | Yes (compile failures) | No (disk test target) |
+| `luna query outline` | `text` \| `concise` \| `json` \| `jsonl` | `text` | Yes | Yes |
+| `luna query symbol\|def\|refs\|impls\|type` | `text` \| `concise` \| `json` \| `jsonl` | `text` | Yes | Yes |
+| `luna query item\|verify` | `text` \| `concise` \| `json` \| `jsonl` | `text` | Yes | Yes |
+| `luna query expand` | `text` \| `concise` \| `json` \| `jsonl` | `text` | Yes | Yes |
+| `luna dev dump <STAGE> <PATH>` | `text` \| `concise` \| `json` \| `jsonl` | `text` | Yes | Yes |
+| `luna explain` | `text` \| `concise` \| `json` \| `jsonl` | `text` | No | No |
+| `luna eval` | `text` \| `concise` \| `json` \| `jsonl` | `text` | Yes | Yes |
+| `luna refactor rename` | `text` \| `concise` \| `json` \| `jsonl` | `text` | Yes | Yes |
+| `luna pkg info` | `text` \| `concise` \| `json` \| `jsonl` | `json` | No | No |
 
 ### 2.2 Error Code Partitioning and Stage Mapping
 
@@ -610,10 +614,10 @@ In `--list --format jsonl` mode, each discovered test emits `{"kind":"inventory_
 
 All subcommands in this section share `--overlay`, `--overlay-json`, `--sysroot`, and `--cache-dir`, and call directly into `luna::agent::*` service functions that are reused verbatim by the Section 6 MCP server.
 
-### 4.1 `luna outline` — Body-Stripped API Outlines
+### 4.1 `luna query outline` — Body-Stripped API Outlines
 
 ```sh
-luna outline <path|pkg|module> [--format flurry|json] [--private] [--max-items <N>] [--no-expand]
+luna query outline [PATH] [--format text|concise|json|jsonl] [--private] [--no-expand] [--max-results <N>]
 ```
 
 **Purpose.** Enables an agent to inspect the complete public API surface of a file, module, workspace package, or sysroot built-in package (such as `std.collections` or `builtin.types`) at a fraction of the token cost of reading thousands of lines of implementation bodies.
@@ -931,9 +935,9 @@ Returns the complete static type and Flurry semantic context at any expression, 
 - On `arena_buf.push(1u8)` where `arena_buf` carries `quote .allocator = arena.ref`, `query type` reports `"source": "fcu_elab"`, `"type": "fn(u8) -> ![std.mem.AllocErr] void"`, `"error_row": ["std.mem.AllocErr"]`, and `implicit_args` carrying `arena.ref`.
 - When the file currently has an unclosed brace or syntax error preventing full FCU elaboration, `query type` still answers using `anar`'s HIR / local inference and sets `"source": "hir_fallback"`, signaling to the agent that comptime row reductions (`DecideAllocErr`) and full implicit argument resolution may be incomplete until syntax errors are repaired.
 
-### 4.3 `luna inspect` — FCU Declaration Metadata and Verification Summary
+### 4.3 `luna query item` and `luna query verify` — FCU Declaration Metadata and Verification Summary
 
-#### `luna inspect item <qualified_path> [<path>] [--format text|json]`
+#### `luna query item <qualified_path> [-C <path>] [--format text|concise|json|jsonl]`
 
 Directly queries declaration metadata emitted by pure-FCU elaboration (`DenseDeclTable`, `SemanticPool`, and `ColdMetaStore`):
 
@@ -962,7 +966,7 @@ Directly queries declaration metadata emitted by pure-FCU elaboration (`DenseDec
   }
   ```
 
-#### `luna inspect verify <qualified_path> [<path>] [--format text|json]`
+#### `luna query verify <qualified_path> [-C <path>] [--format text|concise|json|jsonl]`
 
 Exposes the pure-FCU resource verification layer (`fcu_verify` and the 96-byte Pod `FnVerificationSummary`) directly for any target function, enabling agents to diagnose `E7xxx` failures or confirm safety and purity contracts without guesswork:
 
@@ -1005,10 +1009,10 @@ Exposes the pure-FCU resource verification layer (`fcu_verify` and the 96-byte P
 }
 ```
 
-### 4.4 `luna expand` — Macro and Attribute Expansion Inspection
+### 4.4 `luna query expand` — Macro and Attribute Expansion Inspection
 
 ```sh
-luna expand <path> [--item <qualified_path>] [--line <n>] [--format flurry|json]
+luna query expand [PATH] [--item <qualified_path>] [--line <n>] [--max-results <N>] [--format text|concise|json|jsonl]
 ```
 
 - Runs `macro_expander::expand_source_file` to expand template macros, construction macros, and derive attributes (`^attrs.*`).
@@ -1035,10 +1039,10 @@ luna expand <path> [--item <qualified_path>] [--line <n>] [--format flurry|json]
   }
   ```
 
-### 4.5 `luna dump` — Pure-FCU Precision Slicing
+### 4.5 `luna dev dump` — Pure-FCU Stage Inspection
 
 ```sh
-luna dump [<input.fl|dir>] [--emit ast|hir|iir|llvm|asm] [--item <qualified_path>] [--with-deps] [--max-lines <N>]
+luna dev dump <ast|hir|iir|flow-ir|mach-ir|flprod|wasm|llvm|asm> <PATH> [--entry <FN>] [-O <0|1|2|3|s|z>]
 ```
 
 - Under the pure-FCU architecture, `--emit` accepts only `ast`, `hir`, `iir`, `llvm`, and `asm`. The legacy `--emit nir` option is permanently retired.
@@ -1102,7 +1106,7 @@ luna explain --list [--stage <lex|parse|macro|resolve|lowering|elab|verify|backe
 ### 5.1 `luna eval` — Zero-Pollution Expression Evaluation and Layout Probing
 
 ```sh
-luna eval <expr> [--pkg <path>] [--comptime|--runtime] [--layout] [--format text|json] [--overlay ...]
+luna eval [EXPR] [-C <path>] [--entry <FN>] [--layout] [--format text|concise|json|jsonl] [--overlay ...]
 ```
 
 **Problem Solved.** When authoring generic code, compile-time computations, conditional error rows (`DecideAllocErr`), or low-level memory layouts, developers and agents frequently need to observe the compiler's exact evaluation result for a single expression or type. Previously, this required editing a source file, writing a temporary test, running `luna test`, and reverting the edit.
@@ -1111,9 +1115,9 @@ luna eval <expr> [--pkg <path>] [--comptime|--runtime] [--layout] [--format text
 
 | Mode | Flag | Execution Mechanism |
 |---|---|---|
-| Compile-time evaluation | `--comptime` (default) | Synthesizes `comptime fn __luna_eval()` inside an isolated temporary overlay module importing `--pkg` and the default preludes, invokes the pure-FCU entry `invoke_comptime_entry_fcu`, and returns the evaluated value and static type without touching real workspace files. |
-| Type layout probe | `--layout` | Evaluates `<expr>` as a type expression in the target layout context and reports exact `size` (bytes), `align` (bytes), and target triple. Supports `--build-target` and `--target-cpu` overrides for cross-target layout inspection. |
-| Native runtime evaluation | `--runtime` | Synthesizes a minimal native entrypoint, compiles it through the pure-FCU LLVM backend into a temporary directory, executes the resulting binary, and captures its result value, exit status, `stdout`, and `stderr`. |
+| Compile-time expression | `<EXPR>` (default) | Evaluates `<EXPR>` inside an isolated temporary overlay module importing `-C/--dir` and the default preludes without touching real workspace files. |
+| Compile-time entry function | `--entry <FN> [PATH]` | Invokes a named compile-time function in `PATH` (replacing legacy `luna comptime`). |
+| Type layout probe | `--layout <TYPE_EXPR>` | Evaluates `<TYPE_EXPR>` as a type expression in the target layout context and reports exact `size` (bytes), `align` (bytes), and target triple. Supports `--target` and `--cpu` overrides for cross-target layout inspection. |
 
 **JSON Response (Comptime Mode):**
 
@@ -1207,12 +1211,12 @@ luna refactor rename <file>:<line>:<col> <new_name> [--dry-run] [--format text|j
 
 ---
 
-## 6. Native MCP Server (`luna mcp`)
+## 6. Native MCP Server (`luna serve mcp`)
 
 ### 6.1 Startup Invocation and Wire Framing Protocol
 
 ```sh
-luna mcp [--workspace <dir>] [--sysroot <dir>] [--cache-dir <dir>]
+luna serve mcp [--stdio] [-C <dir>] [--sysroot <dir>] [--cache-dir <dir>]
 ```
 
 - **Transport Framing**: **Newline-delimited JSON-RPC 2.0 (NDJSON)** over `stdin` / `stdout`. Every JSON-RPC message occupies a single line terminated by `\n`, strictly conforming to the MCP stdio transport specification (without LSP `Content-Length:` headers). On the read side, the server skips empty lines and may optionally tolerate clients that inadvertently send `Content-Length` headers, while the write side ALWAYS emits strict single-line NDJSON.
@@ -1269,21 +1273,21 @@ All 16 MCP tools map 1-to-1 onto CLI subcommands and share `crate::agent::*` imp
 | # | Tool Name | CLI Counterpart | Parameter Schema (`*` = required) | Return Summary |
 |---|---|---|---|---|
 | 1 | `flurry_check` | `luna check` | `path?: string`, `overlays?: object\|array`, `max_diagnostics?: int` | Structured diagnostic envelope (`ok`, `error_count`, `diagnostics`) |
-| 2 | `flurry_test` | `luna test` | `path?: string`, `filter?: string`, `list_only?: bool`, `workspace?: bool`, `member?: string` | Modernized test results or discovery inventory JSON (with per-case status and failure outputs) |
-| 3 | `flurry_outline` | `luna outline` | `path*: string`, `format?: "flurry"\|"json"`, `include_private?: bool`, `max_items?: int`, `overlays?: object\|array` | Body-stripped API outline plus truncation counters |
+| 2 | `flurry_test` | `luna test` | `path?: string`, `filter?: string`, `list_only?: bool`, `workspace?: bool`, `package?: string` | Modernized test results or discovery inventory JSON (with per-case status and failure outputs) |
+| 3 | `flurry_outline` | `luna query outline` | `path*: string`, `include_private?: bool`, `no_expand?: bool`, `max_results?: int`, `overlays?: object\|array` | Body-stripped API outline plus truncation counters |
 | 4 | `flurry_query_symbol` | `luna query symbol` | `pattern*: string`, `path?: string`, `max_results?: int` | Matching workspace and sysroot symbols |
 | 5 | `flurry_query_def` | `luna query def` | `file*: string`, `line*: int`, `col*: int`, `overlays?: object\|array` | Definition site(s), signature, and doc comment for a 1-based cursor position |
 | 6 | `flurry_query_refs` | `luna query refs` | `target?: string`, `file?: string`, `line?: int`, `col?: int`, `max_results?: int`, `overlays?: object\|array` | Workspace-wide references (accepts qualified symbol name or `file`+`line`+`col`) |
 | 7 | `flurry_query_impls` | `luna query impls` | `target*: string`, `path?: string`, `why_not?: string`, `overlays?: object\|array` | Inherent impls, runtime/comptime trait impls, and structured `--why-not` diagnosis |
 | 8 | `flurry_query_type` | `luna query type` | `file*: string`, `line*: int`, `col*: int`, `overlays?: object\|array` | Type, phase, error/effect rows, implicit args, dispatch target, and `source` |
-| 9 | `flurry_inspect_item` | `luna inspect item` | `item*: string`, `path?: string`, `overlays?: object\|array` | FCU declaration metadata, normalized signature, attributes, and dependencies |
-| 10 | `flurry_inspect_verify` | `luna inspect verify` | `item*: string`, `path?: string`, `overlays?: object\|array` | `FnVerificationSummary` with init/move/`Once`/`Drop` findings and `E7xxx` diagnostics |
-| 11 | `flurry_expand` | `luna expand` | `path*: string`, `item?: string`, `line?: int`, `format?: "flurry"\|"json"`, `overlays?: object\|array` | Macro/derive expansion output, provenance, and `E3xxx` diagnostics |
-| 12 | `flurry_dump` | `luna dump` | `path?: string`, `emit?: "ast"\|"hir"\|"iir"\|"llvm"\|"asm"`, `item?: string`, `max_lines?: int` | Item-sliced and line-bounded AST/HIR/IIR/LLVM/assembly text |
-| 13 | `flurry_eval` | `luna eval` | `expr*: string`, `pkg?: string`, `mode?: "comptime"\|"runtime"`, `layout?: bool`, `overlays?: object\|array` | Zero-pollution expression evaluation result or target type layout |
+| 9 | `flurry_inspect_item` | `luna query item` | `item*: string`, `path?: string`, `overlays?: object\|array` | FCU declaration metadata, normalized signature, attributes, and dependencies |
+| 10 | `flurry_inspect_verify` | `luna query verify` | `item*: string`, `path?: string`, `overlays?: object\|array` | `FnVerificationSummary` with init/move/`Once`/`Drop` findings and `E7xxx` diagnostics |
+| 11 | `flurry_expand` | `luna query expand` | `path*: string`, `item?: string`, `line?: int`, `overlays?: object\|array` | Macro/derive expansion output, provenance, and `E3xxx` diagnostics |
+| 12 | `flurry_dump` | `luna dev dump` | `path?: string`, `stage?: "ast"\|"hir"\|"iir"\|"flow-ir"\|"mach-ir"\|"flprod"\|"wasm"\|"llvm"\|"asm"`, `entry?: string` | Stage IR/artifact dump |
+| 13 | `flurry_eval` | `luna eval` | `expr?: string`, `entry?: string`, `path?: string`, `layout?: bool`, `overlays?: object\|array` | Zero-pollution expression/entry evaluation result or target type layout |
 | 14 | `flurry_explain` | `luna explain` | `code?: string`, `list?: bool`, `stage?: string` | Error-code encyclopedia entry or stage catalog |
 | 15 | `flurry_refactor_rename` | `luna refactor rename` | `file*: string`, `line*: int`, `col*: int`, `new_name*: string`, `dry_run?: bool` | Semantic rename edit set (agents SHOULD preview with `dry_run: true` first) |
-| 16 | `flurry_metadata` | `luna metadata` | `path?: string` | Resolved package graph, build targets, and umbrella workspace metadata |
+| 16 | `flurry_metadata` | `luna pkg info` | `path?: string` | Resolved package graph, build targets, and umbrella workspace metadata |
 
 **Recommended Agent Edit-Verify Loop Over MCP:**
 

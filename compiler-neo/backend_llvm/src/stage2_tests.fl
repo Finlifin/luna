@@ -1673,7 +1673,9 @@ test aapcs64_sret_thunks_and_darwin_small_int_extensions {
             .from_utf8_vec(backend.compile_cgu(dplan.groups[0usize], dpool.ref, dcfg.ref).unwrap())
             .unwrap();
     std.panic.assert(dir.as_str().contains("define internal fastcc void @.witness"));
-    std.panic.assert(dir.as_str().contains("ptr sret([24 x i8]) align 8"));
+    std.panic.assert(dir.as_str().contains("sret([24 x i8]) align 8"));
+    std.panic.assert(dir.as_str().contains("noalias"));
+    std.panic.assert(dir.as_str().contains("dereferenceable(24)"));
     dcfg.artifact = .native_object;
     let dobj = backend.compile_cgu(dplan.groups[0usize], dpool.ref, dcfg.ref).unwrap();
     std.panic.assert_eq(dobj.get(4usize), 0x0Cu8);
@@ -1777,4 +1779,118 @@ fn nested_handler(abi: u32, accepts: bool, resumes: bool) {
         accepts.select(17i32, 42i32)
     }
     emit_data.execute(pool.ref, u, expected);
+}
+
+test ir_quality_attributes_alignment_float_minmax_and_effect_fast_path {
+    -- 1. Native LLVM minimumnum/maximumnum + nounwind + exact 8B alignment on 24B align-8 struct +
+    --    byval parameter attributes on flurry_fast.
+    var pool = SemanticPool.new();
+    var strings = StringPool.new();
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    let family = DeclId.new(10u32).unwrap();
+    info.intrinsics.push(CodegenIntrinsic { family: family, variant: 1u32, operation: .float_min });
+    info.intrinsics.push(CodegenIntrinsic { family: family, variant: 2u32, operation: .float_max });
+
+    let triple_fields =
+        [3u32, 0u32, TermId.ty_u64.raw_u32(), 1u32, TermId.ty_u64.raw_u32(), 2u32, TermId.ty_u64.raw_u32()];
+    let triple_term = pool.intern(RawTermTag.record, 0u32, triple_fields.as_slice());
+    let triple_ty = TypeId.from_term(pool.ref, triple_term).unwrap();
+    let f32_ty = TypeId.from_term(pool.ref, TermId.ty_f32).unwrap();
+    let e = RuntimeEnvId.empty;
+    let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
+
+    var u = emit_data.test_unit(pool.ref);
+    u.unsafe_function = true;
+    u.locals.push(TypeRef.pure_core(triple_term));
+    u.params.push(
+        luna_iir.IirParam {
+            local: LocalIdx.from_index(0usize),
+            ty: triple_ty,
+            env: e,
+            ptr_attrs: luna_iir.PointerParamAttrs {
+                noalias: false,
+                readonly: false,
+                writeonly: false,
+                nocapture: false,
+                nonnull: false,
+                dereferenceable: false,
+                _pad: 0u2,
+            },
+            by_move: false,
+        },
+    );
+    let a = u.append(RawIirOp.lit_f32, 0x3f800000u64, f32_ty, e, s);
+    let b = u.append(RawIirOp.lit_f32, 0x40000000u64, f32_ty, e, s);
+    let lo =
+        u
+            .append(
+                RawIirOp.intrinsic_op,
+                u.encode([a, b].as_slice(), [family.raw_u32(), 1u32, IntrinsicOperation.float_min.code(), 0u32].as_slice()),
+                f32_ty,
+                e,
+                s,
+            );
+    let hi =
+        u
+            .append(
+                RawIirOp.intrinsic_op,
+                u.encode([lo, b].as_slice(), [family.raw_u32(), 2u32, IntrinsicOperation.float_max.code(), 0u32].as_slice()),
+                f32_ty,
+                e,
+                s,
+            );
+    u.root = u.append(RawIirOp.unary_conv, u.encode([hi].as_slice(), [0u32].as_slice()), u.return_ty, e, s);
+    u.refresh_hash(pool.ref);
+
+    var units = Vec<IirUnit>.new();
+    units.push(u);
+    var cfg = tests.config(0u8, .llvm_ir_text);
+    cfg.entry = null;
+    cfg.info = info.ref;
+    cfg.target = TargetSpec.x86_64_apple_darwin();
+    let be = LlvmBackend.open().unwrap();
+    let plan = CguPlan.build(units, cfg, pool.ref);
+    let ir = String.from_utf8_vec(be.compile_cgu(plan.groups[0usize], pool.ref, cfg.ref).unwrap()).unwrap();
+    let ir_s = ir.as_str();
+    std.panic.assert(ir_s.contains("nounwind"));
+    std.panic.assert(ir_s.contains("llvm.minimumnum.f32"));
+    std.panic.assert(ir_s.contains("llvm.maximumnum.f32"));
+    std.panic.assert(ir_s.contains("alloca [24 x i8], align 8"));
+    std.panic.assert(not ir_s.contains("alloca [24 x i8], align 32"));
+    std.panic.assert(ir_s.contains("noalias"));
+    std.panic.assert(ir_s.contains("readonly"));
+    std.panic.assert(ir_s.contains("dereferenceable(24)"));
+
+    -- 2. Root direct effect handler: fastcc arm, cold+noinline flurry_find_operation,
+    --    zero atomicrmw on root handle, and inline evidence-head fast path.
+    var epool = SemanticPool.new();
+    var eu = emit_data.test_unit(epool.ref);
+    let number = TypeId.from_term(epool.ref, TermId.ty_u32).unwrap();
+    let sig = epool.intern(.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice());
+    let pat = push_pat(eu.ref, RawPatOp.tuple, 0u64, s);
+    let req_words = [1u32, 0u32, 0u32, 0u32, sig.raw_u32(), 0u32];
+    let ask = eu.append(.effect_request, eu.encode(Slice<IirInstId>.empty(), req_words.as_slice()), number, e, s);
+    let arm_val = eu.append(.lit_u64, 7u64, number, e, s);
+    let h_words = [1u32, 0u32, 1u32, 0u32, 0u32, u32.MAX, sig.raw_u32(), 0u32, 1u32, pat.raw_u32(), u32.MAX, 1u32];
+    eu.root = eu.append(.effect_handle, eu.encode([ask, arm_val].as_slice(), h_words.as_slice()), number, e, s);
+    eu.refresh_hash(epool.ref);
+    var eunits = Vec<IirUnit>.new();
+    eunits.push(eu);
+    var ecfg = tests.config(0u8, .llvm_ir_text);
+    ecfg.entry = null;
+    ecfg.target = TargetSpec.x86_64_apple_darwin();
+    let eplan = CguPlan.build(eunits, ecfg, epool.ref);
+    let eir = String.from_utf8_vec(be.compile_cgu(eplan.groups[0usize], epool.ref, ecfg.ref).unwrap()).unwrap();
+    let eir_s = eir.as_str();
+    std.panic.assert(eir_s.contains("define internal fastcc"));
+    std.panic.assert(eir_s.contains("flurry_arm_"));
+    std.panic.assert(not eir_s.contains("atomicrmw"));
+    std.panic.assert(eir_s.contains("@flurry_find_operation"));
+    std.panic.assert(eir_s.contains("cold"));
+    std.panic.assert(eir_s.contains("noinline"));
 }

@@ -24,11 +24,12 @@ pub use schema.{
     CommandNode,
     CommandSpec,
     OwnedArgSpec,
+    ParseDiagnostic,
     SubcommandSpec,
     parse_bool_strict,
     parse_i64_strict,
     parse_u64_strict,
 }
 pub use command.Command;
-pub use tree.{CommandTree, Dispatch, Invocation}
+pub use tree.{CommandTree, Dispatch, Invocation, ParseOutcome}
 pub use cli.attrs;

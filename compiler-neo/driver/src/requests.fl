@@ -88,6 +88,8 @@ derive Clone, Copy, Eq, Debug for InspectKind;
 
 pub enum EvalMode {
     comptime_eval,
+    entry_eval,
+    layout_eval,
 }
 
 derive Clone, Copy, Eq, Debug for EvalMode;
@@ -128,6 +130,9 @@ pub struct SessionOptions {
     pub hydrate_mode: HydrateMode = .auto_mode,
     pub hydrate_mem_budget: u64 = 0u64,
     pub target_cpu: TargetCpuProfile = .baseline,
+    -- Preserves explicit `--target-cpu native` after `resolve_cpu` maps `target_cpu`
+    -- to a finite native-backend profile, so LLVM receives full host CPU + ISA features.
+    pub native_cpu_requested: bool = false,
     pub debug: DebugLevel,
     pub separate_debug: bool,
     pub workspace_all: bool,
@@ -343,6 +348,9 @@ pub struct SemanticRequest {
     pub output: str = "",
     pub emit_only: bool = false,
     pub filter: str = "",
+    pub no_expand: bool = false,
+    pub filter_line: ?usize = null,
+    pub why_not: str = "",
     pub list_tests: bool = false,
     pub timeout_ms: u64 = 0u64,
     pub test_threads: u16 = 1u16,

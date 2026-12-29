@@ -1,0 +1,701 @@
+{-
+    `options` — Six orthogonal CLI option groups (`GlobalOpts`, `DiagOpts`,
+    `SessionOpts`, `OverlayOpts`, `TargetOpts`, `BuildOpts`), their exact
+    CommandTree registration helpers, and strict semantic validation.
+-}
+use cli.Tree;
+use diagnostic.ColorMode;
+use errors.{CliErr, CliError, conflict, fail_usage, invalid_value}
+use luna_base.{BuildMode, TargetSpec}
+use luna_driver.{
+    ArtifactKind,
+    DriverCommand,
+    DriverEngine,
+    FormatMode,
+    Json,
+    OutputFormat,
+    SemanticRequest,
+    SessionOptions,
+    TargetCpuProfile,
+}
+use std.io.Reader;
+use std.mem.AllocErr;
+use std.prelude.*;
+use zflags.{DiagOrder, ZFlags}
+
+pub struct GlobalOpts {
+    pub dir: str = ".",
+    pub dir_explicit: bool = false,
+    pub format: OutputFormat = .text,
+    pub format_explicit: bool = false,
+    pub color: ColorMode = .auto,
+    pub quiet: bool = false,
+    pub z: ZFlags = ZFlags {},
+}
+
+pub struct DiagOpts {
+    pub max_diagnostics: usize = usize.MAX,
+    pub errors_first: bool = false,
+}
+
+derive Clone, Copy for DiagOpts;
+
+pub struct SessionOpts {
+    pub package: str = "",
+    pub workspace: bool = false,
+    pub locked: bool = false,
+    pub sysroot: str = "",
+    pub cache_dir: str = "",
+    pub no_cache: bool = false,
+    pub jobs: u16 = 0u16,
+}
+
+derive Clone, Copy for SessionOpts;
+
+pub struct OverlayEntry {
+    pub is_json: bool,
+    pub raw: str,
+}
+
+derive Clone, Copy for OverlayEntry;
+
+pub struct TargetOpts {
+    pub target: ?TargetSpec = null,
+    pub cpu: ?TargetCpuProfile = null,
+    pub feature_enable_mask: u32 = 0u32,
+    pub feature_disable_mask: u32 = 0u32,
+}
+
+derive Clone, Copy for TargetOpts;
+
+pub struct BuildPlan {
+    pub command: DriverCommand,
+    pub command_name: str,
+    pub global: GlobalOpts,
+    pub opts: SessionOptions,
+    pub req: SemanticRequest,
+    pub fmt_mode: FormatMode = .write,
+    pub stdin_filepath: ?str = null,
+    pub remap_prefixes: Vec<str> = Vec<str>.new(),
+    pub link_args: Vec<str> = Vec<str>.new(),
+    pub run_args: Vec<str> = Vec<str>.new(),
+    pub overlays: Vec<OverlayEntry> = Vec<OverlayEntry>.new(),
+    pub demangle_symbols: Vec<str> = Vec<str>.new(),
+    pub fmt_paths: Vec<str> = Vec<str>.new(),
+    pub target_pos_text: ?str = null,
+}
+
+-- ============================================================================
+-- CommandTree Option Group Registration (strictly matches the §1.2 matrix)
+-- ============================================================================
+
+fn register_global(tree: *Tree, node: usize) -> !AllocErr void {
+    tree.option(node, "dir", "PATH", "Project root or working directory", .short = 'C')!;
+    tree.option(node, "format", "FMT", "Output format: text, concise, json, or jsonl")!;
+    tree.option(node, "color", "WHEN", "Terminal color: auto, always, or never")!;
+    tree.flag(node, "quiet", "Suppress non-error output", .short = 'q')!;
+    tree.option(node, "Z", "KEY[=VAL]", "Unstable compiler flag (see `luna dev help-z`)", .short = 'Z', .short_only = true, .many = true)
+}
+
+fn register_diag(tree: *Tree, node: usize) -> !AllocErr void {
+    tree.option(node, "max-diagnostics", "N", "Limit the number of displayed diagnostics")!;
+    tree.flag(node, "errors-first", "Show errors before warnings and notes")
+}
+
+fn register_session(tree: *Tree, node: usize, .workspace: bool = true) -> !AllocErr void {
+    tree.option(node, "package", "NAME", "Select a workspace member", .short = 'p')!;
+    if workspace {
+        tree.flag(node, "workspace", "Operate on all workspace members")!;
+    }
+    tree.flag(node, "locked", "Require an up-to-date luna.lock")!;
+    tree.option(node, "sysroot", "DIR", "Select the standard library directory")!;
+    tree.option(node, "cache-dir", "DIR", "Set the compilation cache directory")!;
+    tree.flag(node, "no-cache", "Disable the compilation cache")!;
+    tree.option(node, "jobs", "N", "Number of parallel workers (1..=128)", .short = 'j')
+}
+
+fn register_overlay(tree: *Tree, node: usize) -> !AllocErr void {
+    tree.option(node, "overlay", "TARGET=SRC", "Replace a source file in memory (`-` reads stdin)", .many = true)!;
+    tree.option(node, "overlay-json", "PATH|-", "Load in-memory overlays from JSON (`-` reads stdin)", .many = true)
+}
+
+fn register_target(tree: *Tree, node: usize) -> !AllocErr void {
+    tree.option(node, "target", "SPEC", "Target triple or short name (e.g. native, x86_64-linux, aarch64-macos, wasm32)")!;
+    tree.option(node, "cpu", "PROFILE", "CPU profile (baseline, x86-64-v3, x86-64-v4, native, armv8-a, neoverse-n1, apple-m1)")!;
+    tree.option(node, "feature", "+FEAT,-FEAT", "Enable/disable target features (comma-separated +name/-name)", .many = true)
+}
+
+fn register_mode_and_selectors(tree: *Tree, node: usize) -> !AllocErr void {
+    tree.option(node, "mode", "MODE", "Build mode: debug, release-safe, release-fast, or release-small", .short = 'm')!;
+    tree.flag(node, "release", "Build in release-safe mode (conflicts with --mode)")!;
+    tree.option(node, "bin", "NAME", "Select a binary target")!;
+    tree.option(node, "example", "NAME", "Select an example target")
+}
+
+fn register_codegen_core(tree: *Tree, node: usize) -> !AllocErr void {
+    tree.option(node, "O", "0|1|2|3|s|z", "Override optimization level", .short = 'O', .short_only = true)!;
+    tree.option(node, "debug", "LEVEL", "Debug info level: none, lines, or full")!;
+    tree.flag(node, "g", "Emit full debug info (equivalent to --debug full)", .short = 'g', .short_only = true)!;
+    tree.option(node, "debug-output", "MODE", "Debug info storage: embedded or separate")!;
+    tree.option(node, "remap-path-prefix", "FROM=TO", "Remap source path prefix in debug info", .many = true)!;
+    tree.option(node, "lto", "MODE", "Link-time optimization: off, thin, or full")
+}
+
+fn register_linker_opts(tree: *Tree, node: usize) -> !AllocErr void {
+    tree.option(node, "linker", "CC", "Select the link driver")!;
+    tree.option(node, "link-arg", "ARG", "Pass an argument to the linker", .many = true)!;
+    tree.option(node, "link-arg", "DIR", "Add a library search path", .short = 'L', .short_only = true, .many = true)!;
+    tree.option(node, "link-arg", "LIB", "Link against a library", .short = 'l', .short_only = true, .many = true)
+}
+
+fn register_build_full(tree: *Tree, node: usize, .with_emit_output: bool = true, .with_entry: bool = true) -> !AllocErr void {
+    register_mode_and_selectors(tree, node)!;
+    register_codegen_core(tree, node)!;
+    if with_entry {
+        tree.option(node, "entry", "FN", "Select entry function name")!;
+    }
+    if with_emit_output {
+        tree.option(node, "emit", "KIND", "Emit executable, object, bitcode, llvm, asm, flow-ir, mach-ir, flprod, or wasm")!;
+        tree.option(node, "output", "FILE", "Write output artifact to FILE", .short = 'o')!;
+    }
+    register_linker_opts(tree, node)
+}
+
+fn register_dump_build(tree: *Tree, node: usize) -> !AllocErr void {
+    tree.option(node, "mode", "MODE", "Build mode: debug, release-safe, release-fast, or release-small", .short = 'm')!;
+    tree.flag(node, "release", "Build in release-safe mode (conflicts with --mode)")!;
+    tree.option(node, "O", "0|1|2|3|s|z", "Override optimization level", .short = 'O', .short_only = true)!;
+    tree.option(node, "debug", "LEVEL", "Debug info level: none, lines, or full")!;
+    tree.flag(node, "g", "Emit full debug info (equivalent to --debug full)", .short = 'g', .short_only = true)!;
+    tree.option(node, "entry", "FN", "Select entry function name")
+}
+
+-- ============================================================================
+-- Parsing & Validation
+-- ============================================================================
+
+fn parse_format(value: str, err: *CliError) -> !CliErr OutputFormat {
+    value match {
+        "text" => .text,
+        "concise" => .concise,
+        "json" => .json,
+        "jsonl" => .jsonl,
+        _ => error invalid_value(err, "--format", value, "text, concise, json, or jsonl"),
+    }
+}
+
+fn parse_color(value: str, err: *CliError) -> !CliErr ColorMode {
+    value match {
+        "auto" => .auto,
+        "always" => .always,
+        "never" => .never,
+        _ => error invalid_value(err, "--color", value, "auto, always, or never"),
+    }
+}
+
+fn parse_build_mode(value: str, err: *CliError) -> !CliErr BuildMode {
+    value match {
+        "debug" => .debug,
+        "release-safe" => .release_safe,
+        "release-fast" => .release_fast,
+        "release-small" => .release_small,
+        _ => error invalid_value(err, "--mode", value, "debug, release-safe, release-fast, or release-small"),
+    }
+}
+
+fn parse_cpu(value: str, err: *CliError) -> !CliErr TargetCpuProfile {
+    value match {
+        "baseline" or "generic" or "x86-64" or "x86_64" => .baseline,
+        "x86-64-v3" or "x86_64_v3" or "v3" => .x86_64_v3,
+        "x86-64-v4" or "x86_64_v4" or "v4" or "x86-64-v3-avx512f" => .x86_64_v3_avx512f,
+        "native" => .native_cpu,
+        "armv8-a" or "armv8_a" or "armv8" => .armv8_a,
+        "armv8.2-a" or "armv8-2-a" or "armv8_2_a" => .armv8_2_a,
+        "armv8.4-a" or "armv8-4-a" or "armv8_4_a" => .armv8_4_a,
+        "neoverse-n1" or "neoverse_n1" => .neoverse_n1,
+        "neoverse-v2" or "neoverse_v2" => .neoverse_v2,
+        "apple-m1" or "apple_m1" => .apple_m1,
+        _ => error invalid_value(
+            err,
+            "--cpu",
+            value,
+            "baseline, x86-64-v3, x86-64-v4, native, armv8-a, armv8.2-a, armv8.4-a, neoverse-n1, neoverse-v2, or apple-m1",
+        ),
+    }
+}
+
+fn has_flag(parsed: *cli_kit.ParsedMatches, key: str) -> bool = parsed.count_all(key) > 0usize;
+
+fn parse_u64_opt(parsed: *cli_kit.ParsedMatches, key: str, flag_label: str, err: *CliError) -> !CliErr ?u64 {
+    let raw? = parsed.value(key) else { return null; }
+    let n = u64.from_str(raw)! {
+        _ => return error invalid_value(err, flag_label, raw, "non-negative integer"),
+    }
+    n
+}
+
+fn parse_global(parsed: *cli_kit.ParsedMatches, default_format: OutputFormat, err: *CliError) -> !CliErr GlobalOpts {
+    var out = GlobalOpts { format: default_format }
+    if parsed.value("dir") is d? do {
+        if d.is_empty() {
+            return error invalid_value(err, "-C/--dir", d, "non-empty directory path");
+        }
+        out.dir = d;
+        out.dir_explicit = true;
+    }
+    if parsed.value("format") is fmt? do {
+        out.format = parse_format(fmt, err)!;
+        out.format_explicit = true;
+    }
+    if parsed.value("color") is c? do {
+        out.color = parse_color(c, err)!;
+    }
+    out.quiet = has_flag(parsed, "quiet");
+    out.z = zflags.parse_all(parsed, err)!;
+    out
+}
+
+fn parse_diag(parsed: *cli_kit.ParsedMatches, err: *CliError) -> !CliErr DiagOpts {
+    var out = DiagOpts {}
+    if parse_u64_opt(parsed, "max-diagnostics", "--max-diagnostics", err)! is limit? do {
+        out.max_diagnostics = limit.as(usize);
+    }
+    out.errors_first = has_flag(parsed, "errors-first");
+    out
+}
+
+fn parse_session(parsed: *cli_kit.ParsedMatches, z: *ZFlags, err: *CliError) -> !CliErr SessionOpts {
+    var out = SessionOpts {}
+    if parsed.value("package") is p? do {
+        if p.is_empty() {
+            return error invalid_value(err, "-p/--package", p, "non-empty package name");
+        }
+        out.package = p;
+    }
+    out.workspace = has_flag(parsed, "workspace");
+    if out.workspace and not out.package.is_empty() {
+        return error conflict(err, "-p/--package", "--workspace");
+    }
+    out.locked = has_flag(parsed, "locked");
+    if parsed.value("sysroot") is s? do {
+        out.sysroot = s;
+    }
+    if z.no_sysroot.* and not out.sysroot.is_empty() {
+        return error conflict(err, "-Z no-sysroot", "--sysroot");
+    }
+    if parsed.value("cache-dir") is c? do {
+        out.cache_dir = c;
+    }
+    out.no_cache = has_flag(parsed, "no-cache");
+    if out.no_cache and not out.cache_dir.is_empty() {
+        return error conflict(err, "--no-cache", "--cache-dir");
+    }
+    if parse_u64_opt(parsed, "jobs", "-j/--jobs", err)! is j? do {
+        if j == 0u64 or j > 128u64 {
+            return error invalid_value(err, "-j/--jobs", parsed.value("jobs").unwrap_or(""), "integer in 1..=128");
+        }
+        out.jobs = j.as(u16);
+    }
+    out
+}
+
+fn parse_overlays(parsed: *cli_kit.ParsedMatches, err: *CliError) -> !CliErr Vec<OverlayEntry> {
+    var out = Vec<OverlayEntry>.new();
+    var stdin_uses = 0usize;
+
+    let ov_count = parsed.count_all("overlay");
+    for i in 0usize..ov_count {
+        let raw = parsed.value_at("overlay", i).unwrap_or("");
+        let (target, src)? = raw.split_once("=") else {
+            return error invalid_value(err, "--overlay", raw, "TARGET=SRC");
+        }
+        if target.trim().is_empty() or src.trim().is_empty() {
+            return error invalid_value(err, "--overlay", raw, "non-empty TARGET=SRC");
+        }
+        if src.trim() == "-" {
+            stdin_uses += 1usize;
+            if stdin_uses > 1usize {
+                return error fail_usage(
+                    err,
+                    String.from_str("stdin (`-`) can only be consumed once across `--overlay` and `--overlay-json`"),
+                );
+            }
+        }
+        out.push(OverlayEntry { is_json: false, raw: raw });
+    }
+
+    let j_count = parsed.count_all("overlay-json");
+    for i in 0usize..j_count {
+        let raw = parsed.value_at("overlay-json", i).unwrap_or("");
+        if raw.trim().is_empty() {
+            return error invalid_value(err, "--overlay-json", raw, "PATH or `-`");
+        }
+        if raw.trim() == "-" {
+            stdin_uses += 1usize;
+            if stdin_uses > 1usize {
+                return error fail_usage(
+                    err,
+                    String.from_str("stdin (`-`) can only be consumed once across `--overlay` and `--overlay-json`"),
+                );
+            }
+        }
+        out.push(OverlayEntry { is_json: true, raw: raw });
+    }
+    out
+}
+
+fn apply_feature_list(feat_spec: str, enable: *u32, disable: *u32, err: *CliError) -> !CliErr void {
+    var any = false;
+    for part in feat_spec.split(",") {
+        let trimmed = part.trim();
+        continue while trimmed.is_empty();
+        any = true;
+        if trimmed.contains("=") {
+            return error invalid_value(
+                err,
+                "--feature",
+                feat_spec,
+                "comma-separated `+feature` or `-feature` (do not use `=` syntax)",
+            );
+        }
+        let (is_off, name) = if trimmed.strip_prefix("-") is rest? do {
+            (true, rest)
+        } else if trimmed.strip_prefix("+") is rest? do {
+            (false, rest)
+        } else {
+            return error invalid_value(
+                err,
+                "--feature",
+                feat_spec,
+                "comma-separated `+feature` or `-feature` (prefix each feature with `+` or `-`)",
+            );
+        }
+        if name.is_empty() {
+            return error invalid_value(err, "--feature", feat_spec, "non-empty feature name after `+` or `-`");
+        }
+        if luna_driver.feature_bit_for_name(name) is bit? do {
+            let clear_mask = builtin.math.bit_xor(u32.MAX, bit);
+            if is_off {
+                disable.* = builtin.math.bit_or(disable.*, bit);
+                enable.* = builtin.math.bit_and(enable.*, clear_mask);
+            } else {
+                enable.* = builtin.math.bit_or(enable.*, bit);
+                disable.* = builtin.math.bit_and(disable.*, clear_mask);
+            }
+        }
+    }
+    if not any {
+        return error invalid_value(err, "--feature", feat_spec, "comma-separated `+feature` or `-feature`");
+    }
+}
+
+fn parse_target(parsed: *cli_kit.ParsedMatches, err: *CliError) -> !CliErr TargetOpts {
+    var out = TargetOpts {}
+    if parsed.value("target") is target_spec? do {
+        let resolved? = luna_driver.parse_target_spec(target_spec) else {
+            return error invalid_value(
+                err,
+                "--target",
+                target_spec,
+                "target triple or short name (native, x86_64-linux, aarch64-linux, x86_64-macos, aarch64-macos, x86_64-windows, wasm32, wasm32-wasi)",
+            );
+        }
+        out.target = resolved;
+    }
+    if parsed.value("cpu") is cpu? do {
+        out.cpu = parse_cpu(cpu, err)!;
+    }
+    let fcount = parsed.count_all("feature");
+    for i in 0usize..fcount {
+        let feat_spec = parsed.value_at("feature", i).unwrap_or("");
+        apply_feature_list(feat_spec, out.ref.feature_enable_mask, out.ref.feature_disable_mask, err)!;
+    }
+    out
+}
+
+-- Apply §1.3 build-mode linkage: `--mode` sets defaults for opt_level/opt_size/thin_lto,
+-- while explicit `-O` and `--lto` override only their codegen parameters without mutating `build_mode`.
+fn apply_mode_and_codegen(
+    parsed: *cli_kit.ParsedMatches,
+    z: *ZFlags,
+    cmd: DriverCommand,
+    opts: *SessionOptions,
+    err: *CliError,
+) -> !CliErr void {
+    let has_mode = has_flag(parsed, "mode");
+    let has_release = has_flag(parsed, "release");
+    if has_mode and has_release {
+        return error conflict(err, "-m/--mode", "--release");
+    }
+
+    let mode: BuildMode = if has_release {
+        .release_safe
+    } else if parsed.value("mode") is m? do {
+        parse_build_mode(m, err)!
+    } else {
+        .debug
+    }
+
+    opts.build_mode.* = mode;
+    mode match {
+        .debug => {
+            opts.opt_level.* = 0u8;
+            opts.opt_size.* = 0u8;
+            opts.thin_lto.* = false;
+        },
+        .release_safe => {
+            opts.opt_level.* = 2u8;
+            opts.opt_size.* = 0u8;
+            opts.thin_lto.* = false;
+        },
+        .release_fast => {
+            opts.opt_level.* = 3u8;
+            opts.opt_size.* = 0u8;
+            opts.thin_lto.* = true;
+        },
+        .release_small => {
+            opts.opt_level.* = 2u8;
+            opts.opt_size.* = 2u8;
+            opts.thin_lto.* = false;
+        },
+    }
+
+    -- Explicit `-O` overrides only opt_level/opt_size; never mutates `build_mode`.
+    if parsed.value("O") is o_val? do {
+        o_val match {
+            "0" => {
+                opts.opt_level.* = 0u8;
+                opts.opt_size.* = 0u8;
+            },
+            "1" => {
+                opts.opt_level.* = 1u8;
+                opts.opt_size.* = 0u8;
+            },
+            "2" => {
+                opts.opt_level.* = 2u8;
+                opts.opt_size.* = 0u8;
+            },
+            "3" => {
+                opts.opt_level.* = 3u8;
+                opts.opt_size.* = 0u8;
+            },
+            "s" => {
+                opts.opt_level.* = 2u8;
+                opts.opt_size.* = 1u8;
+            },
+            "z" => {
+                opts.opt_level.* = 2u8;
+                opts.opt_size.* = 2u8;
+            },
+            _ => return error invalid_value(err, "-O", o_val, "0, 1, 2, 3, s, or z"),
+        }
+    }
+
+    -- Explicit `--lto` overrides only LTO; never mutates `build_mode`.
+    if parsed.value("lto") is lto_val? do {
+        lto_val match {
+            "off" => opts.thin_lto.* = false,
+            "thin" or "full" => opts.thin_lto.* = true,
+            _ => return error invalid_value(err, "--lto", lto_val, "off, thin, or full"),
+        }
+    }
+
+    -- Debug info: `-g` conflicts with explicit `--debug`.
+    let has_debug = has_flag(parsed, "debug");
+    let has_g = has_flag(parsed, "g");
+    if has_debug and has_g {
+        return error conflict(err, "-g", "--debug");
+    }
+    if parsed.value("debug") is d? do {
+        opts.debug.* = d match {
+            "none" => .none,
+            "lines" => .lines,
+            "full" => .full,
+            _ => return error invalid_value(err, "--debug", d, "none, lines, or full"),
+        }
+    } else if has_g {
+        opts.debug.* = .full;
+    }
+
+    if parsed.value("debug-output") is dbg_out? do {
+        opts.separate_debug.* = dbg_out match {
+            "embedded" => false,
+            "separate" => true,
+            _ => return error invalid_value(err, "--debug-output", dbg_out, "embedded or separate"),
+        }
+    }
+
+    if z.backend.* is bk? do {
+        opts.backend.* = bk;
+    } else if
+        opts.target.arch.* == .wasm32
+            and not (cmd
+                matches .dump_cmd(.llvm)
+                or .dump_cmd(.asm)
+                or .build_cmd(.llvm_ir_text)
+                or .build_cmd(.target_asm)
+                or .build_cmd(.thinlto_bitcode))
+    {
+        opts.backend.* = .wasm;
+    }
+
+    if z.hydrate_mode.* is hm? do {
+        opts.hydrate_mode.* = hm;
+    }
+    if z.hydrate_mem_budget.* is budget? do {
+        opts.hydrate_mem_budget.* = budget;
+    }
+}
+
+fn parse_artifact(value: str, err: *CliError) -> !CliErr ArtifactKind {
+    value match {
+        "object" => .native_object,
+        "bitcode" => .thinlto_bitcode,
+        "llvm" => .llvm_ir_text,
+        "asm" => .target_asm,
+        "flow-ir" => .flow_ir_text,
+        "mach-ir" => .mach_ir_text,
+        "flprod" => .flprod_artifact,
+        "wasm" => .wasm_module,
+        _ => error invalid_value(
+            err,
+            "--emit",
+            value,
+            "executable, object, bitcode, llvm, asm, flow-ir, mach-ir, flprod, or wasm",
+        ),
+    }
+}
+
+fn collect_link_args(parsed: *cli_kit.ParsedMatches) -> Vec<str> {
+    var links = Vec<str>.new();
+    let count = parsed.count_all("link-arg");
+    for i in 0usize..count {
+        let spelling = parsed.spelling("link-arg", i).unwrap_or("--link-arg");
+        if spelling != "--link-arg" {
+            links.push(spelling);
+            continue while spelling.len() > 2usize;
+        }
+        if parsed.value_at("link-arg", i) is val? do {
+            links.push(val);
+        }
+    }
+    links
+}
+
+fn collect_remap_prefixes(parsed: *cli_kit.ParsedMatches, err: *CliError) -> !CliErr Vec<str> {
+    var remaps = Vec<str>.new();
+    let count = parsed.count_all("remap-path-prefix");
+    for i in 0usize..count {
+        let rule = parsed.value_at("remap-path-prefix", i).unwrap_or("");
+        let (from, _)? = rule.split_once("=") else {
+            return error invalid_value(err, "--remap-path-prefix", rule, "FROM=TO");
+        }
+        if from.is_empty() {
+            return error invalid_value(err, "--remap-path-prefix", rule, "non-empty FROM in FROM=TO");
+        }
+        remaps.push(rule);
+    }
+    remaps
+}
+
+fn build_session_options(
+    global: *GlobalOpts,
+    diag: DiagOpts,
+    session: SessionOpts,
+    target: TargetOpts,
+) -> SessionOptions {
+    var opts = SessionOptions.default_options();
+    if target.target is t? do {
+        opts.target = t;
+    }
+    if target.cpu is c? do {
+        opts.target_cpu = c;
+    }
+    opts.feature_enable_mask = target.feature_enable_mask;
+    opts.feature_disable_mask = target.feature_disable_mask;
+    opts.workspace_all = session.workspace;
+    opts.locked = session.locked;
+    opts.no_cache = session.no_cache;
+    opts.no_sysroot = global.z.no_sysroot.*;
+    opts.jobs = session.jobs;
+    opts.format = global.format.*;
+    opts.max_diagnostics = diag.max_diagnostics;
+    opts.errors_first = diag.errors_first;
+    opts.no_ansi = global.color.* == .never;
+    opts.quiet = global.quiet.*;
+    opts
+}
+
+-- ============================================================================
+-- Overlay Installation
+-- ============================================================================
+
+fn read_overlay_input(path: str) -> ?String {
+    if path != "-" {
+        return std.fs.read_to_string(path)! {
+            _ => return null,
+        }
+    }
+    var input = std.io.stdin();
+    var bytes = Vec<u8>.new();
+    while true {
+        let n = input.read_into(bytes.ref, 16384usize)! {
+            _ => return null,
+        }
+        break while n == 0usize;
+    }
+    String.from_utf8_vec(bytes).ok()
+}
+
+fn install_overlays(entries: *Vec<OverlayEntry>, engine: *DriverEngine, err: *CliError) -> !CliErr void {
+    for i in 0usize..entries.len() {
+        let entry = entries[i].*;
+        if not entry.is_json {
+            let (target, src)? = entry.raw.split_once("=") else {
+                return error invalid_value(err, "--overlay", entry.raw, "TARGET=SRC");
+            }
+            let text? = read_overlay_input(src.trim()) else {
+                return error errors.fail_runtime(
+                    err,
+                    std.fmt.format("failed to read overlay source `{}`", src.trim()),
+                );
+            }
+            let target_owned = String.from_str(target.trim());
+            engine.set_overlay(target_owned.as_str(), text.as_str())! {
+                _ => return error errors.fail_runtime(
+                    err,
+                    std.fmt.format("failed to install overlay for `{}`", target_owned.as_str()),
+                ),
+            }
+        } else {
+            let raw_text? = read_overlay_input(entry.raw.trim()) else {
+                return error errors.fail_runtime(
+                    err,
+                    std.fmt.format("failed to read `--overlay-json` input `{}`", entry.raw.trim()),
+                );
+            }
+            let trimmed = raw_text.as_str().trim();
+            continue while trimmed == "null";
+            let parsed? = Json.parse(trimmed) else {
+                return error invalid_value(err, "--overlay-json", entry.raw, "valid JSON object or array");
+            }
+            let items? = parsed.overlays(0usize) else {
+                return error invalid_value(
+                    err,
+                    "--overlay-json",
+                    entry.raw,
+                    "JSON object mapping path->text or array of {path, text}",
+                );
+            }
+            for j in 0usize..items.len() {
+                let ov = items[j];
+                engine.set_overlay(ov.path.as_str(), ov.text.as_str())! {
+                    _ => return error errors.fail_runtime(
+                        err,
+                        std.fmt.format("failed to install JSON overlay for `{}`", ov.path.as_str()),
+                    ),
+                }
+            }
+        }
+    }
+}

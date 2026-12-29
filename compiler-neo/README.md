@@ -75,15 +75,15 @@ C 的省略号标记独立保存。升级后需重新生成旧镜像。
 ## 单文件前端
 
 在仓库根目录构建后可直接检查源码。`fmt` 默认原地写回并支持多路径输入，
-`--emit stdout` 写标准输出，`--check` 在有差异时打印统一 diff，`-l` 只打印路径，后两者保持只读并在发现差异时返回 1。
+`--stdout` 写标准输出，`--check` 在有差异时打印统一 diff，`-l`/`--list` 只打印路径，后两者保持只读并在发现差异时返回 1。
 单独传 `-` 时读取标准输入，默认将结果写入标准输出。`--stdin-filepath PATH` 仅用于此模式，
 按指定路径查找 `flurryfmt.fl`、应用忽略规则并显示差异路径，绝不写入该文件。
 语义检查还支持工程目录和依赖包。
 
 ```sh
-/tmp/luna-neo dump compiler-neo/base/src/modifiers.fl --emit ast
-/tmp/luna-neo dump library/builtin/protocols/capabilities/errors.fl --emit hir
-/tmp/luna-neo fmt --emit stdout compiler-neo/base/src/lib.fl
+/tmp/luna-neo dev dump ast compiler-neo/base/src/modifiers.fl
+/tmp/luna-neo dev dump hir library/builtin/protocols/capabilities/errors.fl
+/tmp/luna-neo fmt --stdout compiler-neo/base/src/lib.fl
 /tmp/luna-neo fmt --check compiler-neo/base/src/lib.fl
 /tmp/luna-neo fmt -l compiler-neo/base/src/lib.fl
 printf '%s\n' 'fn demo(){call()}' | /tmp/luna-neo fmt --stdin-filepath src/virtual.fl -
@@ -108,10 +108,10 @@ python3 -B compiler-neo/tests/format_stdin.py /tmp/luna-neo
   包括空白和不符合 Flurry 词法的文本。直接依赖别名、分组导入和通配导入按调用位置的作用域生效。
   `MacroInput.peg` 由注册表准备文法并检查输入。当前还需调用方提供处理器，
   未接通从源码属性自动发现处理器并执行其 comptime 函数的完整路径。
-- `dump` 的五个阶段均可写为位置参数、`--emit STAGE` 或 `--emit=STAGE`。省略阶段选择时默认输出 AST。
-- `dump --emit hir` 按单文件建立包根与作用域，并将声明、局部绑定、模式和 13 种 Take View 降级到扁平 HIR。
+- `dev dump <STAGE> <PATH>` 支持 `ast`、`hir`、`iir`、`flow-ir`、`mach-ir`、`flprod`、`wasm`、`llvm`、`asm` 阶段。
+- `dev dump hir` 按单文件建立包根与作用域，并将声明、局部绑定、模式和 13 种 Take View 降级到扁平 HIR。
   限定名只查询目标模块可见成员。单文件 HIR 快照不加载外部包，遇到缺失模块或导入时报告 E4002 或 E4005，
-  输出可用的本地 HIR 并返回 1。词法或语法出错时可用 `--emit ast` 查看恢复后的树。
+  输出可用的本地 HIR 并返回 1。词法或语法出错时可用 `dev dump ast` 查看恢复后的树。
 - `driver/fixtures` 保存词法、AST、格式化与 HIR 的精确快照。`fmt/src/tests.fl` 中的
   `stage_zero_repository_formatting` 列出跨代对照样本。两代编译器的树表示不同，AST 对照顶层项的种类、
   可用名称与顺序，HIR 对照源声明的种类、名称与顺序，跳过 Stage-0 的合成根。格式化对照完整输出字节。
@@ -122,14 +122,16 @@ python3 -B compiler-neo/tests/format_stdin.py /tmp/luna-neo
 用 `luna build --help` 或 `luna query --help` 查看对应选项。运行程序时，
 `luna run main.fl -- --help` 会把分隔符后的 `--help` 交给程序，并返回程序的退出码。
 
-[命令注册](luna/src/cli.fl) 使用 `CommandTree<CliAction>`，由同一份声明生成帮助和分派结果。
-诊断、锁文件及会话选项按结构体复用。可在对应命令支持的层级之间放置共享参数，
-例如 `luna --quiet dump --jobs 2 hir app.fl`。跨层设置同一标量时，最内层显式值生效。
+[命令注册](luna/src/cli.fl) 使用 `CommandTree<CliAction>`，由同一份声明生成分组帮助和分派结果。
+选项按 6 组正交契约（`GlobalOpts`、`DiagOpts`、`SessionOpts`、`OverlayOpts`、`TargetOpts`、`BuildOpts`）按命令挂载，
+根命令只携带 `GlobalOpts`（`-C/--dir`、`--format`、`--color`、`-q/--quiet`、`-Z`），不会污染 `explain`、`dev demangle`、`fmt` 或 `init`。
+例如 `luna --quiet dev dump -j 2 hir app.fl`。跨层设置同一标量时，最内层显式值生效。
 多个 overlay 与链接参数按输入顺序处理，选项值中的 `--` 和 `--help` 保持原义。
+编译器内部实验性旋钮统一收口在 `-Z KEY[=VAL]`，可通过 `luna dev help-z` 列出全部旋钮与说明。
 
 在仓库根目录运行以下示例。`new` 创建新目录，`init` 初始化现有目录。
-包命令读取磁盘上的清单，支持本地路径、工作区成员和 sysroot 依赖。
-`add` 修改可直接编辑的清单对象。`lock --check` 和 `--locked` 在依赖漂移时报告差异并返回失败。
+包管理命令统一收口在 `luna pkg`，支持本地路径、工作区成员和 sysroot 依赖，并以 `-C/--dir` 定位项目根目录。
+`pkg add` 修改可直接编辑的清单对象。`pkg lock --check` 和 `--locked` 在依赖漂移时报告差异并返回失败。
 
 ```sh
 tool=/tmp/luna-neo
@@ -137,36 +139,36 @@ dir=$(mktemp -d)
 "$tool" new "$dir/my-lib" --lib
 mkdir "$dir/app"
 "$tool" init "$dir/app" --bin
-"$tool" add "$dir/my-lib" --manifest-path "$dir/app/package.fl" --alias bytes
-"$tool" tree "$dir/app"
-"$tool" lock "$dir/app"
-"$tool" lock "$dir/app" --check
-"$tool" metadata "$dir/app" --locked --format json
+"$tool" pkg add -C "$dir/app" "$dir/my-lib" --alias bytes
+"$tool" pkg tree -C "$dir/app"
+"$tool" pkg lock -C "$dir/app"
+"$tool" pkg lock -C "$dir/app" --check
+"$tool" pkg info -C "$dir/app" --locked --format json
 "$tool" clean --cache-dir "$dir/cache"
 ```
 
-CLI 与 MCP/RPC 查询输入使用从 1 开始的行列号，列按 UTF-16 代码单元计算。JSON 结果中的 `line` 和 `character` 与 LSP 一样从 0 开始。`refactor rename` 默认写回受影响文件，传入 `--dry-run` 仅输出补丁而不写盘。
+CLI 与 MCP/RPC 查询输入及结构化 JSON 结果统一使用从 1 开始的 Unicode 标量行列号，并附带半开字节区间 `[byte_start, byte_end)`。
+只有 LSP（`serve lsp`）在边界层转换为从 0 开始的 UTF-16 `line`/`character`。`refactor rename` 默认写回受影响文件，传入 `--dry-run` 仅输出补丁而不写盘。
 `--overlay` 从另一个文件读入替代内容，`--overlay-json` 文件与 MCP/RPC 的 `overlays` 字段均接受路径到源码字符串的 JSON 对象或 `[{"path":"a.fl","text":"…"}]` 数组。兼容 `content` 作为 `text` 的别名，两者不可同时提供。
 `explain --list` 列出诊断目录，`--stage` 可过滤阶段。查询 `E4xxx` 等分组可读概述。
-诊断报告使用 schema v1。`span` 中的行列从 1 开始，列按 Unicode 标量计算，
+诊断报告与全部结构化 JSON 输出统一携带 `schema_version: 1` 信封，不再二次转义内嵌 JSON。`span` 中的行列从 1 开始，列按 Unicode 标量计算，
 `byte_start` 和 `byte_end` 则是相对于源文件起点的半开字节区间。
 文件以换行符结束时，结构化位置把 EOF 记作下一行第 1 列。终端源码片段遵循 Stage 0 的 Ariadne 0.5.1 渲染规则。
 LSP 的 `range` 和跨文件 `relatedInformation` 使用从 0 开始的 UTF-16 位置。
 
-终端的 `text` 和 `concise` 默认采用 `--diagnostic-order target`，先显示目标包的错误，
+终端的 `text` 和 `concise` 默认采用 `-Z diag-order=target`，先显示目标包的错误，
 再显示其他错误，最后显示警告和提示。同组内保持规范源码顺序。多根工作区不猜测首选包。
-JSON 和 JSONL 默认采用 `--diagnostic-order source`，保留规范顺序和原有截断前缀。
+JSON 和 JSONL 默认采用 `-Z diag-order=source`，保留规范顺序和原有截断前缀。
 两种顺序可在四种格式中显式选择。`--errors-first` 在源码顺序下把错误提前，保留各组内部顺序。
 
-已知正在编辑的文件时，加 `--diagnostic-focus PATH` 优先显示该文件的错误。
-可再加 `--diagnostic-line N` 优先显示主位置覆盖该行的错误，行号从 1 开始。
+已知正在编辑的文件时，加 `-Z diag-focus=PATH` 或 `-Z diag-focus=PATH:LINE` 优先显示该文件（及覆盖该行）的错误，行号从 1 开始。
 如果删去分支后错误标在上方的 `match`，指定行没有错误时会优先显示距离该行最近的错误。
 距离相同的错误保持源码顺序。文件按当前工作目录解析，未匹配的文件回退至目标包。
-聚焦启用目标优先顺序，不能与显式 `--diagnostic-order source` 同用。
+聚焦启用目标优先顺序，不能与显式 `-Z diag-order=source` 同用。
 例如只看此次调用位置的首条错误时可运行以下命令。
 
 ```sh
-luna check app --diagnostic-focus app/src/main.fl --diagnostic-line 15 --max-diagnostics 1
+luna check app -Z diag-focus=app/src/main.fl:15 --max-diagnostics 1
 ```
 
 前端只合并级别、错误码、主位置、消息、标签、注记、帮助与修复建议全部一致的报告。
@@ -188,18 +190,18 @@ HO-DOSL 诊断会标出回调中与契约不符的实参、引入越界效应的
 
 ```sh
 src=compiler-neo/driver/fixtures/wave6_query
-"$tool" outline "$src" --format json
+"$tool" query outline "$src" --format json
 "$tool" query def "$src/src/lib.fl:6:6" --format concise
-"$tool" query refs load "$src" --format jsonl
+"$tool" query refs -C "$src" load --format jsonl
 "$tool" query type "$src/src/lib.fl:6:6"
-"$tool" refactor rename load fetch "$src"
-"$tool" expand "$dir/virtual.fl" --overlay "$dir/virtual.fl=$src/overlay.fl" --format json
+"$tool" refactor rename -C "$src" --dry-run load fetch
+"$tool" query expand "$dir/virtual.fl" --overlay "$dir/virtual.fl=$src/overlay.fl" --format json
 "$tool" explain E1001
-"$tool" symbolize --object "$tool" --lookup main --format json
+"$tool" dev symbolize "$tool" --lookup main --format json
 ```
 
-每个常驻进程持有一个 `DriverEngine`。`luna lsp` 使用带 `Content-Length` 的 stdio 帧，
-支持本地文件 URI 和 UTF-16 增量编辑。`luna mcp` 和 `luna serve rpc` 按行收发 JSON-RPC。
+每个常驻进程持有一个 `DriverEngine`。`luna serve lsp` 使用带 `Content-Length` 的 stdio 帧，
+支持本地文件 URI 和 UTF-16 增量编辑。`luna serve mcp` 和 `luna serve rpc` 按行收发 JSON-RPC。
 单条消息体上限为 16 MiB。MCP 的请求覆盖只对本次调用生效，格式化返回内容，LSP 重命名返回工作区编辑。
 引擎最多保留四份已检查或已索引的工程快照。输入未变时可以复用 FCU、诊断、符号索引及映射的镜像。
 LSP 导航可在其他声明报错后继续使用已恢复的绑定，检查、重命名和构建仍然要求完整结果。
@@ -236,7 +238,7 @@ LSP 导航可在其他声明报错后继续使用已恢复的绑定，检查、�
 `relativePatternSupport`，服务端还会为 `include_str`、`include_bytes` 读取的外部文件动态注册监听。
 首次读取时缺失的文件也可以触发创建后的重新检查。关闭最后一个引用该文件的工程时撤销监听。
 
-默认显示全部诊断。显式传入 `luna lsp --ignore-resolve-errors` 或启用
+默认显示全部诊断。显式传入 `luna serve lsp -Z lsp-ignore-resolve-errors` 或启用
 `flurry.diagnostics.ignoreNameResolutionErrors` 可以隐藏 E4000 至 E4999。
 该选项只影响 LSP 推送和拉取的诊断。通过 `workspace/didChangeConfiguration`
 关闭选项后，未经编辑的文档也会重新显示这些错误。编译器的检查结果不变。
@@ -263,19 +265,19 @@ cache=$(mktemp -d)
 ```sh
 fixture=compiler-neo/driver/fixtures/wave4/pipeline.fl
 cache=$(mktemp -d)
-/tmp/luna-neo check "$fixture" --cache-dir "$cache" --threads 4
-/tmp/luna-neo inspect summary choose "$fixture" --cache-dir "$cache"
-/tmp/luna-neo dump iir "$fixture" --entry entry --opt-level 2
-/tmp/luna-neo dump iir "$fixture" --entry relay --opt-level 2
-/tmp/luna-neo dump iir compiler-neo/driver/fixtures/wave4/handler.fl --opt-level 2
+/tmp/luna-neo check "$fixture" --cache-dir "$cache" -j 4
+/tmp/luna-neo query verify -C "$fixture" choose --cache-dir "$cache"
+/tmp/luna-neo dev dump iir "$fixture" --entry entry -O2
+/tmp/luna-neo dev dump iir "$fixture" --entry relay -O2
+/tmp/luna-neo dev dump iir compiler-neo/driver/fixtures/wave4/handler.fl -O2
 ```
 
 - `check` 按函数发布 96 字节摘要和附属切片。同模块私有函数按调用图的强连通分量求解，
   整组验证成功后发布。检查模式随后释放不透明函数体。公开调用只读取声明签名与公开契约。
-- `inspect summary` 在主包源码中按名查找函数。命中缓存时直接读取映射的声明、摘要和清理计划。
+- `query verify` 在主包源码中按名查找函数。命中缓存时直接读取映射的声明、摘要和清理计划。
   `choose` 在泛型阶段保留条件清理，`entry` 调用的 `u32` 实例可以消去这些清理。
-- `dump iir` 显示优化前后两份 IIR 和 CGU 缓存键。`--entry` 限定可达实例，省略时从默认根集合出发。
-  `relay` 展示实际交付的运行时环境槽。对 `handler.fl` 使用 `--opt-level 0` 保留处理器，
+- `dev dump iir` 显示优化前后两份 IIR 和 CGU 缓存键。`--entry` 限定可达实例，省略时从默认根集合出发。
+  `relay` 展示实际交付的运行时环境槽。对 `handler.fl` 使用 `-O0` 保留处理器，
   级别 1 至 3 会将单次转发的结果直接连到原实参。原生后端消费同一份经过校验的 IIR。
 - 上述示例以独立源码模式运行。完整自举需要显式传入 `--sysroot library`。
   实现索引已保留高阶关联项的绑定器和 lambda。`builtin.mem.array` 的 `assoc Tmp` 现已通过该阶段。
@@ -295,8 +297,8 @@ examples=compiler-neo/driver/fixtures/wave5
 /tmp/luna-neo run "$examples/allocator_buffer.fl" -O0
 /tmp/luna-neo test "$examples/tests.fl" --filter succeeds
 /tmp/luna-neo build "$examples/capture.fl" --emit object -o /tmp/capture.o
-/tmp/luna-neo dump llvm "$examples/main.fl" --release
-/tmp/luna-neo dump asm "$examples/main.fl" -O0
+/tmp/luna-neo dev dump llvm "$examples/main.fl" --release
+/tmp/luna-neo dev dump asm "$examples/main.fl" -O0
 ```
 
 - `test` 按名称子串过滤，每个用例运行在独立进程中。去掉上例中的过滤器可观察一个退出码为 7 的失败用例和后续成功用例。
@@ -315,8 +317,8 @@ examples=compiler-neo/driver/fixtures/wave5
   项目缓存目录。驱动优先使用项目中的完整依赖镜像，再查只读目录中的完整依赖或
   sysroot 镜像。源文件摘要、ABI 或镜像校验不匹配时重建项目缓存。`--no-cache`
   同时禁用镜像挂载和可执行文件复用。
-- `--release` 默认对应 `-O3`（可与显式 `--opt-level` 组合覆盖）。LLVM 23 使用 `-O2` 配合 `optsize` 或 `minsize` 表达 `-Os` 和 `-Oz`。
-  `--lto=thin` 需要与 LLVM 动态库版本匹配的 `opt`、`llvm-bcanalyzer` 以及可配合 lld 的 clang。
+- `--mode` 与 `-O` / `--lto` 联动：`debug`（默认，`-O0`）、`release-safe`（`--release`，`-O2`）、`release-fast`（`-O3` + `--lto thin`）、`release-small`（`-O2` + 体积优化）。显式传入 `-O` 或 `--lto` 仅覆写对应的代码生成参数，不反推改写 `build.mode`；`--mode` 与 `--release` 同时出现报参数冲突（退出码 2）。LLVM 23 使用 `-O2` 配合 `optsize` 或 `minsize` 表达 `-Os` 和 `-Oz`。
+  `--lto thin` 需要与 LLVM 动态库版本匹配的 `opt`、`llvm-bcanalyzer` 以及可配合 lld 的 clang。
   `-L`、`-l` 和 `--link-arg` 按原顺序传给链接驱动。
 - `packed.fl`、`packed_constant.fl` 和 `array.fl` 使用隔离的 `--sysroot "$examples/sysroot"`。
   同一目录的 `option_case.fl`、`option_generic.fl` 和 `option_specialized.fl` 也使用该 sysroot，

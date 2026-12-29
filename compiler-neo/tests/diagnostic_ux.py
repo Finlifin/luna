@@ -16,7 +16,7 @@ def exercise(binary, directory):
 
     def check(source, fmt="json", *options, success=False, jobs=2):
         path.write_bytes(source.encode())
-        command = [binary, "check", path, "--format", fmt, "--no-ansi", "--cache-dir", cache,
+        command = [binary, "check", path, "--format", fmt, "--color", "never", "--cache-dir", cache,
                    "-j", str(jobs), *options]
         proc = subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL,
                               capture_output=True, timeout=120)
@@ -84,16 +84,16 @@ def exercise(binary, directory):
         visible = check(mixed, fmt, *options)
         assert "W2302" not in visible and visible.count("E2202") == 1 and "2 more" in visible
     assert check(mixed)["diagnostics"] == original["diagnostics"]
-    focused = ("--diagnostic-focus", str(path), "--diagnostic-line", "3")
+    focused = ("-Z", f"diag-focus={path}:3")
     assert check(mixed, "json", *focused, "--max-diagnostics", "1")["diagnostics"] == original["diagnostics"][2:]
     assert check(mixed, "json", *focused)["diagnostics"] == original["diagnostics"][::-1]
-    assert check(mixed, "json", "--diagnostic-focus", str(path), "--diagnostic-line", "1",
+    assert check(mixed, "json", "-Z", f"diag-focus={path}:1",
                  "--max-diagnostics", "1")["diagnostics"] == original["diagnostics"][1:2]
     # Deleting a branch leaves the primary span on the match above the edit.
     deletion = ("fn bad() -> bool { 42u32 }\n\n\n"
                 "fn pick(flag: bool) -> u32 {\n"
                 "    flag match {\n        true => 1u32,\n\n    }\n}\n")
-    nearby = check(deletion, "json", "--diagnostic-focus", str(path), "--diagnostic-line", "7",
+    nearby = check(deletion, "json", "-Z", f"diag-focus={path}:7",
                    "--max-diagnostics", "1")
     assert nearby["error_count"] == 2 and nearby["truncated_count"] == 1
     assert nearby["diagnostics"][0]["code"] == "E2301"
@@ -134,7 +134,7 @@ def packages(binary, root):
     sibling.write_text("pub fn another() -> bool { 3u32 }\n")
 
     def run(fmt, *args, rc=1):
-        proc = subprocess.run([binary, "check", app, "--format", fmt, "--no-ansi",
+        proc = subprocess.run([binary, "check", app, "--format", fmt, "--color", "never",
                                "--cache-dir", root / "cache", *args], cwd=ROOT, capture_output=True,
                               stdin=subprocess.DEVNULL, timeout=120)
         assert proc.returncode == rc, (proc.returncode, proc.stderr[:500])
@@ -147,12 +147,12 @@ def packages(binary, root):
     canonical = run("json")
     records = canonical["diagnostics"]
     assert [Path(d["primary_span"]["file"]) for d in records] == [upstream, local, sibling]
-    assert run("json", "--diagnostic-order", "target")["diagnostics"] == records[1:] + records[:1]
+    assert run("json", "-Z", "diag-order=target")["diagnostics"] == records[1:] + records[:1]
     one = ("--max-diagnostics", "1")
-    focus = ("--diagnostic-focus", str(sibling))
+    focus = ("-Z", f"diag-focus={sibling}")
     for fmt in ("text", "concise"):
         assert str(local) in run(fmt, *one)
-        assert str(upstream) in run(fmt, "--diagnostic-order", "source", *one)
+        assert str(upstream) in run(fmt, "-Z", "diag-order=source", *one)
         output = run(fmt, *focus, *one)
         assert str(sibling) in output and str(upstream) not in output and "2 more" in output
     for jobs in ("1", "4"):
@@ -163,11 +163,11 @@ def packages(binary, root):
         assert first["primary_span"] == records[2]["primary_span"] and summary["truncated_count"] == 2
     assert run("json", *focus)["diagnostics"] == [records[2], records[1], records[0]]
     assert run("json")["diagnostics"] == records
-    run("json", "--diagnostic-order", "unknown", rc=2)
-    run("json", "--diagnostic-order", "source", *focus, rc=2)
-    run("json", "--diagnostic-line", "1", rc=2)
+    run("json", "-Z", "diag-order=unknown", rc=2)
+    run("json", "-Z", "diag-order=source", *focus, rc=2)
+    run("json", "-Z", "diag-focus=:1", rc=2)
     for bad in ("0", "-1", "a", "18446744073709551616"):
-        run("json", *focus, "--diagnostic-line", bad, rc=2)
+        run("json", "-Z", f"diag-focus={sibling}:{bad}", rc=2)
 
     # With the prerequisite broken, both target files still have actionable errors.
     upstream.write_text("const A: u32 = B;\nconst B: u32 = A;\n")

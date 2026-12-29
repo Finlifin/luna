@@ -412,6 +412,67 @@ def resolve_backend_for_opt(backend: str, opt_level: int | None, is_stage0: bool
     return None
 
 
+def opt_level_flags(opt_level: int | None, is_stage0: bool) -> list[str]:
+    if opt_level is None:
+        return []
+    if is_stage0:
+        return ["--opt-level", str(opt_level)]
+    return [f"-O{opt_level}"]
+
+
+def backend_flags(bk: str | None, is_stage0: bool) -> list[str]:
+    if not bk or is_stage0:
+        return []
+    return ["-Z", f"backend={bk}"]
+
+
+def translate_stage1_extra_args(extra_args: list[str], is_stage0: bool) -> list[str]:
+    if is_stage0:
+        return list(extra_args)
+    out: list[str] = []
+    i = 0
+    while i < len(extra_args):
+        arg = extra_args[i]
+        nxt = extra_args[i + 1] if i + 1 < len(extra_args) else None
+        if arg == "--target-cpu" and nxt is not None:
+            out.extend(["--cpu", nxt])
+            i += 2
+        elif arg.startswith("--target-cpu="):
+            out.extend(["--cpu", arg.split("=", 1)[1]])
+            i += 1
+        elif arg == "--build-target" and nxt is not None:
+            out.extend(["--target", nxt])
+            i += 2
+        elif arg.startswith("--build-target="):
+            out.extend(["--target", arg.split("=", 1)[1]])
+            i += 1
+        elif arg == "--opt-level" and nxt is not None:
+            out.append(f"-O{nxt}")
+            i += 2
+        elif arg.startswith("--opt-level="):
+            out.append(f"-O{arg.split('=', 1)[1]}")
+            i += 1
+        elif arg == "--backend" and nxt is not None:
+            out.extend(["-Z", f"backend={nxt}"])
+            i += 2
+        elif arg.startswith("--backend="):
+            out.extend(["-Z", f"backend={arg.split('=', 1)[1]}"])
+            i += 1
+        elif arg == "--no-ansi":
+            out.extend(["--color", "never"])
+            i += 1
+        elif arg == "--no-sysroot":
+            out.extend(["-Z", "no-sysroot"])
+            i += 1
+        elif arg == "--debug-info":
+            out.extend(["--debug", "full"])
+            i += 1
+        else:
+            out.append(arg)
+            i += 1
+    return out
+
+
 def common_flags(
     case: dict[str, Any],
     sysroot: Path,
@@ -457,7 +518,7 @@ def execute_single(
 ) -> RunResult:
     mode = case["mode"]
     expect = case.get("expect", {})
-    extra_args = list(case.get("extra_args", []))
+    extra_args = translate_stage1_extra_args(list(case.get("extra_args", [])), is_stage0)
 
     with tempfile.TemporaryDirectory(prefix="luna_s0suite_") as td:
         tmpdir = Path(td)
@@ -514,11 +575,9 @@ def execute_single(
         if effective_mode in ("test_ok", "test_fail"):
             cmd = [str(luna_bin), "test", str(target)]
             cmd.extend(common_flags(case, sysroot, cache_dir))
-            if opt_level is not None:
-                cmd.extend(["--opt-level", str(opt_level)])
+            cmd.extend(opt_level_flags(opt_level, is_stage0))
             bk = resolve_backend_for_opt(backend, opt_level, is_stage0)
-            if bk:
-                cmd.extend(["--backend", bk])
+            cmd.extend(backend_flags(bk, is_stage0))
             cmd.extend(extra_args)
             res = run_cmd(cmd)
             if res.killed_reason:
@@ -602,15 +661,17 @@ def execute_single(
                 if "--emit" not in extra_args:
                     cmd.extend(["--emit", emit_kind])
             cmd.extend(common_flags(case, sysroot, cache_dir))
-            if opt_level is not None:
-                cmd.extend(["--opt-level", str(opt_level)])
-            if not is_stage0 and "--backend" not in extra_args:
+            cmd.extend(opt_level_flags(opt_level, is_stage0))
+            has_backend_override = any(
+                a == "--backend" or a.startswith("--backend=") or a.startswith("backend=")
+                for a in extra_args
+            )
+            if not is_stage0 and not has_backend_override:
                 if emit_kind == "llvm":
-                    cmd.extend(["--backend", "llvm"])
+                    cmd.extend(backend_flags("llvm", is_stage0))
                 else:
                     bk = resolve_backend_for_opt(backend, opt_level, is_stage0)
-                    if bk:
-                        cmd.extend(["--backend", bk])
+                    cmd.extend(backend_flags(bk, is_stage0))
             cmd.extend(extra_args)
             res = run_cmd(cmd)
             if res.killed_reason:
@@ -647,11 +708,9 @@ def execute_single(
             fl_obj = tmpdir / "fl_lib.o"
             cmd = [str(luna_bin), "build", str(target), "--emit", "object", "-o", str(fl_obj)]
             cmd.extend(common_flags(case, sysroot, cache_dir))
-            if opt_level is not None:
-                cmd.extend(["--opt-level", str(opt_level)])
+            cmd.extend(opt_level_flags(opt_level, is_stage0))
             bk = resolve_backend_for_opt(backend, opt_level, is_stage0)
-            if bk:
-                cmd.extend(["--backend", bk])
+            cmd.extend(backend_flags(bk, is_stage0))
             cmd.extend(extra_args)
             build_res = run_cmd(cmd)
             total_elapsed += build_res.elapsed_s
@@ -692,11 +751,9 @@ def execute_single(
 
             cmd = [str(luna_bin), "build", str(target), "-o", str(out_bin)]
             cmd.extend(common_flags(case, sysroot, cache_dir))
-            if opt_level is not None:
-                cmd.extend(["--opt-level", str(opt_level)])
+            cmd.extend(opt_level_flags(opt_level, is_stage0))
             bk = resolve_backend_for_opt(backend, opt_level, is_stage0)
-            if bk:
-                cmd.extend(["--backend", bk])
+            cmd.extend(backend_flags(bk, is_stage0))
             for obj in link_objs:
                 cmd.extend(["--link-arg", str(obj)])
             cmd.extend(extra_args)
@@ -858,7 +915,8 @@ def detect_stage0_cli(luna_bin: Path, stage0_bin: Path, force_stage0: bool) -> b
             timeout=5.0,
             check=False,
         )
-        return "--backend" not in (proc.stdout + "\n" + proc.stderr)
+        help_text = proc.stdout + "\n" + proc.stderr
+        return ("-Z <KEY" not in help_text) and ("--backend" not in help_text)
     except (OSError, subprocess.SubprocessError):
         return False
 

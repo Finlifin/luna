@@ -23,7 +23,7 @@ def session(binary, packets, *, versioned=True, cache_dir=None):
         dict(method="shutdown", id="stop"), dict(method="exit"),
     ]
     flags = ["--no-cache"] if cache_dir is None else ["--cache-dir", cache_dir]
-    process = subprocess.run([binary, "lsp", *flags], input=b"".join(map(frame, messages)),
+    process = subprocess.run([binary, "serve", "lsp", *flags], input=b"".join(map(frame, messages)),
                              capture_output=True, timeout=120)
     assert process.returncode == 0 and not process.stderr, process.stderr.decode()
     pending = process.stdout

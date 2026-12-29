@@ -736,6 +736,7 @@ where
                                         not is_target_scratch_preg(sp, target)
                                             and not is_target_scratch_preg(dp, target)
                                             and dp.bank_bits().as(usize) == op0.reg_class.bank_index()
+                                            and func.canonical_vreg(dv) == func.canonical_vreg(sv)
                                     {
                                         let sf = sp.flat_index();
                                         if

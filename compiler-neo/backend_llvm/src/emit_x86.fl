@@ -1,0 +1,609 @@
+{-
+    Target-specific x86-64 BMI1/BMI2, PCLMULQDQ, SSE2, SSSE3, AVX2 and
+    AVX-512BW intrinsics. Lower to native LLVM vector IR and x86 target
+    intrinsics so LLVM can optimize, fold and schedule them directly.
+-}
+use backend.LlvmBackendErr;
+use emit_intrinsics.IntrinsicCall;
+use ir_helpers.{Operand, kind_of}
+use luna_iir.IntrinsicOperation;
+use std.prelude.*;
+use types.{LlvmTypeKind, VectorShape}
+
+fn is_x86_arch_op(op: IntrinsicOperation) -> bool {
+    op match {
+        .x86_bmi1_tzcnt64
+        or .x86_bmi1_blsr64
+        or .x86_bmi1_blsi64
+        or .x86_bmi2_pext64
+        or .x86_bmi2_pdep64
+        or .x86_pclmul_clmul_prefix_xor
+        or .x86_pclmul_pclmulqdq
+        or .x86_sse2_loadu_128
+        or .x86_sse2_loada_128
+        or .x86_sse2_storeu_128
+        or .x86_sse2_storea_128
+        or .x86_sse2_splat_epi8
+        or .x86_sse2_splat_epi32
+        or .x86_sse2_splat_epi64
+        or .x86_sse2_pcmpeqb
+        or .x86_sse2_pcmpgtb
+        or .x86_sse2_pcmpltu8
+        or .x86_sse2_pand
+        or .x86_sse2_por
+        or .x86_sse2_pxor
+        or .x86_sse2_pandn
+        or .x86_sse2_paddb
+        or .x86_sse2_psubb
+        or .x86_sse2_pminub
+        or .x86_sse2_pmaxub
+        or .x86_sse2_pmovmskb
+        or .x86_sse2_psrl_nibble
+        or .x86_sse2_paddd
+        or .x86_sse2_psubd
+        or .x86_sse2_addpd
+        or .x86_sse2_subpd
+        or .x86_sse2_mulpd
+        or .x86_sse2_divpd
+        or .x86_ssse3_pshufb
+        or .x86_avx2_loadu_256
+        or .x86_avx2_loada_256
+        or .x86_avx2_storeu_256
+        or .x86_avx2_storea_256
+        or .x86_avx2_splat_epi8
+        or .x86_avx2_splat_epi32
+        or .x86_avx2_splat_epi64
+        or .x86_avx2_vpcmpeqb
+        or .x86_avx2_vpcmpgtb
+        or .x86_avx2_vpcmpltu8
+        or .x86_avx2_vpand
+        or .x86_avx2_vpor
+        or .x86_avx2_vpxor
+        or .x86_avx2_vpandn
+        or .x86_avx2_vpaddb
+        or .x86_avx2_vpsubb
+        or .x86_avx2_vpminub
+        or .x86_avx2_vpmaxub
+        or .x86_avx2_vpshufb
+        or .x86_avx2_vpmovmskb
+        or .x86_avx2_vpsrl_nibble
+        or .x86_avx2_vpaddd
+        or .x86_avx2_vpsubd
+        or .x86_avx2_vaddpd
+        or .x86_avx2_vsubpd
+        or .x86_avx2_vmulpd
+        or .x86_avx2_vdivpd
+        or .x86_avx512_loadu_512
+        or .x86_avx512_loada_512
+        or .x86_avx512_storeu_512
+        or .x86_avx512_storea_512
+        or .x86_avx512_splat_epi8
+        or .x86_avx512_splat_epi32
+        or .x86_avx512_splat_epi64
+        or .x86_avx512_vpcmpeqb_mask
+        or .x86_avx512_vpcmpltu8_mask
+        or .x86_avx512_vpcmpgtu8_mask
+        or .x86_avx512_vpcmpgtb_mask
+        or .x86_avx512_vpandq
+        or .x86_avx512_vporq
+        or .x86_avx512_vpxorq
+        or .x86_avx512_vpaddb
+        or .x86_avx512_vpsubb
+        or .x86_avx512_vpminub
+        or .x86_avx512_vpmaxub
+        or .x86_avx512_vpshufb
+        or .x86_avx512_vmovb2m
+        or .x86_avx512_vpsrl_nibble
+        or .x86_avx512_vpaddd
+        or .x86_avx512_vpsubd
+        or .x86_avx512_vaddpd
+        or .x86_avx512_vsubpd
+        or .x86_avx512_vmulpd
+        or .x86_avx512_vdivpd => true,
+        _ => false,
+    }
+}
+
+fn has_x86_feature(w: *emit_fn.Writer, feat: str) -> bool {
+    let m = w.frame.module.*;
+    let cfg = m.cfg.*;
+    let feats = cfg.target_features.*;
+    let off = std.fmt.format("-{}", feat);
+    return false while feats.contains(off.as_str());
+    let on = std.fmt.format("+{}", feat);
+    return true while feats.contains(on.as_str());
+    let cpu = cfg.target_cpu.*;
+    if cpu == "native" {
+        let host = m.ctx.*.host_cpu_features();
+        let text = host.as_str()! {
+            _ => return false,
+        }
+        return text.contains(on.as_str());
+    }
+    if cpu == "x86-64-v4" {
+        return feat == "ssse3" or feat == "avx2" or feat == "bmi2" or feat == "avx512bw";
+    }
+    if cpu == "x86-64-v3" {
+        return feat == "ssse3" or feat == "avx2" or feat == "bmi2";
+    }
+    if cpu == "x86-64-v2" {
+        return feat == "ssse3";
+    }
+    false
+}
+
+fn portable_pshufb(
+    ir: *ir_helpers.IrEmit,
+    table: Operand,
+    idx: Operand,
+    lanes: u32,
+) -> Operand {
+    let shape = VectorShape { width: 8u32, lanes: lanes }
+    let byte_k = LlvmTypeKind.integer(8u32);
+    let zero_b = ir.number(byte_k, 0u64);
+    let mask_lo = ir.number(byte_k, 15u64);
+    let msb = ir.number(byte_k, 128u64);
+    var out = ir.number(.vector(shape), 0u64);
+    for i in 0u32..lanes {
+        let at = emit_simd.lane_index(ir, i);
+        let control = emit_simd.extract(ir, idx, at, shape);
+        let is_zero = ir.cmp(.ne, ir.math(.bit_and, control, msb), zero_b);
+        let base = (i / 16u32) * 16u32;
+        let lane_off = ir.math(.bit_and, control, mask_lo);
+        let sel = if base == 0u32 { lane_off } else { ir.math(.add, lane_off, ir.number(byte_k, base.as(u64))) }
+        let picked = emit_simd.extract(ir, table, sel, shape);
+        out = emit_simd.insert(ir, out, at, ir.choose(is_zero, zero_b, picked));
+    }
+    out
+}
+
+fn portable_clmul_prefix_xor(ir: *ir_helpers.IrEmit, mask: Operand) -> Operand {
+    let k = kind_of(mask);
+    var x = mask;
+    x = ir.math(.bit_xor, x, ir.math(.shl, x, ir.number(k, 1u64)));
+    x = ir.math(.bit_xor, x, ir.math(.shl, x, ir.number(k, 2u64)));
+    x = ir.math(.bit_xor, x, ir.math(.shl, x, ir.number(k, 4u64)));
+    x = ir.math(.bit_xor, x, ir.math(.shl, x, ir.number(k, 8u64)));
+    x = ir.math(.bit_xor, x, ir.math(.shl, x, ir.number(k, 16u64)));
+    ir.math(.bit_xor, x, ir.math(.shl, x, ir.number(k, 32u64)))
+}
+
+fn portable_pext_pdep(w: *emit_fn.Writer, a: Operand, mask: Operand, is_pext: bool) -> Operand {
+    let ir = w.ir;
+    let k = LlvmTypeKind.integer(64u32);
+    let res = ir.alloc_slot_exact(k, 8u32);
+    let m_slot = ir.alloc_slot_exact(k, 8u32);
+    let k_slot = ir.alloc_slot_exact(k, 8u32);
+    let a_slot = ir.alloc_slot_exact(k, 8u32);
+    ir.store_slot(res, ir.number(k, 0u64));
+    ir.store_slot(m_slot, mask);
+    ir.store_slot(k_slot, ir.number(k, 1u64));
+    ir.store_slot(a_slot, a);
+    let loop_bb = w.fresh();
+    let body_bb = w.fresh();
+    let done_bb = w.fresh();
+    w.jump(loop_bb);
+    w.mark(loop_bb);
+    let cur_m = ir.load_slot(m_slot);
+    w.branch(ir.cmp(.ne, cur_m, ir.number(k, 0u64)), body_bb, done_bb);
+    w.mark(body_bb);
+    let lsb = ir.math(.bit_and, cur_m, ir.math(.sub, ir.number(k, 0u64), cur_m));
+    let cur_res = ir.load_slot(res);
+    let cur_k = ir.load_slot(k_slot);
+    let cur_a = ir.load_slot(a_slot);
+    let next_res = if is_pext {
+        let hit = ir.cmp(.ne, ir.math(.bit_and, cur_a, lsb), ir.number(k, 0u64));
+        ir.choose(hit, ir.math(.bit_or, cur_res, cur_k), cur_res)
+    } else {
+        let hit = ir.cmp(.ne, ir.math(.bit_and, cur_a, ir.number(k, 1u64)), ir.number(k, 0u64));
+        ir.store_slot(a_slot, ir.math(.lshr, cur_a, ir.number(k, 1u64)));
+        ir.choose(hit, ir.math(.bit_or, cur_res, lsb), cur_res)
+    }
+    ir.store_slot(res, next_res);
+    if is_pext {
+        ir.store_slot(k_slot, ir.math(.shl, cur_k, ir.number(k, 1u64)));
+    }
+    ir.store_slot(m_slot, ir.math(.bit_and, cur_m, ir.math(.sub, cur_m, ir.number(k, 1u64))));
+    w.jump(loop_bb);
+    w.mark(done_bb);
+    ir.load_slot(res)
+}
+
+fn portable_pclmulqdq(w: *emit_fn.Writer, a: Operand, b: Operand, imm: Operand) -> !LlvmBackendErr Operand {
+    let ir = w.ir;
+    let i64_k = LlvmTypeKind.integer(64u32);
+    let i128_k = LlvmTypeKind.integer(128u32);
+    let shape = VectorShape { width: 64u32, lanes: 2u32 }
+    let l0 = emit_simd.lane_index(ir, 0u32);
+    let l1 = emit_simd.lane_index(ir, 1u32);
+    let a0 = emit_simd.extract(ir, a, l0, shape);
+    let a1 = emit_simd.extract(ir, a, l1, shape);
+    let b0 = emit_simd.extract(ir, b, l0, shape);
+    let b1 = emit_simd.extract(ir, b, l1, shape);
+    let imm8 = ir.cast(imm, .integer(8u32), false, false)!;
+    let pick_a = ir.cmp(.ne, ir.math(.bit_and, imm8, ir.number(.integer(8u32), 1u64)), ir.number(.integer(8u32), 0u64));
+    let pick_b = ir.cmp(.ne, ir.math(.bit_and, imm8, ir.number(.integer(8u32), 16u64)), ir.number(.integer(8u32), 0u64));
+    let xa = ir.cast(ir.choose(pick_a, a1, a0), i128_k, false, false)!;
+    let xb = ir.choose(pick_b, b1, b0);
+    let acc = ir.alloc_slot_exact(i128_k, 16u32);
+    let idx = ir.alloc_slot_exact(i64_k, 8u32);
+    ir.store_slot(acc, ir.number(i128_k, 0u64));
+    ir.store_slot(idx, ir.number(i64_k, 0u64));
+    let loop_bb = w.fresh();
+    let body_bb = w.fresh();
+    let done_bb = w.fresh();
+    w.jump(loop_bb);
+    w.mark(loop_bb);
+    let i = ir.load_slot(idx);
+    w.branch(ir.cmp(.ult, i, ir.number(i64_k, 64u64)), body_bb, done_bb);
+    w.mark(body_bb);
+    let bit = ir.math(.bit_and, ir.math(.lshr, xb, i), ir.number(i64_k, 1u64));
+    let has_bit = ir.cmp(.ne, bit, ir.number(i64_k, 0u64));
+    let sh = ir.cast(i, i128_k, false, false)!;
+    let cur = ir.load_slot(acc);
+    let shifted = ir.math(.shl, xa, sh);
+    ir.store_slot(acc, ir.choose(has_bit, ir.math(.bit_xor, cur, shifted), cur));
+    ir.store_slot(idx, ir.math(.add, i, ir.number(i64_k, 1u64)));
+    w.jump(loop_bb);
+    w.mark(done_bb);
+    ir.reinterpret(ir.load_slot(acc), .vector(shape))
+}
+
+impl:x86_intrinsics IntrinsicCall {
+    fn x86_operation(*self) -> !LlvmBackendErr Operand {
+        let w = self.writer.*;
+        return error LlvmBackendErr.UnsupportedIirOp while w.frame.module.*.cfg.*.target.arch.* != .x86_64;
+        let op = self.op.*;
+        let args = self.arguments.*;
+        let output = self.ty.*;
+        let ir = w.ir;
+        let i64_k = LlvmTypeKind.integer(64u32);
+
+        -- BMI1 / BMI2 scalar bit manipulation
+        if op == .x86_bmi1_tzcnt64 {
+            let x = ir.cast(args[0usize].*, i64_k, false, false)!;
+            let f = w.frame.module.*.ir.*.intrinsic(.cttz, ir.ty(i64_k))! {
+                _ => return error LlvmBackendErr.UnsupportedIirOp,
+            }
+            let inputs = [ir.resolve_value(x), ir.f.*.boolean(false)];
+            let res = ir.builder.call(f, inputs.as_slice())! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            return ir.cast(ir.keep(i64_k, res), output, false, false);
+        }
+        if op == .x86_bmi1_blsr64 {
+            let x = ir.cast(args[0usize].*, i64_k, false, false)!;
+            let dec = ir.math(.sub, x, ir.number(i64_k, 1u64));
+            return ir.cast(ir.math(.bit_and, x, dec), output, false, false);
+        }
+        if op == .x86_bmi1_blsi64 {
+            let x = ir.cast(args[0usize].*, i64_k, false, false)!;
+            let neg = ir.math(.sub, ir.number(i64_k, 0u64), x);
+            return ir.cast(ir.math(.bit_and, x, neg), output, false, false);
+        }
+        if op == .x86_bmi2_pext64 or op == .x86_bmi2_pdep64 {
+            let a = ir.cast(args[0usize].*, i64_k, false, false)!;
+            let b = ir.cast(args[1usize].*, i64_k, false, false)!;
+            if has_x86_feature(w, "bmi2") {
+                let name = if op == .x86_bmi2_pext64 { "llvm.pext.i64" } else { "llvm.pdep.i64" }
+                let sig = [i64_k, i64_k];
+                let f = w.frame.module.*.declare(name, i64_k, sig.as_slice(), .c)!;
+                let inputs = [ir.resolve_value(a), ir.resolve_value(b)];
+                let res = ir.builder.call(f, inputs.as_slice())! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+                return ir.cast(ir.keep(i64_k, res), output, false, false);
+            }
+            return ir.cast(portable_pext_pdep(w, a, b, op == .x86_bmi2_pext64), output, false, false);
+        }
+
+        -- PCLMULQDQ
+        if op == .x86_pclmul_pclmulqdq or op == .x86_pclmul_clmul_prefix_xor {
+            let v2i64 = LlvmTypeKind.vector(VectorShape { width: 64u32, lanes: 2u32 });
+            let i8_k = LlvmTypeKind.integer(8u32);
+            if has_x86_feature(w, "pclmul") {
+                let sig = [v2i64, v2i64, i8_k];
+                let f = w.frame.module.*.declare("llvm.x86.pclmulqdq", v2i64, sig.as_slice(), .c)!;
+                if op == .x86_pclmul_pclmulqdq {
+                    let a = ir.reinterpret(args[0usize].*, v2i64)!;
+                    let b = ir.reinterpret(args[1usize].*, v2i64)!;
+                    let imm = ir.cast(args[2usize].*, i8_k, false, false)!;
+                    let inputs = [ir.resolve_value(a), ir.resolve_value(b), ir.resolve_value(imm)];
+                    let res = ir.builder.call(f, inputs.as_slice())! {
+                        _ => return error LlvmBackendErr.VerificationFailed,
+                    }
+                    return ir.reinterpret(ir.keep(v2i64, res), output);
+                }
+                let mask = ir.cast(args[0usize].*, i64_k, false, false)!;
+                let zero_vec = ir.number(v2i64, 0u64);
+                let lane0 = emit_simd.lane_index(ir, 0u32);
+                let a = emit_simd.insert(ir, zero_vec, lane0, mask);
+                let b = emit_simd.insert(ir, zero_vec, lane0, ir.signed_number(i64_k, -1i64));
+                let imm = ir.number(i8_k, 0u64);
+                let inputs = [ir.resolve_value(a), ir.resolve_value(b), ir.resolve_value(imm)];
+                let res = ir.builder.call(f, inputs.as_slice())! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+                let lo =
+                    emit_simd
+                        .extract(ir, ir.keep(v2i64, res), lane0, VectorShape { width: 64u32, lanes: 2u32 });
+                return ir.cast(lo, output, false, false);
+            }
+            if op == .x86_pclmul_clmul_prefix_xor {
+                let mask = ir.cast(args[0usize].*, i64_k, false, false)!;
+                return ir.cast(portable_clmul_prefix_xor(ir, mask), output, false, false);
+            }
+            let a = ir.reinterpret(args[0usize].*, v2i64)!;
+            let b = ir.reinterpret(args[1usize].*, v2i64)!;
+            return ir.reinterpret(portable_pclmulqdq(w, a, b, args[2usize].*)!, output);
+        }
+
+        -- Vector loads and stores
+        if op matches .x86_sse2_loadu_128 or .x86_avx2_loadu_256 or .x86_avx512_loadu_512 {
+            let .vector(shape) = output else { return error LlvmBackendErr.VerificationFailed; }
+            return simd_memory.access(w, .simd_load_unaligned, shape, args);
+        }
+        if op matches .x86_sse2_loada_128 or .x86_avx2_loada_256 or .x86_avx512_loada_512 {
+            let .vector(shape) = output else { return error LlvmBackendErr.VerificationFailed; }
+            return simd_memory.access(w, .simd_load_aligned, shape, args);
+        }
+        if op matches .x86_sse2_storeu_128 or .x86_avx2_storeu_256 or .x86_avx512_storeu_512 {
+            let .vector(shape) = kind_of(args[1usize].*) else {
+                return error LlvmBackendErr.VerificationFailed;
+            }
+            return simd_memory.access(w, .simd_store_unaligned, shape, args);
+        }
+        if op matches .x86_sse2_storea_128 or .x86_avx2_storea_256 or .x86_avx512_storea_512 {
+            let .vector(shape) = kind_of(args[1usize].*) else {
+                return error LlvmBackendErr.VerificationFailed;
+            }
+            return simd_memory.access(w, .simd_store_aligned, shape, args);
+        }
+
+        -- Splats
+        if
+            op
+                matches .x86_sse2_splat_epi8
+                or .x86_sse2_splat_epi32
+                or .x86_sse2_splat_epi64
+                or .x86_avx2_splat_epi8
+                or .x86_avx2_splat_epi32
+                or .x86_avx2_splat_epi64
+                or .x86_avx512_splat_epi8
+                or .x86_avx512_splat_epi32
+                or .x86_avx512_splat_epi64
+        {
+            let .vector(shape) = output else { return error LlvmBackendErr.VerificationFailed; }
+            let scalar = ir.cast(args[0usize].*, shape.lane(), shape.signed, shape.signed)!;
+            return emit_simd.splat(ir, shape, scalar);
+        }
+
+        -- Byte comparisons producing full-lane 0xFF / 0x00 mask vectors (SSE2 / AVX2)
+        if
+            op
+                matches .x86_sse2_pcmpeqb
+                or .x86_avx2_vpcmpeqb
+                or .x86_sse2_pcmpgtb
+                or .x86_avx2_vpcmpgtb
+                or .x86_sse2_pcmpltu8
+                or .x86_avx2_vpcmpltu8
+        {
+            let .vector(shape) = output else { return error LlvmBackendErr.VerificationFailed; }
+            let pred: llvm_kit.IntPredicate = op match {
+                .x86_sse2_pcmpeqb or .x86_avx2_vpcmpeqb => .eq,
+                .x86_sse2_pcmpgtb or .x86_avx2_vpcmpgtb => .sgt,
+                _ => .ult,
+            }
+            let flags = simd_compare.integer_test(ir, shape, pred, args[0usize].*, args[1usize].*);
+            return ir.convert(.sext, flags, output);
+        }
+
+        -- Byte comparisons producing integer bitmasks (AVX-512)
+        if
+            op
+                matches .x86_avx512_vpcmpeqb_mask
+                or .x86_avx512_vpcmpltu8_mask
+                or .x86_avx512_vpcmpgtu8_mask
+                or .x86_avx512_vpcmpgtb_mask
+        {
+            let .vector(shape) = kind_of(args[0usize].*) else {
+                return error LlvmBackendErr.VerificationFailed;
+            }
+            let pred: llvm_kit.IntPredicate = op match {
+                .x86_avx512_vpcmpeqb_mask => .eq,
+                .x86_avx512_vpcmpltu8_mask => .ult,
+                .x86_avx512_vpcmpgtu8_mask => .ugt,
+                _ => .sgt,
+            }
+            let flags = simd_compare.integer_test(ir, shape, pred, args[0usize].*, args[1usize].*);
+            let bits = ir.convert(.bitcast, flags, .integer(shape.lanes));
+            return ir.cast(bits, output, false, false);
+        }
+
+        -- Sign-bit mask extraction (pmovmskb / vpmovmskb / vpmovb2m)
+        if op matches .x86_sse2_pmovmskb or .x86_avx2_vpmovmskb or .x86_avx512_vmovb2m {
+            let a = args[0usize].*;
+            let .vector(shape) = kind_of(a) else { return error LlvmBackendErr.VerificationFailed; }
+            let flags = simd_compare.integer_test(ir, shape, .slt, a, ir.number(kind_of(a), 0u64));
+            let bits = ir.convert(.bitcast, flags, .integer(shape.lanes));
+            return ir.cast(bits, output, false, false);
+        }
+
+        -- In-lane byte shuffle (pshufb / vpshufb)
+        if op matches .x86_ssse3_pshufb or .x86_avx2_vpshufb or .x86_avx512_vpshufb {
+            let (name, feat, lanes): Tuple<str, str, u32> = op match {
+                .x86_ssse3_pshufb => ("llvm.x86.ssse3.pshuf.b.128", "ssse3", 16u32),
+                .x86_avx2_vpshufb => ("llvm.x86.avx2.pshuf.b", "avx2", 32u32),
+                _ => ("llvm.x86.avx512.pshuf.b.512", "avx512bw", 64u32),
+            }
+            if has_x86_feature(w, feat) {
+                let sig = [output, output];
+                let f = w.frame.module.*.declare(name, output, sig.as_slice(), .c)!;
+                let inputs = [ir.resolve_value(args[0usize].*), ir.resolve_value(args[1usize].*)];
+                let res = ir.builder.call(f, inputs.as_slice())! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+                return ir.keep(output, res);
+            }
+            return portable_pshufb(ir, args[0usize].*, args[1usize].*, lanes);
+        }
+
+        -- Right-shift each byte lane by 4 bits (high nibble extraction)
+        if op matches .x86_sse2_psrl_nibble or .x86_avx2_vpsrl_nibble or .x86_avx512_vpsrl_nibble {
+            let .vector(shape) = output else { return error LlvmBackendErr.VerificationFailed; }
+            let four = emit_simd.splat(ir, shape, ir.number(shape.lane(), 4u64));
+            return ir.math(.lshr, args[0usize].*, four);
+        }
+
+        -- Bitwise ops
+        if op matches .x86_sse2_pand or .x86_avx2_vpand or .x86_avx512_vpandq {
+            return ir.math(.bit_and, args[0usize].*, args[1usize].*);
+        }
+        if op matches .x86_sse2_por or .x86_avx2_vpor or .x86_avx512_vporq {
+            return ir.math(.bit_or, args[0usize].*, args[1usize].*);
+        }
+        if op matches .x86_sse2_pxor or .x86_avx2_vpxor or .x86_avx512_vpxorq {
+            return ir.math(.bit_xor, args[0usize].*, args[1usize].*);
+        }
+        if op matches .x86_sse2_pandn or .x86_avx2_vpandn {
+            let .vector(shape) = output else { return error LlvmBackendErr.VerificationFailed; }
+            let all = emit_simd.splat(ir, shape, ir.number(shape.lane(), u64.MAX));
+            let inv = ir.math(.bit_xor, args[0usize].*, all);
+            return ir.math(.bit_and, inv, args[1usize].*);
+        }
+
+        -- Integer/FP lane arithmetic & unsigned byte min/max
+        op match {
+            .x86_sse2_paddb
+            or .x86_sse2_paddd
+            or .x86_avx2_vpaddb
+            or .x86_avx2_vpaddd
+            or .x86_avx512_vpaddb
+            or .x86_avx512_vpaddd => ir.math(.add, args[0usize].*, args[1usize].*),
+            .x86_sse2_psubb
+            or .x86_sse2_psubd
+            or .x86_avx2_vpsubb
+            or .x86_avx2_vpsubd
+            or .x86_avx512_vpsubb
+            or .x86_avx512_vpsubd => ir.math(.sub, args[0usize].*, args[1usize].*),
+            .x86_sse2_addpd or .x86_avx2_vaddpd or .x86_avx512_vaddpd =>
+                ir.math(.fadd, args[0usize].*, args[1usize].*),
+            .x86_sse2_subpd or .x86_avx2_vsubpd or .x86_avx512_vsubpd =>
+                ir.math(.fsub, args[0usize].*, args[1usize].*),
+            .x86_sse2_mulpd or .x86_avx2_vmulpd or .x86_avx512_vmulpd =>
+                ir.math(.fmul, args[0usize].*, args[1usize].*),
+            .x86_sse2_divpd or .x86_avx2_vdivpd or .x86_avx512_vdivpd =>
+                ir.math(.fdiv, args[0usize].*, args[1usize].*),
+            .x86_sse2_pminub or .x86_avx2_vpminub or .x86_avx512_vpminub =>
+                simd_math.invoke(w, .umin, args),
+            .x86_sse2_pmaxub or .x86_avx2_vpmaxub or .x86_avx512_vpmaxub =>
+                simd_math.invoke(w, .umax, args),
+            _ => error LlvmBackendErr.UnsupportedIirOp,
+        }
+    }
+}
+
+use luna_base.{DeclId, Digest256, ItemRelSpan, StringPool, TargetSpec}
+use luna_iir.{CguPlan, CodegenDecl, CodegenInfo, CodegenIntrinsic, IirInstId, RawIirOp}
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+
+fn build_x86_u64_unit(
+    pool: *SemanticPool,
+    info: *CodegenInfo,
+    op: IntrinsicOperation,
+    values: Slice<u64>,
+    expected: u64,
+) -> luna_iir.IirUnit {
+    let family = DeclId.new(1u32).unwrap();
+    info.intrinsics.push(CodegenIntrinsic { family: family, variant: 7u32, operation: op });
+    var u = emit_data.test_unit(pool);
+    u.unsafe_function = true;
+    let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let env = RuntimeEnvId.empty;
+    let u64_ty = TypeId.from_term(pool, TermId.ty_u64).unwrap();
+    let flag = TypeId.from_term(pool, TermId.ty_bool).unwrap();
+
+    var inputs = Vec<IirInstId>.new();
+    for i in 0usize..values.len() {
+        inputs.push(u.append(RawIirOp.lit_u64, values[i].*, u64_ty, env, span));
+    }
+    let aux = [family.raw_u32(), 7u32, op.code(), 0u32];
+    let data = u.encode(inputs.as_slice(), aux.as_slice());
+    let actual = u.append(RawIirOp.intrinsic_op, data, u64_ty, env, span);
+    let wanted = u.append(RawIirOp.lit_u64, expected, u64_ty, env, span);
+    let cmp_data = u.encode([actual, wanted].as_slice(), [luna_body_ir.RawOp.int_eq.code().as(u32), 0u32].as_slice());
+    let equal = u.append(RawIirOp.scalar_cmp, cmp_data, flag, env, span);
+    u.root = u.append(RawIirOp.unary_conv, u.encode([equal].as_slice(), [6u32].as_slice()), u.return_ty, env, span);
+    u.refresh_hash(pool);
+    u
+}
+
+fn ir_x86_u64(
+    op: IntrinsicOperation,
+    values: Slice<u64>,
+    expected: u64,
+    features: str,
+) -> String {
+    var pool = SemanticPool.new();
+    var strings = StringPool.new();
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    let u = build_x86_u64_unit(pool.ref, info.ref, op, values, expected);
+    var ir_units = Vec<luna_iir.IirUnit>.new();
+    ir_units.push(u);
+    var cfg = tests.config(0u8, .llvm_ir_text);
+    cfg.info = info.ref;
+    cfg.target = TargetSpec.x86_64_apple_darwin();
+    cfg.target_features = features;
+    let be = backend.LlvmBackend.open().unwrap();
+    let plan = CguPlan.build(ir_units, cfg, pool.ref);
+    String.from_utf8_vec(be.compile_cgu(plan.groups[0usize], pool.ref, cfg.ref).unwrap()).unwrap()
+}
+
+fn exec_x86_u64(op: IntrinsicOperation, values: Slice<u64>, expected: u64) {
+    inline if build.target.is_arch(.x86_64) {
+        var pool = SemanticPool.new();
+        var strings = StringPool.new();
+        var info = CodegenInfo {
+            strings: strings.ref,
+            declarations: Vec<CodegenDecl>.new(),
+            fields: Vec<TermId>.new(),
+            digest: Digest256.ZERO,
+        }
+        let u = build_x86_u64_unit(pool.ref, info.ref, op, values, expected);
+        emit_data.execute(pool.ref, u, 1i32, .info = info.ref);
+    }
+}
+
+test x86_bmi_and_pclmul_intrinsics_lower_and_execute {
+    let ir_tz = ir_x86_u64(.x86_bmi1_tzcnt64, [0x18u64].as_slice(), 3u64, "");
+    std.panic.assert(ir_tz.as_str().contains("llvm.cttz.i64"));
+    exec_x86_u64(.x86_bmi1_tzcnt64, [0x18u64].as_slice(), 3u64);
+    exec_x86_u64(.x86_bmi1_tzcnt64, [0u64].as_slice(), 64u64);
+    exec_x86_u64(.x86_bmi1_blsr64, [0x18u64].as_slice(), 0x10u64);
+    exec_x86_u64(.x86_bmi1_blsi64, [0x18u64].as_slice(), 0x08u64);
+
+    -- BMI2 pext/pdep: native LLVM 21+ intrinsics with +bmi2 and portable loop fallback without.
+    let pext_args = [0x0123456789ABCDEFu64, 0x0F0F0F0F0F0F0F0Fu64];
+    let pdep_args = [0x13579BDFu64, 0x0F0F0F0F0F0F0F0Fu64];
+    let ir_pext_hw = ir_x86_u64(.x86_bmi2_pext64, pext_args.as_slice(), 0x13579BDFu64, "+bmi2");
+    std.panic.assert(ir_pext_hw.as_str().contains("llvm.pext.i64"));
+    let ir_pdep_hw = ir_x86_u64(.x86_bmi2_pdep64, pdep_args.as_slice(), 0x01030507090B0D0Fu64, "+bmi2");
+    std.panic.assert(ir_pdep_hw.as_str().contains("llvm.pdep.i64"));
+    let ir_pext_sw = ir_x86_u64(.x86_bmi2_pext64, pext_args.as_slice(), 0x13579BDFu64, "-bmi2");
+    std.panic.assert(not ir_pext_sw.as_str().contains("llvm.pext.i64"));
+    exec_x86_u64(.x86_bmi2_pext64, pext_args.as_slice(), 0x13579BDFu64);
+    exec_x86_u64(.x86_bmi2_pdep64, pdep_args.as_slice(), 0x01030507090B0D0Fu64);
+
+    -- PCLMULQDQ prefix-XOR: hardware intrinsic with +pclmul and shift-xor fallback without.
+    let ir_clmul_hw = ir_x86_u64(.x86_pclmul_clmul_prefix_xor, [0x5u64].as_slice(), 0x3u64, "+pclmul");
+    std.panic.assert(ir_clmul_hw.as_str().contains("llvm.x86.pclmulqdq"));
+    let ir_clmul_sw = ir_x86_u64(.x86_pclmul_clmul_prefix_xor, [0x5u64].as_slice(), 0x3u64, "-pclmul");
+    std.panic.assert(not ir_clmul_sw.as_str().contains("llvm.x86.pclmulqdq"));
+    exec_x86_u64(.x86_pclmul_clmul_prefix_xor, [0x5u64].as_slice(), 0x3u64);
+    exec_x86_u64(.x86_pclmul_clmul_prefix_xor, [0x1u64].as_slice(), u64.MAX);
+}

@@ -819,6 +819,7 @@ where
         region_extra_owner: Vec<usize, .A = A, .allocator = alloc>.new(),
         region_extra_idx: Vec<usize, .A = A, .allocator = alloc>.new(),
         region_extra_vreg: Vec<VReg, .A = A, .allocator = alloc>.new(),
+        region_arg_scalar_fp: Vec<bool, .A = A, .allocator = alloc>.new(),
         arg_is_local_stack_addr: Vec<bool, .A = A, .allocator = alloc>.new(),
         node_is_local_stack_addr: Vec<bool, .A = A, .allocator = alloc>.new(),
         has_escaped_local_stack: false,

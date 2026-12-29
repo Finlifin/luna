@@ -1,125 +1,67 @@
--- Single-binary compiler entry. The driver owns all semantic operations.
-use arguments.Arguments;
-use cli.{EXIT_FAIL, EXIT_OK, EXIT_USAGE, LUNA_VERSION}
-use common.Request;
+{-
+    `main` — Thin single-binary entrypoint for `luna`:
+    parse -> plan/validate -> dispatch into `luna_driver` -> render -> exit code.
+-}
+use cli.{CliAction, ParseResult, build_tree, parse_args, plan_driver_command}
+use errors.{CliError, EXIT_FAIL, EXIT_OK, EXIT_USAGE, LUNA_VERSION}
 use luna_driver.{DriverEngine, DriverErr, DriverResponse}
+use options.BuildPlan;
+use std.io.Reader;
 use std.prelude.*;
 use tests;
 
-fn emit_out(msg: str) -> i32 {
+fn emit_stdout(msg: str) -> i32 {
     try_print("{}", msg)! {
         _ => return EXIT_FAIL,
     }
     EXIT_OK
 }
 
-fn usage() -> i32 {
-    eprintln("luna: invalid arguments (try luna --help)");
-    EXIT_USAGE
-}
-
-pub fn main() -> i32
-where
-    outcomes io_effect() and std.sync.thread.thread_id_effect()
-{
-    let args = std.env.args()! {
-        _ => return usage(),
-    }
-    let tree = cli.tree()! {
-        _ => return EXIT_FAIL,
-    }
-    let result = arguments.parse(tree.ref, args.ref)! {
-        _ => return EXIT_FAIL,
-    }
-    result match {
-        .help(node) => {
-            let text = tree.ref.help(node)! {
-                _ => return EXIT_FAIL,
-            }
-            emit_out(text.as_str())
-        },
-        .version => emit_out(std.fmt.format("{}\n", LUNA_VERSION).as_str()),
-        .command(input) => dispatch(input.ref),
-        .invalid => usage(),
-    }
-}
-
-fn dispatch(args: *Arguments) -> i32 {
-    if args.action.* is .run_serve(protocol) do {
-        let opts? = common.options(args) else { return usage(); }
-        return usage() while opts.format != .json or args.has("overlay");
-
-        var server = DriverEngine.new(opts);
-        return serve.dispatch(protocol, args, server.ref);
-    }
-
-    let plan? = common.request(args) else { return usage(); }
-    var engine = DriverEngine.new(plan.opts);
-    return usage() while not common.overlays(args, engine.ref);
-
-    if plan.command == .demangle_cmd {
-        return query_args.decode(engine.ref, plan.ref, args);
-    }
-
-    let started = std.time.Instant.now();
-    let result = execute(args, plan.ref, engine.ref)! {
-        err => {
-            let input = args.text("stdin-filepath", .fallback = plan.req.path);
-            eprintln("luna: {}: {}", input, err'tag_name);
-
-            return EXIT_FAIL;
-        },
-    }
-
-    let package = plan.command matches .pkg_op_cmd(_);
-    if package and result.exit_code != 0i32 and not (plan.opts.format matches .json or .jsonl) {
-        try_eprint("{}", result.payload.as_str())! {
+fn run_demangle(engine: *DriverEngine, plan: *BuildPlan) -> i32 {
+    var names = Vec<String>.new();
+    if plan.demangle_symbols.is_empty() {
+        var input = String.new();
+        var stdin = std.io.stdin();
+        let _ = stdin.read_to_string(input.ref)! {
             _ => return EXIT_FAIL,
         }
-
-        return result.exit_code;
-    }
-    let envelope =
-        plan.command
-            matches .check_cmd
-            or .build_cmd(_)
-            or .run_cmd
-            or .comptime_cmd
-            or .test_cmd
-            or .format_cmd
-            or .inspect_cmd(_)
-            or .dump_cmd(_)
-            or .eval_cmd(_);
-    let target = if args.value("diagnostic-order") is order? do {
-        order == "target"
+        for line in input.as_str().split("\n") {
+            let trimmed = line.trim_end();
+            if not trimmed.is_empty() {
+                names.push(String.from_str(trimmed));
+            }
+        }
     } else {
-        plan.opts.format matches .text or .concise
+        for i in 0usize..plan.demangle_symbols.len() {
+            names.push(String.from_str(plan.demangle_symbols[i].*));
+        }
     }
-    common
-        .show(
-            result,
-            plan.opts,
-            args.parsed.command_name(1usize).unwrap(),
-            started,
-            .payload_envelope = envelope,
-            .target_first = target,
-            .focus = args.value("diagnostic-focus"),
-            .focus_line = args.number("diagnostic-line"),
-        )
+
+    var results = Vec<String>.new();
+    for i in 0usize..names.len() {
+        var req = plan.req.*;
+        req.entry = names[i].as_str();
+        let reply = engine.execute_semantic(.demangle_cmd, req)! {
+            _ => return EXIT_FAIL,
+        }
+        results.push(reply.payload);
+    }
+    output.emit_demangle_results(results.ref, plan.opts.format.*)
 }
 
-fn execute(args: *Arguments, plan: *Request, engine: *DriverEngine) -> !DriverErr DriverResponse {
+fn execute_plan(plan: *BuildPlan, engine: *DriverEngine) -> !DriverErr DriverResponse {
     var req = plan.req.*;
     let cmd = plan.command.*;
+
     if cmd == .format_cmd {
-        let count = args.parsed.count("path");
+        let count = plan.fmt_paths.len();
         if count <= 1usize {
             return engine
                 .execute_file(
                     cmd,
                     req.path,
-                    plan.mode.*,
-                    .stdin_filepath = args.value("stdin-filepath"),
+                    plan.fmt_mode.*,
+                    .stdin_filepath = plan.stdin_filepath.*,
                 );
         }
         var combined = String.new();
@@ -127,8 +69,8 @@ fn execute(args: *Arguments, plan: *Request, engine: *DriverEngine) -> !DriverEr
         var sources = source_map.SourceMap.new();
         var diags = Vec<luna_base.CompilerDiag>.new();
         for i in 0usize..count {
-            let target_path = args.value("path", .index = i).unwrap();
-            let part = engine.execute_file(cmd, target_path, plan.mode.*)!;
+            let target_path = plan.fmt_paths[i].*;
+            let part = engine.execute_file(cmd, target_path, plan.fmt_mode.*)!;
             if part.exit_code != 0i32 {
                 exit_code = part.exit_code;
             }
@@ -142,18 +84,119 @@ fn execute(args: *Arguments, plan: *Request, engine: *DriverEngine) -> !DriverEr
             diagnostics: diags,
         };
     }
+
     if cmd matches .dump_cmd(.ast) or .dump_cmd(.hir) {
-        return engine.execute_file(cmd, req.path, plan.mode.*);
+        return engine.execute_file(cmd, req.path, plan.fmt_mode.*);
     }
-    if not req.file.is_empty() {
-        let pos = query_args.position(args.text("target")).unwrap();
-        req.offset = query_args.location(engine, pos);
+
+    if plan.target_pos_text.* is raw_pos? do {
+        let pos = cmd_query.parse_position(raw_pos).ok_or(DriverErr.InvalidRequest)!;
+        req.offset = cmd_query.resolve_offset(engine, pos);
         return error DriverErr.IoFailed while req.offset.is_none();
     }
+
     if not plan.remap_prefixes.is_empty() {
         req.remap_path_prefixes = plan.remap_prefixes.as_slice();
     }
     req.link_args = plan.link_args.as_slice();
     req.run_args = plan.run_args.as_slice();
     engine.execute_semantic(cmd, req)
+}
+
+fn dispatch(inv: *cli_kit.Invocation<CliAction>) -> i32 {
+    var err = CliError.empty();
+    inv.action.* match {
+        .help_z => {
+            let global = options.parse_global(inv.parsed, .text, err.ref)! {
+                _ => {
+                    err.ref.print_stderr();
+                    return err.exit_code;
+                },
+            }
+            let text = output.format_help_z(global.format);
+            emit_stdout(text.as_str())
+        },
+        .run_serve(protocol) => {
+            cmd_serve.dispatch(protocol, inv.parsed, err.ref)! {
+                _ => {
+                    err.ref.print_stderr();
+                    return err.exit_code;
+                },
+            }
+        },
+        .run_driver(cmd) => {
+            let plan = plan_driver_command(cmd, inv.parsed, err.ref)! {
+                _ => {
+                    err.ref.print_stderr();
+                    return err.exit_code;
+                },
+            }
+            var engine = DriverEngine.new(plan.opts);
+            options.install_overlays(plan.ref.overlays, engine.ref, err.ref)! {
+                _ => {
+                    err.ref.print_stderr();
+                    return err.exit_code;
+                },
+            }
+            if plan.command == .demangle_cmd {
+                return run_demangle(engine.ref, plan.ref);
+            }
+
+            let started = std.time.Instant.now();
+            let result = execute_plan(plan.ref, engine.ref)! {
+                driver_err => {
+                    let input = plan.stdin_filepath.unwrap_or(plan.req.path);
+                    let msg = std.fmt.format("luna: {}: {}", input, driver_err'tag_name);
+                    if plan.opts.format == .json {
+                        var j = String.new();
+                        luna_driver.write_envelope_header(j.ref, plan.command_name, false);
+                        j.push_str(",\"diagnostics\":[],\"error\":");
+                        luna_driver.json_quote(j.ref, msg.as_str());
+                        j.push_str("}\n");
+                        let _ = emit_stdout(j.as_str());
+                    } else {
+                        eprintln("{}", msg.as_str());
+                    }
+                    return EXIT_FAIL;
+                },
+            }
+            output.render(result, plan.ref, started)
+        },
+        _ => {
+            eprintln("error: missing subcommand\n  hint: run `luna --help` to see available commands");
+            EXIT_USAGE
+        },
+    }
+}
+
+pub fn main() -> i32
+where
+    outcomes io_effect() and std.sync.thread.thread_id_effect()
+{
+    let args = std.env.args()! {
+        _ => {
+            eprintln("error: failed to read process arguments");
+            return EXIT_USAGE;
+        },
+    }
+    let tree = build_tree()! {
+        _ => return EXIT_FAIL,
+    }
+    let parsed = parse_args(tree.ref, args.ref)! {
+        _ => return EXIT_FAIL,
+    }
+    parsed match {
+        .help(node) => {
+            let text = tree.ref.help(node)! {
+                _ => return EXIT_FAIL,
+            }
+            emit_stdout(text.as_str())
+        },
+        .version => emit_stdout(std.fmt.format("{}\n", LUNA_VERSION).as_str()),
+        .command(inv) => dispatch(inv.ref),
+        .invalid(err) => {
+            err.ref.print_stderr();
+            err.exit_code
+        },
+    }
 }

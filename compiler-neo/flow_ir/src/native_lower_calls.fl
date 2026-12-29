@@ -40,7 +40,7 @@ use luna_iir.{
     Switch,
     TemporaryDrop,
 }
-use luna_pool.{RawTermTag, SemanticPool, TermId, TypeId}
+use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef}
 use native_lower.{
     ActiveEffectScope,
     FlowDropCell,
@@ -56,8 +56,10 @@ use native_lower.{
     flow_value_size_bytes,
     is_void_or_unit_term,
     layout_field_byte_offset,
+    layout_member_ref,
     layout_member_term,
     layout_tagged_payload_offset,
+    project_component_ref,
     nominal_decl_for_term,
     region_ends_with_exit,
     ret_abi_for_term,
@@ -3926,7 +3928,7 @@ impl:calls FlowLowerer {
         *self,
         rid: FlowRegionId,
         cur_ptr: FlowValId,
-        cur_term: TermId,
+        cur_ref: TypeRef,
         path: ExtraSlice,
         field: u32,
         step_idx: usize,
@@ -3948,19 +3950,39 @@ impl:calls FlowLowerer {
         } else {
             self.unit.*.extra_slice().get(path.start_usize() + step_idx).unwrap_or(0u32)
         }
+        let cur_term = cur_ref.core;
         let pool = self.fc.*.pool;
         let tag = pool.tag_of(cur_term);
         if tag == RawTermTag.optional {
             if TermId.from_raw(pool.data_of(cur_term)) is inner? do {
+                let inner_ref = project_component_ref(pool, cur_ref, inner);
                 let inner_layout = self.layouts.*.layout_of(inner)! {
                     _ => return,
                 }
                 let tag_v = if flow_value_size_bytes(self.fc.*.pool, self.layouts.*, cur_term) > 8u32 {
-                    self.emit_tag_value(rid, cur_ptr, cur_term, 2u32, span, inst)!
+                    self
+                        .emit_tag_value(
+                            rid,
+                            cur_ptr,
+                            cur_term,
+                            2u32,
+                            span,
+                            inst,
+                            .projected = inner_ref.env,
+                        )!
                 } else {
                     let opt_ty = TypeId.from_term(self.fc.*.pool, cur_term).unwrap_or(self.ty_u64.*);
                     let loaded = self.emit_mem_load(rid, cur_ptr, 0i32, opt_ty, false, span, inst);
-                    self.emit_tag_value(rid, loaded, cur_term, 2u32, span, inst)!
+                    self
+                        .emit_tag_value(
+                            rid,
+                            loaded,
+                            cur_term,
+                            2u32,
+                            span,
+                            inst,
+                            .projected = inner_ref.env,
+                        )!
                 }
                 let zero_v = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
                 let is_some =
@@ -3987,7 +4009,7 @@ impl:calls FlowLowerer {
                     .emit_projected_drop_rec(
                         run_rid,
                         next_ptr,
-                        inner,
+                        inner_ref,
                         path,
                         field,
                         step_idx + 1usize,
@@ -4031,11 +4053,12 @@ impl:calls FlowLowerer {
                     .extra_word(cur_term, word_idx)
                     .and_then(|r| TermId.from_raw(r))
                     .unwrap_or(TermId.ty_u64);
+            let next_ref = project_component_ref(self.fc.*.pool, cur_ref, next_term);
             self
                 .emit_projected_drop_rec(
                     run_rid,
                     next_ptr,
-                    next_term,
+                    next_ref,
                     path,
                     field,
                     step_idx + 1usize,
@@ -4059,11 +4082,12 @@ impl:calls FlowLowerer {
                     .and_then(|r| TermId.from_raw(r))
                     .unwrap_or(TermId.ty_u64)
             }
+            let next_ref = project_component_ref(self.fc.*.pool, cur_ref, next_term);
             self
                 .emit_projected_drop_rec(
                     rid,
                     cur_ptr,
-                    next_term,
+                    next_ref,
                     path,
                     field,
                     step_idx + 1usize,
@@ -4102,12 +4126,12 @@ impl:calls FlowLowerer {
                             span,
                             inst,
                         );
-                let next_term = layout_member_term(self.fc.*, self.info.*, cur_term, idx.as(usize));
+                let next_ref = layout_member_ref(self.fc.*, self.info.*, cur_ref, idx.as(usize));
                 self
                     .emit_projected_drop_rec(
                         run_rid,
                         next_ptr,
-                        next_term,
+                        next_ref,
                         path,
                         field,
                         step_idx + 1usize,
@@ -4137,12 +4161,12 @@ impl:calls FlowLowerer {
                         inst,
                     );
         }
-        let next_term = layout_member_term(self.fc.*, self.info.*, cur_term, idx.as(usize));
+        let next_ref = layout_member_ref(self.fc.*, self.info.*, cur_ref, idx.as(usize));
         self
             .emit_projected_drop_rec(
                 rid,
                 next_ptr,
-                next_term,
+                next_ref,
                 path,
                 field,
                 step_idx + 1usize,
@@ -4157,7 +4181,7 @@ impl:calls FlowLowerer {
         *self,
         rid: FlowRegionId,
         base_ptr: FlowValId,
-        base_term: TermId,
+        base_ref: TypeRef,
         field: u32,
         path: ExtraSlice,
         witness: ?DeclId,
@@ -4169,7 +4193,7 @@ impl:calls FlowLowerer {
             .emit_projected_drop_rec(
                 rid,
                 base_ptr,
-                base_term,
+                base_ref,
                 path,
                 field,
                 0usize,
@@ -4201,8 +4225,8 @@ impl:calls FlowLowerer {
     ) -> !LoweringErr FlowValId {
         return self.emit_const_unit(rid, span) while ds.unwind != allow_unwind;
         let lidx = ds.local.index();
-        let local_core = self.unit.*.locals.get(lidx).map(|tr| tr.core).unwrap_or(TermId.ty_u64);
-        let local_ty = TypeId.from_term(self.fc.*.pool, local_core).unwrap_or(self.ty_u64.*);
+        let local_ref = self.unit.*.locals.get(lidx).unwrap_or(TypeRef.pure_core(TermId.ty_u64));
+        let local_ty = TypeId.from_term(self.fc.*.pool, local_ref.core).unwrap_or(self.ty_u64.*);
         if self.find_drop_cell(ds.local.raw_u32(), ds.field, false, ds.path) is cell? do {
             let alive = self.emit_mem_load(rid, cell.flag_slot, 0i32, self.ty_u64.*, false, span, inst);
             let run_rid = self.alloc_child_region(rid, .gamma);
@@ -4215,7 +4239,7 @@ impl:calls FlowLowerer {
                     .emit_projected_drop(
                         run_rid,
                         base_ptr,
-                        local_core,
+                        local_ref,
                         ds.field,
                         ds.path,
                         ds.witness,
@@ -4231,7 +4255,7 @@ impl:calls FlowLowerer {
             .emit_projected_drop(
                 rid,
                 base_ptr,
-                local_core,
+                local_ref,
                 ds.field,
                 ds.path,
                 ds.witness,
@@ -4260,9 +4284,11 @@ impl:calls FlowLowerer {
         allow_unwind: bool,
     ) -> !LoweringErr FlowValId {
         return self.emit_const_unit(rid, span) while td.unwind != allow_unwind;
+        let val_env = self.unit.*.env_of(td.value).unwrap_or(RuntimeEnvId.empty);
         if self.find_drop_cell(td.value.raw_u32(), u32.MAX, true, td.path) is cell? do {
             if cell.temp_slot is tslot? do {
                 let val_core = self.unit.*.ty_of(td.value).map(|t| t.term()).unwrap_or(TermId.ty_u64);
+                let val_ref = TypeRef.with_env(val_core, val_env);
                 let alive = self.emit_mem_load(rid, cell.flag_slot, 0i32, self.ty_u64.*, false, span, inst);
                 let run_rid = self.alloc_child_region(rid, .gamma);
                 let skip_rid = self.alloc_child_region(rid, .gamma);
@@ -4273,7 +4299,7 @@ impl:calls FlowLowerer {
                         .emit_projected_drop(
                             run_rid,
                             tslot,
-                            val_core,
+                            val_ref,
                             u32.MAX,
                             td.path,
                             td.witness,
@@ -4287,16 +4313,18 @@ impl:calls FlowLowerer {
         }
         let base_ptr = self.lower_inst(rid, td.value)!;
         let ptr_core = self.unit.*.ty_of(td.value).map(|t| t.term()).unwrap_or(TermId.ty_ptr_u8);
-        let pointee = if self.fc.*.pool.tag_of(ptr_core) == RawTermTag.pointer {
-            TermId.from_raw(self.fc.*.pool.data_of(ptr_core)).unwrap_or(TermId.ty_u64)
+        let ptr_ref = TypeRef.with_env(ptr_core, val_env);
+        let pointee_ref = if self.fc.*.pool.tag_of(ptr_core) == RawTermTag.pointer {
+            let inner = TermId.from_raw(self.fc.*.pool.data_of(ptr_core)).unwrap_or(TermId.ty_u64);
+            project_component_ref(self.fc.*.pool, ptr_ref, inner)
         } else {
-            ptr_core
+            ptr_ref
         }
         self
             .emit_projected_drop(
                 rid,
                 base_ptr,
-                pointee,
+                pointee_ref,
                 u32.MAX,
                 td.path,
                 td.witness,

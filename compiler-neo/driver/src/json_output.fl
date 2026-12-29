@@ -93,3 +93,19 @@ pub fn diagnostic_details(map: *source_map.SourceMap, d: *luna_base.CompilerDiag
     }
     result
 }
+
+pub fn is_json_value(text: str) -> bool {
+    let trimmed = text.trim();
+    return false while trimmed.len() < 2usize;
+    (trimmed.starts_with("{") and trimmed.ends_with("}"))
+        or (trimmed.starts_with("[") and trimmed.ends_with("]"))
+}
+
+pub fn write_envelope_header(out: *String, command: str, ok: bool)
+where
+    outcomes modify(out) and kill(out.buffer()) and read(command) and heap_effect(),
+{
+    out.push_str("{\"schema_version\":1,\"command\":");
+    json_quote(out, command);
+    out.push_str(if ok { ",\"ok\":true" } else { ",\"ok\":false" });
+}

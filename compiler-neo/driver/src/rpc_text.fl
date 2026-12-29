@@ -113,13 +113,69 @@ fn utf16_to_byte(map: *SourceMap, file: FileId, pos: Position) -> ?usize {
     byte
 }
 
+fn byte_to_utf16_in_text(text: str, byte: usize) -> ?Position {
+    return null while byte > text.len();
+    var line = 0usize;
+    var column = 0usize;
+    var at = 0usize;
+    var cr = false;
+    for ch in text.chars() {
+        break while at >= byte;
+        if cr and ch == '\n' {
+            cr = false;
+            at += 1usize;
+            continue;
+        }
+        cr = ch == '\r';
+        if cr or ch == '\n' {
+            line += 1usize;
+            column = 0usize;
+        } else {
+            column += units(ch);
+        }
+        at += ch.len_utf8();
+    }
+    return null while at != byte;
+    Position { line: line, column: column }
+}
+
 fn position(json: *Json, id: usize) -> ?Position {
     Position { line: json.natural(id, "line")?, column: json.natural(id, "character")? }
 }
 
+-- Convert 1-based (line, col) Unicode scalar coordinates to a UTF-8 byte offset,
+-- aligned with `SourceMap.byte_to_scalar_position` and CLI/MCP diagnostics.
 pub fn query_offset(text: str, line: usize, column: usize) -> ?usize {
     return null while line == 0usize or column == 0usize;
-    offset(text, Position { line: line - 1usize, column: column - 1usize })
+    let target_line = line - 1usize;
+    let target_col = column - 1usize;
+    var cur_line = 0usize;
+    var cur_col = 0usize;
+    var at = 0usize;
+    var cr = false;
+    for ch in text.chars() {
+        if cr and ch == '\n' {
+            cr = false;
+            at += 1usize;
+            continue;
+        }
+        if cur_line == target_line and cur_col == target_col {
+            return at;
+        }
+        if cur_line > target_line {
+            return null;
+        }
+        cr = ch == '\r';
+        if cr or ch == '\n' {
+            cur_line += 1usize;
+            cur_col = 0usize;
+        } else {
+            cur_col += 1usize;
+        }
+        at += ch.len_utf8();
+    }
+    return at while cur_line == target_line and cur_col == target_col;
+    null
 }
 
 fn before(pos: Position, other: Position) -> bool {
@@ -468,10 +524,12 @@ test diagnostics_keep_secondary_files_byte_offsets_and_utf16_ranges {
     std.panic.assert_eq(diagnostics(reply.ref, "/b B.fl", 1usize).as_str(), "[]");
 }
 
-test one_based_query_columns_respect_surrogates_and_crlf {
+test one_based_query_columns_use_unicode_scalars_and_crlf {
     let text = "ab\r\n😃x";
-    std.panic.assert_eq(query_offset(text, 2usize, 3usize), 8usize);
-    std.panic.assert(query_offset(text, 2usize, 2usize).is_none());
+    std.panic.assert_eq(query_offset(text, 2usize, 1usize), 4usize);
+    std.panic.assert_eq(query_offset(text, 2usize, 2usize), 8usize);
+    std.panic.assert_eq(query_offset(text, 2usize, 3usize), 9usize);
+    std.panic.assert(query_offset(text, 2usize, 4usize).is_none());
     std.panic.assert(query_offset(text, 1usize, 0usize).is_none());
 }
 

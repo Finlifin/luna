@@ -1,0 +1,154 @@
+{-
+    `cmd_pkg` — Registration and planning for `new`, `init`, `clean`, and
+    `pkg {add, tree, lock, info}`.
+-}
+use cli.Tree;
+use errors.{CliErr, CliError, conflict, invalid_value}
+use luna_driver.{OutputFormat, PkgOpKind, SemanticRequest}
+use options.{
+    BuildPlan,
+    DiagOpts,
+    SessionOpts,
+    TargetOpts,
+    build_session_options,
+    parse_global,
+    parse_session,
+    parse_u64_opt,
+    register_global,
+    register_session,
+}
+use std.mem.AllocErr;
+use std.prelude.*;
+
+fn register_scaffold(tree: *Tree, node: usize) -> !AllocErr void {
+    tree.flag(node, "lib", "Create a library package (default)")!;
+    tree.flag(node, "bin", "Create an executable package")!;
+    tree.flag(node, "umbrella", "Create a workspace umbrella")!;
+    tree.option(node, "name", "NAME", "Override package name")!;
+    tree.option(node, "namespace", "NS", "Set package namespace")
+}
+
+fn register(tree: *Tree) -> !AllocErr void {
+    -- Top-level workflow commands: `new`, `init`, `clean`
+    let new_cmd = tree.command("new", "Create a new package or umbrella directory", .run_driver(.pkg_op_cmd(.new_pkg)), .section = "Workflow")!;
+    register_global(tree, new_cmd)!;
+    register_scaffold(tree, new_cmd)!;
+    tree.positional(new_cmd, "dir", "DIR", "Target directory to create", .required = true)!;
+
+    let init_cmd = tree.command("init", "Initialize a package or umbrella in an existing directory", .run_driver(.pkg_op_cmd(.init_pkg)), .section = "Workflow")!;
+    register_global(tree, init_cmd)!;
+    register_scaffold(tree, init_cmd)!;
+    tree.positional(init_cmd, "dir", "DIR", "Target directory (defaults to -C/--dir)")!;
+
+    let clean_cmd = tree.command("clean", "Remove cached compilation artifacts", .run_driver(.pkg_op_cmd(.clean_cache)), .section = "Workflow")!;
+    register_global(tree, clean_cmd)!;
+    tree.option(clean_cmd, "cache-dir", "DIR", "Cache directory to clean")!;
+
+    -- `luna pkg {add, tree, lock, info}`
+    let pkg = tree.command("pkg", "Manage package manifests, dependencies, and lock files", .group, .group = true, .section = "Packages")!;
+    register_global(tree, pkg)!;
+
+    let add = tree.command("add", "Add a dependency to package.fl", .run_driver(.pkg_op_cmd(.add_dep)), .parent = pkg)!;
+    register_global(tree, add)!;
+    tree.positional(add, "dep", "DEP", "Dependency path or workspace member", .required = true)!;
+    tree.option(add, "alias", "NAME", "Local alias for this dependency")!;
+    tree.option(add, "version", "REQ", "Version requirement")!;
+    tree.flag(add, "dev", "Add as a development dependency")!;
+
+    let graph = tree.command("tree", "Display the resolved dependency tree", .run_driver(.pkg_op_cmd(.tree_view)), .parent = pkg)!;
+    register_global(tree, graph)!;
+    register_session(tree, graph)!;
+    tree.option(graph, "depth", "N", "Maximum dependency tree depth")!;
+    tree.flag(graph, "duplicates", "Only display repeated dependencies")!;
+
+    let lock = tree.command("lock", "Generate or verify luna.lock", .run_driver(.pkg_op_cmd(.lock_file)), .parent = pkg)!;
+    register_global(tree, lock)!;
+    register_session(tree, lock, .workspace = false)!;
+    tree.flag(lock, "check", "Verify luna.lock without modifying it")!;
+
+    let info = tree.command("info", "Output resolved package and workspace metadata (default JSON)", .run_driver(.pkg_op_cmd(.metadata_view)), .parent = pkg)!;
+    register_global(tree, info)!;
+    register_session(tree, info, .workspace = false)
+}
+
+fn plan(kind: PkgOpKind, parsed: *cli_kit.ParsedMatches, err: *CliError) -> !CliErr BuildPlan {
+    let default_fmt: OutputFormat = if kind == .metadata_view { .json } else { .text }
+    let global = parse_global(parsed, default_fmt, err)!;
+    let has_session = kind matches .tree_view or .lock_file or .metadata_view;
+    let session = if has_session { parse_session(parsed, global.ref.z, err)! } else { SessionOpts {} }
+    let opts = build_session_options(global.ref, DiagOpts {}, session, TargetOpts {});
+
+    let is_lib = options.has_flag(parsed, "lib");
+    let is_bin = options.has_flag(parsed, "bin");
+    let is_umb = options.has_flag(parsed, "umbrella");
+    if is_lib and is_bin {
+        return error conflict(err, "--lib", "--bin");
+    }
+    if is_lib and is_umb {
+        return error conflict(err, "--lib", "--umbrella");
+    }
+    if is_bin and is_umb {
+        return error conflict(err, "--bin", "--umbrella");
+    }
+
+    let path = kind match {
+        .new_pkg or .init_pkg => parsed.value("dir").unwrap_or(global.dir),
+        _ => global.dir,
+    }
+
+    var req = SemanticRequest {
+        path: path,
+        sysroot: session.sysroot,
+        cache_dir: if kind == .clean_cache { parsed.value("cache-dir").unwrap_or("") } else { session.cache_dir },
+        member: session.package,
+    }
+
+    if is_bin {
+        req.package.kind = .binary;
+    } else if is_umb {
+        req.package.kind = .umbrella;
+    } else if is_lib {
+        req.package.kind = .library;
+    }
+
+    if parsed.value("name") is n? do {
+        req.package.name = n;
+    }
+    if parsed.value("namespace") is ns? do {
+        req.package.namespace = ns;
+    }
+    if parsed.value("dep") is dep? do {
+        req.package.dependency = dep;
+    }
+    if parsed.value("alias") is a? do {
+        req.package.alias = a;
+    }
+    if parsed.value("version") is v? do {
+        req.package.version = v;
+    }
+    req.package.dev = options.has_flag(parsed, "dev");
+    req.package.check = options.has_flag(parsed, "check");
+    req.package.duplicates = options.has_flag(parsed, "duplicates");
+
+    if parse_u64_opt(parsed, "depth", "--depth", err)! is depth? do {
+        req.package.depth = depth.as(usize);
+    }
+
+    let cmd_name = kind match {
+        .new_pkg => "new",
+        .init_pkg => "init",
+        .clean_cache => "clean",
+        .add_dep => "pkg add",
+        .tree_view => "pkg tree",
+        .lock_file => "pkg lock",
+        .metadata_view => "pkg info",
+    }
+
+    BuildPlan {
+        command: .pkg_op_cmd(kind),
+        command_name: cmd_name,
+        global: global,
+        opts: opts,
+        req: req,
+    }
+}

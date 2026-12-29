@@ -112,7 +112,8 @@ fn matches_request(
             and item.primary
             and (item.target matches .declared(_))
             and (file.is_none() or file == item.span.file)
-            and (req.filter != "public" or item.exported);
+            and (req.filter != "public" or item.exported)
+            and (not req.no_expand or not item.generated);
     }
     if cmd == .query_cmd(.symbol_q) and req.offset.is_none() {
         return item.definition
@@ -545,6 +546,42 @@ fn render(
     }
 
     var rows = select(cmd, req, hits, lookup, pool, file, selected)!;
+    if cmd == .query_cmd(.impls_q) and not req.why_not.is_empty() {
+        var matching = Vec<Hit>.new();
+        for i in 0usize..rows.len() {
+            let row = rows.get(i).unwrap();
+            let text = query_output.text(map, row.body);
+            if text.contains(req.why_not) {
+                matching.push(row);
+            }
+        }
+        rows = matching;
+        if rows.is_empty() {
+            let target_name = String.from_str(
+                if selected is item? do {
+                    pool.get(item.spelling).unwrap_or(req.entry)
+                } else {
+                    req.entry
+                }
+            );
+            let trait_name = String.from_str(req.why_not);
+            if opts.format matches .json or .jsonl {
+                out.push_str("{\"items\":[],\"why_not\":{\"target\":");
+                json_output.json_quote(out, target_name.as_str());
+                out.push_str(",\"trait\":");
+                json_output.json_quote(out, trait_name.as_str());
+                out.push_str(",\"reason\":\"no matching impl found for trait\"}}");
+                out.push_str("\n");
+            } else {
+                out.push_str("no impl of `");
+                out.push_str(trait_name.as_str());
+                out.push_str("` found for `");
+                out.push_str(target_name.as_str());
+                out.push_str("`\n");
+            }
+            return;
+        }
+    }
     if cmd == .rename_cmd and req.write {
         refactor.apply(map, rows.ref, req.replacement)!;
     }
@@ -673,7 +710,8 @@ test query_uses_offsets_and_the_semantic_snapshot {
     let req = SemanticRequest { path: path, offset: 69usize }
     let def = process(.query_cmd(.def_q), req, opts, fs.ref).unwrap();
     std.panic.assert(def.payload.as_str().contains("\"name\":\"load\""));
-    std.panic.assert(def.payload.as_str().contains("\"start\":3"));
+    std.panic.assert(def.payload.as_str().contains("\"byte_start\":3"));
+    std.panic.assert(def.payload.as_str().contains("\"line\":1,\"col\":4"));
     let variable = SemanticRequest { path: path, offset: 40usize, replacement: "answer" }
     let refs = process(.query_cmd(.refs_q), variable, opts, fs.ref).unwrap();
     std.panic.assert(refs.payload.as_str().contains("\"definition\":true"));

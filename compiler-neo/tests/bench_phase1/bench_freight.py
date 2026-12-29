@@ -18,8 +18,8 @@ from compare_artifacts import digest
 def build(opts, app, config, label, cache, executable):
     exe = opts.out / executable
     args = ['build', str(app), '--sysroot', str(opts.sysroot), '--cache-dir',
-            str(opts.out / cache), '-j', str(opts.jobs), '--backend=tpde',
-            '--opt-level', '0', '-o', str(exe)]
+            str(opts.out / cache), '-j', str(opts.jobs), '-Z', 'backend=tpde',
+            '-O0', '-o', str(exe)]
     log, cpu = run(opts, opts.luna, args, label, opts.jobs)
     seconds, rss = re.search(r'elapsed=([\d.]+)s peak_rss=(\d+) MiB', log).groups()
     timing = re.search(r'units: (\d+), products: (\d+)', log)

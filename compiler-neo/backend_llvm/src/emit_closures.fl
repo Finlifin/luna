@@ -73,6 +73,7 @@ impl:closures Writer {
         }
 
         let code_offset = if k == .pointer { 0u32 } else { self.function_offset(core)! }
+        let cap_align = if k == .pointer { 1u32 } else { m.layout(core)!.align }
         -- Finish all layout queries before opening the lambda's writer.
         -- Initializers are still evaluated in source order below.
         var capture_plans = Vec<Tuple<u32, LlvmTypeKind>>.with_capacity(captures);
@@ -101,6 +102,7 @@ impl:closures Writer {
         }
 
         let f = m.declare(name.as_str(), wire_ret, params.as_slice(), .fast, .role = .internal)!;
+        let _ = f.attribute(.nounwind);
         let code = self.ir.function_ptr(f);
         var image_slot: ?ir_helpers.SlotRef = null;
         var image = if k == .pointer {
@@ -136,14 +138,16 @@ impl:closures Writer {
         child.allocate_locals()!;
         var index = 0u32;
         if indirect_ret {
-            child.frame.result_address = addr_of(child.ir.param(.pointer, 0u32));
+            child.frame.result_address = addr_of(child.ir.param_aligned(.pointer, 0u32, result_plan.align));
             abi.parameter(m.ctx.*, result_plan, m.cfg.*.target.*, 0u32, f, null, .foreign = false)!;
             index += 1u32;
         }
         let context: ?PtrRef = if k == .pointer {
             null
         } else {
-            let cptr = addr_of(child.ir.param(.pointer, index));
+            let _ = f.parameter_attribute(index, .nonnull);
+            let _ = f.parameter_attribute(index, .align(cap_align));
+            let cptr = addr_of(child.ir.param_aligned(.pointer, index, cap_align));
             index += 1u32;
             cptr
         }
@@ -154,13 +158,18 @@ impl:closures Writer {
             continue while ty == .unit_type;
             let plan = param_plans.get(i).unwrap();
             abi.parameter(m.ctx.*, plan, m.cfg.*.target.*, index, f, null, .foreign = false)!;
-            let raw_arg = child.ir.param(plan.wire_ty, index);
-            let val = if plan.class == .indirect_byval {
-                child.ir.load(ty, addr_of(raw_arg))
+            let dst_slot = child.frame.slot(slot)!;
+            if plan.class == .indirect_byval {
+                let raw_arg = child.ir.param_aligned(plan.wire_ty, index, plan.align);
+                if ty.is_bytes() {
+                    child.ir.copy_mem(dst_slot.ptr, addr_of(raw_arg), ty.byte_size(m.bits()));
+                } else {
+                    child.ir.store_slot(dst_slot, child.ir.load(ty, addr_of(raw_arg)));
+                }
             } else {
-                child.ir.transfer(raw_arg, ty)
+                let raw_arg = child.ir.param(plan.wire_ty, index);
+                child.ir.store_slot(dst_slot, child.ir.transfer(raw_arg, ty));
             }
-            child.ir.store_slot(child.frame.slot(slot)!, val);
             index += 1u32;
         }
 

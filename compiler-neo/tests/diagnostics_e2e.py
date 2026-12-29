@@ -149,8 +149,9 @@ def compare(binary, directory):
     for name, (code, source) in (CASES | EXTRA).items():
         path = directory / f"{name}.fl"
         path.write_text(source)
-        flags = [path, "--format", "json", "--no-ansi", "-j", "2"]
-        command = ["dump", "iir", *flags, "--entry", "calculate"] if name == "decl" else ["check", *flags]
+        flags = [path, "--format", "json", "--color", "never", "-j", "2"]
+        oracle_flags = [path, "--format", "json", "--no-ansi", "-j", "2"]
+        command = ["dev", "dump", "iir", *flags, "--entry", "calculate"] if name == "decl" else ["check", *flags]
         if name == "decl":
             # A declaration alone is valid. It fails only as a lowering root.
             checked = execute(binary, "check", *flags)
@@ -159,14 +160,14 @@ def compare(binary, directory):
         response = execute(binary, *command)
         report = json.loads(response.stdout)
         assert response.returncode == int(code.startswith("E")), (name, report)
-        schema(report, source, command[0])
+        schema(report, source, "dev dump" if command[0] == "dev" else command[0])
         ds = report["diagnostics"]
         seen[name] = ds
         codes = [d["code"] for d in ds]
         assert code in codes, (name, codes, code)
         if name not in CASES:
             continue
-        oracle = execute(ORACLE, "check", *flags, "--sysroot", "library", "--cache-dir", directory / "cache")
+        oracle = execute(ORACLE, "check", *oracle_flags, "--sysroot", "library", "--cache-dir", directory / "cache")
         if oracle.stdout.strip():
             reference = json.loads(oracle.stdout)
             schema(reference)
@@ -179,7 +180,7 @@ def compare(binary, directory):
             # Compare lowering with lowering. Keep the separate check
             # calls above so an early rejection cannot masquerade as E8200.
             assert oracle.returncode == 0 and not original
-            lowered = execute(ORACLE, "dump", *flags, "--emit", "iir", "--entry", "calculate",
+            lowered = execute(ORACLE, "dump", *oracle_flags, "--emit", "iir", "--entry", "calculate",
                               "--sysroot", "library", "--cache-dir", directory / "cache")
             if lowered.stdout.strip().startswith(b"{"):
                 report = json.loads(lowered.stdout)
@@ -303,26 +304,26 @@ pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
         if needs_library:
             args += ["--sysroot", "library", "--cache-dir", directory / "stage1-cache"]
         if code in {"E5008", "E5009"}:
-            args = ["dump", "hir", path]
+            args = ["dev", "dump", "hir", path]
         if code in IIR_REPAIRS:
             checked = execute(binary, *args, "--format", "json")
             declaration = json.loads(checked.stdout)
             schema(declaration, source)
             assert checked.returncode == 0 and not declaration["diagnostics"], code
-            args = ["dump", "iir", path, "--entry", "main"]
+            args = ["dev", "dump", "iir", path, "--entry", "main"]
         if code in {"E2101", "E2211", "E2236", "E2501", "E2505", "E2511", "E7409"}:
             args += ["--sysroot", sysroot]
         if code == "E2290":
-            serial = execute(binary, *args, "--format", "json", "--no-ansi", "-j", "1")
+            serial = execute(binary, *args, "--format", "json", "--color", "never", "-j", "1")
             serial_report = json.loads(serial.stdout)
-            schema(serial_report, source, args[0])
+            schema(serial_report, source, "dev dump" if args[0] == "dev" else args[0])
             assert serial.returncode == 1
             args += ["-j", "4"]
         # A fresh cache checks the full sysroot before the first user file.
-        response = execute(binary, *args, "--format", "json", "--no-ansi",
+        response = execute(binary, *args, "--format", "json", "--color", "never",
                            timeout=240 if needs_library else 90)
         report = json.loads(response.stdout)
-        schema(report, source, args[0])
+        schema(report, source, "dev dump" if args[0] == "dev" else args[0])
         if code == "E2290":
             assert report["diagnostics"] == serial_report["diagnostics"]
         ds = report["diagnostics"]
@@ -362,7 +363,7 @@ pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
 
             def check_grammar(program, expected):
                 path.write_text(program)
-                result = execute(binary, *args, "--format", "json", "--no-ansi")
+                result = execute(binary, *args, "--format", "json", "--color", "never")
                 report = json.loads(result.stdout)
                 schema(report, program)
                 assert result.returncode == int(bool(expected))
@@ -403,7 +404,7 @@ pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
 
 def formats(binary, directory):
     def run(name, fmt, limit):
-        result = execute(binary, "check", directory / f"{name}.fl", "--no-ansi", "--format", fmt,
+        result = execute(binary, "check", directory / f"{name}.fl", "--color", "never", "--format", fmt,
                          "--max-diagnostics", str(limit))
         text = (result.stdout + result.stderr).decode()
         assert "\x1b" not in text
@@ -422,10 +423,10 @@ def formats(binary, directory):
     text = run("multi", "text", 1)
     assert "... 1 more diagnostic(s) omitted (increase --max-diagnostics to see all)" in text
     assert "2 errors, 0 warnings" in text
-    dump = execute(binary, "dump", "ast", directory / "condition.fl", "--format", "json")
+    dump = execute(binary, "dev", "dump", "ast", directory / "condition.fl", "--format", "json")
     tree = json.loads(dump.stdout)
     assert tree["warning_count"] == 1 and tree["output"].startswith("(file_scope ")
-    missing = execute(binary, "dump", "iir", directory / "decl.fl", "--entry", "calculte", "--format", "json")
+    missing = execute(binary, "dev", "dump", "iir", directory / "decl.fl", "--entry", "calculte", "--format", "json")
     entry = json.loads(missing.stdout)["diagnostics"][0]
     assert entry["code"] == "E4005" and "--entry calculate" in entry["helps"][0] and entry["labels"]
     assert "  help: did you mean" in run("resolve", "concise", 10)
@@ -449,7 +450,7 @@ def protocol(binary, name, requests):
                 uri = requests[i]["params"]["textDocument"]["uri"]
                 requests.insert(i + 1, dict(id=f"pull-{i}", method="textDocument/diagnostic",
                                             params=dict(textDocument=dict(uri=uri))))
-    response = execute(binary, name, "--no-cache", stdin=b"".join(map(encode, requests)))
+    response = execute(binary, "serve", name, "--no-cache", stdin=b"".join(map(encode, requests)))
     assert not response.returncode and not response.stderr, response.stderr
     output = response.stdout
     while output:
@@ -477,7 +478,7 @@ def cross_file(binary, directory):
     api.write_text("pub fn load(x:u32) -> u32 { x }\n")
 
     def check(*flags):
-        result = execute(binary, "check", package, "--format", "json", "--no-ansi", *flags)
+        result = execute(binary, "check", package, "--format", "json", "--color", "never", *flags)
         report = json.loads(result.stdout)
         assert result.returncode == 1
         schema(report)
@@ -593,7 +594,8 @@ if __name__ == "__main__":
         reports, gaps = compare(binary, work)
         quality(reports)
         exercised = source_cases(binary, work) | cross_file(binary, work)
-        catalog = json.loads(execute(binary, "explain", "--list", "--format", "json").stdout)["codes"]
+        catalog_resp = json.loads(execute(binary, "explain", "--list", "--format", "json").stdout)
+        catalog = catalog_resp.get("data", catalog_resp)["codes"]
         concrete = {item["code"] for item in catalog if not item["code"].endswith("000")}
         missing = sorted(concrete - exercised)
         print(f"Source matrix exercised {len(exercised)}/{len(concrete)} concrete rules through the Stage-1 CLI.")

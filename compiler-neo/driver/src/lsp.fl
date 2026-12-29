@@ -11,6 +11,7 @@ use rpc_status.RpcErr;
 use rpc_text.{
     Position,
     byte_to_utf16,
+    byte_to_utf16_in_text,
     diagnostics,
     edits,
     offset,
@@ -371,15 +372,15 @@ where
     lsp_sync.update(session, engine, file, name, version)
 }
 
-fn item_range(items: *Json, i: usize, out: *String) -> !RpcErr void {
-    let start = Position {
-        line: items.natural(i, "line").ok_or(RpcErr.Internal)!,
-        column: items.natural(i, "character").ok_or(RpcErr.Internal)!,
+fn item_range(engine: *DriverEngine, items: *Json, i: usize, out: *String) -> !RpcErr void {
+    let target = items.text(i, "file").ok_or(RpcErr.Internal)!;
+    let start_byte = items.natural(i, "byte_start").ok_or(RpcErr.Internal)!;
+    let end_byte = items.natural(i, "byte_end").ok_or(RpcErr.Internal)!;
+    let text = engine.read_text(target)! {
+        _ => return error RpcErr.Internal,
     }
-    let end = Position {
-        line: items.natural(i, "endLine").ok_or(RpcErr.Internal)!,
-        column: items.natural(i, "endCharacter").ok_or(RpcErr.Internal)!,
-    }
+    let start = byte_to_utf16_in_text(text.as_str(), start_byte).ok_or(RpcErr.Internal)!;
+    let end = byte_to_utf16_in_text(text.as_str(), end_byte).ok_or(RpcErr.Internal)!;
     range(out, start, end);
 }
 
@@ -397,6 +398,7 @@ fn symbol_kind(kind: str) -> u32 {
 
 fn render(
     session: *Session,
+    engine: *DriverEngine,
     cmd: DriverCommand,
     file: str,
     payload: str,
@@ -409,7 +411,7 @@ fn render(
 
     if cmd == .rename_cmd {
         var locations = lsp_locations.Locations {}
-        locations.ref.add(session, json.ref, list, replacement, true)!;
+        locations.ref.add(session, engine, json.ref, list, replacement, true)!;
         return locations.ref.finish(session, true);
     }
 
@@ -440,14 +442,14 @@ fn render(
                     ",\"kind\":{},\"selectionRange\":",
                     symbol_kind(json.text(i, "kind").unwrap_or("")),
                 );
-            item_range(json.ref, i, out.ref)!;
+            item_range(engine, json.ref, i, out.ref)!;
         } else {
             out.push_str("{\"uri\":");
             location.ref.write(out.ref, target, aliases);
         }
 
         out.push_str(",\"range\":");
-        item_range(json.ref, i, out.ref)!;
+        item_range(engine, json.ref, i, out.ref)!;
         out.push_str("}");
     }
 
@@ -455,7 +457,7 @@ fn render(
     out
 }
 
-fn render_document_highlights(file: str, payload: str) -> !RpcErr String {
+fn render_document_highlights(engine: *DriverEngine, file: str, payload: str) -> !RpcErr String {
     let json = Json.parse(payload).ok_or(RpcErr.Internal)!;
     let list = json.field(0usize, "items").ok_or(RpcErr.Internal)!;
     return error RpcErr.Internal while json.kind(list) != .array;
@@ -473,7 +475,7 @@ fn render_document_highlights(file: str, payload: str) -> !RpcErr String {
         first = false;
         let kind_num: u32 = if json.boolean(i, "definition") == true { 3u32 } else { 1u32 }
         out.push_str("{\"range\":");
-        item_range(json.ref, i, out.ref)!;
+        item_range(engine, json.ref, i, out.ref)!;
         std.fmt.format_into(out.ref, ",\"kind\":{}}}", kind_num);
     }
     out.push_str("]");
@@ -629,7 +631,7 @@ fn handle_workspace_symbol(
                 );
             location.ref.write(out.ref, target, aliases);
             out.push_str(",\"range\":");
-            item_range(sj.ref, i, out.ref)!;
+            item_range(engine, sj.ref, i, out.ref)!;
             out.push_str("}}");
         }
     }
@@ -1309,9 +1311,9 @@ where
         return reply.payload;
     }
     if is_highlight {
-        return render_document_highlights(file.as_str(), reply.payload.as_str());
+        return render_document_highlights(engine, file.as_str(), reply.payload.as_str());
     }
-    render(session, cmd, file.as_str(), reply.payload.as_str(), req.replacement, include)
+    render(session, engine, cmd, file.as_str(), reply.payload.as_str(), req.replacement, include)
 }
 
 test one_snapshot_updates_all_and_only_changed_open_diagnostics {
