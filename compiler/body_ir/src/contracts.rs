@@ -48,11 +48,16 @@ pub struct PredicateLabel {
     pub label: SymId,
 }
 
-/// Return reachability target (`&r T`) encoded as 3 `u32` words in `BodyIr.extra`.
+/// Return reachability target (`&r T`) encoded as 4 `u32` words in `BodyIr.extra`.
+///
+/// `success_only` is `true` when `&r` appeared inside an error qualifier (`!ρ (&r A)`),
+/// meaning `r` scopes only over the success branch and does NOT cover error payloads
+/// (Proposal 0017 §6). When `false` (`&r (!ρ A)` or `&r A`), `r` scopes over the whole outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ReachabilityEntry {
     pub view: ExprId,
     pub source: SourceRange,
+    pub success_only: bool,
 }
 
 /// Checked `outcomes` clause attached to a function or method body.
@@ -104,7 +109,7 @@ pub struct BodyContracts {
     pub postconditions: SmallRange,
     /// `ExprId` slice in `BodyIr.extra`.
     pub decreases: SmallRange,
-    /// `(ExprId, SourceRange.start, SourceRange.end)` triples (`len` = number of `u32` words = `3 * count`).
+    /// `(ExprId, SourceRange.start, SourceRange.end, success_only)` quads (`len` = `4 * count`).
     pub result_reachability: SmallRange,
     pub entry_snapshots: Vec<EntrySnapshot>,
     pub defaults: Vec<ParamDefault>,
@@ -161,13 +166,14 @@ impl<'a> BodyContractsRef<'a> {
     ) -> impl ExactSizeIterator<Item = ReachabilityEntry> + 'a {
         self.result_reachability
             .slice(extra)
-            .chunks_exact(3)
+            .chunks_exact(4)
             .map(|w| ReachabilityEntry {
                 view: ExprId(w[0]),
                 source: SourceRange {
                     start: w[1],
                     end: w[2],
                 },
+                success_only: w[3] != 0,
             })
     }
 

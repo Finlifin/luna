@@ -2045,7 +2045,7 @@ fn elaborate_expr_guarded(
                     elab.modal.insert(UnitModalFlags::IN_SPEC);
                     let mut target_irs: SmallVec<[ExprId; 4]> =
                         SmallVec::with_capacity(reach_targets.len());
-                    for (t_id, _) in reach_targets {
+                    for (t_id, _, _) in reach_targets {
                         if let Ok((t_ir, _)) = elaborate_expr(exec, elab, file, t_id, None) {
                             target_irs.push(t_ir);
                         }
@@ -18739,6 +18739,57 @@ fn finish_decl_call_with_carried_env(
                         crate::sigs::normalize_deferred_error_result(exec, elab.pt, def_core);
                     TypeRef::from_closed(def_core)
                 } else {
+                    let domain =
+                        subst_term(elab.pool(), elab.tid(), pd.domain, 0, &frozen_core_inputs);
+                    let carrier = fcu::runtime_env::quote_carrier(elab.pt.fcu, domain);
+                    let inner = match elab.pool().view(carrier) {
+                        TermData::Pointer(p) => p,
+                        _ => carrier,
+                    };
+                    let is_default_alloc_domain = inner == TermId::ANY_TYPE
+                        || matches!(
+                            elab.pool().view(inner),
+                            TermData::Bound { .. } | TermData::Rigid { .. }
+                        )
+                        || matches!(
+                            elab.pool().view(inner),
+                            TermData::Nominal { decl: d, .. }
+                                if elab.pt.fcu.protocols.default_allocator_decl == Some(d)
+                                    || elab.pt.fcu.decls.meta(d).is_some_and(|m| {
+                                        elab.pool().sym_str(m.name) == "SystemAllocator"
+                                            && elab
+                                                .pt
+                                                .fcu
+                                                .protocols
+                                                .builtin_implementation_packages
+                                                .contains(&m.pkg)
+                                    })
+                        );
+                    if !is_default_alloc_domain {
+                        if elab.undo.in_speculative_probe() {
+                            return Err(ElabError::TransitiveFail);
+                        }
+                        let param_name = pd
+                            .name
+                            .get()
+                            .map(|s| elab.pool().sym_str(s).to_string())
+                            .unwrap_or_else(|| format!("quote#{idx}"));
+                        let fn_name = elab
+                            .pt
+                            .fcu
+                            .decls
+                            .meta(decl)
+                            .map(|m| elab.pool().sym_str(m.name).to_string())
+                            .unwrap_or_else(|| format!("decl#{}", decl.0));
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2267),
+                            format!(
+                                "missing required quote binding `{param_name}` in call to `{fn_name}`"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
                     let gid = elab
                         .pt
                         .fcu
@@ -18822,6 +18873,56 @@ fn finish_decl_call_with_carried_env(
                     crate::sigs::normalize_deferred_error_result(exec, elab.pt, def_core);
                 TypeRef::from_closed(def_core)
             } else {
+                let domain = subst_term(elab.pool(), elab.tid(), pd.domain, 0, &frozen_core_inputs);
+                let carrier = fcu::runtime_env::quote_carrier(elab.pt.fcu, domain);
+                let inner = match elab.pool().view(carrier) {
+                    TermData::Pointer(p) => p,
+                    _ => carrier,
+                };
+                let is_default_alloc_domain = inner == TermId::ANY_TYPE
+                    || matches!(
+                        elab.pool().view(inner),
+                        TermData::Bound { .. } | TermData::Rigid { .. }
+                    )
+                    || matches!(
+                        elab.pool().view(inner),
+                        TermData::Nominal { decl: d, .. }
+                            if elab.pt.fcu.protocols.default_allocator_decl == Some(d)
+                                || elab.pt.fcu.decls.meta(d).is_some_and(|m| {
+                                    elab.pool().sym_str(m.name) == "SystemAllocator"
+                                        && elab
+                                            .pt
+                                            .fcu
+                                            .protocols
+                                            .builtin_implementation_packages
+                                            .contains(&m.pkg)
+                                })
+                    );
+                if !is_default_alloc_domain {
+                    if elab.undo.in_speculative_probe() {
+                        return Err(ElabError::TransitiveFail);
+                    }
+                    let param_name = pd
+                        .name
+                        .get()
+                        .map(|s| elab.pool().sym_str(s).to_string())
+                        .unwrap_or_else(|| format!("quote#{idx}"));
+                    let fn_name = elab
+                        .pt
+                        .fcu
+                        .decls
+                        .meta(decl)
+                        .map(|m| elab.pool().sym_str(m.name).to_string())
+                        .unwrap_or_else(|| format!("decl#{}", decl.0));
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2267),
+                        format!(
+                            "missing required quote binding `{param_name}` in call to `{fn_name}`"
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
                 let gid = elab
                     .pt
                     .fcu
@@ -21617,6 +21718,12 @@ fn collect_type_expr_runtime_args(
                 pending.push((*a, false));
                 continue;
             }
+            OwnedExprKind::TyClosureEnvironment(bindings) => {
+                for (_, ty) in bindings.iter().rev() {
+                    pending.push((*ty, false));
+                }
+                continue;
+            }
             OwnedExprKind::TyFn { params, .. } => {
                 for param in params.iter().rev() {
                     match &param.kind {
@@ -22617,18 +22724,29 @@ fn elaborate_closure_expr(
                                     elab.pool().view(exp_cap_ty),
                                     TermData::Bound { .. } | TermData::Rigid { .. }
                                 )
-                                && cap_ty != exp_cap_ty
                             {
-                                let exp_s = elab.format_term(exp_cap_ty);
-                                let got_s = elab.format_term(cap_ty);
-                                let diag = elab.emit_error(
-                                    span,
-                                    Some(2202),
-                                    format!(
-                                        "closure capture #{idx} type mismatch: expected `{exp_s}`, found `{got_s}`"
-                                    ),
-                                );
-                                return Err(ElabError::Failed(diag));
+                                let cap_tr = if term_contains_hole(elab.pool(), cap_ty, 0) {
+                                    TypeRef::new(cap_ty, merged_clos_env)
+                                } else {
+                                    TypeRef::from_closed(cap_ty)
+                                };
+                                let exp_cap_tr = if term_contains_hole(elab.pool(), exp_cap_ty, 0) {
+                                    TypeRef::new(exp_cap_ty, exp_raw.env)
+                                } else {
+                                    TypeRef::from_closed(exp_cap_ty)
+                                };
+                                if cap_tr != exp_cap_tr {
+                                    let exp_s = elab.format_type_ref(exp_cap_tr);
+                                    let got_s = elab.format_type_ref(cap_tr);
+                                    let diag = elab.emit_error(
+                                        span,
+                                        Some(2202),
+                                        format!(
+                                            "closure capture #{idx} type mismatch: expected `{exp_s}`, found `{got_s}`"
+                                        ),
+                                    );
+                                    return Err(ElabError::Failed(diag));
+                                }
                             }
                         }
                     }
@@ -33634,18 +33752,29 @@ fn unify_expected_inner(
                             elab.pool().view(exp_cap_ty),
                             TermData::Bound { .. } | TermData::Rigid { .. }
                         )
-                        && cap_ty != exp_cap_ty
                     {
-                        let exp_s = elab.format_term(exp_cap_ty);
-                        let got_s = elab.format_term(cap_ty);
-                        let diag = elab.emit_error(
-                            span,
-                            Some(2202),
-                            format!(
-                                "closure capture #{idx} type mismatch: expected `{exp_s}`, found `{got_s}`"
-                            ),
-                        );
-                        return Err(ElabError::Failed(diag));
+                        let cap_tr = if term_contains_hole(elab.pool(), cap_ty, 0) {
+                            TypeRef::new(cap_ty, found.env)
+                        } else {
+                            TypeRef::from_closed(cap_ty)
+                        };
+                        let exp_cap_tr = if term_contains_hole(elab.pool(), exp_cap_ty, 0) {
+                            TypeRef::new(exp_cap_ty, expected.env)
+                        } else {
+                            TypeRef::from_closed(exp_cap_ty)
+                        };
+                        if cap_tr != exp_cap_tr {
+                            let exp_s = elab.format_type_ref(exp_cap_tr);
+                            let got_s = elab.format_type_ref(cap_tr);
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2202),
+                                format!(
+                                    "closure capture #{idx} type mismatch: expected `{exp_s}`, found `{got_s}`"
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
                     }
                 }
             }
@@ -33662,13 +33791,17 @@ fn unify_expected_inner(
                     TermData::PureFunction(inner) | TermData::UnsafeFunction(inner) => inner,
                     _ => fnd_sig,
                 };
-                return unify_expected_inner(
-                    elab,
-                    TypeRef::new(fnd_inner, found.env),
-                    TypeRef::new(exp_inner, expected.env),
-                    span,
-                    false,
-                );
+                let fnd_sig_tr = if term_contains_hole(elab.pool(), fnd_inner, 0) {
+                    TypeRef::new(fnd_inner, found.env)
+                } else {
+                    TypeRef::from_closed(fnd_inner)
+                };
+                let exp_sig_tr = if term_contains_hole(elab.pool(), exp_inner, 0) {
+                    TypeRef::new(exp_inner, expected.env)
+                } else {
+                    TypeRef::from_closed(exp_inner)
+                };
+                return unify_expected_inner(elab, fnd_sig_tr, exp_sig_tr, span, false);
             }
         }
         (
@@ -33721,18 +33854,29 @@ fn unify_expected_inner(
                             elab.pool().view(exp_cap_ty),
                             TermData::Bound { .. } | TermData::Rigid { .. }
                         )
-                        && cap_ty != exp_cap_ty
                     {
-                        let exp_s = elab.format_term(exp_cap_ty);
-                        let got_s = elab.format_term(cap_ty);
-                        let diag = elab.emit_error(
-                            span,
-                            Some(2202),
-                            format!(
-                                "closure capture #{idx} type mismatch: expected `{exp_s}`, found `{got_s}`"
-                            ),
-                        );
-                        return Err(ElabError::Failed(diag));
+                        let cap_tr = if term_contains_hole(elab.pool(), cap_ty, 0) {
+                            TypeRef::new(cap_ty, found.env)
+                        } else {
+                            TypeRef::from_closed(cap_ty)
+                        };
+                        let exp_cap_tr = if term_contains_hole(elab.pool(), exp_cap_ty, 0) {
+                            TypeRef::new(exp_cap_ty, expected.env)
+                        } else {
+                            TypeRef::from_closed(exp_cap_ty)
+                        };
+                        if cap_tr != exp_cap_tr {
+                            let exp_s = elab.format_type_ref(exp_cap_tr);
+                            let got_s = elab.format_type_ref(cap_tr);
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2202),
+                                format!(
+                                    "closure capture #{idx} type mismatch: expected `{exp_s}`, found `{got_s}`"
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
                     }
                 }
             }

@@ -270,6 +270,7 @@ fn issue_0073_ascell_raw_addr_view_rejects_return_escape_and_block_uaf() {
         b.set_result_reachability(&[ReachabilityEntry {
             view: reach_v,
             source: SPAN,
+            success_only: false,
         }]);
         let z0 = b.emit_lit_i64(0, tr(TermId::USIZE), SPAN);
         let res = b.emit_record(view_decl, &[z0], tr(view_ty), SPAN);
@@ -300,6 +301,7 @@ fn issue_0073_ascell_raw_addr_view_rejects_return_escape_and_block_uaf() {
         b.set_result_reachability(&[ReachabilityEntry {
             view: reach_deref,
             source: SPAN,
+            success_only: false,
         }]);
         let p_rd = b.emit_local(p_self, tr(ptr_view_ty), SPAN);
         let deref = b.emit_read_ptr(p_rd, tr(view_ty), SPAN);
@@ -1219,6 +1221,7 @@ fn issue_0077_shortcircuit_and_or_diverging_rhs_preserves_escape_check() {
         b.set_result_reachability(&[ReachabilityEntry {
             view: reach_fb,
             source: SPAN,
+            success_only: false,
         }]);
         let local_x = b.push_local(LocalMeta::new(
             tr(TermId::I32),

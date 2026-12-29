@@ -689,6 +689,9 @@ pub enum SignatureGuarantee<'a> {
     /// a trait capability and a member of that trait, so this record
     /// needs no process-local DeclId. Arguments are direct parameter slots.
     BoundTraitEffect(u32, u32, &'a [u32]),
+    /// Parameter `param_slot` is a callable whose own return type explicitly
+    /// declares reachability on its parameter `cb_param_slot`.
+    CallbackParamReach(u32, u32),
 }
 
 impl<'a> SignatureGuarantee<'a> {
@@ -725,6 +728,7 @@ impl<'a> SignatureGuarantee<'a> {
                 out.extend([47, capability, member, slots.len() as u32]);
                 out.extend_from_slice(slots);
             }
+            Self::CallbackParamReach(param, cb_param) => out.extend([48, param, cb_param]),
             Self::TraitEffectArgs(member, slots) => {
                 out.extend([46, member, slots.len() as u32]);
                 out.extend_from_slice(slots);
@@ -834,6 +838,7 @@ impl<'a> SignatureGuarantee<'a> {
                             let n = *words.split_off_first()? as usize;
                             Self::BoundTraitEffect(slot, member, words.split_off(..n)?)
                         }
+                        48 => Self::CallbackParamReach(slot, *words.split_off_first()?),
                         46 => {
                             let n = *words.split_off_first()? as usize;
                             Self::TraitEffectArgs(slot, words.split_off(..n)?)
@@ -1409,4 +1414,14 @@ fn trait_effect_arguments_preserve_parameter_order_and_arity() {
             .is_none()
     );
     assert!(SignatureGuarantee::decode(&[46, 4, 2, 0]).next().is_none());
+
+    let cb_facts = [CallbackParamReach(0, 0), CallbackParamReach(2, 1)];
+    let mut cb_words = Vec::new();
+    for fact in cb_facts {
+        fact.encode(&mut cb_words);
+    }
+    assert_eq!(
+        SignatureGuarantee::decode(&cb_words).collect::<Vec<_>>(),
+        cb_facts
+    );
 }

@@ -1237,6 +1237,49 @@ fn substituting_effect_parameters_joins_nearest_layers_only() {
         assert_eq!(subst_term(&pool, tid, source, 0, &[x, x]), row(&equal));
         assert_eq!(subst_term(&pool, tid, source, 0, &[x, y]), row(&distinct));
     }
+
+    // Proposal 0017 §3: explicitly stacked `#ask<T> #ask<U> i32` MUST remain distinct from
+    // single-layer `#[ask<T>, ask<U>] i32` before substitution, retain TWO layers when `U = T`,
+    // and compress back to single-layer distinct ops when `T = i32, U = bool`.
+    let stacked_tu = pool.intern_term(
+        tid,
+        &TermKey::Computation {
+            effects: &[EffectOpRef {
+                decl: DeclId(103),
+                args: &[t],
+            }],
+            result: pool.intern_term(
+                tid,
+                &TermKey::Computation {
+                    effects: &[EffectOpRef {
+                        decl: DeclId(103),
+                        args: &[u],
+                    }],
+                    result: TermId::I32,
+                },
+            ),
+        },
+    );
+    let single_tu = row(&[t, u]);
+    assert_ne!(
+        stacked_tu, single_tu,
+        "`#ask<T> #ask<U> i32` must remain distinct from `#[ask<T>, ask<U>] i32` before substitution"
+    );
+    assert_eq!(
+        subst_term(&pool, tid, stacked_tu, 0, &[x, x]),
+        row(&[x, x]),
+        "`#ask<T> #ask<U> i32` must retain two layers after `U = T = i32`"
+    );
+    assert_eq!(
+        subst_term(&pool, tid, single_tu, 0, &[x, x]),
+        row(&[x]),
+        "`#[ask<T>, ask<U>] i32` must share one layer after `U = T = i32`"
+    );
+    assert_eq!(
+        subst_term(&pool, tid, stacked_tu, 0, &[x, y]),
+        row(&[x, y]),
+        "`#ask<T> #ask<U> i32` with provably distinct `T = i32, U = bool` normalizes cleanly"
+    );
 }
 
 #[test]

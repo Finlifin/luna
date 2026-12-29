@@ -51,10 +51,10 @@ pub struct ErrorRowSummary {
     pub tail_closed: bool,
 }
 
-/// Summary of an effect-row class: accumulated `(op_decl, arg_roots)` + tail root + closedness.
+/// Summary of an effect-row class: accumulated `(op_decl, arg_roots, effective_layer)` + tail root + closedness.
 #[derive(Clone, Debug)]
 pub struct EffectRowSummary {
-    pub ops: Vec<(DeclId, SmallVec<[NodeId; 2]>)>,
+    pub ops: Vec<(DeclId, SmallVec<[NodeId; 2]>, u32)>,
     pub tail_root: NodeId,
     pub tail_closed: bool,
 }
@@ -206,7 +206,7 @@ pub fn extract_effect_row<W: PtcQueryWorld + ?Sized>(
     start: NodeId,
     budget: &mut Budget,
 ) -> Result<EffectRowSummary, QueryOutcome> {
-    let mut ops: Vec<(DeclId, SmallVec<[NodeId; 2]>)> = Vec::new();
+    let mut raw_ops: Vec<(DeclId, SmallVec<[NodeId; 2]>, u32)> = Vec::new();
     let mut cur = egraph.find(start);
     let mut first_node = Some(start);
     let mut visited = BTreeSet::new();
@@ -241,6 +241,7 @@ pub fn extract_effect_row<W: PtcQueryWorld + ?Sized>(
             break;
         };
         if let TermData::Computation { effects, .. } = world.pool().view(tr.core) {
+            let prefix_len = raw_ops.len();
             for op in effects {
                 let mut arg_roots = SmallVec::with_capacity(op.args.len());
                 for arg in op.args {
@@ -255,15 +256,61 @@ pub fn extract_effect_row<W: PtcQueryWorld + ?Sized>(
                     )?;
                     arg_roots.push(egraph.find(arg_node));
                 }
-                ops.push((op.decl, arg_roots));
+                let shift = raw_ops[..prefix_len]
+                    .iter()
+                    .filter(|(pd, pa, _)| {
+                        !effect_ops_provably_distinct(egraph, *pd, pa, op.decl, &arg_roots)
+                    })
+                    .map(|(_, _, pl)| pl + 1)
+                    .max()
+                    .unwrap_or(0);
+                raw_ops.push((op.decl, arg_roots, op.layer + shift));
             }
         }
         cur = egraph.find(res_child);
     }
 
+    // Deduplicate same-layer entries that became equal in EUF (`#[ask<T>, ask<U>]` with `T == U`),
+    // while keeping explicitly stacked layers distinct (`#ask<T> #ask<U>` has layers `0, 1`).
+    let mut deduped: Vec<(DeclId, SmallVec<[NodeId; 2]>, u32)> = Vec::with_capacity(raw_ops.len());
+    for (decl, args, layer) in raw_ops {
+        if !deduped
+            .iter()
+            .any(|(pd, pa, pl)| *pl == layer && effect_ops_equal(egraph, *pd, pa, decl, &args))
+        {
+            deduped.push((decl, args, layer));
+        }
+    }
+
+    // Compress effective layer indices modulo `egraph` distinctness facts:
+    // if `T != U` is currently assumed, `#ask<T> #ask<U>` compresses `(ask<U>, 1) -> (ask<U>, 0)`.
+    // Retracting `T != U` restores `layer = 1` automatically on the next check.
+    let raw_layers: SmallVec<[u32; 8]> = deduped.iter().map(|(_, _, l)| *l).collect();
+    for i in 0..deduped.len() {
+        if raw_layers[i] == 0 {
+            deduped[i].2 = 0;
+            continue;
+        }
+        let mut compressed = 0u32;
+        for j in 0..i {
+            if raw_layers[j] < raw_layers[i]
+                && !effect_ops_provably_distinct(
+                    egraph,
+                    deduped[j].0,
+                    &deduped[j].1,
+                    deduped[i].0,
+                    &deduped[i].1,
+                )
+            {
+                compressed = compressed.max(deduped[j].2 + 1);
+            }
+        }
+        deduped[i].2 = compressed;
+    }
+
     let tail_closed = is_closed_non_effect_class(world, egraph, cur);
     Ok(EffectRowSummary {
-        ops,
+        ops: deduped,
         tail_root: cur,
         tail_closed,
     })
@@ -300,23 +347,24 @@ fn effect_ops_provably_distinct(
         .any(|(&a, &b)| egraph.are_provably_distinct(a, b))
 }
 
-/// Exact trace-monoid word equivalence modulo adjacent swaps of provably distinct effect ops.
+/// Exact trace-monoid word equivalence modulo adjacent swaps of provably distinct effect ops
+/// and effective layer matching modulo EUF.
 fn effect_rows_provably_equivalent(
     egraph: &EGraph,
-    ops_a: &[(DeclId, SmallVec<[NodeId; 2]>)],
-    ops_b: &[(DeclId, SmallVec<[NodeId; 2]>)],
+    ops_a: &[(DeclId, SmallVec<[NodeId; 2]>, u32)],
+    ops_b: &[(DeclId, SmallVec<[NodeId; 2]>, u32)],
 ) -> bool {
     if ops_a.len() != ops_b.len() {
         return false;
     }
     let mut used: SmallVec<[bool; 8]> = smallvec::smallvec![false; ops_b.len()];
-    for (da, aa) in ops_a {
+    for (da, aa, la) in ops_a {
         let mut matched = false;
-        for (j, (db, ab)) in ops_b.iter().enumerate() {
+        for (j, (db, ab, lb)) in ops_b.iter().enumerate() {
             if used[j] {
                 continue;
             }
-            if effect_ops_equal(egraph, *da, aa, *db, ab) {
+            if *la == *lb && effect_ops_equal(egraph, *da, aa, *db, ab) {
                 used[j] = true;
                 matched = true;
                 break;
@@ -335,33 +383,57 @@ fn effect_rows_provably_equivalent(
 /// Sound conflict test for two closed-tail `Computation` effect rows in the same EUF class.
 fn effect_rows_provably_conflict(
     egraph: &EGraph,
-    ops_a: &[(DeclId, SmallVec<[NodeId; 2]>)],
-    ops_b: &[(DeclId, SmallVec<[NodeId; 2]>)],
+    ops_a: &[(DeclId, SmallVec<[NodeId; 2]>, u32)],
+    ops_b: &[(DeclId, SmallVec<[NodeId; 2]>, u32)],
 ) -> bool {
-    if ops_a.len() != ops_b.len() {
-        return true;
-    }
-    // Distinct nominal `DeclId`s can never unify, so per-decl multiplicity must match exactly.
-    for (da, _) in ops_a {
-        let ca = ops_a.iter().filter(|(d, _)| d == da).count();
-        let cb = ops_b.iter().filter(|(d, _)| d == da).count();
-        if ca != cb {
+    let decl_bounds =
+        |ops: &[(DeclId, SmallVec<[NodeId; 2]>, u32)], decl: DeclId| -> (usize, usize) {
+            let matching: SmallVec<[&(DeclId, SmallVec<[NodeId; 2]>, u32); 8]> =
+                ops.iter().filter(|(d, _, _)| *d == decl).collect();
+            let max_mult = matching.len();
+            if max_mult == 0 {
+                return (0, 0);
+            }
+            let mut seen_layers: SmallVec<[u32; 8]> = SmallVec::new();
+            let mut min_mult = 0usize;
+            for (_, _, layer) in &matching {
+                if !seen_layers.contains(layer) {
+                    seen_layers.push(*layer);
+                    let at_layer: SmallVec<[&(DeclId, SmallVec<[NodeId; 2]>, u32); 4]> = matching
+                        .iter()
+                        .copied()
+                        .filter(|(_, _, l)| l == layer)
+                        .collect();
+                    let all_distinct = at_layer.iter().enumerate().all(|(i, (da, aa, _))| {
+                        at_layer[i + 1..].iter().all(|(db, ab, _)| {
+                            effect_ops_provably_distinct(egraph, *da, aa, *db, ab)
+                        })
+                    });
+                    min_mult += if all_distinct { at_layer.len() } else { 1 };
+                }
+            }
+            (min_mult, max_mult)
+        };
+    for (decl, _, _) in ops_a.iter().chain(ops_b.iter()) {
+        let (min_a, max_a) = decl_bounds(ops_a, *decl);
+        let (min_b, max_b) = decl_bounds(ops_b, *decl);
+        if min_a > max_b || min_b > max_a {
             return true;
         }
     }
     // Any op provably distinct from every op on the other side witnesses a conflict.
-    let absent_a = ops_a.iter().any(|(da, aa)| {
+    let absent_a = ops_a.iter().any(|(da, aa, _)| {
         ops_b
             .iter()
-            .all(|(db, ab)| effect_ops_provably_distinct(egraph, *da, aa, *db, ab))
+            .all(|(db, ab, _)| effect_ops_provably_distinct(egraph, *da, aa, *db, ab))
     });
     if absent_a {
         return true;
     }
-    ops_b.iter().any(|(db, ab)| {
+    ops_b.iter().any(|(db, ab, _)| {
         ops_a
             .iter()
-            .all(|(da, aa)| effect_ops_provably_distinct(egraph, *db, ab, *da, aa))
+            .all(|(da, aa, _)| effect_ops_provably_distinct(egraph, *db, ab, *da, aa))
     })
 }
 
@@ -706,10 +778,10 @@ pub fn check_rows<W: PtcQueryWorld + ?Sized>(
             if !(sa.tail_closed || egraph.same_class(sa.tail_root, sb.tail_root)) {
                 continue;
             }
-            let subset = sa.ops.iter().all(|(op_a, args_a)| {
+            let subset = sa.ops.iter().all(|(op_a, args_a, _)| {
                 sb.ops
                     .iter()
-                    .any(|(op_b, args_b)| effect_ops_equal(egraph, *op_a, args_a, *op_b, args_b))
+                    .any(|(op_b, args_b, _)| effect_ops_equal(egraph, *op_a, args_a, *op_b, args_b))
             });
             if subset {
                 eff_sub_adj.entry(a).or_default().insert(b);
@@ -727,8 +799,8 @@ pub fn check_rows<W: PtcQueryWorld + ?Sized>(
         let sa = &eff_summaries[&egraph.find(a)];
         let sb = &eff_summaries[&egraph.find(b)];
         if sb.tail_closed {
-            for (op_a, args_a) in &sa.ops {
-                let provably_absent = sb.ops.iter().all(|(op_b, args_b)| {
+            for (op_a, args_a, _) in &sa.ops {
+                let provably_absent = sb.ops.iter().all(|(op_b, args_b, _)| {
                     effect_ops_provably_distinct(egraph, *op_a, args_a, *op_b, args_b)
                 });
                 if provably_absent {
@@ -752,7 +824,7 @@ pub fn check_rows<W: PtcQueryWorld + ?Sized>(
         known_eff_members
             .entry(node)
             .or_default()
-            .extend(summary.ops.iter().cloned());
+            .extend(summary.ops.iter().map(|(d, a, _)| (*d, a.clone())));
     }
     for (row, op, args) in &pos_eff_contains {
         known_eff_members
@@ -785,7 +857,7 @@ pub fn check_rows<W: PtcQueryWorld + ?Sized>(
         if summary.tail_closed {
             for (op, args) in ops {
                 budget.tick()?;
-                let provably_absent = summary.ops.iter().all(|(op_b, args_b)| {
+                let provably_absent = summary.ops.iter().all(|(op_b, args_b, _)| {
                     effect_ops_provably_distinct(egraph, *op, args, *op_b, args_b)
                 });
                 if provably_absent {
@@ -836,8 +908,8 @@ pub fn check_rows<W: PtcQueryWorld + ?Sized>(
         let sa = &eff_summaries[&a];
         let sb = &eff_summaries[&b];
         if sa.tail_closed && sb.tail_closed {
-            let all_distinct = sa.ops.iter().all(|(op_a, args_a)| {
-                sb.ops.iter().all(|(op_b, args_b)| {
+            let all_distinct = sa.ops.iter().all(|(op_a, args_a, _)| {
+                sb.ops.iter().all(|(op_b, args_b, _)| {
                     effect_ops_provably_distinct(egraph, *op_a, args_a, *op_b, args_b)
                 })
             });
