@@ -64,17 +64,28 @@ fn select_scratch(
     vector: ?PReg,
     vector2: ?PReg,
 ) -> ?PReg {
-    if cls.bank_index() == 1usize {
-        if free_scratch(moves, pending, vector) is r? do {
-            return r;
-        }
-        return free_scratch(moves, pending, vector2);
+    let bk = cls.bank_index();
+    when {
+        bk == 1usize => {
+            if free_scratch(moves, pending, vector) is r? do {
+                return r;
+            }
+            free_scratch(moves, pending, vector2)
+        },
+        bk == 0usize => {
+            if free_scratch(moves, pending, primary) is r? do {
+                return r;
+            }
+            free_scratch(moves, pending, secondary)
+        },
+        bk == 2usize => {
+            if free_scratch(moves, pending, PReg.kmask_reg(7u8)) is r? do {
+                return r;
+            }
+            free_scratch(moves, pending, PReg.kmask_reg(6u8))
+        },
+        else => null,
     }
-    return null while cls.bank_index() != 0usize;
-    if free_scratch(moves, pending, primary) is r? do {
-        return r;
-    }
-    free_scratch(moves, pending, secondary)
 }
 
 -- Rideau/Serpette/Leroy (JAR '08) parallel move lowering.
@@ -182,8 +193,9 @@ pub fn lower_parallel_moves(
             }
         } else if head.src.as_reg() is ra? do {
             if head.dst.as_reg() is rb? do {
-                if head.reg_class.bank_index() == 0usize {
-                    -- Zero-scratch x86-64 GPR swap cycle reduction: shrinks L-cycle to (L-1)-cycle.
+                if head.reg_class.bank_index() <= 2usize {
+                    -- Zero-scratch swap cycle reduction (GPR `xchg` or stack-backed swap for VEC/KMASK):
+                    -- shrinks an L-cycle to an (L-1)-cycle.
                     out.push(.swap_regs { a: ra, b: rb, reg_class: head.reg_class });
                     let _ = pending.swap_remove(0usize);
                     var k = pending.len();
@@ -823,8 +835,8 @@ where
                         let slot = func
                             .try_add_spill_slot(
                                 SpillSlotDesc {
-                                    size_bytes: 8u32,
-                                    align_bytes: 8u32,
+                                    size_bytes: reg_class.byte_size(),
+                                    align_bytes: reg_class.align_bytes(),
                                     kind: .parmov_scratch,
                                 }
                             )! {

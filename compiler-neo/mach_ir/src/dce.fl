@@ -451,7 +451,7 @@ where
 
 const NO_SPILL_SLOT: u32 = u32.MAX;
 
-pure fn is_forwardable_spill_class(cls: RegClass) -> bool = cls matches .gpr64 or .vec128 or .vec256;
+pure fn is_forwardable_spill_class(cls: RegClass) -> bool = cls matches .gpr64 or .vec128 or .vec256 or .vec512;
 
 fn is_eligible_spill_slot(
     func: *MachFunc<.A = A, .allocator = alloc>,

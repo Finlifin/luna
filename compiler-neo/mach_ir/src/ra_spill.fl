@@ -237,7 +237,7 @@ fn reload_copy_destination(
     let dst = func.operands.get(first)?;
     return null while dst.role != .def_vreg or src.role != .use_vreg or dst.reg_class != src.reg_class;
     let cls = dst.reg_class;
-    return null while not (cls matches .gpr64 or .vec128 or .vec256);
+    return null while not (cls matches .gpr64 or .vec128 or .vec256 or .vec512);
     let v = dst.as_vreg()?;
     return null while func.vreg_class(v) != cls or func.vreg_class(src.as_vreg()?) != cls;
     let reg = func.assigned_loc(v)?.as_reg()?;

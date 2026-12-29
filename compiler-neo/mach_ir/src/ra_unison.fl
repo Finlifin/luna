@@ -290,7 +290,8 @@ fn search_joint(
         let u = item.local;
         continue while rem_in.get(u).unwrap() != 0u16;
         let d = item.desc;
-        let issue_cyc = table.earliest_issue(ready_cyc.get(u).unwrap(), d.uops, d.port_mask);
+        let issue_cyc? = table.earliest_issue_checked(ready_cyc.get(u).unwrap(), d.uops.as(u16), d.port_mask)
+        else { continue; }
         let finish_cyc = issue_cyc + d.latency.as(u32);
         let lb = issue_cyc + item.tail_cycles;
 

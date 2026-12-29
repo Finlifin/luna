@@ -652,7 +652,7 @@ where
                     continue while constraints.get(av.index()).unwrap().spill_protected;
                     continue while has_any_split_for_vreg(loop_splits, av);
                     let acls = func.vreg_class(av).unwrap_or(.gpr64);
-                    continue while not (acls matches .gpr32 or .gpr64 or .vec128 or .vec256);
+                    continue while not (acls matches .gpr32 or .gpr64 or .vec128 or .vec256 or .vec512);
                     if func.assigned_loc(av) is aloc? do {
                         if aloc.as_reg() is ap? do {
                             continue while ap.bank_bits().as(usize) != bk;
@@ -773,7 +773,7 @@ fn pick_split_reg(
         or rule.spill_protected
         or rule.call_weight == 0u64
         or rule.call_weight == u64.MAX
-        or not (cls matches .gpr32 or .gpr64 or .vec128 or .vec256);
+        or not (cls matches .gpr32 or .gpr64 or .vec128 or .vec256 or .vec512);
     let bank = cls.bank_index();
 
     -- The allocator charges double for both vector stores and loads.
