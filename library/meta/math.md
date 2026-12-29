@@ -105,3 +105,35 @@ and a binary16 fused result whose unfused product would overflow. The
 `library_meta_math` source tests additionally check exact result-format bits;
 this coverage does not extend the admitted domain of transcendental or
 `powi` wrappers to half formats.
+
+## Ordered list search
+
+`meta.math.algo` searches a `meta.List<T>` at comptime. Indices and insertion
+positions are exact `Integer` values. The default order is ascending
+`ComptimeOrd`. Pass the key by value.
+
+```flurry
+comptime fn count_threes() -> Integer {
+    let values: meta.List<Integer> = [1, 3, 3, 7];
+    let start = meta.math.algo.lower_bound(values, 3);
+    let end = meta.math.algo.upper_bound(values, 3);
+    end - start
+}
+```
+
+- `binary_search(values, key)` returns `meta.math.algo.BinarySearch`.
+  A hit gives `.found(i)` for any matching index. A miss gives
+  `.not_found(i)` at the sorted insertion position.
+- `lower_bound` and `upper_bound` locate the first element greater than
+  or equal to the key and the first strictly greater element, respectively.
+  The two positions coincide for an absent key.
+- `binary_search_by(values, compare)` takes a comptime callback from `T` to
+  `Order`. In index order its results must form consecutive runs of
+  `.less`, `.equal` and `.greater`. Any run may be empty.
+- `partition_point(values, pred)` returns the length of the true prefix
+  when every remaining element tests false.
+
+These searches make O(log n) probes and rely on the caller to establish
+the ordering or partition. Empty lists make no calls. A boundary may equal
+the list length. See [runtime slice search](../builtin/math.md#有序切片查找)
+and the [two-stage tests](../../tests/language/math_algo.fl).

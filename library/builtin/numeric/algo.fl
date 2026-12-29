@@ -1,0 +1,39 @@
+use mem.slice.Slice;
+use numeric.comparison.{Ord, Order}
+use primitives.{Type, bool, usize}
+
+pub use mem.slice.BinarySearch;
+
+-- A hit may be any equal element. A miss carries the insertion index.
+pub fn binary_search(values: Slice<T>, needle: *T) -> BinarySearch where T :- Ord {
+    values.binary_search(needle)
+}
+
+-- Compare the probed element to the target in the slice's sort order.
+pub fn binary_search_by(values: Slice<T>, lambda compare: %c fn(*T) -> Order) -> BinarySearch
+where
+    T,
+    c: Type.vars.Closure,
+    requires repeatable(compare),
+{
+    values.binary_search_by(compare)
+}
+
+-- Return the length of the true prefix. The suffix must be entirely false.
+pub fn partition_point(values: Slice<T>, lambda pred: %c fn(*T) -> bool) -> usize
+where
+    T,
+    c: Type.vars.Closure,
+    requires repeatable(pred),
+{
+    values.partition_point(pred)
+}
+
+-- On a sorted slice the matching range is [lower_bound, upper_bound).
+pub fn lower_bound(values: Slice<T>, needle: *T) -> usize where T :- Ord {
+    values.partition_point(|value: *T| T.as(Ord).lt(value, needle))
+}
+
+pub fn upper_bound(values: Slice<T>, needle: *T) -> usize where T :- Ord {
+    values.partition_point(|value: *T| not T.as(Ord).lt(needle, value))
+}

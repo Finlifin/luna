@@ -272,6 +272,10 @@ pub mod runtime;
 pub mod structs;
 
 pub mod math {
+    pub mod algo {
+        pub use numeric.algo.{BinarySearch, binary_search, binary_search_by, lower_bound, partition_point, upper_bound}
+    }
+
     pub mod consts {
         pub use ..math_consts.{bf16, f16, f32, f64, float}
     }

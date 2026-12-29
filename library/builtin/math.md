@@ -78,3 +78,31 @@ Flurry 的半精度 lowering 在 f64 中精确表示乘积，再用 TwoSum 保�
 残差；缩窄前采用 round-to-odd 保留结果位于目标舍入中点哪一侧的信息。
 bf16 直接从该 f64 中间值缩窄，不再经过 f32。特殊值和有符号零遵循
 融合乘加规则；不把 NaN 载荷作为接口承诺。
+
+## 有序切片查找
+
+`builtin.math.algo` 通过默认导入的 `math.algo` 访问。传入 `Slice<T>` 和
+`*T` 查找键，按 `Ord` 升序查找。函数只借用元素，无需 `T :- Copy`。
+
+```flurry
+let data = [1i32, 3i32, 3i32, 7i32];
+let values = data.as_slice();
+let key = 3i32;
+let hit = math.algo.binary_search(values, key.ref);
+let start = math.algo.lower_bound(values, key.ref);  -- 1
+let end = math.algo.upper_bound(values, key.ref);    -- 3
+```
+
+- `binary_search` 返回 `math.algo.BinarySearch`，与 `builtin.mem.BinarySearch`
+  是同一类型。命中返回 `.found(i)`，重复值可命中任意一个。未命中返回
+  `.not_found(i)`，其中 `i` 是保持有序的插入位置。
+- `lower_bound` 返回第一个不小于键的位置，`upper_bound` 返回第一个大于键的
+  位置。匹配区间为 `[start, end)`，键不存在时两者相等。
+- `binary_search_by(values, compare)` 用 `compare(*T) -> Order` 自定义顺序。
+  按切片下标从小到大，比较结果应依次为 `.less`、`.equal`、`.greater`，
+  每段可为空。例如降序切片可用 `|v: *i32| key.cmp(v)`。
+- `partition_point(values, pred)` 接受先真后假的谓词，返回真前缀的长度。
+
+下标为 `usize`，插入位置和分界点可等于切片长度。以上操作均使用二分查找，
+比较次数为 O(log n)，不扫描验证有序性。空切片不调用回调。
+编译期列表接口见 [meta.math.algo](../meta/math.md#ordered-list-search)。
