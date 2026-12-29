@@ -139,7 +139,7 @@ def main():
         (consumer / "package.fl").write_text(manifest)
         (consumer / "src").mkdir()
         (consumer / "src/lib.fl").write_text(
-            "use mml.replay;\nuse std.prelude.*;\nuse std.panic.{assert, assert_eq}\n"
+            (PACKAGE / "tests/consumer.fl").read_text()
             + "\n".join(tests) + "\n")
         result = subprocess.run([
             sys.executable, "-B", "development/reproduce.py", "--timeout", "120",
@@ -149,7 +149,7 @@ def main():
         print(result.stdout, result.stderr, end="")
         report = Path(json.loads(result.stdout.splitlines()[-1])["report"]).parent
         out = (report / "stdout.log").read_text()
-        if result.returncode or f"{len(cases)} passed" not in out:
+        if result.returncode or f"{len(cases) + 1} passed" not in out:
             sys.exit(out + (report / "stderr.log").read_text())
 
         # Also verify that compile-time `require_derived` statically blocks invalid proofs.
@@ -172,7 +172,7 @@ const BAD: usize = comptime {
         if reject.returncode == 0 or "negative recursive set-variable occurrence" not in err_log:
             sys.exit(f"expected comptime rejection, got rc={reject.returncode}:\n{err_log}")
 
-        print(f"matched {len(cases)} cases, depth-128 DAG, and comptime rejection gate")
+        print(f"matched {len(cases)} cases, public induction API, depth-128 DAG, and comptime rejection gate")
 
 
 if __name__ == "__main__":

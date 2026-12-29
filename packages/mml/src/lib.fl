@@ -4,6 +4,7 @@ pub use comptime_dsl.{
     CtSequent,
     CtSetVar,
     CtTheory,
+    CtV1Judgment,
     ct_check_import,
     ct_derive_global,
     ct_export_v1_proof,
@@ -15,6 +16,7 @@ pub use comptime_dsl.{
 pub use deduction.{Line, Rule, Sequent, derive_global, try_derive_global}
 pub use errors.{Limits, ReplayErr}
 pub use imports.{GlobalTask, TheoremArtifact}
+pub use induction.{CtInduction, CtProof, CtRowRef}
 pub use kernel.{CheckedJudgment, replay, try_replay}
 pub use wire.{
     V1Fact,

@@ -1,7 +1,7 @@
 use calculus.Formula;
 use comptime_dsl.{CtTheory, ct_check_import, ct_derive_global, ct_export_v1_proof, ct_export_v1_task, require_derived, require_replayed_v1}
 use deduction.Line;
-use errors.ReplayErr;
+use errors.{Limits, ReplayErr}
 use kernel.replay;
 use meta.{ComptimeEq, List}
 use std.panic.{assert, assert_eq}
@@ -127,16 +127,41 @@ comptime fn ct_verify_binder_hygiene() -> bool {
     is_replay_err(bad_imp, ReplayErr.TaskMismatch)
 }
 
-const CT_TASK_BYTES: List<u8> = comptime {
-    ct_export_v1_task(
-        [.atom(9u32), .atom(8u32), .bound, .prev(2u32), .join(0u32, 3u32), .prev(1u32)],
-        [V1Fact { lhs: 5u32, rhs: 1u32 }, V1Fact { lhs: 0u32, rhs: 1u32 }],
-        4u32,
-        1u32,
-    )
+comptime fn reachability() -> !ReplayErr Tuple<List<u8>, List<u8>> {
+    var t = CtTheory.new();
+    let target = t.atom(9u32);
+    let _ = t.neg(target);
+    let region = t.atom(8u32);
+    let x = t.open_set();
+    let body = t.either(target, t.prev(t.use_set(x)!));
+    let reaches = t.close_least(x, body)!;
+    let goal = t.implies(reaches, region);
+    let seed = t.implies(target, region);
+    let step = t.implies(t.prev(region), region);
+
+    let task = t.induction(goal, .premises = [step, seed])!;
+    var proof = task.proof();
+    let base = proof.fact(seed)!;
+    let next = proof.fact(step)!;
+    let both = proof.merge(base, next)!;
+    let code = proof.park(both)!;
+    let _ = task.require(code);
+    (task.encode(), code)
 }
 
-const CT_PROOF_BYTES: List<u8> = comptime { ct_export_v1_proof(CT_TASK_BYTES, [.fact(1u32), .fact(0u32), .merge(0u32, 1u32), .park(2u32)]) }
+const CT_BYTES: Tuple<List<u8>, List<u8>> = comptime {
+    reachability()! {
+        e => meta.compilation.err(errors.replay_err_message(e)),
+    }
+}
+const CT_TASK_BYTES: List<u8> = comptime {
+    let (task, _) = CT_BYTES;
+    task
+}
+const CT_PROOF_BYTES: List<u8> = comptime {
+    let (_, proof) = CT_BYTES;
+    proof
+}
 
 const CT_TASK_LEN: usize = comptime { CT_TASK_BYTES.len().as(usize) }
 const CT_PROOF_LEN: usize = comptime { CT_PROOF_BYTES.len().as(usize) }
@@ -147,6 +172,19 @@ test comptime_scoped_dsl_and_cross_stage_certificate_replay {
 
     let hygiene_ok = comptime { ct_verify_binder_hygiene() }
     assert(hygiene_ok);
+
+    let canonical = comptime {
+        let expected =
+            ct_export_v1_task(
+                [.atom(9u32), .atom(8u32), .bound, .prev(2u32), .join(0u32, 3u32), .prev(1u32)],
+                [V1Fact { lhs: 5u32, rhs: 1u32 }, V1Fact { lhs: 0u32, rhs: 1u32 }],
+                4u32,
+                1u32,
+            );
+        let proof = ct_export_v1_proof(expected, [.fact(1u32), .fact(0u32), .merge(0u32, 1u32), .park(2u32)]);
+        CT_TASK_BYTES.as(ComptimeEq).eq(expected) and CT_PROOF_BYTES.as(ComptimeEq).eq(proof)
+    }
+    assert(canonical);
 
     let ct_v1_deps = comptime {
         let j = require_replayed_v1(CT_TASK_BYTES, CT_PROOF_BYTES);
@@ -167,4 +205,41 @@ test comptime_scoped_dsl_and_cross_stage_certificate_replay {
     assert_eq(rt_checked.body, 4u32);
     assert_eq(rt_checked.upper, 1u32);
     assert_eq(rt_checked.assumptions().len(), 2usize);
+}
+
+comptime fn induction_boundaries() -> !ReplayErr bool {
+    var t = CtTheory.new();
+    let seed = t.atom(7u32);
+    let other = t.atom(8u32);
+    let x = t.open_set();
+    let vx = t.use_set(x)!;
+    let body = t.either(seed, vx);
+    return false while not is_replay_err(t.induction(body), ReplayErr.LocalScope);
+    let mu = t.close_least(x, body)!;
+    let goal = t.implies(mu, seed);
+    let bad = t.implies(vx, seed);
+    return false while not is_replay_err(t.induction(goal, .premises = [bad]), ReplayErr.OpenPattern);
+    return false while not is_replay_err(t.induction(t.implies(mu, body)), ReplayErr.OpenPattern);
+    return false while not is_replay_err(t.induction(t.implies(mu, t.neg(seed))), ReplayErr.InvalidEncoding);
+    return false while not is_replay_err(t.induction(t.implies(seed, seed)), ReplayErr.WrongGoal);
+    return false while not is_replay_err(t.induction(t.implies(mu, 999usize)), ReplayErr.BadReference);
+
+    let task = t.induction(goal)!;
+    var p = task.proof();
+    return false while not is_replay_err(p.fact(goal), ReplayErr.BadReference);
+    return false while not is_replay_err(p.refl(other), ReplayErr.BadReference);
+    return false while not is_replay_err(p.refl(body), ReplayErr.OpenPattern);
+    let same = p.refl(seed)!;
+    return false while not is_replay_err(task.replay(p.park(same)!), ReplayErr.WrongGoal);
+    let joined = p.merge(same, same)!;
+    let code = p.park(joined)!;
+    return false while not is_replay_err(task.replay(code, .limits = Limits { steps: 2usize }), ReplayErr.Budget);
+    return false while not is_replay_err(task.replay(CT_PROOF_BYTES), ReplayErr.TaskMismatch);
+    let closed = task.replay(code)!;
+    closed.used_assumptions.is_empty()
+}
+
+test induction_keeps_the_task_separate_from_candidate_rows {
+    let ok = comptime { induction_boundaries().unwrap() }
+    assert(ok);
 }

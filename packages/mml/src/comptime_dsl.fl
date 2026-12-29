@@ -58,6 +58,8 @@ pub struct CtTheory {
     next_token: u32,
 }
 
+impl use induction.fixed_point;
+
 impl CtTheory {
     pub pure comptime fn empty() -> CtTheory {
         CtTheory { raw_terms: [], raw_ids: Map<Formula, usize>.empty(), set_scopes: [], elem_scopes: [], next_token: 1u32 }

@@ -1,0 +1,171 @@
+use calculus.Formula;
+use comptime_dsl.{CtTheory, CtV1Judgment, ct_export_v1_proof, ct_export_v1_task, ct_replay_v1, require_replayed_v1}
+use errors.{Limits, ReplayErr}
+use meta.{List, Map, Set}
+use std.prelude.*;
+use wire.{V1Fact, V1Node, V1Step}
+
+-- Keep formula references in the author's namespace until the task is frozen.
+struct Projected {
+    index: u32,
+    free: bool,
+}
+
+struct Projection {
+    terms: List<Formula>,
+    needed: Set<usize>,
+    ids: Map<usize, Projected>,
+    nodes: List<V1Node>,
+}
+
+impl Projection {
+    comptime fn at(self, id: usize) -> !ReplayErr Formula {
+        self.terms.get(id.as(Integer)).ok_or(ReplayErr.BadReference)
+    }
+
+    comptime fn include(self, id: usize, parent: usize) -> !ReplayErr void {
+        return error ReplayErr.BadReference while id >= parent;
+        let _ = self.needed.insert(id);
+    }
+
+    comptime fn implication(self, id: usize) -> !ReplayErr Tuple<usize, usize> {
+        let .implies(a, b) = self.at(id)! else { return error ReplayErr.WrongGoal; }
+        return error ReplayErr.BadReference while a >= id or b >= id;
+        (a, b)
+    }
+
+    -- Select just the goal and premise subgraphs. Unrelated theory entries
+    -- must neither change the bytes nor require support in the v1 fragment.
+    comptime fn project(self) -> !ReplayErr void {
+        var i = self.terms.len().as(usize);
+        while i > 0usize {
+            i -= 1usize;
+            continue while not self.needed.contains(i);
+            self.at(i)! match {
+                .atom(_) or .set_var(0u32) => {},
+                .prev(a) => self.include(a, i)!,
+                .either(a, b) => {
+                    self.include(a, i)!;
+                    self.include(b, i)!;
+                },
+                .set_var(_) => return error ReplayErr.OpenPattern,
+                _ => return error ReplayErr.InvalidEncoding,
+            }
+        }
+
+        for j in 0usize..self.terms.len().as(usize) {
+            continue while not self.needed.contains(j);
+            let (node, free) = self.at(j)! match {
+                .atom(sym) => (V1Node.atom(sym), false),
+                .set_var(0u32) => (V1Node.bound, true),
+                .prev(a) => {
+                    let child = self.id(a)!;
+                    (V1Node.prev(child.index), child.free)
+                },
+                .either(a, b) => {
+                    let l = self.id(a)!;
+                    let r = self.id(b)!;
+                    (V1Node.join(l.index, r.index), l.free or r.free)
+                },
+                _ => return error ReplayErr.InvalidEncoding,
+            }
+            return error ReplayErr.Budget while self.nodes.len() >= u32.MAX.as(Integer);
+            let _ = self.ids.insert(j, Projected { index: self.nodes.len().as(u32), free: free });
+            self.nodes.push(node);
+        }
+    }
+
+    comptime fn id(self, key: usize) -> !ReplayErr Projected {
+        self.ids.get(key).ok_or(ReplayErr.BadReference)
+    }
+
+    comptime fn closed(self, key: usize) -> !ReplayErr u32 {
+        let node = self.id(key)!;
+        return error ReplayErr.OpenPattern while node.free;
+        node.index
+    }
+}
+
+impl:fixed_point CtTheory {
+    pub comptime fn induction(self, goal: usize, .premises: List<usize> = []) -> !ReplayErr CtInduction {
+        var dag = Projection { terms: self.formulas()!, needed: Set<usize>.new(), ids: Map<usize, Projected>.new(), nodes: [] }
+        let (root, upper) = dag.implication(goal)!;
+        let .least(body) = dag.at(root)! else { return error ReplayErr.WrongGoal; }
+        dag.include(body, root)!;
+        dag.include(upper, goal)!;
+        return error ReplayErr.Budget while premises.len() > u32.MAX.as(Integer);
+        for f in premises {
+            let (a, b) = dag.implication(f)!;
+            dag.include(a, f)!;
+            dag.include(b, f)!;
+        }
+        dag.project()!;
+        var facts: List<V1Fact> = [];
+        for f in premises {
+            let (a, b) = dag.implication(f)!;
+            facts.push(V1Fact { lhs: dag.closed(a)!, rhs: dag.closed(b)! });
+        }
+        let bytes = ct_export_v1_task(dag.nodes, facts, dag.id(body)!.index, dag.closed(upper)!);
+        CtInduction { bytes: bytes, premises: premises, ids: dag.ids }
+    }
+}
+
+-- A fixed MMT1 task. A proof can cite premises, never register new ones.
+pub struct CtInduction {
+    bytes: List<u8>,
+    premises: List<usize>,
+    ids: Map<usize, Projected>,
+}
+
+impl CtInduction {
+    pub pure comptime fn encode(self) -> List<u8> = self.bytes;
+
+    pub pure comptime fn proof(self) -> CtProof = CtProof { task: self, steps: [] }
+
+    pub comptime fn replay(self, certificate: List<u8>, .limits: Limits = Limits {}) -> !ReplayErr CtV1Judgment {
+        ct_replay_v1(self.bytes, certificate, .limits = limits)
+    }
+
+    pub comptime fn require(self, certificate: List<u8>, .limits: Limits = Limits {}) -> CtV1Judgment {
+        require_replayed_v1(self.bytes, certificate, .limits = limits)
+    }
+}
+
+pub struct CtRowRef {
+    index: u32,
+}
+
+pub struct CtProof {
+    task: CtInduction,
+    steps: List<V1Step>,
+}
+
+impl CtProof {
+    comptime fn emit(self, step: V1Step) -> !ReplayErr CtRowRef {
+        return error ReplayErr.Budget while self.steps.len() >= u32.MAX.as(Integer) - 1;
+        let row = CtRowRef { index: self.steps.len().as(u32) }
+        self.steps.push(step);
+        row
+    }
+
+    pub comptime fn fact(self, premise: usize) -> !ReplayErr CtRowRef {
+        let i = self.task.premises.index_of(premise).ok_or(ReplayErr.BadReference)!;
+        self.emit(.fact(i.as(u32)))
+    }
+
+    pub comptime fn refl(self, formula: usize) -> !ReplayErr CtRowRef {
+        let id = self.task.ids.get(formula).ok_or(ReplayErr.BadReference)!;
+        return error ReplayErr.OpenPattern while id.free;
+        self.emit(.refl(id.index))
+    }
+
+    pub comptime fn merge(self, left: CtRowRef, right: CtRowRef) -> !ReplayErr CtRowRef {
+        return error ReplayErr.BadReference while left.index.as(Integer) >= self.steps.len() or right.index.as(Integer) >= self.steps.len();
+        self.emit(.merge(left.index, right.index))
+    }
+
+    pub comptime fn park(self, root: CtRowRef) -> !ReplayErr List<u8> {
+        return error ReplayErr.BadReference while root.index.as(Integer) >= self.steps.len();
+        ct_export_v1_proof(self.task.bytes, self.steps.appended(.park(root.index)))
+    }
+}

@@ -1,0 +1,34 @@
+use mml.{CtInduction, CtTheory, CtV1Judgment, ReplayErr, replay}
+use std.panic.{assert, assert_eq}
+use std.prelude.*;
+
+comptime fn check_union(task: CtInduction, left: usize, right: usize) -> !ReplayErr CtV1Judgment {
+    var proof = task.proof();
+    let a = proof.fact(left)!;
+    let b = proof.fact(right)!;
+    let both = proof.merge(a, b)!;
+    task.require(proof.park(both)!)
+}
+
+comptime fn prove_reachability() -> !ReplayErr CtV1Judgment {
+    var t = CtTheory.new();
+    let target = t.atom(9u32);
+    let region = t.atom(8u32);
+    let x = t.open_set();
+    let body = t.either(target, t.prev(t.use_set(x)!));
+    let reaches = t.close_least(x, body)!;
+    let goal = t.implies(reaches, region);
+    let seed = t.implies(target, region);
+    let step = t.implies(t.prev(region), region);
+    let spare = t.implies(target, target);
+    let task = t.induction(goal, .premises = [step, spare, seed])!;
+    check_union(task, seed, step)
+}
+
+test public_induction_api {
+    let exact = comptime {
+        let deps = prove_reachability().unwrap().used_assumptions;
+        deps.len() == 2 and deps[0] == 0u32 and deps[1] == 2u32
+    }
+    assert(exact);
+}

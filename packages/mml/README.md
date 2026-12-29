@@ -2,24 +2,38 @@
 
 `packages/mml`（`lang.flurry.packages.mml`）是构建在 `std` 与默认 `meta` 编译期能力之上的**纯用户态 Tier 3 Flurry 库**。它**不修改编译器（`compiler/`、`compiler-neo/`），也不享有任何 sysroot（`library/`）特权**，同时支持编译期静态证明门禁与运行期无 VM 独立证书重放。
 
+## 从一个可达性证明开始
+
+要证明 $\mu X. (T \cup \operatorname{Pre}(X)) \subseteq I$，先声明两条前提 $\operatorname{Pre}(I) \subseteq I$ 和 $T \subseteq I$。再按并集左右分支的顺序引用它们。公式由 `CtTheory` 驻留，证明行由 `CtProof` 编号。
+
 ```flurry
-use mml.{
-    CheckedJudgment,
-    CtTheory,
-    Formula,
-    GlobalTask,
-    Limits,
-    Line,
-    ReplayErr,
-    Rule,
-    Sequent,
-    TheoremArtifact,
-    derive_global,
-    replay,
-    require_derived,
-    require_replayed_v1,
+use mml.{CtTheory, CtV1Judgment, ReplayErr}
+
+comptime fn prove_reachability() -> !ReplayErr CtV1Judgment {
+    var t = CtTheory.new();
+    let target = t.atom(9u32);
+    let region = t.atom(8u32);
+    let x = t.open_set();
+    let body = t.either(target, t.prev(t.use_set(x)!));
+    let reaches = t.close_least(x, body)!;
+    let goal = t.implies(reaches, region);
+    let seed = t.implies(target, region);
+    let step = t.implies(t.prev(region), region);
+
+    let task = t.induction(goal, .premises = [step, seed])!;
+    var proof = task.proof();
+    let base = proof.fact(seed)!;
+    let next = proof.fact(step)!;
+    let both = proof.merge(base, next)!;
+    let certificate = proof.park(both)!;
+    task.require(certificate)
 }
 ```
+
+- `t.induction` 将目标和前提可达的正片段投影到 MMT1。目标必须是最小不动点到封闭上界的蕴含，前提必须是封闭的蕴含。省略 `.premises` 表示无前提。其他演算规则仍可用 `derive_global` 与 `ct_derive_global`。
+- `proof.fact` 按公式查找前提，重复声明时取第一项。`proof.refl(p)` 为任务内的封闭模式生成自反行。同一个 `CtRowRef` 可以重复使用，例如 `proof.merge(row, row)!`。公式编号只在原理论内使用，行引用只在原证明内使用。
+- `proof.park` 返回候选 MMP1 字节。`task.replay(certificate, .limits = ...)` 返回可恢复的检查结果，`task.require(certificate)` 在失败时阻断编译。运行期可将 `task.encode()` 和证书分别交给 `replay`。见[外部调用示例](tests/consumer.fl)和[跨阶段重放](src/comptime_tests.fl)。
+- 需要精确指定线格式编号或手写证书时，仍可直接使用 `V1Node`、`V1Fact`、`V1Step` 和原有编解码接口。
 
 ## 三层能力边界
 
