@@ -23,6 +23,7 @@ use luna_base.{Blake3Hasher, StringPool, SymId, TargetSpec}
 use luna_pipeline.{
     CguProductHeader,
     CompactReloc,
+    CoreModelInfo,
     FLPROD_FLAG_HAS_TLS_CFFI,
     IPRA_FLAG_EXTERN_C,
     IpraFnSummary,
@@ -30,6 +31,8 @@ use luna_pipeline.{
     SECTION_FLAG_ADDRESS_TAKEN,
     SECTION_FLAG_WRITABLE,
     SectionKind,
+    TuningFlags,
+    TuningSnapshot,
 }
 use macho64_emit.{
     ARM64_RELOC_UNSIGNED,
@@ -58,6 +61,67 @@ use symtab.{
     hash_sym_name,
 }
 
+pub const DEFAULT_X86_64_TUNING: TuningSnapshot = TuningSnapshot {
+    arch: .x86_64,
+    model_id: 1u16,
+    preferred_vec_bytes: 16u8,
+    core: CoreModelInfo {
+        issue_width: 4u16,
+        micro_op_buffer: 168u16,
+        loop_micro_op_buffer: 28u16,
+        load_latency: 5u16,
+        high_latency: 25u16,
+        mispredict_penalty: 16u16,
+        loop_align_bytes: 16u8,
+    },
+    flags: TuningFlags {
+        vzeroupper: true,
+        macrofusion: true,
+        fast_15bytenop: true,
+        idivq_to_divl: true,
+    },
+}
+
+pub const DEFAULT_AARCH64_TUNING: TuningSnapshot = TuningSnapshot {
+    arch: .aarch64,
+    model_id: 101u16,
+    preferred_vec_bytes: 16u8,
+    core: CoreModelInfo {
+        issue_width: 3u16,
+        micro_op_buffer: 64u16,
+        loop_micro_op_buffer: 32u16,
+        load_latency: 4u16,
+        high_latency: 25u16,
+        mispredict_penalty: 12u16,
+        loop_align_bytes: 16u8,
+    },
+    flags: TuningFlags {
+        enable_select_opt: true,
+        fuse_aes: true,
+        fuse_adrp_add: true,
+        use_postra_scheduler: true,
+    },
+}
+
+pub pure fn default_tuning_for_elf_arch(arch: ElfArch) -> TuningSnapshot {
+    arch match {
+        .aarch64 => DEFAULT_AARCH64_TUNING,
+        .x86_64 => DEFAULT_X86_64_TUNING,
+    }
+}
+
+-- Compute effective executable section/loop alignment from `TuningSnapshot.core.loop_align_bytes`
+-- while preserving the target floor alignment (power-of-two values in [1, 64]).
+pub pure fn tuned_loop_align_bytes(tuning: TuningSnapshot, min_align: u64) -> u64 {
+    let raw = tuning.core.loop_align_bytes.as(u64);
+    let valid = if raw >= 1u64 and raw <= 64u64 and builtin.math.bit_and(raw, raw - 1u64) == 0u64 {
+        raw
+    } else {
+        min_align
+    }
+    valid.max(min_align)
+}
+
 pub struct LinkConfig {
     pub arch: ElfArch = ElfArch.x86_64,
     pub os: TargetOs = TargetOs.linux,
@@ -77,6 +141,7 @@ pub struct LinkConfig {
     pub extra_libs: Slice<str> = Slice<str>.empty(),
     pub codesig_ident: str = "a.out",
     pub debuglink_filename: str = "",
+    pub tuning: TuningSnapshot = DEFAULT_X86_64_TUNING,
 }
 
 derive Clone, Copy, Eq, Debug for LinkConfig;
@@ -102,6 +167,7 @@ impl LinkConfig {
             extra_libs: Slice<str>.empty(),
             codesig_ident: "a.out",
             debuglink_filename: "",
+            tuning: DEFAULT_X86_64_TUNING,
         }
     }
 
@@ -125,6 +191,7 @@ impl LinkConfig {
             extra_libs: Slice<str>.empty(),
             codesig_ident: "a.out",
             debuglink_filename: "",
+            tuning: DEFAULT_X86_64_TUNING,
         }
     }
 
@@ -148,6 +215,7 @@ impl LinkConfig {
             extra_libs: Slice<str>.empty(),
             codesig_ident: "a.out",
             debuglink_filename: "",
+            tuning: DEFAULT_AARCH64_TUNING,
         }
     }
 
@@ -171,6 +239,7 @@ impl LinkConfig {
             extra_libs: Slice<str>.empty(),
             codesig_ident: "a.out",
             debuglink_filename: "",
+            tuning: DEFAULT_X86_64_TUNING,
         }
     }
 
@@ -183,9 +252,24 @@ impl LinkConfig {
         }
     }
 
+    pub pure fn for_target_with_tuning(target: TargetSpec, tuning: TuningSnapshot) -> Self {
+        Self.for_target(target).with_tuning(tuning)
+    }
+
     pub pure fn with_arch(self, arch: ElfArch) -> &self Self {
         var next = self;
         next.arch = arch;
+        if arch == .aarch64 and next.tuning.arch == .x86_64 and next.tuning.model_id == DEFAULT_X86_64_TUNING.model_id {
+            next.tuning = DEFAULT_AARCH64_TUNING;
+        } else if arch == .x86_64 and next.tuning.arch == .aarch64 and next.tuning.model_id == DEFAULT_AARCH64_TUNING.model_id {
+            next.tuning = DEFAULT_X86_64_TUNING;
+        }
+        next
+    }
+
+    pub pure fn with_tuning(self, tuning: TuningSnapshot) -> &self Self {
+        var next = self;
+        next.tuning = tuning;
         next
     }
 

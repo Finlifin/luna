@@ -33,17 +33,19 @@ use elf64_emit.{
 use errors.{HydrateErr, elf_to_hydrate, macho_to_hydrate, product_to_hydrate}
 use ids.{GlobalSecId, GlobalSymId}
 use ipra.AppliedIpraPatch;
-use link_plan_collect.{CollectedLinkGraph, LinkConfig, collect_link_graph}
+use link_plan_collect.{CollectedLinkGraph, LinkConfig, collect_link_graph, tuned_loop_align_bytes}
 use link_plan_layout.{AArch64VeneerSite, PlacedSection, compute_hot_text_order}
-use link_plan_reloc.fill_canonical_nops;
+use link_plan_reloc.fill_canonical_nops_for_tuning;
 use luna_base.{Digest256, StringPool, SymId, str_as_bytes}
 use luna_pipeline.{
+    BB_FLAG_LOOP_HEADER,
     CguAtomKey,
     CguProduct,
     CguProductHeader,
     CompactReloc,
     FLPROD_FLAG_HAS_TLS_CFFI,
     SectionKind,
+    TuningSnapshot,
 }
 use macho64_emit.{
     ARM64_RELOC_BRANCH26,
@@ -179,6 +181,7 @@ fn sort_cgu_indices(keys: Slice<CguAtomKey>) -> !AllocErr Vec<usize> {
 struct MachO64LinkPlan {
     arch: MachOArch,
     elf_arch: ElfArch,
+    tuning: TuningSnapshot,
     layout: MachO64ImageLayout,
     placed_sections: Vec<PlacedSection>,
     sec_buckets: Vec<MachOSecBucket>,
@@ -438,7 +441,8 @@ fn compute_macho64_link_plan(
     let island_bytes = island_slot_count.as(u64) * MACHO_ARM64_ISLAND_BYTES;
     var island_rel_off: u64 = 0u64;
     var island_placed = false;
-    let min_text_al: u64 = if elf_arch == .aarch64 { 4u64 } else { 16u64 }
+    let base_text_al: u64 = if elf_arch == .aarch64 { 4u64 } else { 16u64 }
+    let hot_text_al = tuned_loop_align_bytes(darwin_cfg.tuning, base_text_al);
     let run_ext_tsp = darwin_cfg.enable_ext_tsp and not darwin_cfg.fast_debug_link;
 
     -- Pass 1a: `text_hot` (Ext-TSP hot call-chain clustering when enabled)
@@ -455,7 +459,7 @@ fn compute_macho64_link_plan(
         for hi in 0usize..hot_order.len() {
             let gidx = hot_order.get(hi).unwrap();
             let p = placed.get(gidx).unwrap();
-            let al = sec_align_bytes(headers, p, min_text_al);
+            let al = sec_align_bytes(headers, p, hot_text_al);
             text_cur = align_up(text_cur, al);
             sec_rel_off.set(gidx, text_cur);
             text_cur += p.byte_len.as(u64);
@@ -475,7 +479,7 @@ fn compute_macho64_link_plan(
             let p = placed.get(gidx).unwrap();
             continue while not p.alive or p.leader_sec.index() != gidx;
             continue while not (p.kind matches .text_hot);
-            let al = sec_align_bytes(headers, p, min_text_al);
+            let al = sec_align_bytes(headers, p, hot_text_al);
             text_cur = align_up(text_cur, al);
             sec_rel_off.set(gidx, text_cur);
             text_cur += p.byte_len.as(u64);
@@ -492,12 +496,22 @@ fn compute_macho64_link_plan(
         }
     }
 
-    -- Pass 1b: `text_normal`
+    -- Pass 1b: `text_normal` (honor `tuning.core.loop_align_bytes` on loop-bearing functions)
     for gidx in 0usize..total_secs {
         let p = placed.get(gidx).unwrap();
         continue while not p.alive or p.leader_sec.index() != gidx;
         continue while not (p.kind matches .text_normal);
-        let al = sec_align_bytes(headers, p, min_text_al);
+        var has_loop = false;
+        let hdr = headers[p.cgu_idx].*;
+        for bi in 0usize..hdr.bb_layout.len() {
+            let bb = hdr.bb_layout.get(bi).unwrap();
+            if bb.section_idx == p.local_sec_idx and builtin.math.bit_and(bb.flags, BB_FLAG_LOOP_HEADER) != 0u16 {
+                has_loop = true;
+                break;
+            }
+        }
+        let norm_min_al = if has_loop { hot_text_al } else { base_text_al }
+        let al = sec_align_bytes(headers, p, norm_min_al);
         text_cur = align_up(text_cur, al);
         sec_rel_off.set(gidx, text_cur);
         text_cur += p.byte_len.as(u64);
@@ -1160,6 +1174,7 @@ fn compute_macho64_link_plan(
     MachO64LinkPlan {
         arch: macho_arch,
         elf_arch: elf_arch,
+        tuning: darwin_cfg.tuning,
         layout: layout,
         placed_sections: placed,
         sec_buckets: sec_buckets,
@@ -1499,7 +1514,44 @@ fn relocate_macho64_section_slice(
             }
             return error HydrateErr.RelocationOverflow while ap_start < rel_end and raw_start < ap_end;
         }
-        fill_canonical_nops(elf_arch, sec_buf, ap_start, ap_len)!;
+        fill_canonical_nops_for_tuning(elf_arch, sec_buf, ap_start, ap_len, plan.tuning.*)!;
+    }
+}
+
+fn fill_macho64_text_alignment_nops(
+    out_image: Slice<u8>,
+    plan: *MachO64LinkPlan,
+) -> ![AllocErr, HydrateErr] void {
+    var spans = Vec<Tuple<u64, u64>>.new();
+    for i in 0usize..plan.placed_sections.len() {
+        let p = plan.placed_sections.get(i).unwrap();
+        continue while not p.alive or p.leader_sec.index() != i or p.byte_len == 0u32;
+        continue while not ((p.kind matches .text_hot) or (p.kind matches .text_normal));
+        spans.try_push((p.file_off, p.file_off + p.byte_len.as(u64)))!;
+    }
+    if plan.island_slab_bytes.* > 0u64 {
+        let io = plan.island_slab_file_off.*;
+        spans.try_push((io, io + plan.island_slab_bytes.*))!;
+    }
+    return while spans.len() < 2usize;
+    spans
+        .as_slice()
+        .sort_unstable_by(
+            |a, b| {
+                let (sa, _) = a.*;
+                let (sb, _) = b.*;
+                sa.cmp(sb.ref)
+            },
+        );
+    let arch = plan.elf_arch.*;
+    let tuning = plan.tuning.*;
+    for i in 0usize..(spans.len() - 1usize) {
+        let (_, prev_end) = spans.get(i).unwrap();
+        let (next_start, _) = spans.get(i + 1usize).unwrap();
+        continue while next_start <= prev_end;
+        let gap = (next_start - prev_end).as(usize);
+        continue while arch == .aarch64 and (gap % 4usize) != 0usize;
+        fill_canonical_nops_for_tuning(arch, out_image, prev_end.as(usize), gap, tuning)!;
     }
 }
 
@@ -1629,6 +1681,7 @@ where
         .use(macho_to_hydrate)!;
     emit_macho64_got_and_stubs(image.as_slice(), plan.ref)!;
     emit_macho64_arm64_islands(image.as_slice(), plan.ref)!;
+    fill_macho64_text_alignment_nops(image.as_slice(), plan.ref)!;
 
     for sorted_i in 0usize..n {
         let orig_i = order.get(sorted_i).unwrap();
@@ -1820,6 +1873,7 @@ where
         .use(macho_to_hydrate)!;
     emit_macho64_got_and_stubs(image.as_slice(), plan.ref)!;
     emit_macho64_arm64_islands(image.as_slice(), plan.ref)!;
+    fill_macho64_text_alignment_nops(image.as_slice(), plan.ref)!;
 
     for sorted_i in 0usize..n {
         let orig_i = order.get(sorted_i).unwrap();
