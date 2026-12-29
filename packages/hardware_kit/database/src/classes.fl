@@ -1,0 +1,59 @@
+use arena.{Arena, DatabaseErr, Record, read}
+use std.collections.HashMap;
+use std.prelude.*;
+
+struct Members {
+    key: u32,
+    names: Vec<u32>,
+}
+
+-- Definitions are sorted first so every membership list is in name order.
+-- Classes without members have explicit declarations in the architecture.
+pub fn derive_classes(input: Arena) -> !DatabaseErr Arena {
+    var pool = input;
+    pool.order();
+    let def = pool.string("def");
+    let classes = pool.string("!superclasses");
+    let kind = pool.string("class");
+    var indexes = HashMap<u32, usize>.new();
+    var groups = Vec<Members>.new();
+    let data = pool.data.as_slice();
+    for i in 0usize..pool.rows.len() {
+        let row = pool.rows[i].*;
+        continue while row.kind != def;
+        let start = row.value.as(usize);
+        let n = read(data, start + 1usize).as(usize);
+        var found = false;
+        for j in 0usize..n {
+            let pos = start + 5usize + j * 8usize;
+            continue while read(data, pos) != classes;
+            found = true;
+            let list = read(data, pos + 4usize).as(usize);
+            return error DatabaseErr.Declaration while data[list].* != 5u8;
+            let count = read(data, list + 1usize).as(usize);
+            for k in 0usize..count {
+                let name = read(data, list + 5usize + k * 4usize);
+                return error DatabaseErr.Declaration while data[name.as(usize)].* != 4u8;
+                let index = indexes.get(name) match {
+                    existing? => existing,
+                    null => {
+                        let next = groups.len();
+                        let _ = indexes.insert(name, next);
+                        groups.push(Members { key: name, names: Vec<u32>.new() });
+                        next
+                    },
+                }
+                groups[index].names.push(row.key);
+            }
+            break;
+        }
+        return error DatabaseErr.Declaration while not found;
+    }
+    while groups.len() != 0usize {
+        let group = groups.pop().unwrap();
+        let value = pool.list(group.names);
+        pool.rows.push(Record { kind: kind, key: group.key, value: value });
+    }
+    pool.rows.push(Record { kind: pool.string("meta"), key: pool.string("!tablegen_json_version"), value: pool.scalar(3u8, "1") });
+    pool
+}

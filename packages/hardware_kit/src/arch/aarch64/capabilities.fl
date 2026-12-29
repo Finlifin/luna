@@ -1,0 +1,409 @@
+-- LLVM 21.1.8 processor data. See LICENSE-LLVM.
+use arch.aarch64.features.{Flag, flags}
+use model.feature_set.FeatureSet;
+
+const AMPERE_COMMON: meta.List<Flag> =
+    [
+        .aes,
+        .bf16,
+        .ccidx,
+        .crc,
+        .complxnum,
+        .dotprod,
+        .fp_armv8,
+        .fullfp16,
+        .jsconv,
+        .lse,
+        .i8mm,
+        .neon,
+        .pauth,
+        .perfmon,
+        .ras,
+        .rcpc,
+        .rdm,
+        .rand,
+        .sb,
+        .sha2,
+        .sha3,
+        .ssbs,
+    ];
+pub const AMPERE1: FeatureSet = flags(AMPERE_COMMON.concat([.v8_6a]));
+pub const AMPERE1A: FeatureSet = flags(AMPERE_COMMON.concat([.mte, .sm4, .v8_6a]));
+pub const AMPERE1B: FeatureSet = flags(AMPERE_COMMON.concat([.cssc, .mte, .sm4, .wfxt, .v8_7a]));
+
+const APPLE_COMMON: meta.List<Flag> = [.aes, .fp_armv8, .neon, .perfmon, .sha2];
+pub const APPLE_A7: FeatureSet = flags(APPLE_COMMON.concat([.v8a]));
+pub const APPLE_A10: FeatureSet = flags(APPLE_COMMON.concat([.crc, .lor, .pan, .rdm, .vh, .v8a]));
+pub const APPLE_A11: FeatureSet = flags(APPLE_COMMON.concat([.crc, .fullfp16, .lse, .ras, .rdm, .v8_2a]));
+pub const APPLE_A12: FeatureSet = flags(APPLE_COMMON.concat([.crc, .complxnum, .fullfp16, .jsconv, .lse, .pauth, .ras, .rcpc, .rdm, .v8_3a]));
+pub const APPLE_A13: FeatureSet =
+    flags(APPLE_COMMON.concat([.crc, .complxnum, .dotprod, .fp16fml, .fullfp16, .jsconv, .lse, .pauth, .ras, .rcpc, .rdm, .sha3, .v8_4a]));
+pub const APPLE_A14: FeatureSet =
+    flags(
+        APPLE_COMMON
+            .concat(
+                [
+                    .altnzcv,
+                    .crc,
+                    .ccdp,
+                    .complxnum,
+                    .dotprod,
+                    .fp16fml,
+                    .fptoint,
+                    .fullfp16,
+                    .jsconv,
+                    .lse,
+                    .pauth,
+                    .predres,
+                    .ras,
+                    .rcpc,
+                    .rdm,
+                    .sb,
+                    .sha3,
+                    .ssbs,
+                    .specrestrict,
+                    .v8_4a,
+                ],
+            ),
+    );
+pub const APPLE_A15: FeatureSet =
+    flags(
+        APPLE_COMMON
+            .concat(
+                [
+                    .bf16,
+                    .crc,
+                    .complxnum,
+                    .dotprod,
+                    .fp16fml,
+                    .fpac,
+                    .fullfp16,
+                    .jsconv,
+                    .lse,
+                    .i8mm,
+                    .pauth,
+                    .ras,
+                    .rcpc,
+                    .rdm,
+                    .sha3,
+                    .ssbs,
+                    .v8_6a,
+                ],
+            ),
+    );
+pub const APPLE_A16: FeatureSet =
+    flags(
+        APPLE_COMMON
+            .concat(
+                [
+                    .bf16,
+                    .crc,
+                    .complxnum,
+                    .dotprod,
+                    .fp16fml,
+                    .fpac,
+                    .fullfp16,
+                    .hcx,
+                    .jsconv,
+                    .lse,
+                    .i8mm,
+                    .pauth,
+                    .ras,
+                    .rcpc,
+                    .rdm,
+                    .sha3,
+                    .ssbs,
+                    .v8_6a,
+                ],
+            ),
+    );
+pub const APPLE_M4: FeatureSet =
+    flags(
+        APPLE_COMMON
+            .concat(
+                [
+                    .bf16,
+                    .crc,
+                    .complxnum,
+                    .dotprod,
+                    .fp16fml,
+                    .fpac,
+                    .fullfp16,
+                    .jsconv,
+                    .lse,
+                    .i8mm,
+                    .pauth,
+                    .ras,
+                    .rcpc,
+                    .rdm,
+                    .sha3,
+                    .sme,
+                    .sme2,
+                    .sme_f64f64,
+                    .sme_i16i64,
+                    .v8_7a,
+                ],
+            ),
+    );
+
+const CORTEX_APP_COMMON: meta.List<Flag> =
+    [
+        .ccidx,
+        .crc,
+        .complxnum,
+        .dotprod,
+        .ete,
+        .fp16fml,
+        .fullfp16,
+        .jsconv,
+        .lse,
+        .mte,
+        .neon,
+        .pauth,
+        .perfmon,
+        .ras,
+        .rdm,
+        .sb,
+        .ssbs,
+        .sve,
+        .sve2,
+        .sve_bitperm,
+    ];
+pub const CORTEX_A320: FeatureSet = flags(CORTEX_APP_COMMON.concat([.ccpp, .flagm, .lor, .pan, .pan_rwv, .predres, .uaops, .trbe, .vh, .v9_2a]));
+pub const CORTEX_A510: FeatureSet =
+    flags(CORTEX_APP_COMMON.concat([.am, .bf16, .fpac, .fp_armv8, .i8mm, .rcpc, .use_fixed_over_scalable_if_equal_cost, .v9a]));
+pub const CORTEX_A520: FeatureSet =
+    flags(CORTEX_APP_COMMON.concat([.am, .bf16, .fpac, .fp_armv8, .flagm, .i8mm, .predres, .rcpc, .use_fixed_over_scalable_if_equal_cost, .v9_2a]));
+pub const CORTEX_A520AE: FeatureSet = flags(CORTEX_APP_COMMON.concat([.am, .bf16, .fpac, .fp_armv8, .flagm, .i8mm, .predres, .rcpc, .v9_2a]));
+pub const CORTEX_A710: FeatureSet = flags(CORTEX_APP_COMMON.concat([.bf16, .fpac, .fp_armv8, .flagm, .i8mm, .rcpc, .v9a]));
+pub const CORTEX_X2: FeatureSet = flags(CORTEX_APP_COMMON.concat([.am, .bf16, .fpac, .fp_armv8, .flagm, .i8mm, .rcpc, .v9a]));
+pub const CORTEX_X3: FeatureSet = flags(CORTEX_APP_COMMON.concat([.bf16, .fpac, .fp_armv8, .flagm, .i8mm, .predres, .rcpc, .spe, .trbe, .v9a]));
+pub const CORTEX_X4: FeatureSet =
+    flags(CORTEX_APP_COMMON.concat([.bf16, .fpac, .fp_armv8, .flagm, .i8mm, .predres, .rcpc, .spe, .spe_eef, .trbe, .v9_2a]));
+
+const NEOVERSE_COMMON: meta.List<Flag> =
+    [
+        .bf16,
+        .ccidx,
+        .crc,
+        .complxnum,
+        .dotprod,
+        .fp16fml,
+        .fp_armv8,
+        .fullfp16,
+        .jsconv,
+        .lse,
+        .i8mm,
+        .neon,
+        .pauth,
+        .perfmon,
+        .ras,
+        .rcpc,
+        .rdm,
+        .ssbs,
+        .sve,
+    ];
+pub const NEOVERSE_512TVB: FeatureSet = flags(NEOVERSE_COMMON.concat([.aes, .ccdp, .fpac, .rand, .sha2, .sha3, .sm4, .spe, .v8_4a]));
+pub const NEOVERSE_N2: FeatureSet = flags(NEOVERSE_COMMON.concat([.ete, .fpac, .mte, .sb, .sve2, .sve_bitperm, .trbe, .v9a]));
+pub const NEOVERSE_N3: FeatureSet =
+    flags(NEOVERSE_COMMON.concat([.ete, .fpac, .flagm, .mte, .predres, .rand, .sb, .spe, .spe_eef, .sve2, .sve_bitperm, .v9_2a]));
+pub const NEOVERSE_V1: FeatureSet = flags(NEOVERSE_COMMON.concat([.aes, .ccdp, .rand, .sha2, .sha3, .sm4, .spe, .v8_4a]));
+pub const NEOVERSE_V2: FeatureSet = flags(NEOVERSE_COMMON.concat([.ete, .fpac, .mte, .rand, .spe, .sve2, .sve_bitperm, .v9a]));
+pub const NEOVERSE_V3: FeatureSet =
+    flags(NEOVERSE_COMMON.concat([.brbe, .ete, .fpac, .flagm, .ls64, .mte, .predres, .rme, .rand, .sb, .spe, .spe_eef, .sve2, .sve_bitperm, .v9_2a]));
+pub const GRACE: FeatureSet =
+    flags(NEOVERSE_COMMON.concat([.ete, .fpac, .mte, .rand, .spe, .sve2, .sve_aes, .sve_bitperm, .sve_sha3, .sve_sm4, .v9a]));
+
+pub const A64FX: FeatureSet = flags([.aes, .crc, .complxnum, .fp_armv8, .fullfp16, .lse, .neon, .perfmon, .ras, .rdm, .sha2, .sve, .v8_2a]);
+pub const CARMEL: FeatureSet = flags([.aes, .crc, .fp_armv8, .fullfp16, .lse, .neon, .ras, .rdm, .sha2, .v8_2a]);
+pub const CORTEX_A55: FeatureSet = flags([.aes, .crc, .dotprod, .fp_armv8, .fullfp16, .lse, .neon, .perfmon, .ras, .rcpc, .rdm, .sha2, .v8_2a]);
+pub const CORTEX_A65: FeatureSet =
+    flags([.aes, .crc, .dotprod, .fp_armv8, .fullfp16, .lse, .neon, .perfmon, .ras, .rcpc, .rdm, .sha2, .ssbs, .v8_2a]);
+pub const CORTEX_A78C: FeatureSet =
+    flags([.aes, .crc, .dotprod, .fp_armv8, .flagm, .fullfp16, .lse, .neon, .pauth, .perfmon, .ras, .rcpc, .rdm, .sha2, .spe, .ssbs, .v8_2a]);
+pub const CORTEX_R82: FeatureSet =
+    flags(
+        [
+            .crc,
+            .ccdp,
+            .complxnum,
+            .dotprod,
+            .fp16fml,
+            .fpac,
+            .fp_armv8,
+            .flagm,
+            .fullfp16,
+            .jsconv,
+            .lse,
+            .neon,
+            .pauth,
+            .perfmon,
+            .predres,
+            .ras,
+            .rcpc,
+            .rdm,
+            .sb,
+            .ssbs,
+            .v8r,
+        ],
+    );
+pub const CORTEX_X1: FeatureSet =
+    flags([.aes, .crc, .dotprod, .fp_armv8, .fullfp16, .lse, .neon, .perfmon, .ras, .rcpc, .rdm, .sha2, .spe, .ssbs, .v8_2a]);
+pub const CORTEX_X1C: FeatureSet =
+    flags(
+        [
+            .aes,
+            .crc,
+            .dotprod,
+            .fp_armv8,
+            .flagm,
+            .fullfp16,
+            .lse,
+            .lse2,
+            .neon,
+            .pauth,
+            .perfmon,
+            .ras,
+            .rcpc,
+            .rcpc_immo,
+            .rdm,
+            .sha2,
+            .spe,
+            .ssbs,
+            .v8_2a,
+        ],
+    );
+pub const EXYNOS_M4: FeatureSet = flags([.aes, .crc, .dotprod, .fp_armv8, .fullfp16, .lse, .neon, .perfmon, .ras, .rdm, .sha2, .v8_2a]);
+pub const FALKOR: FeatureSet = flags([.aes, .crc, .fp_armv8, .neon, .perfmon, .rdm, .sha2, .v8a]);
+pub const FUJITSU_MONAKA: FeatureSet =
+    flags(
+        [
+            .ccidx,
+            .clrbhb,
+            .ete,
+            .faminmax,
+            .fp8dot2,
+            .fp8dot4,
+            .fp8fma,
+            .fp16fml,
+            .fpac,
+            .ls64,
+            .lut,
+            .mec,
+            .perfmon,
+            .rand,
+            .specres2,
+            .ssbs,
+            .sve2,
+            .sve_aes,
+            .sve_bitperm,
+            .sve_sha3,
+            .sve_sm4,
+            .v9_3a,
+        ],
+    );
+pub const GB10: FeatureSet =
+    flags(
+        [
+            .bf16,
+            .ccidx,
+            .crc,
+            .complxnum,
+            .dotprod,
+            .ete,
+            .fp16fml,
+            .fpac,
+            .fp_armv8,
+            .flagm,
+            .fullfp16,
+            .jsconv,
+            .lse,
+            .mte,
+            .i8mm,
+            .neon,
+            .pauth,
+            .perfmon,
+            .predres,
+            .ras,
+            .rcpc,
+            .rdm,
+            .sb,
+            .spe,
+            .spe_eef,
+            .ssbs,
+            .sve,
+            .sve2,
+            .sve_aes,
+            .sve_bitperm,
+            .sve_sha3,
+            .sve_sm4,
+            .trbe,
+            .v9_2a,
+        ],
+    );
+pub const GENERIC: FeatureSet = flags([.ete, .fp_armv8, .neon]);
+pub const KRYO: FeatureSet = flags([.aes, .crc, .fp_armv8, .neon, .perfmon, .sha2, .v8a]);
+pub const OLYMPUS: FeatureSet =
+    flags(
+        [
+            .brbe,
+            .ccidx,
+            .chk,
+            .ete,
+            .faminmax,
+            .fp8dot2,
+            .fp8dot4,
+            .fp8fma,
+            .fp16fml,
+            .fpac,
+            .ls64,
+            .lut,
+            .mec,
+            .mte,
+            .perfmon,
+            .rand,
+            .spe,
+            .spe_eef,
+            .ssbs,
+            .sve2,
+            .sve_aes,
+            .sve_bitperm,
+            .sve_sha3,
+            .sve_sm4,
+            .v9_2a,
+        ],
+    );
+pub const ORYON_1: FeatureSet =
+    flags(
+        [
+            .aes,
+            .bf16,
+            .ccidx,
+            .crc,
+            .complxnum,
+            .dotprod,
+            .fp_armv8,
+            .jsconv,
+            .lse,
+            .i8mm,
+            .neon,
+            .pauth,
+            .perfmon,
+            .ras,
+            .rcpc,
+            .rdm,
+            .rand,
+            .sha2,
+            .sha3,
+            .sm4,
+            .spe,
+            .ssbs,
+            .v8_6a,
+        ],
+    );
+pub const SAPHIRA: FeatureSet = flags([.aes, .ccidx, .crc, .fp_armv8, .lse, .neon, .perfmon, .ras, .rcpc, .rdm, .sha2, .spe, .v8_4a]);
+pub const THUNDERX2T99: FeatureSet = flags([.aes, .crc, .fp_armv8, .lse, .neon, .rdm, .sha2, .v8_1a]);
+pub const THUNDERX3T110: FeatureSet =
+    flags([.aes, .ccidx, .crc, .complxnum, .fp_armv8, .jsconv, .lse, .neon, .pauth, .perfmon, .ras, .rcpc, .rdm, .sha2, .v8_3a]);
+pub const TSV110: FeatureSet =
+    flags([.aes, .crc, .complxnum, .dotprod, .fp16fml, .fp_armv8, .fullfp16, .jsconv, .lse, .neon, .perfmon, .ras, .rdm, .sha2, .spe, .v8_2a]);

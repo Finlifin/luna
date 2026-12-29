@@ -1,0 +1,70 @@
+pub use arena.DatabaseErr;
+use arena.Arena;
+use hardware_kit.Family;
+use std.prelude.*;
+use tests;
+
+fn collect(dir: str) -> !DatabaseErr Vec<String> {
+    let entries = std.fs.read_dir(dir)! {
+        _ => return error DatabaseErr.Read,
+    }
+    var paths = Vec<String>.new();
+    for i in 0usize..entries.len() {
+        let name = entries[i].file_name()! {
+            _ => return error DatabaseErr.Read,
+        }
+        let path = std.fmt.format("{}/{}", dir, name);
+        if entries[i].is_dir() {
+            var children = collect(path.as_str())!;
+            paths.append(children.ref);
+        } else if entries[i].is_file() and name.ends_with(".fl") {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+fn load_tree(input: Arena, dir: str) -> !DatabaseErr Arena {
+    let paths = collect(dir)!;
+    return error DatabaseErr.Missing while paths.len() == 0usize;
+    paths
+        .as_slice()
+        .sort_unstable_by(
+            |a: *String, b: *String| -> Order {
+                let right = b.as_str();
+                a.as_str().cmp(right.ref)
+            },
+        );
+    var pool = input;
+    for i in 0usize..paths.len() {
+        let path = paths[i].as_str();
+        pool = declaration.load(path, pool)! {
+            err => {
+                std.fmt.println("{}    {format: .debug}", path, err)! {
+                    _ => std.process.abort(),
+                }
+                return error err;
+            },
+        }
+    }
+    pool
+}
+
+pub fn materialize(family: Family, target: str) -> !DatabaseErr Vec<u8> where .root: str = "packages/hardware_kit/database/data" {
+    let arch = target match {
+        "X86" => "x86",
+        "AArch64" => "aarch64",
+        _ => return error DatabaseErr.UnknownTarget,
+    }
+    let dir = std.fmt.format("{}/{}/{}", root, arch, family.name());
+    var pool = Arena.new();
+    if family == Family.llvm {
+        let common = std.fmt.format("{}/common/llvm", root);
+        pool = load_tree(pool, common.as_str())!;
+    }
+    pool = load_tree(pool, dir.as_str())!;
+    if family == Family.llvm {
+        pool = classes.derive_classes(pool)!;
+    }
+    pool.finish(family.name(), target, family.revision())
+}

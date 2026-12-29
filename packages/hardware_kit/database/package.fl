@@ -1,0 +1,15 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "hardware_database",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    dependencies: {
+        hardware_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: ".." },
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../../../compiler-neo/base" },
+        luna_lex: { path: "../../../compiler-neo/lex" },
+        luna_syntax: { path: "../../../compiler-neo/syntax" },
+        source_map: { path: "../../source_map" },
+    },
+}

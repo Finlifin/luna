@@ -9,11 +9,9 @@ pub use model.cpu.Cpu;
 pub use model.isa.{Architecture, Feature, Isa}
 pub use model.processor.LlvmProcessor;
 pub use model.target.{Evidence, Form, HardwareErr, Target}
-pub use providers.gcc.tuning.{GCC_VERSION, GccCacheParams}
-pub use providers.llvm.machine.{MachineTable, ScheduleSpan}
+pub use providers.llvm.machine.ScheduleSpan;
 pub use providers.llvm.schedule.{Cost, LLVM_VERSION, Schedule}
 
-use tests.gcc as gcc_tests;
 use tests.isa as isa_tests;
 use tests.processors as processor_tests;
 use tests.reader as reader_tests;

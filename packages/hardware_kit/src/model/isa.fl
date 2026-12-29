@@ -56,12 +56,8 @@ impl Isa {
         }
     }
 
-    {-
-        x86-64 projection checked with GCC 16.2.1 (x86_64-pc-linux-gnu)
-        using gcc -Q -march=<level> --help=target. None of the four
-        levels enables PCLMUL. AArch64 separates integer-only code
-        from the explicit FP and Advanced SIMD profile.
-    -}
+    -- The four x86-64 levels exclude PCLMUL. Keep integer-only AArch64
+    -- separate from the explicit FP and Advanced SIMD profile.
     pub pure fn supports(self, feature: Feature) -> bool {
         feature match {
             .x86_base or .sse2 => self.architecture() matches .x86_64,

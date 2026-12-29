@@ -1,0 +1,295 @@
+-- LLVM 21.1.8 processor data. See LICENSE-LLVM.
+use arch.x86.features.{Flag, flags}
+use model.feature_set.FeatureSet;
+
+const ZEN_COMMON: meta.List<Flag> =
+    [
+        .allow_light_256_bit,
+        .branchfusion,
+        .fast_15bytenop,
+        .fast_bextr,
+        .fast_imm16,
+        .fast_lzcnt,
+        .fast_movbe,
+        .fast_scalar_fsqrt,
+        .fast_scalar_shift_masks,
+        .fast_variable_perlane_shuffle,
+        .fast_vector_fsqrt,
+        .vzeroupper,
+        .sbb_dep_breaking,
+        .idivq_to_divl,
+    ];
+pub const ZNVER1: FeatureSet = flags(ZEN_COMMON.concat([.slow_shld]));
+pub const ZNVER3: FeatureSet = flags(ZEN_COMMON.concat([.macrofusion]));
+pub const ZNVER4: FeatureSet = flags(ZEN_COMMON.concat([.fast_dpwssd, .macrofusion]));
+
+const BULLDOZER_COMMON: meta.List<Flag> =
+    [.branchfusion, .fast_11bytenop, .fast_scalar_shift_masks, .vzeroupper, .sbb_dep_breaking, .idivq_to_divl, .slow_shld];
+pub const BDVER1: FeatureSet = flags(BULLDOZER_COMMON);
+pub const BDVER2: FeatureSet = flags(BULLDOZER_COMMON.concat([.fast_bextr, .fast_movbe]));
+
+const BOBCAT_COMMON: meta.List<Flag> =
+    [.fast_15bytenop, .fast_imm16, .fast_scalar_shift_masks, .fast_vector_shift_masks, .sbb_dep_breaking, .idivq_to_divl, .slow_shld];
+pub const BTVER1: FeatureSet = flags(BOBCAT_COMMON.concat([.vzeroupper]));
+pub const BTVER2: FeatureSet = flags(BOBCAT_COMMON.concat([.fast_bextr, .fast_hops, .fast_lzcnt, .fast_movbe]));
+
+const LAKE_COMMON: meta.List<Flag> =
+    [
+        .allow_light_256_bit,
+        .fast_15bytenop,
+        .fast_gather,
+        .tuning_fast_imm_vector_shift,
+        .fast_shld_rotate,
+        .fast_scalar_fsqrt,
+        .fast_variable_crosslane_shuffle,
+        .fast_variable_perlane_shuffle,
+        .fast_vector_fsqrt,
+        .vzeroupper,
+        .macrofusion,
+        .no_bypass_delay_blend,
+        .no_bypass_delay_mov,
+        .no_bypass_delay_shuffle,
+        .prefer_256_bit,
+        .idivq_to_divl,
+    ];
+pub const CANNONLAKE: FeatureSet = flags(LAKE_COMMON.concat([.slow_3ops_lea]));
+pub const TIGERLAKE: FeatureSet = flags(LAKE_COMMON);
+
+const XEON_COMMON: meta.List<Flag> =
+    [
+        .allow_light_256_bit,
+        .fast_15bytenop,
+        .fast_gather,
+        .tuning_fast_imm_vector_shift,
+        .fast_shld_rotate,
+        .fast_scalar_fsqrt,
+        .fast_variable_crosslane_shuffle,
+        .fast_variable_perlane_shuffle,
+        .fast_vector_fsqrt,
+        .vzeroupper,
+        .macrofusion,
+        .no_bypass_delay_blend,
+        .no_bypass_delay_mov,
+        .no_bypass_delay_shuffle,
+        .prefer_256_bit,
+        .idivq_to_divl,
+    ];
+pub const SKX: FeatureSet = flags(XEON_COMMON.concat([.false_deps_popcnt, .faster_shift_than_shuffle, .slow_3ops_lea]));
+pub const DIAMONDRAPIDS: FeatureSet =
+    flags(XEON_COMMON.concat([.branch_hint, .false_deps_getmant, .false_deps_mulc, .false_deps_mullq, .false_deps_perm, .false_deps_range]));
+pub const EMERALDRAPIDS: FeatureSet =
+    flags(XEON_COMMON.concat([.false_deps_getmant, .false_deps_mulc, .false_deps_mullq, .false_deps_perm, .false_deps_range]));
+
+pub const ALDERLAKE: FeatureSet =
+    flags(
+        [
+            .allow_light_256_bit,
+            .fast_15bytenop,
+            .fast_gather,
+            .tuning_fast_imm_vector_shift,
+            .fast_shld_rotate,
+            .fast_scalar_fsqrt,
+            .fast_variable_crosslane_shuffle,
+            .fast_variable_perlane_shuffle,
+            .fast_vector_fsqrt,
+            .vzeroupper,
+            .macrofusion,
+            .no_bypass_delay_blend,
+            .no_bypass_delay_mov,
+            .no_bypass_delay_shuffle,
+            .false_deps_perm,
+            .false_deps_popcnt,
+            .prefer_movmsk_over_vtest,
+            .slow_3ops_lea,
+            .idivq_to_divl,
+        ],
+    );
+pub const AMDFAM10: FeatureSet = flags([.fast_scalar_shift_masks, .vzeroupper, .sbb_dep_breaking, .idivq_to_divl, .slow_shld]);
+pub const ATHLON: FeatureSet = flags([.vzeroupper, .slow_shld, .slow_unaligned_mem_16]);
+pub const ATOM: FeatureSet =
+    flags(
+        [
+            .proc_intel_atom,
+            .fast_imm16,
+            .vzeroupper,
+            .lea_sp,
+            .lea_uses_ag,
+            .no_bypass_delay,
+            .pad_short_functions,
+            .idivl_to_divb,
+            .idivq_to_divl,
+            .slow_two_mem_ops,
+            .slow_unaligned_mem_16,
+        ],
+    );
+pub const C3: FeatureSet = flags([.vzeroupper, .slow_unaligned_mem_16]);
+pub const CORE2: FeatureSet = flags([.vzeroupper, .macrofusion, .slow_unaligned_mem_16]);
+pub const COREI7: FeatureSet = flags([.vzeroupper, .macrofusion, .no_bypass_delay_mov, .idivq_to_divl]);
+pub const GENERIC: FeatureSet = flags([.fast_15bytenop, .fast_scalar_fsqrt, .vzeroupper, .macrofusion, .slow_3ops_lea, .idivq_to_divl]);
+pub const GOLDMONT: FeatureSet =
+    flags(
+        [
+            .fast_imm16,
+            .fast_movbe,
+            .vzeroupper,
+            .no_bypass_delay,
+            .false_deps_popcnt,
+            .slow_incdec,
+            .slow_lea,
+            .slow_two_mem_ops,
+            .use_glm_div_sqrt_costs,
+        ],
+    );
+pub const GRACEMONT: FeatureSet =
+    flags(
+        [
+            .fast_15bytenop,
+            .fast_scalar_fsqrt,
+            .fast_variable_perlane_shuffle,
+            .fast_vector_fsqrt,
+            .vzeroupper,
+            .macrofusion,
+            .false_deps_popcnt,
+            .slow_3ops_lea,
+        ],
+    );
+pub const HASWELL: FeatureSet =
+    flags(
+        [
+            .allow_light_256_bit,
+            .fast_15bytenop,
+            .fast_shld_rotate,
+            .fast_scalar_fsqrt,
+            .fast_variable_crosslane_shuffle,
+            .fast_variable_perlane_shuffle,
+            .vzeroupper,
+            .false_deps_lzcnt_tzcnt,
+            .macrofusion,
+            .no_bypass_delay_mov,
+            .no_bypass_delay_shuffle,
+            .false_deps_popcnt,
+            .slow_3ops_lea,
+            .idivq_to_divl,
+        ],
+    );
+pub const IVYBRIDGE: FeatureSet =
+    flags(
+        [
+            .fast_15bytenop,
+            .fast_shld_rotate,
+            .fast_scalar_fsqrt,
+            .vzeroupper,
+            .macrofusion,
+            .no_bypass_delay_mov,
+            .false_deps_popcnt,
+            .slow_3ops_lea,
+            .idivq_to_divl,
+            .slow_unaligned_mem_32,
+        ],
+    );
+pub const K8: FeatureSet = flags([.fast_scalar_shift_masks, .vzeroupper, .sbb_dep_breaking, .slow_shld, .slow_unaligned_mem_16]);
+pub const KNL: FeatureSet =
+    flags(
+        [
+            .fast_gather,
+            .fast_imm16,
+            .fast_movbe,
+            .prefer_mask_registers,
+            .slow_3ops_lea,
+            .idivq_to_divl,
+            .slow_incdec,
+            .slow_pmaddwd,
+            .slow_two_mem_ops,
+        ],
+    );
+pub const SKYLAKE: FeatureSet =
+    flags(
+        [
+            .allow_light_256_bit,
+            .fast_15bytenop,
+            .fast_gather,
+            .fast_shld_rotate,
+            .fast_scalar_fsqrt,
+            .fast_variable_crosslane_shuffle,
+            .fast_variable_perlane_shuffle,
+            .fast_vector_fsqrt,
+            .vzeroupper,
+            .macrofusion,
+            .no_bypass_delay_blend,
+            .no_bypass_delay_mov,
+            .no_bypass_delay_shuffle,
+            .false_deps_popcnt,
+            .slow_3ops_lea,
+            .idivq_to_divl,
+        ],
+    );
+pub const SLM: FeatureSet =
+    flags(
+        [
+            .fast_7bytenop,
+            .fast_imm16,
+            .fast_movbe,
+            .vzeroupper,
+            .no_bypass_delay,
+            .false_deps_popcnt,
+            .idivq_to_divl,
+            .slow_incdec,
+            .slow_lea,
+            .slow_pmulld,
+            .slow_two_mem_ops,
+            .use_slm_arith_costs,
+        ],
+    );
+pub const TREMONT: FeatureSet =
+    flags([.fast_imm16, .fast_movbe, .vzeroupper, .no_bypass_delay, .slow_incdec, .slow_lea, .slow_two_mem_ops, .use_glm_div_sqrt_costs]);
+pub const X86_64: FeatureSet = flags([.vzeroupper, .macrofusion, .slow_3ops_lea, .idivq_to_divl, .slow_incdec]);
+pub const X86_64_V2: FeatureSet =
+    flags(
+        [
+            .fast_15bytenop,
+            .fast_shld_rotate,
+            .fast_scalar_fsqrt,
+            .vzeroupper,
+            .macrofusion,
+            .false_deps_popcnt,
+            .slow_3ops_lea,
+            .idivq_to_divl,
+            .slow_unaligned_mem_32,
+        ],
+    );
+pub const X86_64_V3: FeatureSet =
+    flags(
+        [
+            .allow_light_256_bit,
+            .fast_15bytenop,
+            .fast_shld_rotate,
+            .fast_scalar_fsqrt,
+            .fast_variable_crosslane_shuffle,
+            .fast_variable_perlane_shuffle,
+            .vzeroupper,
+            .false_deps_lzcnt_tzcnt,
+            .macrofusion,
+            .false_deps_popcnt,
+            .slow_3ops_lea,
+            .idivq_to_divl,
+        ],
+    );
+pub const X86_64_V4: FeatureSet =
+    flags(
+        [
+            .allow_light_256_bit,
+            .fast_15bytenop,
+            .fast_gather,
+            .fast_shld_rotate,
+            .fast_scalar_fsqrt,
+            .fast_variable_crosslane_shuffle,
+            .fast_variable_perlane_shuffle,
+            .fast_vector_fsqrt,
+            .vzeroupper,
+            .macrofusion,
+            .false_deps_popcnt,
+            .prefer_256_bit,
+            .slow_3ops_lea,
+            .idivq_to_divl,
+        ],
+    );

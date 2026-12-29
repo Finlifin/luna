@@ -20,6 +20,33 @@ test llvm_cpu_aliases {
     let apple = LlvmProcessor.lookup("AArch64", "apple-m1").unwrap();
     std.panic.assert_eq(apple.name(), "apple-a14");
     std.panic.assert(apple.has_feature("neon").unwrap());
-    let gpu = LlvmProcessor.lookup("R600", "cayman").unwrap();
-    std.panic.assert_eq(gpu.name(), "cayman");
+    std.panic.assert(LlvmProcessor.lookup("R600", "cayman") matches null);
+}
+
+test llvm_processor_implication_closures {
+    let m1 = LlvmProcessor.lookup("AArch64", "apple-m1").unwrap();
+
+    -- v8.4a implies previous architecture revisions, all the way to v8a.
+    std.panic.assert(m1.has_feature("v8.4a").unwrap());
+    std.panic.assert(m1.has_feature("v8a").unwrap());
+    std.panic.assert(m1.has_feature("CONTEXTIDREL2").unwrap());
+    std.panic.assert(m1.has_feature("contextidrel2") matches null);
+    std.panic.assert(not m1.has_feature("v8.5a").unwrap());
+
+    -- The Apple tuning root is above bit 255. Its zcz implication adds zcz-gp.
+    std.panic.assert(m1.has_tuning("apple-a14").unwrap());
+    std.panic.assert(m1.has_tuning("zcz-gp").unwrap());
+    std.panic.assert(not m1.has_feature("zcz-gp").unwrap());
+    std.panic.assert(m1.has_tuning("branchfusion") matches null);
+}
+
+test llvm_shared_schedule_distinct_capabilities {
+    let zen4 = LlvmProcessor.lookup("X86", "znver4").unwrap();
+    let zen5 = LlvmProcessor.lookup("X86", "znver5").unwrap();
+    std.panic.assert_eq(zen4.model(), zen5.model());
+    std.panic.assert(not zen4.has_feature("avxvnni").unwrap());
+    std.panic.assert(zen5.has_feature("avxvnni").unwrap());
+    std.panic.assert(zen5.has_feature("sse4.1").unwrap());
+    std.panic.assert(zen5.has_feature("64bit").unwrap());
+    std.panic.assert(not zen5.has_feature("64bit-mode").unwrap());
 }

@@ -1,0 +1,161 @@
+use arena.{Arena, DatabaseErr, Field}
+use luna_syntax.{AstId, AstTag, AstTree}
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+
+pub fn token(ast: *AstTree<map, file>, node: AstId) -> &map.buffer() !DatabaseErr str where quote map: *SourceMap, quote file: FileId {
+    let tok? = ast.first_token(node) else { return error DatabaseErr.Syntax; }
+    ast.token_text(tok).ok_or(DatabaseErr.Syntax)
+}
+
+pub fn property(
+    ast: *AstTree<map, file>,
+    node: AstId,
+    i: usize,
+) -> &map.buffer() !DatabaseErr Tuple<str, AstId> where quote map: *SourceMap, quote file: FileId {
+    let prop? = ast.child(node, i) else { return error DatabaseErr.Declaration; }
+    return error DatabaseErr.Declaration while ast.tag(prop) != AstTag.aux_property;
+    let child? = ast.child(prop, 0usize) else { return error DatabaseErr.Declaration; }
+    (token(ast, prop)!, child)
+}
+
+pub fn string(ast: *AstTree<map, file>, node: AstId) -> !DatabaseErr String where quote map: *SourceMap, quote file: FileId {
+    return error DatabaseErr.Declaration while ast.tag(node) != AstTag.expr_lit;
+    luna_lex.decode_string_literal(token(ast, node)!)! {
+        _ => return error DatabaseErr.Declaration,
+    }
+}
+
+fn number(pool: *Arena, digits: str) -> !DatabaseErr u32 {
+    return error DatabaseErr.Declaration while digits.is_empty();
+    for c in digits.chars() {
+        return error DatabaseErr.Declaration while c < '0' or c > '9';
+    }
+    pool.scalar(3u8, digits)
+}
+
+fn bits(pool: *Arena, data: str) -> !DatabaseErr u32 {
+    let zero = pool.scalar(3u8, "0");
+    let one = pool.scalar(3u8, "1");
+    var values = Vec<u32>.with_capacity(data.len());
+    for c in data.chars() {
+        c match {
+            '0' => values.push(zero),
+            '1' => values.push(one),
+            _ => return error DatabaseErr.Declaration,
+        }
+    }
+    pool.list(values)
+}
+
+fn reference(pool: *Arena, id: u32) -> !DatabaseErr u32 {
+    var fields = Vec<Field>.new();
+    fields.push(Field { name: pool.string("def"), value: id });
+    fields.push(Field { name: pool.string("kind"), value: pool.string("def") });
+    fields.push(Field { name: pool.string("printable"), value: id });
+    pool.object(fields)
+}
+
+fn variable(pool: *Arena, name: str, bit: str) -> !DatabaseErr u32 {
+    let index = number(pool, bit)!;
+    var repr = String.from_str(name);
+    repr.push_str("{");
+    repr.push_str(bit);
+    repr.push_str("}");
+    var fields = Vec<Field>.new();
+    fields.push(Field { name: pool.string("index"), value: index });
+    fields.push(Field { name: pool.string("kind"), value: pool.string("varbit") });
+    fields.push(Field { name: pool.string("printable"), value: pool.string(repr.as_str()) });
+    fields.push(Field { name: pool.string("var"), value: pool.string(name) });
+    pool.object(fields)
+}
+
+pub fn field_name(name: str, definition: bool) -> &name str {
+    if definition {
+        name match {
+            "locations" => "!locs",
+            "classes" => "!superclasses",
+            "fields" => "!fields",
+            "anonymous" => "!anonymous",
+            "field_var" => "var",
+            "field_extend" => "extend",
+            _ => name,
+        }
+    } else {
+        name
+    }
+}
+
+pub fn lower(ast: *AstTree<map, file>, node: AstId, pool: *Arena, definition: bool) -> !DatabaseErr u32
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    requires separated(pool, map.buffer()),
+    requires separated(pool, ast),
+    outcomes
+        modify(pool, .external) and kill(pool.data.buffer(), pool.seen.buffer(), .external) and system() and verification.read(ast, map.buffer()),
+{
+    let n = ast.child_count(node);
+    ast.tag(node) match {
+        .expr_null? => pool.scalar(0u8, ""),
+        .expr_lit? => {
+            let raw = token(ast, node)!;
+            return pool.scalar(1u8, "") while raw == "false";
+            return pool.scalar(2u8, "") while raw == "true";
+            if raw.starts_with("\"") {
+                let decoded = string(ast, node)!;
+                return pool.string(decoded.as_str());
+            }
+            number(pool, raw)!
+        },
+        .expr_unary? => {
+            return error DatabaseErr.Declaration while token(ast, node)! != "-";
+            let child? = ast.child(node, 0usize) else { return error DatabaseErr.Declaration; }
+            return error DatabaseErr.Declaration while ast.tag(child) != AstTag.expr_lit;
+            let raw = token(ast, child)!;
+            let _ = number(pool, raw)!;
+            let repr = std.fmt.format("-{}", raw);
+            pool.scalar(3u8, repr.as_str())
+        },
+        .expr_list? => {
+            var items = Vec<u32>.with_capacity(n);
+            for i in 0usize..n {
+                let id = lower(ast, ast.child(node, i).unwrap(), pool, definition)!;
+                items.push(id);
+            }
+            pool.list(items)
+        },
+        .expr_object? => {
+            if definition and n == 1usize {
+                let (name, child) = property(ast, node, 0usize)!;
+                if name == "bits" {
+                    let raw = string(ast, child)!;
+                    return bits(pool, raw.as_str())!;
+                }
+                if name == "reference" {
+                    let raw = string(ast, child)!;
+                    let id = pool.string(raw.as_str());
+                    return reference(pool, id)!;
+                }
+            }
+            if definition and n == 2usize {
+                let (a, first) = property(ast, node, 0usize)!;
+                let (b, second) = property(ast, node, 1usize)!;
+                if a == "variable" and b == "bit" {
+                    return error DatabaseErr.Declaration while ast.tag(second) != AstTag.expr_lit;
+                    let raw = string(ast, first)!;
+                    return variable(pool, raw.as_str(), token(ast, second)!)!;
+                }
+            }
+            var fields = Vec<Field>.with_capacity(n);
+            for i in 0usize..n {
+                let (name, child) = property(ast, node, i)!;
+                let key = pool.string(field_name(name, definition));
+                let id = lower(ast, child, pool, definition)!;
+                fields.push(Field { name: key, value: id });
+            }
+            pool.object(fields)!
+        },
+        _ => error DatabaseErr.Declaration,
+    }
+}

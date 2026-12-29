@@ -9,9 +9,6 @@ fn inspect(db: Catalog, family: Family, target: str, bytes: usize) -> !CatalogEr
     return error CatalogErr.Header while db.len() != shard.records or bytes != shard.bytes;
     if family == Family.schedule {
         compare_cpus(db, target, "mc.cpu", "mc.flag")!;
-        if target == "AMDGPU" {
-            compare_cpus(db, "R600", "R600.mc.cpu", "R600.mc.flag")!;
-        }
     }
     if family == Family.schedule and target == "X86" {
         for opcode in ["VADDPSZrr", "IMUL64rr"] {
@@ -39,29 +36,21 @@ fn inspect(db: Catalog, family: Family, target: str, bytes: usize) -> !CatalogEr
         let predicates = inst.require("Predicates")!;
         std.panic.assert(predicates.len()! > 0usize);
     }
-    if family == Family.gcc and target == "i386" {
-        let i = db.lower_bound("define_insn_reservation", "znver1_call@")!;
-        std.panic.assert_eq(db.kind_at(i)!, "define_insn_reservation");
-        let row = db.value_at(i)!;
-        let name = row.require("name")!;
-        std.panic.assert_eq(name.text()!, "znver1_call");
-        let args = row.require("args")!;
-        let cycles = args.element(1usize)!;
-        std.panic.assert_eq(cycles.text()!, "1");
-    }
     let _ = db.value_at(0usize)!;
     let _ = db.value_at(db.len() - 1usize)!;
 }
 
 pub fn main() -> i32 {
-    for family in [Family.llvm, Family.schedule, Family.gcc, Family.descriptions] {
+    for family in [Family.llvm, Family.schedule] {
         var total = 0usize;
         for i in 0usize..family.len() {
             let shard? = family.at(i) else { return 1i32; }
-            let path = std.fmt.format("packages/hardware_kit/snapshots/{}/{}.fhdb", family.name(), shard.target);
-            let data = std.fs.read(path.as_str())! {
+            let data = hardware_database.materialize(family, shard.target)! {
                 _ => return 2i32,
             }
+            let hash = crypto_hash.sha256(data.as_slice());
+            let digest = crypto_hash.to_hex(hash.as_slice());
+            std.panic.assert_eq(digest.as_str(), shard.sha256);
             let db = Catalog.parse(data.as_slice())! {
                 _ => return 3i32,
             }

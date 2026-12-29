@@ -1,0 +1,143 @@
+use arena.{Arena, DatabaseErr, Field, Record}
+use literal.{field_name, lower, property, string}
+use luna_base.{StringPool, emit_diag}
+use luna_lex.tokenize_file;
+use luna_syntax.{AstId, AstTag, AstTree, parse_file}
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+
+fn fields(ast: *AstTree<map, file>, node: AstId, pool: *Arena, definition: bool) -> !DatabaseErr Vec<Field>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    requires separated(pool, map.buffer()),
+    requires separated(pool, ast),
+{
+    return error DatabaseErr.Declaration while ast.tag(node) != AstTag.expr_object;
+    var out = Vec<Field>.with_capacity(ast.child_count(node));
+    for i in 0usize..ast.child_count(node) {
+        let (name, child) = property(ast, node, i)!;
+        let key = pool.string(field_name(name, definition));
+        let value = lower(ast, child, pool, definition)!;
+        out.push(Field { name: key, value: value });
+    }
+    out
+}
+
+fn read_into(ast: *AstTree<map, file>, pool: *Arena) -> !DatabaseErr void
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    requires separated(pool, map.buffer()),
+    requires separated(pool, ast),
+{
+    let tops = ast.top_levels();
+    return error DatabaseErr.Declaration while tops.len() != 1usize;
+    let item = tops[0usize].node.*;
+    return error DatabaseErr.Declaration while ast.tag(item) != AstTag.item_const or ast.visibility(item) != .public;
+    let focus? = ast.focus_token(item) else { return error DatabaseErr.Declaration; }
+    return error DatabaseErr.Declaration while ast.token_text(focus) != "DATA";
+    let body? = ast.body(item) else { return error DatabaseErr.Declaration; }
+    return error DatabaseErr.Declaration while ast.tag(body) != AstTag.expr_object;
+    var kind_node: ?AstId = null;
+    var base: ?AstId = null;
+    var rows: ?AstId = null;
+    for i in 0usize..ast.child_count(body) {
+        let (name, node) = property(ast, body, i)!;
+        name match {
+            "kind" => {
+                return error DatabaseErr.Duplicate while kind_node matches _?;
+                kind_node = node;
+            },
+            "defaults" => {
+                return error DatabaseErr.Duplicate while base matches _?;
+                base = node;
+            },
+            "records" => {
+                return error DatabaseErr.Duplicate while rows matches _?;
+                rows = node;
+            },
+            _ => return error DatabaseErr.Declaration,
+        }
+    }
+    let kind = string(ast, kind_node.ok_or(DatabaseErr.Declaration)!)!;
+    let definition = kind.as_str() == "def";
+    let id = pool.string(kind.as_str());
+    let defaults = base match {
+        node? => fields(ast, node, pool, definition)!,
+        null => Vec<Field>.new(),
+    }
+    for i in 0usize..defaults.len() {
+        for j in 0usize..i {
+            return error DatabaseErr.Duplicate while defaults[i].name.* == defaults[j].name.*;
+        }
+    }
+    let list = rows.ok_or(DatabaseErr.Declaration)!;
+    return error DatabaseErr.Declaration while ast.tag(list) != AstTag.expr_list;
+    for i in 0usize..ast.child_count(list) {
+        let row = ast.child(list, i).unwrap();
+        return error DatabaseErr.Declaration while ast.tag(row) != AstTag.expr_object or ast.child_count(row) != 2usize;
+        let (a, first) = property(ast, row, 0usize)!;
+        let (b, second) = property(ast, row, 1usize)!;
+        return error DatabaseErr.Declaration while a != "key" or b != "value";
+        let name = string(ast, first)!;
+        let key = pool.string(name.as_str());
+        let value = if definition or defaults.len() != 0usize {
+            var props = fields(ast, second, pool, definition)!;
+            let overrides = props.len();
+            for j in 0usize..defaults.len() {
+                let field = defaults[j].*;
+                var present = false;
+                for k in 0usize..overrides {
+                    if props[k].name.* == field.name {
+                        present = true;
+                        break;
+                    }
+                }
+                if not present {
+                    props.push(field);
+                }
+            }
+            if definition {
+                props.push(Field { name: pool.string("!name"), value: key });
+            }
+            pool.object(props)!
+        } else {
+            lower(ast, second, pool, false)!
+        }
+        pool.rows.push(Record { kind: id, key: key, value: value });
+    }
+}
+
+-- Release the source, token stream and syntax tree after each module.
+pub fn load(path: str, input: Arena) -> !DatabaseErr Arena {
+    var map = SourceMap.new();
+    let file = map.load(path)! {
+        _ => return error DatabaseErr.Read,
+    }
+    parse(map, file, input)!
+}
+
+pub fn parse(sources: SourceMap, file: FileId, input: Arena) -> !DatabaseErr Arena {
+    var map = sources;
+    var strings = StringPool.new();
+    var failed = false;
+    let scanned = tokenize_file<map.ref, file>(strings.ref)# {
+        emit_diag(_) => {
+            failed = true;
+        },
+    }
+    var tokens = scanned! {
+        _ => return error DatabaseErr.Syntax,
+    }
+    return error DatabaseErr.Syntax while failed;
+    var tree = parse_file(tokens.ref, strings.ref)# {
+        emit_diag(_) => {
+            failed = true;
+        },
+    }
+    return error DatabaseErr.Syntax while failed;
+    var pool = input;
+    read_into(tree.ref, pool.ref)!;
+    pool
+}
