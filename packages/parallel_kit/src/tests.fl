@@ -429,3 +429,141 @@ test lpt_claims_heaviest_first_across_lanes {
     state.jobs = scheduler.JobSlots<Add>.empty();
     state.lanes = Slice<scheduler.Lane>.empty();
 }
+
+test chunked_lpt_claim_batch_preserves_heavy_prefix_and_reduces_lock_trips {
+    var state = scheduler.State<Add>.new();
+    var lanes = Vec<scheduler.Lane>.new();
+    for _ in 0usize..4usize {
+        lanes.push(scheduler.Lane { front: 0usize, back: 0usize });
+    }
+    let total = 256usize;
+    var slots = Vec<?Add>.new();
+    for _ in 0usize..total {
+        slots.push(null);
+    }
+    let jobs = unsafe { scheduler.JobSlots<Add>.new(slots.as_addr(), slots.len()) }
+    state.start(lanes.as_slice(), jobs, false, true).unwrap();
+
+    var cursor = 0usize;
+    var trips = 0usize;
+    var saw_chunk_gt1 = false;
+    while state.pending > 0usize {
+        let batch = state.claim_batch(trips % 4usize);
+        check(not batch.reverse);
+        check(batch.start == cursor);
+        check(batch.count >= 1usize);
+        -- First 2 * width (8) heaviest ranks must be dispatched 1-by-1.
+        if cursor < 8usize {
+            check(batch.count == 1usize);
+        }
+        if batch.count > 1usize {
+            saw_chunk_gt1 = true;
+        }
+        cursor += batch.count;
+        trips += 1usize;
+        state.running -= 1usize;
+    }
+    check(cursor == total);
+    check(saw_chunk_gt1);
+    -- Chunking must dramatically cut scheduler lock trips relative to 1-per-task.
+    check(trips < total / 2usize);
+    state.jobs = scheduler.JobSlots<Add>.empty();
+    state.lanes = Slice<scheduler.Lane>.empty();
+}
+
+struct IndexedSum {
+    seen: Arc<AtomicUsize>,
+    sum: Arc<AtomicUsize>,
+    value: usize,
+}
+
+unsafe impl Send for IndexedSum {}
+
+impl Task for IndexedSum {
+    fn run(self, worker: usize) -> Control {
+        let _ = worker;
+        let _ = unsafe { self.seen.as_ptr() }.fetch_add(1usize, AtomicOrdering.relaxed);
+        let _ = unsafe { self.sum.as_ptr() }.fetch_add(self.value, AtomicOrdering.relaxed);
+        Control.proceed
+    }
+}
+
+test chunked_lpt_and_unranked_high_count_exact_completion {
+    let seen = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+    let sum = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+    var pool = ThreadPool<IndexedSum>.new(4usize)! {
+        _ => std.process.abort(),
+    }
+    let n = 512usize;
+    let expected_sum = n * (n - 1usize) / 2usize;
+
+    -- 1. Ranked LPT run over 512 tasks (exercises heavy prefix + chunked middle + 1-by-1 tail).
+    var lpt_group = TaskGroup<IndexedSum>.new();
+    var weights = Vec<u32>.with_capacity(n);
+    for i in 0usize..n {
+        lpt_group.push(IndexedSum { seen: seen.clone(), sum: sum.clone(), value: i });
+        weights.push(((i * 37usize) % 97usize).as(u32));
+    }
+    let lpt_stats = pool.run_lpt(lpt_group, weights.as_slice()).unwrap();
+    check(lpt_stats.completed() == n and lpt_stats.skipped() == 0usize and not lpt_stats.cancelled());
+    check(unsafe { seen.as_ptr() }.swap(0usize, AtomicOrdering.acq_rel) == n);
+    check(unsafe { sum.as_ptr() }.swap(0usize, AtomicOrdering.acq_rel) == expected_sum);
+
+    -- 2. Unranked chunked run over 512 tasks.
+    let s_ref = seen.ref;
+    let sum_ref = sum.ref;
+    let plain_stats =
+        pool
+            .parallel_for(
+                0usize,
+                n,
+                |i| IndexedSum { seen: replicate(s_ref), sum: replicate(sum_ref), value: i },
+            )
+            .unwrap();
+    check(plain_stats.completed() == n and plain_stats.skipped() == 0usize and not plain_stats.cancelled());
+    check(unsafe { seen.as_ptr() }.load(AtomicOrdering.acquire) == n);
+    check(unsafe { sum.as_ptr() }.load(AtomicOrdering.acquire) == expected_sum);
+    pool.close().unwrap();
+    check(seen.strong_count() == 1usize and sum.strong_count() == 1usize);
+}
+
+struct CancelAt {
+    retired: Arc<AtomicUsize>,
+    should_cancel: bool,
+}
+
+unsafe impl Send for CancelAt {}
+
+impl Drop for CancelAt {
+    fn drop(*self) {
+        let _ = unsafe { self.retired.as_ptr() }.fetch_add(1usize, AtomicOrdering.relaxed);
+    }
+}
+
+impl Task for CancelAt {
+    fn run(self, worker: usize) -> Control {
+        let _ = worker;
+        if self.should_cancel { Control.cancel } else { Control.proceed }
+    }
+}
+
+test chunked_multiworker_cancellation_accounts_and_drops_all_tasks {
+    let retired = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+    var pool = ThreadPool<CancelAt>.new(4usize)! {
+        _ => std.process.abort(),
+    }
+    let total = 240usize;
+    var group = TaskGroup<CancelAt>.new();
+    var weights = Vec<u32>.with_capacity(total);
+    for i in 0usize..total {
+        group.push(CancelAt { retired: retired.clone(), should_cancel: i == 40usize });
+        weights.push((total - i).as(u32));
+    }
+    let stats = pool.run_lpt(group, weights.as_slice()).unwrap();
+    check(stats.cancelled());
+    check(stats.completed() + stats.skipped() == total);
+    check(stats.completed() >= 1usize and stats.completed() < total);
+    check(unsafe { retired.as_ptr() }.load(AtomicOrdering.acquire) == total);
+    pool.close().unwrap();
+    check(retired.strong_count() == 1usize);
+}

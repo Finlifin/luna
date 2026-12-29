@@ -90,6 +90,14 @@ impl BodySlotId {
     pure fn index(self) -> usize = self'bitvec.as(usize);
 }
 
+enum BodyInstallPlan {
+    reject,
+    resident,
+    archive(u32),
+}
+
+derive Clone, Copy, Eq for BodyInstallPlan;
+
 struct DeclColumns {
     base: u32,
     decl_keys: ?luna_pool.DeclKeys = null,
@@ -121,6 +129,7 @@ struct DeclColumns {
     layouts: Vec<?TypeLayout>,
     offsets: Vec<u64>,
     body_indices: Vec<?BodySlotId>,
+    body_revisions: Vec<u32>,
     bodies: Vec<?StoredBody>,
     reusable_body_slots: Vec<BodySlotId>,
     upstream_body_indices: Vec<?BodySlotId>,
@@ -157,6 +166,7 @@ impl DeclColumns {
             layouts: Vec<?TypeLayout>.new(),
             offsets: Vec<u64>.new(),
             body_indices: Vec<?BodySlotId>.new(),
+            body_revisions: Vec<u32>.new(),
             bodies: Vec<?StoredBody>.new(),
             reusable_body_slots: Vec<BodySlotId>.new(),
             upstream_body_indices: Vec<?BodySlotId>.new(),
@@ -208,6 +218,7 @@ impl DeclColumns {
             self.contracts.buffer(),
             self.layouts.buffer(),
             self.body_indices.buffer(),
+            self.body_revisions.buffer(),
         )
     }
 
@@ -262,6 +273,7 @@ impl DeclColumns {
         self.contracts.try_reserve(1usize)!;
         self.layouts.try_reserve(1usize)!;
         self.body_indices.try_reserve(1usize)!;
+        self.body_revisions.try_reserve(1usize)!;
         if self.decl_keys is keys? do {
             let symbols? = self.symbols else { return error AllocErr.InvalidLayout; }
             let namespace = self.module_keys.get(module.as(usize)).unwrap_or(luna_base.Digest128.ZERO);
@@ -293,6 +305,7 @@ impl DeclColumns {
         self.contracts.push(null);
         self.layouts.push(null);
         self.body_indices.push(null);
+        self.body_revisions.push(0u32);
         id
     }
 
@@ -717,8 +730,92 @@ impl DeclColumns {
         self.release_charge(self.resident_size(slot));
         self.bodies[slot.index()].* = null;
         self.body_indices[i].* = null;
+        self.body_revisions[i].* = self.body_revisions[i].*.wrapping_add(1u32);
         self.reusable_body_slots.push(slot);
         true
+    }
+
+    fn prepare_body_install(
+        *self,
+        id: DeclId,
+        owner: DeclId,
+        size: usize,
+        replace: bool,
+    ) -> !AllocErr BodyInstallPlan
+    where
+        outcomes self.mutate_io(self.body_buffers()),
+    {
+        let i? = self.local_index(id) else { return BodyInstallPlan.reject; }
+        return BodyInstallPlan.reject while owner != id;
+        let existing = self.body_indices.get(i).unwrap();
+        return BodyInstallPlan.reject while existing.is_some() and not replace;
+        let prior = if existing is old? do { self.resident_size(old) } else { 0usize }
+        let cap = self.budget.capacity();
+        if size <= cap and self.budget.in_flight_bytes() - prior > cap - size {
+            let _ = self.evict_upstream_bodies()!;
+        }
+        if existing.is_none() and self.reusable_body_slots.is_empty() {
+            return error AllocErr.OutOfMemory while BodySlotId.from_index(self.bodies.len()).is_none();
+            self.bodies.try_reserve(1usize)!;
+        }
+        let keep = size <= cap and self.budget.in_flight_bytes() - prior <= cap - size;
+        if keep {
+            BodyInstallPlan.resident
+        } else {
+            BodyInstallPlan.archive(self.body_revisions.get(i).unwrap())
+        }
+    }
+
+    fn commit_prepared_body(
+        *self,
+        id: DeclId,
+        entry: StoredBody,
+        charge: usize,
+        transparent: bool,
+        replace: bool,
+        expected_rev: ?u32,
+    ) -> !AllocErr Tuple<bool, ?StoredBody>
+    where
+        outcomes self.mutate_io(self.body_buffers()) and modify(entry'cell) and connect(entry'cell, self),
+    {
+        let i? = self.local_index(id) else { return (false, entry); }
+        if expected_rev is rev? do {
+            return (false, entry) while self.body_revisions.get(i).unwrap() != rev;
+        }
+        let existing = self.body_indices.get(i).unwrap();
+        return (false, entry) while existing.is_some() and not replace;
+        let prior = if existing is old? do { self.resident_size(old) } else { 0usize }
+        if charge > 0usize {
+            let cap = self.budget.capacity();
+            return (false, entry) while charge > cap or self.budget.in_flight_bytes() - prior > cap - charge;
+        }
+        if existing.is_none() and self.reusable_body_slots.is_empty() {
+            return error AllocErr.OutOfMemory while BodySlotId.from_index(self.bodies.len()).is_none();
+            self.bodies.try_reserve(1usize)!;
+        }
+        self.release_charge(prior);
+        if charge > 0usize {
+            let admitted = self.budget.acquire(charge);
+            std.panic.assert(admitted);
+        }
+        var deferred: ?StoredBody = null;
+        let slot = if existing is old? do {
+            -- Return the replaced entry so callers can drop/unmap it after unlocking.
+            deferred = self.bodies[old.index()].take();
+            self.bodies[old.index()].* = entry;
+            old
+        } else if self.reusable_body_slots.pop() is free? do {
+            self.bodies[free.index()].* = entry;
+            free
+        } else {
+            let next = BodySlotId.from_index(self.bodies.len()).unwrap();
+            self.bodies.push(entry);
+            next
+        }
+        self.body_indices[i].* = slot;
+        self.body_revisions[i].* = self.body_revisions[i].*.wrapping_add(1u32);
+        self.meta[i].transparent.* = transparent;
+        (true, deferred)
     }
 
     fn set_body(
@@ -731,49 +828,21 @@ impl DeclColumns {
     where
         outcomes self.mutate_io(self.body_buffers()) and modify(body'cell) and connect(body'cell, self),
     {
-        let i? = self.local_index(id) else { return false; }
-        return false while body.owner != id;
-        let existing = self.body_indices.get(i).unwrap();
-        return false while existing.is_some() and not replace;
-        let prior = if existing is old? do { self.resident_size(old) } else { 0usize }
         let size = body_store.footprint(body.ref);
-        let cap = self.budget.capacity();
-        if size <= cap and self.budget.in_flight_bytes() - prior > cap - size {
-            let _ = self.evict_upstream_bodies()!;
+        let plan = self.prepare_body_install(id, body.owner, size, replace)!;
+        plan match {
+            .reject => false,
+            .resident => {
+                let entry = StoredBody.resident(FrozenArc<BodyIr>.try_new(body)!);
+                let (ok, _) = self.commit_prepared_body(id, entry, size, transparent, replace, null)!;
+                ok
+            },
+            .archive(rev) => {
+                let archived? = StoredBody.archive(body.ref) else { return false; }
+                let (ok, _) = self.commit_prepared_body(id, archived, 0usize, transparent, replace, rev)!;
+                ok
+            },
         }
-        if existing.is_none() and self.reusable_body_slots.is_empty() {
-            return error AllocErr.OutOfMemory while BodySlotId.from_index(self.bodies.len()).is_none();
-            self.bodies.try_reserve(1usize)!;
-        }
-
-        -- Do not publish or withdraw the old charge before all fallible
-        -- work has completed. Readers already holding a FrozenArc remain valid.
-        let keep = size <= cap and self.budget.in_flight_bytes() - prior <= cap - size;
-        let entry = if keep {
-            StoredBody.resident(FrozenArc<BodyIr>.try_new(body)!)
-        } else {
-            let archived? = StoredBody.archive(body.ref) else { return false; }
-            archived
-        }
-        self.release_charge(prior);
-        if keep {
-            let admitted = self.budget.acquire(size);
-            std.panic.assert(admitted);
-        }
-        let slot = if existing is old? do {
-            self.bodies[old.index()].* = entry;
-            old
-        } else if self.reusable_body_slots.pop() is free? do {
-            self.bodies[free.index()].* = entry;
-            free
-        } else {
-            let next = BodySlotId.from_index(self.bodies.len()).unwrap();
-            self.bodies.push(entry);
-            next
-        }
-        self.body_indices[i].* = slot;
-        self.meta[i].transparent.* = transparent;
-        true
     }
 
     fn upstream_body_slot(*self, id: DeclId) -> ?BodySlotId {

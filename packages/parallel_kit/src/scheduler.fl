@@ -1,6 +1,10 @@
 use jobs.{Control, GroupStats, PoolErr, Task}
 use std.prelude.*;
-use std.sync.{Condvar, Mutex, Send, Sync}
+use std.sync.{AtomicBool, AtomicOrdering, Condvar, Mutex, Send, Sync}
+
+-- Maximum jobs claimed per mutex trip on large fine-grained submissions.
+-- Kept bounded so heavy LPT prefixes and tail load-balancing stay 1-by-1.
+const MAX_CLAIM_CHUNK: usize = 8usize;
 
 -- The group is contiguous. A worker pops its own tail, while idle
 -- workers take a victim's head. The mutex only covers scheduling.
@@ -21,11 +25,21 @@ impl JobSlots<T> where T :- Task {
 
     fn empty() -> Self = Self { addr: 0usize, count: 0usize }
 
+    fn copy(*self) -> Self = Self { addr: self.addr.*, count: self.count.* }
+
     fn claim(*self, index: usize) -> T {
-        -- The state mutex protects the lane ranges and all changes to slots.
+        -- The state mutex protects the lane ranges and guarantees that each
+        -- claimed index belongs exclusively to one worker until execute returns.
         let slots = unsafe { Slice<?T>.from_raw_parts(self.addr.*, self.count.*) }
         slots[index].take().unwrap()
     }
+}
+
+struct ClaimBatch where T :- Task {
+    jobs: JobSlots<T>,
+    start: usize,
+    count: usize,
+    reverse: bool,
 }
 
 struct State where T :- Task {
@@ -40,13 +54,15 @@ struct State where T :- Task {
     busy: bool,
     closed: bool,
     cancelled: bool,
+    total: usize,
     pending: usize,
     running: usize,
+    completed: usize,
     stolen: usize,
 }
 
 -- Only the submitting thread lends the lanes. Workers take ownership
--- of individual Send jobs exactly once while holding the mutex.
+-- of individual Send jobs exactly once while holding exclusive indices.
 unsafe impl Send for State<T> where T :- Task {}
 
 impl State<T> where T :- Task {
@@ -59,8 +75,10 @@ impl State<T> where T :- Task {
             busy: false,
             closed: false,
             cancelled: false,
+            total: 0usize,
             pending: 0usize,
             running: 0usize,
+            completed: 0usize,
             stolen: 0usize,
         }
     }
@@ -80,9 +98,11 @@ impl State<T> where T :- Task {
             self.lanes[i].* = Lane { front: offset, back: offset + count }
             offset += count;
         }
-        self.pending.* = self.jobs.count.*;
+        self.total.* = n;
+        self.pending.* = n;
         self.cancelled.* = cancelled;
         self.running.* = 0usize;
+        self.completed.* = 0usize;
         self.stolen.* = 0usize;
         self.busy.* = true;
     }
@@ -119,12 +139,66 @@ impl State<T> where T :- Task {
         std.process.abort()
     }
 
-    fn claim(*self, worker: usize) -> T {
-        let index = self.claim_index(worker);
-        let task = self.jobs.claim(index);
-        self.running.* += 1usize;
-        self.pending.* -= 1usize;
-        task
+    fn claim_batch(*self, worker: usize) -> ClaimBatch<T> {
+        let width = self.lanes.len();
+        let pending = self.pending.*;
+        if self.ranked.* {
+            let owner = self.leading.*;
+            let lane = self.lanes[owner];
+            let avail = lane.back.* - lane.front.*;
+            let claimed_before = self.total.* - pending;
+            -- Dispatch the heaviest prefix and the final tail one job at a time
+            -- so LPT spreads heavy items across distinct workers immediately.
+            let count = if claimed_before < width * 2usize or pending <= width * 4usize {
+                1usize
+            } else {
+                (pending / (width * 4usize)).min(MAX_CLAIM_CHUNK).min(avail).max(1usize)
+            }
+            let start = lane.front.*;
+            lane.front.* += count;
+            if owner != worker {
+                self.stolen.* += count;
+            }
+            if lane.front.* == lane.back.* {
+                self.leading.* += 1usize;
+            }
+            self.running.* += 1usize;
+            self.pending.* -= count;
+            return ClaimBatch<T> { jobs: self.jobs.copy(), start: start, count: count, reverse: false };
+        }
+        let local = self.lanes[worker];
+        if local.front.* < local.back.* {
+            let avail = local.back.* - local.front.*;
+            let count = if pending <= width * 4usize or avail <= 2usize {
+                1usize
+            } else {
+                (avail / 2usize).min(pending / (width * 4usize)).min(MAX_CLAIM_CHUNK).max(1usize)
+            }
+            local.back.* -= count;
+            let start = local.back.*;
+            self.running.* += 1usize;
+            self.pending.* -= count;
+            return ClaimBatch<T> { jobs: self.jobs.copy(), start: start, count: count, reverse: true };
+        }
+        for step in 1usize..width {
+            let victim = self.lanes[(worker + step) % width];
+            continue while victim.front.* == victim.back.*;
+            let avail = victim.back.* - victim.front.*;
+            let count = if pending <= width * 4usize or avail <= 2usize {
+                1usize
+            } else {
+                (avail / 2usize).min(pending / (width * 4usize)).min(MAX_CLAIM_CHUNK).max(1usize)
+            }
+            let start = victim.front.*;
+            victim.front.* += count;
+            self.stolen.* += count;
+            self.running.* += 1usize;
+            self.pending.* -= count;
+            return ClaimBatch<T> { jobs: self.jobs.copy(), start: start, count: count, reverse: false };
+        }
+
+        -- A pending job always belongs to exactly one nonempty range.
+        std.process.abort()
     }
 
     fn finished(*self) -> bool = self.running.* == 0usize and (self.pending.* == 0usize or self.cancelled.*);
@@ -134,6 +208,7 @@ struct Shared where T :- Task {
     state: Mutex<State<T>>,
     ready: Condvar,
     done: Condvar,
+    cancelled_flag: AtomicBool,
 }
 
 unsafe impl Send for Shared<T> where T :- Task {}
@@ -143,26 +218,60 @@ unsafe impl Sync for Shared<T> where T :- Task {}
 impl Shared<T> where T :- Task {
     fn new() -> Self {
         let state = State<T>.new();
-        Self { state: Mutex<State<T>>.new(state), ready: Condvar.new(), done: Condvar.new() }
+        Self {
+            state: Mutex<State<T>>.new(state),
+            ready: Condvar.new(),
+            done: Condvar.new(),
+            cancelled_flag: AtomicBool.new(false),
+        }
     }
 
     fn serve(*self, worker: usize) {
+        var has_completed = false;
+        var ran = 0usize;
+        var cancelled = false;
         while true {
-            let job = do {
-                let lock = self.ready.wait_while(self.state.lock(), |s| not s.closed.* and (s.pending.* == 0usize or s.cancelled.*));
-                let state = lock.as_ptr();
+            -- Fuse prior batch completion with claiming the next batch under one
+            -- mutex acquisition to eliminate double lock round-trips per step.
+            let batch = do {
+                let lock = self.state.lock();
+                if has_completed {
+                    let state = lock.as_ptr();
+                    state.completed.* += ran;
+                    state.running.* -= 1usize;
+                    if cancelled {
+                        state.cancelled.* = true;
+                    }
+                    if state.finished() {
+                        self.done.notify_one();
+                    }
+                    has_completed = false;
+                    ran = 0usize;
+                    cancelled = false;
+                }
+                let ready_lock = self.ready.wait_while(lock, |s| not s.closed.* and (s.pending.* == 0usize or s.cancelled.*));
+                let state = ready_lock.as_ptr();
                 return while state.closed.*;
-                state.claim(worker)
+                state.claim_batch(worker)
             }
-            let decision = job.run(worker);
-            let lock = self.state.lock();
-            let state = lock.as_ptr();
-            state.running.* -= 1usize;
-            if decision == Control.cancel {
-                state.cancelled.* = true;
-            }
-            if state.finished() {
-                self.done.notify_one();
+            has_completed = true;
+            for k in 0usize..batch.count {
+                if k > 0usize and self.cancelled_flag.load(AtomicOrdering.relaxed) {
+                    break;
+                }
+                let index = if batch.reverse {
+                    batch.start + (batch.count - 1usize - k)
+                } else {
+                    batch.start + k
+                }
+                let job = batch.jobs.claim(index);
+                let decision = job.run(worker);
+                ran += 1usize;
+                if decision == Control.cancel {
+                    cancelled = true;
+                    self.cancelled_flag.store(true, AtomicOrdering.release);
+                    break;
+                }
             }
         }
     }
@@ -174,6 +283,7 @@ impl Shared<T> where T :- Task {
         do {
             let guard = self.state.lock();
             guard.as_ptr().start(lanes, jobs, cancelled, prioritized)!;
+            self.cancelled_flag.store(cancelled, AtomicOrdering.release);
         }
         if not cancelled and total > 0usize {
             if total < lanes.len() {
@@ -186,8 +296,11 @@ impl Shared<T> where T :- Task {
         }
         let lock = self.done.wait_while(self.state.lock(), |s| not s.finished());
         let state = lock.as_ptr();
-        let stats = GroupStats { completed: total - state.pending.*, skipped: state.pending.*, stolen: state.stolen.*, cancelled: state.cancelled.* }
+        let completed = state.completed.*;
+        let stats = GroupStats { completed: completed, skipped: total - completed, stolen: state.stolen.*, cancelled: state.cancelled.* }
         state.pending.* = 0usize;
+        state.total.* = 0usize;
+        state.completed.* = 0usize;
         state.busy.* = false;
         state.lanes.* = Slice<Lane>.empty();
         state.jobs.* = JobSlots<T>.empty();

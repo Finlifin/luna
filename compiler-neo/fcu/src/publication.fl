@@ -57,6 +57,7 @@ where
     let _? = cols.bodies.swap_remove(slot.index()) else { return false; }
     cols.release_charge(charge);
     cols.body_indices[i].* = null;
+    cols.body_revisions[i].* = cols.body_revisions[i].*.wrapping_add(1u32);
     let moved_from = cols.bodies.len();
     if slot.index() < moved_from {
         let old_tail = decl_columns.BodySlotId.from_index(moved_from).unwrap();
@@ -86,9 +87,20 @@ where
     true
 }
 
-fn commit_set_contract(
-    cols: *decl_columns.DeclColumns,
-    id: DeclId,
+struct PreparedContract {
+    payload: Vec<u32>,
+    words_len: u32,
+    trait_bound_len: u32,
+    forwarding_len: u32,
+    conditions_len: u32,
+    effect_views_len: u32,
+    trait_bound_views_len: u32,
+    proved_empty: bool,
+    direct_view: ?TermId,
+    pending_spec: bool,
+}
+
+fn prepare_contract(
     words: Slice<u32>,
     forwarding: Slice<TermId>,
     proved_empty: bool,
@@ -98,156 +110,184 @@ fn commit_set_contract(
     conditions: Slice<u32>,
     effect_views: Slice<u32>,
     pending_spec: bool,
+) -> ?PreparedContract
+where
+    outcomes read(words, forwarding, trait_bound, trait_bound_views, conditions, effect_views) and heap_effect(),
+{
+    return null while proved_empty and not forwarding.is_empty();
+    return null while not trait_bound_views.is_empty()
+        and (trait_bound.is_empty() or trait_bound_views.len() % 3usize != 0usize);
+    let max_u32 = u32.MAX.as(usize);
+    return null while words.len() > max_u32;
+    let end = words.len();
+    return null while trait_bound.len() > max_u32 - end;
+    let start = end + trait_bound.len();
+    return null while forwarding.len() > max_u32 - start;
+    let after = start + forwarding.len();
+    return null while conditions.len() > max_u32 - after;
+    let last = after + conditions.len();
+    return null while effect_views.len() > max_u32 - last;
+    let views_end = last + effect_views.len();
+    return null while trait_bound_views.len() > max_u32 - views_end;
+    let record_len = views_end + trait_bound_views.len();
+    var packed = Vec<u32>.with_capacity(record_len);
+    packed.extend_from_slice(words);
+    packed.extend_from_slice(trait_bound);
+    for j in 0usize..forwarding.len() {
+        packed.push(forwarding[j].*.raw_u32());
+    }
+    packed.extend_from_slice(conditions);
+    packed.extend_from_slice(effect_views);
+    packed.extend_from_slice(trait_bound_views);
+    PreparedContract {
+        payload: packed,
+        words_len: words.len().as(u32),
+        trait_bound_len: trait_bound.len().as(u32),
+        forwarding_len: forwarding.len().as(u32),
+        conditions_len: conditions.len().as(u32),
+        effect_views_len: effect_views.len().as(u32),
+        trait_bound_views_len: trait_bound_views.len().as(u32),
+        proved_empty: proved_empty,
+        direct_view: direct_view,
+        pending_spec: pending_spec,
+    }
+}
+
+fn commit_prepared_contract(
+    cols: *decl_columns.DeclColumns,
+    id: DeclId,
+    prepared: *PreparedContract,
 ) -> bool
 where
-    outcomes
-        cols.mutate_io(cols.contract_extra.buffer())
-            and read(words, forwarding, trait_bound, trait_bound_views, conditions, effect_views),
+    outcomes cols.mutate_io(cols.contract_extra.buffer()) and read(prepared, prepared.payload.buffer()),
 {
     let i? = cols.local_index(id) else { return false; }
-    return false while cols.contracts.get(i).unwrap().is_some() or words.len() > u32.MAX.as(usize);
-    let span? = ExtraSlice
-        .new(cols.contract_extra.len().as(u32), words.len().as(u32)) else { return false; }
-    let end = cols.contract_extra.len() + words.len();
-    return false while end + trait_bound.len() > u32.MAX.as(usize);
-    var bound: ?ExtraSlice = null;
-    if not trait_bound.is_empty() {
-        bound = ExtraSlice.new(end.as(u32), trait_bound.len().as(u32));
-        return false while bound.is_none();
+    return false while cols.contracts.get(i).unwrap().is_some();
+    let base = cols.contract_extra.len();
+    let total = prepared.payload.len();
+    return false while base > u32.MAX.as(usize) or total > u32.MAX.as(usize) - base;
+    var cursor = base.as(u32);
+    let span? = packed_range(cursor.ref, prepared.words_len.*) else { return false; }
+    let bound: ?ExtraSlice = if prepared.trait_bound_len.* != 0u32 {
+        let s? = packed_range(cursor.ref, prepared.trait_bound_len.*) else { return false; }
+        s
+    } else {
+        null
     }
-    let start = end + trait_bound.len();
-    return false while forwarding.len() > u32.MAX.as(usize) - start;
-    var recipes: ?ExtraSlice = null;
-
     -- A missing proof is distinct from a checked, empty projection.
     -- Store the latter in a zero-length span without writing any terms.
-    return false while proved_empty and not forwarding.is_empty();
-    if proved_empty or not forwarding.is_empty() {
-        recipes = ExtraSlice.new(start.as(u32), forwarding.len().as(u32));
-        return false while recipes.is_none();
-    }
-    let after = start + forwarding.len();
-    return false while conditions.len() > u32.MAX.as(usize) - after;
-    var guards: ?ExtraSlice = null;
-    if not conditions.is_empty() {
-        guards = ExtraSlice.new(after.as(u32), conditions.len().as(u32));
-        return false while guards.is_none();
-    }
-    let last = after + conditions.len();
-    return false while effect_views.len() > u32.MAX.as(usize) - last;
-    var views: ?ExtraSlice = null;
-    if not effect_views.is_empty() {
-        views = ExtraSlice.new(last.as(u32), effect_views.len().as(u32));
-        return false while views.is_none();
-    }
-
-    -- Applied and declared contracts have independent fact indices.
-    let views_end = last + effect_views.len();
-    var bound_views: ?ExtraSlice = null;
-    if not trait_bound_views.is_empty() {
-        return false while bound.is_none()
-            or trait_bound_views.len() % 3usize != 0usize
-            or trait_bound_views.len() > u32.MAX.as(usize) - views_end;
-        bound_views = ExtraSlice.new(views_end.as(u32), trait_bound_views.len().as(u32));
-        return false while bound_views.is_none();
-    }
-    -- Any input span may refer to the current contract table. A single
-    -- append can rebase its source, multiple appends must stage the record.
-    let record_end = views_end + trait_bound_views.len();
-    if record_end == end {
-        cols.contract_extra.extend_from_slice(words);
+    let recipes: ?ExtraSlice = if prepared.proved_empty.* or prepared.forwarding_len.* != 0u32 {
+        let s? = packed_range(cursor.ref, prepared.forwarding_len.*) else { return false; }
+        s
     } else {
-        var packed = Vec<u32>.with_capacity(record_end - span.start_usize());
-        packed.extend_from_slice(words);
-        packed.extend_from_slice(trait_bound);
-        for j in 0usize..forwarding.len() {
-            packed.push(forwarding[j].*.raw_u32());
-        }
-        packed.extend_from_slice(conditions);
-        packed.extend_from_slice(effect_views);
-        packed.extend_from_slice(trait_bound_views);
-        cols.contract_extra.extend_from_slice(packed.as_slice());
+        null
     }
+    let guards: ?ExtraSlice = if prepared.conditions_len.* != 0u32 {
+        let s? = packed_range(cursor.ref, prepared.conditions_len.*) else { return false; }
+        s
+    } else {
+        null
+    }
+    let views: ?ExtraSlice = if prepared.effect_views_len.* != 0u32 {
+        let s? = packed_range(cursor.ref, prepared.effect_views_len.*) else { return false; }
+        s
+    } else {
+        null
+    }
+    -- Applied and declared contracts have independent fact indices.
+    let bound_views: ?ExtraSlice = if prepared.trait_bound_views_len.* != 0u32 {
+        return false while bound.is_none();
+        let s? = packed_range(cursor.ref, prepared.trait_bound_views_len.*) else { return false; }
+        s
+    } else {
+        null
+    }
+    cols.contract_extra.extend_from_slice(prepared.payload.as_slice());
     cols.contracts[i].* = decl_columns.Contract {
         trait_bound: bound,
         trait_bound_views: bound_views,
         conditions: guards,
         effect_views: views,
-        pending_spec: pending_spec,
+        pending_spec: prepared.pending_spec.*,
         words: span,
         forwarding: recipes,
-        direct_view: direct_view,
+        direct_view: prepared.direct_view.*,
     }
     true
+}
+
+struct PreparedVerifiedRow {
+    decl: DeclId,
+    summary: FnVerificationSummary,
+    word_start: usize,
+    word_len: u32,
+    effect_len: u32,
+}
+
+derive Clone, Copy for PreparedVerifiedRow;
+
+struct PreparedVerifiedBatch {
+    rows: Vec<PreparedVerifiedRow>,
+    words: Vec<u32>,
+    effects: Vec<u32>,
 }
 
 struct VerifiedRow {
     index: usize,
     certificate: FnVerificationSummary,
     allocation: ExtraSlice,
-    staged: ExtraSlice,
+    word_start: usize,
+    word_len: u32,
+    reuse: bool,
     members: ?ExtraSlice,
 }
 
 derive Clone, Copy for VerifiedRow;
 
-fn commit_publish_verified(cols: *decl_columns.DeclColumns, records: Slice<VerificationRecord>) -> bool
+fn commit_publish_verified(
+    cols: *decl_columns.DeclColumns,
+    staged: PreparedVerifiedBatch,
+) -> Tuple<bool, PreparedVerifiedBatch>
 where
     outcomes
         cols.mutate_io(union_view(cols.summary_extra.buffer(), cols.contract_extra.buffer()))
-            and read(records),
+            and modify(staged'cell, staged'reach),
 {
-    -- The input records contain borrowed word slices. Pack and relocate
-    -- the entire batch before growing either destination buffer.
-    return false while cols.summary_extra.len() > u32.MAX.as(usize)
-        or cols.contract_extra.len() > u32.MAX.as(usize);
+    -- All words and effect members were validated and packed before locking.
+    -- The exclusive critical section only validates indices/bounds, reserves
+    -- ranges, appends the contiguous payloads, and installs headers.
+    return (false, staged) while cols.summary_extra.len() > u32.MAX.as(usize)
+        or cols.contract_extra.len() > u32.MAX.as(usize)
+        or staged.effects.len() > u32.MAX.as(usize) - cols.contract_extra.len();
     var cursor = cols.summary_extra.len().as(u32);
     var local_end = cols.contract_extra.len().as(u32);
-    var batch = Vec<VerifiedRow>.with_capacity(records.len());
-    var payload = Vec<u32>.new();
-    var replacements = Vec<u32>.new();
-    var effects = Vec<u32>.new();
-    for i in 0usize..records.len() {
-        let item = records[i];
-        let index? = cols.local_index(item.decl.*) else { return false; }
-        return false while cols.summaries.get(index).unwrap().is_some();
-        var required = 0u32;
-        for j in 0usize..7usize {
-            let span = item.summary.*.range(j).unwrap();
-            let total? = required.checked_add(span.len()) else { return false; }
-            required = total;
-        }
+    var batch = Vec<VerifiedRow>.with_capacity(staged.rows.len());
+    var any_reuse = false;
+    var append_words = 0usize;
+    for i in 0usize..staged.rows.len() {
+        let item = staged.rows.get(i).unwrap();
+        let index? = cols.local_index(item.decl) else { return (false, staged); }
+        return (false, staged) while cols.summaries.get(index).unwrap().is_some();
+        let required = item.word_len;
         let reserved = cols.verified_ranges.get(index).unwrap().unwrap_or(ExtraSlice.EMPTY);
         let reuse = not cols.shared_summary_words.* and required != 0u32 and required <= reserved.len();
+        if reuse {
+            any_reuse = true;
+        } else {
+            append_words += required.as(usize);
+        }
         var start = if reuse { reserved.start() } else { cursor }
-        let cert? = relocate(item.summary.*, start.ref) else { return false; }
+        let cert? = relocate(item.summary, start.ref) else { return (false, staged); }
         let allocation = if reuse or (required == 0u32 and not cols.shared_summary_words.*) {
             reserved
         } else {
-            let fresh? = packed_range(cursor.ref, required) else { return false; }
+            let fresh? = packed_range(cursor.ref, required) else { return (false, staged); }
             fresh
         }
-        var staged = ExtraSlice.EMPTY;
-        if reuse {
-            let slice? = ExtraSlice
-                .from_range(replacements.len(), required.as(usize)) else { return false; }
-            staged = slice;
-        }
-        let count = item.effect_members.*.len();
-        return false while count % 2usize != 0usize or count > u32.MAX.as(usize) - local_end.as(usize);
         var members: ?ExtraSlice = null;
-        if count != 0usize {
-            let span? = packed_range(local_end.ref, count.as(u32)) else { return false; }
+        if item.effect_len != 0u32 {
+            let span? = packed_range(local_end.ref, item.effect_len) else { return (false, staged); }
             members = span;
-            effects.extend_from_slice(item.effect_members.*);
-        }
-        for j in 0usize..7usize {
-            let words? = item.summary.*.words(item.words.*, j) else { return false; }
-            if reuse {
-                replacements.extend_from_slice(words);
-            } else {
-                payload.extend_from_slice(words);
-            }
         }
         batch
             .push(
@@ -255,27 +295,47 @@ where
                     index: index,
                     certificate: cert,
                     allocation: allocation,
-                    staged: staged,
+                    word_start: item.word_start,
+                    word_len: required,
+                    reuse: reuse,
                     members: members,
-                }
+                },
             );
     }
-    cols.summary_extra.extend_from_slice(payload.as_slice());
-    cols.contract_extra.extend_from_slice(effects.as_slice());
-    for row in batch {
-        -- Every range and source slice has been validated. A rejected
-        -- batch cannot overwrite previously reserved storage.
-        for j in 0usize..row.staged.len_usize() {
-            let word = replacements.get(row.staged.start_usize() + j).unwrap();
-            cols.summary_extra[row.allocation.start_usize() + j].* = word;
+    if not any_reuse {
+        if not staged.words.is_empty() {
+            cols.summary_extra.extend_from_slice(staged.words.as_slice());
         }
+    } else {
+        if append_words != 0usize {
+            cols.summary_extra.reserve(append_words);
+        }
+        for i in 0usize..batch.len() {
+            let row = batch.get(i).unwrap();
+            let count = row.word_len.as(usize);
+            continue while count == 0usize;
+            if row.reuse {
+                for j in 0usize..count {
+                    cols.summary_extra[row.allocation.start_usize() + j].* =
+                        staged.words.get(row.word_start + j).unwrap();
+                }
+            } else {
+                let slice = staged.words.as_slice().slice(row.word_start, row.word_start + count).unwrap();
+                cols.summary_extra.extend_from_slice(slice);
+            }
+        }
+    }
+    if not staged.effects.is_empty() {
+        cols.contract_extra.extend_from_slice(staged.effects.as_slice());
+    }
+    for row in batch {
         if row.members is span? do {
             cols.effect_members[row.index].* = span;
         }
         cols.summaries[row.index].* = row.certificate;
         cols.verified_ranges[row.index].* = row.allocation;
     }
-    true
+    (true, staged)
 }
 
 impl:verified_products DenseDeclTable {
@@ -325,12 +385,8 @@ impl:verified_products DenseDeclTable {
             self.mutate_outcomes()
                 and read(words, forwarding, trait_bound, trait_bound_views, conditions, effect_views),
     {
-        let guard = self.storage.write();
-        let cols = guard.as_ptr();
-        let ok =
-            commit_set_contract(
-                cols,
-                id,
+        let prepared? =
+            prepare_contract(
                 words,
                 forwarding,
                 proved_empty,
@@ -340,9 +396,17 @@ impl:verified_products DenseDeclTable {
                 conditions,
                 effect_views,
                 pending_spec,
-            );
-        if ok {
-            self.published.publish(cols, id);
+            ) else {
+            return false;
+        }
+        let ok = do {
+            let guard = self.storage.write();
+            let cols = guard.as_ptr();
+            let committed = commit_prepared_contract(cols, id, prepared.ref);
+            if committed {
+                self.published.publish(cols, id);
+            }
+            committed
         }
         ok
     }
@@ -477,6 +541,9 @@ impl:verified_products DenseDeclTable {
         outcomes modify(self) and kill(self.verification_buffers()) and read(records) and io_effect(),
     {
         var seen = std.collections.HashSet<DeclId>.new();
+        var prepared = Vec<PreparedVerifiedRow>.with_capacity(records.len());
+        var packed_words = Vec<u32>.new();
+        var packed_effects = Vec<u32>.new();
         for i in 0usize..records.len() {
             let item = records[i];
             return false while seen.contains(item.decl.*);
@@ -485,14 +552,55 @@ impl:verified_products DenseDeclTable {
                 _ => return false,
             }
             return false while fresh.summary_hash != item.summary.summary_hash.*;
+            let effect_count = item.effect_members.*.len();
+            return false while effect_count % 2usize != 0usize
+                or effect_count > u32.MAX.as(usize) - packed_effects.len();
+            var required = 0u32;
+            for j in 0usize..7usize {
+                let span = item.summary.*.range(j).unwrap();
+                let total? = required.checked_add(span.len()) else { return false; }
+                required = total;
+            }
+            let word_start = packed_words.len();
+            packed_words.reserve(required.as(usize));
+            for j in 0usize..7usize {
+                let slice? = item.summary.*.words(item.words.*, j) else { return false; }
+                packed_words.extend_from_slice(slice);
+            }
+            if effect_count != 0usize {
+                packed_effects.extend_from_slice(item.effect_members.*);
+            }
+            var rel_cursor = 0u32;
+            let rel0? = relocate(item.summary.*, rel_cursor.ref) else { return false; }
+            prepared
+                .push(
+                    PreparedVerifiedRow {
+                        decl: item.decl.*,
+                        summary: rel0,
+                        word_start: word_start,
+                        word_len: required,
+                        effect_len: effect_count.as(u32),
+                    },
+                );
         }
-        let guard = self.storage.write();
-        let cols = guard.as_ptr();
-        return false while not commit_publish_verified(cols, records);
-        for i in 0usize..records.len() {
-            self.published.publish(cols, records[i].decl.*);
+        let staged = PreparedVerifiedBatch {
+            rows: prepared,
+            words: packed_words,
+            effects: packed_effects,
         }
-        true
+        let (ok, drop_outside) = do {
+            let guard = self.storage.write();
+            let cols = guard.as_ptr();
+            let (committed, returned) = commit_publish_verified(cols, staged);
+            if committed {
+                for i in 0usize..records.len() {
+                    self.published.publish(cols, records[i].decl.*);
+                }
+            }
+            (committed, returned)
+        }
+        let _ = drop_outside;
+        ok
     }
 }
 
@@ -653,6 +761,15 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
             }
             s
         } else {
+            -- Lock-free presence pre-check and word capacity reservation before
+            -- entering the shared read guard to avoid heap growth while locked.
+            let preview? = self.decls.summary(id) else { return null; }
+            var word_cap = 0usize;
+            for j in 0usize..7usize {
+                word_cap += preview.range(j).unwrap().len_usize();
+            }
+            words.reserve(word_cap);
+
             -- The portable summary and its projection evidence belong
             -- to the same revision. Read them under one shared guard.
             let guard = self.decls.storage.read();

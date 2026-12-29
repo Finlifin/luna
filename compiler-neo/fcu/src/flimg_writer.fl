@@ -153,7 +153,7 @@ impl Archive {
         align(pos, FLIMG_PAGE_BYTES)
     }
 
-    pub fn finish(*self, abi: Digest128, .vector_binding: u32 = 0u32) -> !FlimgErr Vec<u8> {
+    pub fn finish(*self, abi: Digest128, .vector_binding: u32 = 0u32, .jobs: usize = 0usize) -> !FlimgErr Vec<u8> {
         let length = self.payload_size()!;
         let chunks = align(length, FLIMG_VERIFY_CHUNK_BYTES)! / FLIMG_VERIFY_CHUNK_BYTES;
         let first = align(FLIMG_PAGE_BYTES + 16usize * chunks, FLIMG_VERIFY_CHUNK_BYTES)!;
@@ -184,7 +184,7 @@ impl Archive {
             }
         }
         pad(out.ref, end);
-        fill_integrity(out.as_slice(), entries.as_slice(), first, chunks, abi, vector_binding)!;
+        fill_integrity(out.as_slice(), entries.as_slice(), first, chunks, abi, vector_binding, jobs)!;
         out
     }
 }
@@ -216,6 +216,16 @@ impl Task for ChunkHashTask {
     }
 }
 
+fn resolve_chunk_workers(chunks: usize, jobs: usize) -> usize {
+    return 1usize while chunks < 8usize or jobs == 1usize;
+    let auto_workers = if chunks >= 64usize {
+        32usize.min(chunks / 2usize)
+    } else {
+        16usize.min(chunks / 2usize)
+    }
+    if jobs == 0usize { auto_workers } else { jobs.min(auto_workers) }
+}
+
 fn fill_integrity(
     buf: Slice<u8>,
     dirs: Slice<FlimgSectionDesc>,
@@ -223,15 +233,12 @@ fn fill_integrity(
     chunks: usize,
     abi: Digest128,
     vector_binding: u32,
+    jobs: usize,
 ) -> !FlimgErr void {
     let hashes = buf.slice(FLIMG_PAGE_BYTES, FLIMG_PAGE_BYTES + chunks * 16usize).unwrap();
     var hashed_parallel = false;
-    if chunks >= 8usize {
-        let workers = if chunks >= 64usize {
-            32usize.min(chunks / 2usize)
-        } else {
-            16usize.min(chunks / 2usize)
-        }
+    let workers = resolve_chunk_workers(chunks, jobs);
+    if workers > 1usize {
         if ThreadPool<ChunkHashTask>.new(workers) is pool! do {
             var group = TaskGroup<ChunkHashTask>.new();
             let stride = (chunks + workers - 1usize) / workers;
