@@ -1,8 +1,9 @@
 use errors.{JsonDiagnostic, JsonErr, JsonLocation}
-use luts.SCAN_CLASS_LUT;
+use luts.{SCAN_CLASS_LUT, UNESC_CHAR_LUT}
 use simd;
 use simd_json;
 use std.prelude.*;
+use std.simd.ctz64_usize;
 use writer.{find_json_escape_fast, swar_escape_mask}
 
 {-
@@ -219,59 +220,113 @@ unsafe fn unicode_fault(base: *u8, u: usize, len: usize, err: JsonErr) -> usize 
 }
 
 unsafe fn scan_string_end_simd(base: *u8, start: usize, len: usize, .fault: ?*usize = null) -> !JsonErr usize {
+    let unesc_lut = UNESC_CHAR_LUT.as_ptr().as(*u8);
     var cur = start;
-    while true {
-        while cur.wrapping_add(8) <= len {
-            let m = swar_escape_mask(base.padding_add(cur).read_padding(0, u64, .aligned = false));
-            if m != 0 {
-                cur = cur.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3));
-                let b = base.padding_add(cur).*;
-                return cur while b == 34;
-                return error token_failure(JsonErr.ControlCharInString, cur, fault) while b < 32;
+    -- 64-byte SIMD bitmask loop: loads each 64B chunk once and drains all
+    -- escapes inside the chunk via ctz + 256B LUT lookup without reloading.
+    while cur.wrapping_add(64usize) <= len {
+        let m64 = simd_json.find_json_escape_mask_64(base.padding_add(cur).addr());
+        if m64 == 0u64 {
+            cur = cur.wrapping_add(64usize);
+            continue;
+        }
+        var rem_m = m64;
+        while rem_m != 0u64 {
+            let off = ctz64_usize(rem_m);
+            let abs = cur.wrapping_add(off);
+            let b = base.padding_add(abs).*;
+            return abs while b == 34u8;
+            return error token_failure(JsonErr.ControlCharInString, abs, fault) while b < 32u8;
 
-                -- Inline escape validation (`b == '\\'`)
-                cur = cur.wrapping_add(1);
-                return error token_failure(JsonErr.UnexpectedEof, cur, fault) while cur >= len;
-                let esc = base.padding_add(cur).*;
-                if esc == 34 or esc == 92 or esc == 110 or esc == 116 or esc == 114 or esc == 47 or esc == 98 or esc == 102 {
-                    cur = cur.wrapping_add(1);
-                    continue;
-                }
-                if esc == 117 {
-                    cur = validate_unicode_escape_scanner(base, cur, len)! {
-                        err => return error token_failure(err, unicode_fault(base, cur, len, err), fault),
+            -- Backslash escape validation via 256B LUT
+            let esc_idx = abs.wrapping_add(1usize);
+            return error token_failure(JsonErr.UnexpectedEof, esc_idx, fault) while esc_idx >= len;
+            let esc = base.padding_add(esc_idx).*;
+            var next_abs = esc_idx.wrapping_add(1usize);
+            if unesc_lut.padding_add(esc.as(usize)).* == 0u8 {
+                if esc == 117u8 {
+                    next_abs = validate_unicode_escape_scanner(base, esc_idx, len)! {
+                        err => return error token_failure(err, unicode_fault(base, esc_idx, len, err), fault),
                     }
-                    continue;
+                } else {
+                    return error token_failure(JsonErr.InvalidEscape, esc_idx, fault);
                 }
-                return error token_failure(JsonErr.InvalidEscape, cur, fault);
             }
-            cur = cur.wrapping_add(8);
-        }
-        while cur < len {
-            let b = base.padding_add(cur).*;
-            return cur while b == 34;
-            return error token_failure(JsonErr.ControlCharInString, cur, fault) while b < 32;
-            if b == 92 {
-                cur = cur.wrapping_add(1);
-                return error token_failure(JsonErr.UnexpectedEof, cur, fault) while cur >= len;
-                let esc = base.padding_add(cur).*;
-                if esc == 34 or esc == 92 or esc == 110 or esc == 116 or esc == 114 or esc == 47 or esc == 98 or esc == 102 {
-                    cur = cur.wrapping_add(1);
-                    continue;
-                }
-                if esc == 117 {
-                    cur = validate_unicode_escape_scanner(base, cur, len)! {
-                        err => return error token_failure(err, unicode_fault(base, cur, len, err), fault),
-                    }
-                    continue;
-                }
-                return error token_failure(JsonErr.InvalidEscape, cur, fault);
+            let next_off = next_abs.wrapping_sub(cur);
+            if next_off >= 64usize {
+                cur = next_abs;
+                break;
             }
-            cur = cur.wrapping_add(1);
+            rem_m = builtin.math.bit_and(m64, u64.MAX.wrapping_shl(next_off.as(u32)));
         }
-        return error token_failure(JsonErr.UnexpectedEof, cur, fault);
+        if rem_m == 0u64 {
+            cur = cur.wrapping_add(64usize);
+        }
     }
-    error JsonErr.UnexpectedEof
+
+    -- 16-byte SIMD tail loop
+    while cur.wrapping_add(16usize) <= len {
+        let m16 = simd_json.find_json_escape_mask_16(base.padding_add(cur).addr()).as(u64);
+        if m16 == 0u64 {
+            cur = cur.wrapping_add(16usize);
+            continue;
+        }
+        var rem_m = m16;
+        while rem_m != 0u64 {
+            let off = ctz64_usize(rem_m);
+            let abs = cur.wrapping_add(off);
+            let b = base.padding_add(abs).*;
+            return abs while b == 34u8;
+            return error token_failure(JsonErr.ControlCharInString, abs, fault) while b < 32u8;
+
+            let esc_idx = abs.wrapping_add(1usize);
+            return error token_failure(JsonErr.UnexpectedEof, esc_idx, fault) while esc_idx >= len;
+            let esc = base.padding_add(esc_idx).*;
+            var next_abs = esc_idx.wrapping_add(1usize);
+            if unesc_lut.padding_add(esc.as(usize)).* == 0u8 {
+                if esc == 117u8 {
+                    next_abs = validate_unicode_escape_scanner(base, esc_idx, len)! {
+                        err => return error token_failure(err, unicode_fault(base, esc_idx, len, err), fault),
+                    }
+                } else {
+                    return error token_failure(JsonErr.InvalidEscape, esc_idx, fault);
+                }
+            }
+            let next_off = next_abs.wrapping_sub(cur);
+            if next_off >= 16usize {
+                cur = next_abs;
+                break;
+            }
+            rem_m = builtin.math.bit_and(m16, u64.MAX.wrapping_shl(next_off.as(u32)));
+        }
+        if rem_m == 0u64 {
+            cur = cur.wrapping_add(16usize);
+        }
+    }
+
+    while cur < len {
+        let b = base.padding_add(cur).*;
+        return cur while b == 34u8;
+        return error token_failure(JsonErr.ControlCharInString, cur, fault) while b < 32u8;
+        if b == 92u8 {
+            cur = cur.wrapping_add(1usize);
+            return error token_failure(JsonErr.UnexpectedEof, cur, fault) while cur >= len;
+            let esc = base.padding_add(cur).*;
+            if unesc_lut.padding_add(esc.as(usize)).* != 0u8 {
+                cur = cur.wrapping_add(1usize);
+                continue;
+            }
+            if esc == 117u8 {
+                cur = validate_unicode_escape_scanner(base, cur, len)! {
+                    err => return error token_failure(err, unicode_fault(base, cur, len, err), fault),
+                }
+                continue;
+            }
+            return error token_failure(JsonErr.InvalidEscape, cur, fault);
+        }
+        cur = cur.wrapping_add(1usize);
+    }
+    error token_failure(JsonErr.UnexpectedEof, cur, fault)
 }
 
 unsafe fn scan_number_end_raw(base: *u8, start: usize, len: usize, .fault: ?*usize = null) -> !JsonErr usize {

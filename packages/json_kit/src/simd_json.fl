@@ -78,7 +78,8 @@ pub unsafe fn write_escaped_copy_fast(dst: usize, src: usize, len: usize) -> usi
     inline if N >= 64usize {
         -- Bitmask-driven 64-byte SIMD loop while >= 128B remain readable:
         -- loads each 64B block once, drains all escapes in it via tzcnt/blsr
-        -- with branchless LUT stores and unbranched 64B clean-span copies.
+        -- with branchless LUT stores and unconditional 64B clean-span copies
+        -- (no `span > 0` / `tail > 0` branches that mispredict on dense escapes).
         while pos.wrapping_add(128usize) <= len {
             let c_src = src +% pos;
             let v = u8x64.load_unaligned_addr(c_src);
@@ -97,21 +98,125 @@ pub unsafe fn write_escaped_copy_fast(dst: usize, src: usize, len: usize) -> usi
             while m != 0u64 {
                 let nxt = ctz64_usize(m);
                 let span = nxt.wrapping_sub(cur_off);
+                u8x64.load_unaligned_addr(c_src +% cur_off).store_unaligned_addr(dst +% out);
+                out = out.wrapping_add(span);
+                out = out.wrapping_add(emit_escape_lut_raw(dst +% out, builtin.mem.raw_read(u8, c_src +% nxt), esc_lut));
+                cur_off = nxt.wrapping_add(1usize);
+                m = blsr64_fast(m);
+            }
+            let tail = 64usize.wrapping_sub(cur_off);
+            u8x64.load_unaligned_addr(c_src +% cur_off).store_unaligned_addr(dst +% out);
+            out = out.wrapping_add(tail);
+            pos = pos.wrapping_add(64usize);
+        }
+
+        -- In-bounds 64-byte SIMD tail block (64..127B remaining): single 64B load
+        -- with exact-length short copies so we never read past `src + len`.
+        if pos.wrapping_add(64usize) <= len {
+            let c_src = src +% pos;
+            let v = u8x64.load_unaligned_addr(c_src);
+            v.store_unaligned_addr(dst +% out);
+            var m = JsonEscapePolicy.as(ByteEscapePolicy).mask_u8x64(v).to_bitmask();
+            if m == 0u64 {
+                pos = pos.wrapping_add(64usize);
+                out = out.wrapping_add(64usize);
+            } else {
+                let first = ctz64_usize(m);
+                out = out.wrapping_add(first);
+                out = out.wrapping_add(emit_escape_lut_raw(dst +% out, builtin.mem.raw_read(u8, c_src +% first), esc_lut));
+                var cur_off = first.wrapping_add(1usize);
+                m = blsr64_fast(m);
+                while m != 0u64 {
+                    let nxt = ctz64_usize(m);
+                    let span = nxt.wrapping_sub(cur_off);
+                    if span > 0usize {
+                        simd.bytes.copy_bytes_short_64(dst +% out, c_src +% cur_off, span);
+                        out = out.wrapping_add(span);
+                    }
+                    out = out.wrapping_add(emit_escape_lut_raw(dst +% out, builtin.mem.raw_read(u8, c_src +% nxt), esc_lut));
+                    cur_off = nxt.wrapping_add(1usize);
+                    m = blsr64_fast(m);
+                }
+                let tail = 64usize.wrapping_sub(cur_off);
+                if tail > 0usize {
+                    simd.bytes.copy_bytes_short_64(dst +% out, c_src +% cur_off, tail);
+                    out = out.wrapping_add(tail);
+                }
+                pos = pos.wrapping_add(64usize);
+            }
+        }
+    }
+
+    inline if N >= 32usize {
+        -- In-bounds 32-byte SIMD block (handles 32..63B tails & AVX2 hosts).
+        while pos.wrapping_add(32usize) <= len {
+            let c_src = src +% pos;
+            let v = u8x32.load_unaligned_addr(c_src);
+            v.store_unaligned_addr(dst +% out);
+            var m = JsonEscapePolicy.as(ByteEscapePolicy).mask_u8x32(v).to_bitmask().as(u64);
+            if m == 0u64 {
+                pos = pos.wrapping_add(32usize);
+                out = out.wrapping_add(32usize);
+                continue;
+            }
+            let first = ctz64_usize(m);
+            out = out.wrapping_add(first);
+            out = out.wrapping_add(emit_escape_lut_raw(dst +% out, builtin.mem.raw_read(u8, c_src +% first), esc_lut));
+            var cur_off = first.wrapping_add(1usize);
+            m = blsr64_fast(m);
+            while m != 0u64 {
+                let nxt = ctz64_usize(m);
+                let span = nxt.wrapping_sub(cur_off);
                 if span > 0usize {
-                    u8x64.load_unaligned_addr(c_src +% cur_off).store_unaligned_addr(dst +% out);
+                    simd.bytes.copy_bytes_short_64(dst +% out, c_src +% cur_off, span);
                     out = out.wrapping_add(span);
                 }
                 out = out.wrapping_add(emit_escape_lut_raw(dst +% out, builtin.mem.raw_read(u8, c_src +% nxt), esc_lut));
                 cur_off = nxt.wrapping_add(1usize);
                 m = blsr64_fast(m);
             }
-            let tail = 64usize.wrapping_sub(cur_off);
+            let tail = 32usize.wrapping_sub(cur_off);
             if tail > 0usize {
-                u8x64.load_unaligned_addr(c_src +% cur_off).store_unaligned_addr(dst +% out);
+                simd.bytes.copy_bytes_short_64(dst +% out, c_src +% cur_off, tail);
                 out = out.wrapping_add(tail);
             }
-            pos = pos.wrapping_add(64usize);
+            pos = pos.wrapping_add(32usize);
         }
+    }
+
+    -- In-bounds 16-byte SIMD block (handles 16..31B tails & SSE2/NEON hosts).
+    while pos.wrapping_add(16usize) <= len {
+        let c_src = src +% pos;
+        let v = u8x16.load_unaligned_addr(c_src);
+        v.store_unaligned_addr(dst +% out);
+        var m = JsonEscapePolicy.as(ByteEscapePolicy).mask_u8x16(v).to_bitmask().as(u64);
+        if m == 0u64 {
+            pos = pos.wrapping_add(16usize);
+            out = out.wrapping_add(16usize);
+            continue;
+        }
+        let first = ctz64_usize(m);
+        out = out.wrapping_add(first);
+        out = out.wrapping_add(emit_escape_lut_raw(dst +% out, builtin.mem.raw_read(u8, c_src +% first), esc_lut));
+        var cur_off = first.wrapping_add(1usize);
+        m = blsr64_fast(m);
+        while m != 0u64 {
+            let nxt = ctz64_usize(m);
+            let span = nxt.wrapping_sub(cur_off);
+            if span > 0usize {
+                simd.bytes.copy_bytes_short_64(dst +% out, c_src +% cur_off, span);
+                out = out.wrapping_add(span);
+            }
+            out = out.wrapping_add(emit_escape_lut_raw(dst +% out, builtin.mem.raw_read(u8, c_src +% nxt), esc_lut));
+            cur_off = nxt.wrapping_add(1usize);
+            m = blsr64_fast(m);
+        }
+        let tail = 16usize.wrapping_sub(cur_off);
+        if tail > 0usize {
+            simd.bytes.copy_bytes_short_64(dst +% out, c_src +% cur_off, tail);
+            out = out.wrapping_add(tail);
+        }
+        pos = pos.wrapping_add(16usize);
     }
 
     while pos < len {
