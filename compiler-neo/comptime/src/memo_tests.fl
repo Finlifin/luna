@@ -612,3 +612,55 @@ test eval_memoized_never_caches_or_poisons_generic_instances {
     std.panic.assert_eq(r2, TermId.ty_u64);
     std.panic.assert_eq(cache.len(), 0usize);
 }
+
+test closed_memoizes_shared_dag_in_linear_visits_and_respects_depth_budget {
+    var pool = luna_pool.SemanticPool.new();
+    let pair_decl = luna_base.DeclId.new(77u32).unwrap();
+
+    -- Build depth-24 shared DAG: T_{n+1} = Pair<T_n, T_n>.
+    -- Without memoization this has 2^25 - 1 = 33,554,431 path visits.
+    var dag = TermId.ty_u8;
+    for _ in 0usize..24usize {
+        let pair_args = [dag, dag];
+        dag = pool.application(.nominal, pair_decl, pair_args.as_slice());
+    }
+    var visits = 0usize;
+    std.panic.assert(memo.closed_with_visits(pool.ref, dag, visits.ref));
+    -- 25 distinct nodes + 24 O(1) cache hits on second edges = 49 visits.
+    std.panic.assert(visits <= 64usize);
+
+    -- Depth-24 DAG with an open leaf at the bottom fails quickly without exponential blowup.
+    var open_dag = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    for _ in 0usize..24usize {
+        let pair_args = [open_dag, open_dag];
+        open_dag = pool.application(.nominal, pair_decl, pair_args.as_slice());
+    }
+    var open_visits = 0usize;
+    std.panic.assert(not memo.closed_with_visits(pool.ref, open_dag, open_visits.ref));
+    std.panic.assert(open_visits <= 32usize);
+
+    -- Shallow-depth cache entry must NEVER falsely certify a deeper path exceeding depth 128.
+    -- Shared chain `shared_100` has height 100.
+    var shared_100 = TermId.ty_u8;
+    for _ in 0usize..100usize {
+        shared_100 = pool.alloc_term(luna_pool.RawTermTag.optional, shared_100.raw_u32());
+    }
+    -- `deep_27` wraps `shared_100` 27 times => height 127; Pair<shared_100, deep_27> has height 128 (closed).
+    var deep_27 = shared_100;
+    for _ in 0usize..27usize {
+        deep_27 = pool.alloc_term(luna_pool.RawTermTag.optional, deep_27.raw_u32());
+    }
+    let exact_limit = pool.application(.nominal, pair_decl, [shared_100, deep_27].as_slice());
+    var exact_visits = 0usize;
+    std.panic.assert(memo.closed_with_visits(pool.ref, exact_limit, exact_visits.ref));
+    std.panic.assert(exact_visits <= 160usize);
+
+    -- `deep_28` wraps `shared_100` 28 times => height 128; Pair<shared_100, deep_28> has depth 129 > 128!
+    -- Even though `shared_100` is cached at depth 1 on the left branch, the right branch at depth 29
+    -- has 29 + 100 = 129 > 128 and MUST be rejected.
+    let deep_28 = pool.alloc_term(luna_pool.RawTermTag.optional, deep_27.raw_u32());
+    let over_limit = pool.application(.nominal, pair_decl, [shared_100, deep_28].as_slice());
+    var over_visits = 0usize;
+    std.panic.assert(not memo.closed_with_visits(pool.ref, over_limit, over_visits.ref));
+    std.panic.assert(over_visits <= 160usize);
+}

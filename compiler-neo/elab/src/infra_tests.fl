@@ -229,12 +229,14 @@ test primitive_constructor_rejects_foreign_binding_and_non_integer_width {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir =
         frontend(
-            "typealias Bits<n: Integer> = .BitVec'builtin<n>; typealias Bad = Bits<true>;",
+            "typealias Bits<n: Integer> = .BitVec'builtin<n>; typealias Bad = Bits<true>; "
+            "typealias DirectBad = .BitVec'builtin<true>;",
             fc.ref.strings,
         );
     var input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
     let binding = find(fc.ref, input, "Bits");
     let bad = find(fc.ref, input, "Bad");
+    let direct_bad = find(fc.ref, input, "DirectBad");
     var foreign = sigs.Binder.open(fc.ref, input, binding).unwrap();
     let root = input.owner(binding).unwrap().body.unwrap();
     std.panic.assert(foreign.resolve(root) matches error unit_elab.ElabErr.InvalidDeclaration);
@@ -244,6 +246,13 @@ test primitive_constructor_rejects_foreign_binding_and_non_integer_width {
         .panic
         .assert(
             invalid.resolve(input.owner(bad).unwrap().body.unwrap())
+                matches error unit_elab.ElabErr.TypeMismatch,
+        );
+    var direct_invalid = sigs.Binder.open(fc.ref, input, direct_bad).unwrap();
+    std
+        .panic
+        .assert(
+            direct_invalid.resolve(input.owner(direct_bad).unwrap().body.unwrap())
                 matches error unit_elab.ElabErr.InvalidType,
         );
 }
