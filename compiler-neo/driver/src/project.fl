@@ -986,12 +986,7 @@ where
     -- Compile-time feature queries can affect every tier, including the
     -- sysroot itself. Hash the same unified effective ISA feature set passed
     -- to elaboration, FlowIR vectorization, and native/LLVM codegen.
-    let isa = native_attrs.effective_isa_features(
-        opts.target,
-        opts.target_cpu,
-        opts.feature_enable_mask,
-        opts.feature_disable_mask,
-    );
+    let isa = native_attrs.effective_isa_features_for(opts.backend, opts);
     hash.write_u64(isa.bits());
     sysroot_hash.write_u64(isa.bits());
     let mask = native_attrs.target_feature_mask(opts);

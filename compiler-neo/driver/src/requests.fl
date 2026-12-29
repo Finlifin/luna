@@ -120,6 +120,47 @@ pub enum DriverErr {
 
 derive Clone, Copy, Eq, Debug for DriverErr;
 
+const ZERO_CPU_NAME_BYTES: Array<u8, 32usize> = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+];
+
+-- Fixed-capacity inline ASCII CPU/tuning name (max 32 bytes; longest LLVM CPU name is 23 bytes).
+-- Keeps `SessionOptions` strictly scalar and view-free for resident `DriverEngine` storage.
+pub struct CpuName {
+    bytes: Array<u8, 32usize> = ZERO_CPU_NAME_BYTES,
+    len: u8 = 0u8,
+}
+
+derive Clone, Copy, Eq, Debug for CpuName;
+
+impl CpuName {
+    pub const EMPTY: Self = Self {}
+
+    pub pure fn is_empty(self) -> bool = self.len == 0u8;
+
+    pub fn from_str(text: str) -> Self {
+        let src = luna_base.str_as_bytes(text);
+        let n = src.len().min(32usize);
+        var buf = ZERO_CPU_NAME_BYTES;
+        for i in 0usize..n {
+            buf[i] = src[i].*;
+        }
+        Self { bytes: buf, len: n.as(u8) }
+    }
+
+    pub fn as_str(*self) -> &self str {
+        return "" while self.len.* == 0u8;
+        let n = self.len.*.as(usize).min(32usize);
+        let slice = self.bytes.as_slice().slice(0usize, n).unwrap();
+        std.text.from_utf8(slice.ref)! {
+            _ => "",
+        }
+    }
+}
+
 pub struct SessionOptions {
     pub target: TargetSpec,
     pub build_mode: BuildMode,
@@ -130,9 +171,18 @@ pub struct SessionOptions {
     pub hydrate_mode: HydrateMode = .auto_mode,
     pub hydrate_mem_budget: u64 = 0u64,
     pub target_cpu: TargetCpuProfile = .baseline,
-    -- Preserves explicit `--target-cpu native` after `resolve_cpu` maps `target_cpu`
+    pub cpu_name: CpuName = CpuName.EMPTY,
+    pub tune_cpu: CpuName = CpuName.EMPTY,
+    -- Preserves explicit `--cpu native` after `resolve_cpu` maps `target_cpu`
     -- to a finite native-backend profile, so LLVM receives full host CPU + ISA features.
     pub native_cpu_requested: bool = false,
+    -- Exact intersected ISA capabilities discovered once by `resolve_cpu` when `--cpu native`
+    -- is requested, so host-probed features (including AVX-512BW+VL) are preserved faithfully
+    -- and never re-probed mid-session.
+    pub native_probed_isa: ?luna_pipeline.IsaFeatureMask = null,
+    -- True when native tuning fell back to the architecture's generic model because host CPU
+    -- identity was unknown, incomplete, or heterogeneous across cores.
+    pub native_tune_fallback: bool = false,
     pub debug: DebugLevel,
     pub separate_debug: bool,
     pub workspace_all: bool,
@@ -169,6 +219,10 @@ impl SessionOptions {
             format: .text,
         }
     }
+
+    pub fn cpu_name_str(*self) -> &self str = self.cpu_name.as_str();
+
+    pub fn tune_cpu_str(*self) -> &self str = self.tune_cpu.as_str();
 }
 
 -- Match the Stage-0 default without imposing the automatic cap on explicit
