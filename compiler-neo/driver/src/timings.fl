@@ -156,9 +156,15 @@ struct PhaseTimings {
     elab_verify_us: u64,
     upstream_publish_us: u64 = 0u64,
     iir_instances_us: u64 = 0u64,
+    iir_inst_specialize_us: u64 = 0u64,
+    iir_inst_lower_us: u64 = 0u64,
+    iir_inst_opt_us: u64 = 0u64,
+    iir_inst_hash_us: u64 = 0u64,
     iir_snapshot_us: u64 = 0u64,
     iir_lower_us: u64,
     flow_lower_us: u64,
+    flow_inline_us: u64 = 0u64,
+    flow_midend_us: u64 = 0u64,
     flow_inline_opt_us: u64,
     codegen_user_us: u64,
     codegen_rt_cert_us: u64,
@@ -268,6 +274,18 @@ impl PhaseTimings {
         if self.iir_instances_us.* > 0u64 {
             -- Subtotals are included in iir-lower, never in accounted twice.
             append_row(out.ref, "  instances", self.iir_instances_us.*, total_us);
+            if
+                self.iir_inst_specialize_us.*
+                    + self.iir_inst_lower_us.*
+                    + self.iir_inst_opt_us.*
+                    + self.iir_inst_hash_us.*
+                    > 0u64
+            {
+                append_row(out.ref, "    specialize", self.iir_inst_specialize_us.*, total_us);
+                append_row(out.ref, "    lower", self.iir_inst_lower_us.*, total_us);
+                append_row(out.ref, "    opt", self.iir_inst_opt_us.*, total_us);
+                append_row(out.ref, "    hash", self.iir_inst_hash_us.*, total_us);
+            }
             append_row(out.ref, "  snapshot", self.iir_snapshot_us.*, total_us);
             let measured = self.iir_instances_us.* + self.iir_snapshot_us.*;
             if measured <= self.iir_lower_us.* {
@@ -276,6 +294,10 @@ impl PhaseTimings {
         }
         append_row(out.ref, "flow-lower", self.flow_lower_us.*, total_us);
         append_row(out.ref, "flow-inline+opt", self.flow_inline_opt_us.*, total_us);
+        if self.flow_inline_us.* > 0u64 or self.flow_midend_us.* > 0u64 {
+            append_row(out.ref, "  flow-inline", self.flow_inline_us.*, total_us);
+            append_row(out.ref, "  flow-midend", self.flow_midend_us.*, total_us);
+        }
         append_row(out.ref, "codegen", self.codegen_user_us.*, total_us);
         append_row(out.ref, "codegen-rt+cert", self.codegen_rt_cert_us.*, total_us);
         append_row(out.ref, "hydrate", self.hydrate_us.*, total_us);
@@ -339,10 +361,50 @@ fn add_iir_us(t: ?*PhaseTimings, start: ?Instant) {
     prof.iir_lower_us.* += PhaseTimings.elapsed_us(start);
 }
 
+fn add_iir_inst_specialize_us(t: ?*PhaseTimings, start: ?Instant) {
+    let prof? = t else { return; }
+    return while not prof.enabled.*;
+    prof.iir_inst_specialize_us.* += PhaseTimings.elapsed_us(start);
+}
+
+fn add_iir_inst_lower_us(t: ?*PhaseTimings, start: ?Instant) {
+    let prof? = t else { return; }
+    return while not prof.enabled.*;
+    prof.iir_inst_lower_us.* += PhaseTimings.elapsed_us(start);
+}
+
+fn add_iir_inst_opt_us(t: ?*PhaseTimings, start: ?Instant) {
+    let prof? = t else { return; }
+    return while not prof.enabled.*;
+    prof.iir_inst_opt_us.* += PhaseTimings.elapsed_us(start);
+}
+
+fn add_iir_inst_hash_us(t: ?*PhaseTimings, start: ?Instant) {
+    let prof? = t else { return; }
+    return while not prof.enabled.*;
+    prof.iir_inst_hash_us.* += PhaseTimings.elapsed_us(start);
+}
+
 fn add_flow_lower_us(t: ?*PhaseTimings, start: ?Instant) {
     let prof? = t else { return; }
     return while not prof.enabled.*;
     prof.flow_lower_us.* += PhaseTimings.elapsed_us(start);
+}
+
+fn add_flow_inline_us(t: ?*PhaseTimings, start: ?Instant) {
+    let prof? = t else { return; }
+    return while not prof.enabled.*;
+    let elapsed = PhaseTimings.elapsed_us(start);
+    prof.flow_inline_us.* += elapsed;
+    prof.flow_inline_opt_us.* += elapsed;
+}
+
+fn add_flow_midend_us(t: ?*PhaseTimings, start: ?Instant) {
+    let prof? = t else { return; }
+    return while not prof.enabled.*;
+    let elapsed = PhaseTimings.elapsed_us(start);
+    prof.flow_midend_us.* += elapsed;
+    prof.flow_inline_opt_us.* += elapsed;
 }
 
 fn add_flow_inline_opt_us(t: ?*PhaseTimings, start: ?Instant) {
@@ -424,10 +486,23 @@ test timings_env_flag_and_report_formatting {
     std.panic.assert(not txt.contains("upstream-publish"));
     prof.upstream_publish_us = 6_000u64;
     prof.iir_instances_us = 7_000u64;
+    prof.iir_inst_specialize_us = 3_000u64;
+    prof.iir_inst_lower_us = 2_000u64;
+    prof.iir_inst_opt_us = 1_500u64;
+    prof.iir_inst_hash_us = 500u64;
     prof.iir_snapshot_us = 500u64;
+    prof.flow_inline_us = 1_200u64;
+    prof.flow_midend_us = 2_800u64;
+    prof.flow_inline_opt_us = 4_000u64;
     let detail = prof.ref.render(110_000u64);
     std.panic.assert(detail.as_str().contains("upstream-publish"));
     std.panic.assert(detail.as_str().contains("layout+symbols"));
+    std.panic.assert(detail.as_str().contains("specialize"));
+    std.panic.assert(detail.as_str().contains("lower"));
+    std.panic.assert(detail.as_str().contains("opt"));
+    std.panic.assert(detail.as_str().contains("hash"));
+    std.panic.assert(detail.as_str().contains("flow-inline"));
+    std.panic.assert(detail.as_str().contains("flow-midend"));
     std.panic.assert(detail.as_str().contains("2.50 ms"));
     std.panic.assert(detail.as_str().contains("4.00 ms"));
 }
