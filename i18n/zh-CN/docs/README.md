@@ -236,6 +236,7 @@ Flurry 提供三级共存的安全体系：日常代码处于默认的 `safe` �
 | [符号修饰与反解（提案）](proposal/0009-symbol-mangling.md) | FL3 链接名编码、单态共享、跨包符号解析与 ABI 冲突 |
 | [原生调试符号与源码定位（提案）](proposal/0010-debug-information.md) | 行表、内联来源、变量有效区间、共享入口与分离调试文件 |
 | [Luna Agent CLI、语义查询与原生 MCP（提案）](proposal/0011-luna-agent-cli-and-mcp.md) | 结构化诊断、新版 `luna test` 输出、虚拟覆盖、语义查询/检视/求值/重构与 `luna mcp` |
+| [用 Flurry 描述硬件与优化成本（提案 0018）](proposal/0018-hardware-database.md) | 纯 Flurry 硬件模型、目标能力、调优与测量证据 |
 
 ---
 
@@ -422,6 +423,7 @@ Flurry 语言规范与六个内置 sysroot 包协同演进；除 `std` 外，其
 | [0015](proposal/0015-memory-and-concurrency-model.md) | Flurry 内存模型与并发模型 | 讨论稿 |
 | [0016](proposal/0016-where-templates.md) | 用 `template where` 复用签名子句 | 讨论稿 |
 | [0017](proposal/0017-modal-types.md) | Flurry 的模态类型演算 | 讨论稿 |
+| [0018](proposal/0018-hardware-database.md) | 用 Flurry 描述硬件与优化成本 | 讨论稿 |
 
 ---
 

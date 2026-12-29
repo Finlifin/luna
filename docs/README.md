@@ -239,6 +239,7 @@ Elaboration and compile-time evaluation interleave to drive type checking, trait
 | [Symbol Mangling and Demangling (Proposal)](proposal/0009-symbol-mangling.md) | FL3 link names, monomorphic sharing, cross-package symbol resolution, and ABI conflicts |
 | [Native Debug Information and Source Mapping (Proposal)](proposal/0010-debug-information.md) | Line tables, inline origins, variable liveness ranges, shared entry points, and split debug files |
 | [Luna Agent CLI, Semantic Queries, and Native MCP (Proposal)](proposal/0011-luna-agent-cli-and-mcp.md) | Structured diagnostics, redesigned `luna test` output, virtual overlays, semantic query/inspect/eval/refactor, and `luna mcp` |
+| [Hardware Descriptions and Optimization Costs (Proposal 0018)](proposal/0018-hardware-database.md) | Pure Flurry hardware models, target capabilities, tuning and measurement evidence |
 
 ---
 
@@ -326,7 +327,7 @@ docs/
 ├── program-synthesis/                          # BitVec, matching automata, tensor, combinator IRs
 ├── code-organization/                          # Packages, modules, imports, visibility, sysroot
 ├── style/                                      # Idiomatic style, SOTA performance, API design
-└── proposal/                                   # Numbered architectural proposals (0001–0017)
+└── proposal/                                   # Numbered architectural proposals (0001–0018)
 ```
 
 ---
@@ -453,3 +454,4 @@ Proposals under `docs/proposal/` document major compiler, ABI, concurrency, veri
 | [0015 · Memory and Concurrency Model](proposal/0015-memory-and-concurrency-model.md) | Discussion draft on runtime memory, threads, and structured tasks |
 | [0016 · Reusing Signature Clauses with `template where`](proposal/0016-where-templates.md) | Discussion draft on clause composition, specialization, and renaming |
 | [0017 · A Calculus of Modal Types for Flurry](proposal/0017-modal-types.md) | Discussion draft on modal judgments, reductions and interactions |
+| [0018 · Hardware Descriptions and Optimization Costs in Flurry](proposal/0018-hardware-database.md) | Discussion draft on hardware data, versioned costs and reproducible optimization decisions |
