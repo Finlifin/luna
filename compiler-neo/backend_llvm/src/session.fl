@@ -3,7 +3,7 @@
     an independent context, module and PIC machine. Copy the final bytes
     while the LLVM-owned message or memory buffer is still alive.
 -}
-use llvm_kit.{Llvm, LlvmErr, TargetMachine, TargetOptions}
+use llvm_kit.{Llvm, LlvmErr, PassTuning, TargetMachine, TargetOptions}
 use luna_base.{TargetSpec, str_as_bytes}
 use luna_iir.CodegenConfig;
 use std.prelude.*;
@@ -80,8 +80,6 @@ fn finish(
     module: llvm_kit.Module,
     cfg: *CodegenConfig,
 ) -> !LlvmErr Vec<u8> {
-    machine.configure(module.ref)!;
-    module.verify()!;
     let (major, _, _) = api.version();
     let passes =
         std
@@ -91,7 +89,12 @@ fn finish(
                 if cfg.lto.* == .thin_lto { "thinlto-pre-link" } else { "default" },
                 level(cfg, major)!,
             );
-    machine.optimize(module.ref, passes.as_str())!;
+    var tuning = PassTuning.for_opt(cfg.opt_level.*, cfg.opt_size.*);
+    -- `backend.compile` / `session.compile` already configured target triple and data layout.
+    tuning.configure_module = false;
+    tuning.verify_before = true;
+    tuning.verify_after = true;
+    machine.optimize(module.ref, passes.as_str(), .tuning = tuning)!;
 
     var bytes = Vec<u8>.new();
     cfg.artifact.* match {
@@ -101,17 +104,17 @@ fn finish(
         },
 
         .target_asm => {
-            let assembly = machine.assembly(module.ref)!;
+            let assembly = machine.assembly_owned(module, .verify = false, .configure = false)!;
             bytes.extend_from_slice(assembly.bytes());
         },
         .thinlto_bitcode => {
-            return module.thin_bitcode() while cfg.lto.* == .thin_lto;
-            let bitcode = module.bitcode()!;
+            return module.thin_bitcode(.verify = false) while cfg.lto.* == .thin_lto;
+            let bitcode = module.bitcode(.verify = false)!;
             bytes.extend_from_slice(bitcode.bytes());
         },
 
         .native_object => {
-            let obj = machine.emit(module.ref)!;
+            let obj = machine.emit_owned(module, .verify = false, .configure = false)!;
             bytes.extend_from_slice(obj.bytes());
         },
 
@@ -122,5 +125,6 @@ fn finish(
 
 fn compile(api: *Llvm, module: llvm_kit.Module, cfg: *CodegenConfig) -> !LlvmErr Vec<u8> {
     let machine = create_machine(api, cfg)!;
+    machine.configure(module.ref)!;
     finish(api, machine.ref, module, cfg)
 }

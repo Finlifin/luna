@@ -1,13 +1,19 @@
 {-
     LLVMWriteBitcodeToMemoryBuffer serializes IR without a ThinLTO summary.
     LLVM-C does not expose the summary writer. Use an opt from the active
-    LLVM release and require both index and hash records in the output.
+    LLVM release (cached per LLVM version) and validate both the ThinLTO
+    GLOBALVAL_SUMMARY_BLOCK and MODULE_CODE_HASH records in-process.
     Use private input files so writing input cannot race full output pipes.
 -}
 use bindings.Llvm;
 use ir.{LlvmErr, Module}
 use std.prelude.*;
 use std.process.{Command, Output}
+use std.sync.atomics.{AtomicU32, AtomicU64, static_atomic_u32, static_atomic_u64}
+
+static opt_cache_ver: AtomicU64 = static_atomic_u64(0u64);
+static opt_cache_kind: AtomicU32 = static_atomic_u32(0u32);
+static temp_seq: AtomicU64 = static_atomic_u64(0u64);
 
 fn compatible(program: str, expected: str) -> bool {
     var probe = Command.new(program);
@@ -22,20 +28,62 @@ fn compatible(program: str, expected: str) -> bool {
     version.contains(expected)
 }
 
+fn opt_path_for_kind(kind: u32, major: u32) -> ?String {
+    kind match {
+        1u32 => String.from_str("opt"),
+        2u32 => std.fmt.format("opt-{}", major),
+        3u32 => String.from_str("/opt/homebrew/opt/llvm/bin/opt"),
+        4u32 => std.fmt.format("/opt/homebrew/opt/llvm@{}/bin/opt", major),
+        5u32 => String.from_str("/usr/local/opt/llvm/bin/opt"),
+        6u32 => std.fmt.format("/usr/local/opt/llvm@{}/bin/opt", major),
+        _ => null,
+    }
+}
+
+fn cached_opt_tool(api: *Llvm) -> !LlvmErr String {
+    let (major, minor, patch) = api.version();
+    let ver_key =
+        builtin
+            .math
+            .bit_or(
+                builtin.math.bit_or(major.as(u64).wrapping_shl(32u32), minor.as(u64).wrapping_shl(16u32)),
+                patch.as(u64),
+            );
+    if ver_key != 0u64 and opt_cache_ver.load(.acquire) == ver_key {
+        let kind = opt_cache_kind.load(.acquire);
+        if opt_path_for_kind(kind, major) is cached? do {
+            return cached;
+        }
+    }
+    let expected = std.fmt.format("LLVM version {}.{}.{}\n", major, minor, patch);
+    let max_kind = inline if build.target.is_macos() { 7u32 } else { 3u32 }
+    for k in 1u32..max_kind {
+        let candidate? = opt_path_for_kind(k, major) else { continue; }
+        if compatible(candidate.as_str(), expected.as_str()) {
+            if ver_key != 0u64 {
+                opt_cache_kind.store(k, .release);
+                opt_cache_ver.store(ver_key, .release);
+            }
+            return candidate;
+        }
+    }
+    error LlvmErr.Unsupported
+}
+
 fn tool(api: *Llvm, name: str) -> !LlvmErr String {
+    return cached_opt_tool(api) while name == "opt";
     let (major, minor, patch) = api.version();
     let expected = std.fmt.format("LLVM version {}.{}.{}\n", major, minor, patch);
     return String.from_str(name) while compatible(name, expected.as_str());
     let versioned = std.fmt.format("{}-{}", name, major);
     return versioned while compatible(versioned.as_str(), expected.as_str());
     inline if build.target.is_macos() {
-        let brew_paths =
-            [
-                std.fmt.format("/opt/homebrew/opt/llvm/bin/{}", name),
-                std.fmt.format("/opt/homebrew/opt/llvm@{}/bin/{}", major, name),
-                std.fmt.format("/usr/local/opt/llvm/bin/{}", name),
-                std.fmt.format("/usr/local/opt/llvm@{}/bin/{}", major, name),
-            ];
+        let brew_paths = [
+            std.fmt.format("/opt/homebrew/opt/llvm/bin/{}", name),
+            std.fmt.format("/opt/homebrew/opt/llvm@{}/bin/{}", major, name),
+            std.fmt.format("/usr/local/opt/llvm/bin/{}", name),
+            std.fmt.format("/usr/local/opt/llvm@{}/bin/{}", major, name),
+        ];
         for i in 0usize..brew_paths.as_slice().len() {
             let candidate = brew_paths[i].as_str();
             return String.from_str(candidate) while compatible(candidate, expected.as_str());
@@ -52,8 +100,10 @@ struct ToolInput {
 impl ToolInput {
     fn create() -> !LlvmErr Self {
         let base = std.env.temp_dir();
-        for i in 0usize..1024usize {
-            let name = std.fmt.format(".llvm-kit-{}-{}", std.process.id(), i);
+        let pid = std.process.id();
+        for _ in 0usize..1024usize {
+            let seq = temp_seq.fetch_add(1u64, .relaxed);
+            let name = std.fmt.format(".llvm-kit-{}-{}", pid, seq);
             let dir = std.path.join_paths(base.as_str(), name.as_str());
             std.fs.mkdir(dir.as_str(), .mode = 448u32)! {
                 e => {
@@ -93,24 +143,379 @@ fn run(program: str, args: Slice<str>, data: Slice<u8>) -> !LlvmErr Output {
     output
 }
 
-fn check_summary(analyzer: str, data: Slice<u8>) -> !LlvmErr void {
-    -- The default histogram summarizes record names without dumping the IR.
-    let report = run(analyzer, Slice<str>.empty(), data)!;
-    let histogram = report.stdout_str()! {
-        _ => return error LlvmErr.Encoding,
+-- ── Pure In-Process LLVM Bitstream ThinLTO Summary & Module Hash Validator ───
+const BLOCKINFO_BLOCK_ID: u64 = 0u64;
+const BLOCKINFO_CODE_SETBID: u64 = 1u64;
+const MODULE_BLOCK_ID: u64 = 8u64;
+const GLOBALVAL_SUMMARY_BLOCK_ID: u64 = 20u64;
+const MODULE_CODE_HASH: u64 = 17u64;
+
+enum AbbrevScalar {
+    literal(u64),
+    fixed(u32),
+    vbr(u32),
+    char6,
+}
+
+derive Clone, Copy for AbbrevScalar;
+
+enum AbbrevOp {
+    scalar(AbbrevScalar),
+    array(AbbrevScalar),
+    blob,
+}
+
+derive Clone, Copy for AbbrevOp;
+
+struct AbbrevDef {
+    ops: Vec<AbbrevOp>,
+}
+
+impl AbbrevDef {
+    fn copy_def(*self) -> Self {
+        var copy = Vec<AbbrevOp>.with_capacity(self.ops.len());
+        copy.extend_from_slice(self.ops.as_slice());
+        Self { ops: copy }
     }
-    return error LlvmErr.Malformed while not histogram.contains("(GLOBALVAL_SUMMARY_BLOCK)") or not histogram.contains(" HASH\n");
+}
+
+struct BitReader {
+    data: Slice<u8>,
+    bit_pos: usize,
+    bit_end: usize,
+}
+
+impl BitReader {
+    fn new(data: Slice<u8>) -> &data Self {
+        let end = data.len().checked_mul(8usize).unwrap_or(0usize);
+        Self { data: data, bit_pos: 0usize, bit_end: end }
+    }
+
+    fn read_bits(*self, width: u32) -> ?u64 {
+        return 0u64 while width == 0u32;
+        return null while width > 64u32;
+        let next = self.bit_pos.*.checked_add(width.as(usize))?;
+        return null while next > self.bit_end.*;
+        var val = 0u64;
+        var written = 0u32;
+        while written < width {
+            let byte_idx = self.bit_pos.* / 8usize;
+            let bit_off = (self.bit_pos.* % 8usize).as(u32);
+            let avail = 8u32 - bit_off;
+            let take = (width - written).min(avail);
+            let mask = (1u16.wrapping_shl(take) - 1u16).as(u8);
+            let chunk = builtin.math.bit_and(self.data.*[byte_idx].*.wrapping_shr(bit_off), mask);
+            val = builtin.math.bit_or(val, chunk.as(u64).wrapping_shl(written));
+            self.bit_pos.* += take.as(usize);
+            written += take;
+        }
+        val
+    }
+
+    fn read_vbr(*self, width: u32) -> ?u64 {
+        return null while width < 2u32 or width > 32u32;
+        let data_bits = width - 1u32;
+        let cont_bit = 1u64.wrapping_shl(data_bits);
+        let mask = cont_bit - 1u64;
+        var result = 0u64;
+        var shift = 0u32;
+        for _ in 0usize..16usize {
+            let chunk = self.read_bits(width)?;
+            if shift < 64u32 {
+                result = builtin.math.bit_or(result, builtin.math.bit_and(chunk, mask).wrapping_shl(shift));
+            }
+            return result while builtin.math.bit_and(chunk, cont_bit) == 0u64;
+            shift = shift.saturating_add(data_bits);
+        }
+        null
+    }
+
+    fn align32(*self) -> bool {
+        let rem = self.bit_pos.* % 32usize;
+        return true while rem == 0usize;
+        let next? = self.bit_pos.*.checked_add(32usize - rem) else { return false; }
+        return false while next > self.bit_end.*;
+        self.bit_pos.* = next;
+        true
+    }
+
+    fn skip_bits(*self, bits: usize) -> bool {
+        let next? = self.bit_pos.*.checked_add(bits) else { return false; }
+        return false while next > self.bit_end.*;
+        self.bit_pos.* = next;
+        true
+    }
+
+    fn read_scalar_op(*self) -> ?AbbrevScalar {
+        let is_lit = self.read_bits(1u32)?;
+        if is_lit != 0u64 {
+            return AbbrevScalar.literal(self.read_vbr(8u32)?);
+        }
+        self.read_bits(3u32)? match {
+            1u64 => {
+                let w = self.read_vbr(5u32)?.as(u32);
+                return null while w > 64u32;
+                AbbrevScalar.fixed(w)
+            },
+            2u64 => {
+                let w = self.read_vbr(5u32)?.as(u32);
+                return null while w < 2u32 or w > 32u32;
+                AbbrevScalar.vbr(w)
+            },
+            4u64 => AbbrevScalar.char6,
+            _ => null,
+        }
+    }
+
+    fn read_abbrev_def(*self) -> ?AbbrevDef {
+        let num_ops = self.read_vbr(5u32)?.as(usize);
+        return null while num_ops > 1024usize;
+        var ops = Vec<AbbrevOp>.with_capacity(num_ops);
+        var i = 0usize;
+        while i < num_ops {
+            i += 1usize;
+            let is_lit = self.read_bits(1u32)?;
+            if is_lit != 0u64 {
+                ops.push(AbbrevOp.scalar(AbbrevScalar.literal(self.read_vbr(8u32)?)));
+                continue;
+            }
+            let kind = self.read_bits(3u32)?;
+            kind match {
+                1u64 => {
+                    let w = self.read_vbr(5u32)?.as(u32);
+                    return null while w > 64u32;
+                    ops.push(AbbrevOp.scalar(AbbrevScalar.fixed(w)));
+                },
+                2u64 => {
+                    let w = self.read_vbr(5u32)?.as(u32);
+                    return null while w < 2u32 or w > 32u32;
+                    ops.push(AbbrevOp.scalar(AbbrevScalar.vbr(w)));
+                },
+                3u64 => {
+                    return null while i >= num_ops;
+                    i += 1usize;
+                    let elem = self.read_scalar_op()?;
+                    ops.push(AbbrevOp.array(elem));
+                },
+                4u64 => ops.push(AbbrevOp.scalar(AbbrevScalar.char6)),
+                5u64 => ops.push(AbbrevOp.blob),
+                _ => return null,
+            }
+        }
+        AbbrevDef { ops: ops }
+    }
+
+    fn read_scalar_val(*self, op: AbbrevScalar) -> ?u64 {
+        op match {
+            .literal(v) => v,
+            .fixed(w) => self.read_bits(w),
+            .vbr(w) => self.read_vbr(w),
+            .char6 => self.read_bits(6u32),
+        }
+    }
+
+    fn skip_abbrev_record(*self, ops: Slice<AbbrevOp>) -> ?Tuple<?u64, usize> {
+        var first: ?u64 = null;
+        var count = 0usize;
+        for idx in 0usize..ops.len() {
+            let val: ?u64 = ops[idx].* match {
+                .scalar(s) => self.read_scalar_val(s)?,
+                .array(elem) => {
+                    let len = self.read_vbr(6u32)?.as(usize);
+                    for _ in 0usize..len {
+                        let _ = self.read_scalar_val(elem)?;
+                    }
+                    null
+                },
+                .blob => {
+                    let len = self.read_vbr(6u32)?.as(usize);
+                    return null while not self.align32();
+                    return null while not self.skip_bits(len.checked_mul(8usize)?);
+                    return null while not self.align32();
+                    null
+                },
+            }
+            if idx == 0usize {
+                first = val;
+            } else {
+                count += 1usize;
+            }
+        }
+        (first, count)
+    }
+}
+
+fn read_le_u32(bytes: Slice<u8>, off: usize) -> u32 {
+    let b0 = bytes[off].*.as(u32);
+    let b1 = bytes[off + 1usize].*.as(u32).wrapping_shl(8u32);
+    let b2 = bytes[off + 2usize].*.as(u32).wrapping_shl(16u32);
+    let b3 = bytes[off + 3usize].*.as(u32).wrapping_shl(24u32);
+    builtin.math.bit_or(builtin.math.bit_or(b0, b1), builtin.math.bit_or(b2, b3))
+}
+
+fn unwrap_bitcode_stream(bytes: Slice<u8>) -> &bytes ?Slice<u8> {
+    if
+        bytes.len() >= 20usize and bytes[0usize].* == 0xDEu8 and bytes[1usize].* == 0xC0u8 and bytes[2usize].* == 0x17u8 and bytes[3usize].* == 0x0Bu8
+    {
+        let offset = read_le_u32(bytes, 8usize).as(usize);
+        let size = read_le_u32(bytes, 12usize).as(usize);
+        let end = offset.checked_add(size)?;
+        return null while end > bytes.len() or size < 4usize;
+        return null while bytes[offset].* != 0x42u8
+            or bytes[offset + 1usize].* != 0x43u8
+            or bytes[offset + 2usize].* != 0xC0u8
+            or bytes[offset + 3usize].* != 0xDEu8;
+        return bytes.slice(offset + 4usize, end);
+    }
+    return null while bytes.len() < 4usize;
+    return null while bytes[0usize].* != 0x42u8 or bytes[1usize].* != 0x43u8 or bytes[2usize].* != 0xC0u8 or bytes[3usize].* != 0xDEu8;
+    bytes.slice(4usize, bytes.len())
+}
+
+pub fn has_thinlto_summary_and_hash(bytes: Slice<u8>) -> bool {
+    let stream? = unwrap_bitcode_stream(bytes) else { return false; }
+    var r = BitReader.new(stream);
+    var module_blockinfo_abbrevs = Vec<AbbrevDef>.new();
+    let top_abbrev_width = 2u32;
+
+    while r.bit_pos + top_abbrev_width.as(usize) <= r.bit_end {
+        let entry? = r.read_bits(top_abbrev_width) else { return false; }
+        entry match {
+            0u64 => {
+                return false while not r.align32();
+                break;
+            },
+            1u64 => {
+                let block_id? = r.read_vbr(8u32) else { return false; }
+                let new_width_u64? = r.read_vbr(4u32) else { return false; }
+                return false while not r.align32();
+                let block_words? = r.read_bits(32u32) else { return false; }
+                let block_bits? = block_words.as(usize).checked_mul(32usize) else { return false; }
+                let sub_end? = r.bit_pos.checked_add(block_bits) else { return false; }
+                return false while sub_end > r.bit_end;
+                let new_width = new_width_u64.as(u32);
+                return false while new_width == 0u32 or new_width > 32u32;
+
+                if block_id == BLOCKINFO_BLOCK_ID {
+                    var cur_bid: ?u64 = null;
+                    while r.bit_pos + new_width.as(usize) <= sub_end {
+                        let bi_entry? = r.read_bits(new_width) else { return false; }
+                        bi_entry match {
+                            0u64 => {
+                                let _ = r.align32();
+                                break;
+                            },
+                            2u64 => {
+                                let abbrev? = r.read_abbrev_def() else { return false; }
+                                if cur_bid == MODULE_BLOCK_ID {
+                                    module_blockinfo_abbrevs.push(abbrev);
+                                }
+                            },
+                            3u64 => {
+                                let code? = r.read_vbr(6u32) else { return false; }
+                                let num_ops? = r.read_vbr(6u32) else { return false; }
+                                var first_op: ?u64 = null;
+                                for op_i in 0u64..num_ops {
+                                    let v? = r.read_vbr(6u32) else { return false; }
+                                    if op_i == 0u64 {
+                                        first_op = v;
+                                    }
+                                }
+                                if code == BLOCKINFO_CODE_SETBID {
+                                    cur_bid = first_op;
+                                }
+                            },
+                            _ => return false,
+                        }
+                    }
+                    r.bit_pos = sub_end;
+                } else if block_id == MODULE_BLOCK_ID {
+                    var has_summary = false;
+                    var has_hash = false;
+                    var abbrevs = Vec<AbbrevDef>.with_capacity(module_blockinfo_abbrevs.len());
+                    for k in 0usize..module_blockinfo_abbrevs.len() {
+                        abbrevs.push(module_blockinfo_abbrevs[k].copy_def());
+                    }
+                    while r.bit_pos + new_width.as(usize) <= sub_end {
+                        let m_entry? = r.read_bits(new_width) else { return false; }
+                        m_entry match {
+                            0u64 => {
+                                let _ = r.align32();
+                                break;
+                            },
+                            1u64 => {
+                                let child_id? = r.read_vbr(8u32) else { return false; }
+                                let _? = r.read_vbr(4u32) else { return false; }
+                                return false while not r.align32();
+                                let child_words? = r.read_bits(32u32) else { return false; }
+                                let child_bits? = child_words.as(usize).checked_mul(32usize) else { return false; }
+                                let child_end? = r.bit_pos.checked_add(child_bits) else { return false; }
+                                return false while child_end > sub_end;
+                                if child_id == GLOBALVAL_SUMMARY_BLOCK_ID {
+                                    has_summary = true;
+                                }
+                                r.bit_pos = child_end;
+                            },
+                            2u64 => {
+                                let abbrev? = r.read_abbrev_def() else { return false; }
+                                abbrevs.push(abbrev);
+                            },
+                            3u64 => {
+                                let code? = r.read_vbr(6u32) else { return false; }
+                                let num_ops? = r.read_vbr(6u32) else { return false; }
+                                if code == MODULE_CODE_HASH and num_ops == 5u64 {
+                                    has_hash = true;
+                                }
+                                for _ in 0u64..num_ops {
+                                    let _? = r.read_vbr(6u32) else { return false; }
+                                }
+                            },
+                            id => {
+                                return false while id < 4u64;
+                                let abbrev_idx = (id - 4u64).as(usize);
+                                return false while abbrev_idx >= abbrevs.len();
+                                let (code, op_count)? = r.skip_abbrev_record(abbrevs[abbrev_idx].ops.as_slice()) else { return false; }
+                                if code == MODULE_CODE_HASH and op_count == 5usize {
+                                    has_hash = true;
+                                }
+                            },
+                        }
+                        return true while has_summary and has_hash;
+                    }
+                    r.bit_pos = sub_end;
+                } else {
+                    r.bit_pos = sub_end;
+                }
+            },
+            2u64 => {
+                let _? = r.read_abbrev_def() else { return false; }
+            },
+            3u64 => {
+                let _? = r.read_vbr(6u32) else { return false; }
+                let num_ops? = r.read_vbr(6u32) else { return false; }
+                for _ in 0u64..num_ops {
+                    let _? = r.read_vbr(6u32) else { return false; }
+                }
+            },
+            _ => return false,
+        }
+    }
+    false
 }
 
 impl:thin Module {
-    pub fn thin_bitcode(*self) -> !LlvmErr Vec<u8> {
+    pub fn thin_bitcode(*self, .verify: bool = true) -> !LlvmErr Vec<u8> {
         let api = self.context.*.api.*;
-        let opt = tool(api, "opt")!;
-        let analyzer = tool(api, "llvm-bcanalyzer")!;
-        let source = self.bitcode()!;
-        let args = ["-module-summary", "-module-hash", "-o", "-"];
-        let output = run(opt.as_str(), args.as_slice(), source.bytes())!;
-        check_summary(analyzer.as_str(), output.stdout_bytes())!;
+        let opt = cached_opt_tool(api)!;
+        let source = self.bitcode(.verify = verify)!;
+        let output = if verify {
+            let args = ["-passes=no-op-module", "-module-summary", "-module-hash", "-o", "-"];
+            run(opt.as_str(), args.as_slice(), source.bytes())!
+        } else {
+            let args = ["-passes=no-op-module", "-disable-verify", "-module-summary", "-module-hash", "-o", "-"];
+            run(opt.as_str(), args.as_slice(), source.bytes())!
+        }
+        return error LlvmErr.Malformed while not has_thinlto_summary_and_hash(output.stdout_bytes());
         output.stdout
     }
 }
@@ -122,12 +527,16 @@ test thin_bitcode_requires_a_summary_and_module_hash {
     let module = ctx.parse_ir("define i32 @answer() { ret i32 42 }").unwrap();
     let machine = target.TargetMachine.host(api.ref).unwrap();
     machine.optimize(module.ref, "thinlto-pre-link<O2>").unwrap();
-    let analyzer = tool(api.ref, "llvm-bcanalyzer").unwrap();
     let ordinary = module.bitcode().unwrap();
-    std.panic.assert(check_summary(analyzer.as_str(), ordinary.bytes()) matches error LlvmErr.Malformed);
+    std.panic.assert(not has_thinlto_summary_and_hash(ordinary.bytes()));
+    std.panic.assert(not has_thinlto_summary_and_hash(Slice<u8>.empty()));
+    let elf_hdr = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8];
+    std.panic.assert(not has_thinlto_summary_and_hash(elf_hdr.as_slice()));
     let encoded = module.thin_bitcode().unwrap();
-    let repeated = module.thin_bitcode().unwrap();
+    let repeated = module.thin_bitcode(.verify = false).unwrap();
+    std.panic.assert(has_thinlto_summary_and_hash(encoded.as_slice()));
     std.panic.assert_eq(encoded.as_slice(), repeated.as_slice());
+    let analyzer = tool(api.ref, "llvm-bcanalyzer").unwrap();
     let flags = ["--dump"];
     let dump = run(analyzer.as_str(), flags.as_slice(), encoded.as_slice()).unwrap();
     let trace = dump.stdout_str().unwrap();

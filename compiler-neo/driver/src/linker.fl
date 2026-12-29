@@ -7,6 +7,65 @@ use requests.{DriverErr, SemanticRequest}
 use std.path.{Path, join_paths}
 use std.prelude.*;
 use std.process.{Command, ExitStatus, Stdio}
+use std.sync.atomics.{AtomicU32, static_atomic_u32}
+
+-- 0 = unprobed, 1 = unavailable, 2 = available
+static lld_avail_cache: AtomicU32 = static_atomic_u32(0u32);
+static clang_avail_cache: AtomicU32 = static_atomic_u32(0u32);
+
+fn env_is_set(name: str) -> bool {
+    std.env.env_var(name) match {
+        val! => not val.is_empty(),
+        error _ => false,
+    }
+}
+
+fn probe_tool(program: str) -> bool {
+    var probe = Command.new(program);
+    let _ = probe.arg("--version");
+    let report = probe.output()! {
+        _ => return false,
+    }
+    report.status.success()
+}
+
+fn has_lld_available() -> bool {
+    return false while env_is_set("LUNA_DISABLE_LLD");
+    let cached = lld_avail_cache.load(.acquire);
+    return cached == 2u32 while cached != 0u32;
+    let ok = probe_tool("ld.lld");
+    lld_avail_cache.store(if ok { 2u32 } else { 1u32 }, .release);
+    ok
+}
+
+fn has_clang_available() -> bool {
+    let cached = clang_avail_cache.load(.acquire);
+    return cached == 2u32 while cached != 0u32;
+    let ok = probe_tool("clang");
+    clang_avail_cache.store(if ok { 2u32 } else { 1u32 }, .release);
+    ok
+}
+
+fn is_host_linux_elf(target: luna_base.TargetSpec) -> bool {
+    return false while target.os != .linux or target.object_format != .elf;
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        target.arch == .x86_64
+    } else if build.target.is_linux() and build.target.is_arch(.aarch64) {
+        target.arch == .aarch64
+    } else {
+        false
+    }
+}
+
+fn supports_thin_lto(req: SemanticRequest, target: luna_base.TargetSpec) -> bool {
+    return false while env_is_set("LUNA_DISABLE_THINLTO") or env_is_set("LUNA_DISABLE_LLD");
+    return false while not is_host_linux_elf(target);
+    return false while not has_lld_available();
+    if not req.linker.is_empty() {
+        return req.linker.contains("clang");
+    }
+    has_clang_available()
+}
 
 struct Scratch {
     path: String,
@@ -65,16 +124,14 @@ fn driver_name(req: SemanticRequest, target: luna_base.TargetSpec, thin: bool) -
             }
         }
     }
+    if thin {
+        return String.from_str("clang") while has_clang_available();
+        return error DriverErr.LinkFailed;
+    }
     let choices = ["cc", "clang", "gcc"];
     for i in 0usize..choices.as_slice().len() {
         let name = choices[i].*;
-        continue while thin and name != "clang";
-        var probe = Command.new(name);
-        let _ = probe.arg("--version");
-        let report = probe.output()! {
-            _ => continue,
-        }
-        return String.from_str(name) while report.status.success();
+        return String.from_str(name) while probe_tool(name);
     }
     error DriverErr.LinkFailed
 }
@@ -103,29 +160,26 @@ fn test_dispatcher(tests: Slice<luna_base.DeclId>) -> String {
     code
 }
 
-fn link(
+fn build_link_command(
+    program: str,
+    result: str,
+    input_paths: Slice<String>,
+    dispatch_path: ?str,
     req: SemanticRequest,
-    objects: *Vec<Vec<u8>>,
     target: luna_base.TargetSpec,
     thin: bool,
-    folder: str,
-    log: *String,
-    .jobs: u16 = 0u16,
-    .cache_dir: str = "",
-    .opt_level: u8 = 0u8,
-    .tests: Slice<luna_base.DeclId> = Slice<luna_base.DeclId>.empty(),
-) -> !DriverErr String {
-    let program = driver_name(req, target, thin)! {
-        _ => {
-            log.push_str("luna: no compiler driver for native linking\n");
+    use_lld: bool,
+    jobs: u16,
+    cache_dir: str,
+    opt_level: u8,
+    target_cpu: str,
+) -> !DriverErr Command {
+    var command = Command.new(program);
+    let _ = command.arg("-o").arg(result);
 
-            return error DriverErr.LinkFailed;
-        },
+    if target.os == .linux {
+        let _ = command.arg("-Wl,-z,now");
     }
-
-    var command = Command.new(program.as_str());
-    let result = join_paths(folder, "program");
-    let _ = command.arg("-o").arg(result.as_str());
 
     if thin {
         let _ = command.arg("-flto=thin").arg("-fuse-ld=lld");
@@ -133,7 +187,17 @@ fn link(
             let level = opt_level.min(3u8);
             let opt_flag = std.fmt.format("-O{}", level);
             let lto_flag = std.fmt.format("-Wl,--lto-O{}", level);
-            let _ = command.arg(opt_flag.as_str()).arg(lto_flag.as_str());
+            let cgo_flag = std.fmt.format("-Wl,--lto-CGO{}", level);
+            let _ = command.arg(opt_flag.as_str()).arg(lto_flag.as_str()).arg(cgo_flag.as_str());
+        }
+        if not target_cpu.is_empty() and target_cpu != "generic" and target_cpu != "native" {
+            if target.arch == .x86_64 {
+                let arch_flag = std.fmt.format("-march={}", target_cpu);
+                let _ = command.arg(arch_flag.as_str());
+            } else if target.arch == .aarch64 {
+                let cpu_flag = std.fmt.format("-mcpu={}", target_cpu);
+                let _ = command.arg(cpu_flag.as_str());
+            }
         }
         let workers = requests.effective_workers(jobs)!;
         let jobs_flag = std.fmt.format("-Wl,--thinlto-jobs={}", workers);
@@ -145,38 +209,120 @@ fn link(
                 let _ = command.arg(cache_flag.as_str());
             }
         }
+    } else if use_lld {
+        let _ = command.arg("-fuse-ld=lld");
     }
 
+    for i in 0usize..input_paths.len() {
+        let _ = command.arg(input_paths[i].as_str());
+    }
+    if dispatch_path is dp? do {
+        let _ = command.arg(dp);
+    }
+    if target.os matches .linux or .freebsd {
+        let _ = command.arg("-lm");
+    }
+    if req.link_args is flags? do {
+        let _ = command.args(flags);
+    }
+    command
+}
+
+fn link(
+    req: SemanticRequest,
+    objects: *Vec<Vec<u8>>,
+    target: luna_base.TargetSpec,
+    thin: bool,
+    folder: str,
+    log: *String,
+    .jobs: u16 = 0u16,
+    .cache_dir: str = "",
+    .opt_level: u8 = 0u8,
+    .target_cpu: str = "",
+    .tests: Slice<luna_base.DeclId> = Slice<luna_base.DeclId>.empty(),
+) -> !DriverErr String {
+    let program = driver_name(req, target, thin)! {
+        _ => {
+            log.push_str("luna: no compiler driver for native linking\n");
+
+            return error DriverErr.LinkFailed;
+        },
+    }
+
+    let result = join_paths(folder, "program");
+    var input_paths = Vec<String>.with_capacity(objects.len());
     for i in 0usize..objects.len() {
         let path = std.fmt.format("{}/{}.{}", folder, i, if thin { "bc" } else { "o" });
         std.fs.write_slice(path.as_str(), objects[i].as_slice())! {
             _ => return error DriverErr.IoFailed,
         }
-
-        let _ = command.arg(path.as_str());
+        input_paths.push(path);
     }
-    if not tests.is_empty() {
+    var dispatch_storage = String.new();
+    let dispatch_path: ?str = if not tests.is_empty() {
         let path = join_paths(folder, "dispatch.c");
         let source = test_dispatcher(tests);
         std.fs.write_slice(path.as_str(), source.as_bytes())! {
             _ => return error DriverErr.IoFailed,
         }
-        let _ = command.arg(path.as_str());
-    }
-    if target.os matches .linux or .freebsd {
-        let _ = command.arg("-lm");
-    }
-
-    if req.link_args is flags? do {
-        let _ = command.args(flags);
+        dispatch_storage = path.into_string();
+        dispatch_storage.as_str()
+    } else {
+        null
     }
 
-    let report = command.output()! {
+    let try_lld = not thin and req.linker.is_empty() and is_host_linux_elf(target) and has_lld_available();
+    var command =
+        build_link_command(
+            program.as_str(),
+            result.as_str(),
+            input_paths.as_slice(),
+            dispatch_path,
+            req,
+            target,
+            thin,
+            try_lld,
+            jobs,
+            cache_dir,
+            opt_level,
+            target_cpu,
+        )!;
+    var report = command.output()! {
         _ => {
             log.push_str(std.fmt.format("luna: unable to start {}\n", program.as_str()).as_str());
 
             return error DriverErr.LinkFailed;
         },
+    }
+
+    if not report.status.success() and try_lld {
+        let first_err = report.stderr_str()! {
+            _ => "",
+        }
+        if first_err.contains("fuse-ld") or first_err.contains("lld") {
+            var fallback =
+                build_link_command(
+                    program.as_str(),
+                    result.as_str(),
+                    input_paths.as_slice(),
+                    dispatch_path,
+                    req,
+                    target,
+                    false,
+                    false,
+                    jobs,
+                    cache_dir,
+                    opt_level,
+                    target_cpu,
+                )!;
+            report = fallback.output()! {
+                _ => {
+                    log.push_str(std.fmt.format("luna: unable to start {}\n", program.as_str()).as_str());
+
+                    return error DriverErr.LinkFailed;
+                },
+            }
+        }
     }
 
     if not report.status.success() {
@@ -212,6 +358,7 @@ fn publish(
     .jobs: u16 = 0u16,
     .cache_dir: str = "",
     .opt_level: u8 = 0u8,
+    .target_cpu: str = "",
 ) -> !DriverErr void {
     let parent = Path.new(output).parent().unwrap_or(Path.new("."));
     let scratch = Scratch.create(if parent.is_empty() { "." } else { parent.as_str() })!;
@@ -226,6 +373,7 @@ fn publish(
             .jobs = jobs,
             .cache_dir = cache_dir,
             .opt_level = opt_level,
+            .target_cpu = target_cpu,
         )!;
     std.fs.rename(path.as_str(), output)! {
         _ => return error DriverErr.IoFailed,
@@ -241,6 +389,7 @@ fn execute(
     .jobs: u16 = 0u16,
     .cache_dir: str = "",
     .opt_level: u8 = 0u8,
+    .target_cpu: str = "",
 ) -> !DriverErr i32 {
     let base = std.env.temp_dir();
     let scratch = Scratch.create(base.as_str())!;
@@ -255,6 +404,7 @@ fn execute(
             .jobs = jobs,
             .cache_dir = cache_dir,
             .opt_level = opt_level,
+            .target_cpu = target_cpu,
         )!;
     var command = Command.new(path.as_str());
     if req.run_args is args? do {

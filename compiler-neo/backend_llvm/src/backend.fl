@@ -10,6 +10,7 @@ use std.prelude.*;
 use std.sync.{OnceLock, Send, Sync}
 
 pub const LLVM_BACKEND_ABI_VERSION: u32 = 28u32;
+const LLVM_PIPELINE_ABI_SALT: u32 = 1u32;
 
 pub enum LlvmBackendErr {
     LlvmInitFailed(LlvmErr),
@@ -95,6 +96,21 @@ impl LlvmBackend {
         }
     }
 
+    pub fn resolve_native_target(
+        *self,
+        target: luna_base.TargetSpec,
+        .overrides: str = "",
+    ) -> !LlvmBackendErr ?Tuple<String, String> {
+        let api = self.api()!;
+        let triple_name = session.triple(target)! {
+            _ => return error LlvmBackendErr.UnsupportedTarget,
+        }
+        llvm_kit.TargetMachine.resolve_native_host(api.ref, triple_name.as_str(), .overrides = overrides)! {
+            .Unsupported or .Target => return error LlvmBackendErr.UnsupportedTarget,
+            _ => return error LlvmBackendErr.EmitFailed,
+        }
+    }
+
     fn version(*self) -> !LlvmBackendErr Tuple<u32, u32, u32> {
         let api = self.api()!;
         api.version()
@@ -163,6 +179,7 @@ impl CodegenBackend for LlvmBackend {
         var hash = Blake3Hasher.new();
         hash.write_str("luna-backend-llvm");
         hash.write_u32(LLVM_BACKEND_ABI_VERSION);
+        hash.write_u32(LLVM_PIPELINE_ABI_SALT);
         hash.write_u32(major);
         hash.write_u32(minor);
         hash.write_u32(patch);

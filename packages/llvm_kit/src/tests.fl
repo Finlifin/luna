@@ -1118,3 +1118,81 @@ test debug_locals_support_simd_vectors_and_byte_arrays {
     expect(text.contains("DIFlagVector"));
     expect(text.contains("DICompositeType(tag: DW_TAG_array_type"));
 }
+
+test resolve_native_host_and_feature_override_merging {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let (cpu, feats)? = TargetMachine.resolve_native_host(api.ref, "", .overrides = "-avx512f").unwrap() else {
+        std.panic.panic("expected native host resolution for default triple");
+    }
+    expect(not cpu.is_empty());
+    expect(feats.as_str().ends_with("-avx512f"));
+    let host_only = TargetMachine.host_cpu_features(api.ref);
+    let host_feats = host_only.as_str().unwrap();
+    if not host_feats.is_empty() {
+        expect(feats.as_str().starts_with(host_feats));
+        expect(feats.as_str().contains(",-avx512f"));
+    }
+
+    let host_triple = TargetMachine.default_triple(api.ref);
+    let cross_triple = if host_triple.as_str().unwrap().starts_with("aarch64-") { "x86_64-unknown-linux-gnu" } else { "aarch64-apple-darwin" }
+    expect(TargetMachine.resolve_native_host(api.ref, cross_triple).unwrap().is_none());
+
+    let tm = TargetMachine.create(api.ref, TargetOptions { cpu: "native", features: "-avx512f", opt_level: 3u8 }).unwrap();
+    let ctx = Context.new(api.ref);
+    let m = ctx.parse_ir("define i32 @ok() { ret i32 1 }").unwrap();
+    expect(tm.emit_owned(m, .verify = true, .configure = true).unwrap().bytes().len() > 32usize);
+}
+
+test pass_tuning_enables_slp_vectorization_and_owned_emission {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let tm = TargetMachine.create(api.ref, TargetOptions { cpu: "native", opt_level: 3u8 }).unwrap();
+    let ir_src =
+        "define void @add4(ptr noalias %a, ptr noalias %b, ptr noalias %out) {\n"
+        "  %a0 = load float, ptr %a, align 4\n"
+        "  %b0 = load float, ptr %b, align 4\n"
+        "  %s0 = fadd float %a0, %b0\n"
+        "  store float %s0, ptr %out, align 4\n"
+        "  %pa1 = getelementptr inbounds float, ptr %a, i64 1\n"
+        "  %pb1 = getelementptr inbounds float, ptr %b, i64 1\n"
+        "  %po1 = getelementptr inbounds float, ptr %out, i64 1\n"
+        "  %a1 = load float, ptr %pa1, align 4\n"
+        "  %b1 = load float, ptr %pb1, align 4\n"
+        "  %s1 = fadd float %a1, %b1\n"
+        "  store float %s1, ptr %po1, align 4\n"
+        "  %pa2 = getelementptr inbounds float, ptr %a, i64 2\n"
+        "  %pb2 = getelementptr inbounds float, ptr %b, i64 2\n"
+        "  %po2 = getelementptr inbounds float, ptr %out, i64 2\n"
+        "  %a2 = load float, ptr %pa2, align 4\n"
+        "  %b2 = load float, ptr %pb2, align 4\n"
+        "  %s2 = fadd float %a2, %b2\n"
+        "  store float %s2, ptr %po2, align 4\n"
+        "  %pa3 = getelementptr inbounds float, ptr %a, i64 3\n"
+        "  %pb3 = getelementptr inbounds float, ptr %b, i64 3\n"
+        "  %po3 = getelementptr inbounds float, ptr %out, i64 3\n"
+        "  %a3 = load float, ptr %pa3, align 4\n"
+        "  %b3 = load float, ptr %pb3, align 4\n"
+        "  %s3 = fadd float %a3, %b3\n"
+        "  store float %s3, ptr %po3, align 4\n"
+        "  ret void\n"
+        "}\n";
+
+    let ctx = Context.new(api.ref);
+    let m_slp = ctx.parse_ir(ir_src).unwrap();
+    let tuning_on = target.PassTuning.for_opt(3u8, 0u8);
+    expect(tuning_on.slp_vectorization and tuning_on.loop_vectorization and tuning_on.loop_unrolling);
+    tm.optimize(m_slp.ref, "default<O3>", .tuning = tuning_on).unwrap();
+    let ir_on = m_slp.ir();
+    expect(ir_on.as_str().unwrap().contains("<4 x float>"));
+    expect(tm.emit_owned(m_slp, .verify = false, .configure = false).unwrap().bytes().len() > 32usize);
+
+    let m_o0 = ctx.parse_ir(ir_src).unwrap();
+    let tuning_o0 = target.PassTuning.for_opt(0u8, 0u8);
+    expect(
+        not tuning_o0.slp_vectorization and not tuning_o0.loop_vectorization and not tuning_o0.loop_unrolling,
+    );
+    tm.optimize(m_o0.ref, "default<O0>", .tuning = tuning_o0).unwrap();
+    let ir_o0 = m_o0.ir();
+    expect(not ir_o0.as_str().unwrap().contains("<4 x float>"));
+}

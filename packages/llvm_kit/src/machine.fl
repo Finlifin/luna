@@ -125,6 +125,14 @@ fn arch_for_triple(name: str) -> ?str {
     }
 }
 
+fn merge_target_features(base: str, overrides: str) -> String {
+    when {
+        base.is_empty() => String.from_str(overrides),
+        overrides.is_empty() => String.from_str(base),
+        else => std.fmt.format("{},{}", base, overrides),
+    }
+}
+
 impl:machine TargetMachine {
     pub fn initialize_target(api: *Llvm, arch: str) -> !LlvmErr void = register_locked(api, arch);
 
@@ -135,6 +143,32 @@ impl:machine TargetMachine {
     pub fn host_cpu_name(api: *Llvm) -> &api Message = unsafe { Message.take(api, api.LLVMGetHostCPUName.get()()) }
 
     pub fn host_cpu_features(api: *Llvm) -> &api Message = unsafe { Message.take(api, api.LLVMGetHostCPUFeatures.get()()) }
+
+    -- Resolve the real host CPU name and merged ISA features once when the
+    -- target triple matches the host architecture. Returns null when cross-compiling.
+    pub fn resolve_native_host(
+        api: *Llvm,
+        triple: str,
+        .overrides: str = "",
+    ) -> !LlvmErr ?Tuple<String, String> {
+        let host = Self.default_triple(api);
+        let host_str = host.as_str()!;
+        let name = if triple.is_empty() { host_str } else { triple }
+        let arch? = arch_for_triple(name) else { return null; }
+        let host_arch? = arch_for_triple(host_str) else { return null; }
+        return null while arch != host_arch;
+        let host_cpu = Self.host_cpu_name(api);
+        let detected = host_cpu.as_str()! {
+            _ => "generic",
+        }
+        let cpu_name = if detected.is_empty() { "generic" } else { detected }
+        let host_features = Self.host_cpu_features(api);
+        let base_features = host_features.as_str()! {
+            _ => "",
+        }
+        let merged = merge_target_features(base_features, overrides);
+        (String.from_str(cpu_name), merged)
+    }
 
     pub fn host(api: *Llvm) -> &api !LlvmErr Self = Self.create(api, TargetOptions {});
 
@@ -150,33 +184,31 @@ impl:machine TargetMachine {
         let triple = CString.new(name)! {
             _ => return error LlvmErr.InvalidName,
         }
-        let host_cpu = Self.host_cpu_name(api);
-        let host_features = Self.host_cpu_features(api);
-        let resolved_cpu = when {
-            options.cpu.is_empty() => "generic",
-            options.cpu == "native" => {
-                if not is_host_arch {
-                    "generic"
-                } else {
-                    let detected = host_cpu.as_str()! {
-                        _ => "generic",
-                    }
-                    if detected.is_empty() { "generic" } else { detected }
-                }
-            },
-            else => options.cpu,
-        }
-        let resolved_features = if options.features.is_empty() and options.cpu == "native" and is_host_arch {
-            host_features.as_str()! {
+        var owned_cpu = String.new();
+        var owned_features = String.new();
+        if options.cpu == "native" and is_host_arch {
+            let host_cpu = Self.host_cpu_name(api);
+            let detected = host_cpu.as_str()! {
+                _ => "generic",
+            }
+            owned_cpu = String.from_str(if detected.is_empty() { "generic" } else { detected });
+            let host_features = Self.host_cpu_features(api);
+            let base_features = host_features.as_str()! {
                 _ => "",
             }
+            owned_features = merge_target_features(base_features, options.features);
         } else {
-            options.features
+            let cpu_str = when {
+                options.cpu.is_empty() or options.cpu == "native" => "generic",
+                else => options.cpu,
+            }
+            owned_cpu = String.from_str(cpu_str);
+            owned_features = String.from_str(options.features);
         }
-        let cpu = CString.new(resolved_cpu)! {
+        let cpu = CString.new(owned_cpu.as_str())! {
             _ => return error LlvmErr.InvalidName,
         }
-        let features = CString.new(resolved_features)! {
+        let features = CString.new(owned_features.as_str())! {
             _ => return error LlvmErr.InvalidName,
         }
         let pointer = unsafe { c.ConstPtr<u8>.from_raw_unchecked(triple.as_ptr().addr()) }

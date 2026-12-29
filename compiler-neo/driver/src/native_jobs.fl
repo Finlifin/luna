@@ -122,18 +122,35 @@ fn compile_all(
     outputs
 }
 
+fn cgu_weight(group: *CguUnit) -> u32 {
+    var ops = 0usize;
+    for i in 0usize..group.units.len() {
+        ops += group.units[i].inst_count();
+    }
+    ops.max(1usize).min(u32.MAX.as(usize)).as(u32)
+}
+
 fn dispatch(work: *Batch, workers: usize) -> !DriverErr void {
     let count = work.slots.len();
+    if workers <= 1usize or count <= 1usize {
+        for i in 0usize..count {
+            let task = Compile { batch: work, index: i }
+            return error DriverErr.CompilationFailed while task.run(0usize) != Control.proceed;
+        }
+        return;
+    }
     -- Every worker can enter the dynamic loader and LLVM, both of which
     -- require independent C runtime thread-local storage.
     var threads = ThreadPool<Compile>.new(workers, .hosted = true)! {
         _ => return error DriverErr.CompilationFailed,
     }
     var batch = TaskGroup<Compile>.new();
+    var weights = Vec<u32>.with_capacity(count);
     for i in 0usize..count {
+        weights.push(cgu_weight(work.plan.*.groups[i]));
         batch.push(Compile { batch: work, index: i });
     }
-    let stats = threads.run(batch)! {
+    let stats = threads.run_lpt(batch, weights.as_slice())! {
         _ => return error DriverErr.CompilationFailed,
     }
     return error DriverErr.CompilationFailed while stats.cancelled() or stats.completed() != count;

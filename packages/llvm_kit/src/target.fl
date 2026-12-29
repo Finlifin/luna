@@ -3,6 +3,34 @@ use ir.{LlvmErr, LlvmType, Module}
 use std.ffi.{c, with_cstr}
 use std.prelude.*;
 
+pub struct PassTuning {
+    pub verify_before: bool = true,
+    pub verify_after: bool = true,
+    pub verify_each: bool = false,
+    pub configure_module: bool = true,
+    pub loop_interleaving: bool = true,
+    pub loop_vectorization: bool = true,
+    pub slp_vectorization: bool = true,
+    pub loop_unrolling: bool = true,
+    pub merge_functions: bool = false,
+}
+
+derive Clone, Copy, Eq for PassTuning;
+
+impl PassTuning {
+    pub pure fn for_opt(opt_level: u8, opt_size: u8) -> Self {
+        let vector_loops = opt_level >= 2u8 and opt_size == 0u8;
+        let slp = opt_level >= 2u8 and opt_size <= 1u8;
+        let unroll = opt_level >= 2u8;
+        Self {
+            loop_interleaving: vector_loops,
+            loop_vectorization: vector_loops,
+            slp_vectorization: slp,
+            loop_unrolling: unroll,
+        }
+    }
+}
+
 struct PassOptions {
     api: *Llvm,
     raw: Handle,
@@ -15,8 +43,10 @@ impl Drop for PassOptions {
 }
 
 impl:bitstream Module {
-    pub fn bitcode(*self) -> &self.context.*.api.* !LlvmErr ObjectEmitter {
-        self.verify()!;
+    pub fn bitcode(*self, .verify: bool = true) -> &self.context.*.api.* !LlvmErr ObjectEmitter {
+        if verify {
+            self.verify()!;
+        }
         let api = self.context.*.api.*;
         let raw = unsafe { api.LLVMWriteBitcodeToMemoryBuffer.get()(self.raw.*) }
         ObjectEmitter { api: api, buffer: raw }
@@ -98,14 +128,31 @@ impl TargetMachine {
     }
 
     -- Running passes invalidates all borrowed functions and instructions.
-    pub fn optimize(*self, module: *Module, pipeline: str) -> !LlvmErr void
+    pub fn optimize(
+        *self,
+        module: *Module,
+        pipeline: str,
+        .tuning: PassTuning = PassTuning {},
+    ) -> !LlvmErr void
     where
         outcomes external_io_effect(module) and read(self, pipeline),
     {
-        self.configure(module)!;
-        module.verify()!;
+        if tuning.configure_module {
+            self.configure(module)!;
+        }
+        if tuning.verify_before {
+            module.verify()!;
+        }
         let api = self.api.*;
         let options = PassOptions { api: api, raw: unsafe { api.LLVMCreatePassBuilderOptions.get()() } }
+        unsafe {
+            api.LLVMPassBuilderOptionsSetVerifyEach.get()(options.raw, tuning.verify_each.as(i32));
+            api.LLVMPassBuilderOptionsSetLoopInterleaving.get()(options.raw, tuning.loop_interleaving.as(i32));
+            api.LLVMPassBuilderOptionsSetLoopVectorization.get()(options.raw, tuning.loop_vectorization.as(i32));
+            api.LLVMPassBuilderOptionsSetSLPVectorization.get()(options.raw, tuning.slp_vectorization.as(i32));
+            api.LLVMPassBuilderOptionsSetLoopUnrolling.get()(options.raw, tuning.loop_unrolling.as(i32));
+            api.LLVMPassBuilderOptionsSetMergeFunctions.get()(options.raw, tuning.merge_functions.as(i32));
+        }
         let failure = with_cstr(
             pipeline,
             |p| unsafe { api.LLVMRunPasses.get()(module.raw.*, c.ConstPtr<u8>.from_flurry_ptr(p), self.raw.*, options.raw) },
@@ -116,29 +163,39 @@ impl TargetMachine {
             unsafe { api.LLVMConsumeError.get()(reason) }
             return error LlvmErr.Emit;
         }
-        module.verify()!
+        if tuning.verify_after {
+            module.verify()!;
+        }
     }
 
     pub fn emit(*self, module: *Module) -> &self.api.* !LlvmErr ObjectEmitter = self.output(module, 1i32);
     pub fn assembly(*self, module: *Module) -> &self.api.* !LlvmErr ObjectEmitter = self.output(module, 0i32);
 
-    fn output(*self, module: *Module, kind: i32) -> &self.api.* !LlvmErr ObjectEmitter {
-        let api = self.api.*;
-        return error LlvmErr.ContextMismatch while api != module.context.*.api.*;
-        module.verify()!;
+    -- Consumes an owned module directly without cloning IR prior to emission.
+    pub fn emit_owned(
+        *self,
+        module: Module,
+        .verify: bool = false,
+        .configure: bool = false,
+    ) -> &self.api.* !LlvmErr ObjectEmitter = self.output_owned(module, 1i32, verify, configure);
 
-        -- Codegen may transform IR. Cloning preserves all borrowed instructions.
-        let work = Module { raw: unsafe { api.LLVMCloneModule.get()(module.raw.*) }, context: module.context.* }
+    pub fn assembly_owned(
+        *self,
+        module: Module,
+        .verify: bool = false,
+        .configure: bool = false,
+    ) -> &self.api.* !LlvmErr ObjectEmitter = self.output_owned(module, 0i32, verify, configure);
+
+    fn emit_raw(*self, module: *Module, kind: i32) -> &self.api.* !LlvmErr ObjectEmitter {
+        let api = self.api.*;
         var diagnostic: ?MessagePtr = null;
         var output: ?Handle = null;
-
-        self.configure(work.ref)!;
         let status = unsafe {
             api
                 .LLVMTargetMachineEmitToMemoryBuffer
                 .get()(
                     self.raw.*,
-                    work.raw,
+                    module.raw.*,
                     kind,
                     c.Ptr<?MessagePtr>.from_raw_unchecked(diagnostic.ref.addr()),
                     c.Ptr<?Handle>.from_raw_unchecked(output.ref.addr()),
@@ -149,5 +206,34 @@ impl TargetMachine {
         let object = ObjectEmitter { api: api, buffer: buffer }
         return error LlvmErr.Emit while status != 0i32;
         object
+    }
+
+    fn output_owned(
+        *self,
+        module: Module,
+        kind: i32,
+        verify: bool,
+        configure: bool,
+    ) -> &self.api.* !LlvmErr ObjectEmitter {
+        let api = self.api.*;
+        return error LlvmErr.ContextMismatch while api != module.context.api.*;
+        if verify {
+            module.verify()!;
+        }
+        if configure {
+            self.configure(module.ref)!;
+        }
+        self.emit_raw(module.ref, kind)
+    }
+
+    fn output(*self, module: *Module, kind: i32) -> &self.api.* !LlvmErr ObjectEmitter {
+        let api = self.api.*;
+        return error LlvmErr.ContextMismatch while api != module.context.*.api.*;
+        module.verify()!;
+
+        -- Codegen may transform IR. Cloning preserves all borrowed instructions.
+        let work = Module { raw: unsafe { api.LLVMCloneModule.get()(module.raw.*) }, context: module.context.* }
+        self.configure(work.ref)!;
+        self.emit_raw(work.ref, kind)
     }
 }

@@ -128,6 +128,9 @@ pub struct SessionOptions {
     pub hydrate_mode: HydrateMode = .auto_mode,
     pub hydrate_mem_budget: u64 = 0u64,
     pub target_cpu: TargetCpuProfile = .baseline,
+    -- Preserves explicit `--target-cpu native` after `resolve_cpu` maps `target_cpu`
+    -- to a finite native-backend profile, so LLVM receives full host CPU + ISA features.
+    pub native_cpu_requested: bool = false,
     pub debug: DebugLevel,
     pub separate_debug: bool,
     pub workspace_all: bool,
