@@ -510,6 +510,20 @@ where
         self.try_sbfm(width, rd, rn, lsb, lsb + bit_width - 1u8)
     }
 
+    pub fn try_sxtb(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_sbfm(width, rd, rn, 0u8, 7u8)
+    }
+
+    pub fn try_sxth(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_sbfm(width, rd, rn, 0u8, 15u8)
+    }
+
     pub fn try_sxtw(*self, rd: GprOrZr, rn: GprOrZr) -> ![AllocErr, Aarch64EncodeErr] void
     where
         outcomes self.emit_outcomes(alloc),
@@ -672,11 +686,18 @@ where
         self.try_emit_word(w'bitvec.as(u32))
     }
 
-    pub fn try_cmp_reg(*self, width: RegWidth, rn: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    pub fn try_cmp_reg(
+        *self,
+        width: RegWidth,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        .shift: ShiftType = ShiftType.lsl,
+        .amount: u8 = 0u8,
+    ) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
-        self.try_subs_reg(width, GprOrZr.xzr, rn, rm)
+        self.try_subs_reg(width, GprOrZr.xzr, rn, rm, .shift = shift, .amount = amount)
     }
 
     pub fn try_neg_reg(*self, width: RegWidth, rd: GprOrZr, rm: GprOrZr) -> !AllocErr void
@@ -739,6 +760,47 @@ where
             sf: width.sf(),
         }
         self.try_emit_word(w'bitvec.as(u32))!;
+    }
+
+    pub fn try_subs_ext_reg(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrSp,
+        rm: GprOrZr,
+        ext: ExtendKind,
+        amount: u8,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while amount > 4u8;
+        let w = AddSubExtWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            imm3: amount'bitvec[0..3],
+            option: ext.enc3(),
+            rm: rm.enc5(),
+            fixed: 0b01011001,
+            s: 1,
+            op: 1,
+            sf: width.sf(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))!;
+    }
+
+    pub fn try_cmp_ext_reg(
+        *self,
+        width: RegWidth,
+        rn: GprOrSp,
+        rm: GprOrZr,
+        ext: ExtendKind,
+        .amount: u8 = 0u8,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_subs_ext_reg(width, GprOrZr.xzr, rn, rm, ext, amount)
     }
 
     -- Logical shifted-register ops
@@ -1045,6 +1107,40 @@ where
         self.try_madd(width, rd, rn, rm, GprOrZr.xzr)
     }
 
+    pub fn try_smull(*self, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = DataProc3SrcWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            ra: 0b11111,
+            o0: 0,
+            rm: rm.enc5(),
+            op31: 0b001,
+            fixed: 0b0011011,
+            sf: 1,
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    pub fn try_umull(*self, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = DataProc3SrcWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            ra: 0b11111,
+            o0: 0,
+            rm: rm.enc5(),
+            op31: 0b101,
+            fixed: 0b0011011,
+            sf: 1,
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
     pub fn try_smulh(*self, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
@@ -1077,6 +1173,87 @@ where
             sf: 1,
         }
         self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    -- Shared checked-overflow multiplication emitter for 8/16/32/64-bit signed & unsigned
+    -- integers (alias-safe when `dst == lhs` or `dst == rhs`; uses scratch `x16`/`x17`).
+    pub fn try_emit_checked_mul(
+        *self,
+        width_bits: u32,
+        is_signed: bool,
+        dst: Gpr64,
+        lhs: Gpr64,
+        rhs: Gpr64,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        when {
+            width_bits == 8u32 => {
+                if is_signed {
+                    self.try_sxtb(RegWidth.w64, Gpr64.x16.as_zr(), lhs.as_zr())!;
+                    self.try_sxtb(RegWidth.w64, Gpr64.x17.as_zr(), rhs.as_zr())!;
+                    self.try_mul(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
+                    self.try_cmp_ext_reg(RegWidth.w64, dst.as_sp(), dst.as_zr(), ExtendKind.sxtb)!;
+                } else {
+                    self.try_uxtb(Gpr64.x16.as_zr(), lhs.as_zr())!;
+                    self.try_uxtb(Gpr64.x17.as_zr(), rhs.as_zr())!;
+                    self.try_mul(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
+                    self.try_cmp_ext_reg(RegWidth.w64, dst.as_sp(), dst.as_zr(), ExtendKind.uxtb)!;
+                }
+                self.try_b_cond_imm(CondCode.eq, 8i32)!;
+                self.try_brk(1u16)!;
+            },
+            width_bits == 16u32 => {
+                if is_signed {
+                    self.try_sxth(RegWidth.w64, Gpr64.x16.as_zr(), lhs.as_zr())!;
+                    self.try_sxth(RegWidth.w64, Gpr64.x17.as_zr(), rhs.as_zr())!;
+                    self.try_mul(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
+                    self.try_cmp_ext_reg(RegWidth.w64, dst.as_sp(), dst.as_zr(), ExtendKind.sxth)!;
+                } else {
+                    self.try_uxth(Gpr64.x16.as_zr(), lhs.as_zr())!;
+                    self.try_uxth(Gpr64.x17.as_zr(), rhs.as_zr())!;
+                    self.try_mul(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
+                    self.try_cmp_ext_reg(RegWidth.w64, dst.as_sp(), dst.as_zr(), ExtendKind.uxth)!;
+                }
+                self.try_b_cond_imm(CondCode.eq, 8i32)!;
+                self.try_brk(1u16)!;
+            },
+            width_bits == 32u32 => {
+                if is_signed {
+                    self.try_smull(dst.as_zr(), lhs.as_zr(), rhs.as_zr())!;
+                    self.try_cmp_ext_reg(RegWidth.w64, dst.as_sp(), dst.as_zr(), ExtendKind.sxtw)!;
+                    self.try_b_cond_imm(CondCode.eq, 8i32)!;
+                    self.try_brk(1u16)!;
+                } else {
+                    self.try_umull(dst.as_zr(), lhs.as_zr(), rhs.as_zr())!;
+                    self.try_lsr_imm(RegWidth.w64, Gpr64.x17.as_zr(), dst.as_zr(), 32u8)!;
+                    self.try_cbz_imm(RegWidth.w64, Gpr64.x17.as_zr(), 8i32)!;
+                    self.try_brk(1u16)!;
+                }
+            },
+            else => {
+                if is_signed {
+                    self.try_smulh(Gpr64.x17.as_zr(), lhs.as_zr(), rhs.as_zr())!;
+                    self.try_mul(RegWidth.w64, dst.as_zr(), lhs.as_zr(), rhs.as_zr())!;
+                    self
+                        .try_cmp_reg(
+                            RegWidth.w64,
+                            Gpr64.x17.as_zr(),
+                            dst.as_zr(),
+                            .shift = ShiftType.asr,
+                            .amount = 63u8,
+                        )!;
+                    self.try_b_cond_imm(CondCode.eq, 8i32)!;
+                    self.try_brk(1u16)!;
+                } else {
+                    self.try_umulh(Gpr64.x17.as_zr(), lhs.as_zr(), rhs.as_zr())!;
+                    self.try_mul(RegWidth.w64, dst.as_zr(), lhs.as_zr(), rhs.as_zr())!;
+                    self.try_cbz_imm(RegWidth.w64, Gpr64.x17.as_zr(), 8i32)!;
+                    self.try_brk(1u16)!;
+                }
+            },
+        }
     }
 
     -- Divide & Variable Shifts (UDIV/SDIV/LSLV/LSRV/ASRV/RORV)

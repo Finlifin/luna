@@ -13,9 +13,13 @@ use luna_flow_ir.{
     AbiTypeDesc,
     CAbiKind,
     CallAbiClassifier,
+    FLOW_RET_ABI_SCALAR,
+    FlowCallAbi,
     FlowGraph,
     FlowNodeId,
     FlowOpKind,
+    FlowPacket,
+    FlowRegionId,
     FlowScalarConvKind,
     FlowValId,
     SimdMemMode,
@@ -25,7 +29,7 @@ use luna_flow_ir.{
 }
 use luna_pool.TermId;
 use regs.{Gpr64, Vec128}
-use std.mem.Allocator;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.prelude.*;
 
 pub enum CallingConv {
@@ -213,6 +217,27 @@ impl AbiRegSpec {
             .flurry_fast => Self.flurry_fast(),
             .cold_cc => Self.cold_cc(),
             .osdc => Self.osdc(),
+        }
+    }
+
+    -- Resolve the callee's effective `AbiRegSpec` from a FlowIR call node's `FlowCallAbi`.
+    -- `platform` selects AAPCS64 (or Darwin AAPCS64 when targeting Darwin) even when the
+    -- enclosing caller uses `flurry_fast` or `cold_cc`, while `flurry_fast` / `cold_cc`
+    -- override an enclosing `aapcs64` caller cleanly.
+    pub pure fn for_call(self, call_abi: FlowCallAbi, .platform_cc: ?CallingConv = null) -> Self {
+        call_abi match {
+            .inherited => self,
+            .flurry_fast => Self.flurry_fast(),
+            .cold_cc => Self.cold_cc(),
+            .platform => {
+                if platform_cc is pcc? do {
+                    Self.for_cc(pcc)
+                } else if self.is_darwin() {
+                    Self.darwin_aapcs64()
+                } else {
+                    Self.aapcs64()
+                }
+            },
         }
     }
 
@@ -849,7 +874,7 @@ pure fn simd_subop_arg_is_vec(s: SimdSubOp, arg_idx: usize) -> bool {
     }
 }
 
-{- Infer the AAPCS64 scalar/SIMD ABI kind of a `FlowValId` produced by a FlowGraph node. -}
+{- Infer the AAPCS64 scalar/SIMD ABI kind of a `FlowValId` (node output OR region arg). -}
 pub fn infer_c_abi_val_kind(
     graph: *FlowGraph<.A = FA, .allocator = fa>,
     fv: FlowValId,
@@ -880,17 +905,21 @@ where
                         }
                     }
                 }
-                let tk = Aarch64ValAbiKind.from_term(hot.result_ty.term());
-                if tk.is_fp_or_simd() {
-                    return tk;
-                }
             }
         }
+    }
+    if graph.value_type(fv) is ty? do {
+        let tk = Aarch64ValAbiKind.from_term(ty.term());
+        if tk.is_fp_or_simd() {
+            return tk;
+        }
+    } else if fv.is_region_arg() {
+        return infer_c_abi_param_kind(graph, fv);
     }
     .gpr
 }
 
-{- Infer the AAPCS64 scalar/SIMD ABI kind of an untyped region parameter from its FlowGraph uses. -}
+{- Infer the AAPCS64 scalar/SIMD ABI kind of a region parameter from `FlowGraph.arg_types` or uses. -}
 pub fn infer_c_abi_param_kind(
     graph: *FlowGraph<.A = FA, .allocator = fa>,
     param_val: FlowValId,
@@ -900,6 +929,12 @@ where
     requires FA :- Allocator,
     quote fa: lift *FA,
 {
+    if graph.value_type(param_val) is ty? do {
+        let tk = Aarch64ValAbiKind.from_term(ty.term());
+        if tk.is_fp_or_simd() {
+            return tk;
+        }
+    }
     let n = graph.node_count();
     for i in 0usize..n {
         let nid? = FlowNodeId.from_index(i) else { continue; }
@@ -960,4 +995,189 @@ where
         }
     }
     .gpr
+}
+
+-- ── Unified Callee-ABI Placement Plans (Entry, Direct, Indirect, Tail Calls) ─
+
+pub pure fn tail_call_abi_matches(
+    fn_cc: CallingConv,
+    call_abi: FlowCallAbi,
+    .platform_cc: ?CallingConv = null,
+) -> bool {
+    let supported_fn = fn_cc matches .flurry_fast or .aapcs64 or .darwin_aapcs64;
+    return false while not supported_fn;
+    AbiRegSpec.for_cc(fn_cc).for_call(call_abi, .platform_cc = platform_cc).cc == fn_cc
+}
+
+pub pure fn classify_scalar_param_abi(
+    abi: AbiRegSpec,
+    kind: Aarch64ValAbiKind,
+    .is_variadic_anon: bool = false,
+) -> Aarch64ParamAbi {
+    if abi.is_c_abi() and kind.is_fp_or_simd() {
+        Aarch64ParamAbi {
+            kind: kind,
+            count: 1u8,
+            align_bytes: kind.elem_bytes().min(16u32).as(u8),
+            is_variadic_anon: is_variadic_anon,
+        }
+    } else {
+        Aarch64ParamAbi {
+            kind: .gpr,
+            count: 1u8,
+            align_bytes: 8u8,
+            is_variadic_anon: is_variadic_anon,
+        }
+    }
+}
+
+pub pure fn classify_scalar_return_kind(
+    abi: AbiRegSpec,
+    ret_abi: u32,
+    result_term: TermId,
+    .override_abi: ?Aarch64ParamAbi = null,
+    .fallback_kind: Aarch64ValAbiKind = .gpr,
+) -> Aarch64ValAbiKind {
+    if override_abi is ov? do {
+        return ov.kind;
+    }
+    return .gpr while ret_abi != FLOW_RET_ABI_SCALAR or not abi.is_c_abi();
+    let tk = Aarch64ValAbiKind.from_term(result_term);
+    if tk.is_fp_or_simd() { tk } else { fallback_kind }
+}
+
+pub struct Aarch64EntryParamItem {
+    pub val: FlowValId,
+    pub abi_kind: Aarch64ValAbiKind,
+    pub loc: Aarch64AssignedLoc,
+}
+
+derive Clone, Copy, Eq, Debug for Aarch64EntryParamItem;
+
+pub struct Aarch64EntryParamPlan
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub abi: AbiRegSpec,
+    pub params: Vec<Aarch64EntryParamItem, .A = A, .allocator = allocator>,
+}
+
+{- Plan incoming physical locations for all non-sret entry parameters of `root_rid`. -}
+pub fn try_plan_entry_params(
+    abi: AbiRegSpec,
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    root_rid: FlowRegionId,
+    param_abis: Slice<Aarch64ParamAbi>,
+    fixed_param_count: ?usize,
+) -> !AllocErr Aarch64EntryParamPlan<.A = A, .allocator = alloc>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+{
+    var params = Vec<Aarch64EntryParamItem, .A = A, .allocator = alloc>.new();
+    if graph.region_row(root_rid) is root_row? do {
+        var assigner = Aarch64CallAssigner.new(abi);
+        let n_params = root_row.args.len_usize();
+        params.try_reserve(n_params)!;
+        var user_pi = 0usize;
+        for pi in 0usize..n_params {
+            if graph.extra_word(root_row.args.start_usize() + pi) is raw_v? do {
+                if FlowValId.new(raw_v) is fv? do {
+                    continue while graph.sret_param_val() == fv;
+                    let is_var = if fixed_param_count is fc? do { user_pi >= fc } else { false }
+                    var p_abi = if user_pi < param_abis.len() {
+                        param_abis[user_pi].*
+                    } else if abi.is_c_abi() {
+                        classify_scalar_param_abi(
+                            abi,
+                            infer_c_abi_param_kind(graph, fv),
+                            .is_variadic_anon = is_var,
+                        )
+                    } else {
+                        classify_scalar_param_abi(abi, .gpr, .is_variadic_anon = is_var)
+                    }
+                    if is_var {
+                        p_abi.is_variadic_anon = true;
+                    }
+                    let loc = assigner.assign(p_abi);
+                    params
+                        .try_push(Aarch64EntryParamItem { val: fv, abi_kind: p_abi.kind, loc: loc })!;
+                    user_pi += 1usize;
+                }
+            }
+        }
+    }
+    Aarch64EntryParamPlan<.A = A, .allocator = alloc> { abi: abi, params: params }
+}
+
+pub struct Aarch64CallPlan
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub callee_abi: AbiRegSpec,
+    pub arg_locs: Vec<Aarch64AssignedLoc, .A = A, .allocator = allocator>,
+    pub stack_bytes: u32,
+    pub has_fp_arg: bool,
+    pub scalar_ret_kind: Aarch64ValAbiKind,
+}
+
+{-
+    Plan outgoing call argument locations and scalar return register class driven strictly
+    by the CALLEE's `AbiRegSpec` (`caller_abi.for_call(call_abi)`). Shared by Track-1 TPDE
+    and Track-2 `max-opt` ISel across direct, indirect, and tail calls.
+-}
+pub fn try_plan_outgoing_call(
+    caller_abi: AbiRegSpec,
+    call_abi: FlowCallAbi,
+    ret_abi: u32,
+    result_term: TermId,
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    pkt: FlowPacket,
+    arg_start: usize,
+    total_args: usize,
+    known_arg_kinds: Slice<Aarch64ValAbiKind>,
+    .platform_cc: ?CallingConv = null,
+) -> !AllocErr Aarch64CallPlan<.A = A, .allocator = alloc>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+{
+    let callee_abi = caller_abi.for_call(call_abi, .platform_cc = platform_cc);
+    var assigner = Aarch64CallAssigner.new(callee_abi);
+    var arg_locs = Vec<Aarch64AssignedLoc, .A = A, .allocator = alloc>.try_with_capacity(total_args)!;
+    var has_fp_arg = false;
+    for ai in 0usize..total_args {
+        var k = Aarch64ValAbiKind.gpr;
+        if callee_abi.is_c_abi() {
+            if ai < known_arg_kinds.len() and known_arg_kinds[ai].*.is_fp_or_simd() {
+                k = known_arg_kinds[ai].*;
+            } else if graph.packet_val_in(pkt, arg_start + ai) is av? do {
+                k = infer_c_abi_val_kind(graph, av);
+            }
+            if k.is_fp_or_simd() {
+                has_fp_arg = true;
+            }
+        }
+        arg_locs.try_push(assigner.assign(classify_scalar_param_abi(callee_abi, k)))!;
+    }
+    let scalar_ret_kind = classify_scalar_return_kind(callee_abi, ret_abi, result_term);
+    Aarch64CallPlan<.A = A, .allocator = alloc> {
+        callee_abi: callee_abi,
+        arg_locs: arg_locs,
+        stack_bytes: assigner.final_stack_bytes(),
+        has_fp_arg: has_fp_arg,
+        scalar_ret_kind: scalar_ret_kind,
+    }
 }

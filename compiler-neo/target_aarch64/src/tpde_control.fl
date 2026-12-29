@@ -7,11 +7,10 @@
 -}
 use abi.{
     Aarch64AssignedLoc,
-    Aarch64CallAssigner,
-    Aarch64ParamAbi,
     Aarch64ValAbiKind,
     decode_hfa_aux,
     infer_c_abi_val_kind,
+    try_plan_outgoing_call,
 }
 use errors.Aarch64CodegenErr;
 use fixup.{LabelId, MachSymId}
@@ -281,29 +280,31 @@ where
         let total_args = if abi_attr is attr? do { attr.user_arg_count } else { pkt.val_in.len_usize() }
         let sret_val: ?FlowValId = if abi_attr is attr? do { attr.sret_arg } else { null }
 
-        -- Classify and assign outgoing call arguments via shared AAPCS64/Darwin `Aarch64CallAssigner`.
-        var assigner = Aarch64CallAssigner.new(self.abi.*);
-        var arg_locs = Vec<Aarch64AssignedLoc, .A = A, .allocator = alloc>.try_with_capacity(total_args)!;
+        -- Classify and assign outgoing call arguments & scalar return via the CALLEE's ABI.
+        var known_kinds = Vec<Aarch64ValAbiKind, .A = A, .allocator = alloc>.try_with_capacity(total_args)!;
         for ai in 0usize..total_args {
-            var p_abi = Aarch64ParamAbi.gpr();
-            if self.abi.is_c_abi() {
-                if graph.packet_val_in(pkt, arg_start + ai) is av? do {
-                    let s = self.val_slot_of(av);
-                    let sk = self.slot_abi_kind(s);
-                    let k = if sk.is_fp_or_simd() { sk } else { infer_c_abi_val_kind(graph, av) }
-                    if k.is_fp_or_simd() {
-                        p_abi = Aarch64ParamAbi {
-                            kind: k,
-                            count: 1u8,
-                            align_bytes: k.elem_bytes().min(16u32).as(u8),
-                            is_variadic_anon: false,
-                        };
-                    }
-                }
+            let kk = if graph.packet_val_in(pkt, arg_start + ai) is av? do {
+                self.slot_abi_kind(self.val_slot_of(av))
+            } else {
+                Aarch64ValAbiKind.gpr
             }
-            arg_locs.try_push(assigner.assign(p_abi))!;
+            known_kinds.try_push(kk)!;
         }
-        let stack_bytes = assigner.final_stack_bytes();
+        let plan =
+            try_plan_outgoing_call<.A = A, .alloc = alloc>(
+                self.abi.*,
+                hot.flags.call_abi(),
+                ret_abi,
+                hot.result_ty.term(),
+                graph,
+                pkt,
+                arg_start,
+                total_args,
+                known_kinds.as_slice(),
+            )!;
+        let callee_abi = plan.callee_abi;
+        let arg_locs = plan.arg_locs;
+        let stack_bytes = plan.stack_bytes;
         if stack_bytes > 0u32 {
             map_enc(self.code.try_sub_sp_imm(stack_bytes))!;
             for ai in 0usize..total_args {
@@ -337,8 +338,8 @@ where
         var vec_lock_mask = 0u32'bitvec;
         if sret_val is sv? do {
             -- AAPCS64 dedicated sret register `x8` (never shifts `x0..x7` or `v0..v7`)!
-            self.try_materialize_slot_into(self.val_slot_of(sv), Gpr64.x8)!;
-            let m8 = Gpr64.x8.bit_mask();
+            self.try_materialize_slot_into(self.val_slot_of(sv), callee_abi.sret_reg)!;
+            let m8 = callee_abi.sret_reg.bit_mask();
             arg_lock_mask = arg_lock_mask or m8;
             self.regs.gpr.lock_mask(m8);
         }
@@ -347,14 +348,14 @@ where
                 let slot = self.val_slot_of(arg_v);
                 arg_locs.get(ai).unwrap() match {
                     .gpr { first_reg, count: _ } => {
-                        let arg_reg = self.abi.gp_args[first_reg.as(usize)].*;
+                        let arg_reg = callee_abi.gp_args[first_reg.as(usize)].*;
                         self.try_materialize_slot_into(slot, arg_reg)!;
                         let m = arg_reg.bit_mask();
                         arg_lock_mask = arg_lock_mask or m;
                         self.regs.gpr.lock_mask(m);
                     },
                     .fpr { kind, first_reg, count: _ } => {
-                        let fp_reg = self.abi.fp_args[first_reg.as(usize)].*;
+                        let fp_reg = callee_abi.fp_args[first_reg.as(usize)].*;
                         if kind == .vec128 {
                             self.try_materialize_vec_into(slot, fp_reg)!;
                         } else {
@@ -388,8 +389,8 @@ where
         }
         self.regs.gpr.unlock_mask(arg_lock_mask);
         self.regs.vec.unlock_mask(vec_lock_mask);
-        self.regs.gpr.mark_used_mask(self.abi.gp_caller_saved.*);
-        self.regs.vec.mark_used_mask(self.abi.vec_caller_saved.*);
+        self.regs.gpr.mark_used_mask(callee_abi.gp_caller_saved);
+        self.regs.vec.mark_used_mask(callee_abi.vec_caller_saved);
 
         if ret_abi == FLOW_RET_ABI_SRET {
             -- AAPCS64 does NOT return `sret` in `x0`; preserve the caller's `sret` slot address if needed.
@@ -402,14 +403,13 @@ where
             let n = if ret_abi == FLOW_RET_ABI_PAIR16 {
                 2usize
             } else {
-                self
-                    .abi
+                callee_abi
                     .private_result_words(graph.packet_aux(pkt, 2usize).unwrap_or(0u32))
                     .ok_or(Aarch64CodegenErr.MalformedFlowGraph)!
             }
             let start = self.alloc_frame_slot((n * 8usize).as(u32), 8u32);
             for i in 0usize..n {
-                let reg = self.abi.gp_rets[i].*;
+                let reg = callee_abi.gp_rets[i].*;
                 map_enc(
                     self
                         .code
@@ -427,7 +427,7 @@ where
             let start =
                 self.alloc_frame_slot(tpde_align_up_u32(hfa.total_bytes, 8u32), hfa.stride_bytes.max(8u32));
             for i in 0usize..hfa.count {
-                let fp_r = self.abi.fp_rets[i].*;
+                let fp_r = callee_abi.fp_rets[i].*;
                 let off = start + (i.as(u32) * hfa.stride_bytes).as(i32);
                 hfa.elem match {
                     .f32 => map_enc(self.code.try_str_s_any_off(fp_r, Gpr64.fp.as_sp(), off))!,
@@ -442,11 +442,7 @@ where
             map_enc(self.code.try_addr_plus_off(Gpr64.x0, Gpr64.fp.as_sp(), start))!;
             self.bind_slot_gpr(out_slot, Gpr64.x0, true, false);
         } else {
-            let ret_kind = if self.abi.is_c_abi() {
-                Aarch64ValAbiKind.from_term(hot.result_ty.term())
-            } else {
-                .gpr
-            }
+            let ret_kind = plan.scalar_ret_kind;
             self.try_set_slot_abi_kind(out_slot, ret_kind)!;
             ret_kind match {
                 .f32 or .f16 => {
@@ -476,6 +472,7 @@ where
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
+        let hot? = graph.hot_row(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let fn_v? = graph.packet_val_in(pkt, 0usize) else {
             return error Aarch64CodegenErr.MalformedFlowGraph;
@@ -499,28 +496,30 @@ where
         self.has_calls.* = true;
         self.try_spill_caller_saved()!;
 
-        var assigner = Aarch64CallAssigner.new(self.abi.*);
-        var arg_locs = Vec<Aarch64AssignedLoc, .A = A, .allocator = alloc>.try_with_capacity(total_args)!;
+        var known_kinds = Vec<Aarch64ValAbiKind, .A = A, .allocator = alloc>.try_with_capacity(total_args)!;
         for ai in 0usize..total_args {
-            var p_abi = Aarch64ParamAbi.gpr();
-            if self.abi.is_c_abi() {
-                if graph.packet_val_in(pkt, arg_start + ai) is av? do {
-                    let s = self.val_slot_of(av);
-                    let sk = self.slot_abi_kind(s);
-                    let k = if sk.is_fp_or_simd() { sk } else { infer_c_abi_val_kind(graph, av) }
-                    if k.is_fp_or_simd() {
-                        p_abi = Aarch64ParamAbi {
-                            kind: k,
-                            count: 1u8,
-                            align_bytes: k.elem_bytes().min(16u32).as(u8),
-                            is_variadic_anon: false,
-                        };
-                    }
-                }
+            let kk = if graph.packet_val_in(pkt, arg_start + ai) is av? do {
+                self.slot_abi_kind(self.val_slot_of(av))
+            } else {
+                Aarch64ValAbiKind.gpr
             }
-            arg_locs.try_push(assigner.assign(p_abi))!;
+            known_kinds.try_push(kk)!;
         }
-        let stack_bytes = assigner.final_stack_bytes();
+        let plan =
+            try_plan_outgoing_call<.A = A, .alloc = alloc>(
+                self.abi.*,
+                hot.flags.call_abi(),
+                ret_abi,
+                hot.result_ty.term(),
+                graph,
+                pkt,
+                arg_start,
+                total_args,
+                known_kinds.as_slice(),
+            )!;
+        let callee_abi = plan.callee_abi;
+        let arg_locs = plan.arg_locs;
+        let stack_bytes = plan.stack_bytes;
         if stack_bytes > 0u32 {
             map_enc(self.code.try_sub_sp_imm(stack_bytes))!;
             for ai in 0usize..total_args {
@@ -555,8 +554,8 @@ where
         var arg_lock_mask = 0u32'bitvec;
         var vec_lock_mask = 0u32'bitvec;
         if sret_val is sv? do {
-            self.try_materialize_slot_into(self.val_slot_of(sv), Gpr64.x8)!;
-            let m8 = Gpr64.x8.bit_mask();
+            self.try_materialize_slot_into(self.val_slot_of(sv), callee_abi.sret_reg)!;
+            let m8 = callee_abi.sret_reg.bit_mask();
             arg_lock_mask = arg_lock_mask or m8;
             self.regs.gpr.lock_mask(m8);
         }
@@ -565,14 +564,14 @@ where
                 let slot = self.val_slot_of(arg_v);
                 arg_locs.get(ai).unwrap() match {
                     .gpr { first_reg, count: _ } => {
-                        let arg_reg = self.abi.gp_args[first_reg.as(usize)].*;
+                        let arg_reg = callee_abi.gp_args[first_reg.as(usize)].*;
                         self.try_materialize_slot_into(slot, arg_reg)!;
                         let m = arg_reg.bit_mask();
                         arg_lock_mask = arg_lock_mask or m;
                         self.regs.gpr.lock_mask(m);
                     },
                     .fpr { kind, first_reg, count: _ } => {
-                        let fp_reg = self.abi.fp_args[first_reg.as(usize)].*;
+                        let fp_reg = callee_abi.fp_args[first_reg.as(usize)].*;
                         if kind == .vec128 {
                             self.try_materialize_vec_into(slot, fp_reg)!;
                         } else {
@@ -599,8 +598,8 @@ where
         }
         self.regs.gpr.unlock_mask(arg_lock_mask);
         self.regs.vec.unlock_mask(vec_lock_mask);
-        self.regs.gpr.mark_used_mask(self.abi.gp_caller_saved.*);
-        self.regs.vec.mark_used_mask(self.abi.vec_caller_saved.*);
+        self.regs.gpr.mark_used_mask(callee_abi.gp_caller_saved);
+        self.regs.vec.mark_used_mask(callee_abi.vec_caller_saved);
 
         if ret_abi == FLOW_RET_ABI_SRET {
             if sret_val is sv? do {
@@ -611,14 +610,13 @@ where
             let n = if ret_abi == FLOW_RET_ABI_PAIR16 {
                 2usize
             } else {
-                self
-                    .abi
+                callee_abi
                     .private_result_words(graph.packet_aux(pkt, 1usize).unwrap_or(0u32))
                     .ok_or(Aarch64CodegenErr.MalformedFlowGraph)!
             }
             let start = self.alloc_frame_slot((n * 8usize).as(u32), 8u32);
             for i in 0usize..n {
-                let reg = self.abi.gp_rets[i].*;
+                let reg = callee_abi.gp_rets[i].*;
                 map_enc(
                     self
                         .code
@@ -636,7 +634,7 @@ where
             let start =
                 self.alloc_frame_slot(tpde_align_up_u32(hfa.total_bytes, 8u32), hfa.stride_bytes.max(8u32));
             for i in 0usize..hfa.count {
-                let fp_r = self.abi.fp_rets[i].*;
+                let fp_r = callee_abi.fp_rets[i].*;
                 let off = start + (i.as(u32) * hfa.stride_bytes).as(i32);
                 hfa.elem match {
                     .f32 => map_enc(self.code.try_str_s_any_off(fp_r, Gpr64.fp.as_sp(), off))!,
@@ -651,12 +649,7 @@ where
             map_enc(self.code.try_addr_plus_off(Gpr64.x0, Gpr64.fp.as_sp(), start))!;
             self.bind_slot_gpr(out_slot, Gpr64.x0, true, false);
         } else {
-            let hot_ret = graph.hot_row(nid).unwrap();
-            let ret_kind = if self.abi.is_c_abi() {
-                Aarch64ValAbiKind.from_term(hot_ret.result_ty.term())
-            } else {
-                .gpr
-            }
+            let ret_kind = plan.scalar_ret_kind;
             self.try_set_slot_abi_kind(out_slot, ret_kind)!;
             ret_kind match {
                 .f32 or .f16 => {

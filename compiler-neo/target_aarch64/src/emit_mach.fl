@@ -1676,6 +1676,24 @@ where
                 ext.forget(d);
             }
         },
+        .muls_checked => {
+            let d = resolve_op_gpr(func, ops[0usize].*)!;
+            let l = resolve_op_gpr(func, ops[1usize].*)!;
+            let r = resolve_op_gpr(func, ops[2usize].*)!;
+            let enc = ops[3usize].*.payload;
+            let is_signed = builtin.math.bit_and(enc, 1u32) != 0u32;
+            let width_bits = enc / 2u32;
+            map_enc(code.try_emit_checked_mul(width_bits, is_signed, d, l, r))!;
+            if width_bits <= 32u32 and width_bits > 0u32 {
+                if is_signed {
+                    ext.mark_sext32(d);
+                } else {
+                    ext.mark_zext32(d);
+                }
+            } else {
+                ext.forget(d);
+            }
+        },
         .mul_rr64 => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
             let l = resolve_op_gpr(func, ops[1usize].*)!;
