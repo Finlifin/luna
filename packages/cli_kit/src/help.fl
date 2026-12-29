@@ -253,6 +253,26 @@ where
     write_arg_annotations(cmd_spec, node_idx, arg_idx, true, out)
 }
 
+fn write_command_row(
+    cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
+    child_idx: usize,
+    cmd_max_w: usize,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(cmd_spec, out.buffer()),
+{
+    let child? = cmd_spec.nodes.get_ref(child_idx) else { return error AllocErr.InvalidLayout; }
+    out.write_str("  ")!;
+    out.write_str(child.name.as_str())!;
+    write_spaces(cmd_max_w - child.name.len() + 2usize, out)!;
+    out.write_str(child.about.as_str())!;
+    out.write_byte(10u8)
+}
+
 fn write_commands_section(
     cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
     node_idx: usize,
@@ -265,8 +285,8 @@ where
     quote alloc: lift *A,
     requires separated(cmd_spec, out.buffer()),
 {
-    out.write_str("\nCommands:\n")!;
     var cmd_max_w: usize = 4usize;
+    var has_sections = false;
     let node? = cmd_spec.nodes.get_ref(node_idx) else { return error AllocErr.InvalidLayout; }
     for i in 0usize..child_count {
         let idx? = node.children.get(i) else { return error AllocErr.InvalidLayout; }
@@ -274,15 +294,56 @@ where
         if child.name.len() > cmd_max_w {
             cmd_max_w = child.name.len();
         }
+        if not child.section.is_empty() {
+            has_sections = true;
+        }
+    }
+    if not has_sections {
+        out.write_str("\nCommands:\n")!;
+        for i in 0usize..child_count {
+            let idx? = node.children.get(i) else { return error AllocErr.InvalidLayout; }
+            write_command_row(cmd_spec, idx, cmd_max_w, out)!;
+        }
+        return;
+    }
+
+    var printed = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(child_count)!;
+    for _ in 0usize..child_count {
+        printed.try_push(false)!;
     }
     for i in 0usize..child_count {
+        continue while printed[i].*;
         let idx? = node.children.get(i) else { return error AllocErr.InvalidLayout; }
         let child? = cmd_spec.nodes.get_ref(idx) else { return error AllocErr.InvalidLayout; }
-        out.write_str("  ")!;
-        out.write_str(child.name.as_str())!;
-        write_spaces(cmd_max_w - child.name.len() + 2usize, out)!;
-        out.write_str(child.about.as_str())!;
+        continue while child.section.is_empty();
+        let header = child.section.as_str();
         out.write_byte(10u8)!;
+        out.write_str(header)!;
+        out.write_str(":\n")!;
+        for j in i..child_count {
+            continue while printed[j].*;
+            let jdx? = node.children.get(j) else { return error AllocErr.InvalidLayout; }
+            let peer? = cmd_spec.nodes.get_ref(jdx) else { return error AllocErr.InvalidLayout; }
+            if peer.section.equals_str(header) {
+                printed.set(j, true);
+                write_command_row(cmd_spec, jdx, cmd_max_w, out)!;
+            }
+        }
+    }
+    var has_ungrouped = false;
+    for i in 0usize..child_count {
+        if not printed[i].* {
+            has_ungrouped = true;
+            break;
+        }
+    }
+    if has_ungrouped {
+        out.write_str("\nCommands:\n")!;
+        for i in 0usize..child_count {
+            continue while printed[i].*;
+            let idx? = node.children.get(i) else { return error AllocErr.InvalidLayout; }
+            write_command_row(cmd_spec, idx, cmd_max_w, out)!;
+        }
     }
 }
 

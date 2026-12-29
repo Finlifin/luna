@@ -433,3 +433,47 @@ test strict_routes_preserve_order_operands_and_opaque_tail {
     let literal = parse_cmdline(cmd.ref, "jobs run --file -- -- --file").unwrap();
     std.panic.assert(literal.ref.value("file") == "--" and literal.ref.forwarded(0usize) == "--file");
 }
+
+test grouped_help_z_flags_and_detailed_parse_diagnostics {
+    use tree.{CommandTree, Dispatch, ParseOutcome}
+    var app = CommandTree<u32>.new("luna", 0u32, .about = "Compiler", .group = true).unwrap();
+    app.ref.option(0usize, "Z", "KEY[=VAL]", "Unstable compiler option", .short = 'Z', .short_only = true, .many = true).unwrap();
+    let build = app.ref.command("build", "Build project", 1u32, .section = "Workflow").unwrap();
+    app.ref.option(build, "Z", "KEY[=VAL]", "Unstable compiler option", .short = 'Z', .short_only = true, .many = true).unwrap();
+    app.ref.option(build, "output", "FILE", "Output file", .short = 'o').unwrap();
+    app.ref.positional(build, "target", "PATH", "Target path", .required = true).unwrap();
+    let _pkg = app.ref.command("pkg", "Manage packages", 2u32, .group = true, .section = "Packages").unwrap();
+    let _help = app.ref.command("help", "Show help", 3u32).unwrap();
+
+    let root_help = app.ref.help(0usize).unwrap();
+    std.panic.assert(root_help.as_str().contains("\nWorkflow:\n  build"));
+    std.panic.assert(root_help.as_str().contains("\nPackages:\n  pkg"));
+    std.panic.assert(root_help.as_str().contains("\nCommands:\n  help"));
+
+    let .dispatch(.command(inv)) = app.ref.parse_line_detailed("build -Z backend=tpde -Zno-sysroot -Zhydrate=streaming src.fl").unwrap() else {
+        std.panic.assert(false);
+        return;
+    }
+    std.panic.assert_eq(inv.parsed.ref.count_all("Z"), 3usize);
+    std.panic.assert_eq(inv.parsed.ref.value_at("Z", 0usize), "backend=tpde");
+    std.panic.assert_eq(inv.parsed.ref.value_at("Z", 1usize), "no-sysroot");
+    std.panic.assert_eq(inv.parsed.ref.value_at("Z", 2usize), "hydrate=streaming");
+
+    let .failure(unknown) = app.ref.parse_line_detailed("build --bogus src.fl").unwrap() else {
+        std.panic.assert(false);
+        return;
+    }
+    std.panic.assert(unknown.kind == .UnknownFlag and unknown.node == build and unknown.token.as_str() == "--bogus");
+
+    let .failure(missing_val) = app.ref.parse_line_detailed("build -o").unwrap() else {
+        std.panic.assert(false);
+        return;
+    }
+    std.panic.assert(missing_val.kind == .MissingArgument and missing_val.node == build and missing_val.arg_name.as_str() == "FILE");
+
+    let .failure(missing_pos) = app.ref.parse_line_detailed("build").unwrap() else {
+        std.panic.assert(false);
+        return;
+    }
+    std.panic.assert(missing_pos.kind == .MissingArgument and missing_pos.node == build and missing_pos.arg_name.as_str() == "PATH");
+}

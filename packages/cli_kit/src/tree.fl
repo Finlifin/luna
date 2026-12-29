@@ -3,7 +3,7 @@ use cli.CliErr;
 use command.Command;
 use help.render_help_string;
 use matched.ParsedMatches;
-use schema.{ArgSpec, CommandSpec}
+use schema.{ArgSpec, CommandSpec, ParseDiagnostic}
 use std.mem.{AllocErr, DefaultAllocator}
 use std.prelude.*;
 
@@ -22,6 +22,11 @@ pub enum Dispatch where Action {
     command(Invocation<Action>),
     help(usize),
     version,
+}
+
+pub enum ParseOutcome where Action {
+    dispatch(Dispatch<Action>),
+    failure(ParseDiagnostic),
 }
 
 impl Invocation<Action> where Action {
@@ -68,11 +73,12 @@ impl CommandTree<Action> where Action :- Copy {
     pub fn command(
         *self, name: str, about: str, action: Action, .parent: usize = 0usize,
         .group: bool = false, .forward_tail: bool = false, .negative_numbers: bool = false,
+        .section: str = "",
     ) -> !AllocErr usize
-    where outcomes modify(self) and read(name, about, action'cell, action'reach) and connect(action'reach, self) and heap_effect()
+    where outcomes modify(self) and read(name, about, section, action'cell, action'reach) and connect(action'reach, self) and heap_effect()
         and kill(self.actions.buffer(), self.schema.nodes.buffer(), self.schema.nodes.at_view(parent))
     {
-        let node = self.schema.add_subcommand(name, .parent_idx = parent, .about = about, .subcommand_required = group)!;
+        let node = self.schema.add_subcommand(name, .parent_idx = parent, .about = about, .subcommand_required = group, .section = section)!;
         let entry = self.schema.nodes.get_ref(node).unwrap();
         entry.forward_tail.* = forward_tail;
         entry.negative_numbers.* = negative_numbers;
@@ -134,6 +140,59 @@ impl CommandTree<Action> where Action :- Copy {
         render_help_string(self.schema, .node_idx = node)
     }
 
+    pub fn command_path(*self, node: usize) -> !AllocErr String {
+        var chain = Vec<usize>.new();
+        var cur: ?usize = node;
+        while cur is idx? do {
+            let entry? = self.schema.nodes.get_ref(idx) else { break; }
+            break while chain.len() >= self.schema.nodes.len();
+            chain.push(idx);
+            cur = entry.parent_idx.*;
+        }
+        var out = String.new();
+        var first = true;
+        while chain.pop() is idx? do {
+            let entry? = self.schema.nodes.get_ref(idx) else { break; }
+            if not first {
+                out.push_char(' ');
+            }
+            first = false;
+            out.push_str(entry.name.as_str());
+        }
+        out
+    }
+
+    pub fn child_names(*self, node: usize) -> !AllocErr Vec<String> {
+        var names = Vec<String>.new();
+        let entry? = self.schema.nodes.get_ref(node) else { return names; }
+        for i in 0usize..entry.children.len() {
+            let idx = entry.children.get(i).unwrap();
+            if self.schema.nodes.get_ref(idx) is child? do {
+                names.push(child.name.try_clone()!);
+            }
+        }
+        names
+    }
+
+    pub fn flag_names(*self, node: usize) -> !AllocErr Vec<String> {
+        var names = Vec<String>.new();
+        let entry? = self.schema.nodes.get_ref(node) else { return names; }
+        for i in 0usize..entry.args.len() {
+            let arg = entry.args.get_ref(i).unwrap();
+            if arg.has_long.* {
+                var full = String.from_str("--");
+                full.push_str(arg.long_name.as_str());
+                names.push(full);
+            }
+            if arg.short_name.* is ch? do {
+                var short_s = String.from_str("-");
+                short_s.push_char(ch);
+                names.push(short_s);
+            }
+        }
+        names
+    }
+
     pub fn topic(*self, path: *ParsedMatches, key: str) -> ?usize {
         var node = 0usize;
         for i in 0usize..path.count(key) {
@@ -159,6 +218,73 @@ impl CommandTree<Action> where Action :- Copy {
             AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
         }
         return .command(Invocation<Action> { action: self.actions.get(active).unwrap(), parsed: parsed });
+    }
+
+    pub fn parse_line_detailed(*self, text: str) -> !AllocErr ParseOutcome<Action> {
+        let argv = ArgvList.from_cmdline(text)! {
+            CliErr => {
+                var d = ParseDiagnostic.empty();
+                d.record_str(.InvalidValue, 0usize, text, "unterminated quote or escape")!;
+                return .failure(d);
+            },
+        }
+        self.parse_detailed(argv.ref)
+    }
+
+    pub fn parse_detailed(*self, argv: *ArgvList) -> !AllocErr ParseOutcome<Action> {
+        var active = 0usize;
+        var diag = ParseDiagnostic.empty();
+        let parsed = parse_cmd.scan<DefaultAllocator, DefaultAllocator.default, DefaultAllocator, DefaultAllocator.default>(
+            self.schema, argv, active.ref, .diag = diag.ref,
+        )! {
+            CliErr.HelpRequested => return .dispatch(.help(active)),
+            CliErr.VersionRequested => return .dispatch(.version),
+            AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+            AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+            CliErr.MissingArgument => {
+                if diag.token.is_empty() and diag.arg_name.is_empty() {
+                    diag.kind = .MissingArgument;
+                    diag.node = active;
+                }
+                return .failure(diag);
+            },
+            CliErr.UnknownFlag => {
+                if diag.token.is_empty() and diag.arg_name.is_empty() {
+                    diag.kind = .UnknownFlag;
+                    diag.node = active;
+                }
+                return .failure(diag);
+            },
+            CliErr.InvalidValue => {
+                if diag.token.is_empty() and diag.arg_name.is_empty() {
+                    diag.kind = .InvalidValue;
+                    diag.node = active;
+                }
+                return .failure(diag);
+            },
+            CliErr.DuplicateFlag => {
+                if diag.token.is_empty() and diag.arg_name.is_empty() {
+                    diag.kind = .DuplicateFlag;
+                    diag.node = active;
+                }
+                return .failure(diag);
+            },
+            CliErr.MissingSubcommand => {
+                if diag.token.is_empty() and diag.arg_name.is_empty() {
+                    diag.kind = .MissingSubcommand;
+                    diag.node = active;
+                }
+                return .failure(diag);
+            },
+            CliErr.AllocFailed => {
+                if diag.token.is_empty() and diag.arg_name.is_empty() {
+                    diag.kind = .AllocFailed;
+                    diag.node = active;
+                }
+                return .failure(diag);
+            },
+        }
+        return .dispatch(.command(Invocation<Action> { action: self.actions.get(active).unwrap(), parsed: parsed }));
     }
 }
 
