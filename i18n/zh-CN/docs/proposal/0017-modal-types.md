@@ -2,7 +2,7 @@
 
 **语言**　[English](../../../../docs/proposal/0017-modal-types.md) · 简体中文
 
-**讨论稿 v0.1 · 2026-12-29**　提议废弃 *qualified type*（限定类型）这一总类，用四组判断和推理规则定义错误、效应、闭包与可达性模态。沿用现有源码、求值顺序和 ABI。本文给出统一的演算表述，尚未替换现行规范。
+**已采纳 · Stage-0 已合标 · 2026-12-29**　废弃 *qualified type*（限定类型）这一总类，用四组判断和推理规则定义错误、效应、闭包与可达性模态。沿用现有源码、求值顺序和 ABI。Stage-0 Rust 编译器（`compiler/`）已按 §§1–8 合标，[错误处理章](../algebraic-effect-and-delimited-continuation/error-handling.md)中的后置 `catch` 分歧也已按第 2 节统一。
 
 考虑一个读取输入视图的回调。它捕获一个布尔值，可能请求一次检查，成功时交还输入视图。以下是它的类型，其中 `check` 是签名为 `() -> bool` 的效应操作，`ReadErr` 是不携带视图的错误枚举。
 
@@ -88,7 +88,7 @@ widen(w,ok(v)) ↦ ok(v)             widen(w,fail(d,p)) ↦ fail(w(d),p)
 caseErr(u, x.ok(x), e z.fail(e,z), i) ≈ u
 ```
 
-**后置 `catch` 的分歧。** [错误类型章](../type/qualified-types/error-type.md)与[作者确认记录](../../../../docs_chat_history/067-effect-abi-02.md)规定普通臂正常结束后继续后置处理。[错误处理章](../algebraic-effect-and-delimited-continuation/error-handling.md)目前只在全部未命中时进入后置臂。本稿采用前者。含前置、命中普通臂、后置的错误路径依次执行三者，由后置臂交付结果。未命中也进入后置臂。单个 `catch` 按后置处理。显式退出截断余下步骤。成功路径跳过三者。整条路径共用原始错误值，禁止移动后再次消费。
+**后置 `catch` 规则（已统一）。** [错误模态类型章](../type/qualified-types/error-type.md)、[作者确认记录](../../../../docs_chat_history/067-effect-abi-02.md)与更新后的[错误处理章](../algebraic-effect-and-delimited-continuation/error-handling.md)现已统一规定：存在后置 `catch` 时，普通臂正常结束后继续进入后置处理。含前置、命中普通臂、后置的错误路径依次执行三者，由后置臂交付结果。未命中也进入后置臂。单个 `catch` 按后置处理。显式退出截断余下步骤。成功路径跳过三者。整条路径共用原始错误值，禁止移动后再次消费。
 
 ## 3. 效应模态 · Effect Modal Type
 
@@ -273,4 +273,4 @@ at(mark(r,t), u.read(u)) ↦ read(t)                       (Valid(Dᵣ))
 4. 对局部环境一致改名应保持类型相等。换成同类型的另一固定外部对象、缺少取得路径、移动后重用字段，应分别在身份、交付、资源判断处失败。
 5. 对比移动所有者和释放旧缓冲区。前者保留仍存活的缓冲区视图，后者拒绝使用旧视图。清理局部所有者后返回其视图也必须失败。
 
-这些是演算对实现的要求。本文没有给出完整 Flurry 的机械化保型证明，也不声称编译器已通过上述核验。
+上述五项核验义务已由 Stage-0 Rust 编译器通过端到端测试套（`compiler/luna/tests/fcu_modal_types_e2e.rs` 及 `semantic_pool` / `fcu_ptc` 单元测试）验证。本文给出规范演算与实现义务，而非完整 Flurry 的机械化保型证明。

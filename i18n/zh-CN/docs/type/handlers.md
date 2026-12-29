@@ -320,7 +320,7 @@ test {
 | 语言机制 | 对应控制流用途 | 与 Flurry Handler 契约的关键差异 |
 |---|---|---|
 | C++ 异常（`try` / `catch`） | 沿调用栈展开并中止失败路径 | C++ 异常属于单向栈展开，类似于 Flurry 的错误 handler 中止语义，但不能给触发点提供一个 `Y` 并恢复后续表达式，也不具备静态行类型追踪。[C++ 异常](https://eel.is/c++draft/except) |
-| Rust `Result` / `?` 与 Zig `try` / `catch` | 值级错误传播与分支处理 | 对应 Flurry 的错误限定类型与 `! { ... }` 处理；但不提供带多层作用域路由与限定 continuation 的原生代数效应 handler |
+| Rust `Result` / `?` 与 Zig `try` / `catch` | 值级错误传播与分支处理 | 对应 Flurry 的错误模态类型与 `! { ... }` 处理；但不提供带多层作用域路由与限定 continuation 的原生代数效应 handler |
 | 代数效应演算（如 Eff / Koka 等理论模型） | Deep / shallow handler 类型系统 | 通用 handler 演算提供了核心理论模型，但 Flurry 特有的单次恢复（one-shot）、隐藏中止清理通道、`StackPool` `&self` 可达性边界与直接传递零分配降低均以 Flurry 正式契约为准。[Handlers tutorial](https://www.eff-lang.org/handlers-tutorial.pdf) |
 
 ## 运行时实现设计引导
@@ -389,4 +389,4 @@ Handle(H, Request(b, x, k)) forwarded outward:
 2. **勿把转发路径降级为裸 continuation**：外层处理完转发请求并返回 `Y` 后，恢复点必须重新包裹内层 handler `H`，否则主体后续再次触发 `H` 负责的效应将会逃逸。
 3. **勿将隐藏中止清理通道混入 `!E T` 错误返回 ABI**：放弃 continuation 触发的是资源清理责任的逆序释放，与用户层可见的错误分支返回完全正交。
 
-进一步阅读见 [效应限定类型](./qualified-types/effect-type.md)、[代数效应](../algebraic-effect-and-delimited-continuation/algebraic-effect.md) 与 [多 Prompt 定界延续](../algebraic-effect-and-delimited-continuation/multi-prompt-delimited-continuation.md)。
+进一步阅读见 [效应模态类型](./qualified-types/effect-type.md)、[代数效应](../algebraic-effect-and-delimited-continuation/algebraic-effect.md) 与 [多 Prompt 定界延续](../algebraic-effect-and-delimited-continuation/multi-prompt-delimited-continuation.md)。

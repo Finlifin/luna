@@ -96,37 +96,37 @@ On the type side, Flurry favors **prefix** combinators. Prefix composition makes
 
 | Syntax | Meaning | Layer |
 |--------|---------|-------|
-| `?T` | Optional type | Value may be `T` or `null` |
-| `!Errors T` | Error-qualified type | Value is `T` or one of the errors in `Errors` |
-| `#Effects T` | Effect-qualified type | Computation may perform `Effects` and yield `T` |
+| `?T` | Optional type | Value may be `T` or `null` (independent layered presence) |
+| `!Errors T` | Error modal type | Value is `T` or one of the errors in `Errors` |
+| `#Effects T` | Effect modal type | Computation may perform `Effects` and yield `T` |
 | `dyn TraitExpr` | Dynamic interface (trait object) type | Type-erased subject satisfying `TraitExpr` |
-| `%c T` | Closure type | Value carrying closure environment `c` |
+| `%c T` | Closure modal type | Value carrying closure environment `c` |
 | `*T` | Pointer type | Pointer to storage of type `T` |
-| `&reachability_set T` | Reachability-qualified type | Value/reference bounded by `reachability_set` |
+| `&reachability_set T` | Reachability modal type | Value/reference bounded by `reachability_set` |
 
-### Layering and Qualification Precedence
+### Layering and Modal Prefix Precedence
 
-Qualifier prefixes compose cleanly from outside in. For example, `#Effects !Errors T` preserves two distinct nested layers—an outer effect layer (`#Effects`) wrapping an inner error-qualified result (`!Errors T`)—without parsing `!` as a postfix operator applied to `Effects`. If a qualifier's own header expression requires an operator that could collide with the next prefix layer, enclose the header expression in parentheses to delimit its scope.
+Modal prefixes compose cleanly from outside in (see [Proposal 0017](../proposal/0017-modal-types.md)). For example, `#Effects !Errors T` preserves two distinct nested layers—an outer effect modal layer (`#Effects`) wrapping an inner error modal result (`!Errors T`)—without parsing `!` as a postfix operator applied to `Effects`. If a modal prefix's own header expression requires an operator that could collide with the next prefix layer, enclose the header expression in parentheses to delimit its scope.
 
-Qualified types always respect the outer delimiters of their enclosing grammar constructs:
+Modal types always respect the outer delimiters of their enclosing grammar constructs:
 
 - The closing `|` of a lambda parameter list is never absorbed into an inner type expression.
 - The turnstile `|-` and closing `>` of a contextual code type (`< Ψ |- R >`) are never absorbed into an inner type expression.
 
-### Qualification Body Boundaries
+### Modal Body Boundaries
 
-A qualifier's body (`#`, `!`, `&`, `%`) **includes** a function return arrow (`->`), but **stops before** outer relational comparisons (`==`, `!=`), trait bounds (`:-`), and boolean connectives (`and`, `or`). Use parentheses whenever a tighter inner grouping is intended:
+A modal prefix's body (`#`, `!`, `&`, `%`) **includes** a function return arrow (`->`), but **stops before** outer relational comparisons (`==`, `!=`), trait bounds (`:-`), and boolean connectives (`and`, `or`). Use parentheses whenever a tighter inner grouping is intended:
 
 | Expression | Parsed Grouping | Explanation |
 |------------|-----------------|-------------|
-| `#Effects fn() -> T == Other` | `(#Effects fn() -> T) == Other` | Compares the entire effect-qualified function type against `Other` |
-| `#Effects T :- TraitExpr` | `(#Effects T) :- TraitExpr` | Applies the trait bound to the qualified type `#Effects T` |
-| `!IoErr fn(usize) -> usize` | `!IoErr (fn(usize) -> usize)` | Error qualifier wraps the function type including `-> usize` |
+| `#Effects fn() -> T == Other` | `(#Effects fn() -> T) == Other` | Compares the entire effect modal function type against `Other` |
+| `#Effects T :- TraitExpr` | `(#Effects T) :- TraitExpr` | Applies the trait bound to the effect modal type `#Effects T` |
+| `!IoErr fn(usize) -> usize` | `!IoErr (fn(usize) -> usize)` | Error modality wraps the function type including `-> usize` |
 | `(!IoErr T) == Other` | Explicit grouping | Equivalent to `!IoErr T == Other` |
-| `#Effects !IoErr T` | `#Effects (!IoErr T)` | Outer effect layer wraps inner error-qualified layer |
+| `#Effects !IoErr T` | `#Effects (!IoErr T)` | Outer effect modal layer wraps inner error modal layer |
 | `?(![IoErr, FormatErr] T)` | `?(![IoErr, FormatErr] T)` | Optional wrapping a multi-error row result |
 
-The `!`, `&`, and `%` qualifiers follow the exact same body boundary rules as `#`.
+The `!`, `&`, and `%` modal prefixes follow the exact same body boundary rules as `#`.
 
 #### Delimiter Interaction Examples
 

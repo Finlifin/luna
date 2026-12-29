@@ -42,7 +42,7 @@ Handler capability wiring is delivered by [Trait Protocols and Elaboration](../t
 
 ### 2. Error Handlers (`expr! { ... }`)
 
-An error handler splits the body's error-qualified type into `Error(⟨e: P | ρ⟩, A)`, requiring **`Lacks(ρ, e)`**, where `P` is the payload of error label `e` and `ρ` is the remaining error row:
+An error handler splits the body's error modal type into `Error(⟨e: P | ρ⟩, A)`, requiring **`Lacks(ρ, e)`**, where `P` is the payload of error label `e` and `ρ` is the remaining error row:
 
 ```text
 success : A -> Error(σ, B)
@@ -266,7 +266,7 @@ Output: `total: 110`. The first request (`tag == 0`) is handled locally (`100`);
 
 ### DR-0018 Reachability Protection for Escaping Continuations on Stack Pools
 
-When a resumable handler executes on an explicit stack pool via `.use(pool)`, `StackPool.acquire_stack` returns `&self !StackPoolErr StackSlot`. Because the stack slot—and any continuation suspended on it—carries the `&pool` reachability qualifier, returning or storing that continuation beyond `pool`'s lexical lifetime is rejected statically at compile time, guaranteeing no dangling stack frame can ever be resumed.
+When a resumable handler executes on an explicit stack pool via `.use(pool)`, `StackPool.acquire_stack` returns `&self !StackPoolErr StackSlot`. Because the stack slot—and any continuation suspended on it—carries the `&pool` reachability modality, returning or storing that continuation beyond `pool`'s lexical lifetime is rejected statically at compile time, guaranteeing no dangling stack frame can ever be resumed.
 
 ### Explicit Error Forwarding Across Multi-Label Error Rows
 

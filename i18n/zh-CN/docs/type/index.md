@@ -36,10 +36,10 @@ refinement_type -> refines { expr } expr
 | `typealias_def` | `typealias ScreenPosition = Position;` | 透明类型别名，不引入新的名义身份；可选尖括号参数用于参数化别名 |
 | `newtype_def` | `newtype WorldPosition = Position;` | 独立名义包装类型，建立全新身份并保持底层类型的直接表示契约 |
 | `pointer_type` | `*Position`、`*u32` | 指向给定类型存储位置的运行时指针类型；指针本体大小固定与 `usize` 相同 |
-| `optional_type` | `?ScreenPosition`、`??u32` | 原生可选限定类型，表达单层存在与缺失（`null`），嵌套时严格保持层次 |
-| `error_type` | `![IoErr] usize`、`!IoErr usize` | 原生错误限定类型，在唯一标签错误行上记录可能的失败分支及成功载荷 |
-| `effect_type` | `#[read_number] u32`、`#ask<T> R` | 原生效应限定类型，在保留同标签层次的效应行上声明所需外部处理入口 |
-| `closure_type` | `%{offset: i32} fn(i32) -> i32` | 携带显式环境或环境参数 `%c` 的闭包类型，刻画捕获依赖与可调用性 |
+| `optional_type` | `?ScreenPosition`、`??u32` | 原生可选类型，独立于四类模态类型表达逐层存在与缺失（`null`），嵌套时严格保持层次 |
+| `error_type` | `![IoErr] usize`、`!IoErr usize` | 原生错误模态类型，在唯一标签错误行上记录可能的失败分支及成功载荷 |
+| `effect_type` | `#[read_number] u32`、`#ask<T> R` | 原生效应模态类型，在保留同标签层次的效应行上声明所需外部处理入口 |
+| `closure_type` | `%{offset: i32} fn(i32) -> i32` | 原生闭包模态类型，以显式环境或环境参数 `%c` 刻画捕获依赖与可调用性 |
 | `refinement_type` | `refines { Type.predicates.is_tuple(Itself) } Any` | 在主体类型描述上附加编译期精化谓词，约束受检类型或受检值满足指定性质 |
 
 需要注意的是，上述构造右侧均为普通 `expr` 位置，这是因为类型值在 Flurry 中属于一等编译期表达式。任何返回 `Type` 的合法编译期表达式都可以直接出现在这些位置，而无需引入一套独立于表达式之外的“类型级微型语言”。
@@ -64,8 +64,8 @@ refinement_type -> refines { expr } expr
 | 为什么有些调用会自动取址或转换？ | [接收者适配与隐式转换](receiver-adaptation.md) | 视角—解引用—实现精度三层次序、字段指针与 `Copy` 目标引导读取 |
 | 实现参数如何恢复，运行时依赖如何交付？ | [替换与运行时依赖交付](substitution-inference.md)、[Trait 总览](../traits/index.md) | 替换来源一致性、开放实现视角绑定与环境取得计划 |
 | 怎样定义数据？ | [struct](user-defined-types/structs.md)、[enum](user-defined-types/enums.md)、[union](user-defined-types/unions.md)、[newtype 与 alias](user-defined-types/newtype-and-typealias.md) | 名义记录、标签联合、无标签联合及表示透明/隔离包装 |
-| 缺失、失败与效应怎样进入类型？ | [optional](qualified-types/optional-type.md)、[error](qualified-types/error-type.md)、[effect](qualified-types/effect-type.md)、[两类行](rows.md)、[handler 类型契约](handlers.md) | 唯一标签错误行、分层作用域效应行与 deep handler 控制流 |
-| 值依赖运行时对象时怎样传递？ | [运行时依赖类型](runtime-dependent-type.md)、[闭包环境](qualified-types/closure-type.md) | `quote` 运行时依赖身份、本体与环境分离及跨边界环境交付 |
+| 缺失、失败与效应怎样进入类型？ | [optional](qualified-types/optional-type.md)、[错误模态类型](qualified-types/error-type.md)、[效应模态类型](qualified-types/effect-type.md)、[两类行](rows.md)、[handler 类型契约](handlers.md) | 唯一标签错误行、分层作用域效应行与 deep handler 控制流 |
+| 值依赖运行时对象时怎样传递？ | [运行时依赖类型](runtime-dependent-type.md)、[闭包模态类型](qualified-types/closure-type.md) | `quote` 运行时依赖身份、本体与环境分离及跨边界环境交付 |
 
 ### 四条贯穿全章的规则
 
@@ -170,7 +170,7 @@ fn bad_mix(g: GridCoord) {
 
 ### 串联示例：编译期计算类型、原生错误行与受检转换协同
 
-下面的短程序展示类型系统多条主线的协同：通过编译期类型函数决定字段类型，通过原生错误限定类型 `!DecodeErr` 表达失败边界，并通过 `where` 约束在定义端检查泛型操作，全程不引入 `Option` 或 `Result` 包装枚举：
+下面的短程序展示类型系统多条主线的协同：通过编译期类型函数决定字段类型，通过原生错误模态类型 `!DecodeErr` 表达失败边界，并通过 `where` 约束在定义端检查泛型操作，全程不引入 `Option` 或 `Result` 包装枚举：
 
 ~~~flurry
 enum DecodeErr {
