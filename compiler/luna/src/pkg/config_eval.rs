@@ -658,16 +658,126 @@ pub fn evaluate_project_config(
         }
     };
 
-    // Build member name -> manifest path map if inside an umbrella.
+    fn wildcard_match(pattern: &str, text: &str) -> bool {
+        let p: Vec<char> = pattern.chars().collect();
+        let t: Vec<char> = text.chars().collect();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let (mut star, mut match_ti) = (None, 0usize);
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star = Some(pi);
+                pi += 1;
+                match_ti = ti;
+            } else if let Some(s) = star {
+                pi = s + 1;
+                match_ti += 1;
+                ti = match_ti;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+
+    fn expand_umbrella_pattern(root_dir: &Path, pattern: &str) -> Vec<PathBuf> {
+        let cleaned = pattern.trim();
+        if cleaned.is_empty() {
+            return Vec::new();
+        }
+        if cleaned == "." {
+            return vec![root_dir.to_path_buf()];
+        }
+        let segments: Vec<&str> = cleaned
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        if segments.is_empty() {
+            return vec![root_dir.to_path_buf()];
+        }
+        let mut current = vec![root_dir.to_path_buf()];
+        for seg in segments {
+            let mut next = Vec::new();
+            if seg.contains('*') || seg.contains('?') {
+                for dir in &current {
+                    let Ok(entries) = fs::read_dir(dir) else {
+                        continue;
+                    };
+                    let mut children: Vec<(String, PathBuf)> = Vec::new();
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if !path.is_dir() {
+                            continue;
+                        }
+                        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                            continue;
+                        };
+                        if name == "target" || name == ".git" || name.starts_with('.') {
+                            continue;
+                        }
+                        if wildcard_match(seg, &name) {
+                            children.push((name, path));
+                        }
+                    }
+                    children.sort_by(|a, b| a.0.cmp(&b.0));
+                    next.extend(children.into_iter().map(|(_, p)| p));
+                }
+            } else {
+                for dir in &current {
+                    let candidate = normalize_lexical_path(&dir.join(seg));
+                    if candidate.is_dir() {
+                        next.push(candidate);
+                    }
+                }
+            }
+            current = next;
+        }
+        current
+    }
+
+    // Build member name -> manifest path map if inside an umbrella (expanding globs,
+    // respecting `exclude`, and honoring umbrella shared `dependencies`).
     let mut member_manifests: BTreeMap<String, PathBuf> = BTreeMap::new();
     if let Some(ref umb) = umbrella {
+        let mut excluded_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        for excl in &umb.exclude {
+            for dir in expand_umbrella_pattern(&umb.root_dir, excl) {
+                excluded_dirs.insert(canonical_or_absolute(&dir));
+            }
+        }
+        let mut seen_dirs: BTreeSet<PathBuf> = BTreeSet::new();
         for member in &umb.members {
-            let member_dir = normalize_lexical_path(&umb.root_dir.join(member));
-            let m_path = member_dir.join("package.fl");
-            if m_path.is_file() {
-                let m_cfg = evaluate_package_manifest(&m_path, options)?;
-                account_pkg(&m_cfg);
-                member_manifests.insert(m_cfg.name.clone(), canonical_or_absolute(&m_path));
+            for member_dir in expand_umbrella_pattern(&umb.root_dir, member) {
+                let canon_dir = canonical_or_absolute(&member_dir);
+                if excluded_dirs.contains(&canon_dir) || !seen_dirs.insert(canon_dir) {
+                    continue;
+                }
+                let m_path = member_dir.join("package.fl");
+                if m_path.is_file() {
+                    let m_cfg = evaluate_package_manifest(&m_path, options)?;
+                    account_pkg(&m_cfg);
+                    member_manifests.insert(m_cfg.name.clone(), canonical_or_absolute(&m_path));
+                }
+            }
+        }
+        for shared in &umb.dependencies {
+            if let ConfigSource::Path(rel) = &shared.source {
+                let dep_dir = normalize_lexical_path(&umb.root_dir.join(rel));
+                let m_path = dep_dir.join("package.fl");
+                if m_path.is_file() {
+                    let canon = canonical_or_absolute(&m_path);
+                    member_manifests
+                        .entry(shared.alias.clone())
+                        .or_insert_with(|| canon.clone());
+                    if let Some(ref pkg_name) = shared.package {
+                        member_manifests.entry(pkg_name.clone()).or_insert(canon);
+                    }
+                }
             }
         }
     }
@@ -806,6 +916,22 @@ pub fn evaluate_project_config(
                     );
                 }
                 ConfigSource::Member(member_name) => {
+                    if let Some(sysroot_name) = umbrella.and_then(|u| {
+                        u.dependencies.iter().find_map(|shared| {
+                            if shared.alias == *member_name
+                                || shared.package.as_deref() == Some(member_name.as_str())
+                            {
+                                if let ConfigSource::Sysroot(s) = &shared.source {
+                                    return Some(s.clone());
+                                }
+                            }
+                            None
+                        })
+                    }) {
+                        direct_edges
+                            .insert(dep.alias.clone(), ResolvedDepTarget::Sysroot(sysroot_name));
+                        continue;
+                    }
                     let Some(dep_manifest) = member_manifests.get(member_name) else {
                         let umb_hint = umbrella
                             .map(|u| format!(" in umbrella '{}'", u.manifest_path.display()))
