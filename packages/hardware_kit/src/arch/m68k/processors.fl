@@ -1,0 +1,45 @@
+-- LLVM 21.1.8 processor data. See LICENSE-LLVM and tools/processors.py.
+use model.processor.{LlvmProcessor, defaults}
+use std.prelude.*;
+
+pub fn lookup(name: str) -> ?LlvmProcessor {
+    name match {
+        "M68000" => defaults("M68k", "M68000", "GenericM68kModel", [1u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "M68010" => defaults("M68k", "M68010", "GenericM68kModel", [3u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "M68020" => defaults("M68k", "M68020", "GenericM68kModel", [7u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "M68030" => defaults("M68k", "M68030", "GenericM68kModel", [15u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "M68040" => defaults("M68k", "M68040", "GenericM68kModel", [223u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "M68060" => defaults("M68k", "M68060", "GenericM68kModel", [255u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "generic" => defaults("M68k", "generic", "GenericM68kModel", [1u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        _ => null,
+    }
+}
+
+pub fn flag(name: str) -> ?usize {
+    name match {
+        "isa-68000" => 0usize,
+        "isa-68010" => 1usize,
+        "isa-68020" => 2usize,
+        "isa-68030" => 3usize,
+        "isa-68040" => 4usize,
+        "isa-68060" => 5usize,
+        "isa-68881" => 6usize,
+        "isa-68882" => 7usize,
+        "reserve-a0" => 8usize,
+        "reserve-a1" => 9usize,
+        "reserve-a2" => 10usize,
+        "reserve-a3" => 11usize,
+        "reserve-a4" => 12usize,
+        "reserve-a5" => 13usize,
+        "reserve-a6" => 14usize,
+        "reserve-d0" => 15usize,
+        "reserve-d1" => 16usize,
+        "reserve-d2" => 17usize,
+        "reserve-d3" => 18usize,
+        "reserve-d4" => 19usize,
+        "reserve-d5" => 20usize,
+        "reserve-d6" => 21usize,
+        "reserve-d7" => 22usize,
+        _ => null,
+    }
+}

@@ -1,0 +1,411 @@
+-- LLVM 21.1.8 processor data. See LICENSE-LLVM and tools/processors.py.
+use model.processor.{LlvmProcessor, defaults}
+use std.prelude.*;
+
+pub fn lookup(name: str) -> ?LlvmProcessor {
+    name match {
+        "440" =>
+            defaults(
+                "PowerPC",
+                "440",
+                "PPC440Model",
+                [13893607049461235728u64, 40992u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "450" =>
+            defaults(
+                "PowerPC",
+                "450",
+                "PPC440Model",
+                [13893607049461235728u64, 40992u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "601" =>
+            defaults(
+                "PowerPC",
+                "601",
+                "G3ItinerariesModel",
+                [4616189618054758432u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "602" =>
+            defaults(
+                "PowerPC",
+                "602",
+                "G3ItinerariesModel",
+                [4616189618054758464u64, 8192u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "603" =>
+            defaults(
+                "PowerPC",
+                "603",
+                "G3ItinerariesModel",
+                [4670232813583204480u64, 8192u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "603e" =>
+            defaults(
+                "PowerPC",
+                "603e",
+                "G3ItinerariesModel",
+                [4670232813583204480u64, 8192u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "603ev" =>
+            defaults(
+                "PowerPC",
+                "603ev",
+                "G3ItinerariesModel",
+                [4670232813583204480u64, 8192u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "604" =>
+            defaults(
+                "PowerPC",
+                "604",
+                "G3ItinerariesModel",
+                [4670232813583204608u64, 8192u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "604e" =>
+            defaults(
+                "PowerPC",
+                "604e",
+                "G3ItinerariesModel",
+                [4670232813583204608u64, 8192u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "620" =>
+            defaults(
+                "PowerPC",
+                "620",
+                "G3ItinerariesModel",
+                [4670232813583204864u64, 8192u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "7400" =>
+            defaults(
+                "PowerPC",
+                "7400",
+                "G4ItinerariesModel",
+                [4670232951022161920u64, 8192u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "7450" =>
+            defaults(
+                "PowerPC",
+                "7450",
+                "G4PlusItinerariesModel",
+                [4670232951022161920u64, 8192u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "750" =>
+            defaults(
+                "PowerPC",
+                "750",
+                "G4ItinerariesModel",
+                [4670232813583205376u64, 8192u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "970" =>
+            defaults(
+                "PowerPC",
+                "970",
+                "G5Model",
+                [4814348139634886656u64, 274877919232u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "a2" =>
+            defaults(
+                "PowerPC",
+                "a2",
+                "PPCA2Model",
+                [14122732079087099904u64, 2542620651937u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "e500" =>
+            defaults(
+                "PowerPC",
+                "e500",
+                "PPCE500Model",
+                [13835060254305435648u64, 137438994464u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "e500mc" =>
+            defaults(
+                "PowerPC",
+                "e500mc",
+                "PPCE500mcModel",
+                [13839563853932822528u64, 274877915168u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "e5500" =>
+            defaults(
+                "PowerPC",
+                "e5500",
+                "PPCE5500Model",
+                [13839563854469726208u64, 274877919264u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "future" =>
+            defaults(
+                "PowerPC",
+                "future",
+                "NoSchedModel",
+                [15564208196045242370u64, 67439475718079u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "g3" =>
+            defaults(
+                "PowerPC",
+                "g3",
+                "G3ItinerariesModel",
+                [4670232813583205376u64, 8192u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "g4" =>
+            defaults(
+                "PowerPC",
+                "g4",
+                "G4ItinerariesModel",
+                [4670232951022161920u64, 8192u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "g4+" =>
+            defaults(
+                "PowerPC",
+                "g4+",
+                "G4PlusItinerariesModel",
+                [4670232951022161920u64, 8192u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "g5" =>
+            defaults(
+                "PowerPC",
+                "g5",
+                "G5Model",
+                [4814348139634886658u64, 274877919232u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "generic" =>
+            defaults(
+                "PowerPC",
+                "generic",
+                "G3ItinerariesModel",
+                [4611686018427387908u64, 8192u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "ppc" =>
+            defaults(
+                "PowerPC",
+                "ppc",
+                "G3ItinerariesModel",
+                [4611686018427387908u64, 8192u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "ppc32" =>
+            defaults(
+                "PowerPC",
+                "ppc32",
+                "G3ItinerariesModel",
+                [4611686018427387908u64, 8192u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "ppc64" =>
+            defaults(
+                "PowerPC",
+                "ppc64",
+                "G5Model",
+                [4814348139634884616u64, 274877919232u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "ppc64le" =>
+            defaults(
+                "PowerPC",
+                "ppc64le",
+                "P8Model",
+                [17581820639625347074u64, 61936667341219u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "pwr10" =>
+            defaults(
+                "PowerPC",
+                "pwr10",
+                "P10Model",
+                [15564208195642589186u64, 67439475718063u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "pwr11" =>
+            defaults(
+                "PowerPC",
+                "pwr11",
+                "P10Model",
+                [15564208195776806914u64, 67439475718063u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "pwr3" =>
+            defaults(
+                "PowerPC",
+                "pwr3",
+                "G5Model",
+                [4670232951559159808u64, 274877911040u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "pwr4" =>
+            defaults(
+                "PowerPC",
+                "pwr4",
+                "G5Model",
+                [4814348139635146752u64, 274877919232u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "pwr5" =>
+            defaults(
+                "PowerPC",
+                "pwr5",
+                "G5Model",
+                [4895412932928077826u64, 274877919232u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "pwr5x" =>
+            defaults(
+                "PowerPC",
+                "pwr5x",
+                "G5Model",
+                [4897664732742287362u64, 274877919232u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "pwr6" =>
+            defaults(
+                "PowerPC",
+                "pwr6",
+                "G5Model",
+                [4898232080743268354u64, 343597396224u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "pwr6x" =>
+            defaults(
+                "PowerPC",
+                "pwr6x",
+                "G5Model",
+                [4898232080742219778u64, 343597396224u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "pwr7" =>
+            defaults(
+                "PowerPC",
+                "pwr7",
+                "P7Model",
+                [4899640005388926978u64, 61916265329057u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "pwr8" =>
+            defaults(
+                "PowerPC",
+                "pwr8",
+                "P8Model",
+                [17581820639625347074u64, 61936667341219u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "pwr9" =>
+            defaults(
+                "PowerPC",
+                "pwr9",
+                "P9Model",
+                [16428899031972839426u64, 132305817317799u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        _ => null,
+    }
+}
+
+pub fn flag(name: str) -> ?usize {
+    name match {
+        "64bit" => 29usize,
+        "64bitregs" => 30usize,
+        "aix" => 0usize,
+        "aix-shared-lib-tls-model-opt" => 33usize,
+        "aix-small-local-dynamic-tls" => 31usize,
+        "aix-small-local-exec-tls" => 32usize,
+        "allow-unaligned-fp-access" => 108usize,
+        "altivec" => 37usize,
+        "booke" => 41usize,
+        "bpermd" => 39usize,
+        "cmpb" => 42usize,
+        "crbits" => 43usize,
+        "crypto" => 82usize,
+        "direct-move" => 45usize,
+        "e500" => 46usize,
+        "efpu2" => 47usize,
+        "extdiv" => 48usize,
+        "fast-MFLR" => 58usize,
+        "fcpsgn" => 49usize,
+        "float128" => 59usize,
+        "fpcvt" => 50usize,
+        "fprnd" => 51usize,
+        "fpu" => 52usize,
+        "fre" => 53usize,
+        "fres" => 54usize,
+        "frsqrte" => 55usize,
+        "frsqrtes" => 56usize,
+        "fsqrt" => 57usize,
+        "fuse-add-logical" => 34usize,
+        "fuse-addi-load" => 35usize,
+        "fuse-addis-load" => 36usize,
+        "fuse-arith-add" => 38usize,
+        "fuse-back2back" => 40usize,
+        "fuse-cmp" => 44usize,
+        "fuse-logical" => 74usize,
+        "fuse-logical-add" => 73usize,
+        "fuse-sha3" => 104usize,
+        "fuse-store" => 106usize,
+        "fuse-wideimm" => 111usize,
+        "fuse-zeromove" => 112usize,
+        "fusion" => 60usize,
+        "hard-float" => 62usize,
+        "htm" => 61usize,
+        "icbt" => 63usize,
+        "invariant-function-descriptors" => 70usize,
+        "isa-future-instructions" => 68usize,
+        "isa-v206-instructions" => 64usize,
+        "isa-v207-instructions" => 65usize,
+        "isa-v30-instructions" => 66usize,
+        "isa-v31-instructions" => 67usize,
+        "isel" => 69usize,
+        "ldbrx" => 71usize,
+        "lfiwax" => 72usize,
+        "longcall" => 75usize,
+        "mfocrf" => 76usize,
+        "mma" => 78usize,
+        "modern-aix-as" => 80usize,
+        "msync" => 79usize,
+        "paired-vector-memops" => 93usize,
+        "partword-atomics" => 94usize,
+        "pcrelative-memops" => 87usize,
+        "popcntd" => 88usize,
+        "power10-vector" => 86usize,
+        "power8-altivec" => 81usize,
+        "power8-vector" => 83usize,
+        "power9-altivec" => 84usize,
+        "power9-vector" => 85usize,
+        "ppc-postra-sched" => 91usize,
+        "ppc-prera-sched" => 92usize,
+        "ppc4xx" => 89usize,
+        "ppc6xx" => 90usize,
+        "predictable-select-expensive" => 95usize,
+        "prefix-instrs" => 96usize,
+        "privileged" => 97usize,
+        "quadword-atomics" => 98usize,
+        "recipprec" => 100usize,
+        "rop-protect" => 99usize,
+        "secure-plt" => 103usize,
+        "slow-popcntd" => 105usize,
+        "spe" => 101usize,
+        "stfiwx" => 102usize,
+        "two-const-nr" => 107usize,
+        "vectors-use-two-units" => 110usize,
+        "vsx" => 109usize,
+        _ => null,
+    }
+}

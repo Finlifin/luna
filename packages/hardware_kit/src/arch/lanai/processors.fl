@@ -1,0 +1,17 @@
+-- LLVM 21.1.8 processor data. See LICENSE-LLVM and tools/processors.py.
+use model.processor.{LlvmProcessor, defaults}
+use std.prelude.*;
+
+pub fn lookup(name: str) -> ?LlvmProcessor {
+    name match {
+        "generic" => defaults("Lanai", "generic", "LanaiSchedModel", [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "v11" => defaults("Lanai", "v11", "LanaiSchedModel", [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        _ => null,
+    }
+}
+
+pub fn flag(name: str) -> ?usize {
+    name match {
+        _ => null,
+    }
+}

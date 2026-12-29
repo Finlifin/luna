@@ -1,11 +1,18 @@
 use hardware_kit.{Catalog, CatalogErr, Family}
 use instructions.verify;
+use processors.compare_cpus;
 use std.prelude.*;
 
 fn inspect(db: Catalog, family: Family, target: str, bytes: usize) -> !CatalogErr void {
     let shard? = family.find(target) else { return error CatalogErr.Header; }
     return error CatalogErr.Header while db.revision()! != family.revision() or db.target()! != target or db.family()! != family.name();
     return error CatalogErr.Header while db.len() != shard.records or bytes != shard.bytes;
+    if family == Family.schedule {
+        compare_cpus(db, target, "mc.cpu", "mc.flag")!;
+        if target == "AMDGPU" {
+            compare_cpus(db, "R600", "R600.mc.cpu", "R600.mc.flag")!;
+        }
+    }
     if family == Family.schedule and target == "X86" {
         for opcode in ["VADDPSZrr", "IMUL64rr"] {
             let row? = db.schedule_class("znver4", opcode)! else { return error CatalogErr.MissingField; }

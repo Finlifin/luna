@@ -1,0 +1,93 @@
+-- LLVM 21.1.8 processor data. See LICENSE-LLVM and tools/processors.py.
+use arch.aarch64.processors as aarch64;
+use arch.amdgpu.processors as amdgpu;
+use arch.arc.processors as arc;
+use arch.arm.processors as arm;
+use arch.avr.processors as avr;
+use arch.bpf.processors as bpf;
+use arch.csky.processors as csky;
+use arch.directx.processors as directx;
+use arch.hexagon.processors as hexagon;
+use arch.lanai.processors as lanai;
+use arch.loongarch.processors as loongarch;
+use arch.m68k.processors as m68k;
+use arch.mips.processors as mips;
+use arch.msp430.processors as msp430;
+use arch.nvptx.processors as nvptx;
+use arch.powerpc.processors as powerpc;
+use arch.r600.processors as r600;
+use arch.riscv.processors as riscv;
+use arch.sparc.processors as sparc;
+use arch.spirv.processors as spirv;
+use arch.systemz.processors as systemz;
+use arch.ve.processors as ve;
+use arch.webassembly.processors as webassembly;
+use arch.x86.processors as x86;
+use arch.xcore.processors as xcore;
+use arch.xtensa.processors as xtensa;
+use model.processor.LlvmProcessor;
+use std.prelude.*;
+
+pub fn lookup(backend: str, name: str) -> ?LlvmProcessor {
+    backend match {
+        "AArch64" => aarch64.lookup(name),
+        "AMDGPU" => amdgpu.lookup(name),
+        "ARC" => arc.lookup(name),
+        "ARM" => arm.lookup(name),
+        "AVR" => avr.lookup(name),
+        "BPF" => bpf.lookup(name),
+        "CSKY" => csky.lookup(name),
+        "DirectX" => directx.lookup(name),
+        "Hexagon" => hexagon.lookup(name),
+        "Lanai" => lanai.lookup(name),
+        "LoongArch" => loongarch.lookup(name),
+        "M68k" => m68k.lookup(name),
+        "MSP430" => msp430.lookup(name),
+        "Mips" => mips.lookup(name),
+        "NVPTX" => nvptx.lookup(name),
+        "PowerPC" => powerpc.lookup(name),
+        "R600" => r600.lookup(name),
+        "RISCV" => riscv.lookup(name),
+        "SPIRV" => spirv.lookup(name),
+        "Sparc" => sparc.lookup(name),
+        "SystemZ" => systemz.lookup(name),
+        "VE" => ve.lookup(name),
+        "WebAssembly" => webassembly.lookup(name),
+        "X86" => x86.lookup(name),
+        "XCore" => xcore.lookup(name),
+        "Xtensa" => xtensa.lookup(name),
+        _ => null,
+    }
+}
+
+pub fn flag(backend: str, name: str) -> ?usize {
+    backend match {
+        "AArch64" => aarch64.flag(name),
+        "AMDGPU" => amdgpu.flag(name),
+        "ARC" => arc.flag(name),
+        "ARM" => arm.flag(name),
+        "AVR" => avr.flag(name),
+        "BPF" => bpf.flag(name),
+        "CSKY" => csky.flag(name),
+        "DirectX" => directx.flag(name),
+        "Hexagon" => hexagon.flag(name),
+        "Lanai" => lanai.flag(name),
+        "LoongArch" => loongarch.flag(name),
+        "M68k" => m68k.flag(name),
+        "MSP430" => msp430.flag(name),
+        "Mips" => mips.flag(name),
+        "NVPTX" => nvptx.flag(name),
+        "PowerPC" => powerpc.flag(name),
+        "R600" => r600.flag(name),
+        "RISCV" => riscv.flag(name),
+        "SPIRV" => spirv.flag(name),
+        "Sparc" => sparc.flag(name),
+        "SystemZ" => systemz.flag(name),
+        "VE" => ve.flag(name),
+        "WebAssembly" => webassembly.flag(name),
+        "X86" => x86.flag(name),
+        "XCore" => xcore.flag(name),
+        "Xtensa" => xtensa.flag(name),
+        _ => null,
+    }
+}

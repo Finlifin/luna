@@ -1,0 +1,195 @@
+-- LLVM 21.1.8 processor data. See LICENSE-LLVM and tools/processors.py.
+use model.processor.{LlvmProcessor, defaults}
+use std.prelude.*;
+
+pub fn lookup(name: str) -> ?LlvmProcessor {
+    name match {
+        "at697e" =>
+            defaults(
+                "Sparc",
+                "at697e",
+                "LEON2ItinerariesModel",
+                [2251799813685256u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "at697f" =>
+            defaults(
+                "Sparc",
+                "at697f",
+                "LEON2ItinerariesModel",
+                [2251799813685256u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "f934" => defaults("Sparc", "f934", "NoSchedModel", [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "generic" => defaults("Sparc", "generic", "NoSchedModel", [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "gr712rc" =>
+            defaults(
+                "Sparc",
+                "gr712rc",
+                "LEON3ItinerariesModel",
+                [4503599627370504u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "gr740" =>
+            defaults(
+                "Sparc",
+                "gr740",
+                "LEON4ItinerariesModel",
+                [49539595901075592u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "hypersparc" => defaults("Sparc", "hypersparc", "NoSchedModel", [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "leon2" => defaults("Sparc", "leon2", "LEON2ItinerariesModel", [8u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "leon3" =>
+            defaults(
+                "Sparc",
+                "leon3",
+                "LEON3ItinerariesModel",
+                [36028797018963976u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "leon4" =>
+            defaults(
+                "Sparc",
+                "leon4",
+                "LEON4ItinerariesModel",
+                [40532396646334472u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "ma2080" =>
+            defaults("Sparc", "ma2080", "NoSchedModel", [4503599627370504u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "ma2085" =>
+            defaults("Sparc", "ma2085", "NoSchedModel", [4503599627370504u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "ma2100" =>
+            defaults("Sparc", "ma2100", "NoSchedModel", [4503599627370504u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "ma2150" =>
+            defaults("Sparc", "ma2150", "NoSchedModel", [4503599627370504u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "ma2155" =>
+            defaults("Sparc", "ma2155", "NoSchedModel", [4503599627370504u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "ma2450" =>
+            defaults("Sparc", "ma2450", "NoSchedModel", [4503599627370504u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "ma2455" =>
+            defaults("Sparc", "ma2455", "NoSchedModel", [4503599627370504u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "ma2480" =>
+            defaults("Sparc", "ma2480", "NoSchedModel", [4503599627370504u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "ma2485" =>
+            defaults("Sparc", "ma2485", "NoSchedModel", [4503599627370504u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "ma2x5x" =>
+            defaults("Sparc", "ma2x5x", "NoSchedModel", [4503599627370504u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "ma2x8x" =>
+            defaults("Sparc", "ma2x8x", "NoSchedModel", [4503599627370504u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "myriad2" =>
+            defaults("Sparc", "myriad2", "NoSchedModel", [4503599627370504u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "myriad2.1" =>
+            defaults("Sparc", "myriad2.1", "NoSchedModel", [4503599627370504u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "myriad2.2" =>
+            defaults("Sparc", "myriad2.2", "NoSchedModel", [4503599627370504u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "myriad2.3" =>
+            defaults("Sparc", "myriad2.3", "NoSchedModel", [4503599627370504u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "niagara" =>
+            defaults("Sparc", "niagara", "NoSchedModel", [16080357556224u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "niagara2" =>
+            defaults("Sparc", "niagara2", "NoSchedModel", [72073674395484160u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "niagara3" =>
+            defaults("Sparc", "niagara3", "NoSchedModel", [72091541459435520u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "niagara4" =>
+            defaults("Sparc", "niagara4", "NoSchedModel", [72091541459435586u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sparclet" => defaults("Sparc", "sparclet", "NoSchedModel", [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sparclite" => defaults("Sparc", "sparclite", "NoSchedModel", [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sparclite86x" =>
+            defaults("Sparc", "sparclite86x", "NoSchedModel", [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "supersparc" => defaults("Sparc", "supersparc", "NoSchedModel", [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "tsc701" => defaults("Sparc", "tsc701", "NoSchedModel", [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "ultrasparc" =>
+            defaults(
+                "Sparc",
+                "ultrasparc",
+                "NoSchedModel",
+                [7146825580544u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+                [18016597532737536u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "ultrasparc3" =>
+            defaults(
+                "Sparc",
+                "ultrasparc3",
+                "NoSchedModel",
+                [15942918602752u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+                [18016597532737536u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "ut699" =>
+            defaults(
+                "Sparc",
+                "ut699",
+                "LEON3ItinerariesModel",
+                [2286984185774136u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "v7" => defaults("Sparc", "v7", "NoSchedModel", [68719476768u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "v8" => defaults("Sparc", "v8", "NoSchedModel", [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "v9" => defaults("Sparc", "v9", "NoSchedModel", [2199023255552u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        _ => null,
+    }
+}
+
+pub fn flag(name: str) -> ?usize {
+    name match {
+        "crypto" => 1usize,
+        "deprecated-v8" => 39usize,
+        "detectroundchange" => 0usize,
+        "fix-tn0009" => 46usize,
+        "fix-tn0010" => 47usize,
+        "fix-tn0011" => 48usize,
+        "fix-tn0012" => 49usize,
+        "fix-tn0013" => 50usize,
+        "fixallfdivsqrt" => 45usize,
+        "hard-quad-float" => 2usize,
+        "hasleoncasa" => 52usize,
+        "hasumacsmac" => 55usize,
+        "insertnopload" => 51usize,
+        "leon" => 3usize,
+        "leoncyclecounter" => 53usize,
+        "leonpwrpsr" => 7usize,
+        "no-fmuls" => 4usize,
+        "no-fsmuld" => 5usize,
+        "osa2011" => 6usize,
+        "popc" => 56usize,
+        "reserve-g1" => 8usize,
+        "reserve-g2" => 9usize,
+        "reserve-g3" => 10usize,
+        "reserve-g4" => 11usize,
+        "reserve-g5" => 12usize,
+        "reserve-g6" => 13usize,
+        "reserve-g7" => 14usize,
+        "reserve-i0" => 15usize,
+        "reserve-i1" => 16usize,
+        "reserve-i2" => 17usize,
+        "reserve-i3" => 18usize,
+        "reserve-i4" => 19usize,
+        "reserve-i5" => 20usize,
+        "reserve-l0" => 21usize,
+        "reserve-l1" => 22usize,
+        "reserve-l2" => 23usize,
+        "reserve-l3" => 24usize,
+        "reserve-l4" => 25usize,
+        "reserve-l5" => 26usize,
+        "reserve-l6" => 27usize,
+        "reserve-l7" => 28usize,
+        "reserve-o0" => 29usize,
+        "reserve-o1" => 30usize,
+        "reserve-o2" => 31usize,
+        "reserve-o3" => 32usize,
+        "reserve-o4" => 33usize,
+        "reserve-o5" => 34usize,
+        "slow-rdpc" => 54usize,
+        "soft-float" => 35usize,
+        "soft-mul-div" => 36usize,
+        "ua2005" => 37usize,
+        "ua2007" => 38usize,
+        "v8plus" => 40usize,
+        "v9" => 41usize,
+        "vis" => 42usize,
+        "vis2" => 43usize,
+        "vis3" => 44usize,
+        _ => null,
+    }
+}

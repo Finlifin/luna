@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 from struct import iter_unpack
 
+import processors
 from import_all import PACKAGE, SOURCES
 from snapshot import ENTRY, HEADER, MAGIC, PREFIX, publish
 
@@ -114,6 +115,8 @@ def main():
     p.add_argument("--write", action="store_true", help="replace Flurry inventory after verification")
     args = p.parse_args()
     outputs = {}
+    aliases = {}
+    machines = {}
     for family, (checkout, rev, adapter) in SOURCES.items():
         targets = sorted(adapter.targets(args.sources / checkout))
         folder = args.out / family
@@ -124,10 +127,15 @@ def main():
         for target in targets:
             data = (folder / (target + ".fhdb")).read_bytes()
             stats = verify(data, family, target, rev)
+            if family == "llvm":
+                aliases[target] = processors.aliases(data)
+            if family == "schedule":
+                machines.update(processors.project(data, target, aliases[target]))
             rows.append((target, sum(stats.values()), len(data), sha256(data).hexdigest()))
             kinds.update(stats)
         print(family, len(rows), sum(kinds.values()), sum(r[2] for r in rows), dict(kinds), flush=True)
         outputs[PACKAGE / "src/catalog/inventory" / (family + ".fl")] = render(rows, rev)
+    outputs.update(processors.modules(machines))
     for path, data in outputs.items():
         if args.write:
             publish(path, data)

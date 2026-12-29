@@ -472,7 +472,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "hardware_kit"
 entry = "src/lib.fl"
-checksum = "sha256:e7657285ff8faaf2cf4f722fd0d4135b7659e4bfe2a4d6ad634ba18503d6a713"
+checksum = "sha256:c1d35867d84b20f6230ec08a0ce9b30c446d338f91d1379656d2d2c37bdcefa4"
 dependencies = [
   "std = std (sysroot)",
 ]

@@ -1,4 +1,4 @@
-use arch.x86_64.forms.X86Form;
+use arch.x86.forms.X86Form;
 use model.cpu.Cpu;
 use std.prelude.*;
 

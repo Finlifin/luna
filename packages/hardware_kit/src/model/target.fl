@@ -1,5 +1,5 @@
 use arch.aarch64.forms.ArmForm;
-use arch.x86_64.forms.X86Form;
+use arch.x86.forms.X86Form;
 use model.cpu.Cpu;
 use model.isa.{Architecture, Feature, Isa}
 use providers.llvm.schedule.Cost;

@@ -7,6 +7,32 @@ x86-64 and 28 AArch64 forms, eight tuning identities and seven schedules.
 The package depends only on `std`. Normal builds, the directory and the
 typed model require no external files, host probing or generators.
 
+## Processor defaults without a snapshot
+
+[Per-backend modules](src/arch) hold the 1,175 LLVM processor entries,
+16 aliases and 1,875 named switches as ordinary Flurry data. The public
+[processor type](src/model/processor.fl) keeps the canonical CPU name,
+schedule identity and independent feature and tuning masks. It uses the
+exact upstream target spelling, including `X86`, `AArch64`, `AMDGPU`
+and the separate `R600` entry.
+
+```flurry
+use hardware_kit.LlvmProcessor;
+use std.prelude.*;
+
+pub fn default_avx512f(cpu: str) -> ?bool {
+    let entry? = LlvmProcessor.lookup("X86", cpu) else { return null; }
+    entry.has_feature("avx512f")
+}
+```
+
+For example, `znver4` returns true, `skylake` returns false, and an
+unknown processor or flag returns null. `has_tuning("branchfusion")`
+queries the separate tune closure. Use `name()` for the canonical key
+when calling `Catalog.schedule_class`. These are LLVM MC defaults before
+triple-specific processing and user overrides. They cannot establish
+host capabilities, OS state or legality of a particular encoding.
+
 ## Full catalogs
 
 The [inventory](src/catalog/inventory) pins 130 local shards with their
@@ -34,7 +60,7 @@ Run from the repository root with Python 3.10+, Git and `llvm-tblgen-21`
 21.1.8. Use clean [LLVM](https://github.com/llvm/llvm-project/tree/2078da43e25a4623cab2d0d60decddf709aaea28)
 and [GCC](https://github.com/gcc-mirror/gcc/tree/5b20e84da8481892231706e9a002f3a1fd06e9d4)
 checkouts under `~/gitsrc/llvm-project` and `~/gitsrc/gcc`, or pass their
-parent with `--sources`. The adapters perform no downloads. Allow several
+parent with `--sources`. The adapters perform no downloads. The processor projection uses the repository luna formatter. Allow several
 GiB of temporary disk and at least 20 GiB of available memory for AMDGPU.
 
 ```sh
@@ -53,7 +79,7 @@ A fresh checkout needs the import step to query the full catalogs.
 When updating pins, regenerate all shards and review the changes from
 `inventory.py --write`. Without that option it verifies the full value
 graph, index ordering, source identity and digests against the checked-in
-Flurry directory. `Catalog.parse` checks the header and bounds on access.
+Flurry directory, then reproduces and compares the processor modules. `Catalog.parse` checks the header and bounds on access.
 It assumes immutable, previously verified input for ordering and identity.
 
 ### Finding entries
@@ -145,7 +171,7 @@ silently substitutes one for a missing value.
 
 ## Maintaining the tables
 
-The [x86](src/arch/x86_64/forms.fl) and [AArch64](src/arch/aarch64/forms.fl) modules own their typed
+The [x86](src/arch/x86/forms.fl) and [AArch64](src/arch/aarch64/forms.fl) modules own their typed
 form enums and rows. Each row records the probe in an adjacent comment.
 Keep register and memory operands, widths, immediate classes and addressing
 modes separate. Extend the enum and add the matching row in the same

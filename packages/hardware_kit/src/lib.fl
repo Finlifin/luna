@@ -1,5 +1,5 @@
 pub use arch.aarch64.forms.ArmForm;
-pub use arch.x86_64.forms.X86Form;
+pub use arch.x86.forms.X86Form;
 pub use catalog.directory.Family;
 pub use catalog.index.Catalog;
 pub use catalog.shard.Shard;
@@ -7,6 +7,7 @@ pub use catalog.value.{Value, ValueKind}
 pub use catalog.wire.CatalogErr;
 pub use model.cpu.Cpu;
 pub use model.isa.{Architecture, Feature, Isa}
+pub use model.processor.LlvmProcessor;
 pub use model.target.{Evidence, Form, HardwareErr, Target}
 pub use providers.gcc.tuning.{GCC_VERSION, GccCacheParams}
 pub use providers.llvm.machine.{MachineTable, ScheduleSpan}
@@ -14,5 +15,6 @@ pub use providers.llvm.schedule.{Cost, LLVM_VERSION, Schedule}
 
 use tests.gcc as gcc_tests;
 use tests.isa as isa_tests;
+use tests.processors as processor_tests;
 use tests.reader as reader_tests;
 use tests.target_queries as model_tests;
