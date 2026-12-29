@@ -1569,6 +1569,10 @@ impl ComptimeHost for UnitComptimeHost<'_, '_, '_, '_> {
         self.inner.ensure_decl_sig(decl)
     }
 
+    fn normalize_projection(&mut self, term: TermId) -> VmResult<TermId> {
+        self.inner.normalize_projection(term)
+    }
+
     fn form_nominal_type(
         &mut self,
         decl: DeclId,
