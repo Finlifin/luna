@@ -19741,7 +19741,9 @@ fn finish_decl_call_with_carried_env(
         if let Ok(cv) = elab.pt.ensure_const_val(decl, exec) {
             if let TermData::ValFunction { args: fn_args, .. } = elab.pool().view(cv.val) {
                 if let Some(&arg0) = fn_args.first() {
-                    if let TermData::ValSymbol(bsym) = elab.pool().view(arg0) {
+                    if let TermData::ValSymbol(bsym) = elab.pool().view(arg0)
+                        && elab.pool().sym_str(bsym) != "build_package_metadata"
+                    {
                         let simple_args: SmallVec<[ExprId; 8]> =
                             pre_args.iter().map(|&(e, _)| e).collect();
                         let eff_ret = if final_ret.core == TermId::ANY_TYPE {
@@ -23538,9 +23540,56 @@ fn elaborate_decl_ref_with_subject(
                     }
                 }
             }
+            let mut emitted_val = cv.val;
+            if let TermData::ValFunction {
+                decl: fn_decl,
+                args: fn_args,
+            } = elab.pool().view(cv.val)
+                && let Some(&first_arg) = fn_args.first()
+                && let TermData::ValSymbol(bsym) = elab.pool().view(first_arg)
+            {
+                let bname = elab.pool().sym_str(bsym).to_string();
+                if bname == "build_mode" && !elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
+                    let inst = elab.pt.fcu.build_instances.get(elab.pkg);
+                    elab.pt.fcu.build_observations.record(
+                        elab.pkg,
+                        Some(elab.unit),
+                        fcu::BuildObservation {
+                            owner_pkg_semantic_id: inst.pkg_semantic_id,
+                            kind: fcu::BuildObservationKind::Mode {
+                                observed_mode: inst.mode.clone(),
+                            },
+                        },
+                    );
+                    let msym = elab.pool().intern_sym(elab.tid(), &inst.mode);
+                    emitted_val = elab
+                        .pool()
+                        .intern_term(elab.tid(), &TermKey::ValSymbol(msym));
+                } else if bname == "build_package_metadata" && fn_args.len() == 1 {
+                    let inst = elab.pt.fcu.build_instances.get(elab.pkg);
+                    let sem_limbs = [
+                        (inst.pkg_semantic_id & 0xFFFF_FFFF) as u32,
+                        (inst.pkg_semantic_id >> 32) as u32,
+                    ];
+                    let sem_term = elab.pool().intern_term(
+                        elab.tid(),
+                        &TermKey::ValIntBig {
+                            negative: false,
+                            limbs: &sem_limbs,
+                        },
+                    );
+                    emitted_val = elab.pool().intern_term(
+                        elab.tid(),
+                        &TermKey::ValFunction {
+                            decl: fn_decl,
+                            args: &[first_arg, sem_term],
+                        },
+                    );
+                }
+            }
             let e = elab
                 .body
-                .emit_comptime_value(TypeRef::from_closed(cv.val), ty, range);
+                .emit_comptime_value(TypeRef::from_closed(emitted_val), ty, range);
             if let Some(exp) = expected {
                 unify_expected(elab, ty, exp, span)?;
             }

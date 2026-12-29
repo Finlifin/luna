@@ -1368,11 +1368,12 @@ impl<'a> BcCompiler<'a> {
                 let items: Vec<_> = entries.iter().collect();
                 let (base, len) =
                     self.compile_exprs_to_slots(items.iter().map(|e| e.value), dst, expr)?;
-                let mut desc = Vec::with_capacity(2 + items.len());
+                let mut desc = Vec::with_capacity(2 + items.len() * 2);
                 desc.push(u32::from(base));
                 desc.push(u32::from(len));
                 for e in &items {
                     desc.push(e.name.0);
+                    desc.push(self.body.ty(e.value).core.0);
                 }
                 let (mode, imm) = self.push_desc(&desc)?;
                 self.emit_a(bc_op::NEW_OBJECT, mode, dst, 0, imm, expr);

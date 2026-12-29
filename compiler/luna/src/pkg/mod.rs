@@ -10,6 +10,7 @@
 //! - [`ops`]: First-class package commands (`init`, `new`, `add`, `tree`,
 //!   `lock`, `metadata`, `run`) and workspace-aware compilation orchestration.
 
+pub mod config_eval;
 pub mod lockfile;
 pub use pkg_manifest::manifest;
 pub mod ops;

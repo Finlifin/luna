@@ -27,19 +27,23 @@ use crate::hash::{
     flimg_chunk_checksum, flimg_header_checksum, hash_export_key, hash_impl_key, sha256_bytes,
 };
 use crate::summary::FnVerificationSummary;
-use crate::tables::{SWISS_GROUP_WIDTH, build_static_swiss_table, probe_swiss_ctrl};
+use crate::tables::{
+    BuildObservation, SWISS_GROUP_WIDTH, build_static_swiss_table, decode_build_observations,
+    encode_build_observations, probe_swiss_ctrl,
+};
 
 pub const FLIMG_MAGIC: [u8; 4] = *b"FLIM";
 
 // v3 fixes static SwissTable triangular probing and stores package-relative DefId offsets.
 // v4 adds trait-relative view access guarantees to declaration signatures.
-pub const FLIMG_FORMAT_VERSION: u32 = 4;
+// v5 adds Section 12 (`BuildObservationsSection`) for fine-grained Proposal 0019 revalidation.
+pub const FLIMG_FORMAT_VERSION: u32 = 5;
 
 pub const FLIMG_PAGE_SIZE: usize = 4096;
 
 pub const FLIMG_CHUNK_SIZE: usize = 65536; // 64 KiB demand-verified blocks
 
-pub const FLIMG_SECTION_COUNT: usize = 12;
+pub const FLIMG_SECTION_COUNT: usize = 13;
 
 /// High-bit flag on `1+31` position-independent disk handles (`01` §2.4 & `04` §4.1).
 pub const DISK_IMPORT_BIT: u32 = 0x8000_0000;
@@ -67,6 +71,7 @@ pub enum SectionId {
     DepGraphCsrSection = 9,
     BodyIndexAndIr = 10,
     ColdMetaSection = 11,
+    BuildObservationsSection = 12,
 }
 
 #[derive(Debug)]
@@ -194,7 +199,7 @@ pub struct FlimgHeader {
     /// Integrity checksum over Section 1 (`ChunkChecksumTable`), covered by `header_checksum`.
     pub chunk_table_checksum: [u8; 16],
     /// Reserved zeroed bytes padding `FlimgHeader` to an exact 4096-byte page.
-    pub _reserved: [u8; 4096 - 400],
+    pub _reserved: [u8; 4096 - 424],
 }
 
 impl FlimgHeader {
@@ -213,7 +218,7 @@ impl FlimgHeader {
             _pad: 0,
             sections: [SectionEntry::default(); FLIMG_SECTION_COUNT],
             chunk_table_checksum: [0u8; 16],
-            _reserved: [0u8; 4096 - 400],
+            _reserved: [0u8; 4096 - 424],
         }
     }
 
@@ -403,6 +408,8 @@ pub struct FlimgBuilder {
     /// Cold canonical paths indexed by `local_decl`.
     pub cold_decl_paths: Vec<Option<String>>,
     pub cold_reflection_spans: Vec<ReflectionSpanPod>,
+    /// Versioned Proposal 0019 fine-grained `build.*` observations recorded while compiling this package.
+    pub build_observations: Vec<BuildObservation>,
 }
 
 impl FlimgBuilder {
@@ -434,6 +441,7 @@ impl FlimgBuilder {
             body_blobs: Vec::new(),
             cold_decl_paths: Vec::new(),
             cold_reflection_spans: Vec::new(),
+            build_observations: Vec::new(),
         }
     }
 
@@ -495,7 +503,7 @@ impl FlimgBuilder {
             }
         }
 
-        // Build payload bytes for sections 2..=11.
+        // Build payload bytes for sections 2..=12.
         let sec2 = self.encode_import_table();
         let sec3 = self.encode_string_pool();
         let sec4 = self.encode_term_section();
@@ -506,8 +514,9 @@ impl FlimgBuilder {
         let sec9 = self.encode_dep_graph_section();
         let sec10 = self.encode_body_section();
         let sec11 = self.encode_cold_meta_section(&cold_path_indices);
+        let sec12 = encode_build_observations(&self.build_observations);
 
-        let payload_sections: [(SectionId, Vec<u8>, u32); 10] = [
+        let payload_sections: [(SectionId, Vec<u8>, u32); 11] = [
             (
                 SectionId::ImportTable,
                 sec2,
@@ -544,6 +553,11 @@ impl FlimgBuilder {
                 SectionId::ColdMetaSection,
                 sec11,
                 cold_path_indices.len() as u32,
+            ),
+            (
+                SectionId::BuildObservationsSection,
+                sec12,
+                self.build_observations.len() as u32,
             ),
         ];
 
@@ -1522,6 +1536,14 @@ impl MappedFlimg {
         BodyIrRef::from_bytes(bytes)
             .map(Some)
             .map_err(|e| FlimgError::BodyDecodeError(format!("{e:?}")))
+    }
+
+    /// Demand-paged read of Section 12 (`BuildObservationsSection`) for incremental revalidation.
+    pub fn build_observations(&self) -> Result<Vec<BuildObservation>, FlimgError> {
+        let sec = self.verified_section(SectionId::BuildObservationsSection)?;
+        decode_build_observations(sec).ok_or(FlimgError::CorruptSection(
+            "invalid build observations section",
+        ))
     }
 
     /// Demand-paged lookup of a declaration's cold canonical path (`Section 11`).

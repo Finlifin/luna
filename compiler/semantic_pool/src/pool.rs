@@ -713,6 +713,7 @@ impl SemanticPool {
             | RawTag::VAL_SYMBOL
             | RawTag::VAL_TUPLE
             | RawTag::VAL_RECORD
+            | RawTag::VAL_TYPED_RECORD
             | RawTag::VAL_NOMINAL
             | RawTag::VAL_LIST_CONCAT
             | RawTag::VAL_OPT_NONE
@@ -807,6 +808,26 @@ impl SemanticPool {
         } else {
             self.local_by_lane(lane).extra_slice_local(data, len)
         }
+    }
+
+    /// Decode a typed `Object` (`RawTag::VAL_TYPED_RECORD`) into exact `(key, entry_type, value)`
+    /// triples, preserving mounted-lane symbol and term remapping. Returns `None` for non-typed
+    /// records or other term kinds.
+    pub fn view_typed_record(&self, id: TermId) -> Option<SmallVec<[(SymId, TermId, TermId); 4]>> {
+        let lane = id.lane();
+        let (tag, data) = self.term_header(id);
+        if tag != RawTag::VAL_TYPED_RECORD {
+            return None;
+        }
+        let rt = |raw: u32| self.resolve_child_term(lane, raw);
+        let rs = |raw: u32| self.resolve_child_sym(lane, raw);
+        let len = self.read_term_extra_word(id, data, 0);
+        let w = self.read_term_extra_exact(id, data, 1 + len * 3);
+        let mut fields = SmallVec::with_capacity(len as usize);
+        for i in 0..len as usize {
+            fields.push((rs(w[1 + i * 3]), rt(w[2 + i * 3]), rt(w[3 + i * 3])));
+        }
+        Some(fields)
     }
 
     /// Decode any `TermId` (dynamic or mounted) into a lossless structured [`TermData`].
@@ -1187,6 +1208,15 @@ impl SemanticPool {
                 let mut fields = SmallVec::with_capacity(len as usize);
                 for i in 0..len as usize {
                     fields.push((rs(w[1 + i * 2]), rt(w[2 + i * 2])));
+                }
+                TermData::ValRecord(fields)
+            }
+            RawTag::VAL_TYPED_RECORD => {
+                let len = self.read_term_extra_word(id, data, 0);
+                let w = self.read_term_extra_exact(id, data, 1 + len * 3);
+                let mut fields = SmallVec::with_capacity(len as usize);
+                for i in 0..len as usize {
+                    fields.push((rs(w[1 + i * 3]), rt(w[3 + i * 3])));
                 }
                 TermData::ValRecord(fields)
             }
@@ -2796,6 +2826,20 @@ impl SemanticPool {
                 }
                 (RawTag::VAL_RECORD, 0)
             }
+            TermKey::ValTypedRecord(fields) => {
+                h.write_u8(RawTag::VAL_TYPED_RECORD.0);
+                h.write_u32(fields.len() as u32);
+                extra.push(fields.len() as u32);
+                for &(name, entry_ty, val) in fields {
+                    extra.push(name.0);
+                    extra.push(entry_ty.0);
+                    extra.push(val.0);
+                    h.write_u64(self.sym_hash(name));
+                    h.write_u64(self.stable_hash(entry_ty));
+                    h.write_u64(self.stable_hash(val));
+                }
+                (RawTag::VAL_TYPED_RECORD, 0)
+            }
             TermKey::ValNominal {
                 ty,
                 variant,
@@ -3017,6 +3061,7 @@ impl SemanticPool {
             RawTag::VAL_STORE_HANDLE => 4,
             RawTag::CLOSURE_CONTEXT_VALUE | RawTag::TUPLE | RawTag::VAL_TUPLE => 1 + w(0),
             RawTag::RECORD | RawTag::VAL_RECORD => 1 + w(0) * 2,
+            RawTag::VAL_TYPED_RECORD => 1 + w(0) * 3,
             RawTag::NOMINAL
             | RawTag::TRAIT_OBJ
             | RawTag::NORMAL_FORM_TYPE

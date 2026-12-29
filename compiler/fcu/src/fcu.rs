@@ -19,9 +19,9 @@ use crate::scratch::{ThreadScratch, ThreadStats};
 use crate::single_flight::UnitTable;
 use crate::summary::SummaryStore;
 use crate::tables::{
-    BodyStore, BuildConfigTracker, ColdMetaStore, ComptimeMemoTable, FrozenImplIndex,
-    FrozenInherentIndex, GlobalRuntimeOrigins, HirStore, ModuleTree, OpenInstanceTable,
-    PackageTable, Protocols, RefinementPool,
+    BodyStore, BuildConfigTracker, BuildInstanceTable, BuildObservationLog, ColdMetaStore,
+    ComptimeMemoTable, FrozenImplIndex, FrozenInherentIndex, GlobalRuntimeOrigins, HirStore,
+    ModuleTree, OpenInstanceTable, PackageTable, Protocols, RefinementPool,
 };
 use crate::wait_graph::WaitGraph;
 
@@ -667,6 +667,8 @@ pub struct Fcu {
     pub packages: PackageTable,
     pub modules: ModuleTree,
     pub build_config: BuildConfigTracker,
+    pub build_instances: BuildInstanceTable,
+    pub build_observations: BuildObservationLog,
 
     // ── Per-file / per-package HIR store (NO whole-world hir::Package merge!) ─
     pub hir: HirStore,
@@ -770,6 +772,12 @@ impl Fcu {
         for _ in 0..num_threads {
             scratches.push(ThreadScratch::new());
         }
+        let default_target = FcuTargetSpec {
+            arch: config.target_arch.clone(),
+            os: config.target_os.clone(),
+            pointer_bits: config.target_pointer_bits,
+            features: config.target_features.clone(),
+        };
         Self {
             target_pointer_bits: config.target_pointer_bits,
             target_arch: config.target_arch,
@@ -779,6 +787,8 @@ impl Fcu {
             packages: PackageTable::new(),
             modules: ModuleTree::new(),
             build_config: BuildConfigTracker::new(),
+            build_instances: BuildInstanceTable::new(default_target),
+            build_observations: BuildObservationLog::new(),
             hir: HirStore::new(),
             pool: SemanticPool::with_threads(num_threads),
             decls: DenseDeclTable::new(),

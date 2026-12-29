@@ -188,6 +188,55 @@ pub(crate) struct ActiveEffectHandler {
     pub(crate) enclosing_locals: Vec<LocalBinding>,
 }
 
+/// Provenance tag attached to evaluation-local [`ComptimeArena`] handles originating from
+/// contextual `build.target`, `build.features`, or `build.package_metadata(...)` reads
+/// (Proposal 0019 §§5–6.2).
+///
+/// Because each materialized build handle gets a fresh `arena_idx: u32`, two packages with
+/// identical target or feature values never alias provenance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BuildProvenance {
+    Target {
+        owner_pkg_sem: u64,
+    },
+    TargetFeatures {
+        owner_pkg_sem: u64,
+    },
+    TargetFeaturesObj {
+        owner_pkg_sem: u64,
+    },
+    SelfFeatures {
+        owner_pkg_sem: u64,
+    },
+    SelfFeaturesObj {
+        owner_pkg_sem: u64,
+    },
+    DepPackageMeta {
+        owner_pkg_sem: u64,
+        alias: String,
+        provider_sem: u64,
+    },
+    DepFeatures {
+        owner_pkg_sem: u64,
+        alias: String,
+        provider_sem: u64,
+    },
+    DepFeaturesObj {
+        owner_pkg_sem: u64,
+        alias: String,
+        provider_sem: u64,
+    },
+}
+
+/// Active key-presence probe used to collapse `len`/`key` loops inside `(Self, Symbol) -> bool`
+/// methods (`has_key` / `has`) into exact `FeatureHas` observations without hardcoding names.
+#[derive(Clone, Debug)]
+pub(crate) struct HasKeyProbe {
+    pub(crate) obj_prov: BuildProvenance,
+    pub(crate) key: String,
+    pub(crate) touched_non_key: bool,
+}
+
 /// Unified Direct Comptime VM (`03-body-ir-and-comptime.md` §三.4).
 ///
 /// Operates directly on `ComptimeHost` (`Fcu` + `PerThread<'fcu>`), `SemanticPool`, and
@@ -225,6 +274,13 @@ pub struct ComptimeVm<'a, H: ComptimeHost + ?Sized> {
     pub(crate) trait_self_stack: Vec<(DeclId, TermId)>,
     /// Extra GC roots pushed by Tier-1 activations before invoking recursive helpers.
     pub(crate) gc_root_stack: Vec<ComptimeVal>,
+    /// Evaluation-local provenance map from `ArenaHandle` index -> [`BuildProvenance`].
+    pub(crate) arena_provenance: FxHashMap<u32, BuildProvenance>,
+    /// Stack of active key-presence probes for collapsing `has`/`has_key` into `FeatureHas`.
+    pub(crate) has_key_probes: Vec<HasKeyProbe>,
+    /// Suppresses conservative `Whole` recording when `eval_named_builtin_intrinsic_val`
+    /// freezes a tracked object specifically to run a fine-grained object query builtin.
+    suppress_freeze_whole: bool,
 }
 
 impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
@@ -259,6 +315,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             call_type_args: Vec::new(),
             trait_self_stack: Vec::new(),
             gc_root_stack: Vec::new(),
+            arena_provenance: FxHashMap::default(),
+            has_key_probes: Vec::new(),
+            suppress_freeze_whole: false,
         }
     }
 
@@ -483,6 +542,704 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     #[inline]
     pub fn reset_arena(&mut self) {
         self.arena.reset();
+        self.arena_provenance.clear();
+        self.has_key_probes.clear();
+    }
+
+    /// Resolve the defining package `PackageId` of the code currently executing in `ComptimeVm`
+    /// (Proposal 0019 §5: strictly defining declaration's package, never caller/worker/TLS).
+    pub(crate) fn active_defining_pkg(&self) -> fcu::PackageId {
+        if let Some(fcu) = self.host.fcu() {
+            if let Some(frame) = self.frames.last()
+                && let Some(meta) = fcu.decls.meta(frame.decl)
+            {
+                return meta.pkg;
+            }
+            if let Some(meta) = fcu.decls.meta(DeclId(self.owner_unit.id)) {
+                return meta.pkg;
+            }
+        }
+        fcu::PackageId(0)
+    }
+
+    /// Resolve the observer package `PackageId` of `self.owner_unit` so callers retain
+    /// transitive observations from nested cross-package comptime calls.
+    pub(crate) fn active_observer_pkg(&self) -> fcu::PackageId {
+        if let Some(fcu) = self.host.fcu()
+            && let Some(meta) = fcu.decls.meta(DeclId(self.owner_unit.id))
+        {
+            return meta.pkg;
+        }
+        self.active_defining_pkg()
+    }
+
+    pub(crate) fn record_build_obs(&mut self, obs: fcu::BuildObservation) {
+        self.allow_memoize = false;
+        if let Some(fcu) = self.host.fcu() {
+            let obs_pkg = self.active_observer_pkg();
+            fcu.build_observations
+                .record(obs_pkg, Some(self.owner_unit), obs.clone());
+            let def_pkg = self.active_defining_pkg();
+            if def_pkg != obs_pkg {
+                fcu.build_observations.record(def_pkg, None, obs);
+            }
+        }
+    }
+
+    fn resolve_struct_field_type(&mut self, struct_ty: TermId, field_idx: usize) -> TermId {
+        if let TermData::Nominal { decl, .. } = self.pool().view(struct_ty)
+            && let Ok(hdr) = self.host.ensure_nominal_header(decl)
+        {
+            let slice = self.pool().extra_slice(hdr.fields);
+            if let Some(chunk) = slice.chunks_exact(2).nth(field_idx) {
+                return TermId(chunk[1]);
+            }
+        }
+        TermId::ANY_TYPE
+    }
+
+    fn alloc_tracked_object_from_features(
+        &mut self,
+        entries: &[(Option<String>, fcu::BuildFeatureValue)],
+        prov: BuildProvenance,
+    ) -> VmResult<ComptimeVal> {
+        let tid = self.host.tid();
+        let list_nf = self.host.fcu().and_then(|f| f.protocols.list_nf_decl);
+        let mut names = Vec::with_capacity(entries.len());
+        let mut types = Vec::with_capacity(entries.len());
+        let mut vals = Vec::with_capacity(entries.len());
+        for (k, v) in entries {
+            let sym = k.as_deref().map(|s| self.pool().intern_sym(tid, s));
+            let (ty_t, val_t) = v.intern_into_pool(self.pool(), tid, list_nf);
+            names.push(sym);
+            types.push(ty_t);
+            vals.push(ComptimeVal::term(val_t));
+        }
+        let handle = self.arena.alloc_typed_object(names, types, vals)?;
+        if let Some((_, idx)) = handle.as_arena_handle() {
+            self.arena_provenance.insert(idx, prov);
+        }
+        Ok(handle)
+    }
+
+    /// Inspect `term` to see if it is one of the 4 contextual `build.*` sentinels
+    /// (`build_mode`, `build_target`, `build_features`, `build_package_metadata`).
+    /// If so, resolve it against the defining package's immutable `BuildInstance`.
+    pub(crate) fn try_resolve_contextual_build_val(
+        &mut self,
+        term: TermId,
+        ty_hint: TermId,
+    ) -> VmResult<Option<ComptimeVal>> {
+        let (fn_decl, bname, captured_sem_id) = match self.pool().view(term) {
+            TermData::ValFunction { decl, args } => {
+                let Some(&first) = args.first() else {
+                    return Ok(None);
+                };
+                let TermData::ValSymbol(bsym) = self.pool().view(first) else {
+                    return Ok(None);
+                };
+                let name = self.pool().sym_str(bsym).to_string();
+                if !matches!(
+                    name.as_str(),
+                    "build_mode" | "build_target" | "build_features" | "build_package_metadata"
+                ) {
+                    return Ok(None);
+                }
+                let captured = args.get(1).and_then(|&t| match self.pool().view(t) {
+                    TermData::ValInt(bi) => {
+                        let lo = bi.limbs.first().copied().unwrap_or(0) as u64;
+                        let hi = bi.limbs.get(1).copied().unwrap_or(0) as u64;
+                        Some(lo | (hi << 32))
+                    }
+                    _ => None,
+                });
+                (decl, name, captured)
+            }
+            _ => return Ok(None),
+        };
+
+        let tid = self.host.tid();
+        let def_pkg = self.active_defining_pkg();
+        let inst = if let Some(fcu) = self.host.fcu() {
+            if let Some(sem) = captured_sem_id
+                && let Some(found) = fcu.build_instances.get_by_semantic_id(sem)
+            {
+                found
+            } else {
+                fcu.build_instances.get(def_pkg)
+            }
+        } else {
+            return Ok(None);
+        };
+
+        match bname.as_str() {
+            "build_mode" => {
+                self.record_build_obs(fcu::BuildObservation {
+                    owner_pkg_semantic_id: inst.pkg_semantic_id,
+                    kind: fcu::BuildObservationKind::Mode {
+                        observed_mode: inst.mode.clone(),
+                    },
+                });
+                let msym = self.pool().intern_sym(tid, &inst.mode);
+                let mterm = self.pool().intern_term(tid, &TermKey::ValSymbol(msym));
+                Ok(Some(ComptimeVal::term(mterm)))
+            }
+            "build_target" => {
+                self.allow_memoize = false;
+                let owner_sem = inst.pkg_semantic_id;
+                let target_ty = if ty_hint != TermId::ANY_TYPE {
+                    ty_hint
+                } else {
+                    self.host
+                        .ensure_const_val(fn_decl)
+                        .map(|c| c.ty)
+                        .unwrap_or(TermId::ANY_TYPE)
+                };
+                let feats_ty = self.resolve_struct_field_type(target_ty, 3);
+
+                let arch_sym = self.pool().intern_sym(tid, &inst.target.arch);
+                let os_sym = self.pool().intern_sym(tid, &inst.target.os);
+                let arch_t = self.pool().intern_term(tid, &TermKey::ValSymbol(arch_sym));
+                let os_t = self.pool().intern_term(tid, &TermKey::ValSymbol(os_sym));
+                let bits_t = self
+                    .pool()
+                    .intern_term(tid, &TermKey::ValIntI32(inst.target.pointer_bits as i32));
+
+                let mut names = Vec::with_capacity(inst.target.features.len());
+                let mut types = Vec::with_capacity(inst.target.features.len());
+                let mut vals = Vec::with_capacity(inst.target.features.len());
+                for (fname, enabled) in &inst.target.features {
+                    names.push(Some(self.pool().intern_sym(tid, fname)));
+                    types.push(TermId::BOOL);
+                    vals.push(ComptimeVal::bool(*enabled));
+                }
+                let entries_handle = self.arena.alloc_typed_object(names, types, vals)?;
+                if let Some((_, idx)) = entries_handle.as_arena_handle() {
+                    self.arena_provenance.insert(
+                        idx,
+                        BuildProvenance::TargetFeaturesObj {
+                            owner_pkg_sem: owner_sem,
+                        },
+                    );
+                }
+                let feats_decl = nominal_decl_of(self.pool(), feats_ty);
+                let feats_handle =
+                    self.arena
+                        .alloc_struct(feats_ty, feats_decl, vec![entries_handle])?;
+                if let Some((_, idx)) = feats_handle.as_arena_handle() {
+                    self.arena_provenance.insert(
+                        idx,
+                        BuildProvenance::TargetFeatures {
+                            owner_pkg_sem: owner_sem,
+                        },
+                    );
+                }
+                let target_decl = nominal_decl_of(self.pool(), target_ty);
+                let target_handle = self.arena.alloc_struct(
+                    target_ty,
+                    target_decl,
+                    vec![
+                        ComptimeVal::term(arch_t),
+                        ComptimeVal::term(os_t),
+                        ComptimeVal::term(bits_t),
+                        feats_handle,
+                    ],
+                )?;
+                if let Some((_, idx)) = target_handle.as_arena_handle() {
+                    self.arena_provenance.insert(
+                        idx,
+                        BuildProvenance::Target {
+                            owner_pkg_sem: owner_sem,
+                        },
+                    );
+                }
+                Ok(Some(target_handle))
+            }
+            "build_features" => {
+                self.allow_memoize = false;
+                let owner_sem = inst.pkg_semantic_id;
+                let mf_ty = if ty_hint != TermId::ANY_TYPE {
+                    ty_hint
+                } else {
+                    self.host
+                        .ensure_const_val(fn_decl)
+                        .map(|c| c.ty)
+                        .unwrap_or(TermId::ANY_TYPE)
+                };
+                let entries_handle = self.alloc_tracked_object_from_features(
+                    &inst.accepted_features,
+                    BuildProvenance::SelfFeaturesObj {
+                        owner_pkg_sem: owner_sem,
+                    },
+                )?;
+                let mf_decl = nominal_decl_of(self.pool(), mf_ty);
+                let mf_handle = self
+                    .arena
+                    .alloc_struct(mf_ty, mf_decl, vec![entries_handle])?;
+                if let Some((_, idx)) = mf_handle.as_arena_handle() {
+                    self.arena_provenance.insert(
+                        idx,
+                        BuildProvenance::SelfFeatures {
+                            owner_pkg_sem: owner_sem,
+                        },
+                    );
+                }
+                Ok(Some(mf_handle))
+            }
+            "build_package_metadata" => {
+                if captured_sem_id.is_some() {
+                    return Ok(Some(ComptimeVal::term(term)));
+                }
+                self.allow_memoize = false;
+                let bsym = self.pool().intern_sym(tid, "build_package_metadata");
+                let bsym_term = self.pool().intern_term(tid, &TermKey::ValSymbol(bsym));
+                let sem = inst.pkg_semantic_id;
+                let limbs = [(sem & 0xFFFF_FFFF) as u32, (sem >> 32) as u32];
+                let sem_term = self.pool().intern_term(
+                    tid,
+                    &TermKey::ValIntBig {
+                        negative: false,
+                        limbs: &limbs,
+                    },
+                );
+                let bound = self.pool().intern_term(
+                    tid,
+                    &TermKey::ValFunction {
+                        decl: fn_decl,
+                        args: &[bsym_term, sem_term],
+                    },
+                );
+                Ok(Some(ComptimeVal::term(bound)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Execute `build.package_metadata(alias)` against the captured defining package's direct
+    /// dependency table (`owner_sem_override` if saved/aliased/re-exported, else active defining pkg).
+    pub(crate) fn eval_build_package_metadata_call(
+        &mut self,
+        owner_sem_override: Option<u64>,
+        args: &[ComptimeVal],
+        result_ty: TermId,
+    ) -> VmResult<ComptimeVal> {
+        self.allow_memoize = false;
+        let Some(&alias_val) = args.first() else {
+            return Err(VmError::InvalidOperation(
+                "build.package_metadata expects (alias: str)".into(),
+            ));
+        };
+        let alias = self
+            .arena
+            .read_str(self.pool(), alias_val)
+            .ok_or_else(|| VmError::TypeMismatch {
+                expected: "str",
+                detail: "build.package_metadata alias must be a string".into(),
+            })?
+            .to_string();
+
+        let (owner_inst, is_config_eval) = if let Some(fcu) = self.host.fcu() {
+            let is_cfg = fcu.build_instances.is_config_eval_mode();
+            let inst = if let Some(sem) = owner_sem_override
+                && let Some(found) = fcu.build_instances.get_by_semantic_id(sem)
+            {
+                found
+            } else {
+                let def_pkg = self.active_defining_pkg();
+                fcu.build_instances.get(def_pkg)
+            };
+            (inst, is_cfg)
+        } else {
+            return Err(VmError::InvalidOperation(
+                "build.package_metadata requires an active FCU mount".into(),
+            ));
+        };
+
+        if is_config_eval {
+            return Err(VmError::InvalidOperation(format!(
+                "configuration cycle: `build.package_metadata(\"{alias}\")` cannot observe dependency metadata during configuration evaluation"
+            )));
+        }
+
+        let owner_sem = owner_inst.pkg_semantic_id;
+        let provider_sem = owner_inst.direct_dep(&alias);
+        self.record_build_obs(fcu::BuildObservation {
+            owner_pkg_semantic_id: owner_sem,
+            kind: fcu::BuildObservationKind::DepAlias {
+                alias: alias.clone(),
+                provider_semantic_id: provider_sem,
+            },
+        });
+
+        let (provider_features, prov_sem_for_tag) = if let Some(psem) = provider_sem
+            && let Some(fcu) = self.host.fcu()
+            && let Some(pinst) = fcu.build_instances.get_by_semantic_id(psem)
+        {
+            (pinst.accepted_features.clone(), Some(psem))
+        } else {
+            (Vec::new(), None)
+        };
+
+        let mf_ty = self.resolve_struct_field_type(result_ty, 0);
+        let entries_handle = if let Some(psem) = prov_sem_for_tag {
+            self.alloc_tracked_object_from_features(
+                &provider_features,
+                BuildProvenance::DepFeaturesObj {
+                    owner_pkg_sem: owner_sem,
+                    alias: alias.clone(),
+                    provider_sem: psem,
+                },
+            )?
+        } else {
+            self.arena
+                .alloc_typed_object(Vec::new(), Vec::new(), Vec::new())?
+        };
+        let mf_decl = nominal_decl_of(self.pool(), mf_ty);
+        let mf_handle = self
+            .arena
+            .alloc_struct(mf_ty, mf_decl, vec![entries_handle])?;
+        if let Some(psem) = prov_sem_for_tag
+            && let Some((_, idx)) = mf_handle.as_arena_handle()
+        {
+            self.arena_provenance.insert(
+                idx,
+                BuildProvenance::DepFeatures {
+                    owner_pkg_sem: owner_sem,
+                    alias: alias.clone(),
+                    provider_sem: psem,
+                },
+            );
+        }
+        let pm_decl = nominal_decl_of(self.pool(), result_ty);
+        let pm_handle = self
+            .arena
+            .alloc_struct(result_ty, pm_decl, vec![mf_handle])?;
+        if let Some(psem) = prov_sem_for_tag
+            && let Some((_, idx)) = pm_handle.as_arena_handle()
+        {
+            self.arena_provenance.insert(
+                idx,
+                BuildProvenance::DepPackageMeta {
+                    owner_pkg_sem: owner_sem,
+                    alias,
+                    provider_sem: psem,
+                },
+            );
+        }
+        Ok(pm_handle)
+    }
+
+    pub(crate) fn record_field_read_provenance(&mut self, base: ComptimeVal, field_idx: u32) {
+        let Some((_, idx)) = base.as_arena_handle() else {
+            return;
+        };
+        let Some(prov) = self.arena_provenance.get(&idx).cloned() else {
+            return;
+        };
+        if let BuildProvenance::Target { owner_pkg_sem } = prov
+            && let Some(fcu) = self.host.fcu()
+            && let Some(inst) = fcu.build_instances.get_by_semantic_id(owner_pkg_sem)
+        {
+            match field_idx {
+                0 => self.record_build_obs(fcu::BuildObservation {
+                    owner_pkg_semantic_id: owner_pkg_sem,
+                    kind: fcu::BuildObservationKind::TargetArch {
+                        observed: inst.target.arch.clone(),
+                    },
+                }),
+                1 => self.record_build_obs(fcu::BuildObservation {
+                    owner_pkg_semantic_id: owner_pkg_sem,
+                    kind: fcu::BuildObservationKind::TargetOs {
+                        observed: inst.target.os.clone(),
+                    },
+                }),
+                2 => self.record_build_obs(fcu::BuildObservation {
+                    owner_pkg_semantic_id: owner_pkg_sem,
+                    kind: fcu::BuildObservationKind::TargetPointerBits {
+                        observed: inst.target.pointer_bits,
+                    },
+                }),
+                // field 3 is `features: TargetFeatures`, which carries its own fine-grained provenance!
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn record_whole_provenance(&mut self, prov: &BuildProvenance) {
+        let Some(fcu) = self.host.fcu() else {
+            return;
+        };
+        match prov {
+            BuildProvenance::Target { owner_pkg_sem }
+            | BuildProvenance::TargetFeatures { owner_pkg_sem }
+            | BuildProvenance::TargetFeaturesObj { owner_pkg_sem } => {
+                if let Some(inst) = fcu.build_instances.get_by_semantic_id(*owner_pkg_sem) {
+                    self.record_build_obs(fcu::BuildObservation {
+                        owner_pkg_semantic_id: *owner_pkg_sem,
+                        kind: fcu::BuildObservationKind::TargetWhole {
+                            fingerprint: inst.target_whole_fingerprint(),
+                        },
+                    });
+                }
+            }
+            BuildProvenance::SelfFeatures { owner_pkg_sem }
+            | BuildProvenance::SelfFeaturesObj { owner_pkg_sem } => {
+                if let Some(inst) = fcu.build_instances.get_by_semantic_id(*owner_pkg_sem) {
+                    self.record_build_obs(fcu::BuildObservation {
+                        owner_pkg_semantic_id: *owner_pkg_sem,
+                        kind: fcu::BuildObservationKind::SelfFeatureWhole {
+                            fingerprint: inst.features_whole_fingerprint(),
+                        },
+                    });
+                }
+            }
+            BuildProvenance::DepPackageMeta {
+                owner_pkg_sem,
+                alias,
+                provider_sem,
+            }
+            | BuildProvenance::DepFeatures {
+                owner_pkg_sem,
+                alias,
+                provider_sem,
+            }
+            | BuildProvenance::DepFeaturesObj {
+                owner_pkg_sem,
+                alias,
+                provider_sem,
+            } => {
+                if let Some(pinst) = fcu.build_instances.get_by_semantic_id(*provider_sem) {
+                    self.record_build_obs(fcu::BuildObservation {
+                        owner_pkg_semantic_id: *owner_pkg_sem,
+                        kind: fcu::BuildObservationKind::DepFeatureWhole {
+                            alias: alias.clone(),
+                            provider_semantic_id: *provider_sem,
+                            fingerprint: pinst.features_whole_fingerprint(),
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    fn record_object_keys_provenance(&mut self, prov: &BuildProvenance) {
+        let Some(fcu) = self.host.fcu() else {
+            return;
+        };
+        match prov {
+            BuildProvenance::TargetFeatures { owner_pkg_sem }
+            | BuildProvenance::TargetFeaturesObj { owner_pkg_sem } => {
+                if let Some(inst) = fcu.build_instances.get_by_semantic_id(*owner_pkg_sem) {
+                    self.record_build_obs(fcu::BuildObservation {
+                        owner_pkg_semantic_id: *owner_pkg_sem,
+                        kind: fcu::BuildObservationKind::TargetFeatureKeys {
+                            keys: inst.target_feature_keys(),
+                        },
+                    });
+                }
+            }
+            BuildProvenance::SelfFeatures { owner_pkg_sem }
+            | BuildProvenance::SelfFeaturesObj { owner_pkg_sem } => {
+                if let Some(inst) = fcu.build_instances.get_by_semantic_id(*owner_pkg_sem) {
+                    self.record_build_obs(fcu::BuildObservation {
+                        owner_pkg_semantic_id: *owner_pkg_sem,
+                        kind: fcu::BuildObservationKind::SelfFeatureKeys {
+                            keys: inst.feature_keys(),
+                        },
+                    });
+                }
+            }
+            BuildProvenance::DepFeatures {
+                owner_pkg_sem,
+                alias,
+                provider_sem,
+            }
+            | BuildProvenance::DepFeaturesObj {
+                owner_pkg_sem,
+                alias,
+                provider_sem,
+            } => {
+                if let Some(pinst) = fcu.build_instances.get_by_semantic_id(*provider_sem) {
+                    self.record_build_obs(fcu::BuildObservation {
+                        owner_pkg_semantic_id: *owner_pkg_sem,
+                        kind: fcu::BuildObservationKind::DepFeatureKeys {
+                            alias: alias.clone(),
+                            provider_semantic_id: *provider_sem,
+                            keys: pinst.feature_keys(),
+                        },
+                    });
+                }
+            }
+            other => self.record_whole_provenance(other),
+        }
+    }
+
+    fn record_object_has_provenance(&mut self, prov: &BuildProvenance, key: &str, present: bool) {
+        match prov {
+            BuildProvenance::TargetFeatures { owner_pkg_sem }
+            | BuildProvenance::TargetFeaturesObj { owner_pkg_sem } => {
+                self.record_build_obs(fcu::BuildObservation {
+                    owner_pkg_semantic_id: *owner_pkg_sem,
+                    kind: fcu::BuildObservationKind::TargetFeatureHas {
+                        key: key.to_string(),
+                        present,
+                    },
+                });
+            }
+            BuildProvenance::SelfFeatures { owner_pkg_sem }
+            | BuildProvenance::SelfFeaturesObj { owner_pkg_sem } => {
+                self.record_build_obs(fcu::BuildObservation {
+                    owner_pkg_semantic_id: *owner_pkg_sem,
+                    kind: fcu::BuildObservationKind::SelfFeatureHas {
+                        key: key.to_string(),
+                        present,
+                    },
+                });
+            }
+            BuildProvenance::DepFeatures {
+                owner_pkg_sem,
+                alias,
+                provider_sem,
+            }
+            | BuildProvenance::DepFeaturesObj {
+                owner_pkg_sem,
+                alias,
+                provider_sem,
+            } => {
+                self.record_build_obs(fcu::BuildObservation {
+                    owner_pkg_semantic_id: *owner_pkg_sem,
+                    kind: fcu::BuildObservationKind::DepFeatureHas {
+                        alias: alias.clone(),
+                        provider_semantic_id: *provider_sem,
+                        key: key.to_string(),
+                        present,
+                    },
+                });
+            }
+            other => self.record_whole_provenance(other),
+        }
+    }
+
+    fn check_expected_has_key(&self, prov: &BuildProvenance, key: &str) -> Option<bool> {
+        let fcu = self.host.fcu()?;
+        match prov {
+            BuildProvenance::TargetFeatures { owner_pkg_sem }
+            | BuildProvenance::TargetFeaturesObj { owner_pkg_sem } => Some(
+                fcu.build_instances
+                    .get_by_semantic_id(*owner_pkg_sem)?
+                    .target_feature_has(key),
+            ),
+            BuildProvenance::SelfFeatures { owner_pkg_sem }
+            | BuildProvenance::SelfFeaturesObj { owner_pkg_sem } => Some(
+                fcu.build_instances
+                    .get_by_semantic_id(*owner_pkg_sem)?
+                    .feature_has(key),
+            ),
+            BuildProvenance::DepFeatures { provider_sem, .. }
+            | BuildProvenance::DepFeaturesObj { provider_sem, .. } => Some(
+                fcu.build_instances
+                    .get_by_semantic_id(*provider_sem)?
+                    .feature_has(key),
+            ),
+            _ => None,
+        }
+    }
+
+    fn record_object_get_provenance(
+        &mut self,
+        prov: &BuildProvenance,
+        key: &str,
+        wanted_ty_term: Option<TermId>,
+    ) {
+        let Some(fcu) = self.host.fcu() else {
+            return;
+        };
+        let list_nf = fcu.protocols.list_nf_decl;
+        let type_key = wanted_ty_term
+            .map(|t| {
+                let resolved = self.resolve_active_type_term(t);
+                if resolved == TermId::ANY_TYPE {
+                    "Any".to_string()
+                } else {
+                    fcu::canonical_type_key_of_term_basic(self.pool(), resolved, list_nf)
+                }
+            })
+            .unwrap_or_else(|| "Any".to_string());
+
+        match prov {
+            BuildProvenance::TargetFeatures { owner_pkg_sem }
+            | BuildProvenance::TargetFeaturesObj { owner_pkg_sem } => {
+                if let Some(inst) = fcu.build_instances.get_by_semantic_id(*owner_pkg_sem) {
+                    self.record_build_obs(fcu::BuildObservation {
+                        owner_pkg_semantic_id: *owner_pkg_sem,
+                        kind: fcu::BuildObservationKind::TargetFeatureGet {
+                            key: key.to_string(),
+                            observed: inst.target_feature_get(key),
+                        },
+                    });
+                }
+            }
+            BuildProvenance::SelfFeatures { owner_pkg_sem }
+            | BuildProvenance::SelfFeaturesObj { owner_pkg_sem } => {
+                if let Some(inst) = fcu.build_instances.get_by_semantic_id(*owner_pkg_sem) {
+                    let fp = inst.feature_get_fingerprint(key, &type_key);
+                    self.record_build_obs(fcu::BuildObservation {
+                        owner_pkg_semantic_id: *owner_pkg_sem,
+                        kind: fcu::BuildObservationKind::SelfFeatureGet {
+                            key: key.to_string(),
+                            type_key,
+                            value_fingerprint: fp,
+                        },
+                    });
+                }
+            }
+            BuildProvenance::DepFeatures {
+                owner_pkg_sem,
+                alias,
+                provider_sem,
+            }
+            | BuildProvenance::DepFeaturesObj {
+                owner_pkg_sem,
+                alias,
+                provider_sem,
+            } => {
+                if let Some(pinst) = fcu.build_instances.get_by_semantic_id(*provider_sem) {
+                    let fp = pinst.feature_get_fingerprint(key, &type_key);
+                    self.record_build_obs(fcu::BuildObservation {
+                        owner_pkg_semantic_id: *owner_pkg_sem,
+                        kind: fcu::BuildObservationKind::DepFeatureGet {
+                            alias: alias.clone(),
+                            provider_semantic_id: *provider_sem,
+                            key: key.to_string(),
+                            type_key,
+                            value_fingerprint: fp,
+                        },
+                    });
+                }
+            }
+            other => self.record_whole_provenance(other),
+        }
+    }
+
+    pub(crate) fn find_provenance_on_val(&self, val: ComptimeVal) -> Option<BuildProvenance> {
+        let materialized = if let Some(ref_id) = val.as_slot_ref() {
+            self.slots
+                .read_ref_val(&self.arena, self.host.pool(), ref_id)
+                .ok()?
+        } else {
+            val
+        };
+        let (_, idx) = materialized.as_arena_handle()?;
+        self.arena_provenance.get(&idx).cloned()
+    }
+
+    fn record_whole_provenance_if_tracked(&mut self, val: ComptimeVal) {
+        if self.suppress_freeze_whole {
+            return;
+        }
+        if let Some(prov) = self.find_provenance_on_val(val) {
+            self.record_whole_provenance(&prov);
+        }
     }
 
     /// Materialize a `SlotRef` into its current [`ComptimeVal`] without writing to `SemanticPool`.
@@ -498,6 +1255,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
 
     /// Strict freeze boundary converting a [`ComptimeVal`] to an immutable [`TermId`].
     pub fn freeze_to_term(&mut self, val: VmVal, mode: FreezeMode) -> VmResult<TermId> {
+        self.record_whole_provenance_if_tracked(val);
         let tid = self.host.tid();
         let pool = self.host.pool();
         self.slots.freeze_to_term(&self.arena, pool, tid, val, mode)
@@ -509,7 +1267,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let val = self.eval_body_val(body, args)?;
         let term = self.freeze_to_term(val, FreezeMode::StrictClosed)?;
         if self.frames.is_empty() {
-            self.arena.reset();
+            self.reset_arena();
         }
         Ok(term)
     }
@@ -543,7 +1301,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let val = self.eval_body_tier0_val(body, args)?;
         let term = self.freeze_to_term(val, FreezeMode::StrictClosed)?;
         if self.frames.is_empty() {
-            self.arena.reset();
+            self.reset_arena();
         }
         Ok(term)
     }
@@ -559,7 +1317,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let val = self.exec_bytecode_val(bc, args)?;
         let term = self.freeze_to_term(val, FreezeMode::StrictClosed)?;
         if self.frames.is_empty() {
-            self.arena.reset();
+            self.reset_arena();
         }
         Ok(term)
     }
@@ -835,7 +1593,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let val = self.call_decl_val(decl, args)?;
         let term = self.freeze_to_term(val, FreezeMode::StrictClosed)?;
         if self.frames.is_empty() {
-            self.arena.reset();
+            self.reset_arena();
         }
         Ok(term)
     }
@@ -854,6 +1612,42 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     } = self.pool().view(cval.val)
                     {
                         let bargs: SmallVec<[TermId; 4]> = bound_args.into_iter().collect();
+                        if let Some(&first) = bargs.first()
+                            && let TermData::ValSymbol(bsym) = self.pool().view(first)
+                            && self.pool().sym_str(bsym) == "build_package_metadata"
+                        {
+                            let captured_sem =
+                                bargs.get(1).and_then(|&t| match self.pool().view(t) {
+                                    TermData::ValInt(bi) => {
+                                        let lo = bi.limbs.first().copied().unwrap_or(0) as u64;
+                                        let hi = bi.limbs.get(1).copied().unwrap_or(0) as u64;
+                                        Some(lo | (hi << 32))
+                                    }
+                                    _ => None,
+                                });
+                            let mut sig_cur = cval.ty;
+                            let ret_ty = loop {
+                                match self.pool().view(sig_cur) {
+                                    TermData::ComptimeFunction(i)
+                                    | TermData::PureFunction(i)
+                                    | TermData::UnsafeFunction(i)
+                                    | TermData::AbiFunction { inner: i, .. }
+                                    | TermData::NormalFormFunction { inner: i, .. } => sig_cur = i,
+                                    TermData::Function { result, .. } => break result,
+                                    _ => break TermId::ANY_TYPE,
+                                }
+                            };
+                            let mut mat_args: SmallVec<[ComptimeVal; 8]> =
+                                SmallVec::with_capacity(args.len());
+                            for &a in args {
+                                mat_args.push(self.materialize_val(a)?);
+                            }
+                            return self.eval_build_package_metadata_call(
+                                captured_sem,
+                                &mat_args,
+                                ret_ty,
+                            );
+                        }
                         if fn_decl == decl {
                             if let Some(&first) = bargs.first() {
                                 if let TermData::ValSymbol(bsym) = self.pool().view(first) {
@@ -887,9 +1681,40 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         }
                     }
                 }
+                if let Some(resolved) = self.try_resolve_contextual_build_val(cval.val, cval.ty)? {
+                    return Ok(resolved);
+                }
                 return Ok(VmVal::term(cval.val));
             }
         }
+
+        // Resolve any contextual `build.*` sentinels passed directly as call arguments
+        // (e.g. `build.target.is_linux()` or `build.features.get(...)` invoked from a runtime
+        // body via `exprs.rs`) BEFORE pushing the callee frame so `active_defining_pkg()` is
+        // strictly the package that wrote the `build.*` expression!
+        let mut resolved_args_buf: SmallVec<[VmVal; 8]> = SmallVec::new();
+        let args: &[VmVal] = if args.iter().any(|a| a.as_term().is_some()) {
+            let mut any_resolved = false;
+            resolved_args_buf.reserve(args.len());
+            for &a in args {
+                if let Some(t) = a.as_term()
+                    && let Some(resolved) =
+                        self.try_resolve_contextual_build_val(t, TermId::ANY_TYPE)?
+                {
+                    resolved_args_buf.push(resolved);
+                    any_resolved = true;
+                } else {
+                    resolved_args_buf.push(a);
+                }
+            }
+            if any_resolved {
+                &resolved_args_buf
+            } else {
+                args
+            }
+        } else {
+            args
+        };
 
         let is_pure_comptime_decl = self
             .host
@@ -902,7 +1727,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         // Extract closed `TermId`s if all arguments can be closed cleanly (no `SlotRef`/`Code`/`AbstractParam`).
         // Notice: pure memo lookup is one of the 3 sanctioned `freeze_to_term` boundaries!
         let mut closed_args: SmallVec<[TermId; 8]> = SmallVec::with_capacity(args.len());
+        let has_tracked_build_arg = args
+            .iter()
+            .any(|&a| self.find_provenance_on_val(a).is_some());
         let mut all_closed = is_pure_comptime_decl
+            && !has_tracked_build_arg
             && self.call_type_args.is_empty()
             && self.implicit_call_site.is_none()
             && self.allow_memoize;
@@ -1082,6 +1911,32 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             args
         };
 
+        let pushed_has_key_probe = if args.len() == 2
+            && let Some(prov) = self.find_provenance_on_val(args[0])
+            && matches!(
+                prov,
+                BuildProvenance::TargetFeatures { .. }
+                    | BuildProvenance::TargetFeaturesObj { .. }
+                    | BuildProvenance::SelfFeatures { .. }
+                    | BuildProvenance::SelfFeaturesObj { .. }
+                    | BuildProvenance::DepFeatures { .. }
+                    | BuildProvenance::DepFeaturesObj { .. }
+            )
+            && let Ok(key_mat) = self.materialize_val(args[1])
+            && let Some(kt) = key_mat.as_term()
+            && let TermData::ValSymbol(ksym) = self.pool().view(kt)
+        {
+            let key = self.pool().sym_str(ksym).to_string();
+            self.has_key_probes.push(HasKeyProbe {
+                obj_prov: prov,
+                key,
+                touched_non_key: false,
+            });
+            true
+        } else {
+            false
+        };
+
         let eval_res = if use_tier1 {
             let tid = self.host.tid();
             let bc = if !is_staged_decl(decl)
@@ -1096,6 +1951,23 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         } else {
             self.eval_body_tier0_val_with_captures(&body, exec_args, &staged_captures)
         };
+
+        if pushed_has_key_probe {
+            if let Some(probe) = self.has_key_probes.pop() {
+                if let Ok(ret_v) = eval_res {
+                    if !probe.touched_non_key
+                        && let Some(ret_b) = ret_v.as_bool()
+                        && self.check_expected_has_key(&probe.obj_prov, &probe.key) == Some(ret_b)
+                    {
+                        self.record_object_has_provenance(&probe.obj_prov, &probe.key, ret_b);
+                    } else if probe.touched_non_key {
+                        // Already recorded via `object_get` or `Whole`; no extra `Keys` needed.
+                    } else {
+                        self.record_object_keys_provenance(&probe.obj_prov);
+                    }
+                }
+            }
+        }
 
         let collected_deps = if memo_eligible_body {
             self.recorded_deps_stack.pop().unwrap_or_default()
@@ -1855,6 +2727,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 if let Ok(meta) = self.host.ensure_decl_meta(decl) {
                     if meta.kind == fcu::DeclKind::Const {
                         let cval = self.host.ensure_const_val(decl)?;
+                        if let Some(resolved) =
+                            self.try_resolve_contextual_build_val(cval.val, cval.ty)?
+                        {
+                            return Ok(EvalFlow::Value(resolved));
+                        }
                         return Ok(EvalFlow::Value(VmVal::term(cval.val)));
                     }
                 }
@@ -1865,6 +2742,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             ExprView::TypeValue(tr) | ExprView::ComptimeValue(tr) | ExprView::StagedValue(tr) => {
                 let resolved = self.resolve_active_type_term(tr.core);
+                if let Some(ctx_val) = self.try_resolve_contextual_build_val(resolved, ty)? {
+                    return Ok(EvalFlow::Value(ctx_val));
+                }
                 let resolved =
                     if matches!(self.pool().view(resolved), TermData::AssociatedType { .. })
                         && !self.term_has_symbolic_type_param(resolved)
@@ -2271,16 +3151,35 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             ExprView::Object(entries) => {
                 let mut names = Vec::with_capacity(entries.len());
+                let mut types = Vec::with_capacity(entries.len());
                 let mut vals = Vec::with_capacity(entries.len());
                 for entry in entries.iter() {
+                    let raw_ty = self.resolve_active_type_term(body.ty(entry.value).core);
                     let v = match self.eval_expr_tier0(body, entry.value)? {
                         EvalFlow::Value(v) => self.materialize_val(v)?,
                         flow => return Ok(flow),
                     };
+                    let is_obj_val = matches!(
+                        self.arena.get(v),
+                        Some(crate::arena::ArenaObj::Object { .. })
+                    ) || v
+                        .as_term()
+                        .is_some_and(|t| matches!(self.pool().view(t), TermData::ValRecord(_)));
+                    let ety =
+                        if is_obj_val && matches!(self.pool().view(raw_ty), TermData::Record(_)) {
+                            TermId::OBJECT
+                        } else if raw_ty != TermId::ANY_TYPE {
+                            raw_ty
+                        } else {
+                            self.arena.infer_val_type(self.pool(), tid, v)
+                        };
                     names.push(entry.name.get());
+                    types.push(ety);
                     vals.push(v);
                 }
-                Ok(EvalFlow::Value(self.arena.alloc_object(names, vals)?))
+                Ok(EvalFlow::Value(
+                    self.arena.alloc_typed_object(names, types, vals)?,
+                ))
             }
             ExprView::VariantUnit { index, .. } => {
                 let decl = nominal_decl_of(self.pool(), ty);
@@ -2315,6 +3214,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
+                self.record_field_read_provenance(v, index);
                 let f = eval_field_read_val(&self.arena, self.pool(), v, index, declaration.get())?;
                 Ok(EvalFlow::Value(f))
             }
@@ -4352,6 +5252,47 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 decl,
                 args: bound_args,
             } => {
+                let b_args: SmallVec<[TermId; 4]> = bound_args
+                    .into_iter()
+                    .map(|t| self.resolve_active_type_term(t))
+                    .collect();
+                if let Some(&first) = b_args.first()
+                    && let TermData::ValSymbol(bsym) = self.pool().view(first)
+                    && self.pool().sym_str(bsym) == "build_package_metadata"
+                {
+                    let captured_sem = b_args.get(1).and_then(|&t| match self.pool().view(t) {
+                        TermData::ValInt(bi) => {
+                            let lo = bi.limbs.first().copied().unwrap_or(0) as u64;
+                            let hi = bi.limbs.get(1).copied().unwrap_or(0) as u64;
+                            Some(lo | (hi << 32))
+                        }
+                        _ => None,
+                    });
+                    let ret_ty = self
+                        .host
+                        .ensure_const_val(decl)
+                        .map(|c| {
+                            let mut sig_cur = c.ty;
+                            loop {
+                                match self.pool().view(sig_cur) {
+                                    TermData::ComptimeFunction(i)
+                                    | TermData::PureFunction(i)
+                                    | TermData::UnsafeFunction(i)
+                                    | TermData::AbiFunction { inner: i, .. }
+                                    | TermData::NormalFormFunction { inner: i, .. } => sig_cur = i,
+                                    TermData::Function { result, .. } => break result,
+                                    _ => break TermId::ANY_TYPE,
+                                }
+                            }
+                        })
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let mut mat_args: SmallVec<[ComptimeVal; 8]> =
+                        SmallVec::with_capacity(args.len());
+                    for &a in args {
+                        mat_args.push(self.materialize_val(a)?);
+                    }
+                    return self.eval_build_package_metadata_call(captured_sem, &mat_args, ret_ty);
+                }
                 let is_const_builtin = self
                     .host
                     .ensure_decl_meta(decl)
@@ -4360,10 +5301,6 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     .host
                     .ensure_comptime_body(decl)
                     .is_ok_and(|b| args.len() >= b.header.param_count as usize);
-                let b_args: SmallVec<[TermId; 4]> = bound_args
-                    .into_iter()
-                    .map(|t| self.resolve_active_type_term(t))
-                    .collect();
                 let pushed_ty_args = !b_args.is_empty();
                 if pushed_ty_args {
                     self.call_type_args.push((decl, b_args.clone()));
@@ -6002,6 +6939,78 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     args[1],
                     IntDomain::BigInt,
                 );
+            }
+            "build_package_metadata" => {
+                return self.eval_build_package_metadata_call(None, args, result_ty);
+            }
+            "object_get" | "object_length" | "object_key" => {
+                let obj_arg_idx = match bname {
+                    "object_length" => args.len().saturating_sub(1),
+                    "object_key" => args.len().saturating_sub(2),
+                    "object_get" if args.len() >= 3 => 1,
+                    "object_get" => 0,
+                    _ => 0,
+                };
+                let prov_opt = args
+                    .get(obj_arg_idx)
+                    .and_then(|&v| self.find_provenance_on_val(v));
+                if let Some(prov) = prov_opt {
+                    let prev_suppress = self.suppress_freeze_whole;
+                    self.suppress_freeze_whole = true;
+                    let mut arg_terms: SmallVec<[TermId; 8]> = SmallVec::with_capacity(args.len());
+                    for &a in args {
+                        let frozen = self.freeze_to_term(a, FreezeMode::MaterializeClosed);
+                        match frozen {
+                            Ok(t) => arg_terms.push(t),
+                            Err(e) => {
+                                self.suppress_freeze_whole = prev_suppress;
+                                return Err(e);
+                            }
+                        }
+                    }
+                    self.suppress_freeze_whole = prev_suppress;
+                    match bname {
+                        "object_get" => {
+                            for probe in &mut self.has_key_probes {
+                                probe.touched_non_key = true;
+                            }
+                            let (ty_arg, key_arg) = if arg_terms.len() >= 3 {
+                                (Some(arg_terms[0]), Some(arg_terms[2]))
+                            } else if arg_terms.len() == 2 {
+                                (None, Some(arg_terms[1]))
+                            } else {
+                                (None, None)
+                            };
+                            if let Some(kt) = key_arg {
+                                let key_str = match self.pool().view(kt) {
+                                    TermData::ValSymbol(s) | TermData::ValString(s) => {
+                                        Some(self.pool().sym_str(s).to_string())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(ks) = key_str {
+                                    self.record_object_get_provenance(&prov, &ks, ty_arg);
+                                } else {
+                                    self.record_whole_provenance(&prov);
+                                }
+                            } else {
+                                self.record_whole_provenance(&prov);
+                            }
+                        }
+                        "object_length" | "object_key" => {
+                            let covered_by_probe = self
+                                .has_key_probes
+                                .last()
+                                .is_some_and(|p| !p.touched_non_key);
+                            if !covered_by_probe {
+                                self.record_object_keys_provenance(&prov);
+                            }
+                        }
+                        _ => {}
+                    }
+                    let res = self.eval_named_builtin_intrinsic(bname, &arg_terms, result_ty)?;
+                    return Ok(ComptimeVal::term(res));
+                }
             }
             _ => {}
         }
@@ -8115,6 +9124,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                 | semantic_pool::Primitive::U64
                                 | semantic_pool::Primitive::U128
                                 | semantic_pool::Primitive::Usize
+                                | semantic_pool::Primitive::SizedInt { .. }
                         )
                     )
                 };
@@ -8130,46 +9140,61 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         )
                     )
                 };
-                let val_matches = |ev: TermId, target: TermId| -> bool {
-                    if target == TermId::ANY_TYPE {
-                        return true;
-                    }
-                    let actual = crate::reflection::infer_value_type_basic(self.pool(), tid, ev);
-                    actual == target
-                        || actual == TermId::ANY_TYPE
-                        || (matches!(self.pool().view(ev), TermData::ValInt(_))
-                            && is_int_prim(target))
-                        || (matches!(
-                            self.pool().view(ev),
-                            TermData::ValDecimal(_)
-                                | TermData::ValFloat32(_)
-                                | TermData::ValFloat64(_)
-                        ) && is_float_prim(target))
-                };
-                let mut matched_val: Option<TermId> = None;
-                if let TermData::ValRecord(entries) = self.pool().view(rec_term) {
-                    for (ek, ev) in entries.into_iter().rev() {
+                let val_matches =
+                    |ev: TermId, actual: TermId, is_typed: bool, target: TermId| -> bool {
+                        if target == TermId::ANY_TYPE {
+                            return true;
+                        }
+                        if is_typed {
+                            actual == target
+                                || actual == TermId::ANY_TYPE
+                                || (actual == TermId::INTEGER && is_int_prim(target))
+                                || (actual == TermId::FLOAT && is_float_prim(target))
+                        } else {
+                            actual == target
+                                || actual == TermId::ANY_TYPE
+                                || (matches!(self.pool().view(ev), TermData::ValInt(_))
+                                    && is_int_prim(target))
+                                || (matches!(
+                                    self.pool().view(ev),
+                                    TermData::ValDecimal(_)
+                                        | TermData::ValFloat32(_)
+                                        | TermData::ValFloat64(_)
+                                ) && is_float_prim(target))
+                        }
+                    };
+                let mut matched_val: Option<(TermId, TermId)> = None;
+                let (entries, is_typed) =
+                    crate::reflection::extract_object_entries(self.pool(), tid, rec_term);
+                if let Some(entries) = entries {
+                    for (ek, ety, ev) in entries.into_iter().rev() {
                         if ek == ks {
-                            if val_matches(ev, wanted) {
-                                matched_val = Some(ev);
+                            if val_matches(ev, ety, is_typed, wanted) {
+                                matched_val = Some((wanted, ev));
                             } else if let TermData::Optional(inner) = self.pool().view(wanted) {
                                 if let TermData::ValOptional { value: None, .. } =
                                     self.pool().view(ev)
                                 {
-                                    matched_val = Some(self.pool().intern_term(
-                                        tid,
-                                        &TermKey::ValOptional {
-                                            ty: wanted,
-                                            value: None,
-                                        },
+                                    matched_val = Some((
+                                        wanted,
+                                        self.pool().intern_term(
+                                            tid,
+                                            &TermKey::ValOptional {
+                                                ty: wanted,
+                                                value: None,
+                                            },
+                                        ),
                                     ));
-                                } else if val_matches(ev, inner) {
-                                    matched_val = Some(self.pool().intern_term(
-                                        tid,
-                                        &TermKey::ValOptional {
-                                            ty: wanted,
-                                            value: Some(ev),
-                                        },
+                                } else if val_matches(ev, ety, is_typed, inner) {
+                                    matched_val = Some((
+                                        wanted,
+                                        self.pool().intern_term(
+                                            tid,
+                                            &TermKey::ValOptional {
+                                                ty: wanted,
+                                                value: Some(ev),
+                                            },
+                                        ),
                                     ));
                                 }
                             }
@@ -8178,10 +9203,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     }
                 }
                 match matched_val {
-                    Some(v) => Ok(self
+                    Some((et, v)) => Ok(self
                         .pool()
-                        .intern_term(tid, &TermKey::ValRecord(&[(ks, v)]))),
-                    None => Ok(self.pool().intern_term(tid, &TermKey::ValRecord(&[]))),
+                        .intern_term(tid, &TermKey::ValTypedRecord(&[(ks, et, v)]))),
+                    None => Ok(self.pool().intern_term(tid, &TermKey::ValTypedRecord(&[]))),
                 }
             }
             "object_length" => {
@@ -8244,22 +9269,20 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
                     _ => obj_arg,
                 };
-                let TermData::ValRecord(entries) = self.pool().view(rec_term) else {
+                let (Some(entries), _) =
+                    crate::reflection::extract_object_entries(self.pool(), tid, rec_term)
+                else {
                     return Err(VmError::TypeMismatch {
                         expected: "Object",
                         detail: format!("object_entry_type on {:?}", self.pool().view(rec_term)),
                     });
                 };
                 let idx = term_to_usize(self.pool(), idx_arg)?;
-                let (_, val) = entries.get(idx).copied().ok_or(VmError::IndexOutOfBounds {
+                let (_, ety, _) = entries.get(idx).copied().ok_or(VmError::IndexOutOfBounds {
                     index: idx as i128,
                     len: entries.len(),
                 })?;
-                Ok(crate::reflection::infer_value_type_basic(
-                    self.pool(),
-                    tid,
-                    val,
-                ))
+                Ok(ety)
             }
             "object_value" => {
                 let (ty_arg, obj_arg, idx_arg) = if args.len() >= 3 {
@@ -8275,45 +9298,51 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
                     _ => obj_arg,
                 };
-                let TermData::ValRecord(entries) = self.pool().view(rec_term) else {
+                let (Some(entries), is_typed) =
+                    crate::reflection::extract_object_entries(self.pool(), tid, rec_term)
+                else {
                     return Err(VmError::TypeMismatch {
                         expected: "Object",
                         detail: format!("object_value on {:?}", self.pool().view(rec_term)),
                     });
                 };
                 let idx = term_to_usize(self.pool(), idx_arg)?;
-                let (_, val) = entries.get(idx).copied().ok_or(VmError::IndexOutOfBounds {
-                    index: idx as i128,
-                    len: entries.len(),
-                })?;
+                let (_, actual, val) =
+                    entries.get(idx).copied().ok_or(VmError::IndexOutOfBounds {
+                        index: idx as i128,
+                        len: entries.len(),
+                    })?;
                 let matches_ty = ty_arg.is_none_or(|raw_wanted| {
                     let wanted = self.resolve_active_type_term(raw_wanted);
                     if wanted == TermId::ANY_TYPE {
                         return true;
                     }
-                    let actual = crate::reflection::infer_value_type_basic(self.pool(), tid, val);
-                    actual == wanted
-                        || actual == TermId::ANY_TYPE
-                        || (matches!(self.pool().view(val), TermData::ValInt(_))
-                            && matches!(
-                                self.pool().view(wanted),
-                                TermData::Primitive(
-                                    semantic_pool::Primitive::Integer
-                                        | semantic_pool::Primitive::U8
-                                        | semantic_pool::Primitive::U16
-                                        | semantic_pool::Primitive::U32
-                                        | semantic_pool::Primitive::U64
-                                        | semantic_pool::Primitive::U128
-                                        | semantic_pool::Primitive::SizedInt { .. }
-                                        | semantic_pool::Primitive::Usize
-                                        | semantic_pool::Primitive::I8
-                                        | semantic_pool::Primitive::I16
-                                        | semantic_pool::Primitive::I32
-                                        | semantic_pool::Primitive::I64
-                                        | semantic_pool::Primitive::I128
-                                        | semantic_pool::Primitive::Isize
-                                )
-                            ))
+                    if is_typed {
+                        actual == wanted || actual == TermId::ANY_TYPE
+                    } else {
+                        actual == wanted
+                            || actual == TermId::ANY_TYPE
+                            || (matches!(self.pool().view(val), TermData::ValInt(_))
+                                && matches!(
+                                    self.pool().view(wanted),
+                                    TermData::Primitive(
+                                        semantic_pool::Primitive::Integer
+                                            | semantic_pool::Primitive::U8
+                                            | semantic_pool::Primitive::U16
+                                            | semantic_pool::Primitive::U32
+                                            | semantic_pool::Primitive::U64
+                                            | semantic_pool::Primitive::U128
+                                            | semantic_pool::Primitive::SizedInt { .. }
+                                            | semantic_pool::Primitive::Usize
+                                            | semantic_pool::Primitive::I8
+                                            | semantic_pool::Primitive::I16
+                                            | semantic_pool::Primitive::I32
+                                            | semantic_pool::Primitive::I64
+                                            | semantic_pool::Primitive::I128
+                                            | semantic_pool::Primitive::Isize
+                                    )
+                                ))
+                    }
                 });
                 Ok(self.pool().intern_term(
                     tid,
@@ -8343,24 +9372,27 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                             TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
                             _ => obj_t,
                         };
-                        if let TermData::ValRecord(entries) = self.pool().view(rec_term) {
+                        let (entries, is_typed) =
+                            crate::reflection::extract_object_entries(self.pool(), tid, rec_term);
+                        if let Some(entries) = entries {
                             // Last-write-wins matching attribute merge precedence.
-                            for (ek, ev) in entries.into_iter().rev() {
+                            for (ek, actual, ev) in entries.into_iter().rev() {
                                 if ek == ks {
-                                    let matches_ty = ty_arg.is_none_or(|raw_wanted| {
-                                        let wanted = self.resolve_active_type_term(raw_wanted);
-                                        if wanted == TermId::ANY_TYPE {
-                                            return true;
-                                        }
-                                        let actual = crate::reflection::infer_value_type_basic(
-                                            self.pool(),
-                                            tid,
-                                            ev,
-                                        );
-                                        actual == wanted
-                                            || actual == TermId::ANY_TYPE
-                                            || (matches!(self.pool().view(ev), TermData::ValInt(_))
-                                                && matches!(
+                                    let matches_ty =
+                                        ty_arg.is_none_or(|raw_wanted| {
+                                            let wanted = self.resolve_active_type_term(raw_wanted);
+                                            if wanted == TermId::ANY_TYPE {
+                                                return true;
+                                            }
+                                            if is_typed {
+                                                actual == wanted || actual == TermId::ANY_TYPE
+                                            } else {
+                                                actual == wanted
+                                                    || actual == TermId::ANY_TYPE
+                                                    || (matches!(
+                                                        self.pool().view(ev),
+                                                        TermData::ValInt(_)
+                                                    ) && matches!(
                                                     self.pool().view(wanted),
                                                     TermData::Primitive(
                                                         semantic_pool::Primitive::Integer
@@ -8369,7 +9401,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                                             | semantic_pool::Primitive::U32
                                                             | semantic_pool::Primitive::U64
                                                             | semantic_pool::Primitive::U128
-                                                            | semantic_pool::Primitive::SizedInt { .. }
+                                                            | semantic_pool::Primitive::SizedInt {
+                                                                ..
+                                                            }
                                                             | semantic_pool::Primitive::Usize
                                                             | semantic_pool::Primitive::I8
                                                             | semantic_pool::Primitive::I16
@@ -8379,7 +9413,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                                             | semantic_pool::Primitive::Isize
                                                     )
                                                 ))
-                                    });
+                                            }
+                                        });
                                     if matches_ty {
                                         found = Some(ev);
                                     }
@@ -8409,32 +9444,33 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 };
                 let l_rec = unwrap_obj(args[args.len() - 2]);
                 let r_rec = unwrap_obj(args[args.len() - 1]);
-                let mut entries = match self.pool().view(l_rec) {
-                    TermData::ValRecord(e) => e,
-                    other => {
-                        return Err(VmError::TypeMismatch {
-                            expected: "Object",
-                            detail: format!("object_concat lhs {other:?}"),
-                        });
-                    }
+                let (Some(mut entries), _) =
+                    crate::reflection::extract_object_entries(self.pool(), tid, l_rec)
+                else {
+                    return Err(VmError::TypeMismatch {
+                        expected: "Object",
+                        detail: format!("object_concat lhs {:?}", self.pool().view(l_rec)),
+                    });
                 };
-                match self.pool().view(r_rec) {
-                    TermData::ValRecord(rhs) => entries.extend(rhs),
-                    other => {
-                        return Err(VmError::TypeMismatch {
-                            expected: "Object",
-                            detail: format!("object_concat rhs {other:?}"),
-                        });
-                    }
-                }
-                Ok(self.pool().intern_term(tid, &TermKey::ValRecord(&entries)))
+                let (Some(rhs), _) =
+                    crate::reflection::extract_object_entries(self.pool(), tid, r_rec)
+                else {
+                    return Err(VmError::TypeMismatch {
+                        expected: "Object",
+                        detail: format!("object_concat rhs {:?}", self.pool().view(r_rec)),
+                    });
+                };
+                entries.extend(rhs);
+                Ok(self
+                    .pool()
+                    .intern_term(tid, &TermKey::ValTypedRecord(&entries)))
             }
             "object_append" => {
                 // `(comptime T, Object, ?Symbol, T) -> Object` or `(Object, ?Symbol, T) -> Object`.
-                let (obj_arg, key_arg, val_arg) = if args.len() >= 4 {
-                    (args[1], args[2], args[3])
+                let (ty_arg, obj_arg, key_arg, val_arg) = if args.len() >= 4 {
+                    (Some(args[0]), args[1], args[2], args[3])
                 } else if args.len() == 3 {
-                    (args[0], args[1], args[2])
+                    (None, args[0], args[1], args[2])
                 } else {
                     return Err(VmError::InvalidOperation(
                         "object_append expects (T, Object, ?Symbol, T)".into(),
@@ -8444,14 +9480,13 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
                     _ => obj_arg,
                 };
-                let mut entries = match self.pool().view(rec_term) {
-                    TermData::ValRecord(e) => e,
-                    other => {
-                        return Err(VmError::TypeMismatch {
-                            expected: "Object",
-                            detail: format!("object_append on {other:?}"),
-                        });
-                    }
+                let (Some(mut entries), _) =
+                    crate::reflection::extract_object_entries(self.pool(), tid, rec_term)
+                else {
+                    return Err(VmError::TypeMismatch {
+                        expected: "Object",
+                        detail: format!("object_append on {:?}", self.pool().view(rec_term)),
+                    });
                 };
                 let key = match self.pool().view(key_arg) {
                     TermData::ValOptional { value: None, .. } => SymId::EMPTY,
@@ -8460,15 +9495,23 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     }
                     _ => crate::reflection::extract_sym(self.pool(), key_arg)?,
                 };
-                entries.push((key, val_arg));
-                Ok(self.pool().intern_term(tid, &TermKey::ValRecord(&entries)))
+                let ety = ty_arg
+                    .map(|t| self.resolve_active_type_term(t))
+                    .filter(|&t| t != TermId::ANY_TYPE)
+                    .unwrap_or_else(|| {
+                        crate::reflection::infer_value_type_basic(self.pool(), tid, val_arg)
+                    });
+                entries.push((key, ety, val_arg));
+                Ok(self
+                    .pool()
+                    .intern_term(tid, &TermKey::ValTypedRecord(&entries)))
             }
             "object_replace" => {
                 // `(comptime T, Object, Integer, T) -> Object` or `(Object, Integer, T) -> Object`.
-                let (obj_arg, idx_arg, val_arg) = if args.len() >= 4 {
-                    (args[1], args[2], args[3])
+                let (ty_arg, obj_arg, idx_arg, val_arg) = if args.len() >= 4 {
+                    (Some(args[0]), args[1], args[2], args[3])
                 } else if args.len() == 3 {
-                    (args[0], args[1], args[2])
+                    (None, args[0], args[1], args[2])
                 } else {
                     return Err(VmError::InvalidOperation(
                         "object_replace expects (T, Object, Integer, T)".into(),
@@ -8478,14 +9521,13 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
                     _ => obj_arg,
                 };
-                let mut entries = match self.pool().view(rec_term) {
-                    TermData::ValRecord(e) => e,
-                    other => {
-                        return Err(VmError::TypeMismatch {
-                            expected: "Object",
-                            detail: format!("object_replace on {other:?}"),
-                        });
-                    }
+                let (Some(mut entries), _) =
+                    crate::reflection::extract_object_entries(self.pool(), tid, rec_term)
+                else {
+                    return Err(VmError::TypeMismatch {
+                        expected: "Object",
+                        detail: format!("object_replace on {:?}", self.pool().view(rec_term)),
+                    });
                 };
                 let idx = term_to_usize(self.pool(), idx_arg)?;
                 if idx >= entries.len() {
@@ -8494,8 +9536,17 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         len: entries.len(),
                     });
                 }
-                entries[idx].1 = val_arg;
-                Ok(self.pool().intern_term(tid, &TermKey::ValRecord(&entries)))
+                let ety = ty_arg
+                    .map(|t| self.resolve_active_type_term(t))
+                    .filter(|&t| t != TermId::ANY_TYPE)
+                    .unwrap_or_else(|| {
+                        crate::reflection::infer_value_type_basic(self.pool(), tid, val_arg)
+                    });
+                entries[idx].1 = ety;
+                entries[idx].2 = val_arg;
+                Ok(self
+                    .pool()
+                    .intern_term(tid, &TermKey::ValTypedRecord(&entries)))
             }
             "object_remove" => {
                 let (obj_arg, idx_arg) = if args.len() >= 2 {
@@ -8509,14 +9560,13 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
                     _ => obj_arg,
                 };
-                let mut entries = match self.pool().view(rec_term) {
-                    TermData::ValRecord(e) => e,
-                    other => {
-                        return Err(VmError::TypeMismatch {
-                            expected: "Object",
-                            detail: format!("object_remove on {other:?}"),
-                        });
-                    }
+                let (Some(mut entries), _) =
+                    crate::reflection::extract_object_entries(self.pool(), tid, rec_term)
+                else {
+                    return Err(VmError::TypeMismatch {
+                        expected: "Object",
+                        detail: format!("object_remove on {:?}", self.pool().view(rec_term)),
+                    });
                 };
                 let idx = term_to_usize(self.pool(), idx_arg)?;
                 if idx >= entries.len() {
@@ -8526,7 +9576,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     });
                 }
                 entries.remove(idx);
-                Ok(self.pool().intern_term(tid, &TermKey::ValRecord(&entries)))
+                Ok(self
+                    .pool()
+                    .intern_term(tid, &TermKey::ValTypedRecord(&entries)))
             }
             "object_slice" => {
                 if args.len() < 3 {
@@ -8543,14 +9595,13 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
                     _ => obj_arg,
                 };
-                let entries = match self.pool().view(rec_term) {
-                    TermData::ValRecord(e) => e,
-                    other => {
-                        return Err(VmError::TypeMismatch {
-                            expected: "Object",
-                            detail: format!("object_slice on {other:?}"),
-                        });
-                    }
+                let (Some(entries), _) =
+                    crate::reflection::extract_object_entries(self.pool(), tid, rec_term)
+                else {
+                    return Err(VmError::TypeMismatch {
+                        expected: "Object",
+                        detail: format!("object_slice on {:?}", self.pool().view(rec_term)),
+                    });
                 };
                 let start = term_to_usize(self.pool(), start_arg)?;
                 let end = term_to_usize(self.pool(), end_arg)?;
@@ -8562,7 +9613,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 }
                 Ok(self
                     .pool()
-                    .intern_term(tid, &TermKey::ValRecord(&entries[start..end])))
+                    .intern_term(tid, &TermKey::ValTypedRecord(&entries[start..end])))
             }
             "declaration_span" => {
                 let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);

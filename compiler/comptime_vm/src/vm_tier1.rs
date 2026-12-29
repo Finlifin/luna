@@ -425,8 +425,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         }
                     }
                     res?;
-                    if matches!(op, bc_op::CALL_FULL | bc_op::CALL_INTRINSIC | bc_op::LIST_CONCAT)
-                        && self.arena.should_gc()
+                    if matches!(
+                        op,
+                        bc_op::CALL_FULL | bc_op::CALL_INTRINSIC | bc_op::LIST_CONCAT
+                    ) && self.arena.should_gc()
                     {
                         self.collect_exec_garbage(&regs, &local_slots);
                     }
@@ -1322,9 +1324,17 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     let d = bc.desc_index(word);
                     bc.consts[bc.wide_descs[d] as usize]
                 };
-                // Resolve `const` declarations lazily if constant is a `ValFunction` pointing to a Const.
+                // Resolve `const` declarations lazily if constant is a `ValFunction` pointing to a Const
+                // or a contextual `build.*` sentinel (`build_mode`, `build_target`, `build_features`,
+                // `build_package_metadata`).
                 if let Some(t) = val.as_term() {
                     let rt = self.resolve_active_type_term(t);
+                    if let Some(ctx_val) =
+                        self.try_resolve_contextual_build_val(rt, TermId::ANY_TYPE)?
+                    {
+                        regs[dst] = ctx_val;
+                        return Ok(());
+                    }
                     if rt != t {
                         regs[dst] = ComptimeVal::term(rt);
                         return Ok(());
@@ -1334,6 +1344,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                             if let Ok(meta) = self.host.ensure_decl_meta(decl) {
                                 if meta.kind == fcu::DeclKind::Const {
                                     let cval = self.host.ensure_const_val(decl)?;
+                                    if let Some(ctx_val) =
+                                        self.try_resolve_contextual_build_val(cval.val, cval.ty)?
+                                    {
+                                        regs[dst] = ctx_val;
+                                        return Ok(());
+                                    }
                                     regs[dst] = ComptimeVal::term(cval.val);
                                     return Ok(());
                                 }
@@ -1457,6 +1473,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let field_idx = bc.wide_descs[d];
                 let opt_decl = OptDeclId(bc.wide_descs[d + 1]);
                 let v = self.materialize_val(regs[src1])?;
+                self.record_field_read_provenance(v, field_idx);
                 regs[dst] =
                     eval_field_read_val(&self.arena, self.pool(), v, field_idx, opt_decl.get())?;
             }
@@ -1651,13 +1668,33 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let base = bc.wide_descs[d] as usize;
                 let len = bc.wide_descs[d + 1] as usize;
                 let mut names = Vec::with_capacity(len);
+                let mut types = Vec::with_capacity(len);
                 let mut fields = Vec::with_capacity(len);
                 for i in 0..len {
-                    let opt_sym = semantic_pool::OptSymId(bc.wide_descs[d + 2 + i]);
+                    let opt_sym = semantic_pool::OptSymId(bc.wide_descs[d + 2 + i * 2]);
+                    let raw_ty = TermId(bc.wide_descs[d + 2 + i * 2 + 1]);
+                    let resolved_ty = self.resolve_active_type_term(raw_ty);
+                    let v = self.materialize_val(local_slots[base + i])?;
+                    let is_obj_val = matches!(
+                        self.arena.get(v),
+                        Some(crate::arena::ArenaObj::Object { .. })
+                    ) || v
+                        .as_term()
+                        .is_some_and(|t| matches!(self.pool().view(t), TermData::ValRecord(_)));
+                    let ety = if is_obj_val
+                        && matches!(self.pool().view(resolved_ty), TermData::Record(_))
+                    {
+                        TermId::OBJECT
+                    } else if resolved_ty != TermId::ANY_TYPE {
+                        resolved_ty
+                    } else {
+                        self.arena.infer_val_type(self.pool(), tid, v)
+                    };
                     names.push(opt_sym.get());
-                    fields.push(self.materialize_val(local_slots[base + i])?);
+                    types.push(ety);
+                    fields.push(v);
                 }
-                regs[dst] = self.arena.alloc_object(names, fields)?;
+                regs[dst] = self.arena.alloc_typed_object(names, types, fields)?;
             }
             bc_op::NEW_VARIANT => {
                 let d = bc.desc_index(word);

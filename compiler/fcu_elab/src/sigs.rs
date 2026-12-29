@@ -5173,6 +5173,25 @@ pub fn eval_type_expr(
                         if let Ok(cv) = pt.ensure_const_val(c_decl, exec)
                             && cv.val != TermId::ANY_TYPE
                         {
+                            if let TermData::ValFunction { args: fn_args, .. } = pool.view(cv.val)
+                                && let Some(&first_arg) = fn_args.first()
+                                && let TermData::ValSymbol(bsym) = pool.view(first_arg)
+                                && pool.sym_str(bsym) == "build_mode"
+                            {
+                                let inst = pt.fcu.build_instances.get(file.pkg);
+                                pt.fcu.build_observations.record(
+                                    file.pkg,
+                                    Some(pt.active_unit),
+                                    fcu::BuildObservation {
+                                        owner_pkg_semantic_id: inst.pkg_semantic_id,
+                                        kind: fcu::BuildObservationKind::Mode {
+                                            observed_mode: inst.mode.clone(),
+                                        },
+                                    },
+                                );
+                                let msym = pool.intern_sym(tid, &inst.mode);
+                                return Ok(pool.intern_term(tid, &TermKey::ValSymbol(msym)));
+                            }
                             return Ok(cv.val);
                         }
                     }
@@ -5373,16 +5392,30 @@ pub fn eval_type_expr(
             }
         }
         OwnedExprKind::Object(entries) => {
-            let mut rec: SmallVec<[(fcu::SymId, TermId); 8]> =
+            let mut rec: SmallVec<[(fcu::SymId, TermId, TermId); 8]> =
                 SmallVec::with_capacity(entries.len());
             for ent in entries {
-                if let crate::hir_repr::OwnedObjectEntry::Property(k, ve, _) = ent {
-                    let ksym = pt.fcu.pool.intern_sym(pt.tid, k);
-                    let v = eval_type_expr(exec, pt, file, *ve, scope)?;
-                    rec.push((ksym, v));
-                }
+                let (ksym, ve) = match ent {
+                    crate::hir_repr::OwnedObjectEntry::Property(k, ve, _) => {
+                        (pt.fcu.pool.intern_sym(pt.tid, k), *ve)
+                    }
+                    crate::hir_repr::OwnedObjectEntry::Value(ve) => (fcu::SymId::EMPTY, *ve),
+                };
+                let v = eval_type_expr(exec, pt, file, ve, scope)?;
+                let ety = if let OwnedExprKind::LiteralConversion { suffix, .. } =
+                    &file.expr(ve).kind
+                    && let Some(prim) = crate::ingest::builtin_name_to_primitive(suffix)
+                {
+                    pt.fcu.pool.intern_term(pt.tid, &TermKey::Primitive(prim))
+                } else {
+                    infer_comptime_val_domain(&pt.fcu.pool, v).unwrap_or(TermId::ANY_TYPE)
+                };
+                rec.push((ksym, ety, v));
             }
-            Ok(pt.fcu.pool.intern_term(pt.tid, &TermKey::ValRecord(&rec)))
+            Ok(pt
+                .fcu
+                .pool
+                .intern_term(pt.tid, &TermKey::ValTypedRecord(&rec)))
         }
         OwnedExprKind::Cast(base_e, target_e) => {
             let base_v = eval_type_expr(exec, pt, file, *base_e, scope)?;

@@ -618,50 +618,18 @@ impl FcuElabExecutor {
             _ => return Err(ElabError::MissingData(unit)),
         };
 
-        // Fast path for builtin concentrated bindings (`const Tuple = .Tuple'builtin`, `const target = .build_target'builtin`).
+        // Fast path for builtin concentrated bindings (`const Tuple = .Tuple'builtin`,
+        // `const mode = .build_mode'builtin`, `const target = .build_target'builtin`,
+        // `const features = .build_features'builtin`,
+        // `const package_metadata = .build_package_metadata'builtin`).
+        //
+        // Proposal 0019 §5: NEVER freeze project-specific `build.*` values into the shared
+        // `build` sysroot image! All four contextual bindings store their package-independent
+        // builtin sentinel and resolve dynamically against the defining package's `BuildInstance`.
         if matches!(item.kind, OwnedItemKind::Const { .. })
             && let crate::hir_repr::OwnedExprKind::Builtin(bname) = &file.expr(*init).kind
         {
-            let val = if bname == "build_target" {
-                let arch_sym = pt.fcu.pool.intern_sym(pt.tid, &pt.fcu.target_arch);
-                let os_sym = pt.fcu.pool.intern_sym(pt.tid, &pt.fcu.target_os);
-                let arch_t = pt
-                    .fcu
-                    .pool
-                    .intern_term(pt.tid, &TermKey::ValSymbol(arch_sym));
-                let os_t = pt.fcu.pool.intern_term(pt.tid, &TermKey::ValSymbol(os_sym));
-                let bits_t = pt.fcu.pool.intern_term(
-                    pt.tid,
-                    &TermKey::ValIntI32(pt.fcu.target_pointer_bits as i32),
-                );
-                let mut feat_entries: Vec<(semantic_pool::SymId, TermId)> =
-                    Vec::with_capacity(pt.fcu.target_features.len());
-                for (fname, enabled) in &pt.fcu.target_features {
-                    let fsym = pt.fcu.pool.intern_sym(pt.tid, fname);
-                    let fval = pt.fcu.pool.intern_term(pt.tid, &TermKey::ValBool(*enabled));
-                    feat_entries.push((fsym, fval));
-                }
-                let entries_obj = pt
-                    .fcu
-                    .pool
-                    .intern_term(pt.tid, &TermKey::ValRecord(&feat_entries));
-                let feats_t = pt.fcu.pool.intern_term(
-                    pt.tid,
-                    &TermKey::ValNominal {
-                        ty: TermId::ANY_TYPE,
-                        variant: None,
-                        fields: &[entries_obj],
-                    },
-                );
-                pt.fcu.pool.intern_term(
-                    pt.tid,
-                    &TermKey::ValNominal {
-                        ty: declared_ty,
-                        variant: None,
-                        fields: &[arch_t, os_t, bits_t, feats_t],
-                    },
-                )
-            } else if bname == "Any" {
+            let val = if bname == "Any" {
                 TermId::ANY_TYPE
             } else if bname == "Type" {
                 TermId::TYPE

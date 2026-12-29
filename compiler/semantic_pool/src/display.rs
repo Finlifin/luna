@@ -463,16 +463,29 @@ impl fmt::Display for TermDisplay<'_> {
                 f.write_str(")")
             }
             TermData::ValRecord(fields) => {
-                f.write_str("(record-value (")?;
-                for (i, &(name, val)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(" ")?;
+                if let Some(typed) = pool.view_typed_record(self.1) {
+                    f.write_str("(typed-record-value (")?;
+                    for (i, &(name, ty, val)) in typed.iter().enumerate() {
+                        if i > 0 {
+                            f.write_str(" ")?;
+                        }
+                        f.write_str("(")?;
+                        write_sym(f, pool, name)?;
+                        write!(f, " {} {})", TermDisplay(pool, ty), TermDisplay(pool, val))?;
                     }
-                    f.write_str("(")?;
-                    write_sym(f, pool, name)?;
-                    write!(f, " {})", TermDisplay(pool, val))?;
+                    f.write_str("))")
+                } else {
+                    f.write_str("(record-value (")?;
+                    for (i, &(name, val)) in fields.iter().enumerate() {
+                        if i > 0 {
+                            f.write_str(" ")?;
+                        }
+                        f.write_str("(")?;
+                        write_sym(f, pool, name)?;
+                        write!(f, " {})", TermDisplay(pool, val))?;
+                    }
+                    f.write_str("))")
                 }
-                f.write_str("))")
             }
             TermData::ValNominal {
                 ty,

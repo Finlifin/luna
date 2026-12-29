@@ -658,6 +658,8 @@ pub enum TermKey<'a> {
     ValSymbol(SymId),
     ValTuple(&'a [TermId]),
     ValRecord(&'a [(SymId, TermId)]),
+    /// Typed ordered `meta.Object` entries preserving exact Flurry `(key, entry_type, value)`.
+    ValTypedRecord(&'a [(SymId, TermId, TermId)]),
     ValNominal {
         ty: TermId,
         variant: Option<u32>,

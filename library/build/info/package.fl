@@ -3,7 +3,7 @@ use builtin.{Symbol, Type, bool}
 use meta.List;
 
 pub struct PackageMetadata {
-    features: MetadataFeatures,
+    pub features: MetadataFeatures,
 }
 
 pub struct MetadataFeatures {

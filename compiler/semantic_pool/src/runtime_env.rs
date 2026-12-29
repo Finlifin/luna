@@ -1125,6 +1125,23 @@ pub(crate) fn map_children(
             }
         }
         TermData::ValRecord(mut fields) => {
+            if let Some(mut typed) = pool.view_typed_record(orig) {
+                let mut changed = false;
+                for (_, ty, val) in &mut typed {
+                    let nt = f(*ty, 0);
+                    let nv = f(*val, 0);
+                    if nt != *ty || nv != *val {
+                        *ty = nt;
+                        *val = nv;
+                        changed = true;
+                    }
+                }
+                return if !changed {
+                    orig
+                } else {
+                    pool.intern_term(tid, &TermKey::ValTypedRecord(&typed))
+                };
+            }
             let mut changed = false;
             for (_, val) in &mut fields {
                 let nv = f(*val, 0);

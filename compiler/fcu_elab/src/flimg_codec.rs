@@ -229,6 +229,8 @@ const TTAG_REFINED_CALLBACK: u8 = 55;
 
 const TTAG_COMPUTATION_LAYERED: u8 = 56;
 
+const TTAG_VAL_TYPED_RECORD: u8 = 57;
+
 struct TermFlimgEncoder<'a> {
     fcu: &'a Fcu,
     pkg_id: PackageId,
@@ -784,15 +786,28 @@ impl<'a> TermFlimgEncoder<'a> {
                     self.push_node(TTAG_VAL_LIST_CONCAT, off)
                 }
                 TermData::ValRecord(fields) => {
-                    let mut pairs = Vec::with_capacity(fields.len() * 2);
-                    for (sym, fv) in fields {
-                        pairs.push(self.encode_sym(sym));
-                        pairs.push(self.encode_term(fv, depth + 1));
+                    if let Some(typed) = self.fcu.pool.view_typed_record(term) {
+                        let mut triples = Vec::with_capacity(typed.len() * 3);
+                        for (sym, fty, fv) in typed {
+                            triples.push(self.encode_sym(sym));
+                            triples.push(self.encode_term(fty, depth + 1));
+                            triples.push(self.encode_term(fv, depth + 1));
+                        }
+                        let off = self.builder.term_extra.len() as u32;
+                        self.builder.term_extra.push((triples.len() / 3) as u32);
+                        self.builder.term_extra.extend_from_slice(&triples);
+                        self.push_node(TTAG_VAL_TYPED_RECORD, off)
+                    } else {
+                        let mut pairs = Vec::with_capacity(fields.len() * 2);
+                        for (sym, fv) in fields {
+                            pairs.push(self.encode_sym(sym));
+                            pairs.push(self.encode_term(fv, depth + 1));
+                        }
+                        let off = self.builder.term_extra.len() as u32;
+                        self.builder.term_extra.push((pairs.len() / 2) as u32);
+                        self.builder.term_extra.extend_from_slice(&pairs);
+                        self.push_node(TTAG_VAL_RECORD, off)
                     }
-                    let off = self.builder.term_extra.len() as u32;
-                    self.builder.term_extra.push((pairs.len() / 2) as u32);
-                    self.builder.term_extra.extend_from_slice(&pairs);
-                    self.push_node(TTAG_VAL_RECORD, off)
                 }
                 TermData::ClosureContextValue(elems) => {
                     let encoded: Vec<u32> = elems
@@ -1720,6 +1735,32 @@ fn decode_flimg_term_table(
                         fields.push((sym, fv));
                     }
                     pool.intern_term(ThreadId::MAIN, &TermKey::ValRecord(&fields))
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_VAL_TYPED_RECORD => {
+                let off = d as usize;
+                if off < extra.len() {
+                    let len = extra[off] as usize;
+                    let mut fields = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let base = off + 1 + j * 3;
+                        if base + 2 >= extra.len() {
+                            break;
+                        }
+                        let sym = intern_flimg_str(str_pool, pool, sym_cache, extra[base]);
+                        let fty = decoded
+                            .get(extra[base + 1] as usize)
+                            .copied()
+                            .unwrap_or(TermId::ANY_TYPE);
+                        let fv = decoded
+                            .get(extra[base + 2] as usize)
+                            .copied()
+                            .unwrap_or(TermId::ANY_TYPE);
+                        fields.push((sym, fty, fv));
+                    }
+                    pool.intern_term(ThreadId::MAIN, &TermKey::ValTypedRecord(&fields))
                 } else {
                     TermId::ANY_TYPE
                 }
@@ -3635,6 +3676,7 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
     // global session-wide CSR dependency graphs; avoid serializing every session unit's edges
     // redundantly into every exported upstream package!
     builder.dep_snapshot = None;
+    builder.build_observations = fcu.build_observations.observations_for_pkg(pkg_id);
     builder
 }
 
@@ -3694,6 +3736,10 @@ pub fn mount_upstream_flimg(
 
     if flags.contains(PackageFlags::BUILTIN_IMPL_EXEMPT) {
         fcu.protocols.builtin_implementation_packages.insert(pkg_id);
+    }
+
+    if let Ok(obs) = flimg.build_observations() {
+        fcu.build_observations.record_pkg_batch(pkg_id, &obs);
     }
 
     let local_decl_count = flimg.header().sections[SectionId::DeclTable as usize].elem_count;
