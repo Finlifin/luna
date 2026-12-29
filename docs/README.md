@@ -125,6 +125,7 @@ Flurry separates type values, operational evidence, data representations, and ru
 | Document | Coverage |
 |----------|----------|
 | [Type Values and Identity](type/type-identity.md) | Two levels, declaration identity, type factories, and type relations |
+| [Modal Types (Proposal 0017)](proposal/0017-modal-types.md) | Calculus of error, effect, closure and reachability modalities |
 | [Type ID (Unstable)](type/type_id.md) | Cross-session/cross-package/cross-version 128-bit Merkle ABI identity and `__flurry_stable_since` |
 | [Parameterization and `Any`](type/comptime-gradual-dependent-type.md) | Contextual checking, branch merging, and instance delivery |
 | [Propositional Type Constraints (PTC)](type/propositional-constraints/index.md) | 19 atom families, 11 solver modules, composition, and diagnostics |
@@ -325,7 +326,7 @@ docs/
 ├── program-synthesis/                          # BitVec, matching automata, tensor, combinator IRs
 ├── code-organization/                          # Packages, modules, imports, visibility, sysroot
 ├── style/                                      # Idiomatic style, SOTA performance, API design
-└── proposal/                                   # Numbered architectural proposals (0001–0016)
+└── proposal/                                   # Numbered architectural proposals (0001–0017)
 ```
 
 ---
@@ -451,3 +452,4 @@ Proposals under `docs/proposal/` document major compiler, ABI, concurrency, veri
 | [0014 · Comptime Matching μ-Logic](proposal/0014-comptime-matching-mu-logic.md) | Compile-time proof framework with independent replay kernel |
 | [0015 · Memory and Concurrency Model](proposal/0015-memory-and-concurrency-model.md) | Discussion draft on runtime memory, threads, and structured tasks |
 | [0016 · Reusing Signature Clauses with `template where`](proposal/0016-where-templates.md) | Discussion draft on clause composition, specialization, and renaming |
+| [0017 · A Calculus of Modal Types for Flurry](proposal/0017-modal-types.md) | Discussion draft on modal judgments, reductions and interactions |

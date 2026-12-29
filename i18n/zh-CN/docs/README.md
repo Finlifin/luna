@@ -121,6 +121,7 @@ Flurry 的类型系统将“类型作为编译期值”“命题类型约束（P
 | 文档 | 内容 |
 |------|------|
 | [类型值与身份](type/type-identity.md) | 两层宇宙、声明身份、类型工厂与类型等价关系 |
+| [模态类型（提案 0017）](proposal/0017-modal-types.md) | 错误、效应、闭包与可达性模态的演算规则 |
 | [Type ID（不稳定）](type/type_id.md) | 跨会话 / 跨包 / 跨版本 128 位 Merkle ABI 身份与 `__flurry_stable_since` |
 | [参数化与 Any](type/comptime-gradual-dependent-type.md) | 上下文检查、分支汇合与实例交付 |
 | [PTC](type/propositional-constraints/index.md) | 19 类约束原子、11 个求解模块、组合规则与诊断 |
@@ -420,6 +421,7 @@ Flurry 语言规范与六个内置 sysroot 包协同演进；除 `std` 外，其
 | [0014](proposal/0014-comptime-matching-mu-logic.md) | Matching μ-Logic 编译期证明框架 | 已批准进入阶段 A |
 | [0015](proposal/0015-memory-and-concurrency-model.md) | Flurry 内存模型与并发模型 | 讨论稿 |
 | [0016](proposal/0016-where-templates.md) | 用 `template where` 复用签名子句 | 讨论稿 |
+| [0017](proposal/0017-modal-types.md) | Flurry 的模态类型演算 | 讨论稿 |
 
 ---
 
