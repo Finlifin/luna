@@ -1,3 +1,4 @@
+use mml as ml;
 use mml.{CtInduction, CtTheory, CtV1Judgment, Formula, GlobalTask, Line, ReplayErr, replay}
 use std.panic.{assert, assert_eq}
 use std.prelude.*;
@@ -50,4 +51,34 @@ test public_global_tasks {
     let steps = [Line { conclusion: 0usize, rule: .assume }, Line { conclusion: 1usize, rule: .discharge(0usize) }];
     let result = task.check(steps.as_slice()).unwrap();
     assert(result.assumptions().is_empty());
+}
+
+const target = ml.atom(9u32);
+const region = ml.atom(8u32);
+const reaches = ml.mu() do |x| target.either(x.prev());
+const Reach = ml.Theorem {
+    ml.given { step: region.prev().subset(region), spare: target.subset(target), seed: target.subset(region) },
+    ml.goal(reaches.subset(region)),
+}
+
+const Guided = ml.Theorem {
+    ml.goal(reaches.subset(region)),
+    ml.given { step: region.prev().subset(region), seed: target.subset(region) },
+    ml.by(ml.fact(.seed).merge(ml.fact(.step))),
+}
+
+test public_declarative_theorem {
+    let data = Guided.task_bytes();
+    let proof = Guided.certificate();
+    let manual = ml.replay(data.as_slice(), proof.as_slice()).unwrap();
+    assert_eq(manual.assumptions().len(), 2usize);
+    assert(Reach.try_replay(.limits = ml.Limits { steps: 1usize }) matches error ml.ReplayErr.Budget);
+    let exact = comptime {
+        let names = Reach.dependencies();
+        names.len() == 2 and names[0] == .step and names[1] == .seed
+    }
+    assert(exact);
+    let checked = Reach.replay().unwrap();
+    assert_eq(checked.assumptions()[0usize].*, 0u32);
+    assert_eq(checked.assumptions()[1usize].*, 2u32);
 }

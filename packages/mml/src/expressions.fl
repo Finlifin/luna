@@ -1,0 +1,94 @@
+use meta.{List, NewtypeBuilder, compilation}
+use std.prelude.*;
+use wire.V1Node;
+
+-- Each expression is a self-contained DAG with its root last. Rebasing
+-- during composition preserves sharing, including p.either(p).
+pub struct Pattern {
+    nodes: List<V1Node>,
+    scope: ?Type,
+}
+
+pub struct Inclusion {
+    left: Pattern,
+    right: Pattern,
+}
+
+pub struct FixedPoint {
+    body: Pattern,
+}
+
+pub struct Goal {
+    body: Pattern,
+    upper: Pattern,
+}
+
+pub pure comptime fn atom(symbol: u32) -> Pattern = Pattern { nodes: [.atom(symbol)], scope: null }
+
+pub comptime fn mu(lambda build: %c comptime fn(Pattern) -> Pattern) -> FixedPoint where c: Type.vars.Closure {
+    -- Fresh nominal identity for this invocation, erased before serialization.
+    let token = NewtypeBuilder.new(u8, .name = .MuScope).Build();
+    let body = build(Pattern { nodes: [.bound], scope: token });
+    if body.scope is owner? do {
+        if owner != token {
+            compilation.err("escaped Mml variable in mu body")
+        }
+    }
+    FixedPoint { body: body }
+}
+
+impl Pattern {
+    comptime fn root(self) -> u32 = (self.nodes.len() - 1).as(u32);
+
+    comptime fn check_closed(self) {
+        if self.scope.is_some() {
+            compilation.err("expected a closed Mml pattern")
+        }
+    }
+
+    pub comptime fn prev(self) -> Pattern {
+        Pattern { nodes: self.nodes.appended(.prev(self.root())), scope: self.scope }
+    }
+
+    pub comptime fn either(self, other: Pattern) -> Pattern {
+        var scope = self.scope;
+        if other.scope is token? do {
+            if scope is owner? do {
+                if owner != token {
+                    compilation.err("mixed Mml binder scopes")
+                }
+            }
+            scope = token;
+        }
+        var nodes = self.nodes;
+        var ids: List<u32> = [];
+        for node in other.nodes {
+            let rebased = node match {
+                .prev(i) => V1Node.prev(ids[i.as(Integer)]),
+                .join(i, j) => V1Node.join(ids[i.as(Integer)], ids[j.as(Integer)]),
+                _ => node,
+            }
+            if nodes.index_of(rebased) is found? do {
+                ids.push(found.as(u32));
+            } else {
+                ids.push(nodes.len().as(u32));
+                nodes.push(rebased);
+            }
+        }
+        nodes.push(.join(self.root(), ids.last().unwrap()));
+        Pattern { nodes: nodes, scope: scope }
+    }
+
+    pub comptime fn subset(self, upper: Pattern) -> Inclusion {
+        self.check_closed();
+        upper.check_closed();
+        Inclusion { left: self, right: upper }
+    }
+}
+
+impl FixedPoint {
+    pub comptime fn subset(self, upper: Pattern) -> Goal {
+        upper.check_closed();
+        Goal { body: self.body, upper: upper }
+    }
+}

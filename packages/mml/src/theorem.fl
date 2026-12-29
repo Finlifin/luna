@@ -1,0 +1,164 @@
+use comptime_dsl.{CtSetVar, CtTheory}
+use errors.{Limits, ReplayErr, deliver_replay_alloc, replay_err_message}
+use evidence.Proof;
+use expressions.{Goal, Inclusion, Pattern}
+use induction.{CtInduction, CtRowRef}
+use kernel.CheckedJudgment;
+use meta.{List, Object, compilation}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+
+pub enum Clause {
+    premises(Object),
+    target(Goal),
+    evidence(Proof),
+}
+
+pub comptime fn given(...items: Object) -> Clause = .premises(items);
+pub comptime fn goal(target: Goal) -> Clause = .target(target);
+pub comptime fn by(proof: Proof) -> Clause = .evidence(proof);
+
+struct Assembly {
+    theory: CtTheory,
+}
+
+impl Assembly {
+    comptime fn lower(self, pattern: Pattern, .binder: ?CtSetVar = null) -> !ReplayErr usize {
+        var ids: List<usize> = [];
+        for node in pattern.nodes {
+            let id = node match {
+                .atom(symbol) => self.theory.atom(symbol),
+                .bound => self.theory.use_set(binder.ok_or(ReplayErr.OpenPattern)!)!,
+                .prev(a) => self.theory.prev(ids[a.as(Integer)]),
+                .join(a, b) => self.theory.either(ids[a.as(Integer)], ids[b.as(Integer)]),
+            }
+            ids.push(id);
+        }
+        ids.last().ok_or(ReplayErr.InvalidEncoding)
+    }
+
+    comptime fn statement(self, target: Goal, premises: List<Inclusion>) -> !ReplayErr CtInduction {
+        let x = self.theory.open_set();
+        let body = self.lower(target.body, .binder = x)!;
+        let root = self.theory.close_least(x, body)!;
+        let upper = self.lower(target.upper)!;
+        let conclusion = self.theory.implies(root, upper);
+        var facts: List<usize> = [];
+        for p in premises {
+            let left = self.lower(p.left)!;
+            let right = self.lower(p.right)!;
+            facts.push(self.theory.implies(left, right));
+        }
+        self.theory.induction(conclusion, .premises = facts)
+    }
+
+    comptime fn encode(self, task: CtInduction, keys: List<Symbol>, evidence: Proof) -> !ReplayErr List<u8> {
+        var proof = task.proof();
+        var rows: List<CtRowRef> = [];
+        for step in evidence.steps {
+            let row = step match {
+                .premise(name) => {
+                    let slot? = keys.index_of(name) else { compilation.err(meta.str_concat("unknown Mml premise: ", meta.symbol_to_str(name))) }
+
+                    -- Distinct names can denote equal inclusions. Respect the exact slot.
+                    proof.emit(.fact(slot.as(u32)))!
+                },
+                .identity(p) => proof.refl(self.lower(p)!)!,
+                .merge(a, b) => proof.merge(rows[a], rows[b])!,
+            }
+            rows.push(row);
+        }
+        proof.park(rows.last().ok_or(ReplayErr.Unfinished)!)
+    }
+}
+
+pub pure comptime fn Theorem(...parts: List<Clause>) -> Type {
+    var evidence: ?Proof = null;
+    var target: ?Goal = null;
+    var keys: List<Symbol> = [];
+    var premises: List<Inclusion> = [];
+    for part in parts {
+        part match {
+            .evidence(proof) => {
+                if evidence.is_some() {
+                    compilation.err("duplicate Mml by clause")
+                }
+                evidence = proof;
+            },
+            .target(g) => {
+                if target.is_some() {
+                    compilation.err("duplicate Mml goal")
+                }
+                target = g;
+            },
+            .premises(items) => {
+                for i in 0..items.len() {
+                    let name? = items.key(i) else { compilation.err("Mml premises must be named") }
+                    if keys.contains(name) {
+                        compilation.err(meta.str_concat("duplicate Mml premise: ", meta.symbol_to_str(name)))
+                    }
+                    let p? = items.value(i, Inclusion) else {
+                        compilation.err(meta.str_concat("expected an Mml inclusion for premise ", meta.symbol_to_str(name)))
+                    }
+                    keys.push(name);
+                    premises.push(p);
+                }
+            },
+        }
+    }
+    let g? = target else { compilation.err("missing Mml goal") }
+    var assembly = Assembly { theory: CtTheory.new() }
+    let task = assembly.statement(g, premises)! {
+        e => compilation.err(replay_err_message(e)),
+    }
+    let candidate = evidence match {
+        proof? => assembly.encode(task, keys, proof),
+        null => task.synthesize(),
+    }
+    let code = candidate! {
+        .Unfinished => compilation.err("cannot prove Mml goal from the given premises"),
+        e => compilation.err(replay_err_message(e)),
+    }
+    let checked = task.require(code);
+    var used: List<Symbol> = [];
+    for id in checked.used_assumptions {
+        used.push(keys[id.as(Integer)]);
+    }
+    let n = checked.canonical_task.len().as(usize);
+    let m = code.len().as(usize);
+    Plan<n, m, checked.canonical_task, code, used>
+}
+
+struct Plan where N: usize, M: usize, task: List<u8>, code: List<u8>, names: List<Symbol> {}
+
+fn materialize(comptime N: usize, comptime bytes: List<u8>) -> defer Array<u8, N> {
+    comptime { Array<u8, N>.from_comptime_list(bytes) }
+}
+
+impl Plan<N, M, task, code, names> where N: usize, M: usize, task: List<u8>, code: List<u8>, names: List<Symbol> {
+    pub pure comptime fn dependencies() -> List<Symbol> = names;
+
+    pub fn task_bytes() -> Array<u8, N> = materialize(N, task);
+
+    pub fn certificate() -> Array<u8, M> = materialize(M, code);
+
+    pub fn try_replay(.limits: Limits = Limits {}) -> ![AllocErr, ReplayErr] CheckedJudgment<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let data = Self.task_bytes();
+        let proof = Self.certificate();
+        kernel.try_replay<.A = A, .allocator = allocator>(data.as_slice(), proof.as_slice(), .limits = limits)
+    }
+
+    pub fn replay(.limits: Limits = Limits {}) -> !DecideAllocErr(allocator) !ReplayErr CheckedJudgment<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_replay_alloc<allocator>(Self.try_replay<.A = A, .allocator = allocator>(.limits = limits))
+    }
+}

@@ -16,9 +16,12 @@ pub use comptime_dsl.{
 pub use comptime_task.{CtGlobalTask, CtTheoremArtifact}
 pub use deduction.{Line, Rule, Sequent, derive_global, try_derive_global}
 pub use errors.{Limits, ReplayErr}
+pub use evidence.{Proof, fact, refl}
+pub use expressions.{FixedPoint, Goal, Inclusion, Pattern, atom, mu}
 pub use imports.{GlobalTask, TheoremArtifact}
 pub use induction.{CtInduction, CtProof, CtRowRef}
 pub use kernel.{CheckedJudgment, replay, try_replay}
+pub use theorem.{Clause, Theorem, by, given, goal}
 pub use wire.{
     V1Fact,
     V1Node,
@@ -36,3 +39,4 @@ pub use wire.{
 use comptime_tests;
 use deduction_tests;
 use tests;
+use theorem_tests;
