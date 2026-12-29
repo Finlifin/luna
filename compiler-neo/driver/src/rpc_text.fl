@@ -88,16 +88,127 @@ derive Clone, Copy, Eq, Debug for Position;
 
 fn units(ch: char) -> usize = if ch.as_u32() > 0xffffu32 { 2usize } else { 1usize }
 
-fn byte_to_utf16(map: *SourceMap, file: FileId, byte: usize) -> ?Position {
+-- Reusable monotonic UTF-16 line cursor. Within a single line, forward queries
+-- advance from the previous character boundary in O(delta) instead of rescanning
+-- from line start, keeping very long single lines O(N) total.
+struct LineCursor {
+    file: ?FileId = null,
+    line: usize = 0usize,
+    byte: usize = 0usize,
+    column: usize = 0usize,
+}
+
+derive Clone, Copy for LineCursor;
+
+fn byte_to_utf16_cached(
+    map: *SourceMap,
+    file: FileId,
+    byte: usize,
+    cursor: *LineCursor,
+) -> ?Position
+where
+    requires separated(map, cursor),
+{
     let line = map.byte_line_index(file, byte)?;
-    let start = map.line(file, line)?.byte_start;
-    let text = map.slice_bytes(file, start, byte)?;
-    var n = 0usize;
+    let line_start = map.line(file, line)?.byte_start;
+    let reuse = cursor.file.* == file and cursor.line.* == line and byte >= cursor.byte.*;
+    let from = if reuse { cursor.byte.* } else { line_start }
+    var n = if reuse { cursor.column.* } else { 0usize }
+    let text = map.slice_bytes(file, from, byte)?;
+    var at = from;
     for ch in text.chars() {
         break while ch == '\n' or ch == '\r';
         n += units(ch);
+        at += ch.len_utf8();
     }
+    cursor.file.* = file;
+    cursor.line.* = line;
+    cursor.byte.* = at;
+    cursor.column.* = n;
     Position { line: line, column: n }
+}
+
+fn byte_to_utf16(map: *SourceMap, file: FileId, byte: usize) -> ?Position {
+    var cursor = LineCursor {}
+    byte_to_utf16_cached(map, file, byte, cursor.ref)
+}
+
+-- Per-response file-to-SourceMap cache using editor line breaks (CR, LF, CRLF).
+-- Each referenced file is read and line-indexed at most once, and consecutive hits
+-- in the same file avoid both HashMap lookup and String allocation.
+struct TextIndexCache {
+    map: SourceMap = SourceMap.new(.line_breaks = .editor),
+    cursor: LineCursor = LineCursor {},
+    last_path: String = String.new(),
+    last_path_id: ?FileId = null,
+}
+
+impl TextIndexCache {
+    fn new() -> Self = Self {}
+
+    fn add_text(*self, file: str, text: str) -> ?FileId {
+        if self.last_path_id.* is cached? do {
+            return cached while self.last_path.as_str() == file;
+        }
+        if self.map.latest(file) is cached? do {
+            self.last_path.* = String.from_str(file);
+            self.last_path_id.* = cached;
+            return cached;
+        }
+        let id = self.map.try_add(file, text)! {
+            _ => return null,
+        }
+        self.last_path.* = String.from_str(file);
+        self.last_path_id.* = id;
+        id
+    }
+
+    fn ensure(*self, engine: *engine.DriverEngine, file: str) -> ?FileId
+    where
+        requires separated(self, engine),
+    {
+        if self.last_path_id.* is cached? do {
+            return cached while self.last_path.as_str() == file;
+        }
+        if self.map.latest(file) is cached? do {
+            self.last_path.* = String.from_str(file);
+            self.last_path_id.* = cached;
+            return cached;
+        }
+        let text = engine.read_text(file)! {
+            _ => return null,
+        }
+        let id = self.map.try_add(file, text.as_str())! {
+            _ => return null,
+        }
+        self.last_path.* = String.from_str(file);
+        self.last_path_id.* = id;
+        id
+    }
+
+    fn locate_id(*self, id: FileId, byte: usize) -> ?Position =
+        byte_to_utf16_cached(self.map, id, byte, self.cursor);
+
+    fn byte_to_utf16(*self, engine: *engine.DriverEngine, file: str, byte: usize) -> ?Position
+    where
+        requires separated(self, engine),
+    {
+        let id = self.ensure(engine, file)?;
+        byte_to_utf16_cached(self.map, id, byte, self.cursor)
+    }
+
+    fn utf16_to_byte_id(*self, id: FileId, pos: Position) -> ?usize =
+        utf16_to_byte(self.map, id, pos);
+
+    fn utf16_to_byte_file(*self, engine: *engine.DriverEngine, file: str, pos: Position) -> ?usize
+    where
+        requires separated(self, engine),
+    {
+        let id = self.ensure(engine, file)?;
+        utf16_to_byte(self.map, id, pos)
+    }
+
+    fn line_count_id(*self, id: FileId) -> ?usize = self.map.line_count(id);
 }
 
 fn utf16_to_byte(map: *SourceMap, file: FileId, pos: Position) -> ?usize {
@@ -325,6 +436,7 @@ fn hidden(code: luna_base.DiagCode, ignore_resolve_errors: bool) -> bool {
 -- Lazily index each referenced snapshot once, including related files.
 struct EditorPositions {
     map: SourceMap = SourceMap.new(.line_breaks = .editor),
+    cursor: LineCursor = LineCursor {},
     ids: std.collections.HashMap<usize, FileId> = std.collections.HashMap<usize, FileId>.new(),
 }
 
@@ -340,7 +452,7 @@ impl EditorPositions {
             let _ = self.ids.insert(file.index(), id);
             id
         }
-        byte_to_utf16(self.map, local, byte)
+        byte_to_utf16_cached(self.map, local, byte, self.cursor)
     }
 }
 

@@ -9,7 +9,7 @@ use requests.SemanticRequest;
 use rpc.Session;
 use rpc_json.Json;
 use rpc_status.RpcErr;
-use rpc_text.{byte_to_utf16, position, project_root, range, utf16_to_byte}
+use rpc_text.{TextIndexCache, position, project_root, range, utf16_to_byte}
 use source_map.{FileId, SourceMap}
 use std.prelude.*;
 
@@ -75,9 +75,9 @@ fn handle(
         return error RpcErr.ContentModified while expected != version;
     }
     return String.from_str("[]") while not session.workspace.versioned_edits.* or not (requested(json, p)!);
-    var source = SourceMap.new(.line_breaks = .editor);
-    let local = source.add(file, current);
-    let selection = Selection.read(json, p, source.ref, local).ok_or(RpcErr.InvalidParams)!;
+    var index = TextIndexCache.new();
+    let local = index.add_text(file, current).ok_or(RpcErr.Internal)!;
+    let selection = Selection.read(json, p, index.ref.map, local).ok_or(RpcErr.InvalidParams)!;
     let uri = String.from_str(name);
     let req = SemanticRequest {
         path: project_root(file, .vfs = engine.fs),
@@ -106,14 +106,14 @@ fn handle(
             let start = span.start.as(usize);
             let end = start + span.len.as(usize);
             continue while not selected and not selection.intersects(start, end);
-            let before? = source.slice_bytes(local, start, end) else { continue; }
+            let before? = index.ref.map.slice_bytes(local, start, end) else { continue; }
             continue while before == fix.replacement.as_str();
-            let from? = byte_to_utf16(source.ref, local, start) else { continue; }
-            let to? = byte_to_utf16(source.ref, local, end) else { continue; }
+            let from? = index.ref.locate_id(local, start) else { continue; }
+            let to? = index.ref.locate_id(local, end) else { continue; }
 
             -- CRLF has no addressable midpoint in the editor.
-            continue while utf16_to_byte(source.ref, local, from) != start
-                or utf16_to_byte(source.ref, local, to) != end;
+            continue while index.ref.utf16_to_byte_id(local, from) != start
+                or index.ref.utf16_to_byte_id(local, to) != end;
             if not first {
                 out.push_str(",");
             }
