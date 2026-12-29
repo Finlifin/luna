@@ -105,29 +105,33 @@ impl:fixed_point CtTheory {
             let (a, b) = dag.implication(f)!;
             facts.push(V1Fact { lhs: dag.closed(a)!, rhs: dag.closed(b)! });
         }
-        let bytes = ct_export_v1_task(dag.nodes, facts, dag.id(body)!.index, dag.closed(upper)!);
-        CtInduction { bytes: bytes, premises: premises, ids: dag.ids }
+        CtInduction { nodes: dag.nodes, facts: facts, body: dag.id(body)!.index, upper: dag.closed(upper)!, premises: premises, ids: dag.ids }
     }
 }
 
 -- A fixed MMT1 task. A proof can cite premises, never register new ones.
 pub struct CtInduction {
-    bytes: List<u8>,
+    nodes: List<V1Node>,
+    facts: List<V1Fact>,
+    body: u32,
+    upper: u32,
     premises: List<usize>,
     ids: Map<usize, Projected>,
 }
 
+impl use synthesis.search;
+
 impl CtInduction {
-    pub pure comptime fn encode(self) -> List<u8> = self.bytes;
+    pub pure comptime fn encode(self) -> List<u8> = ct_export_v1_task(self.nodes, self.facts, self.body, self.upper);
 
     pub pure comptime fn proof(self) -> CtProof = CtProof { task: self, steps: [] }
 
     pub comptime fn replay(self, certificate: List<u8>, .limits: Limits = Limits {}) -> !ReplayErr CtV1Judgment {
-        ct_replay_v1(self.bytes, certificate, .limits = limits)
+        ct_replay_v1(self.encode(), certificate, .limits = limits)
     }
 
     pub comptime fn require(self, certificate: List<u8>, .limits: Limits = Limits {}) -> CtV1Judgment {
-        require_replayed_v1(self.bytes, certificate, .limits = limits)
+        require_replayed_v1(self.encode(), certificate, .limits = limits)
     }
 }
 
@@ -166,6 +170,6 @@ impl CtProof {
 
     pub comptime fn park(self, root: CtRowRef) -> !ReplayErr List<u8> {
         return error ReplayErr.BadReference while root.index.as(Integer) >= self.steps.len();
-        ct_export_v1_proof(self.task.bytes, self.steps.appended(.park(root.index)))
+        ct_export_v1_proof(self.task.encode(), self.steps.appended(.park(root.index)))
     }
 }

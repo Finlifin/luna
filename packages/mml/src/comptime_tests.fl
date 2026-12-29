@@ -145,8 +145,9 @@ comptime fn reachability() -> !ReplayErr Tuple<List<u8>, List<u8>> {
     let next = proof.fact(step)!;
     let both = proof.merge(base, next)!;
     let code = proof.park(both)!;
+    let automatic = task.synthesize()!;
     let _ = task.require(code);
-    (task.encode(), code)
+    (task.encode(), automatic)
 }
 
 const CT_BYTES: Tuple<List<u8>, List<u8>> = comptime {
@@ -286,5 +287,49 @@ comptime fn theorem_round_trip() -> !ReplayErr bool {
 
 test comptime_import_recomputes_ordered_dependencies {
     let ok = comptime { theorem_round_trip().unwrap() }
+    assert(ok);
+}
+
+comptime fn synthesis_cases() -> !ReplayErr bool {
+    var t = CtTheory.new();
+    let a = t.atom(7u32);
+    let b = t.atom(8u32);
+    let x = t.open_set();
+    let body = t.either(a, t.use_set(x)!);
+    let mu = t.close_least(x, body)!;
+
+    -- Substitution identifies the two leaves. One refl, one merge and one park suffice.
+    let closed = t.induction(t.implies(mu, a), .premises = [t.implies(a, a)])!;
+    let code = closed.synthesize()!;
+    let result = closed.replay(code, .limits = Limits { steps: 3usize })!;
+    return false while not result.used_assumptions.is_empty();
+
+    -- An unrelated upper bound cannot justify the missing branch.
+    let goal = t.implies(mu, b);
+    let missing = t.induction(goal, .premises = [t.implies(a, a)])!;
+    return false while not is_replay_err(missing.synthesize(), ReplayErr.Unfinished);
+
+    -- The substituted union itself can be a premise, even without proofs of its leaves.
+    let whole = t.implies(t.either(a, b), b);
+    let direct = t.induction(goal, .premises = [t.implies(b, b), whole, whole])!;
+    let matched = direct.replay(direct.synthesize()!, .limits = Limits { steps: 2usize })!;
+    return false while not matched.used_assumptions.as(ComptimeEq).eq([1u32]);
+
+    -- Neither the compound upper bound nor its predecessor has to precede the body.
+    let y = t.open_set();
+    var part = t.prev(t.use_set(y)!);
+    for _ in 0..8 {
+        part = t.either(part, part);
+    }
+    let looped = t.close_least(y, part)!;
+    let upper = t.prev(b);
+    let step = t.implies(t.prev(upper), upper);
+    let shared = t.induction(t.implies(looped, upper), .premises = [step])!;
+    let checked = shared.replay(shared.synthesize()!, .limits = Limits { steps: 10usize })!;
+    checked.used_assumptions.as(ComptimeEq).eq([0u32])
+}
+
+test synthesis_resolves_substitution_and_reuses_shared_rows {
+    let ok = comptime { synthesis_cases().unwrap() }
     assert(ok);
 }

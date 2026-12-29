@@ -22,7 +22,8 @@ comptime fn prove_reachability() -> !ReplayErr CtV1Judgment {
     let step = t.implies(t.prev(region), region);
     let spare = t.implies(target, target);
     let task = t.induction(goal, .premises = [step, spare, seed])!;
-    check_union(task, seed, step)
+    let _ = check_union(task, seed, step)!;
+    task.require(task.synthesize()!)
 }
 
 test public_induction_api {

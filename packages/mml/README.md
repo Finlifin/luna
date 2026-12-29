@@ -4,7 +4,7 @@
 
 ## 从一个可达性证明开始
 
-要证明 $\mu X. (T \cup \operatorname{Pre}(X)) \subseteq I$，先声明两条前提 $\operatorname{Pre}(I) \subseteq I$ 和 $T \subseteq I$。再按并集左右分支的顺序引用它们。公式由 `CtTheory` 驻留，证明行由 `CtProof` 编号。
+要证明 $\mu X. (T \cup \operatorname{Pre}(X)) \subseteq I$，先声明两条前提 $\operatorname{Pre}(I) \subseteq I$ 和 $T \subseteq I$。调用 `synthesize()` 自动生成候选证书，再用 `require` 在编译期重放。
 
 ```flurry
 use mml.{CtTheory, CtV1Judgment, ReplayErr}
@@ -21,13 +21,21 @@ comptime fn prove_reachability() -> !ReplayErr CtV1Judgment {
     let step = t.implies(t.prev(region), region);
 
     let task = t.induction(goal, .premises = [step, seed])!;
-    var proof = task.proof();
-    let base = proof.fact(seed)!;
-    let next = proof.fact(step)!;
-    let both = proof.merge(base, next)!;
-    let certificate = proof.park(both)!;
-    task.require(certificate)
+    task.require(task.synthesize()!)
 }
+```
+
+`synthesize()` 将上界代入不动点体。它优先使用自反性，其次引用首条完全匹配的前提，最后尝试拆分并集并复用共享子证明。没有依据的分支返回 `ReplayErr.Unfinished`。生成过程不会新增前提，也不会替代重放检查。
+
+需要指定证明路径时，可将最后一行换成以下代码。
+
+```flurry
+var proof = task.proof();
+let base = proof.fact(seed)!;
+let next = proof.fact(step)!;
+let both = proof.merge(base, next)!;
+let certificate = proof.park(both)!;
+task.require(certificate)
 ```
 
 - `t.induction` 将目标和前提可达的正片段投影到 MMT1。目标必须是最小不动点到封闭上界的蕴含，前提必须是封闭的蕴含。省略 `.premises` 表示无前提。通用演算使用下文的 `t.task`。

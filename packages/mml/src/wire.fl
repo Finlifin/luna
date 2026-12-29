@@ -1,4 +1,5 @@
 use errors.ReplayErr;
+use meta.ComptimeEq;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
@@ -16,6 +17,17 @@ pub enum V1Node {
 }
 
 derive Clone, Copy, Eq, Hash, Debug for V1Node;
+
+comptime impl ComptimeEq for V1Node {
+    pure comptime fn eq(self, other: Self) -> bool {
+        self match {
+            .atom(a) => other matches .atom(b) if a == b,
+            .bound => other matches .bound,
+            .prev(a) => other matches .prev(b) if a == b,
+            .join(a, b) => other matches .join(c, d) if a == c and b == d,
+        }
+    }
+}
 
 {-
     Closed global inclusion premise `lhs <= rhs` in wire format v1.

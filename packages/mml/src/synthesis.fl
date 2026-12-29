@@ -1,0 +1,84 @@
+use errors.ReplayErr;
+use induction.{CtInduction, CtRowRef}
+use meta.{List, Map, Set}
+use std.prelude.*;
+use wire.{V1Node, V1Step}
+
+{-
+    Match F(I) against the fixed task without adding nodes. If a substituted
+    subterm is absent, no existing parent can contain it. A union can still
+    be proved by merging the two branches without naming the union in MMT1.
+-}
+comptime fn lookup(node: V1Node, upper: u32, ids: Map<V1Node, u32>, known: List<?u32>) -> ?u32 {
+    node match {
+        .atom(_) => ids.get(node),
+        .bound => upper,
+        .prev(a) => ids.get(.prev(known[a.as(Integer)]?)),
+        .join(a, b) => ids.get(.join(known[a.as(Integer)]?, known[b.as(Integer)]?)),
+    }
+}
+
+impl:search CtInduction {
+    -- Synthesis constructs an untrusted candidate. Only replay checks it.
+    pub comptime fn synthesize(self) -> !ReplayErr List<u8> {
+        var ids = Map<V1Node, u32>.new();
+        for i in 0..self.nodes.len() {
+            let _ = ids.insert(self.nodes[i], i.as(u32));
+        }
+        var direct = Map<u32, V1Step>.new();
+        let _ = direct.insert(self.upper, .refl(self.upper));
+        for i in 0..self.facts.len() {
+            let fact = self.facts[i];
+            if fact.rhs == self.upper {
+                let _ = direct.get_or_insert(fact.lhs, .fact(i.as(u32)));
+            }
+        }
+
+        var known: List<?u32> = [];
+        let count = self.body.as(Integer) + 1;
+        for i in 0..count {
+            known.push(lookup(self.nodes[i], self.upper, ids, known));
+        }
+
+        -- Prefer a direct proof of a whole subtree over expanding its leaves.
+        var needed = Set<u32>.new();
+        let _ = needed.insert(self.body);
+        var end = count;
+        while end > 0 {
+            end -= 1;
+            continue while not needed.contains(end.as(u32));
+            if known[end] is id? do {
+                continue while direct.contains_key(id);
+            }
+            let .join(a, b) = self.nodes[end] else { return error ReplayErr.Unfinished; }
+            let _ = needed.insert(a);
+            let _ = needed.insert(b);
+        }
+
+        var proof = self.proof();
+        var rows = Map<u32, CtRowRef>.new();
+        var leaves = Map<u32, CtRowRef>.new();
+        for i in 0..count {
+            let key = i.as(u32);
+            continue while not needed.contains(key);
+            if known[i] is id? do {
+                -- Distinct original nodes can coincide after substitution.
+                if leaves.get(id) is row? do {
+                    let _ = rows.insert(key, row);
+                    continue;
+                }
+                if direct.get(id) is step? do {
+                    let row = proof.emit(step)!;
+                    let _ = leaves.insert(id, row);
+                    let _ = rows.insert(key, row);
+                    continue;
+                }
+            }
+            let .join(a, b) = self.nodes[i] else { return error ReplayErr.Unfinished; }
+            let left = rows.get(a).ok_or(ReplayErr.BadReference)!;
+            let right = rows.get(b).ok_or(ReplayErr.BadReference)!;
+            let _ = rows.insert(key, proof.merge(left, right)!);
+        }
+        proof.park(rows.get(self.body).ok_or(ReplayErr.Unfinished)!)
+    }
+}
