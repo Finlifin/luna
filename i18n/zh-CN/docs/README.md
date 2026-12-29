@@ -67,6 +67,7 @@ Flurry 是一门面向系统级编程的语言，在程序正确性、运行时�
 | [高阶接口](functions/higher-order-functions.md) | `%c fn`、环境传递与回调契约 |
 | [Inline 与 quote fn](functions/inline-and-quote.md) | 确定性接入、上下文替换与实参单次求值 |
 | [函数模板与测试模板](functions/templates.md) | 签名复用、正文接入、初始化和清理 |
+| [子句模板（提案 0016）](proposal/0016-where-templates.md) | 复用子句参数、默认值和约束的讨论稿 |
 | [函数级模式](functions/pattern-functions.md) | `case` 参数、多输入分派与 quoted arm |
 
 ### Trait 与多态接口
@@ -417,6 +418,8 @@ Flurry 语言规范与六个内置 sysroot 包协同演进；除 `std` 外，其
 | [0012](proposal/0012-ho-dosl-nir-verification.md) | HO-DOSL 与 NIR 验证 | 形式化验证架构规格 |
 | [0013](proposal/0013-pipeline-projection-and-native-compilation-stack.md) | 流水线投影与原生编译栈 | 原生编译管线规格 |
 | [0014](proposal/0014-comptime-matching-mu-logic.md) | Matching μ-Logic 编译期证明框架 | 已批准进入阶段 A |
+| [0015](proposal/0015-memory-and-concurrency-model.md) | Flurry 内存模型与并发模型 | 讨论稿 |
+| [0016](proposal/0016-where-templates.md) | 用 `template where` 复用签名子句 | 讨论稿 |
 
 ---
 

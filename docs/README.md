@@ -67,6 +67,7 @@ Functions in Flurry support staged parameter clauses, named argument supply, imp
 | [Higher-Order Interfaces](functions/higher-order-functions.md) | `%c fn`, environment passing, and callback contracts |
 | [Inline and `quote fn`](functions/inline-and-quote.md) | Deterministic splicing, contextual substitution, and single evaluation of arguments |
 | [Function and Test Templates](functions/templates.md) | Signature reuse, body integration, initialization, and teardown |
+| [Where Templates (Proposal 0016)](proposal/0016-where-templates.md) | Discussion draft on reusing clause parameters, defaults, and constraints |
 | [Function-Level Patterns](functions/pattern-functions.md) | `case` parameters, multi-input dispatch, and quoted arms |
 
 ### Traits, Implementations, and Dynamic Interfaces
@@ -324,7 +325,7 @@ docs/
 ├── program-synthesis/                          # BitVec, matching automata, tensor, combinator IRs
 ├── code-organization/                          # Packages, modules, imports, visibility, sysroot
 ├── style/                                      # Idiomatic style, SOTA performance, API design
-└── proposal/                                   # Numbered architectural proposals (0001–0014)
+└── proposal/                                   # Numbered architectural proposals (0001–0016)
 ```
 
 ---
@@ -448,3 +449,5 @@ Proposals under `docs/proposal/` document major compiler, ABI, concurrency, veri
 | [0012 · HO-DOSL NIR Verification](proposal/0012-ho-dosl-nir-verification.md) | Higher-order separation logic verification over NIR |
 | [0013 · Pipeline Projection and Native Compilation Stack](proposal/0013-pipeline-projection-and-native-compilation-stack.md) | Native compilation stack integration for pipeline projection |
 | [0014 · Comptime Matching μ-Logic](proposal/0014-comptime-matching-mu-logic.md) | Compile-time proof framework with independent replay kernel |
+| [0015 · Memory and Concurrency Model](proposal/0015-memory-and-concurrency-model.md) | Discussion draft on runtime memory, threads, and structured tasks |
+| [0016 · Reusing Signature Clauses with `template where`](proposal/0016-where-templates.md) | Discussion draft on clause composition, specialization, and renaming |
