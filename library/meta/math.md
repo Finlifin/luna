@@ -1,7 +1,7 @@
 # meta.math
 
-`builtin.math` supplies runtime operations; `meta.math` supplies their
-`pure comptime fn` counterparts. Both use the public primitive type aliases.
+The scalar functions in `builtin.math` have `pure comptime fn` counterparts
+in `meta.math`. Both use the public primitive type aliases.
 The comptime module is explicitly qualified as `meta.math`, so importing the
 meta prelude does not replace the default runtime `math` module.
 
@@ -21,12 +21,12 @@ pure comptime fn reversed_mask() -> u8 {
 }
 ```
 
-The arithmetic scalar domain matches `builtin.math`: IEEE `f32`/`f64`,
+As in `builtin.math`, the scalar wrappers support IEEE `f32`/`f64`,
 `f16`/`bf16` for the operations detailed below, fixed-width integers, and
 `usize`/`isize` with an explicitly selected compilation target.
-It does not convert the arbitrary-precision `Integer` or decimal `Float` to a
-machine scalar implicitly. Extending those domains requires their own numeric
-contracts and implementations; they are not implemented by this module yet.
+These wrappers do not implicitly convert arbitrary-precision `Integer` or
+decimal `Float` values to machine scalars. The [algorithms](#algorithms)
+have their own input domains, including exact integers.
 
 | Domain | Operations |
 | --- | --- |
@@ -106,11 +106,18 @@ and a binary16 fused result whose unfused product would overflow. The
 this coverage does not extend the admitted domain of transcendental or
 `powi` wrappers to half formats.
 
-## Ordered list search
+## Algorithms
 
-`meta.math.algo` searches a `meta.List<T>` at comptime. Indices and insertion
-positions are exact `Integer` values. The default order is ascending
-`ComptimeOrd`. Pass the key by value.
+Use `meta.math.algo` for compile-time operations. List transformations
+return new values and leave the input unchanged. Indices use `Integer`.
+The [runtime algorithms](../builtin/math.md#运行时算法) operate on slices.
+To merge two sorted runs at compile time, pass the two lists to `merge`.
+Only the runtime API provides `inplace_merge`.
+
+### Ordered list search
+
+Searches take a `meta.List<T>` in ascending `ComptimeOrd` order by default.
+Pass the key by value.
 
 ```flurry
 comptime fn count_threes() -> Integer {
@@ -220,7 +227,8 @@ and null on a miss.
 `edit_distance` counts unit insertions, deletions and substitutions.
 `longest_common_subsequence` and `longest_increasing_subsequence` return
 indices into the first input. Increasing means strictly increasing. The
-corresponding `_length` functions avoid reconstructing the indices.
+functions `longest_common_subsequence_length` and
+`longest_increasing_subsequence_length` skip index reconstruction.
 All workspace is local to the comptime invocation. List updates and
 comparisons consume the usual comptime budget.
 
@@ -232,12 +240,14 @@ returns a full permutation. `reservoir_sample(k, next, draw)` consumes
 `next() -> ?T` until exhaustion and returns at most k items. A zero capacity
 makes no calls. Invalid counts and out-of-range draws yield `SampleErr`.
 
-## 傅里叶变换与卷积
+### Fourier transforms and convolution
 
-`fft(values)` 和 `ifft(values)` 接受按实部、虚部排列的
-`List<Tuple<f64, f64>>`，返回变换后的新列表。正变换采用负指数且不缩放，
-逆变换采用正指数并按长度归一化。空列表和单元素保持不变。
-其余长度必须是 2 的幂，否则返回 null。
+`fft(values)` and `ifft(values)` return a new `List<Tuple<f64, f64>>`
+of real and imaginary pairs. The forward transform uses a negative exponent
+without scaling. The inverse uses a positive exponent and divides by the
+length. Empty and single-element lists are unchanged. Other lengths must
+be powers of two or the result is null.
 
-`convolution(left, right)` 对两个 `List<f64>` 直接计算线性卷积。
-任一输入为空时返回空列表，否则结果长度为 m + n − 1。
+`convolution(left, right)` computes the linear convolution of two real
+`List<f64>` inputs directly. The result is empty if either input is empty.
+Otherwise its length is m + n − 1.

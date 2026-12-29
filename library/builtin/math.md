@@ -79,10 +79,16 @@ Flurry 的半精度 lowering 在 f64 中精确表示乘积，再用 TwoSum 保�
 bf16 直接从该 f64 中间值缩窄，不再经过 f32。特殊值和有符号零遵循
 融合乘加规则；不把 NaN 载荷作为接口承诺。
 
-## 有序切片查找
+## 运行时算法
 
-`builtin.math.algo` 通过默认导入的 `math.algo` 访问。传入 `Slice<T>` 和
-`*T` 查找键，按 `Ord` 升序查找。函数只借用元素，无需 `T :- Copy`。
+通过默认导入的 `math.algo` 访问 `builtin.math.algo`。这些算法用 Flurry
+实现，可组合使用上面的标量函数。序列操作接收切片，原地操作会修改底层元素。
+需要额外存储时，调用方提供工作区或传入接收结果的回调。
+[编译期算法](../meta/math.md#algorithms) 则使用列表和精确整数下标。
+
+### 有序切片查找
+
+传入 `Slice<T>` 和 `*T` 查找键，按 `Ord` 升序查找。函数只借用元素，无需 `T :- Copy`。
 
 ```flurry
 let data = [1i32, 3i32, 3i32, 7i32];
@@ -107,7 +113,7 @@ let end = math.algo.upper_bound(values, key.ref);    -- 3
 比较次数为 O(log n)，不扫描验证有序性。空切片不调用回调。
 编译期列表接口见 [meta.math.algo](../meta/math.md#ordered-list-search)。
 
-## 通用序列算法
+### 通用序列算法
 
 - `equal_range(values, key.ref)` 返回匹配下标的半开区间。
   `first_true(start, end, pred)` 在先假后真的区间中查找首个真值，
@@ -125,7 +131,7 @@ let end = math.algo.upper_bound(values, key.ref);    -- 3
   若某键在左右输入中出现 m 和 n 次，输出次数分别为 max(m,n)、min(m,n)
   和 max(m−n,0)。这些操作均线性扫描，不分配输出存储。
 
-## 排序、堆与扫描
+### 排序、堆与扫描
 
 所有重排都作用于原存储，旧元素视图失效。`sort`、`sort_by` 稳定排序，
 `sort_unstable` 不保证稳定。`nth_element(view.ref, index)` 接收具名切片的
@@ -148,7 +154,7 @@ let end = math.algo.upper_bound(values, key.ref);    -- 3
 `transform_reduce(values, initial, transform, reduce)` 逐项借用、映射并左折叠。
 `inner_product(left, right, initial)` 左结合累加乘积，长度不同返回 null。
 
-## 整数与离散算法
+### 整数与离散算法
 
 `midpoint` 向零取整并避免加法溢出。`ceil_div`、`floor_div` 分别向上、向下取整，
 除零和有符号溢出返回 null。`isqrt`、`ilog` 向下取整，负数开方、非正真数或
@@ -169,7 +175,7 @@ a·x + b·y = g ≥ 0 的 (g, x, y)。`is_prime` 对 usize 做试除判定。
 `cartesian_product(left, right)` 按左侧优先顺序逐项交付两个元素的借用。
 两种迭代均无需物化全部结果。
 
-## 数值计算和有序统计
+### 数值计算和有序统计
 
 `lerp(a, b, t)` 对有限端点做线性插值。`horner(coefficients, x)` 接受从最高次
 到常数项的系数。`kahan_sum(values)` 顺序累加并补偿舍入误差。空多项式与
@@ -185,7 +191,7 @@ a·x + b·y = g ≥ 0 的 (g, x, y)。`is_prime` 对 usize 做试除判定。
 ⌊(len−1)·numerator/denominator⌋ 的元素。分子、分母为 u32。空输入、零分母
 或分数超过 1 时返回 null。`median` 对应 1/2，偶数长度取较小的中间项。
 
-## 匹配与子序列
+### 匹配与子序列
 
 `mismatch(left, right)` 返回首个不同位置。若一侧为严格前缀，返回较短长度，
 完全相等时返回 null。以下函数的最后一个参数是调用方提供的 `Slice<usize>`。
@@ -206,7 +212,7 @@ a·x + b·y = g ≥ 0 的 (g, x, y)。`is_prime` 对 usize 做试除判定。
 重建下标时使用完整后缀表。递增子序列通过二分定位各长度的最小尾项。
 有多个最优解时只返回其中一个。
 
-## 抽样
+### 抽样
 
 调用方提供 `draw(bound)`，应在 `0..bound` 中均匀抽取下标。越界返回
 `SampleErr.InvalidDraw`，此前的交换或替换仍然生效。`sample(values, k, draw)`
@@ -217,7 +223,7 @@ a·x + b·y = g ≥ 0 的 (g, x, y)。`is_prime` 对 usize 做试除判定。
 数据流，用已初始化的切片作为蓄水池。返回实际填充的前缀长度，替换或未选中的
 值正常清理。容量为零时不调用两个回调。计数超过 usize 时返回 `CountOverflow`。
 
-## 傅里叶变换与卷积
+### 傅里叶变换与卷积
 
 `fft(values)` 和 `ifft(values)` 原地变换 `Slice<Tuple<f64, f64>>`，每项按
 实部、虚部排列。正变换采用负指数且不缩放，逆变换采用正指数并按长度归一化。
