@@ -130,6 +130,7 @@ pub struct AtomBuild {
     pub thin_lto: bool,
     pub debug: luna_iir.DebugLevel,
     pub separate_debug: bool,
+    pub tuning_digest: Digest128 = Digest128.ZERO,
 }
 
 derive Clone, Copy for AtomBuild;
@@ -160,6 +161,10 @@ impl AtomBuild {
         h.write_u32(self.thin_lto.select(1u32, 0u32));
         text(h.ref, self.debug'tag_name);
         h.write_u32(self.separate_debug.select(1u32, 0u32));
+        if self.tuning_digest != Digest128.ZERO {
+            let td = self.tuning_digest.bytes;
+            h.write_bytes(td.as_slice());
+        }
         h.finish_128()
     }
 
