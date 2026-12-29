@@ -158,6 +158,9 @@ let end = math.algo.upper_bound(values, key.ref);    -- 3
 超出原类型范围时返回 null。约定 gcd(0,0) 为 0，0! 为 1，k > n 时组合数为 0。
 `extended_gcd(a, b)` 用 i128 中间值处理 i64 输入，返回满足
 a·x + b·y = g ≥ 0 的 (g, x, y)。`is_prime` 对 usize 做试除判定。
+`prime_factors(n, emit)` 对正 usize 试除，按从小到大的顺序逐个交付质因数，
+保留重复项。输入 1 时成功且不调用回调，输入 0 时返回 null。
+试除最坏需要 O(√n) 次检查，适合小整数。
 
 `next_permutation`、`prev_permutation` 原地按字典序前进、后退一步，
 到达边界时保持原序列并返回 false。`next_combination(indices, n)` 要求下标

@@ -1,3 +1,4 @@
+use List;
 use builtin.{Integer, Tuple, bool}
 
 pub pure comptime fn gcd(a: Integer, b: Integer) -> Integer {
@@ -101,4 +102,22 @@ pub pure comptime fn is_prime(n: Integer) -> bool {
         d = d + 2;
     }
     true
+}
+
+pub comptime fn prime_factors(n: Integer) -> ?List<Integer> {
+    return null while n <= 0;
+    var factors: List<Integer> = [];
+    var remaining = n;
+    var d: Integer = 2;
+    while d <= remaining.div_trunc(d) {
+        while remaining.rem_trunc(d) == 0 {
+            factors.push(d);
+            remaining = remaining.div_trunc(d);
+        }
+        d = if d == 2 { 3 } else { d + 2 }
+    }
+    if remaining > 1 {
+        factors.push(remaining);
+    }
+    factors
 }

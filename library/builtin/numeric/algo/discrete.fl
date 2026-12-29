@@ -1,5 +1,5 @@
 use numeric.math_ext.{mul_overflow, umul_with_overflow}
-use primitives.{bool, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize}
+use primitives.{Type, bool, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize, void}
 
 use types.tuple.Tuple;
 
@@ -231,4 +231,26 @@ pub pure fn is_prime(n: usize) -> bool {
         d = d + 2;
     }
     true
+}
+
+pub fn prime_factors(n: usize, lambda emit: %c fn(usize) -> void) -> ?void
+where
+    c: Type.vars.Closure,
+    requires repeatable(emit),
+    outcomes modify(emit'reach) and io_effect(),
+{
+    return null while n == 0;
+    var remaining = n;
+    var d: usize = 2;
+    while d <= remaining / d {
+        while remaining % d == 0 {
+            emit(d);
+            remaining = remaining / d;
+        }
+        d = if d == 2 { 3usize } else { d + 2 }
+    }
+    if remaining > 1 {
+        emit(remaining);
+    }
+    ()
 }

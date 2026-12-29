@@ -184,6 +184,10 @@ a·x + b·y = g ≥ 0. Negative counting arguments give null, k > n gives
 zero and 0! is one. `midpoint` truncates toward zero. `ceil_div` and
 `floor_div` return null for zero divisors. `isqrt` and `ilog` round down
 and return null outside their domains.
+`prime_factors(n)` returns the prime factors of a positive integer in
+ascending order, retaining duplicates. One gives an empty list and
+nonpositive inputs give null. Trial division takes O(√n) checks in the
+worst case and is intended for small integers.
 
 `next_permutation` and `prev_permutation` return an optional adjacent
 lexicographic ordering. `next_combination(indices, n)` advances strictly

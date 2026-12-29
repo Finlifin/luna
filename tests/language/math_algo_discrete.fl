@@ -60,3 +60,59 @@ test integer_relations_and_primes {
     std.panic.assert(g == 3i128 and -21i128 * x + 15i128 * y == g);
     std.panic.assert(rt.is_prime(2usize) and rt.is_prime(97usize) and not rt.is_prime(1usize) and not rt.is_prime(121usize));
 }
+
+comptime fn small_factors() -> bool {
+    (ct.prime_factors(-2) matches null)
+        and (ct.prime_factors(0) matches null)
+        and ct.prime_factors(1).unwrap().is_empty()
+        and ct.prime_factors(49).unwrap() == [7, 7]
+        and ct.prime_factors(60).unwrap() == [2, 2, 3, 5]
+        and ct.prime_factors(13).unwrap() == [13]
+}
+
+test factor_multiplicities {
+    const ok = small_factors();
+    std.panic.assert(ok);
+    var trace = 0usize;
+    let sink = trace.ref;
+    std
+        .panic
+        .assert(
+            rt
+                .prime_factors(
+                    0usize,
+                    |d| {
+                        sink.* = d;
+                    },
+                )
+                matches null,
+        );
+    rt
+        .prime_factors(
+            1usize,
+            |d| {
+                sink.* = d;
+            },
+        )
+        .unwrap();
+    std.panic.assert(trace == 0usize);
+    rt
+        .prime_factors(
+            60usize,
+            |d| {
+                sink.* = sink.* * 10usize + d;
+            },
+        )
+        .unwrap();
+    std.panic.assert(trace == 2235usize);
+    trace = 0usize;
+    rt
+        .prime_factors(
+            49usize,
+            |d| {
+                sink.* = sink.* * 10usize + d;
+            },
+        )
+        .unwrap();
+    std.panic.assert(trace == 77usize);
+}
