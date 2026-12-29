@@ -1,0 +1,168 @@
+{-
+    `cmd_dev` — Registration and planning for low-level compiler tools:
+    `dev {dump, demangle, symbolize, help-z}`.
+-}
+use cli.Tree;
+use errors.{CliErr, CliError, conflict, invalid_value, missing_required}
+use luna_driver.{DriverCommand, DumpStage, SemanticRequest}
+use options.{
+    BuildPlan,
+    DiagOpts,
+    SessionOpts,
+    TargetOpts,
+    apply_mode_and_codegen,
+    build_session_options,
+    parse_diag,
+    parse_global,
+    parse_overlays,
+    parse_session,
+    parse_target,
+    register_diag,
+    register_dump_build,
+    register_global,
+    register_overlay,
+    register_session,
+    register_target,
+}
+use std.mem.AllocErr;
+use std.prelude.*;
+
+fn parse_stage(value: str, err: *CliError) -> !CliErr DumpStage {
+    value match {
+        "ast" => .ast,
+        "hir" => .hir,
+        "iir" => .iir,
+        "flow-ir" => .flow_ir,
+        "mach-ir" => .mach_ir,
+        "flprod" => .flprod,
+        "wasm" => .wasm,
+        "llvm" => .llvm,
+        "asm" => .asm,
+        _ => error invalid_value(
+            err,
+            "<STAGE>",
+            value,
+            "ast, hir, iir, flow-ir, mach-ir, flprod, wasm, llvm, or asm",
+        ),
+    }
+}
+
+fn register(tree: *Tree) -> !AllocErr void {
+    let dev = tree.command("dev", "Low-level compiler inspection and debugging tools", .group, .group = true, .section = "Developer Tools")!;
+    register_global(tree, dev)!;
+
+    -- `luna dev dump <STAGE> <PATH>`
+    let dump = tree.command("dump", "Print an intermediate representation or lowered artifact", .run_driver(.dump_cmd(.ast)), .parent = dev)!;
+    register_global(tree, dump)!;
+    register_diag(tree, dump)!;
+    register_session(tree, dump)!;
+    register_overlay(tree, dump)!;
+    register_target(tree, dump)!;
+    register_dump_build(tree, dump)!;
+    tree.positional(dump, "stage", "STAGE", "IR stage: ast, hir, iir, flow-ir, mach-ir, flprod, wasm, llvm, or asm", .required = true)!;
+    tree.positional(dump, "path", "PATH", "Input source file or package directory", .required = true)!;
+
+    -- `luna dev demangle [SYMBOLS...]` (GlobalOpts only — zero SessionOpts pollution!)
+    let demangle = tree.command("demangle", "Decode FL3 mangled compiler symbols (reads stdin if omitted)", .run_driver(.demangle_cmd), .parent = dev)!;
+    register_global(tree, demangle)!;
+    tree.flag(demangle, "verbose", "Include symbol kind and hash digest", .short = 'v')!;
+    tree.positional(demangle, "symbols", "SYMBOLS", "Mangled symbols (reads stdin when omitted)", .many = true)!;
+
+    -- `luna dev symbolize <OBJECT>` (GlobalOpts only — zero SessionOpts pollution!)
+    let sym = tree.command("symbolize", "Look up symbols or addresses in an object or executable", .run_driver(.symbolize_cmd), .parent = dev)!;
+    register_global(tree, sym)!;
+    tree.positional(sym, "object", "OBJECT", "Object file or executable", .required = true)!;
+    tree.option(sym, "address", "ADDR", "Resolve a code address (conflicts with --lookup)")!;
+    tree.option(sym, "lookup", "PATH", "Look up a symbol by name or qualified path (conflicts with --address)")!;
+
+    -- `luna dev help-z` (GlobalOpts only)
+    let help_z = tree.command("help-z", "List all unstable -Z compiler internal flags", .help_z, .parent = dev)!;
+    register_global(tree, help_z)
+}
+
+fn plan(cmd: DriverCommand, parsed: *cli_kit.ParsedMatches, err: *CliError) -> !CliErr BuildPlan {
+    cmd match {
+        .dump_cmd(_) => {
+            let global = parse_global(parsed, .text, err)!;
+            let diag = parse_diag(parsed, err)!;
+            let session = parse_session(parsed, global.ref.z, err)!;
+            let target = parse_target(parsed, err)!;
+            let overlays = parse_overlays(parsed, err)!;
+            let stage = parse_stage(parsed.value("stage").unwrap_or(""), err)!;
+            let active_cmd = DriverCommand.dump_cmd(stage);
+
+            var opts = build_session_options(global.ref, diag, session, target);
+            apply_mode_and_codegen(parsed, global.ref.z, active_cmd, opts.ref, err)!;
+
+            var req = SemanticRequest {
+                path: parsed.value("path").unwrap_or(global.dir),
+                sysroot: session.sysroot,
+                cache_dir: session.cache_dir,
+                member: session.package,
+                entry: parsed.value("entry").unwrap_or(""),
+            }
+            if global.z.fuel is f? do {
+                req.fuel = f;
+            }
+
+            BuildPlan {
+                command: active_cmd,
+                command_name: "dev dump",
+                global: global,
+                opts: opts,
+                req: req,
+                overlays: overlays,
+            }
+        },
+        .demangle_cmd => {
+            let global = parse_global(parsed, .text, err)!;
+            let opts = build_session_options(global.ref, DiagOpts {}, SessionOpts {}, TargetOpts {});
+            var symbols = Vec<str>.new();
+            let count = parsed.count("symbols");
+            for i in 0usize..count {
+                symbols.push(parsed.value("symbols", .index = i).unwrap_or(""));
+            }
+            let req = SemanticRequest {
+                path: "",
+                filter: if options.has_flag(parsed, "verbose") { "verbose" } else { "" },
+            }
+            BuildPlan {
+                command: .demangle_cmd,
+                command_name: "dev demangle",
+                global: global,
+                opts: opts,
+                req: req,
+                demangle_symbols: symbols,
+            }
+        },
+        .symbolize_cmd => {
+            let global = parse_global(parsed, .text, err)!;
+            let opts = build_session_options(global.ref, DiagOpts {}, SessionOpts {}, TargetOpts {});
+            let has_addr = options.has_flag(parsed, "address");
+            let has_lookup = options.has_flag(parsed, "lookup");
+            if has_addr and has_lookup {
+                return error conflict(err, "--address", "--lookup");
+            }
+            if not has_addr and not has_lookup {
+                return error missing_required(
+                    err,
+                    "`--address <ADDR>` or `--lookup <PATH>`",
+                    .hint = String.from_str("example: `luna dev symbolize a.out --lookup main`"),
+                );
+            }
+            let req = SemanticRequest {
+                path: parsed.value("object").unwrap_or(""),
+                entry: if has_lookup { parsed.value("lookup").unwrap_or("") } else { parsed.value("address").unwrap_or("") },
+                filter: if has_lookup { "--lookup" } else { "--address" },
+            }
+            BuildPlan {
+                command: .symbolize_cmd,
+                command_name: "dev symbolize",
+                global: global,
+                opts: opts,
+                req: req,
+            }
+        },
+        _ => error errors.fail_usage(err, String.from_str("unsupported dev command")),
+    }
+}

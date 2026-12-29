@@ -1,82 +1,42 @@
+{-
+    `cli` — Top-level CommandTree assembly for the redesigned `luna` CLI.
+    Root attaches only `GlobalOpts`; every subcommand attaches only the exact
+    orthogonal option groups required by its domain.
+-}
+use cli_kit.{ArgvList, CommandTree, Invocation}
+use errors.{CliError, EXIT_USAGE, from_parse_diag}
 use luna_driver.DriverCommand;
 use std.mem.AllocErr;
 use std.prelude.*;
 
-pub const LUNA_VERSION: str = "luna 0.1.0 (self-hosting architecture)";
-
-pub const EXIT_OK: i32 = 0i32;
-
-pub const EXIT_FAIL: i32 = 1i32;
-
-pub const EXIT_USAGE: i32 = 2i32;
-
 pub enum ServeProtocol {
-    rpc_json,
     lsp_stdio,
     mcp_stdio,
+    rpc_json,
 }
 
 derive Clone, Copy, Eq, Debug for ServeProtocol;
 
 pub enum CliAction {
-    show_help,
-    run_driver(DriverCommand),
-    run_serve(ServeProtocol),
     group,
+    show_help,
+    help_z,
+    run_serve(ServeProtocol),
+    run_driver(DriverCommand),
 }
 
 derive Clone, Copy, Eq, Debug for CliAction;
 
-typealias Tree = cli_kit.CommandTree<CliAction>;
+pub typealias Tree = CommandTree<CliAction>;
 
-struct CommonFlags {
-    ^cli_kit.attrs.shared
-    ^cli_kit.attrs.long("no-ansi")
-    ^cli_kit.attrs.help("Disable terminal colors")
-    pub no_ansi: bool,
-
-    ^cli_kit.attrs.shared
-    ^cli_kit.attrs.help("Require an up-to-date lock file")
-    pub locked: bool,
+pub enum ParseResult {
+    help(usize),
+    version,
+    command(Invocation<CliAction>),
+    invalid(CliError),
 }
 
-struct Diagnostics {
-    ^cli_kit.attrs.shared
-    ^cli_kit.attrs.short('q')
-    ^cli_kit.attrs.help("Suppress non-error output")
-    pub quiet: bool,
-
-    ^cli_kit.attrs.shared
-    ^cli_kit.attrs.long("max-diagnostics")
-    ^cli_kit.attrs.value_name("N")
-    ^cli_kit.attrs.help("Limit the number of diagnostics")
-    pub max_diagnostics: ?u64,
-
-    ^cli_kit.attrs.shared
-    ^cli_kit.attrs.long("errors-first")
-    ^cli_kit.attrs.help("Show errors before warnings and notes, then apply --max-diagnostics")
-    pub errors_first: bool,
-}
-
-struct SessionFlags {
-    ^cli_kit.attrs.shared
-    ^cli_kit.attrs.long("no-sysroot")
-    ^cli_kit.attrs.help("Disable the standard library")
-    pub no_sysroot: bool,
-
-    ^cli_kit.attrs.shared
-    ^cli_kit.attrs.long("no-cache")
-    ^cli_kit.attrs.help("Disable the compilation cache")
-    pub no_cache: bool,
-
-    ^cli_kit.attrs.shared
-    ^cli_kit.attrs.short('j')
-    ^cli_kit.attrs.value_name("N")
-    ^cli_kit.attrs.help("Use 1 to 128 workers")
-    pub threads: ?u64,
-}
-
-fn tree() -> !AllocErr Tree {
+fn build_tree() -> !AllocErr Tree {
     var app =
         Tree
             .new(
@@ -86,99 +46,60 @@ fn tree() -> !AllocErr Tree {
                 .about = "Pure-Flurry self-hosting compiler",
                 .group = true,
             )!;
-    shared(app.ref, 0usize)!;
-    session(app.ref, 0usize)!;
-    semantic_args.commands(app.ref)!;
-    file_args.commands(app.ref)!;
-    pkg_args.commands(app.ref)!;
-    query_args.commands(app.ref)!;
-    serve.commands(app.ref)!;
-    let help = app.ref.command("help", "Show help for a command", .show_help)!;
-    app.ref.positional(help, "topic", "COMMAND", "Command path", .many = true)!;
+    -- Root receives ONLY GlobalOpts (-C/--dir, --format, --color, -q/--quiet, -Z).
+    options.register_global(app.ref, 0usize)!;
+
+    cmd_build.register(app.ref)!;
+    cmd_pkg.register(app.ref)!;
+    cmd_query.register(app.ref)!;
+    cmd_serve.register(app.ref)!;
+    cmd_dev.register(app.ref)!;
+
+    let help = app.ref.command("help", "Show help for a command", .show_help, .section = "Help")!;
+    options.register_global(app.ref, help)!;
+    app.ref.positional(help, "topic", "COMMAND", "Command path to inspect", .many = true)!;
     app
 }
 
-fn shared(tree: *Tree, node: usize) -> !AllocErr void {
-    tree.options(node, CommonFlags)!;
-    tree.options(node, Diagnostics)!;
-    tree.option(node, "format", "MODE", "Diagnostics in text, concise, json or jsonl")!;
-    tree.option(node, "diagnostic-order", "ORDER", "target (terminal default) or source (JSON default)")!;
-    tree
-        .option(
-            node,
-            "diagnostic-focus",
-            "FILE",
-            "Show errors in this file first, without filtering other files",
-        )!;
-    tree
-        .option(
-            node,
-            "diagnostic-line",
-            "N",
-            "Prefer errors starting on line N of --diagnostic-focus (1-based)",
-        )!;
-    tree.option(node, "overlay", "FILE=SOURCE", "Replace a source file in memory", .many = true)!;
-    tree.option(node, "overlay-json", "PATH", "Read overlays as JSON", .key = "overlay", .many = true)
+fn parse_argv(tree: *Tree, argv: *ArgvList) -> !AllocErr ParseResult {
+    return .help(0usize) while argv.len() == 0usize;
+    let outcome = tree.parse_detailed(argv)!;
+    outcome match {
+        .dispatch(.help(node)) => .help(node),
+        .dispatch(.version) => .version,
+        .dispatch(.command(inv)) => {
+            if inv.action == .show_help {
+                let topic? = tree.topic(inv.ref.parsed, "topic") else {
+                    let bad = inv.ref.parsed.value("topic").unwrap_or("");
+                    var err = CliError {
+                        message: std.fmt.format("unknown help topic `{}`", bad),
+                        hint: String.from_str("run `luna --help` to list available commands"),
+                        exit_code: EXIT_USAGE,
+                    }
+                    return .invalid(err);
+                }
+                return .help(topic);
+            }
+            .command(inv)
+        },
+        .failure(diag) => .invalid(from_parse_diag(tree, diag.ref)),
+    }
 }
 
-fn session(tree: *Tree, node: usize) -> !AllocErr void {
-    tree.options(node, SessionFlags)!;
-    tree.option(node, "jobs", "N", "Alias for --threads", .key = "threads")!;
-    tree.option(node, "target", "TRIPLE", "Select the compilation target triple", .key = "target-triple")!;
-    tree
-        .option(
-            node,
-            "target-cpu",
-            "CPU",
-            "Select target CPU profile: baseline, x86-64-v3, x86-64-v4, native, armv8-a, armv8.2-a, armv8.4-a, neoverse-n1, neoverse-v2 or apple-m1",
-        )!;
-    tree
-        .option(
-            node,
-            "build-target",
-            "ARCH OS BITS",
-            "Set the build target arch, OS and pointer bits",
-            .join = "::",
-        )!;
-    tree
-        .option(
-            node,
-            "build-feature",
-            "SPEC",
-            "Enable or disable a target feature (name=true|false, +name, -name)",
-            .many = true,
-        )!;
-    tree.option(node, "build-mode", "MODE", "Select debug, release-safe, release-fast or release-small")!;
-    tree
-        .option(
-            node,
-            "package-build-target",
-            "PKG ARCH OS BITS",
-            "Override target for a package",
-            .many = true,
-            .join = "=::",
-        )!;
-    tree
-        .option(
-            node,
-            "package-build-feature",
-            "PKG SPEC",
-            "Override target feature for a package",
-            .many = true,
-            .join = "=",
-        )!;
-    tree.option(node, "package-build-mode", "PKG=MODE", "Override build mode for a package", .many = true)!;
-    tree.option(node, "sysroot", "DIR", "Select the standard library")!;
-    tree.option(node, "cache-dir", "DIR", "Set the compilation cache directory")
+fn parse_args(tree: *Tree, args: *Vec<String>) -> !AllocErr ParseResult {
+    return .help(0usize) while args.len() <= 1usize;
+    var argv = ArgvList.new();
+    for i in 1usize..args.len() {
+        argv.ref.push(args[i].as_str())!;
+    }
+    parse_argv(tree, argv.ref)
 }
 
-fn project(tree: *Tree, node: usize, .workspace: bool = true) -> !AllocErr void {
-    shared(tree, node)!;
-    session(tree, node)!;
-    tree.option(node, "package", "MEMBER", "Select a workspace member", .short = 'p')!;
-    tree.option(node, "member", "MEMBER", "Alias for --package", .key = "package")!;
-    tree.option(node, "package-name", "MEMBER", "Alias for --package", .key = "package")!;
-    if workspace {
-        tree.flag(node, "workspace", "Select all workspace members")!;
+fn plan_driver_command(cmd: DriverCommand, parsed: *cli_kit.ParsedMatches, err: *CliError) -> !errors.CliErr options.BuildPlan {
+    cmd match {
+        .check_cmd or .build_cmd(_) or .run_cmd or .test_cmd or .format_cmd => cmd_build.plan(cmd, parsed, err),
+        .pkg_op_cmd(kind) => cmd_pkg.plan(kind, parsed, err),
+        .dump_cmd(_) or .demangle_cmd or .symbolize_cmd => cmd_dev.plan(cmd, parsed, err),
+        _ => cmd_query.plan(cmd, parsed, err),
     }
 }

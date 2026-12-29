@@ -1,0 +1,221 @@
+{-
+    `errors` — Structured CLI error reporting, exit codes, and Levenshtein
+    suggestions (`did you mean ...?`). Eliminates silent/generic usage failures.
+-}
+use cli_kit.ParseDiagnostic;
+use luna_base.str_as_bytes;
+use std.prelude.*;
+
+pub const LUNA_VERSION: str = "luna 0.1.0 (self-hosting architecture)";
+
+pub const EXIT_OK: i32 = 0i32;
+
+pub const EXIT_FAIL: i32 = 1i32;
+
+pub const EXIT_USAGE: i32 = 2i32;
+
+pub enum CliErr {
+    Usage,
+    Fail,
+}
+
+derive Clone, Copy, Eq, Debug for CliErr;
+
+pub struct CliError {
+    pub message: String = String.new(),
+    pub hint: String = String.new(),
+    pub exit_code: i32 = EXIT_USAGE,
+}
+
+impl CliError {
+    pub fn empty() -> Self = CliError {}
+
+    pub fn format_stderr(*self) -> String {
+        var out = String.from_str("error: ");
+        out.push_str(self.message.as_str());
+        out.push_char('\n');
+        if not self.hint.is_empty() {
+            out.push_str("  hint: ");
+            out.push_str(self.hint.as_str());
+            out.push_char('\n');
+        }
+        out
+    }
+
+    pub fn print_stderr(*self) {
+        let rendered = self.format_stderr();
+        try_eprint("{}", rendered.as_str())! {
+            _ => {},
+        }
+    }
+}
+
+fn fail_usage(err: *CliError, message: String, .hint: String = String.new()) -> CliErr {
+    err.message.* = message;
+    err.hint.* = hint;
+    err.exit_code.* = EXIT_USAGE;
+    .Usage
+}
+
+fn fail_runtime(err: *CliError, message: String, .hint: String = String.new()) -> CliErr {
+    err.message.* = message;
+    err.hint.* = hint;
+    err.exit_code.* = EXIT_FAIL;
+    .Fail
+}
+
+fn conflict(err: *CliError, first: str, second: str) -> CliErr {
+    fail_usage(
+        err,
+        std.fmt.format("conflicting options: `{}` cannot be used together with `{}`", first, second),
+    )
+}
+
+fn invalid_value(err: *CliError, flag: str, value: str, expected: str) -> CliErr {
+    fail_usage(
+        err,
+        std.fmt.format("invalid value `{}` for `{}` (expected {})", value, flag, expected),
+    )
+}
+
+fn missing_required(err: *CliError, what: str, .hint: String = String.new()) -> CliErr {
+    fail_usage(err, std.fmt.format("missing required argument: {}", what), .hint = hint)
+}
+
+-- Compute bounded Levenshtein edit distance over ASCII bytes for CLI typo hints.
+fn edit_distance(a: str, b: str) -> usize {
+    let ab = str_as_bytes(a);
+    let bb = str_as_bytes(b);
+    let m = ab.len();
+    let n = bb.len();
+    return n while m == 0usize;
+    return m while n == 0usize;
+    return 99usize while m > 64usize or n > 64usize;
+
+    var prev = Vec<usize>.with_capacity(n + 1usize);
+    var curr = Vec<usize>.with_capacity(n + 1usize);
+    for j in 0usize..=n {
+        prev.push(j);
+        curr.push(0usize);
+    }
+    for i in 1usize..=m {
+        curr[0usize].* = i;
+        let ac = ab[i - 1usize].*;
+        for j in 1usize..=n {
+            let cost = if ac == bb[j - 1usize].* { 0usize } else { 1usize }
+            let del = prev[j].* + 1usize;
+            let ins = curr[j - 1usize].* + 1usize;
+            let sub = prev[j - 1usize].* + cost;
+            curr[j].* = del.min(ins).min(sub);
+        }
+        for j in 0usize..=n {
+            prev[j].* = curr[j].*;
+        }
+    }
+    prev[n].*
+}
+
+fn closest_match(query: str, candidates: *Vec<String>) -> ?String {
+    return null while query.is_empty();
+    let max_dist: usize = if query.len() <= 3usize { 1usize } else { 2usize }
+    var best_dist = max_dist + 1usize;
+    var best_idx: ?usize = null;
+    for i in 0usize..candidates.len() {
+        let cand = candidates[i].as_str();
+        let d = edit_distance(query, cand);
+        if d < best_dist {
+            best_dist = d;
+            best_idx = i;
+        }
+    }
+    let idx? = best_idx else { return null; }
+    String.from_str(candidates[idx].as_str())
+}
+
+fn closest_static(query: str, candidates: Slice<str>) -> ?str {
+    return null while query.is_empty();
+    let max_dist: usize = if query.len() <= 3usize { 1usize } else { 2usize }
+    var best_dist = max_dist + 1usize;
+    var best: ?str = null;
+    for i in 0usize..candidates.len() {
+        let cand = candidates[i].*;
+        let d = edit_distance(query, cand);
+        if d < best_dist {
+            best_dist = d;
+            best = cand;
+        }
+    }
+    best
+}
+
+fn from_parse_diag(tree: *cli.Tree, diag: *ParseDiagnostic) -> CliError {
+    let cmd_path = tree.command_path(diag.node.*).unwrap_or(String.from_str("luna"));
+    let tok = diag.token.as_str();
+    let arg_name = diag.arg_name.as_str();
+
+    var err = CliError.empty();
+    err.exit_code = EXIT_USAGE;
+
+    diag.kind.* match {
+        .UnknownFlag => {
+            if not tok.is_empty() {
+                err.message = std.fmt.format("unknown option `{}` for `{}`", tok, cmd_path.as_str());
+                if tree.flag_names(diag.node.*) is flags! do {
+                    let probe = if tok.split_once("=") is (k, _)? do { k } else { tok }
+                    if closest_match(probe, flags.ref) is suggestion? do {
+                        err.hint = std.fmt.format("did you mean `{}`? Run `{} --help` for usage", suggestion.as_str(), cmd_path.as_str());
+                    } else {
+                        err.hint = std.fmt.format("run `{} --help` to see valid options", cmd_path.as_str());
+                    }
+                }
+            } else {
+                err.message = std.fmt.format("unknown option for `{}`", cmd_path.as_str());
+                err.hint = std.fmt.format("run `{} --help` to see valid options", cmd_path.as_str());
+            }
+        },
+        .MissingArgument => {
+            if not tok.is_empty() {
+                err.message = std.fmt.format("option `{}` requires a value", tok);
+            } else if not arg_name.is_empty() {
+                err.message = std.fmt.format("missing required argument `<{}>` for `{}`", arg_name, cmd_path.as_str());
+            } else {
+                err.message = std.fmt.format("missing required argument for `{}`", cmd_path.as_str());
+            }
+            err.hint = std.fmt.format("run `{} --help` for usage", cmd_path.as_str());
+        },
+        .DuplicateFlag => {
+            let label = if not tok.is_empty() { tok } else { arg_name }
+            err.message = std.fmt.format("option `{}` was provided more than once", label);
+        },
+        .MissingSubcommand => {
+            if not tok.is_empty() {
+                err.message = std.fmt.format("unknown subcommand `{}` for `{}`", tok, cmd_path.as_str());
+                if tree.child_names(diag.node.*) is children! do {
+                    if closest_match(tok, children.ref) is suggestion? do {
+                        err.hint = std.fmt.format("did you mean `{}`? Run `{} --help` for available commands", suggestion.as_str(), cmd_path.as_str());
+                    } else {
+                        err.hint = std.fmt.format("run `{} --help` to list available commands", cmd_path.as_str());
+                    }
+                }
+            } else {
+                err.message = std.fmt.format("`{}` requires a subcommand", cmd_path.as_str());
+                err.hint = std.fmt.format("run `{} --help` to list available subcommands", cmd_path.as_str());
+            }
+        },
+        .InvalidValue => {
+            if not tok.is_empty() and not arg_name.is_empty() {
+                err.message = std.fmt.format("unexpected argument `{}` ({})", tok, arg_name);
+            } else if not tok.is_empty() {
+                err.message = std.fmt.format("unexpected or invalid argument `{}` for `{}`", tok, cmd_path.as_str());
+            } else {
+                err.message = std.fmt.format("invalid argument for `{}`", cmd_path.as_str());
+            }
+            err.hint = std.fmt.format("run `{} --help` for usage", cmd_path.as_str());
+        },
+        _ => {
+            err.message = std.fmt.format("failed to parse arguments for `{}`", cmd_path.as_str());
+            err.hint = std.fmt.format("run `{} --help` for usage", cmd_path.as_str());
+        },
+    }
+    err
+}

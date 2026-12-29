@@ -1,0 +1,253 @@
+{-
+    `zflags` — Centralized registry for unstable `-Z <KEY[=VAL]>` compiler
+    internal knobs and `luna dev help-z` documentation.
+-}
+use errors.{CliErr, CliError, closest_static, conflict, fail_usage, invalid_value}
+use luna_base.str_as_bytes;
+use luna_driver.{BackendKind, HydrateMode}
+use std.prelude.*;
+
+pub enum DiagOrder {
+    target,
+    source,
+}
+
+derive Clone, Copy, Eq, Debug for DiagOrder;
+
+pub struct ZFlags {
+    pub backend: ?BackendKind = null,
+    pub hydrate_mode: ?HydrateMode = null,
+    pub hydrate_mem_budget: ?u64 = null,
+    pub fuel: ?u64 = null,
+    pub no_sysroot: bool = false,
+    pub diag_order: ?DiagOrder = null,
+    pub diag_focus_file: String = String.new(),
+    pub diag_focus_line: ?u64 = null,
+    pub lsp_ignore_resolve_errors: bool = false,
+}
+
+static KNOWN_Z_KEYS: Array<str, 8> = [
+    "backend",
+    "hydrate",
+    "hydrate-mem-budget",
+    "fuel",
+    "no-sysroot",
+    "diag-order",
+    "diag-focus",
+    "lsp-ignore-resolve-errors",
+];
+
+fn parse_backend(value: str) -> ?BackendKind {
+    value match {
+        "tpde" => .tpde,
+        "max-opt" => .max_opt,
+        "wasm" => .wasm,
+        "llvm" => .llvm,
+        _ => null,
+    }
+}
+
+fn parse_hydrate_mode(value: str) -> ?HydrateMode {
+    value match {
+        "auto" => .auto_mode,
+        "hotpatch" => .hotpatch,
+        "parallel" => .parallel,
+        "streaming" => .streaming,
+        _ => null,
+    }
+}
+
+fn parse_byte_budget(text: str) -> ?u64 {
+    let trimmed = text.trim();
+    let bytes = str_as_bytes(trimmed);
+    return null while bytes.is_empty();
+    var pos: usize = 0usize;
+    var acc: u64 = 0u64;
+    var digits = false;
+    while pos < bytes.len() {
+        let b = bytes[pos].*;
+        if b == 95u8 {
+            pos += 1usize;
+            continue;
+        }
+        break while b < 48u8 or b > 57u8;
+        digits = true;
+        let d = (b - 48u8).as(u64);
+        acc = acc.checked_mul(10u64)?.checked_add(d)?;
+        pos += 1usize;
+    }
+    return null while not digits or acc == 0u64;
+    let suffix = trimmed.slice(pos.as(u64), bytes.len().as(u64)).unwrap_or("");
+    let scale: u64 = suffix match {
+        "" or "B" or "b" => 1u64,
+        "K" or "k" or "KB" or "kb" or "KiB" or "kib" => 1024u64,
+        "M" or "m" or "MB" or "mb" or "MiB" or "mib" => 1_048_576u64,
+        "G" or "g" or "GB" or "gb" or "GiB" or "gib" => 1_073_741_824u64,
+        _ => return null,
+    }
+    acc.checked_mul(scale)
+}
+
+fn parse_bool_flag(key: str, raw: ?str, err: *CliError) -> !CliErr bool {
+    let val? = raw else { return true; }
+    val match {
+        "true" or "1" or "yes" or "on" => true,
+        "false" or "0" or "no" or "off" => false,
+        _ => error invalid_value(err, std.fmt.format("-Z {}", key).as_str(), val, "true or false"),
+    }
+}
+
+fn parse_diag_focus(raw: str, err: *CliError) -> !CliErr Tuple<String, ?u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return error invalid_value(err, "-Z diag-focus", raw, "FILE or FILE:LINE (1-based positive line)");
+    }
+    -- Split optional trailing `:LINE` from the right so paths containing `:` still work.
+    let bytes = str_as_bytes(trimmed);
+    var colon_idx: ?usize = null;
+    var i = bytes.len();
+    while i > 0usize {
+        i -= 1usize;
+        if bytes[i].* == 58u8 {
+            colon_idx = i;
+            break;
+        }
+        -- Stop searching once we cross a path separator.
+        break while bytes[i].* == 47u8 or bytes[i].* == 92u8;
+    }
+    if colon_idx is idx? do {
+        let file_part = trimmed.slice(0u64, idx.as(u64)).unwrap_or("");
+        let line_part = trimmed.slice((idx + 1usize).as(u64), bytes.len().as(u64)).unwrap_or("");
+        if file_part.is_empty() {
+            return error invalid_value(err, "-Z diag-focus", raw, "FILE or FILE:LINE (file path cannot be empty)");
+        }
+        let parsed_line = u64.from_str(line_part)! {
+            _ => return error invalid_value(
+                err,
+                "-Z diag-focus",
+                raw,
+                "FILE or FILE:LINE where LINE is a positive 1-based integer",
+            ),
+        }
+        if parsed_line == 0u64 or parsed_line > usize.MAX.as(u64) {
+            return error invalid_value(
+                err,
+                "-Z diag-focus",
+                raw,
+                "FILE or FILE:LINE where LINE is a positive 1-based integer",
+            );
+        }
+        return (String.from_str(file_part), parsed_line);
+    }
+    (String.from_str(trimmed), null)
+}
+
+fn parse_all(parsed: *cli_kit.ParsedMatches, err: *CliError) -> !CliErr ZFlags {
+    var out = ZFlags {}
+    let count = parsed.count_all("Z");
+    for i in 0usize..count {
+        let raw = parsed.value_at("Z", i).unwrap_or("");
+        let (key, val_opt): Tuple<str, ?str> = raw.split_once("=") match {
+            (k, v)? => (k.trim(), v),
+            null => (raw.trim(), null),
+        }
+        key match {
+            "backend" => {
+                let v? = val_opt else {
+                    return error fail_usage(err, String.from_str("`-Z backend` requires a value (tpde|max-opt|wasm|llvm)"));
+                }
+                let bk? = parse_backend(v) else {
+                    return error invalid_value(err, "-Z backend", v, "tpde, max-opt, wasm, or llvm");
+                }
+                out.backend = bk;
+            },
+            "hydrate" => {
+                let v? = val_opt else {
+                    return error fail_usage(err, String.from_str("`-Z hydrate` requires a value (auto|hotpatch|parallel|streaming)"));
+                }
+                let hm? = parse_hydrate_mode(v) else {
+                    return error invalid_value(err, "-Z hydrate", v, "auto, hotpatch, parallel, or streaming");
+                }
+                out.hydrate_mode = hm;
+            },
+            "hydrate-mem-budget" => {
+                let v? = val_opt else {
+                    return error fail_usage(err, String.from_str("`-Z hydrate-mem-budget` requires a byte budget (e.g. 512MiB)"));
+                }
+                let bytes? = parse_byte_budget(v) else {
+                    return error invalid_value(err, "-Z hydrate-mem-budget", v, "positive size such as 512MiB or 1GiB");
+                }
+                out.hydrate_mem_budget = bytes;
+            },
+            "fuel" => {
+                let v? = val_opt else {
+                    return error fail_usage(err, String.from_str("`-Z fuel` requires a positive integer"));
+                }
+                let n = u64.from_str(v)! {
+                    _ => return error invalid_value(err, "-Z fuel", v, "positive integer"),
+                }
+                if n == 0u64 {
+                    return error invalid_value(err, "-Z fuel", v, "positive integer (> 0)");
+                }
+                out.fuel = n;
+            },
+            "no-sysroot" => {
+                out.no_sysroot = parse_bool_flag("no-sysroot", val_opt, err)!;
+            },
+            "diag-order" => {
+                let v? = val_opt else {
+                    return error fail_usage(err, String.from_str("`-Z diag-order` requires a value (target|source)"));
+                }
+                out.diag_order = v match {
+                    "target" => .target,
+                    "source" => .source,
+                    _ => return error invalid_value(err, "-Z diag-order", v, "target or source"),
+                }
+            },
+            "diag-focus" => {
+                let v? = val_opt else {
+                    return error fail_usage(err, String.from_str("`-Z diag-focus` requires FILE or FILE:LINE"));
+                }
+                let (file, line) = parse_diag_focus(v, err)!;
+                out.diag_focus_file = file;
+                out.diag_focus_line = line;
+            },
+            "lsp-ignore-resolve-errors" => {
+                out.lsp_ignore_resolve_errors = parse_bool_flag("lsp-ignore-resolve-errors", val_opt, err)!;
+            },
+            _ => {
+                var hint = String.new();
+                if closest_static(key, KNOWN_Z_KEYS.as_slice()) is suggestion? do {
+                    hint = std.fmt.format("did you mean `-Z {}`? Run `luna dev help-z` to list all -Z flags", suggestion);
+                } else {
+                    hint = String.from_str("run `luna dev help-z` to list all unstable -Z flags");
+                }
+                return error fail_usage(
+                    err,
+                    std.fmt.format("unknown unstable flag `-Z {}`", key),
+                    .hint = hint,
+                );
+            },
+        }
+    }
+
+    if out.diag_order == .source and not out.diag_focus_file.is_empty() {
+        return error conflict(err, "-Z diag-order=source", "-Z diag-focus");
+    }
+
+    out
+}
+
+fn render_help_z() -> String {
+    String.from_str(
+        "Unstable compiler internal flags (-Z KEY or -Z KEY=VALUE):\n\n"
+        "  -Z backend=<KIND>                Codegen backend: tpde, max-opt, wasm, or llvm\n"
+        "  -Z hydrate=<MODE>                Hydrator mode: auto, hotpatch, parallel, or streaming\n"
+        "  -Z hydrate-mem-budget=<BYTES>    Streaming hydrator memory cap (e.g. 512MiB, 1GiB)\n"
+        "  -Z fuel=<N>                      Evaluation/elaboration step budget (positive integer)\n"
+        "  -Z no-sysroot                    Disable implicit sysroot loading\n"
+        "  -Z diag-order=<ORDER>            Diagnostic ordering: target or source\n"
+        "  -Z diag-focus=<FILE[:LINE]>      Prioritize diagnostics in FILE (optional 1-based LINE)\n"
+        "  -Z lsp-ignore-resolve-errors     Hide E4000-E4999 in `luna serve lsp`\n",
+    )
+}

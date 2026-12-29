@@ -1,0 +1,362 @@
+{-
+    `cmd_query` — Registration and planning for `query {outline, expand, symbol,
+    def, refs, impls, type, item, verify}`, `refactor rename`, `eval`, and `explain`.
+-}
+use cli.Tree;
+use errors.{CliErr, CliError, conflict, fail_usage, invalid_value, missing_required}
+use luna_base.str_as_bytes;
+use luna_driver.{DriverCommand, DriverEngine, EvalMode, SemanticRequest}
+use options.{
+    BuildPlan,
+    DiagOpts,
+    SessionOpts,
+    TargetOpts,
+    build_session_options,
+    parse_diag,
+    parse_global,
+    parse_overlays,
+    parse_session,
+    parse_target,
+    parse_u64_opt,
+    register_diag,
+    register_global,
+    register_overlay,
+    register_session,
+    register_target,
+}
+use std.mem.AllocErr;
+use std.prelude.*;
+
+pub struct SourcePos {
+    pub file: str,
+    pub line: usize,
+    pub col: usize,
+}
+
+derive Clone, Copy, Eq, Debug for SourcePos;
+
+-- Parse `FILE:LINE:COL` using 1-based Unicode scalar coordinates from the right.
+fn parse_position(text: str) -> &text ?SourcePos {
+    let b = str_as_bytes(text);
+    var last = 0usize;
+    var before = 0usize;
+    var i = b.len();
+    while i > 0usize {
+        i -= 1usize;
+        continue while b[i].* != 58u8;
+        if last != 0usize {
+            before = i;
+            break;
+        }
+        last = i;
+    }
+    return null while before == 0usize or last <= before + 1usize;
+    let file = text.slice(0u64, before.as(u64))?;
+    let line = usize.from_str(text.slice((before + 1usize).as(u64), last.as(u64))?)! {
+        _ => return null,
+    }
+    let col = usize.from_str(text.slice((last + 1usize).as(u64), text.byte_length())?)! {
+        _ => return null,
+    }
+    return null while line == 0usize or col == 0usize;
+    SourcePos { file: file, line: line, col: col }
+}
+
+fn resolve_offset(engine: *DriverEngine, pos: SourcePos) -> ?usize {
+    let text = engine.read_text(pos.file)! {
+        _ => return null,
+    }
+    luna_driver.query_offset(text.as_str(), pos.line, pos.col)
+}
+
+fn register_query_common(tree: *Tree, node: usize) -> !AllocErr void {
+    register_global(tree, node)!;
+    register_diag(tree, node)!;
+    register_session(tree, node)!;
+    register_overlay(tree, node)
+}
+
+fn register(tree: *Tree) -> !AllocErr void {
+    -- `luna query <subcommand>`
+    let query = tree.command("query", "Semantic code queries and inspection", .group, .group = true, .section = "Code Intelligence")!;
+    register_global(tree, query)!;
+
+    let outline = tree.command("outline", "Show API outline without function bodies", .run_driver(.outline_cmd), .parent = query)!;
+    register_query_common(tree, outline)!;
+    tree.flag(outline, "private", "Include private declarations")!;
+    tree.flag(outline, "no-expand", "Exclude macro-generated declarations")!;
+    tree.option(outline, "max-results", "N", "Maximum number of items to return")!;
+    tree.positional(outline, "path", "PATH", "Source file or package directory")!;
+
+    let expand = tree.command("expand", "Show macro expansions and comptime values", .run_driver(.expand_cmd), .parent = query)!;
+    register_query_common(tree, expand)!;
+    tree.option(expand, "item", "NAME", "Restrict expansion output to one item")!;
+    tree.option(expand, "line", "N", "Restrict expansion trace to 1-based line N")!;
+    tree.option(expand, "max-results", "N", "Maximum number of files/items to return")!;
+    tree.positional(expand, "path", "PATH", "Source file or package directory")!;
+
+    let symbol = tree.command("symbol", "Search declarations by pattern", .run_driver(.query_cmd(.symbol_q)), .parent = query)!;
+    register_query_common(tree, symbol)!;
+    tree.option(symbol, "max-results", "N", "Maximum number of matches")!;
+    tree.positional(symbol, "pattern", "PATTERN", "Symbol name substring", .required = true)!;
+
+    let def = tree.command("def", "Jump to definition at FILE:LINE:COL", .run_driver(.query_cmd(.def_q)), .parent = query)!;
+    register_query_common(tree, def)!;
+    tree.positional(def, "target", "FILE:LINE:COL", "1-based Unicode scalar source position", .required = true)!;
+
+    let refs = tree.command("refs", "Find references to a symbol or position", .run_driver(.query_cmd(.refs_q)), .parent = query)!;
+    register_query_common(tree, refs)!;
+    tree.option(refs, "max-results", "N", "Maximum number of references")!;
+    tree.positional(refs, "target", "TARGET", "FILE:LINE:COL or qualified symbol name", .required = true)!;
+
+    let impls = tree.command("impls", "List implementations for a type or trait", .run_driver(.query_cmd(.impls_q)), .parent = query)!;
+    register_query_common(tree, impls)!;
+    tree.option(impls, "why-not", "TRAIT", "Explain why a trait implementation is missing")!;
+    tree.option(impls, "max-results", "N", "Maximum number of implementations")!;
+    tree.positional(impls, "target", "TARGET", "FILE:LINE:COL or type/trait name", .required = true)!;
+
+    let ty = tree.command("type", "Inspect inferred type, error row, and effect row", .run_driver(.query_cmd(.type_q)), .parent = query)!;
+    register_query_common(tree, ty)!;
+    tree.positional(ty, "target", "FILE:LINE:COL", "1-based Unicode scalar source position", .required = true)!;
+
+    let item = tree.command("item", "Inspect elaborated declaration signature and body IR", .run_driver(.inspect_cmd(.item_insp)), .parent = query)!;
+    register_query_common(tree, item)!;
+    tree.positional(item, "target", "QUAL_PATH", "Qualified declaration name", .required = true)!;
+
+    let verify = tree.command("verify", "Inspect FCU verification summary (move/drop/Once/reachability)", .run_driver(.inspect_cmd(.verify_insp)), .parent = query)!;
+    register_query_common(tree, verify)!;
+    tree.positional(verify, "target", "QUAL_PATH", "Qualified declaration name", .required = true)!;
+
+    -- `luna refactor rename <TARGET> <NEW>`
+    let refactor = tree.command("refactor", "Semantic cross-file refactoring", .group, .group = true, .section = "Code Intelligence")!;
+    register_global(tree, refactor)!;
+
+    let rename = tree.command("rename", "Semantically rename a symbol across files", .run_driver(.rename_cmd), .parent = refactor)!;
+    register_query_common(tree, rename)!;
+    tree.flag(rename, "dry-run", "Preview patch without writing files")!;
+    tree.positional(rename, "target", "TARGET", "FILE:LINE:COL or symbol name", .required = true)!;
+    tree.positional(rename, "new_name", "NEW", "Replacement symbol identifier", .required = true)!;
+
+    -- `luna eval [EXPR]` (unified comptime/entry/layout evaluation)
+    let eval = tree.command("eval", "Evaluate a compile-time expression, entry function, or type layout", .run_driver(.eval_cmd(.comptime_eval)), .negative_numbers = true, .section = "Code Intelligence")!;
+    register_query_common(tree, eval)!;
+    register_target(tree, eval)!;
+    tree.option(eval, "entry", "FN", "Evaluate a comptime entry function in PATH or -C/--dir")!;
+    tree.flag(eval, "layout", "Evaluate and display memory layout (size, align, zst)")!;
+    tree.positional(eval, "input", "EXPR|PATH", "Expression to evaluate (or PATH when --entry is set)")!;
+
+    -- `luna explain [CODE]` (strictly GlobalOpts only — no SessionOpts pollution!)
+    let explain = tree.command("explain", "Explain a compiler diagnostic code", .run_driver(.explain_cmd), .section = "Code Intelligence")!;
+    register_global(tree, explain)!;
+    tree.flag(explain, "list", "List all documented diagnostic codes")!;
+    tree.option(explain, "stage", "STAGE", "Filter --list by compiler stage")!;
+    tree.positional(explain, "code", "CODE", "Diagnostic code (e.g. E2202)")
+}
+
+fn plan_explain(parsed: *cli_kit.ParsedMatches, err: *CliError) -> !CliErr BuildPlan {
+    let global = parse_global(parsed, .text, err)!;
+    let opts = build_session_options(global.ref, DiagOpts {}, SessionOpts {}, TargetOpts {});
+    let has_list = options.has_flag(parsed, "list");
+    let has_code = options.has_flag(parsed, "code");
+    if has_list and has_code {
+        return error conflict(err, "--list", "<CODE>");
+    }
+    if not has_list and not has_code {
+        return error missing_required(
+            err,
+            "<CODE> or `--list`",
+            .hint = String.from_str("example: `luna explain E2202` or `luna explain --list`"),
+        );
+    }
+    if options.has_flag(parsed, "stage") and not has_list {
+        return error fail_usage(err, String.from_str("`--stage` can only be used together with `--list`"));
+    }
+    let req = SemanticRequest {
+        path: "",
+        entry: if has_list { "--list" } else { parsed.value("code").unwrap_or("") },
+        filter: parsed.value("stage").unwrap_or(""),
+    }
+    BuildPlan {
+        command: .explain_cmd,
+        command_name: "explain",
+        global: global,
+        opts: opts,
+        req: req,
+    }
+}
+
+fn plan_eval(parsed: *cli_kit.ParsedMatches, err: *CliError) -> !CliErr BuildPlan {
+    let global = parse_global(parsed, .text, err)!;
+    let diag = parse_diag(parsed, err)!;
+    let session = parse_session(parsed, global.ref.z, err)!;
+    let target = parse_target(parsed, err)!;
+    let overlays = parse_overlays(parsed, err)!;
+    let opts = build_session_options(global.ref, diag, session, target);
+
+    let entry_opt = parsed.value("entry");
+    let input_opt = parsed.value("input");
+    let want_layout = options.has_flag(parsed, "layout");
+
+    var mode: EvalMode = .comptime_eval;
+    var req = SemanticRequest {
+        path: "",
+        sysroot: session.sysroot,
+        cache_dir: session.cache_dir,
+        member: session.package,
+    }
+    if global.z.fuel is f? do {
+        req.fuel = f;
+    }
+
+    if entry_opt is fn_name? do {
+        if fn_name.is_empty() {
+            return error invalid_value(err, "--entry", fn_name, "non-empty function or declaration name");
+        }
+        req.entry = fn_name;
+        req.path = input_opt.unwrap_or(global.dir);
+        mode = if want_layout { .layout_eval } else { .entry_eval }
+    } else {
+        let expr? = input_opt else {
+            return error missing_required(
+                err,
+                "<EXPR> or `--entry <FN>`",
+                .hint = String.from_str("example: `luna eval '21u32 + 21u32'` or `luna eval --entry main file.fl`"),
+            );
+        }
+        if expr.trim().is_empty() {
+            return error invalid_value(err, "<EXPR>", expr, "non-empty Flurry expression");
+        }
+        req.expression = expr;
+        req.path = if global.dir_explicit { global.dir } else { "" }
+        mode = if want_layout { .layout_eval } else { .comptime_eval }
+    }
+
+    BuildPlan {
+        command: .eval_cmd(mode),
+        command_name: "eval",
+        global: global,
+        opts: opts,
+        req: req,
+        overlays: overlays,
+    }
+}
+
+fn plan(cmd: DriverCommand, parsed: *cli_kit.ParsedMatches, err: *CliError) -> !CliErr BuildPlan {
+    return plan_explain(parsed, err) while cmd == .explain_cmd;
+    return plan_eval(parsed, err) while cmd matches .eval_cmd(_);
+
+    let global = parse_global(parsed, .text, err)!;
+    let diag = parse_diag(parsed, err)!;
+    let session = parse_session(parsed, global.ref.z, err)!;
+    let overlays = parse_overlays(parsed, err)!;
+    let opts = build_session_options(global.ref, diag, session, TargetOpts {});
+
+    var req = SemanticRequest {
+        path: global.dir,
+        sysroot: session.sysroot,
+        cache_dir: session.cache_dir,
+        member: session.package,
+    }
+    if global.z.fuel is f? do {
+        req.fuel = f;
+    }
+    if parse_u64_opt(parsed, "max-results", "--max-results", err)! is max_r? do {
+        req.limit = max_r.as(usize);
+    }
+
+    var target_pos: ?str = null;
+
+    cmd match {
+        .outline_cmd => {
+            req.path = parsed.value("path").unwrap_or(global.dir);
+            req.filter = if options.has_flag(parsed, "private") { "private" } else { "public" }
+            req.no_expand = options.has_flag(parsed, "no-expand");
+        },
+        .expand_cmd => {
+            req.path = parsed.value("path").unwrap_or(global.dir);
+            req.entry = parsed.value("item").unwrap_or("");
+            if parse_u64_opt(parsed, "line", "--line", err)! is ln? do {
+                if ln == 0u64 {
+                    return error invalid_value(err, "--line", parsed.value("line").unwrap_or(""), "1-based positive integer");
+                }
+                req.filter_line = ln.as(usize);
+            }
+        },
+        .query_cmd(.symbol_q) => {
+            req.entry = parsed.value("pattern").unwrap_or("");
+        },
+        .query_cmd(.def_q) or .query_cmd(.type_q) => {
+            let raw = parsed.value("target").unwrap_or("");
+            let pos? = parse_position(raw) else {
+                return error invalid_value(
+                    err,
+                    "<FILE:LINE:COL>",
+                    raw,
+                    "FILE:LINE:COL with 1-based positive LINE and COL",
+                );
+            }
+            req.file = pos.file;
+            if not global.dir_explicit {
+                req.path = pos.file;
+            }
+            target_pos = raw;
+        },
+        .query_cmd(.refs_q) or .query_cmd(.impls_q) => {
+            let raw = parsed.value("target").unwrap_or("");
+            if parse_position(raw) is pos? do {
+                req.file = pos.file;
+                if not global.dir_explicit {
+                    req.path = pos.file;
+                }
+                target_pos = raw;
+            } else {
+                req.entry = raw;
+            }
+            if cmd == .query_cmd(.impls_q) {
+                req.why_not = parsed.value("why-not").unwrap_or("");
+            }
+        },
+        .inspect_cmd(_) => {
+            req.entry = parsed.value("target").unwrap_or("");
+        },
+        .rename_cmd => {
+            let raw = parsed.value("target").unwrap_or("");
+            if parse_position(raw) is pos? do {
+                req.file = pos.file;
+                if not global.dir_explicit {
+                    req.path = pos.file;
+                }
+                target_pos = raw;
+            } else {
+                req.entry = raw;
+            }
+            req.replacement = parsed.value("new_name").unwrap_or("");
+            req.write = not options.has_flag(parsed, "dry-run");
+        },
+        _ => return error fail_usage(err, String.from_str("unsupported query command")),
+    }
+
+    let cmd_name = cmd match {
+        .outline_cmd => "query outline",
+        .expand_cmd => "query expand",
+        .query_cmd(.symbol_q) => "query symbol",
+        .query_cmd(.def_q) => "query def",
+        .query_cmd(.refs_q) => "query refs",
+        .query_cmd(.impls_q) => "query impls",
+        .query_cmd(.type_q) => "query type",
+        .inspect_cmd(.item_insp) => "query item",
+        .inspect_cmd(.verify_insp) => "query verify",
+        .rename_cmd => "refactor rename",
+        _ => "query",
+    }
+
+    BuildPlan {
+        command: cmd,
+        command_name: cmd_name,
+        global: global,
+        opts: opts,
+        req: req,
+        overlays: overlays,
+        target_pos_text: target_pos,
+    }
+}

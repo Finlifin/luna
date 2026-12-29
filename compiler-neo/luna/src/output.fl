@@ -1,0 +1,198 @@
+{-
+    `output` — Unified output rendering for `text`, `concise`, `json`, and `jsonl`.
+    Enforces strict `stdout`/`stderr` separation and single-layer `schema_version: 1`
+    JSON envelopes with zero double-escaped `"output"` strings.
+-}
+use errors.{EXIT_FAIL, EXIT_OK}
+use luna_driver.{
+    DiagnosticView,
+    DriverCommand,
+    DriverResponse,
+    OutputFormat,
+    is_json_value,
+    json_quote,
+    selected_report,
+    write_envelope_header,
+}
+use options.BuildPlan;
+use std.prelude.*;
+use zflags.DiagOrder;
+
+fn already_unified_envelope(text: str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("{\"schema_version\":1,\"command\":") and trimmed.ends_with("}")
+}
+
+fn format_json_result(
+    result: *DriverResponse,
+    plan: *BuildPlan,
+    view: *DiagnosticView,
+    micros: u64,
+) -> String {
+    let payload_trimmed = result.payload.as_str().trim();
+    if result.diagnostics.is_empty() and already_unified_envelope(payload_trimmed) {
+        var out = String.from_str(payload_trimmed);
+        out.push_char('\n');
+        return out;
+    }
+    selected_report(result, plan.command_name.*, .json, view, micros)
+}
+
+fn format_help_z(format: OutputFormat) -> String {
+    let text = zflags.render_help_z();
+    if format matches .json or .jsonl {
+        var out = String.new();
+        write_envelope_header(out.ref, "dev help-z", true);
+        out.push_str(",\"diagnostics\":[],\"output\":");
+        json_quote(out.ref, text.as_str());
+        out.push_str("}\n");
+        return out;
+    }
+    text
+}
+
+fn render(result: DriverResponse, plan: *BuildPlan, started: std.time.Instant) -> i32 {
+    let fmt = plan.opts.format.*;
+    let cmd = plan.command.*;
+    let cmd_name = plan.command_name.*;
+
+    if plan.opts.quiet.* and result.exit_code == 0i32 and result.diagnostics.is_empty() and cmd == .check_cmd {
+        return result.exit_code;
+    }
+
+    let target_first = plan.global.z.diag_order.* match {
+        .target? => true,
+        .source? => false,
+        null => fmt matches .text or .concise,
+    }
+    let focus: ?str = if plan.global.z.diag_focus_file.is_empty() {
+        null
+    } else {
+        plan.global.z.diag_focus_file.as_str()
+    }
+    let focus_line = plan.global.z.diag_focus_line.*;
+
+    let micros = started.elapsed().as_micros().as(u64);
+    let view =
+        DiagnosticView
+            .select(
+                result.ref,
+                plan.opts.max_diagnostics.*,
+                .errors_first = plan.opts.errors_first.*,
+                .target_first = target_first,
+                .focus = focus,
+                .focus_line = focus_line,
+            );
+
+    if fmt == .json {
+        let encoded = format_json_result(result.ref, plan, view.ref, micros);
+        try_print("{}", encoded.as_str())! {
+            _ => return EXIT_FAIL,
+        }
+        return result.exit_code;
+    }
+
+    if fmt == .jsonl {
+        let is_streaming_query =
+            cmd
+                matches .outline_cmd
+                or .expand_cmd
+                or .query_cmd(_)
+                or .rename_cmd
+                or .explain_cmd
+                or .demangle_cmd
+                or .symbolize_cmd
+                or .pkg_op_cmd(_);
+        if is_streaming_query and result.diagnostics.is_empty() and not result.payload.is_empty() {
+            try_print("{}", result.payload.as_str())! {
+                _ => return EXIT_FAIL,
+            }
+            return result.exit_code;
+        }
+        let encoded = selected_report(result.ref, cmd_name, .jsonl, view.ref, micros);
+        try_print("{}", encoded.as_str())! {
+            _ => return EXIT_FAIL,
+        }
+        return result.exit_code;
+    }
+
+    -- Text / concise modes: strict stdout/stderr separation.
+    if result.diagnostics.is_empty() and cmd != .check_cmd {
+        let is_pkg = cmd matches .pkg_op_cmd(_);
+        if is_pkg and result.exit_code != 0i32 {
+            try_eprint("{}", result.payload.as_str())! {
+                _ => return EXIT_FAIL,
+            }
+            return result.exit_code;
+        }
+        try_print("{}", result.payload.as_str())! {
+            _ => return EXIT_FAIL,
+        }
+        return result.exit_code;
+    }
+
+    if fmt == .text {
+        var stderr = std.io.stderr();
+        for i in 0usize..view.shown {
+            let diag = result.diagnostics.get_ref(view.ref.index(i)).unwrap();
+            luna_base
+                .render_diag_to_writer(
+                    diag,
+                    result.ref.sources,
+                    stderr.ref,
+                    .color = plan.global.color.*,
+                )! {
+                _ => return EXIT_FAIL,
+            }
+        }
+    }
+
+    let report = selected_report(result.ref, cmd_name, fmt, view.ref, micros);
+    try_eprint("{}", report.as_str())! {
+        _ => return EXIT_FAIL,
+    }
+
+    if not result.payload.is_empty() {
+        try_print("{}", result.payload.as_str())! {
+            _ => return EXIT_FAIL,
+        }
+    }
+    result.exit_code
+}
+
+fn emit_demangle_results(results: *Vec<String>, format: OutputFormat) -> i32 {
+    if format == .json {
+        var out = String.new();
+        write_envelope_header(out.ref, "dev demangle", true);
+        out.push_str(",\"diagnostics\":[],\"data\":");
+        if results.len() == 1usize and is_json_value(results[0usize].as_str()) {
+            out.push_str(results[0usize].as_str().trim());
+        } else {
+            out.push_char('[');
+            for i in 0usize..results.len() {
+                if i != 0usize {
+                    out.push_char(',');
+                }
+                let item = results[i].as_str().trim();
+                if is_json_value(item) {
+                    out.push_str(item);
+                } else {
+                    json_quote(out.ref, item);
+                }
+            }
+            out.push_char(']');
+        }
+        out.push_str("}\n");
+        try_print("{}", out.as_str())! {
+            _ => return EXIT_FAIL,
+        }
+        return EXIT_OK;
+    }
+
+    for i in 0usize..results.len() {
+        try_print("{}", results[i].as_str())! {
+            _ => return EXIT_FAIL,
+        }
+    }
+    EXIT_OK
+}
