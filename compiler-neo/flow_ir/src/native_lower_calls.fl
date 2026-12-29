@@ -1136,6 +1136,7 @@ impl:calls FlowLowerer {
                         branches: ops.inputs,
                     }
                     let root_dec = DecisionIdx.new(tree.root.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
+                    let arm_merge: ?FlowValId = if after != u32.MAX { null } else { merge_slot }
                     self
                         .lower_decision(
                             arm_rid,
@@ -1143,7 +1144,7 @@ impl:calls FlowLowerer {
                             root_dec,
                             inner,
                             payload_term,
-                            merge_slot,
+                            arm_merge,
                             handled_slot,
                             span,
                             inst,
@@ -1177,12 +1178,10 @@ impl:calls FlowLowerer {
                     )!;
         }
 
-        -- Run suffix/default catch arm (or propagate/trap) only when no typed arm matched!
-        let handled_now = self.emit_mem_load(crid, handled_slot, 0i32, self.ty_u64.*, false, span, inst);
-        let done_rid = self.alloc_child_region(crid, .gamma);
-        let fallback_rid = self.alloc_child_region(crid, .gamma);
         if after != u32.MAX {
-            self.bind_catch_error_pat(fallback_rid, after, err_slot, src_row, span, inst);
+            -- Proposal 0017 §2: trailing `catch` runs on both hit (after the
+            -- matching arm completes normally) and miss, supplying the result.
+            self.bind_catch_error_pat(crid, after, err_slot, src_row, span, inst);
             if not ec.handlers.is_empty() {
                 let last_inst =
                     self
@@ -1190,20 +1189,25 @@ impl:calls FlowLowerer {
                         .*
                         .input(ec.handlers, ec.handlers.len() - 1usize)
                         .ok_or(LoweringErr.InvalidLowering)!;
-                let av = self.lower_inst(fallback_rid, last_inst)!;
+                let av = self.lower_inst(crid, last_inst)!;
                 if merge_slot is slot? do {
-                    self.emit_mem_store(fallback_rid, slot, av, ty, 0i32, false, span, last_inst);
+                    self.emit_mem_store(crid, slot, av, ty, 0i32, false, span, last_inst);
                 }
             }
-        } else if self.fc.*.pool.tag_of(self.error_return_term()) == RawTermTag.error_qualified {
-            if unwind_drops is drops? do {
-                self.emit_unwind_cleanup_drops(fallback_rid, drops)!;
-            }
-            self.emit_propagate_error_exit(fallback_rid, err_slot, src_row, span, inst)!;
         } else {
-            self.emit_runtime_trap(fallback_rid, span, inst);
+            let handled_now = self.emit_mem_load(crid, handled_slot, 0i32, self.ty_u64.*, false, span, inst);
+            let done_rid = self.alloc_child_region(crid, .gamma);
+            let fallback_rid = self.alloc_child_region(crid, .gamma);
+            if self.fc.*.pool.tag_of(self.error_return_term()) == RawTermTag.error_qualified {
+                if unwind_drops is drops? do {
+                    self.emit_unwind_cleanup_drops(fallback_rid, drops)!;
+                }
+                self.emit_propagate_error_exit(fallback_rid, err_slot, src_row, span, inst)!;
+            } else {
+                self.emit_runtime_trap(fallback_rid, span, inst);
+            }
+            let _ = self.emit_gamma_branch(crid, handled_now, done_rid, fallback_rid, true, span, inst)!;
         }
-        let _ = self.emit_gamma_branch(crid, handled_now, done_rid, fallback_rid, true, span, inst)!;
 
         if merge_slot is slot? do {
             let final_v = self.emit_mem_load(crid, slot, 0i32, ty, false, span, inst);

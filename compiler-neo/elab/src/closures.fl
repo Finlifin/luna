@@ -241,6 +241,7 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
 
         var locals = Vec<LocalIdx>.new();
+        var param_binders = Vec<sigs.CallableParam>.new();
         var words = Vec<u32>.new();
         var components = Vec<TypeRef>.new();
         components.push(ty(TermId.ty_void));
@@ -254,7 +255,7 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let param = self.node(id);
 
             if not (param.element matches .clause(.parameter)) {
-                let announced = self.local_type(id)!;
+                let announced = self.local_type(id, .callable_params = param_binders.as_slice())!;
                 return error ElabErr.TypeMismatch while result.is_some() and result != announced;
                 result = announced;
                 continue;
@@ -276,8 +277,18 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             }
 
             let t? = kind else { return error ElabErr.UnresolvedMandatoryObligation; }
+            let param_idx = locals.len().as(u32);
             let local = self.declare(param.name.unwrap_or(SymId.empty), t, false, comptime_closure)!;
             locals.push(local);
+            if param.name is pname? do {
+                let sort = when {
+                    t.core == TermId.ty_type => 0u32,
+                    comptime_closure => 1u32,
+                    else => 2u32,
+                }
+                param_binders
+                    .push(sigs.CallableParam { name: pname, frame: 1u32, index: param_idx, sort: sort });
+            }
             words.push(fc.pool.try_bound(1u32, components.len().as(u32), 0u32).unwrap().raw_u32());
             components.push(t);
         }
@@ -581,4 +592,40 @@ test closure_preserves_runtime_env_on_params_and_return_types {
                 defs,
             );
     std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test proposal_0017_concrete_closure_contexts_and_section_7_callback {
+    var code = 0u16;
+    -- Empty closure context eliminates: %{} A == A.
+    let empty_ctx =
+        "fn take_plain(f: fn(u32) -> u32) -> u32 { f(1u32) } "
+        "fn take_empty(f: %{} fn(u32) -> u32) -> u32 { take_plain(f) } "
+        "fn run() -> u32 { take_empty(|x: u32| -> u32 { x + 1u32 }) }";
+    let _ = expr_tests.program(empty_ctx, code.ref).unwrap();
+
+    -- Local environment binding alpha-renaming preserves closure type equality.
+    let alpha_eq =
+        "fn accept(f: %{flag: bool, n: u32} fn(u32) -> u32) -> u32 { f(3u32) } "
+        "fn forward(g: %{enabled: bool, count: u32} fn(u32) -> u32) -> u32 { accept(g) } "
+        "fn run(a: bool, b: u32) -> u32 { "
+        "let cb: %{enabled: bool, count: u32} fn(u32) -> u32 = |x: u32| if a { x + b } else { b }; "
+        "forward(cb) }";
+    let _ = expr_tests.program(alpha_eq, code.ref).unwrap();
+
+    -- Proposal 0017 Section 7 callback type: %{enabled: bool} fn(s: str) -> #check !ReadErr &s str.
+    let sec7 =
+        "effect check(s: str) -> bool; "
+        "enum ReadErr { Rejected, Disabled, } "
+        "fn invoke(cb: %{enabled: bool} fn(s: str) -> #check !ReadErr &s str, input: str) "
+        "-> #check !ReadErr &input str { cb(input) } "
+        "fn run(input: str, enabled: bool) -> #check !ReadErr &input str { "
+        "let cb: %{enabled: bool} fn(s: str) -> #check !ReadErr &s str = "
+        "    |s: str| -> #check !ReadErr &s str { "
+        "        let ok = check(s)#; "
+        "        if ok { if enabled { s } else { error ReadErr.Disabled } } "
+        "        else { error ReadErr.Rejected } "
+        "    }; "
+        "invoke(cb, input) }";
+    let body = expr_tests.program(sec7, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.closure));
 }

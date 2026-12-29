@@ -61,6 +61,7 @@ use editor_signatures;
 use hir_units;
 use inc_cache_tests;
 use layer_tests;
+use modal_types_tests;
 use lsp_sync;
 use lsp_transport;
 use lsp_watch;

@@ -23,6 +23,7 @@ struct Signature {
     transports_elements: bool = false,
     views: Vec<TermId> = Vec<TermId>.new(),
     returns: Vec<Place>,
+    error_returns: Vec<Place> = Vec<Place>.new(),
     specialized_views: Vec<Tuple<Place, Place>> = Vec<Tuple<Place, Place>>.new(),
     missing: Vec<Place> = Vec<Place>.new(),
 }
@@ -1045,11 +1046,15 @@ impl Signature {
         var operations = Vec<Vec<u32>>.new();
         errors.push(0u32);
 
+        -- Proposal 0017 §5: `&r (!ρ A)` scopes `r` over both success and error
+        -- payloads, whereas `!ρ (&r A)` scopes `r` over the success value only.
+        var saw_error = false;
         var t = result;
         for _ in 0usize..128usize {
             let tag = pool.tag_of(t);
             when {
                 tag == RawTermTag.error_qualified => {
+                    saw_error = true;
                     for i in 2usize..pool.extra_slice(t).len_usize() {
                         errors.push(term(pool, t, i)!.raw_u32());
                     }
@@ -1081,6 +1086,9 @@ impl Signature {
 
                     if root is p? do {
                         self.returns.push(p);
+                        if not saw_error {
+                            self.error_returns.push(p);
+                        }
                     } else if
                         pool.tag_of(path) == RawTermTag.call_view
                             or (pool.tag_of(path) == RawTermTag.comptime_call
@@ -1582,4 +1590,39 @@ test projected_view_receiver_preserves_addresses_and_checks_sum_payloads {
     let failure = root.payload(1u32, 0u32, site).unwrap();
     std.panic.assert_eq(project_place_type(fc.ref, result_ref, success).unwrap(), text);
     std.panic.assert(project_place_type(fc.ref, result_ref, failure).is_none());
+}
+
+test proposal_0017_error_and_reachability_scoping_order {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+    let p0 = pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let err_ty = TermId.ty_str;
+    let err_labels = [err_ty];
+
+    -- Case 1: `!E (&s str)` scopes `&s` over success ONLY; error_returns is empty.
+    let inner_reach = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [TermId.ty_str.raw_u32(), TermId.ty_reachability.raw_u32(), p0.raw_u32()].as_slice(),
+    );
+    let err_outside = pool.error_result(inner_reach, err_labels.as_slice());
+    var sig_inner = Signature.empty();
+    sig_inner.read_result(pool, err_outside).unwrap();
+    std.panic.assert(sig_inner.declares_reach);
+    std.panic.assert_eq(sig_inner.returns.len(), 1usize);
+    std.panic.assert(sig_inner.error_returns.is_empty());
+
+    -- Case 2: `&s (!E str)` scopes `&s` over BOTH success and error payloads.
+    let err_inside = pool.error_result(TermId.ty_str, err_labels.as_slice());
+    let outer_reach = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [err_inside.raw_u32(), TermId.ty_reachability.raw_u32(), p0.raw_u32()].as_slice(),
+    );
+    var sig_outer = Signature.empty();
+    sig_outer.read_result(pool, outer_reach).unwrap();
+    std.panic.assert(sig_outer.declares_reach);
+    std.panic.assert_eq(sig_outer.returns.len(), 1usize);
+    std.panic.assert_eq(sig_outer.error_returns.len(), 1usize);
+    std.panic.assert_eq(sig_outer.error_returns.get(0usize).unwrap(), Place { root: .param, ordinal: 0u32 });
 }

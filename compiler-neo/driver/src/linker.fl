@@ -160,8 +160,8 @@ fn test_dispatcher(tests: Slice<luna_base.DeclId>) -> String {
     code
 }
 
-fn configure_link_command(
-    command: *Command,
+fn run_link_command(
+    program: str,
     result: str,
     input_paths: Slice<String>,
     dispatch_path: ?str,
@@ -173,11 +173,9 @@ fn configure_link_command(
     cache_dir: str,
     opt_level: u8,
     target_cpu: str,
-) -> !DriverErr void {
-    var owned_inputs = Vec<String>.with_capacity(input_paths.len());
-    for i in 0usize..input_paths.len() {
-        owned_inputs.push(String.from_str(input_paths[i].as_str()));
-    }
+    log: *String,
+) -> !DriverErr std.process.Output {
+    var command = Command.new(program);
     let _ = command.arg("-o").arg(result);
 
     if target.os == .linux {
@@ -216,8 +214,8 @@ fn configure_link_command(
         let _ = command.arg("-fuse-ld=lld");
     }
 
-    for i in 0usize..owned_inputs.len() {
-        let _ = command.arg(owned_inputs[i].as_str());
+    for i in 0usize..input_paths.len() {
+        let _ = command.arg(input_paths[i].as_str());
     }
     if dispatch_path is dp? do {
         let _ = command.arg(dp);
@@ -228,38 +226,13 @@ fn configure_link_command(
     if req.link_args is flags? do {
         let _ = command.args(flags);
     }
-}
+    command.output()! {
+        _ => {
+            log.push_str(std.fmt.format("luna: unable to start {}\n", program).as_str());
 
-fn build_link_command(
-    program: str,
-    result: str,
-    input_paths: Slice<String>,
-    dispatch_path: ?str,
-    req: SemanticRequest,
-    target: luna_base.TargetSpec,
-    thin: bool,
-    use_lld: bool,
-    jobs: u16,
-    cache_dir: str,
-    opt_level: u8,
-    target_cpu: str,
-) -> !DriverErr Command {
-    var command = Command.new(program);
-    configure_link_command(
-        command.ref,
-        result,
-        input_paths,
-        dispatch_path,
-        req,
-        target,
-        thin,
-        use_lld,
-        jobs,
-        cache_dir,
-        opt_level,
-        target_cpu,
-    )!;
-    command
+            return error DriverErr.LinkFailed;
+        },
+    }
 }
 
 fn link(
@@ -306,8 +279,8 @@ fn link(
     }
 
     let try_lld = not thin and req.linker.is_empty() and is_host_linux_elf(target) and has_lld_available();
-    var command =
-        build_link_command(
+    var report =
+        run_link_command(
             program.as_str(),
             result.as_str(),
             input_paths.as_slice(),
@@ -320,22 +293,16 @@ fn link(
             cache_dir,
             opt_level,
             target_cpu,
+            log,
         )!;
-    var report = command.output()! {
-        _ => {
-            log.push_str(std.fmt.format("luna: unable to start {}\n", program.as_str()).as_str());
-
-            return error DriverErr.LinkFailed;
-        },
-    }
 
     if not report.status.success() and try_lld {
         let first_err = report.stderr_str()! {
             _ => "",
         }
         if first_err.contains("fuse-ld") or first_err.contains("lld") {
-            var fallback =
-                build_link_command(
+            report =
+                run_link_command(
                     program.as_str(),
                     result.as_str(),
                     input_paths.as_slice(),
@@ -348,14 +315,8 @@ fn link(
                     cache_dir,
                     opt_level,
                     target_cpu,
+                    log,
                 )!;
-            report = fallback.output()! {
-                _ => {
-                    log.push_str(std.fmt.format("luna: unable to start {}\n", program.as_str()).as_str());
-
-                    return error DriverErr.LinkFailed;
-                },
-            }
         }
     }
 

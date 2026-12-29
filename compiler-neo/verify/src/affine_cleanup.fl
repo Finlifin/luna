@@ -129,7 +129,11 @@ impl Slot {
         outgoing: State,
         edge: cfg.EdgeKind,
     ) -> Tuple<State, ?EdgeConsume> {
-        let base = self.incoming(id, outgoing, edge);
+        let base = if self.life.hook_entry == to_id {
+            State.live
+        } else {
+            self.incoming(id, outgoing, edge)
+        }
         -- Specification matches observe a payload. Keep the initialization
         -- and guard state above, but acquire no ownership on the arm edge.
         return (base, null) while self.observational;
@@ -441,6 +445,7 @@ impl Machine {
                 break while k == usize.MAX
                     or program.relevant(i, slot.local, slot.life)
                     or slot.life.guard == ExprId.new(i.as(u32)).unwrap()
+                    or slot.life.hook_entry == ExprId.new(k.as(u32)).unwrap()
                     or self.cells[k].epoch.* == self.epoch.*;
                 self.cells[k].* = self.cells[i].*;
                 if not self.work.is_empty() {

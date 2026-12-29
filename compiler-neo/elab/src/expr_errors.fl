@@ -1,7 +1,9 @@
 {-
-    Error elimination evaluates a successful input directly. An error
-    runs the optional prefix catch, then the payload plan or a suffix
-    catch if no arm matches. Both catches bind the full input result.
+    Error elimination evaluates a successful input directly, skipping
+    all hooks and arms. On error: run the optional leading catch, then
+    the matching payload arm (if any), and on normal completion or miss
+    enter the trailing catch when present (taking its result). Explicit
+    exits cut the sequence short.
     Packet: [pre_pat?,pre_body?,post_pat?,post_body?,count,(error,plan?)...].
     A failed plan without a suffix catch propagates to the checked return row.
 -}
@@ -1842,25 +1844,29 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             bindings.push(null);
         }
         var exports = Vec<LocalIdx>.new();
-        var steps = Vec<ExprId>.new();
-        var scrutinee = value;
-        if before is pre_id? do {
-            let pre_slot =
-                self.declare(SymId.empty, self.value_type(value), false, self.phase() == .comptime_phase)!;
-            let _ = self.unit.*.slots.pop();
-            steps
-                .push(
-                    self
-                        .emit(
-                            n,
-                            RawOp.let_op,
-                            pack2(pre_slot.raw_u32(), value.raw_u32()),
-                            ty(TermId.ty_void),
-                        ),
-                );
-            let pre_scrut = self.emit(n, RawOp.local, pre_slot.raw_u32().as(u64), self.value_type(value));
-            scrutinee = self.emit(n, RawOp.local, pre_slot.raw_u32().as(u64), self.value_type(value));
+        let src_ty = self.value_type(value);
+        let src_slot = self.declare(SymId.empty, src_ty, false, self.phase() == .comptime_phase)!;
+        let _ = self.unit.*.slots.pop();
+        let bind_src =
+            self.emit(n, RawOp.let_op, pack2(src_slot.raw_u32(), value.raw_u32()), ty(TermId.ty_void));
+        let top_scrut = self.emit(n, RawOp.local, src_slot.raw_u32().as(u64), src_ty);
 
+        -- Top-level arm 0: success skips leading catch, error arms, and trailing catch.
+        var top_domains = PatternDomains {}
+        let ok_slot = self.declare(SymId.empty, out, false, self.phase() == .comptime_phase)!;
+        let _ = self.unit.*.slots.pop();
+        let ok_wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+        let ok_bind = self.unit.*.body.bind_pattern(ok_slot, ok_wild, .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let ok_pat = self.result_pattern(n, row.core, ok_bind, u32.MAX, top_domains.ref);
+        let ok_read = self.emit(n, RawOp.local, ok_slot.raw_u32().as(u64), out);
+        let ok_body = self.coerce(n, ok_read, result_ty)!;
+
+        -- Top-level arm 1 (error path only): run leading catch -> matching arm -> trailing catch.
+        var err_steps = Vec<ExprId>.new();
+        if before is pre_id? do {
+            let pre_scrut = self.emit(n, RawOp.local, src_slot.raw_u32().as(u64), src_ty);
             let pre_mark = self.unit.*.slots.len();
             let pre_arm = self.node(pre_id);
             var pre_domains = PatternDomains {}
@@ -1892,24 +1898,14 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         .contract_shape = row,
                         .error_domains = pre_domains.errors.view(),
                     )!;
-            steps.push(pre_match);
+            err_steps.push(pre_match);
         }
 
+        let has_post = post.is_some();
+        let arm_want: ?TypeRef = if has_post { null } else { result_ty }
+        let arm_out = if has_post { ty(TermId.ty_void) } else { result_ty }
         var domains = PatternDomains {}
         var arms = Vec<MatchArm>.new();
-
-        -- Arm 0: wrap the unwrapped success payload into the target error result.
-        let ok_slot = self.declare(SymId.empty, out, false, self.phase() == .comptime_phase)!;
-        let _ = self.unit.*.slots.pop();
-        let ok_wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
-        let ok_bind = self.unit.*.body.bind_pattern(ok_slot, ok_wild, .span = n.span)! {
-            _ => return error ElabErr.InvalidPattern,
-        }
-        let ok_pat = self.result_pattern(n, row.core, ok_bind, u32.MAX, domains.ref);
-        let ok_read = self.emit(n, RawOp.local, ok_slot.raw_u32().as(u64), out);
-        let ok_body = self.coerce(n, ok_read, result_ty)!;
-        arms.push(MatchArm { pattern: ok_pat, body: ok_body });
-
         let count = fc.pool.extra_slice(row.core).len_usize();
         for i in 2usize..count {
             let error_type = self.signature_term(row.core, i)!;
@@ -1939,7 +1935,18 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     bindings[j].* = patterns.Alternatives { start: start, end: exports.len() }
                     checked
                 }
-                let body = self.check(self.child(arm, 1usize)!, result_ty)!;
+                let raw_body = self.check(self.child(arm, 1usize)!, arm_want)!;
+                let body = if has_post {
+                    let bty = self.value_type(raw_body);
+                    if bty.core matches .ty_void or .ty_noreturn {
+                        raw_body
+                    } else {
+                        let unit = self.emit(arm, RawOp.unit, 0u64, ty(TermId.ty_void));
+                        self.finish_steps(arm, [raw_body].as_slice(), unit)!
+                    }
+                } else {
+                    raw_body
+                }
                 member_branches.push(MatchArm { pattern: p, body: body });
                 let wrapped = self.result_pattern(arm, row.core, p, error_type.raw_u32(), domains.ref);
                 arms.push(MatchArm { pattern: wrapped, body: body });
@@ -1977,7 +1984,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 total = self.unit.*.body.body.plan_of(plan).unwrap().is_exhaustive;
             }
 
-            continue while total or post.is_some();
+            continue while total or has_post;
             if not self.accepts_member(self.returns.*, member) {
                 return error ElabErr.NotExhaustive while self.accepts_member(source, member);
                 let pending = self.pending_members(source).unwrap_or(source);
@@ -1999,28 +2006,109 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             arms.push(MatchArm { pattern: err_pat, body: ret_expr });
         }
 
-        if post is post_id? do {
-            let post_mark = self.unit.*.slots.len();
-            let post_arm = self.node(post_id);
-            let post_pat = self.pattern(self.child(post_arm, 0usize)!, source, domains.ref)!;
-            let post_body = self.check(self.child(post_arm, 1usize)!, result_ty)!;
-            self.unit.*.slots.truncate(post_mark);
-            arms.push(MatchArm { pattern: post_pat, body: post_body });
+        if before.is_none() and post.is_none() {
+            var all_arms = Vec<MatchArm>.with_capacity(arms.len() + 1usize);
+            all_arms.push(MatchArm { pattern: ok_pat, body: ok_body });
+            all_arms.extend_from_slice(arms.as_slice());
+            let arm_scrut = self.emit(n, RawOp.local, src_slot.raw_u32().as(u64), src_ty);
+            let matched =
+                self
+                    .finish_match(
+                        n,
+                        arm_scrut,
+                        all_arms.as_slice(),
+                        domains.variants.as_slice(),
+                        result_ty,
+                        false,
+                        .contract_shape = row,
+                        .error_domains = domains.errors.view(),
+                    )!;
+            return self.finish_steps(n, [bind_src].as_slice(), matched);
         }
 
-        let matched =
+        let err_tail = if post is post_id? do {
+            if not arms.is_empty() {
+                let miss_pat = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+                let miss_body = self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void));
+                arms.push(MatchArm { pattern: miss_pat, body: miss_body });
+                let arm_scrut = self.emit(n, RawOp.local, src_slot.raw_u32().as(u64), src_ty);
+                let arm_match =
+                    self
+                        .finish_match(
+                            n,
+                            arm_scrut,
+                            arms.as_slice(),
+                            domains.variants.as_slice(),
+                            arm_out,
+                            false,
+                            .contract_shape = row,
+                            .error_domains = domains.errors.view(),
+                        )!;
+                err_steps.push(arm_match);
+            }
+            let post_scrut = self.emit(n, RawOp.local, src_slot.raw_u32().as(u64), src_ty);
+            let post_mark = self.unit.*.slots.len();
+            let post_arm = self.node(post_id);
+            var post_domains = PatternDomains {}
+            let post_pat = self.pattern(self.child(post_arm, 0usize)!, source, post_domains.ref)!;
+            let post_body = self.check(self.child(post_arm, 1usize)!, result_ty)!;
+            self.unit.*.slots.truncate(post_mark);
+            let post_arms = [MatchArm { pattern: post_pat, body: post_body }];
+            self
+                .finish_match(
+                    post_arm,
+                    post_scrut,
+                    post_arms.as_slice(),
+                    post_domains.variants.as_slice(),
+                    result_ty,
+                    false,
+                    .contract_shape = row,
+                    .error_domains = post_domains.errors.view(),
+                )!
+        } else {
+            let ok_fallback_slot = self.declare(SymId.empty, out, false, self.phase() == .comptime_phase)!;
+            let _ = self.unit.*.slots.pop();
+            let ok_fallback_wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+            let ok_fallback_bind = self.unit.*.body.bind_pattern(ok_fallback_slot, ok_fallback_wild, .span = n.span)! {
+                _ => return error ElabErr.InvalidPattern,
+            }
+            let ok_fallback_pat = self.result_pattern(n, row.core, ok_fallback_bind, u32.MAX, domains.ref);
+            let ok_fallback_read = self.emit(n, RawOp.local, ok_fallback_slot.raw_u32().as(u64), out);
+            let ok_fallback_body =
+                self.emit(n, RawOp.error_convert, pack_sub(0u8, ok_fallback_read.raw_u32()), result_ty);
+            arms.push(MatchArm { pattern: ok_fallback_pat, body: ok_fallback_body });
+            let arm_scrut = self.emit(n, RawOp.local, src_slot.raw_u32().as(u64), src_ty);
             self
                 .finish_match(
                     n,
-                    scrutinee,
+                    arm_scrut,
                     arms.as_slice(),
                     domains.variants.as_slice(),
                     result_ty,
                     false,
                     .contract_shape = row,
                     .error_domains = domains.errors.view(),
+                )!
+        }
+        let err_branch = self.finish_steps(n, err_steps.as_slice(), err_tail)!;
+        let err_wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+        let top_arms = [
+            MatchArm { pattern: ok_pat, body: ok_body },
+            MatchArm { pattern: err_wild, body: err_branch },
+        ];
+        let matched =
+            self
+                .finish_match(
+                    n,
+                    top_scrut,
+                    top_arms.as_slice(),
+                    top_domains.variants.as_slice(),
+                    result_ty,
+                    false,
+                    .contract_shape = row,
+                    .error_domains = top_domains.errors.view(),
                 )!;
-        self.finish_steps(n, steps.as_slice(), matched)
+        self.finish_steps(n, [bind_src].as_slice(), matched)
     }
 
     fn error_handler(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
@@ -2084,8 +2172,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 produces_error = self.expr_may_produce_error(self.child(arm, 1usize)!, 0u32);
             }
         }
+        let err_target = self.error_handler_target(want, out);
         if produces_error {
-            var target = self.error_handler_target(want, out);
+            var target = err_target;
             if target.is_none() {
                 target = self.error_handler_target(self.returns.*, out);
             }
@@ -2105,6 +2194,59 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
 
+        -- If the caller explicitly expects `!E_out out` and an arm returns a
+        -- fallible computation (e.g. retrying the call), allow fallback into
+        -- `error_handler_returning_error` when plain `out` checking mismatches.
+        let try_err_fallback = err_target.is_some();
+        var fallback_indices = Vec<HirNodeId>.new();
+        if try_err_fallback {
+            fallback_indices.extend_from_slice(indices.as_slice());
+        }
+        let body_mark = self.unit.*.body.checkpoint();
+        let slots_mark = self.unit.*.slots.len();
+        let expr_mark = self.tx.mark();
+        let plain_res = self.error_handler_plain(n, value, source, row, out, before, post, indices);
+        if plain_res is ok! do {
+            self.tx.commit(expr_mark);
+            return ok;
+        }
+        if try_err_fallback and (plain_res matches error ElabErr.TypeMismatch) {
+            self.unit.*.slots.truncate(slots_mark);
+            self.unit.*.body.rollback(body_mark);
+            self.tx.rollback(expr_mark);
+            return self
+                .error_handler_returning_error(
+                    n,
+                    value,
+                    source,
+                    row,
+                    out,
+                    err_target.unwrap(),
+                    before,
+                    post,
+                    fallback_indices,
+                );
+        }
+        self.tx.commit(expr_mark);
+        plain_res
+    }
+
+    fn error_handler_plain(
+        *self,
+        n: HirNode,
+        value: ExprId,
+        source: TypeRef,
+        row: TypeRef,
+        out: TypeRef,
+        before: ?HirNodeId,
+        post: ?HirNodeId,
+        indices: Vec<HirNodeId>,
+    ) -> !ElabErr ExprId {
+        var bindings = Vec<?patterns.Alternatives>.new();
+        for _ in 0usize..indices.len() {
+            bindings.push(null);
+        }
+        var exports = Vec<LocalIdx>.new();
         var packet = Vec<BodyOperand>.new();
         let (pre_pat, pre_body) = self.catch_arm(before, source, null)!;
         let (post_pat, post_body) = self.catch_arm(post, source, out)!;
@@ -2113,6 +2255,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         packet.push(post_pat);
         packet.push(post_body);
 
+        let arm_want: ?TypeRef = if post.is_some() { null } else { out }
         let count = fc.pool.extra_slice(row.core).len_usize();
         packet.push(.word((count - 2usize).as(u32)));
         for i in 2usize..count {
@@ -2124,7 +2267,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             let selected = ErrorCase { row: row, key: error_type }
             for j in 0usize..indices.len() {
-                let arm = self.node(indices.get(j).unwrap());
+                let arm = self.node(indices[j].*);
                 let root = self.child(arm, 0usize)!;
                 continue while not self.accepts_pattern(root, selected, 0u32)!;
                 let p = if self.is_per_member_binding_pattern(root) {
@@ -2143,7 +2286,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     bindings[j].* = patterns.Alternatives { start: start, end: exports.len() }
                     checked
                 }
-                let body = self.check(self.child(arm, 1usize)!, out)!;
+                let body = self.check(self.child(arm, 1usize)!, arm_want)!;
                 branches.push(MatchArm { pattern: p, body: body });
                 self.unit.*.slots.truncate(mark);
             }
@@ -3239,4 +3382,65 @@ impl RecipeWalk<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let comparison = self.state.*.type_comparison(self.binder.*, id, recipe)?;
         self.state.*.decide_type_test(comparison)
     }
+}
+
+test proposal_0017_trailing_catch_and_error_row_algebra {
+    var code = 0u16;
+    let defs =
+        "enum ReadErr { Eof, Timeout, Denied, } "
+        "enum WriteErr { Full, } "
+        "fn read_val(k: u32) -> !ReadErr u32 { if k == 0u32 { 7u32 } else { error ReadErr.Eof } } "
+        "fn nested(k: u32) -> !ReadErr !WriteErr u32 { read_val(k)! } ";
+
+    -- Hit -> pre -> arm (void side effect) -> trailing catch (returns final u32).
+    let trailing_void_arm =
+        std
+            .fmt
+            .format(
+                "{}fn run(k: u32) -> u32 {{ "
+                "var log: u32 = 0u32; "
+                "read_val(k)! {{ "
+                "    catch _ => {{ log = log + 1u32; }}, "
+                "    ReadErr.Eof => {{ log = log + 10u32; }}, "
+                "    catch _ => log + 100u32, "
+                "}} }}",
+                defs,
+            );
+    let b1 = expr_tests.program(trailing_void_arm.as_str(), code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(b1.ref, RawOp.error_elim));
+
+    -- Arm re-raising the same error label keeps !ReadErr in the output row.
+    let reraise_ok =
+        std
+            .fmt
+            .format(
+                "{}fn run(k: u32) -> !ReadErr u32 {{ "
+                "read_val(k)! {{ ReadErr.Eof => error ReadErr.Timeout, }} }}",
+                defs,
+            );
+    let b2 = expr_tests.program(reraise_ok.as_str(), code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(b2.ref, RawOp.match_op));
+    std.panic.assert(expr_tests.contains(b2.ref, RawOp.error_convert));
+
+    -- Error row flattening: !ReadErr (!WriteErr u32) == ![ReadErr, WriteErr] u32.
+    let flattened =
+        std
+            .fmt
+            .format(
+                "{}fn run(k: u32) -> ![ReadErr, WriteErr] u32 {{ nested(k) }}",
+                defs,
+            );
+    let _ = expr_tests.program(flattened.as_str(), code.ref).unwrap();
+
+    -- Partial payload coverage forwards the remaining label; dropping it from
+    -- the return row must be rejected as non-exhaustive / unhandled.
+    let partial_miss =
+        std
+            .fmt
+            .format(
+                "{}fn run(k: u32) -> u32 {{ "
+                "read_val(k)! {{ ReadErr.Eof => 1u32, }} }}",
+                defs,
+            );
+    std.panic.assert(expr_tests.program(partial_miss.as_str(), code.ref).is_err());
 }

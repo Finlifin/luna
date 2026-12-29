@@ -876,6 +876,209 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         deliver_alloc<alloc>(self.try_error_result(result, errors, .local = local))
     }
 
+    -- Pure structural clash test over closed constructor heads. Open
+    -- binders, holes, rigid params, projections, and calls return false
+    -- so unproven symbolic labels are never treated as distinct.
+    pub fn terms_provably_distinct(*self, a: TermId, b: TermId) -> bool =
+        self.terms_provably_distinct_depth(a, b, 0u32);
+
+    fn is_injective_head(*self, tag: RawTermTag) -> bool {
+        tag match {
+            .primitive
+            or .primitive_bitvec
+            or .nominal_nullary
+            or .nominal
+            or .trait_object_nullary
+            or .trait_object
+            or .normal_form_type
+            or .optional
+            or .pointer
+            or .function
+            or .val_unit
+            or .val_bool
+            or .val_char
+            or .val_int
+            or .val_str
+            or .val_symbol => true,
+            _ => false,
+        }
+    }
+
+    fn terms_provably_distinct_depth(*self, a: TermId, b: TermId, depth: u32) -> bool {
+        return false while a == b or depth >= 16u32;
+        return false while not self.contains(a) or not self.contains(b);
+        let ra = self.lookup(a).unwrap();
+        let rb = self.lookup(b).unwrap();
+        return false while not self.is_injective_head(ra.tag) or not self.is_injective_head(rb.tag);
+        return true while ra.tag != rb.tag;
+        return true while ra.len != rb.len;
+        if ra.len == 0u32 {
+            return ra.data != rb.data while not data_is_term(ra.tag);
+            let ca? = TermId.from_raw(ra.data) else { return false; }
+            let cb? = TermId.from_raw(rb.data) else { return false; }
+            return self.terms_provably_distinct_depth(ca, cb, depth + 1u32);
+        }
+        var roles = Roles.new(ra.tag);
+        for i in 0usize..ra.len.as(usize) {
+            let wa = self.extra_word(a, i).unwrap();
+            let wb = self.extra_word(b, i).unwrap();
+            let kind = roles.step(i, wa);
+            continue while wa == wb;
+            return true while kind != .term;
+            let ca? = TermId.from_raw(wa) else { return false; }
+            let cb? = TermId.from_raw(wb) else { return false; }
+            return true while self.terms_provably_distinct_depth(ca, cb, depth + 1u32);
+        }
+        false
+    }
+
+    fn effect_entries_equal(
+        words_a: Slice<u32>,
+        a_pos: usize,
+        words_b: Slice<u32>,
+        b_pos: usize,
+    ) -> bool {
+        let op_a = words_a[a_pos].*;
+        let op_b = words_b[b_pos].*;
+        let argc_a = words_a[a_pos + 1usize].*.as(usize);
+        let argc_b = words_b[b_pos + 1usize].*.as(usize);
+        return false while op_a != op_b or argc_a != argc_b;
+        for k in 0usize..argc_a {
+            return false while words_a[a_pos + 2usize + k].* != words_b[b_pos + 2usize + k].*;
+        }
+        true
+    }
+
+    fn effect_entries_provably_distinct(
+        *self,
+        words_a: Slice<u32>,
+        a_pos: usize,
+        words_b: Slice<u32>,
+        b_pos: usize,
+    ) -> bool {
+        let op_a = words_a[a_pos].*;
+        let op_b = words_b[b_pos].*;
+        let argc_a = words_a[a_pos + 1usize].*.as(usize);
+        let argc_b = words_b[b_pos + 1usize].*.as(usize);
+        return true while op_a != op_b or argc_a != argc_b;
+        for k in 0usize..argc_a {
+            let ta? = TermId.from_raw(words_a[a_pos + 2usize + k].*) else { continue; }
+            let tb? = TermId.from_raw(words_b[b_pos + 2usize + k].*) else { continue; }
+            return true while self.terms_provably_distinct(ta, tb);
+        }
+        false
+    }
+
+    -- Construct a single effect layer `#[ops...] result` with Proposal 0017 §3
+    -- layering algebra:
+    -- 1. Empty layer `#∅ A ≡ A` eliminates directly to `result`.
+    -- 2. Identical operations within the SAME single layer share the nearest
+    --    entry (deduplicating in source order).
+    -- 3. Stacking onto an inner `effect_qualified` layer merges ONLY when every
+    --    operation in the outer layer is provably distinct from every operation
+    --    in the immediate inner layer; otherwise the explicit layer boundary is
+    --    preserved so `#ask<T> #ask<U> A` retains two layers after `U = T`.
+    pub fn try_effect_layer(
+        *self,
+        result: TermId,
+        ops_words: Slice<u32>,
+        op_count: u32,
+        .local: ?*PoolLocal = null,
+    ) -> !AllocErr TermId
+    where
+        outcomes self.intern_local_outcomes(alloc, local) and read(ops_words),
+    {
+        return result while op_count == 0u32 or ops_words.is_empty();
+
+        -- Deduplicate identical entries within this single layer while preserving order.
+        var dedup = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(ops_words.len() + 2usize)!;
+        dedup.try_push(result.raw_u32())!;
+        dedup.try_push(0u32)!;
+        var kept = 0u32;
+        var pos = 0usize;
+        for _ in 0u32..op_count {
+            break while pos + 2usize > ops_words.len();
+            let argc = ops_words[pos + 1usize].*.as(usize);
+            break while pos + 2usize + argc > ops_words.len();
+            var dup = false;
+            var check_pos = 2usize;
+            for _ in 0u32..kept {
+                let c_argc = dedup.get(check_pos + 1usize).unwrap().as(usize);
+                if Self.effect_entries_equal(ops_words, pos, dedup.as_slice(), check_pos) {
+                    dup = true;
+                    break;
+                }
+                check_pos += 2usize + c_argc;
+            }
+            if not dup {
+                for k in 0usize..(2usize + argc) {
+                    dedup.try_push(ops_words[pos + k].*)!;
+                }
+                kept += 1u32;
+            }
+            pos += 2usize + argc;
+        }
+        return result while kept == 0u32;
+
+        -- Merge with an immediate inner `effect_qualified` layer only when
+        -- every outer operation is provably distinct from every inner operation.
+        if self.tag_of(result) == RawTermTag.effect_qualified {
+            let inner_len = self.extra_len(result);
+            let inner_ops = self.extra_word(result, 1usize).unwrap_or(0u32);
+            var inner_buf = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(inner_len)!;
+            for i in 0usize..inner_len {
+                inner_buf.try_push(self.extra_word(result, i).unwrap())!;
+            }
+            var all_distinct = true;
+            var o_pos = 2usize;
+            for _ in 0u32..kept {
+                let o_argc = dedup.get(o_pos + 1usize).unwrap().as(usize);
+                var i_pos = 2usize;
+                for _ in 0u32..inner_ops {
+                    if i_pos + 2usize > inner_buf.len() {
+                        all_distinct = false;
+                        break;
+                    }
+                    let i_argc = inner_buf.get(i_pos + 1usize).unwrap().as(usize);
+                    if i_pos + 2usize + i_argc > inner_buf.len() {
+                        all_distinct = false;
+                        break;
+                    }
+                    if not self.effect_entries_provably_distinct(dedup.as_slice(), o_pos, inner_buf.as_slice(), i_pos) {
+                        all_distinct = false;
+                        break;
+                    }
+                    i_pos += 2usize + i_argc;
+                }
+                break while not all_distinct;
+                o_pos += 2usize + o_argc;
+            }
+            if all_distinct {
+                let base = inner_buf.get(0usize).unwrap();
+                dedup.set(0usize, base);
+                for k in 2usize..inner_buf.len() {
+                    dedup.try_push(inner_buf.get(k).unwrap())!;
+                }
+                kept += inner_ops;
+            }
+        }
+        dedup.set(1usize, kept);
+        self.try_intern(RawTermTag.effect_qualified, 0u32, dedup.as_slice(), .local = local)
+    }
+
+    pub fn effect_layer(
+        *self,
+        result: TermId,
+        ops_words: Slice<u32>,
+        op_count: u32,
+        .local: ?*PoolLocal = null,
+    ) -> !DecideAllocErr(alloc) TermId
+    where
+        outcomes self.intern_local_outcomes(alloc, local) and read(ops_words),
+    {
+        deliver_alloc<alloc>(self.try_effect_layer(result, ops_words, op_count, .local = local))
+    }
+
     pub fn try_effect_result(
         *self,
         result: TermId,
@@ -886,7 +1089,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
     where
         outcomes self.intern_local_outcomes(alloc, local) and read(args),
     {
-        if args.len() <= 12usize {
+        if args.len() <= 12usize and self.tag_of(result) != RawTermTag.effect_qualified {
             var inline_words = Array<u32, 16usize>.from_repeat(0u32);
             inline_words[0usize].* = result.raw_u32();
             inline_words[1usize].* = 1u32;
@@ -903,15 +1106,13 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
                     .local = local,
                 );
         }
-        var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(args.len() + 4usize)!;
-        words.try_push(result.raw_u32())!;
-        words.try_push(1u32)!;
-        words.try_push(op.raw_u32())!;
-        words.try_push(args.len().as(u32))!;
+        var ops = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(args.len() + 2usize)!;
+        ops.try_push(op.raw_u32())!;
+        ops.try_push(args.len().as(u32))!;
         for i in 0usize..args.len() {
-            words.try_push(args[i].*.raw_u32())!;
+            ops.try_push(args[i].*.raw_u32())!;
         }
-        self.try_intern(RawTermTag.effect_qualified, 0u32, words.as_slice(), .local = local)
+        self.try_effect_layer(result, ops.as_slice(), 1u32, .local = local)
     }
 
     pub fn effect_result(

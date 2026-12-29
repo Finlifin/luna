@@ -1105,8 +1105,104 @@ impl:types Binder {
             },
 
             .ty_closure => {
-                let ctx = self.resolve(self.child(id, 0usize)!)!;
-                let sig = self.resolve(self.child(id, 1usize)!)!;
+                let ctx_id = self.child(id, 0usize)!;
+                let sig_id = self.child(id, 1usize)!;
+                let ctx_node = self.input.*.hir.node(ctx_id).unwrap();
+                let is_obj = if ctx_node.element is .expr(ce) do {
+                    self.input.*.hir.expr_tag(ce) == .object_expr
+                } else {
+                    false
+                }
+                if is_obj {
+                    let count = ctx_node.children.len_usize();
+                    if count == 0usize {
+                        return self.resolve(sig_id);
+                    }
+                    let mark = self.params.len();
+                    self.frames.* += 1u32;
+                    var fields = Vec<u32>.with_capacity(count + 1usize);
+                    fields.push(count.as(u32));
+                    for i in 0usize..count {
+                        let p_id = self.child(ctx_id, i)!;
+                        let p_node = self.input.*.hir.node(p_id).unwrap();
+                        if not (p_node.element matches .clause(.parameter)) {
+                            self.frames.* -= 1u32;
+                            self.params.truncate(mark);
+                            return error ElabErr.InvalidType;
+                        }
+                        let param_ty = self.parameter(p_id)! {
+                            err => {
+                                self.frames.* -= 1u32;
+                                self.params.truncate(mark);
+                                return error err;
+                            },
+                        }
+                        let sort = when {
+                            param_ty == TermId.ty_type => 0u32,
+                            infra_binders.has(p_node.flags, 2u16) => 1u32,
+                            else => 2u32,
+                        }
+                        if p_node.name is pname? do {
+                            self
+                                .params
+                                .push(
+                                    sigs.CallableParam {
+                                        name: pname,
+                                        frame: self.frames.*,
+                                        index: i.as(u32),
+                                        sort: sort,
+                                    },
+                                );
+                        }
+                        fields.push(param_ty.raw_u32());
+                    }
+                    let sig = self.resolve(sig_id);
+                    self.frames.* -= 1u32;
+                    self.params.truncate(mark);
+                    let resolved_sig = sig!;
+                    let pool = self.fc.*.pool;
+                    var lowered_fields = Vec<u32>.with_capacity(fields.len());
+                    lowered_fields.push(count.as(u32));
+                    var can_lower = true;
+                    for i in 1usize..fields.len() {
+                        let ft = TermId.from_raw(fields.get(i).unwrap()).unwrap();
+                        if (pool.try_lower_under_binders(ft, 1u32, .local = self.pool_local.*).unwrap()) is low? do {
+                            lowered_fields.push(low.raw_u32());
+                        } else {
+                            can_lower = false;
+                            break;
+                        }
+                    }
+                    let final_sig = if can_lower {
+                        pool.try_lower_under_binders(resolved_sig, 1u32, .local = self.pool_local.*).unwrap()
+                    } else {
+                        null
+                    }
+                    let (ctx_words, subject_term) = if final_sig is ls? do {
+                        (lowered_fields, ls)
+                    } else {
+                        (fields, resolved_sig)
+                    }
+                    let ctx_val =
+                        pool
+                            .intern(
+                                RawTermTag.closure_context_value,
+                                0u32,
+                                ctx_words.as_slice(),
+                                .local = self.pool_local.*,
+                            );
+                    let words = [ctx_val.raw_u32(), subject_term.raw_u32()];
+                    return pool
+                        .intern(
+                            RawTermTag.contextual_closure,
+                            0u32,
+                            words.as_slice(),
+                            .local = self.pool_local.*,
+                        );
+                }
+                let ctx = self.resolve(ctx_id)!;
+                let sig = self.resolve(sig_id)!;
+                return sig while ctx == TermId.val_empty_closure_ctx;
                 let words = [ctx.raw_u32(), sig.raw_u32()];
                 self
                     .fc
@@ -1778,23 +1874,8 @@ impl:types Binder {
 
         if effects {
             return inner while operations == 0u32;
-
-            -- Flatten stacked `#a #b T` into a single canonical effect row
-            -- so ambient slot lookup, body return checking, and IIR verification
-            -- all observe the complete operation list and inner return type.
-            var base = inner;
-            while fc.pool.tag_of(base) == RawTermTag.effect_qualified {
-                let inner_ops = fc.pool.extra_word(base, 1usize).unwrap();
-                let end = fc.pool.extra_slice(base).len_usize();
-                for k in 2usize..end {
-                    words.push(fc.pool.extra_word(base, k).unwrap());
-                }
-                operations += inner_ops;
-                base = TermId.from_raw(fc.pool.extra_word(base, 0usize).unwrap()).unwrap();
-            }
-            words[0usize].* = base.raw_u32();
-            words[1usize].* = operations;
-            fc.pool.intern(RawTermTag.effect_qualified, 0u32, words.as_slice(), .local = self.pool_local.*)
+            let ops_words = words.as_slice().slice(2usize, words.len()).unwrap();
+            fc.pool.effect_layer(inner, ops_words, operations, .local = self.pool_local.*)
         } else {
             fc.pool.error_result(inner, fields.as_slice(), .local = self.pool_local.*)
         }

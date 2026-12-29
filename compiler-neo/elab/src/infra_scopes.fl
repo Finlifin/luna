@@ -744,6 +744,17 @@ impl:scopes Binder {
             return path;
         }
         if kind == .resolved_param or kind == .self_value or kind == .path {
+            if row.name is key? do {
+                var pi = self.params.len();
+                while pi > 0usize {
+                    pi -= 1usize;
+                    let p = self.params.get(pi).unwrap();
+                    continue while p.name != key;
+                    return fc.pool.try_bound(self.frames.* - p.frame, p.index, p.sort)! {
+                        _ => return error ElabErr.BudgetExhausted,
+                    }
+                }
+            }
             let item = self.owner.node.*;
             var index = 0u32;
 
