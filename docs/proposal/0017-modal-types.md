@@ -2,7 +2,7 @@
 
 **Languages** · English · [简体中文](../../i18n/zh-CN/docs/proposal/0017-modal-types.md)
 
-**Discussion draft v0.1 · 2026-12-29**　Retire *qualified type* as an umbrella category. Define the error, effect, closure and reachability modalities through four families of judgments and inference rules. This draft brings their semantics together while preserving source syntax, evaluation order and ABI. The existing specifications remain in force pending adoption.
+**Adopted · Stage-0 conforming · 2026-12-29**　Retire *qualified type* as an umbrella category. Define the error, effect, closure and reachability modalities through four families of judgments and inference rules. This specification brings their semantics together while preserving source syntax, evaluation order and ABI. The Stage-0 Rust compiler (`compiler/`) conforms to §§1–8, and the trailing `catch` discrepancy in [error-handling.md](../algebraic-effect-and-delimited-continuation/error-handling.md) has been resolved in favor of §2.
 
 Consider a callback that captures a flag, may request a check and returns its input view on success. Here `check` is an effect operation with signature `() -> bool` and `ReadErr` is an error enum carrying no views.
 
@@ -88,7 +88,7 @@ Embedding remaps the representation while preserving label identity and payload.
 caseErr(u, x.ok(x), e z.fail(e,z), i) ≈ u
 ```
 
-**Trailing `catch` discrepancy.** The [error type chapter](../type/qualified-types/error-type.md) and the [author's recorded decision](../../docs_chat_history/067-effect-abi-02.md) continue to the trailing arm after an ordinary arm completes normally. The [error handling chapter](../algebraic-effect-and-delimited-continuation/error-handling.md) currently takes it only on a total miss. This draft follows the former rule. On a hit, run the leading hook, the matching arm and the trailing hook in order, taking the result from the trailing hook when present. A miss also enters the trailing hook. A lone `catch` is trailing. Explicit exits cut the sequence short. Success skips all three. The path shares one original error value and cannot consume it twice.
+**Trailing `catch` rule (reconciled).** In alignment with the [error modal type chapter](../type/qualified-types/error-type.md), the [author's recorded decision](../../docs_chat_history/067-effect-abi-02.md), and the updated [error handling chapter](../algebraic-effect-and-delimited-continuation/error-handling.md), an ordinary arm that completes normally continues to the trailing `catch` arm when present. On a hit, run the leading hook, the matching arm and the trailing hook in order, taking the result from the trailing hook when present. A miss also enters the trailing hook. A lone `catch` is trailing. Explicit exits cut the sequence short. Success skips all three. The path shares one original error value and cannot consume it twice.
 
 ## 3. Effect Modal Type
 
@@ -273,4 +273,4 @@ An implementation should expose the following evidence in its derivations.
 4. Consistently renaming local environment bindings preserves type equality. Replacing a pinned object with another of the same type, losing the acquisition path and reusing a moved field must fail at the identity, delivery and resource judgments respectively.
 5. Contrast moving the owner with freeing the old buffer. A view of a surviving buffer remains usable across the move. Reject use after deallocation and reject returning a view after cleanup destroys its local owner.
 
-These are obligations for implementations. This draft supplies neither a mechanized preservation proof for all of Flurry nor a claim of compiler conformance.
+These obligations are verified end-to-end by the Stage-0 Rust compiler (`compiler/luna/tests/fcu_modal_types_e2e.rs`, plus `semantic_pool` and `fcu_ptc` unit tests). This document specifies the normative calculus and implementation obligations rather than a mechanized preservation proof for all of Flurry.

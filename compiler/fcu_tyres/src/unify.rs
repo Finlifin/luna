@@ -1264,10 +1264,9 @@ fn unify_frozen(
                 result: r2,
             },
         ) if ef1.len() == ef2.len()
-            && ef1
-                .iter()
-                .zip(ef2.iter())
-                .all(|(a, b)| a.decl == b.decl && a.args.len() == b.args.len()) =>
+            && ef1.iter().zip(ef2.iter()).all(|(a, b)| {
+                a.decl == b.decl && a.layer == b.layer && a.args.len() == b.args.len()
+            }) =>
         {
             let mut res = Ok(());
             for (a, b) in ef1.iter().zip(ef2.iter()) {
@@ -2104,10 +2103,9 @@ fn unify_template_vs_frozen<'bump>(
                 result: ar,
             },
         ) if te.len() == ae.len()
-            && te
-                .iter()
-                .zip(ae.iter())
-                .all(|(a, b)| a.decl == b.decl && a.args.len() == b.args.len()) =>
+            && te.iter().zip(ae.iter()).all(|(a, b)| {
+                a.decl == b.decl && a.layer == b.layer && a.args.len() == b.args.len()
+            }) =>
         {
             for (op1, op2) in te.iter().zip(ae.iter()) {
                 for (&ta, &aa) in op1.args.iter().zip(op2.args.iter()) {
@@ -2692,10 +2690,9 @@ fn unify_template_vs_template<'bump>(
                 result: r2,
             },
         ) if ef1.len() == ef2.len()
-            && ef1
-                .iter()
-                .zip(ef2.iter())
-                .all(|(a, b)| a.decl == b.decl && a.args.len() == b.args.len()) =>
+            && ef1.iter().zip(ef2.iter()).all(|(a, b)| {
+                a.decl == b.decl && a.layer == b.layer && a.args.len() == b.args.len()
+            }) =>
         {
             for (op1, op2) in ef1.iter().zip(ef2.iter()) {
                 for (&x, &y) in op1.args.iter().zip(op2.args.iter()) {

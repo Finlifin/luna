@@ -4211,11 +4211,12 @@ impl FcuElabExecutor {
             let reach_targets = collect_return_reachability_targets(file, ret_expr);
             if !reach_targets.is_empty() {
                 let mut entries = Vec::with_capacity(reach_targets.len());
-                for (target_expr, target_span) in reach_targets {
+                for (target_expr, target_span, success_only) in reach_targets {
                     if let Ok((view, _)) = elaborate_expr(self, elab, file, target_expr, None) {
                         entries.push(ReachabilityEntry {
                             view,
                             source: UnitElab::to_range(target_span),
+                            success_only,
                         });
                     }
                 }
@@ -4629,8 +4630,9 @@ impl VerifyBodyProvider for ElabVerifyProvider<'_> {
 pub(crate) fn collect_return_reachability_targets(
     file: &OwnedFileHir,
     mut expr: OwnedExprId,
-) -> Vec<(OwnedExprId, fcu::SourceSpan)> {
+) -> Vec<(OwnedExprId, fcu::SourceSpan, bool)> {
     let mut out = Vec::new();
+    let mut inside_error = false;
     for _ in 0..8 {
         if expr.is_none() {
             break;
@@ -4639,12 +4641,15 @@ pub(crate) fn collect_return_reachability_targets(
         match &node.kind {
             OwnedExprKind::ReachabilityQualifiedType { targets, inner } => {
                 for &t in targets {
-                    out.push((t, file.expr(t).span));
+                    out.push((t, file.expr(t).span, inside_error));
                 }
                 expr = *inner;
             }
-            OwnedExprKind::ErrorQualifiedType(_, res)
-            | OwnedExprKind::EffectQualifiedType(_, res) => {
+            OwnedExprKind::ErrorQualifiedType(_, res) => {
+                inside_error = true;
+                expr = *res;
+            }
+            OwnedExprKind::EffectQualifiedType(_, res) => {
                 expr = *res;
             }
             _ => break,

@@ -1027,20 +1027,32 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 }
                 let valid = match catches.as_slice() {
                     [] => true,
-                    [(index, _)] => *index + 1 == nodes.len(),
+                    [(index, _)] => *index == 0 || *index + 1 == nodes.len(),
                     [(first, _), (last, _)] => *first == 0 && *last + 1 == nodes.len(),
                     _ => false,
                 };
                 if !valid {
-                    self.emit_malformed("error elimination permits one trailing catch, or one leading and one trailing catch", span);
+                    self.emit_malformed(
+                        "error elimination permits at most one leading catch and at most one trailing catch",
+                        span,
+                    );
                 }
                 let mut before = None;
                 let mut after = None;
                 if catches.len() == 2 {
-                    before = Some(&self.arena.alloc_arm_slice(vec![catches.remove(0).1])[0]);
-                }
-                if let Some((_, arm)) = catches.into_iter().next() {
-                    after = Some(&self.arena.alloc_arm_slice(vec![arm])[0]);
+                    let (_, first) = catches.remove(0);
+                    let (_, last) = catches.remove(0);
+                    before = Some(&self.arena.alloc_arm_slice(vec![first])[0]);
+                    after = Some(&self.arena.alloc_arm_slice(vec![last])[0]);
+                } else if let Some((index, arm)) = catches.into_iter().next() {
+                    // A lone `catch` (no ordinary arms, `nodes.len() == 1`) or a `catch` after
+                    // ordinary arms (`index + 1 == nodes.len()`) is trailing; a `catch` placed
+                    // before ordinary arms (`index == 0 && nodes.len() > 1`) is leading.
+                    if index + 1 == nodes.len() {
+                        after = Some(&self.arena.alloc_arm_slice(vec![arm])[0]);
+                    } else {
+                        before = Some(&self.arena.alloc_arm_slice(vec![arm])[0]);
+                    }
                 }
                 Expr {
                     hir_id: self.next_hir_id(),

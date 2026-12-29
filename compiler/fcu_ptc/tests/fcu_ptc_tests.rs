@@ -2092,3 +2092,188 @@ fn wave2a_uniform_injective_nf_occurs_check_and_user_tuple_no_special_role() {
         QueryOutcome::Unknown
     );
 }
+
+#[test]
+fn proposal_0017_effect_row_layering_and_inequality_retraction() {
+    let fcu = Fcu::new(1);
+    let ask_op = alloc_decl(&fcu, DeclKind::EffectOp, "ask");
+    let rigid_t_decl = alloc_decl(&fcu, DeclKind::TypeAlias, "T");
+    let rigid_u_decl = alloc_decl(&fcu, DeclKind::TypeAlias, "U");
+    let t = rigid_ty(&fcu, rigid_t_decl);
+    let u = rigid_ty(&fcu, rigid_u_decl);
+    let single_tu = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Computation {
+            effects: &[
+                EffectOpRef {
+                    decl: ask_op,
+                    args: &[t],
+                },
+                EffectOpRef {
+                    decl: ask_op,
+                    args: &[u],
+                },
+            ],
+            result: TermId::I32,
+        },
+    );
+    let single_ut = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Computation {
+            effects: &[
+                EffectOpRef {
+                    decl: ask_op,
+                    args: &[u],
+                },
+                EffectOpRef {
+                    decl: ask_op,
+                    args: &[t],
+                },
+            ],
+            result: TermId::I32,
+        },
+    );
+    let single_t = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Computation {
+            effects: &[EffectOpRef {
+                decl: ask_op,
+                args: &[t],
+            }],
+            result: TermId::I32,
+        },
+    );
+    let inner_u = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Computation {
+            effects: &[EffectOpRef {
+                decl: ask_op,
+                args: &[u],
+            }],
+            result: TermId::I32,
+        },
+    );
+    let stacked_tu = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Computation {
+            effects: &[EffectOpRef {
+                decl: ask_op,
+                args: &[t],
+            }],
+            result: inner_u,
+        },
+    );
+
+    let mut world = FcuPtcWorld::new(&fcu);
+    let mut stack = LocalPtcStack::new();
+    let budget = Budget::default();
+
+    // Without assuming `T != U` or `T == U`, neither commutation nor collapsing is valid.
+    assert_eq!(
+        prove_type_eq(
+            &stack,
+            &mut world,
+            TypeRef::from_closed(single_tu),
+            TypeRef::from_closed(single_ut),
+            budget
+        ),
+        QueryOutcome::Unknown
+    );
+    assert_eq!(
+        prove_type_eq(
+            &stack,
+            &mut world,
+            TypeRef::from_closed(stacked_tu),
+            TypeRef::from_closed(single_tu),
+            budget
+        ),
+        QueryOutcome::Unknown
+    );
+
+    // Under `T != U`, provably distinct ops commute AND `#ask<T> #ask<U> == #[ask<T>, ask<U>]`.
+    let cp = stack.checkpoint();
+    stack.assume(Formula::type_neq(
+        TypeRef::from_closed(t),
+        TypeRef::from_closed(u),
+    ));
+    assert_eq!(
+        prove_type_eq(
+            &stack,
+            &mut world,
+            TypeRef::from_closed(single_tu),
+            TypeRef::from_closed(single_ut),
+            budget
+        ),
+        QueryOutcome::Valid
+    );
+    assert_eq!(
+        prove_type_eq(
+            &stack,
+            &mut world,
+            TypeRef::from_closed(stacked_tu),
+            TypeRef::from_closed(single_tu),
+            budget
+        ),
+        QueryOutcome::Valid
+    );
+    // Retracting `T != U` MUST retract the permutation and equivalence that relied on it!
+    stack.rollback(cp);
+    assert_eq!(
+        prove_type_eq(
+            &stack,
+            &mut world,
+            TypeRef::from_closed(single_tu),
+            TypeRef::from_closed(single_ut),
+            budget
+        ),
+        QueryOutcome::Unknown
+    );
+    assert_eq!(
+        prove_type_eq(
+            &stack,
+            &mut world,
+            TypeRef::from_closed(stacked_tu),
+            TypeRef::from_closed(single_tu),
+            budget
+        ),
+        QueryOutcome::Unknown
+    );
+
+    // Under `T == U`: `#[ask<T>, ask<U>] == #ask<T>`, while `#ask<T> #ask<U>` RETAINS two layers!
+    let cp2 = stack.checkpoint();
+    stack.assume(Formula::type_eq(
+        TypeRef::from_closed(t),
+        TypeRef::from_closed(u),
+    ));
+    assert_eq!(
+        prove_type_eq(
+            &stack,
+            &mut world,
+            TypeRef::from_closed(single_tu),
+            TypeRef::from_closed(single_t),
+            budget
+        ),
+        QueryOutcome::Valid
+    );
+    assert_eq!(
+        prove_type_eq(
+            &stack,
+            &mut world,
+            TypeRef::from_closed(stacked_tu),
+            TypeRef::from_closed(single_tu),
+            budget
+        ),
+        QueryOutcome::Refuted
+    );
+    assert_eq!(
+        prove_type_eq(
+            &stack,
+            &mut world,
+            TypeRef::from_closed(stacked_tu),
+            TypeRef::from_closed(single_t),
+            budget
+        ),
+        QueryOutcome::Refuted
+    );
+    stack.rollback(cp2);
+}

@@ -227,6 +227,8 @@ const TTAG_VAL_BFLOAT16: u8 = 54;
 
 const TTAG_REFINED_CALLBACK: u8 = 55;
 
+const TTAG_COMPUTATION_LAYERED: u8 = 56;
+
 struct TermFlimgEncoder<'a> {
     fcu: &'a Fcu,
     pkg_id: PackageId,
@@ -474,6 +476,7 @@ impl<'a> TermFlimgEncoder<'a> {
                             .map(|&a| self.encode_term(a, depth + 1))
                             .collect();
                         encoded_effs.push(d);
+                        encoded_effs.push(eff.layer);
                         encoded_effs.push(args.len() as u32);
                         encoded_effs.extend_from_slice(&args);
                     }
@@ -481,7 +484,7 @@ impl<'a> TermFlimgEncoder<'a> {
                     self.builder.term_extra.push(res);
                     self.builder.term_extra.push(effects.len() as u32);
                     self.builder.term_extra.extend_from_slice(&encoded_effs);
-                    self.push_node(TTAG_COMPUTATION, off)
+                    self.push_node(TTAG_COMPUTATION_LAYERED, off)
                 }
                 TermData::Tuple(elems) => {
                     let encoded: Vec<u32> = elems
@@ -1138,6 +1141,45 @@ fn decode_flimg_term_table(
                             result,
                         },
                     )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_COMPUTATION_LAYERED => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let result = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let op_count = extra[off + 1] as usize;
+                    let mut cur = off + 2;
+                    let mut arg_vecs: Vec<(DeclId, u32, Vec<TermId>)> =
+                        Vec::with_capacity(op_count);
+                    for _ in 0..op_count {
+                        if cur + 3 > extra.len() {
+                            break;
+                        }
+                        let decl = flimg.resolve_disk_decl(extra[cur]);
+                        let layer = extra[cur + 1];
+                        let alen = extra[cur + 2] as usize;
+                        cur += 3;
+                        let mut args = Vec::with_capacity(alen);
+                        for j in 0..alen {
+                            let a = extra
+                                .get(cur + j)
+                                .and_then(|&idx| decoded.get(idx as usize).copied())
+                                .unwrap_or(TermId::ANY_TYPE);
+                            args.push(a);
+                        }
+                        cur += alen;
+                        arg_vecs.push((decl, layer, args));
+                    }
+                    let eff_refs: Vec<(EffectOpRef<'_>, u32)> = arg_vecs
+                        .iter()
+                        .map(|(decl, layer, args)| (EffectOpRef { decl: *decl, args }, *layer))
+                        .collect();
+                    pool.intern_computation_layered(ThreadId::MAIN, &eff_refs, result)
                 } else {
                     TermId::ANY_TYPE
                 }

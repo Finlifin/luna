@@ -985,6 +985,10 @@ struct ViewDep {
     /// path is independent of `field`, which addresses the borrowed resource.
     /// Whole denotes an unknown or product-wide dependency.
     stored_at: Projection,
+    /// `true` iff this dependency was wrapped into an error payload (`ErrorConversion::Failure`),
+    /// so it may only be discharged by whole-outcome reachability (`&r (!ρ A)`), NOT by
+    /// success-only reachability (`!ρ (&r A)`) per Proposal 0017 §6.
+    from_error_payload: bool,
 }
 
 impl ViewDep {
@@ -1025,6 +1029,7 @@ impl ViewDep {
             explicit_handle: false,
             env_witness: false,
             stored_at: Projection::Whole,
+            from_error_payload: false,
         }
     }
 
@@ -1183,6 +1188,7 @@ fn merge_dep(existing: &mut ViewDep, dep: &ViewDep) {
     existing.projected_allocation &= dep.projected_allocation;
     existing.field_aliased |= dep.field_aliased;
     existing.explicit_handle |= dep.explicit_handle;
+    existing.from_error_payload |= dep.from_error_payload;
 }
 
 fn insert_dep(set: &mut DepSet, dep: ViewDep) {
@@ -1595,6 +1601,7 @@ impl TwoGraphState {
                             explicit_handle: false,
                             env_witness: false,
                             stored_at: Projection::Whole,
+                            from_error_payload: false,
                         },
                     );
                 }
@@ -1622,6 +1629,7 @@ impl TwoGraphState {
                         explicit_handle: false,
                         env_witness: false,
                         stored_at: Projection::Whole,
+                        from_error_payload: false,
                     },
                 );
             }
@@ -1651,6 +1659,40 @@ impl TwoGraphState {
             consumed_locals: smallvec::smallvec![false; body.locals.len()],
             leaf_branches: Vec::new(),
             diverged: false,
+        }
+    }
+
+    #[inline(never)]
+    fn transfer_allocation_owner(&mut self, src_nid: ResourceNodeId, dst_nid: ResourceNodeId) {
+        if src_nid == dst_nid {
+            return;
+        }
+        let Some(src_alive) = self.nodes.get(src_nid.0 as usize).map(|n| n.alive) else {
+            return;
+        };
+        if src_alive != AliveState::Alive {
+            return;
+        }
+        if self.nodes.get(dst_nid.0 as usize).is_none() {
+            return;
+        }
+        let src_gen = self.nodes[src_nid.0 as usize].generation;
+        let dst_gen = self.nodes[dst_nid.0 as usize].generation;
+        let dst_layout = self.nodes[dst_nid.0 as usize].layout_epoch;
+        for deps in &mut self.local_deps {
+            for dep in deps.iter_mut() {
+                if dep.node == src_nid
+                    && let Some(ig) = dep.interior_generation
+                    && dep.generation == src_gen
+                    && ig == self.nodes[src_nid.0 as usize].view_generation(dep)
+                {
+                    dep.node = dst_nid;
+                    dep.generation = dst_gen;
+                    dep.interior_generation =
+                        Some(self.nodes[dst_nid.0 as usize].view_generation(dep));
+                    dep.layout_epoch = dst_layout;
+                }
+            }
         }
     }
 
@@ -2347,6 +2389,9 @@ struct MemoryVerifier<'a, 'fcu> {
     footprint_index: FootprintIndex,
     /// First `(return_expr, dep_origin_expr)` recorded for each `ReachabilityEdge`.
     reach_sites: FxHashMap<ReachabilityEdge, (ExprId, ExprId)>,
+    /// Return reachability edges originating from error payloads (`ErrorConversion::Failure`),
+    /// which require whole-outcome `&r (!ρ A)` coverage rather than success-only `!ρ (&r A)`.
+    error_payload_reachability: Vec<ReachabilityEdge>,
     /// First impure call expression (for `E7501` pinpointing when purity drops below P4).
     impure_call_site: Option<(ExprId, Option<DeclId>)>,
     /// First impure implicit `Drop` site from Sub-Verifier 1 (for `E7501`).
@@ -2840,7 +2885,26 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let Some(cb_param_tys) = extract_callable_param_tys(self.pt.fcu, val_ty) else {
             return;
         };
+        let return_cb_permits: SmallVec<[u32; 4]> = if context == "a function return value" {
+            self.provider
+                .resolve_decl_sig(self.pt, self.body.header.decl)
+                .filter(|sig| !sig.result_guarantees.is_empty())
+                .map(|sig| {
+                    SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig.result_guarantees))
+                        .filter_map(|g| match g {
+                            SignatureGuarantee::CallbackParamReach(u32::MAX, cp) => Some(cp),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            SmallVec::new()
+        };
         for cb_pi in borrowed {
+            if return_cb_permits.contains(&cb_pi) {
+                continue;
+            }
             let Some(&cb_pty) = cb_param_tys.get(cb_pi as usize) else {
                 continue;
             };
@@ -2966,6 +3030,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             explicit_handle: false,
                             env_witness: true,
                             stored_at: Projection::Whole,
+                            from_error_payload: false,
                         },
                     );
                 }
@@ -3291,6 +3356,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             explicit_handle: false,
             env_witness: false,
             stored_at: Projection::Whole,
+            from_error_payload: false,
         };
         for (set, suspended) in &mut self.effect_comp_dep_sets {
             if *suspended {
@@ -3546,6 +3612,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if !self.drop_env_footprints.is_empty() {
             self.apply_drop_env_footprints_for(state, ty, env_id, site_expr, Some(local));
         }
+        if type_may_own_drop_resource(self.pt.fcu, ty, 0)
+            && let Some(&nid) = state.local_nodes.get(idx)
+        {
+            state.bump_interior_generation(nid, site_expr);
+        }
     }
 
     fn relocate_drop_env_global(
@@ -3654,6 +3725,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         explicit_handle: false,
                         env_witness: false,
                         stored_at: Projection::Whole,
+                        from_error_payload: false,
                     };
                     self.record_access_for_dep_at(state, &dep, fp.kind, field, site);
                 }
@@ -7117,6 +7189,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     if !self.output.reachability.contains(&edge) {
                         self.output.reachability.push(edge.clone());
                     }
+                    if dep.from_error_payload && !self.error_payload_reachability.contains(&edge) {
+                        self.error_payload_reachability.push(edge.clone());
+                    }
                     self.reach_sites
                         .entry(edge)
                         .or_insert((diag_ret_expr, dep.origin_expr));
@@ -7248,6 +7323,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 explicit_handle: false,
                 env_witness: false,
                 stored_at: Projection::Whole,
+                from_error_payload: false,
             },
         );
         out
@@ -7538,6 +7614,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         explicit_handle: false,
                         env_witness: false,
                         stored_at: Projection::Whole,
+                        from_error_payload: false,
                     },
                 );
                 deps
@@ -7634,6 +7711,21 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             .flags
                             .contains(body_ir::LocalFlags::LEXICAL_STORAGE),
                     );
+                    if value.is_some()
+                        && value.index() < self.body.node_count()
+                        && let ExprView::Local(src_loc) = self.body.expr_view(value)
+                    {
+                        let src_ty = self.body.ty(value).core;
+                        if !self.provider.is_copy_type(self.pt, src_ty)
+                            && type_may_own_drop_resource(self.pt.fcu, src_ty, 0)
+                            && let (Some(&src_nid), Some(&dst_nid)) = (
+                                state.local_nodes.get(src_loc.index()),
+                                state.local_nodes.get(binding.index()),
+                            )
+                        {
+                            state.transfer_allocation_owner(src_nid, dst_nid);
+                        }
+                    }
                     let dst_depth = Self::local_scope_depth(state, binding);
                     let dst_desc = self.describe_resource(ResourceOrigin::Local(binding));
                     self.check_scoped_stack_escape(state, &val_deps, dst_depth, expr, &dst_desc);
@@ -8474,6 +8566,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             explicit_handle: false,
                             env_witness: false,
                             stored_at: Projection::Whole,
+                            from_error_payload: false,
                         },
                     );
                     self.record_comp_deps(&out);
@@ -8513,6 +8606,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 explicit_handle: false,
                                 env_witness: false,
                                 stored_at: Projection::Whole,
+                                from_error_payload: false,
                             },
                         );
                         union_deps(&mut out, &inner_deps);
@@ -10103,6 +10197,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             explicit_handle: false,
                             env_witness: false,
                             stored_at: Projection::Whole,
+                            from_error_payload: false,
                         },
                     );
                     return out;
@@ -10573,6 +10668,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         explicit_handle: false,
                                         env_witness: false,
                                         stored_at: Projection::Whole,
+                                        from_error_payload: false,
                                     };
                                     if let Some(slot_deps) =
                                         arm_state.local_deps.get_mut(ploc.index())
@@ -11143,16 +11239,30 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
             ExprView::EffectRun { computation, .. } => self.eval_expr(state, computation),
 
-            ExprView::OptionalPresent(computation)
-            | ExprView::ErrorConvert {
-                value: computation, ..
-            } => {
+            ExprView::OptionalPresent(computation) => {
                 let deps = self.eval_expr(state, computation);
                 self.check_no_borrowing_callable_escape(
                     state,
                     computation,
                     "an optional or error-result callable value",
                 );
+                deps
+            }
+            ExprView::ErrorConvert {
+                conversion,
+                value: computation,
+            } => {
+                let mut deps = self.eval_expr(state, computation);
+                self.check_no_borrowing_callable_escape(
+                    state,
+                    computation,
+                    "an optional or error-result callable value",
+                );
+                if conversion == body_ir::ErrorConversion::Failure {
+                    for d in &mut deps {
+                        d.from_error_payload = true;
+                    }
+                }
                 deps
             }
 
@@ -11349,6 +11459,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 explicit_handle: false,
                                 env_witness: false,
                                 stored_at: Projection::Whole,
+                                from_error_payload: false,
                             };
                             if let Some(slot_deps) = closure_state.local_deps.get_mut(ploc.index())
                             {
@@ -11740,6 +11851,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             explicit_handle: false,
                             env_witness: false,
                             stored_at: Projection::Whole,
+                            from_error_payload: false,
                         },
                     );
                     self.record_comp_deps(&deps);
@@ -12798,6 +12910,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         continue;
                     }
                     for cb_pi in borrowed_cb_params {
+                        let cb_sig_permits_borrow = !sig_data.result_guarantees.is_empty()
+                            && SignatureGuarantee::decode(
+                                self.pt.fcu.pool.extra_slice(sig_data.result_guarantees),
+                            )
+                            .any(|g| {
+                                matches!(
+                                    g,
+                                    SignatureGuarantee::CallbackParamReach(p, cp)
+                                        if p == ai as u32 && cp == cb_pi
+                                )
+                            });
+                        if cb_sig_permits_borrow {
+                            continue;
+                        }
                         let Some(&cb_pty) = cb_param_tys.get(cb_pi as usize) else {
                             continue;
                         };
@@ -12836,6 +12962,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             .map(|sig| self.pt.fcu.pool.extra_slice(sig.result_guarantees).into())
             .unwrap_or_default();
         let guarantees: &[u32] = &guarantees_owned;
+        for g in SignatureGuarantee::decode(guarantees) {
+            if let SignatureGuarantee::CallbackParamReach(u32::MAX, cb_pi) = g {
+                let entry = self.expr_callable_borrows.entry(call_expr).or_default();
+                if !entry.contains(&cb_pi) {
+                    entry.push(cb_pi);
+                }
+            }
+        }
         let refined_reach_allocations =
             self.refine_pub_contract_spec_views(callee_decl, guarantees, &mut contract);
         let range_kills = if contract
@@ -15792,6 +15926,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             explicit_handle: false,
                             env_witness: false,
                             stored_at: Projection::Whole,
+                            from_error_payload: false,
                         },
                     );
                 }
@@ -15820,6 +15955,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             explicit_handle: false,
                             env_witness: false,
                             stored_at: Projection::Whole,
+                            from_error_payload: false,
                         },
                     );
                 }
@@ -15847,6 +15983,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             explicit_handle: false,
                             env_witness: false,
                             stored_at: Projection::Whole,
+                            from_error_payload: false,
                         },
                     );
                 }
@@ -15900,6 +16037,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 explicit_handle: false,
                                                 env_witness: false,
                                                 stored_at: Projection::Whole,
+                                                from_error_payload: false,
                                             },
                                         );
                                     }
@@ -15928,6 +16066,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 explicit_handle: false,
                                                 env_witness: false,
                                                 stored_at: Projection::Whole,
+                                                from_error_payload: false,
                                             },
                                         );
                                     }
@@ -15965,6 +16104,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             explicit_handle: false,
                                             env_witness: false,
                                             stored_at: Projection::Whole,
+                                            from_error_payload: false,
                                         },
                                     );
                                 }
@@ -18970,6 +19110,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             explicit_handle: false,
                             env_witness: false,
                             stored_at: Projection::Whole,
+                            from_error_payload: false,
                         };
                         insert_dep(&mut slot_layout_deps, layout_dep);
                     }
@@ -26031,12 +26172,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             || !self.body.contracts.result_reachability.is_empty()
         {
             let mut declared: Vec<(u32, Projection)> = Vec::new();
+            let mut declared_whole: Vec<(u32, Projection)> = Vec::new();
             let mut existing_reach_spans: SmallVec<[body_ir::SourceRange; 4]> = SmallVec::new();
             // Custom `case` pattern views implicitly project views out of `*self` (param 0).
             if self.boundary == ContractBoundary::CaseDef {
                 declared.push((0, Projection::Whole));
+                declared_whole.push((0, Projection::Whole));
             }
             let mut declared_any_external = false;
+            let mut declared_any_external_whole = false;
             let signature = self
                 .provider
                 .resolve_decl_sig(self.pt, self.body.header.decl);
@@ -26107,15 +26251,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 for (rk, slot, path) in roots {
                     if rk == FootprintRootKind::Param {
                         if !declared.iter().any(|(s, p)| *s == slot && *p == path) {
-                            declared.push((slot, path));
+                            declared.push((slot, path.clone()));
+                        }
+                        if !entry.success_only
+                            && !declared_whole.iter().any(|(s, p)| *s == slot && *p == path)
+                        {
+                            declared_whole.push((slot, path));
                         }
                     } else if rk == FootprintRootKind::RootRegion
                         && slot == MemoryRootKind::External as u32
                     {
                         declared_any_external = true;
+                        if !entry.success_only {
+                            declared_any_external_whole = true;
+                        }
                     }
                 }
             }
+            let has_explicit_body_reach = !self.body.contracts.result_reachability.is_empty();
             // Also include signature-level `SignatureGuarantee::Reach` / `ReachDeref` entries
             // (e.g. declared via `meta.FunctionBuilder.add_return_reach`).
             if let Some(sig) = signature
@@ -26138,6 +26291,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             {
                                 declared.push((fn_slot, Projection::Whole));
                             }
+                            if !has_explicit_body_reach
+                                && !declared_whole
+                                    .iter()
+                                    .any(|(s, p)| *s == fn_slot && *p == Projection::Whole)
+                            {
+                                declared_whole.push((fn_slot, Projection::Whole));
+                            }
                             for &arg_slot in arg_slots {
                                 if arg_slot != u32::MAX
                                     && !declared
@@ -26145,6 +26305,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         .any(|(s, p)| *s == arg_slot && *p == Projection::Whole)
                                 {
                                     declared.push((arg_slot, Projection::Whole));
+                                }
+                                if !has_explicit_body_reach
+                                    && arg_slot != u32::MAX
+                                    && !declared_whole
+                                        .iter()
+                                        .any(|(s, p)| *s == arg_slot && *p == Projection::Whole)
+                                {
+                                    declared_whole.push((arg_slot, Projection::Whole));
                                 }
                             }
                             None
@@ -26158,7 +26326,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         && !(path == Projection::Whole && declared.iter().any(|(s, _)| *s == slot))
                         && !declared.iter().any(|(s, p)| *s == slot && *p == path)
                     {
-                        declared.push((slot, path));
+                        declared.push((slot, path.clone()));
+                        if !has_explicit_body_reach
+                            && !declared_whole.iter().any(|(s, p)| *s == slot && *p == path)
+                        {
+                            declared_whole.push((slot, path));
+                        }
                     }
                 }
             }
@@ -26189,6 +26362,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     for pe in param_edges.into_iter().skip(before_len) {
                         if pe.source_kind.is_param() {
                             declared.push((pe.param_slot, Projection::Whole));
+                            declared_whole.push((pe.param_slot, Projection::Whole));
                             if !self.output.reachability.contains(&pe) {
                                 self.output.reachability.push(pe);
                             }
@@ -26212,6 +26386,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     {
                         let site = self.reach_sites.get(&edge).copied();
                         missing_params.push(((edge.param_slot, edge.field_index), site));
+                    }
+                }
+                // Proposal 0017 §6 (`!` and `&`): in `!ρ (&r A)`, `r` scopes ONLY over the
+                // success branch; error payloads require whole-outcome `&r (!ρ A)`.
+                if !declared_any_external_whole {
+                    let err_edges = self.error_payload_reachability.clone();
+                    for edge in err_edges {
+                        if edge.source_kind.is_param()
+                            && !declared_whole
+                                .iter()
+                                .any(|(s, p)| *s == edge.param_slot && p.covers(&edge.field_index))
+                            && !missing_params
+                                .iter()
+                                .any(|((s, p), _)| *s == edge.param_slot && *p == edge.field_index)
+                        {
+                            let site = self.reach_sites.get(&edge).copied();
+                            missing_params.push(((edge.param_slot, edge.field_index), site));
+                        }
                     }
                 }
                 if !missing_params.is_empty() {
@@ -26505,6 +26697,18 @@ pub fn verify_memory_effects(
 
     let has_explicit_outcomes = body.contracts.outcomes.is_some();
     let signature = provider.resolve_decl_sig(pt, body.header.decl);
+    if let Some(sig) = signature
+        && !sig.result_guarantees.is_empty()
+    {
+        for g in SignatureGuarantee::decode(pt.fcu.pool.extra_slice(sig.result_guarantees)) {
+            if let SignatureGuarantee::CallbackParamReach(param_slot, cb_param_slot) = g
+                && let Some(slot) = state.local_callable_borrows.get_mut(param_slot as usize)
+                && !slot.contains(&cb_param_slot)
+            {
+                slot.push(cb_param_slot);
+            }
+        }
+    }
     let value_receiver =
         signature.is_some_and(|sig| sig.attrs.contains(fcu::DeclAttrBits::VALUE_RECEIVER));
     let mut verifier = MemoryVerifier {
@@ -26551,6 +26755,7 @@ pub fn verify_memory_effects(
         matched_conditions: FxHashSet::default(),
         footprint_index: FootprintIndex::default(),
         reach_sites: FxHashMap::default(),
+        error_payload_reachability: Vec::new(),
         impure_call_site: None,
         impure_drop_site: affine.impure_drop_site,
         reported_diags: FxHashSet::default(),

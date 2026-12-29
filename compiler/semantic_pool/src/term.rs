@@ -307,10 +307,15 @@ pub struct ParamSpec {
 }
 
 /// One algebraic effect operation entry inside `Computation`.
+///
+/// `layer` distinguishes explicitly stacked prefixes (`#ask<T> #ask<U> A`, where `ask<U>` has
+/// `layer = 1` relative to `ask<T>` at `layer = 0`) from independent single-layer demands
+/// (`#[ask<T>, ask<U>] A`, where both have `layer = 0` and share the nearest entry when `U = T`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EffectOp {
     pub decl: DeclId,
     pub args: SmallVec<[TermId; 2]>,
+    pub layer: u32,
 }
 
 /// Borrowed effect operation entry for zero-allocation interning.

@@ -1613,6 +1613,21 @@ fn elaborate_fn_sig_data(
     if matches!(reach, ReturnReach::Parameter) {
         attrs |= DeclAttrBits::SOLE_PARAMETER_REACH;
     }
+    for (pi, p) in fn_sig.params.iter().enumerate() {
+        let param_ty_expr = match &p.ty.kind {
+            OwnedTyParamKind::PositionalDependencyCatched(_, e)
+            | OwnedTyParamKind::Positional(e)
+            | OwnedTyParamKind::Optional(_, e, _)
+            | OwnedTyParamKind::Variadic(_, e) => Some(*e),
+            OwnedTyParamKind::Itself { .. } | OwnedTyParamKind::Case(_) => None,
+        };
+        if let Some(ty_e) = param_ty_expr {
+            collect_callback_param_reach(file, ty_e, pi as u32, &mut guarantee_words);
+        }
+    }
+    if let Some(ret_e) = fn_sig.return_ty {
+        collect_callback_param_reach(file, ret_e, u32::MAX, &mut guarantee_words);
+    }
     // Use the same resolved trait member for handwritten implementations and
     // deriver templates. Receiver input semantics cannot be added by an impl.
     if let Some(meta) = pt.fcu.decls.meta(decl)
@@ -10179,6 +10194,7 @@ fn collect_effect_row_ops(
                     out.push(EffectOp {
                         decl: cd,
                         args: args.clone(),
+                        layer: 0,
                     });
                     found_child = true;
                 }
@@ -10190,6 +10206,7 @@ fn collect_effect_row_ops(
         out.push(EffectOp {
             decl: op_decl,
             args,
+            layer: 0,
         });
     };
 
@@ -16788,6 +16805,16 @@ fn collect_sig_return_reach_target_env(
                 SignatureGuarantee::Reach(slot, &[]).encode(out);
                 if depth == StorageDepth::Nested {
                     SignatureGuarantee::ReachNested(slot).encode(out);
+                } else if depth == StorageDepth::Direct
+                    && matches!(
+                        env.file.expr(receiver).kind,
+                        OwnedExprKind::SelfValue
+                            | OwnedExprKind::ResolvedFnParam(..)
+                            | OwnedExprKind::ResolvedLocal(..)
+                            | OwnedExprKind::UnresolvedIdent(_)
+                    )
+                {
+                    SignatureGuarantee::ReachAllocation(slot, &[]).encode(out);
                 }
                 return;
             }
@@ -16908,11 +16935,18 @@ fn collect_sig_return_reach_target_env(
                 && let OwnedExprKind::Application(head, args) = &env.file.expr(t).kind
                 && args.is_empty()
                 && let OwnedExprKind::Projection(receiver, _) = env.file.expr(*head).kind
-                && let Some((_, owner)) =
-                    env_param_path_inner(exec, pt, env, receiver, SigPathMode::AllocationOwner)
             {
-                SignatureGuarantee::Reach(slot, &owner).encode(out);
-                SignatureGuarantee::ReachAllocation(slot, &owner).encode(out);
+                if let Some((_, owner)) =
+                    env_param_path_inner(exec, pt, env, receiver, SigPathMode::AllocationOwner)
+                {
+                    SignatureGuarantee::Reach(slot, &owner).encode(out);
+                    SignatureGuarantee::ReachAllocation(slot, &owner).encode(out);
+                } else if path.is_empty() && env_root_param(env, receiver) == Some(slot) {
+                    SignatureGuarantee::Reach(slot, &[]).encode(out);
+                    SignatureGuarantee::ReachAllocation(slot, &[]).encode(out);
+                } else {
+                    SignatureGuarantee::Reach(slot, &path).encode(out);
+                }
             } else {
                 SignatureGuarantee::Reach(slot, &path).encode(out);
                 if depth == Some(StorageDepth::Nested) {
@@ -16930,6 +16964,100 @@ enum ReturnReach {
     Implicit,
     Parameter,
     Other,
+}
+
+fn collect_callback_param_reach(
+    file: &OwnedFileHir,
+    mut ty_expr: OwnedExprId,
+    param_slot: u32,
+    out: &mut Vec<u32>,
+) {
+    loop {
+        if ty_expr.is_none() {
+            return;
+        }
+        match &file.expr(ty_expr).kind {
+            OwnedExprKind::TyClosure(_, inner)
+            | OwnedExprKind::EffectQualifiedType(_, inner)
+            | OwnedExprKind::ErrorQualifiedType(_, inner)
+            | OwnedExprKind::ReachabilityQualifiedType { inner, .. } => {
+                ty_expr = *inner;
+            }
+            _ => break,
+        }
+    }
+    let OwnedExprKind::TyFnArrow(lhs, rhs) = &file.expr(ty_expr).kind else {
+        return;
+    };
+    let OwnedExprKind::TyFn { params, .. } = &file.expr(*lhs).kind else {
+        return;
+    };
+    let mut cb_param_names: SmallVec<[Option<&str>; 8]> = SmallVec::with_capacity(params.len());
+    for p in params {
+        let name = match &p.kind {
+            OwnedTyParamKind::PositionalDependencyCatched(n, _)
+            | OwnedTyParamKind::Optional(n, _, _)
+            | OwnedTyParamKind::Variadic(n, _) => Some(n.as_str()),
+            _ => None,
+        };
+        cb_param_names.push(name);
+    }
+    let mut targets = SmallVec::<[OwnedExprId; 4]>::new();
+    let mut cur = *rhs;
+    while !cur.is_none() {
+        match &file.expr(cur).kind {
+            OwnedExprKind::ReachabilityQualifiedType {
+                targets: group,
+                inner,
+            } => {
+                targets.extend_from_slice(group);
+                cur = *inner;
+            }
+            OwnedExprKind::ErrorQualifiedType(_, res)
+            | OwnedExprKind::EffectQualifiedType(_, res) => {
+                cur = *res;
+            }
+            _ => break,
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let mut seen: SmallVec<[u32; 4]> = SmallVec::new();
+    for target in targets {
+        let mut root = target;
+        while !root.is_none() {
+            match &file.expr(root).kind {
+                OwnedExprKind::Projection(base, _)
+                | OwnedExprKind::Application(base, _)
+                | OwnedExprKind::ExtendedApplication(base, _)
+                | OwnedExprKind::Deref(base)
+                | OwnedExprKind::TakeRefCell { target: base, .. }
+                | OwnedExprKind::TakeCell(base) => {
+                    root = *base;
+                }
+                _ => break,
+            }
+        }
+        if root.is_none() {
+            continue;
+        }
+        let matched = match &file.expr(root).kind {
+            OwnedExprKind::UnresolvedIdent(name)
+            | OwnedExprKind::ResolvedFnParam(name, _)
+            | OwnedExprKind::ResolvedLocal(name, _) => cb_param_names
+                .iter()
+                .position(|n| *n == Some(name.as_str()))
+                .map(|idx| idx as u32),
+            _ => None,
+        };
+        if let Some(cb_idx) = matched
+            && !seen.contains(&cb_idx)
+        {
+            seen.push(cb_idx);
+            SignatureGuarantee::CallbackParamReach(param_slot, cb_idx).encode(out);
+        }
+    }
 }
 
 fn collect_sig_return_reachability(

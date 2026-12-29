@@ -1,12 +1,12 @@
-# Effect-Qualified Types
+# Effect Modal Types
 
 **Languages:** English · [简体中文](../../../i18n/zh-CN/docs/type/qualified-types/effect-type.md)
 
 ## Introduction
 
-An **effect-qualified type** (`#E T`) describes which effect operations a computation is permitted to request and which handler layers answer those requests. Grounded in algebraic effects, this mechanism models side effects as typed requests intercepted and interpreted by enclosing handlers—combining structured, composable control flow with static tracking of effect permissions.
+An **effect modal type** (`#E T`) describes which effect operations a computation is permitted to request and which handler layers answer those requests. Grounded in algebraic effects and formalized as one of Flurry's four modal types ([Proposal 0017](../../proposal/0017-modal-types.md)), this mechanism models side effects as typed requests intercepted and interpreted by enclosing handlers—combining structured, composable control flow with static tracking of effect permissions.
 
-Crucially, an effect qualifier records the **permitted effect environment (layers)**, not a dynamic execution trace counting how many times an operation is called:
+Crucially, an effect modality records the **permitted effect environment (layers)**, not a dynamic execution trace counting how many times an operation is called:
 
 - Calling the same effect operation multiple times within one computation uses the **same** handler layer.
 - Nesting handlers for the same effect label creates **distinct ordered layers** (occurrences) so an inner handler can forward requests outward to an enclosing handler without triggering infinite self-recursion.
@@ -40,8 +40,8 @@ Flurry effect rows use **scoped labels** (see [Error Rows and Effect Rows](../ro
 |---|---|
 | **Different labels** | Two distinct labels `a` and `b` commute **only** when `a != b` is provably established |
 | **Duplicate labels (same label)** | `#a #a T` preserves **two distinct ordered layers** of `a`—innermost occurrence first, outer occurrence second; duplicate labels never collapse into one |
-| **Empty effect row** | `#[ ] T == T` (empty effect qualification eliminates cleanly) |
-| **Prefix stacking vs. sequential composition** | Prefixing nested `#E1 (#E2 T)` concatenates rows and preserves layering; sequentially composing two computations checks both in a **common permitted row** without concatenating rows by call count |
+| **Empty effect row** | `#[ ] T == T` (empty effect modality eliminates cleanly) |
+| **Prefix stacking vs. sequential composition** | Prefixing nested `#E1 (#E2 T)` concatenates rows and preserves layering (so `#ask<T> #ask<U> T` retains two layers even after `U = T`, whereas single-layer `#[ask<T>, ask<U>] T` shares the nearest entry); sequentially composing two computations checks both in a **common permitted row** without concatenating rows by call count |
 
 Maintaining occurrence order solves a classic limitation of set-based effect rows: nested handlers for the same effect operation remain unambiguously distinguishable at the type level and during runtime dispatch.
 
