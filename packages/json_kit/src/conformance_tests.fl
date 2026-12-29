@@ -681,16 +681,16 @@ test rfc8259_reject_non_finite_float_serialization {
         _ => fail(),
     }
     bad_doc.set_root(nid);
-    expect(bad_doc.to_json_string(.pretty = false).contains_err(SerializeErr.InvalidValue));
-    expect(bad_doc.to_json_string(.pretty = true).contains_err(SerializeErr.InvalidValue));
+    expect(bad_doc.to_json_string(.format = formatting.JsonFormat.compact).contains_err(SerializeErr.InvalidValue));
+    expect(bad_doc.to_json_string(.format = formatting.JsonFormat.pretty(2usize)).contains_err(SerializeErr.InvalidValue));
 
     var bad_doc_inf = JsonDoc.new_empty();
     let nid2 = bad_doc_inf.push_node(JsonNode.float_val(neg_inf64))! {
         _ => fail(),
     }
     bad_doc_inf.set_root(nid2);
-    expect(bad_doc_inf.to_json_string(.pretty = false).contains_err(SerializeErr.InvalidValue));
-    expect(bad_doc_inf.to_json_string(.pretty = true).contains_err(SerializeErr.InvalidValue));
+    expect(bad_doc_inf.to_json_string(.format = formatting.JsonFormat.compact).contains_err(SerializeErr.InvalidValue));
+    expect(bad_doc_inf.to_json_string(.format = formatting.JsonFormat.pretty(2usize)).contains_err(SerializeErr.InvalidValue));
 }
 
 -- ============================================================================

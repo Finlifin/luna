@@ -1865,6 +1865,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             ExprView::TypeValue(tr) | ExprView::ComptimeValue(tr) | ExprView::StagedValue(tr) => {
                 let resolved = self.resolve_active_type_term(tr.core);
+                let resolved =
+                    if matches!(self.pool().view(resolved), TermData::AssociatedType { .. })
+                        && !self.term_has_symbolic_type_param(resolved)
+                    {
+                        self.host.normalize_projection(resolved)?
+                    } else {
+                        resolved
+                    };
                 Ok(EvalFlow::Value(VmVal::term(resolved)))
             }
             _ => Err(VmError::UnsupportedOp(body.op(expr))),
@@ -4918,6 +4926,27 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 }
                 term
             }
+            TermData::AssociatedType {
+                interface,
+                member,
+                subject,
+                args,
+            } => {
+                let subject = self.resolve_type_term_with(subject, depth + 1);
+                let args: SmallVec<[TermId; 4]> = args
+                    .into_iter()
+                    .map(|a| self.resolve_type_term_with(a, depth + 1))
+                    .collect();
+                self.pool().intern_term(
+                    tid,
+                    &TermKey::AssociatedType {
+                        interface,
+                        member,
+                        subject,
+                        args: &args,
+                    },
+                )
+            }
             TermData::Nominal { decl, args } => {
                 let mut changed = false;
                 let mut new_args: SmallVec<[TermId; 4]> = SmallVec::with_capacity(args.len());
@@ -5019,6 +5048,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             | TermData::Bound { .. }
             | TermData::Hole { .. }
             | TermData::DomainMarker(_) => true,
+            TermData::AssociatedType { subject, args, .. } => {
+                self.term_has_symbolic_type_param(subject)
+                    || args
+                        .into_iter()
+                        .any(|a| self.term_has_symbolic_type_param(a))
+            }
             TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
                 .into_iter()
                 .any(|a| self.term_has_symbolic_type_param(a)),

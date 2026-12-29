@@ -1,0 +1,45 @@
+-- LLVM 21.1.8 processor data. See LICENSE-LLVM and tools/processors.py.
+use model.processor.{LlvmProcessor, defaults}
+use std.prelude.*;
+
+pub fn lookup(name: str) -> ?LlvmProcessor {
+    name match {
+        "generic" => defaults("LoongArch", "generic", "NoSchedModel", [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "generic-la32" =>
+            defaults("LoongArch", "generic-la32", "NoSchedModel", [1u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "generic-la64" =>
+            defaults("LoongArch", "generic-la64", "NoSchedModel", [65822u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "la464" => defaults("LoongArch", "la464", "NoSchedModel", [66526u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "la664" => defaults("LoongArch", "la664", "NoSchedModel", [114686u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "loongarch64" =>
+            defaults("LoongArch", "loongarch64", "NoSchedModel", [65566u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        _ => null,
+    }
+}
+
+pub fn flag(name: str) -> ?usize {
+    name match {
+        "32bit" => 0usize,
+        "32s" => 1usize,
+        "64bit" => 2usize,
+        "d" => 3usize,
+        "div32" => 5usize,
+        "f" => 4usize,
+        "frecipe" => 10usize,
+        "la-global-with-abs" => 17usize,
+        "la-global-with-pcrel" => 18usize,
+        "la-local-with-abs" => 19usize,
+        "lam-bh" => 12usize,
+        "lamcas" => 11usize,
+        "lasx" => 6usize,
+        "lbt" => 7usize,
+        "ld-seq-sa" => 13usize,
+        "lsx" => 8usize,
+        "lvz" => 9usize,
+        "prefer-w-inst" => 20usize,
+        "relax" => 14usize,
+        "scq" => 15usize,
+        "ual" => 16usize,
+        _ => null,
+    }
+}

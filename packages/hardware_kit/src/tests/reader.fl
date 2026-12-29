@@ -1,0 +1,241 @@
+use catalog.directory.Family;
+use catalog.index.Catalog;
+use catalog.value.ValueKind;
+use catalog.wire.CatalogErr;
+use std.prelude.*;
+
+-- Two records, d/a contains an object and d/z holds explicit null.
+fn fixture() -> Array<u8, 159> {
+    [
+        70u8,
+        72u8,
+        87u8,
+        68u8,
+        66u8,
+        1u8,
+        13u8,
+        10u8,
+        159u8,
+        0u8,
+        0u8,
+        0u8,
+        135u8,
+        0u8,
+        0u8,
+        0u8,
+        2u8,
+        0u8,
+        0u8,
+        0u8,
+        114u8,
+        0u8,
+        0u8,
+        0u8,
+        123u8,
+        0u8,
+        0u8,
+        0u8,
+        129u8,
+        0u8,
+        0u8,
+        0u8,
+        4u8,
+        1u8,
+        0u8,
+        0u8,
+        0u8,
+        100u8,
+        4u8,
+        1u8,
+        0u8,
+        0u8,
+        0u8,
+        122u8,
+        0u8,
+        4u8,
+        1u8,
+        0u8,
+        0u8,
+        0u8,
+        97u8,
+        4u8,
+        1u8,
+        0u8,
+        0u8,
+        0u8,
+        120u8,
+        3u8,
+        2u8,
+        0u8,
+        0u8,
+        0u8,
+        45u8,
+        50u8,
+        2u8,
+        4u8,
+        3u8,
+        0u8,
+        0u8,
+        0u8,
+        115u8,
+        116u8,
+        114u8,
+        3u8,
+        2u8,
+        0u8,
+        0u8,
+        0u8,
+        52u8,
+        50u8,
+        5u8,
+        4u8,
+        0u8,
+        0u8,
+        0u8,
+        57u8,
+        0u8,
+        0u8,
+        0u8,
+        64u8,
+        0u8,
+        0u8,
+        0u8,
+        65u8,
+        0u8,
+        0u8,
+        0u8,
+        73u8,
+        0u8,
+        0u8,
+        0u8,
+        6u8,
+        1u8,
+        0u8,
+        0u8,
+        0u8,
+        51u8,
+        0u8,
+        0u8,
+        0u8,
+        80u8,
+        0u8,
+        0u8,
+        0u8,
+        4u8,
+        4u8,
+        0u8,
+        0u8,
+        0u8,
+        116u8,
+        101u8,
+        115u8,
+        116u8,
+        4u8,
+        1u8,
+        0u8,
+        0u8,
+        0u8,
+        65u8,
+        4u8,
+        1u8,
+        0u8,
+        0u8,
+        0u8,
+        114u8,
+        32u8,
+        0u8,
+        0u8,
+        0u8,
+        45u8,
+        0u8,
+        0u8,
+        0u8,
+        101u8,
+        0u8,
+        0u8,
+        0u8,
+        32u8,
+        0u8,
+        0u8,
+        0u8,
+        38u8,
+        0u8,
+        0u8,
+        0u8,
+        44u8,
+        0u8,
+        0u8,
+        0u8,
+    ]
+}
+
+fn round_trip(db: Catalog) -> !CatalogErr void {
+    std.panic.assert_eq(db.family()!, "test");
+    std.panic.assert_eq(db.target()!, "A");
+    std.panic.assert_eq(db.revision()!, "r");
+    std.panic.assert_eq(db.len(), 2usize);
+    std.panic.assert_eq(db.lower_bound("d", "b")!, 1usize);
+    std.panic.assert_eq(db.lower_bound("e", "")!, 2usize);
+    std.panic.assert(db.lookup("d", "b")! matches null);
+    let last? = db.lookup("d", "z")! else { return error CatalogErr.MissingField; }
+    std.panic.assert_eq(last.kind(), ValueKind.absent);
+    std.panic.assert(last.text() matches error CatalogErr.TypeMismatch);
+    let row? = db.lookup("d", "a")! else { return error CatalogErr.MissingField; }
+    std.panic.assert(row.field("missing")! matches null);
+    std.panic.assert_eq(row.field_name(0usize)!, "x");
+    let items = row.require("x")!;
+    std.panic.assert_eq(items.len()!, 4usize);
+    let signed = items.element(0usize)!;
+    std.panic.assert_eq(signed.decimal()!, "-2");
+    std.panic.assert(signed.number() matches error CatalogErr.InvalidInteger);
+    let flag = items.element(1usize)!;
+    std.panic.assert(flag.boolean()!);
+    let text = items.element(2usize)!;
+    std.panic.assert_eq(text.text()!, "str");
+    let number = items.element(3usize)!;
+    std.panic.assert_eq(number.number()!, 42usize);
+    std.panic.assert(items.element(4usize) matches error CatalogErr.Bounds);
+    std.panic.assert(db.value_at(2usize) matches error CatalogErr.Bounds);
+    std.panic.assert(db.schedule_class("cpu", "op") matches error CatalogErr.WrongFamily);
+}
+
+test lookup_and_traverse {
+    let bytes = fixture();
+    let db = Catalog.parse(bytes.as_slice())! {
+        _ => std.process.abort(),
+    }
+    round_trip(db)! {
+        _ => std.process.abort(),
+    }
+}
+
+test reject_invalid_catalog {
+    let bytes = fixture();
+    let input = bytes.as_slice();
+    for i in 0usize..input.len() {
+        let prefix? = input.slice(0usize, i) else { std.process.abort() }
+        std.panic.assert(Catalog.parse(prefix) matches error CatalogErr.Header);
+    }
+    input[5usize].* = 2u8;
+    std.panic.assert(Catalog.parse(input) matches error CatalogErr.Header);
+    input[5usize].* = 1u8;
+    input[101usize].* = 7u8;
+    let db = Catalog.parse(input)! {
+        _ => std.process.abort(),
+    }
+    std.panic.assert(db.value_at(0usize) matches error CatalogErr.InvalidTag);
+}
+
+test directory_is_complete {
+    for family in [Family.llvm, Family.schedule, Family.gcc, Family.descriptions] {
+        for i in 0usize..family.len() {
+            let shard? = family.at(i) else { std.process.abort() }
+            std.panic.assert(shard.records > 0usize);
+            std.panic.assert_eq(shard.sha256.len(), 64usize);
+            let found? = family.find(shard.target) else { std.process.abort() }
+            std.panic.assert_eq(found.sha256, shard.sha256);
+        }
+        std.panic.assert(family.at(family.len()) matches null);
+        std.panic.assert(family.find("unknown") matches null);
+    }
+}

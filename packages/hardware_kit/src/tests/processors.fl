@@ -1,0 +1,25 @@
+use model.processor.LlvmProcessor;
+use std.prelude.*;
+
+test llvm_cpu_defaults {
+    let zen = LlvmProcessor.lookup("X86", "znver4").unwrap();
+    let client = LlvmProcessor.lookup("X86", "skylake").unwrap();
+    std.panic.assert_eq(zen.model(), "Znver4Model");
+    std.panic.assert(zen.has_feature("avx512f").unwrap());
+    std.panic.assert(zen.has_feature("sse2").unwrap());
+    std.panic.assert(not zen.has_tuning("avx512f").unwrap());
+    std.panic.assert(zen.has_tuning("branchfusion").unwrap());
+    std.panic.assert(not zen.has_feature("branchfusion").unwrap());
+    std.panic.assert(not client.has_feature("avx512f").unwrap());
+    std.panic.assert(zen.has_feature("unknown") matches null);
+    std.panic.assert(LlvmProcessor.lookup("AArch64", "znver4") matches null);
+    std.panic.assert(LlvmProcessor.lookup("unknown", "generic") matches null);
+}
+
+test llvm_cpu_aliases {
+    let apple = LlvmProcessor.lookup("AArch64", "apple-m1").unwrap();
+    std.panic.assert_eq(apple.name(), "apple-a14");
+    std.panic.assert(apple.has_feature("neon").unwrap());
+    let gpu = LlvmProcessor.lookup("R600", "cayman").unwrap();
+    std.panic.assert_eq(gpu.name(), "cayman");
+}

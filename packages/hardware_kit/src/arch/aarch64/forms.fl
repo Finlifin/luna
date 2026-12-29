@@ -1,0 +1,151 @@
+{-
+    Selected estimates from LLVM 21.1.8 llvm-mca, adapted to typed Flurry
+    forms and reduced fractions. See LICENSE-LLVM and README.md.
+-}
+use model.isa.Feature;
+use providers.llvm.schedule.{Cost, Schedule, cost}
+use std.prelude.*;
+
+pub enum ArmForm {
+    add_xxx,
+    sub_xxx,
+    eor_xxx,
+    cmp_xx,
+    csel_xxx,
+    lsl_xxx,
+    clz_xx,
+    mul_xxx,
+    madd_xxxx,
+    umulh_xxx,
+    sdiv_xxx,
+    udiv_xxx,
+    ldr_x,
+    ldr_x_index,
+    ldrb_w,
+    str_x,
+    ldp_xx,
+    stp_xx,
+    fadd_ddd,
+    fmul_ddd,
+    fdiv_ddd,
+    fsqrt_dd,
+    fmadd_dddd,
+    add_16b,
+    cmeq_16b,
+    tbl_16b,
+    fadd_4s,
+    fmla_4s,
+}
+
+derive Clone, Copy, Eq, Debug for ArmForm;
+
+struct Row {
+    form: ArmForm,
+    feature: Feature,
+    cortex_a510: ?Cost,
+    neoverse_n1: ?Cost,
+    neoverse_v2: ?Cost,
+    cyclone: ?Cost,
+}
+
+derive Clone, Copy for Row;
+
+-- Rows contain only immutable scalar values, enums and optional value records.
+unsafe impl Sync for Row {}
+
+pure comptime fn row(form: ArmForm, feature: Feature, cortex_a510: ?Cost, neoverse_n1: ?Cost, neoverse_v2: ?Cost, cyclone: ?Cost) -> Row {
+    Row { form: form, feature: feature, cortex_a510: cortex_a510, neoverse_n1: neoverse_n1, neoverse_v2: neoverse_v2, cyclone: cyclone }
+}
+
+const COUNT: usize = meta.enum_variant_paths(ArmForm).len().as(usize);
+
+pure comptime fn freeze(rows: meta.List<Row>) -> Array<Row, COUNT> {
+    if rows.len() != COUNT.as(Integer) {
+        meta.compilation.err("hardware_kit: missing or extra ArmForm row");
+    }
+    for i in 0..rows.len() {
+        rows[i].feature.check_architecture(.aarch64);
+        if meta.enums.comptime_enum_variant_index<ArmForm>(rows[i].form) != i {
+            meta.compilation.err("hardware_kit: duplicate or misplaced ArmForm row");
+        }
+    }
+    Array<Row, COUNT>.from_comptime_list(rows)
+}
+
+-- Columns after the feature are cortex_a510, neoverse_n1, neoverse_v2, cyclone.
+static TABLE: Array<Row, COUNT> =
+    freeze(
+        [
+            -- add x0, x1, x2
+            row(.add_xxx, .arm_base, cost(1, 1, 1, 3), cost(1, 1, 1, 3), cost(1, 1, 1, 6), cost(2, 1, 1, 1)),
+            -- sub x0, x1, x2
+            row(.sub_xxx, .arm_base, cost(1, 1, 1, 3), cost(1, 1, 1, 3), cost(1, 1, 1, 6), cost(2, 1, 1, 1)),
+            -- eor x0, x1, x2
+            row(.eor_xxx, .arm_base, cost(1, 1, 1, 3), cost(1, 1, 1, 3), cost(1, 1, 1, 6), cost(2, 1, 1, 1)),
+            -- cmp x0, x1
+            row(.cmp_xx, .arm_base, cost(1, 1, 1, 3), cost(1, 1, 1, 3), cost(1, 1, 1, 3), cost(2, 1, 1, 1)),
+            -- csel x0, x1, x2, ne
+            row(.csel_xxx, .arm_base, cost(1, 1, 1, 3), cost(1, 1, 1, 3), cost(1, 1, 1, 6), cost(1, 1, 1, 4)),
+            -- lsl x0, x1, x2
+            row(.lsl_xxx, .arm_base, cost(2, 1, 1, 3), cost(1, 1, 1, 3), cost(1, 1, 1, 6), cost(1, 1, 1, 2)),
+            -- clz x0, x1
+            row(.clz_xx, .arm_base, cost(1, 1, 1, 3), cost(1, 1, 1, 3), cost(1, 1, 1, 6), cost(1, 1, 1, 4)),
+            -- mul x0, x1, x2
+            row(.mul_xxx, .arm_base, cost(5, 1, 2, 1), cost(4, 1, 3, 1), cost(2, 1, 1, 2), cost(5, 1, 1, 1)),
+            -- madd x0, x1, x2, x3
+            row(.madd_xxxx, .arm_base, cost(5, 1, 2, 1), cost(4, 1, 3, 1), cost(2, 1, 1, 1), cost(5, 1, 1, 1)),
+            -- umulh x0, x1, x2
+            row(.umulh_xxx, .arm_base, cost(5, 1, 2, 1), cost(5, 1, 3, 1), cost(3, 1, 1, 2), cost(5, 1, 1, 1)),
+            -- sdiv x0, x1, x2
+            row(.sdiv_xxx, .arm_base, cost(16, 1, 16, 1), cost(20, 1, 5, 1), cost(20, 1, 20, 1), cost(13, 1, 13, 1)),
+            -- udiv x0, x1, x2
+            row(.udiv_xxx, .arm_base, cost(16, 1, 16, 1), cost(20, 1, 5, 1), cost(20, 1, 20, 1), cost(13, 1, 13, 1)),
+            -- ldr x0, [x1]
+            row(.ldr_x, .arm_base, cost(2, 1, 1, 2), cost(4, 1, 1, 2), cost(4, 1, 1, 3), cost(4, 1, 1, 2)),
+            -- ldr x0, [x1, x2, lsl #3]
+            row(.ldr_x_index, .arm_base, cost(2, 1, 1, 2), cost(4, 1, 1, 2), cost(4, 1, 1, 3), cost(5, 2, 1, 2)),
+            -- ldrb w0, [x1]
+            row(.ldrb_w, .arm_base, cost(2, 1, 1, 2), cost(4, 1, 1, 2), cost(4, 1, 1, 3), cost(4, 1, 1, 2)),
+            -- str x0, [x1]
+            row(.str_x, .arm_base, cost(1, 1, 1, 1), cost(1, 2, 1, 2), cost(1, 2, 1, 2), cost(4, 1, 1, 2)),
+            -- ldp x0, x1, [x2]
+            row(.ldp_xx, .arm_base, cost(3, 2, 1, 1), cost(4, 2, 1, 1), cost(4, 2, 1, 3), cost(4, 2, 1, 2)),
+            -- stp x0, x1, [x2]
+            row(.stp_xx, .arm_base, cost(1, 1, 1, 1), cost(1, 3, 1, 1), cost(1, 2, 1, 2), cost(6, 2, 1, 2)),
+            -- fadd d0, d1, d2
+            row(.fadd_ddd, .fp, cost(4, 1, 1, 2), cost(2, 1, 1, 2), cost(2, 1, 1, 4), cost(5, 1, 1, 3)),
+            -- fmul d0, d1, d2
+            row(.fmul_ddd, .fp, cost(4, 1, 1, 2), cost(3, 1, 1, 2), cost(3, 1, 1, 4), cost(5, 1, 1, 2)),
+            -- fdiv d0, d1, d2
+            row(.fdiv_ddd, .fp, cost(22, 1, 19, 1), cost(15, 1, 7, 1), cost(15, 1, 4, 1), cost(17, 1, 17, 2)),
+            -- fsqrt d0, d1
+            row(.fsqrt_dd, .fp, cost(22, 1, 29, 1), cost(17, 1, 7, 1), cost(16, 1, 4, 1), cost(17, 1, 17, 2)),
+            -- fmadd d0, d1, d2, d3
+            row(.fmadd_dddd, .fp, cost(4, 1, 1, 2), cost(4, 1, 1, 2), cost(4, 1, 1, 4), cost(10, 1, 1, 2)),
+            -- add v0.16b, v1.16b, v2.16b
+            row(.add_16b, .simd, cost(3, 1, 1, 2), cost(2, 1, 1, 2), cost(2, 1, 1, 4), cost(2, 1, 1, 3)),
+            -- cmeq v0.16b, v1.16b, v2.16b
+            row(.cmeq_16b, .simd, cost(3, 1, 1, 2), cost(2, 1, 1, 2), cost(2, 1, 1, 4), cost(3, 1, 1, 3)),
+            -- tbl v0.16b, {v1.16b}, v2.16b
+            row(.tbl_16b, .simd, cost(4, 1, 1, 2), cost(2, 1, 1, 2), cost(2, 1, 1, 2), cost(2, 1, 1, 3)),
+            -- fadd v0.4s, v1.4s, v2.4s
+            row(.fadd_4s, .simd, cost(4, 1, 1, 2), cost(2, 1, 1, 2), cost(2, 1, 1, 4), cost(4, 1, 1, 3)),
+            -- fmla v0.4s, v1.4s, v2.4s
+            row(.fmla_4s, .simd, cost(4, 1, 1, 2), cost(4, 1, 1, 2), cost(4, 1, 1, 4), cost(8, 1, 1, 2)),
+        ],
+    );
+
+impl ArmForm {
+    pub fn feature(self) -> Feature = TABLE[meta.enums.enum_variant_index(self.ref)].feature.*;
+
+    fn estimate(self, schedule: Schedule) -> ?Cost {
+        let data = TABLE[meta.enums.enum_variant_index(self.ref)].*;
+        schedule match {
+            .cortex_a510 => data.cortex_a510,
+            .neoverse_n1 => data.neoverse_n1,
+            .neoverse_v2 => data.neoverse_v2,
+            .cyclone => data.cyclone,
+            _ => null,
+        }
+    }
+}

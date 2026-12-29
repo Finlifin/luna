@@ -1,0 +1,68 @@
+use model.cpu.Cpu;
+use std.prelude.*;
+
+pub const LLVM_VERSION: str = "21.1.8";
+
+-- LLVM scheduling identities can be shared by CPUs with different ISA and cache parameters.
+pub enum Schedule {
+    sandy_bridge,
+    skylake_client,
+    znver4,
+    cortex_a510,
+    neoverse_n1,
+    neoverse_v2,
+    cyclone,
+}
+
+derive Clone, Copy, Eq, Debug for Schedule;
+
+impl:llvm_schedule Cpu {
+    pub pure fn schedule(self) -> Schedule {
+        self match {
+            .generic_x86_64 => .sandy_bridge,
+            .skylake => .skylake_client,
+            .zen4 or .zen5 => .znver4,
+            .generic_aarch64 => .cortex_a510,
+            .neoverse_n1 => .neoverse_n1,
+            .neoverse_v2 => .neoverse_v2,
+            .apple_m1 => .cyclone,
+        }
+    }
+}
+
+impl Schedule {
+    -- llvm-mca SummaryView.DispatchWidth in micro-ops per cycle.
+    pub pure fn dispatch_width(self) -> u16 {
+        self match {
+            .sandy_bridge => 4u16,
+            .skylake_client or .znver4 or .cyclone or .neoverse_v2 => 6u16,
+            .cortex_a510 => 3u16,
+            .neoverse_n1 => 8u16,
+        }
+    }
+}
+
+pub struct Cost {
+    pub latency_cycles: u16,
+    pub micro_ops: u16,
+
+    -- Reciprocal throughput is the exact ratio cycles / instructions.
+    pub cycles: u16,
+    pub instructions: u16,
+}
+
+derive Clone, Copy, Eq, Debug for Cost;
+
+pure comptime fn cost(latency: u16, uops: u16, cycles: u16, instructions: u16) -> Cost {
+    if instructions == 0u16 {
+        meta.compilation.err("hardware_kit: zero throughput denominator");
+    }
+    var a = cycles;
+    var b = instructions;
+    while b != 0u16 {
+        let rem = a % b;
+        a = b;
+        b = rem;
+    }
+    Cost { latency_cycles: latency, micro_ops: uops, cycles: cycles / a, instructions: instructions / a }
+}

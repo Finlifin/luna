@@ -108,12 +108,68 @@ def example(name, data, code, expected):
                       f"let code = {literal(code)};", *checks, "}"])
 
 
+def rejection_cases():
+    yield """use mml.{Formula, Line, require_derived}
+
+const BAD: usize = comptime {
+    let terms: meta.List<Formula> = [.atom(0u32), .set_var(0u32), .neg(1usize), .least(2usize)];
+    let facts: meta.List<usize> = [];
+    let steps: meta.List<Line> = [];
+    require_derived(terms, facts, 0usize, steps).root
+};
+""", "negative recursive set-variable occurrence"
+    prelude = """use mml as ml;
+
+const a = ml.atom(9u32);
+const b = ml.atom(8u32);
+const reach = ml.mu() do |x| a.either(x.prev());
+const target = ml.goal(reach.subset(b));
+const facts = ml.given { seed: a.subset(b), step: b.prev().subset(b) }
+"""
+    for parts, message in [
+        ("facts", "missing Mml goal"),
+        ("target, target", "duplicate Mml goal"),
+        ("target, facts, ml.by(ml.fact(.step)), ml.by(ml.fact(.seed))", "duplicate Mml by clause"),
+        ("target", "cannot prove Mml goal"),
+        ("target, ml.given { seed: a }", "expected an Mml inclusion for premise seed"),
+        ("target, facts, ml.given { seed: a.subset(a) }", "duplicate Mml premise: seed"),
+        ("target, facts, ml.by(ml.fact(.typo))", "unknown Mml premise: typo"),
+        ("target, facts, ml.by(ml.fact(.step).merge(ml.fact(.seed)))", "derived judgment does not match expected goal"),
+    ]:
+        yield prelude + f"const Bad = ml.Theorem {{ {parts} }}\n", message
+    yield prelude + """
+const bad = comptime {
+    var escaped = a;
+    let reuse = |x: ml.Pattern| {
+        let prior = escaped;
+        escaped = x;
+        prior
+    }
+    let _ = ml.mu(reuse);
+    ml.mu(reuse)
+}
+""", "escaped Mml variable in mu body"
+    yield prelude + """
+const bad = ml.mu() do |x| {
+    let _ = ml.mu() do |y| x.either(y);
+    x
+}
+""", "mixed Mml binder scopes"
+    yield prelude + """
+const bad = ml.mu() do |x| {
+    let _ = x.subset(b);
+    x
+}
+""", "expected a closed Mml pattern"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--luna", type=Path, default=ROOT / "target/release/luna")
     args = parser.parse_args()
     cases = list(vectors())
-    tests = [example(*v) for v in cases]
+    tests = [(PACKAGE / "tests/consumer.fl").read_text()]
+    tests.extend(example(*v) for v in cases)
     # A second shape exercises both proof and term sharing without expanding.
     chain = [(0, 11, 0), (1, 0, 0)] + [(3, i, i) for i in range(1, 129)]
     data = task(chain, [], 129, 0)
@@ -138,9 +194,7 @@ def main():
 """
         (consumer / "package.fl").write_text(manifest)
         (consumer / "src").mkdir()
-        (consumer / "src/lib.fl").write_text(
-            "use mml.replay;\nuse std.prelude.*;\nuse std.panic.{assert, assert_eq}\n"
-            + "\n".join(tests) + "\n")
+        (consumer / "src/lib.fl").write_text("\n".join(tests) + "\n")
         result = subprocess.run([
             sys.executable, "-B", "development/reproduce.py", "--timeout", "120",
             "--binary", str(args.luna.resolve()), "--", "test", str(consumer),
@@ -149,30 +203,25 @@ def main():
         print(result.stdout, result.stderr, end="")
         report = Path(json.loads(result.stdout.splitlines()[-1])["report"]).parent
         out = (report / "stdout.log").read_text()
-        if result.returncode or f"{len(cases)} passed" not in out:
+        expected = ["public_induction_api", "public_global_tasks", "public_declarative_theorem"]
+        expected.extend(f"replay_{name}" for name, *_ in cases)
+        if result.returncode or any(f"test {name} ... ok" not in out for name in expected):
             sys.exit(out + (report / "stderr.log").read_text())
 
-        # Also verify that compile-time `require_derived` statically blocks invalid proofs.
-        (consumer / "src/lib.fl").write_text("""use mml.{Formula, Line, require_derived}
+        for source, diagnostic in rejection_cases():
+            (consumer / "src/lib.fl").write_text(source)
+            reject = subprocess.run([
+                sys.executable, "-B", "development/reproduce.py", "--timeout", "60",
+                "--binary", str(args.luna.resolve()), "--", "check", str(consumer),
+                "--sysroot", "library", "--cache-dir", str(consumer / "cache"), "--no-ansi", "-j", "2",
+            ], cwd=ROOT, capture_output=True, text=True, timeout=75)
+            reject_report = Path(json.loads(reject.stdout.splitlines()[-1])["report"]).parent
+            err_log = (reject_report / "stderr.log").read_text()
+            if reject.returncode == 0 or diagnostic not in err_log:
+                sys.exit(f"expected {diagnostic!r}, got rc={reject.returncode}:\n{err_log}")
+            print(f"rejected: {diagnostic}")
 
-const BAD: usize = comptime {
-    let terms: meta.List<Formula> = [.atom(0u32), .set_var(0u32), .neg(1usize), .least(2usize)];
-    let facts: meta.List<usize> = [];
-    let steps: meta.List<Line> = [];
-    require_derived(terms, facts, 0usize, steps).root
-};
-""")
-        reject = subprocess.run([
-            sys.executable, "-B", "development/reproduce.py", "--timeout", "60",
-            "--binary", str(args.luna.resolve()), "--", "check", str(consumer),
-            "--sysroot", "library", "--no-cache", "--no-ansi", "-j", "2",
-        ], cwd=ROOT, capture_output=True, text=True, timeout=75)
-        reject_report = Path(json.loads(reject.stdout.splitlines()[-1])["report"]).parent
-        err_log = (reject_report / "stderr.log").read_text()
-        if reject.returncode == 0 or "negative recursive set-variable occurrence" not in err_log:
-            sys.exit(f"expected comptime rejection, got rc={reject.returncode}:\n{err_log}")
-
-        print(f"matched {len(cases)} cases, depth-128 DAG, and comptime rejection gate")
+        print(f"matched {len(cases)} cases, public task, induction and theorem APIs, depth-128 DAG, and comptime rejection gate")
 
 
 if __name__ == "__main__":

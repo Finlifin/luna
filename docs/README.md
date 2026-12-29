@@ -67,6 +67,7 @@ Functions in Flurry support staged parameter clauses, named argument supply, imp
 | [Higher-Order Interfaces](functions/higher-order-functions.md) | `%c fn`, environment passing, and callback contracts |
 | [Inline and `quote fn`](functions/inline-and-quote.md) | Deterministic splicing, contextual substitution, and single evaluation of arguments |
 | [Function and Test Templates](functions/templates.md) | Signature reuse, body integration, initialization, and teardown |
+| [Where Templates (Proposal 0016)](proposal/0016-where-templates.md) | Discussion draft on reusing clause parameters, defaults, and constraints |
 | [Function-Level Patterns](functions/pattern-functions.md) | `case` parameters, multi-input dispatch, and quoted arms |
 
 ### Traits, Implementations, and Dynamic Interfaces
@@ -124,6 +125,7 @@ Flurry separates type values, operational evidence, data representations, and ru
 | Document | Coverage |
 |----------|----------|
 | [Type Values and Identity](type/type-identity.md) | Two levels, declaration identity, type factories, and type relations |
+| [Modal Types (Proposal 0017)](proposal/0017-modal-types.md) | Calculus of error, effect, closure and reachability modalities |
 | [Type ID (Unstable)](type/type_id.md) | Cross-session/cross-package/cross-version 128-bit Merkle ABI identity and `__flurry_stable_since` |
 | [Parameterization and `Any`](type/comptime-gradual-dependent-type.md) | Contextual checking, branch merging, and instance delivery |
 | [Propositional Type Constraints (PTC)](type/propositional-constraints/index.md) | 19 atom families, 11 solver modules, composition, and diagnostics |
@@ -237,6 +239,8 @@ Elaboration and compile-time evaluation interleave to drive type checking, trait
 | [Symbol Mangling and Demangling (Proposal)](proposal/0009-symbol-mangling.md) | FL3 link names, monomorphic sharing, cross-package symbol resolution, and ABI conflicts |
 | [Native Debug Information and Source Mapping (Proposal)](proposal/0010-debug-information.md) | Line tables, inline origins, variable liveness ranges, shared entry points, and split debug files |
 | [Luna Agent CLI, Semantic Queries, and Native MCP (Proposal)](proposal/0011-luna-agent-cli-and-mcp.md) | Structured diagnostics, redesigned `luna test` output, virtual overlays, semantic query/inspect/eval/refactor, and `luna mcp` |
+| [Hardware Descriptions and Optimization Costs (Proposal 0018)](proposal/0018-hardware-database.md) | Pure Flurry hardware models, target capabilities, tuning and measurement evidence |
+| [Project Configuration and Incremental Builds (Proposal 0019)](proposal/0019-project-configuration-and-incremental-builds.md) | Typed manifests, per-build mounts and cache validation |
 
 ---
 
@@ -324,7 +328,7 @@ docs/
 ├── program-synthesis/                          # BitVec, matching automata, tensor, combinator IRs
 ├── code-organization/                          # Packages, modules, imports, visibility, sysroot
 ├── style/                                      # Idiomatic style, SOTA performance, API design
-└── proposal/                                   # Numbered architectural proposals (0001–0014)
+└── proposal/                                   # Numbered architectural proposals (0001–0019)
 ```
 
 ---
@@ -448,3 +452,8 @@ Proposals under `docs/proposal/` document major compiler, ABI, concurrency, veri
 | [0012 · HO-DOSL NIR Verification](proposal/0012-ho-dosl-nir-verification.md) | Higher-order separation logic verification over NIR |
 | [0013 · Pipeline Projection and Native Compilation Stack](proposal/0013-pipeline-projection-and-native-compilation-stack.md) | Native compilation stack integration for pipeline projection |
 | [0014 · Comptime Matching μ-Logic](proposal/0014-comptime-matching-mu-logic.md) | Compile-time proof framework with independent replay kernel |
+| [0015 · Memory and Concurrency Model](proposal/0015-memory-and-concurrency-model.md) | Discussion draft on runtime memory, threads, and structured tasks |
+| [0016 · Reusing Signature Clauses with `template where`](proposal/0016-where-templates.md) | Discussion draft on clause composition, specialization, and renaming |
+| [0017 · A Calculus of Modal Types for Flurry](proposal/0017-modal-types.md) | Discussion draft on modal judgments, reductions and interactions |
+| [0018 · Hardware Descriptions and Optimization Costs in Flurry](proposal/0018-hardware-database.md) | Discussion draft on hardware data, versioned costs and reproducible optimization decisions |
+| [0019 · Flurry Project Configuration and Incremental Builds](proposal/0019-project-configuration-and-incremental-builds.md) | Discussion draft on comptime configuration, build instances and dependency tracking |

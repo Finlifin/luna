@@ -1847,7 +1847,6 @@ where
             }
             let tested = preserve_flags and try_emit_zero_test(func, inst_slice, pos, code)!;
             if deferred_shift is (sop, sreg, total)? do {
-                deferred_shift = null;
                 scratch = ScalarScratch {}
                 let cnt = total'bitvec[0..6].as(u6);
                 if sop == .shr_ri8 {
@@ -1855,6 +1854,7 @@ where
                 } else {
                     code.try_shl_ri8(sreg, cnt)!;
                 }
+                deferred_shift = null;
             } else if tested {
                 scratch = ScalarScratch {}
             } else {

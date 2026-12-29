@@ -1,0 +1,45 @@
+use hardware_kit.{Catalog, CatalogErr, LlvmProcessor, Value}
+use std.prelude.*;
+
+fn contains(values: Value, bit: usize) -> !CatalogErr bool {
+    var lo = 0usize;
+    var hi = values.len()!;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize;
+        let value = values.element(mid)!;
+        let index = value.number()!;
+        return true while index == bit;
+        if index < bit {
+            lo = mid + 1usize;
+        } else {
+            hi = mid;
+        }
+    }
+    false
+}
+
+pub fn compare_cpus(db: Catalog, backend: str, processors: str, switches: str) -> !CatalogErr void {
+    var i = db.lower_bound(processors, "")!;
+    let first = db.lower_bound(switches, "")!;
+    while i < db.len() and db.kind_at(i)! == processors {
+        let cpu = db.key_at(i)!;
+        let data = db.value_at(i)!;
+        let proc? = LlvmProcessor.lookup(backend, cpu) else { return error CatalogErr.MissingField; }
+        let model = data.require("model")!;
+        std.panic.assert_eq(proc.name(), cpu);
+        std.panic.assert_eq(proc.model(), model.text()!);
+        let features = data.require("feature_closure")!;
+        let tuning = data.require("tune_closure")!;
+        var j = first;
+        while j < db.len() and db.kind_at(j)! == switches {
+            let flag = db.key_at(j)!;
+            let entry = db.value_at(j)!;
+            let index = entry.require("bit")!;
+            let bit = index.number()!;
+            std.panic.assert_eq(proc.has_feature(flag).unwrap(), contains(features, bit)!);
+            std.panic.assert_eq(proc.has_tuning(flag).unwrap(), contains(tuning, bit)!);
+            j += 1usize;
+        }
+        i += 1usize;
+    }
+}

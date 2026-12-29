@@ -1,0 +1,82 @@
+use mem.slice.Slice;
+use numeric.comparison.{Eq, Ord}
+use primitives.{Type, bool, usize}
+use types.tuple.Tuple;
+
+pub fn is_sorted(values: Slice<T>) -> bool where T :- Ord {
+    for i in 1usize..values.len() {
+        return false while T.as(Ord).lt(values[i], values[i - 1]);
+    }
+    true
+}
+
+-- Strict comparisons keep the first index on ties.
+pub fn argmin(values: Slice<T>) -> ?usize where T :- Ord {
+    return null while values.is_empty();
+    var best: usize = 0;
+    for i in 1usize..values.len() {
+        if T.as(Ord).lt(values[i], values[best]) {
+            best = i;
+        }
+    }
+    best
+}
+
+pub fn argmax(values: Slice<T>) -> ?usize where T :- Ord {
+    return null while values.is_empty();
+    var best: usize = 0;
+    for i in 1usize..values.len() {
+        if T.as(Ord).lt(values[best], values[i]) {
+            best = i;
+        }
+    }
+    best
+}
+
+pub fn minmax(values: Slice<T>) -> &values ?Tuple<*T, *T> where T :- Ord {
+    return null while values.is_empty();
+    var low: usize = 0;
+    var high: usize = 0;
+    for i in 1usize..values.len() {
+        if T.as(Ord).lt(values[i], values[low]) {
+            low = i;
+        } else if T.as(Ord).lt(values[high], values[i]) {
+            high = i;
+        }
+    }
+    (values[low], values[high])
+}
+
+-- Swaps preserve ownership of every element, including the discarded suffix.
+pub fn partition(values: Slice<T>, lambda pred: %c fn(*T) -> bool) -> usize
+where
+    T,
+    c: Type.vars.Closure,
+    requires repeatable_scoped(pred),
+    outcomes modify(values, pred'reach) and kill(values) and io_effect(),
+{
+    var out = 0usize;
+    for i in 0usize..values.len() {
+        if pred(values[i]) {
+            values.swap(out, i).unwrap();
+            out += 1usize;
+        }
+    }
+    out
+}
+
+pub fn unique(values: Slice<T>) -> usize
+where
+    T :- Eq,
+    outcomes modify(values) and kill(values) and io_effect(),
+{
+    return 0usize while values.is_empty();
+    var out = 1usize;
+    for i in 1usize..values.len() {
+        if not T.as(Eq).eq(values[out - 1usize], values[i]) {
+            values.swap(out, i).unwrap();
+            out += 1usize;
+        }
+    }
+    out
+}

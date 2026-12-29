@@ -1,4 +1,5 @@
 use calculus.Formula;
+use comptime_task.{CtGlobalTask, CtTheoremArtifact}
 use deduction.{Line, Rule}
 use errors.{Limits, ReplayErr, replay_err_message}
 use meta.{ComptimeEq, List, Map, compilation}
@@ -57,6 +58,9 @@ pub struct CtTheory {
     elem_scopes: List<u32>,
     next_token: u32,
 }
+
+impl use comptime_task.global_task;
+impl use induction.fixed_point;
 
 impl CtTheory {
     pub pure comptime fn empty() -> CtTheory {
@@ -939,30 +943,10 @@ pub comptime fn ct_check_import(
     dependencies: List<usize>,
     .limits: Limits = Limits {},
 ) -> !ReplayErr CtSequent {
-    return error ReplayErr.Version while version != 1u32;
-    return error ReplayErr.Budget while signature.len().as(usize) > limits.bytes
-        or formulas.len().as(usize) > limits.nodes
-        or premises.len().as(usize) > limits.facts;
-    return error ReplayErr.TaskMismatch while signature.is_empty()
-        or goal != saved_goal
-        or signature.len() != saved_signature.len()
-        or formulas.len() != saved_formulas.len()
-        or premises.len() != saved_premises.len();
-    for i in 0..signature.len() {
-        return error ReplayErr.TaskMismatch while signature[i] != saved_signature[i];
-    }
-    for i in 0..formulas.len() {
-        return error ReplayErr.TaskMismatch while not formulas[i].as(ComptimeEq).eq(saved_formulas[i]);
-    }
-    for i in 0..premises.len() {
-        return error ReplayErr.TaskMismatch while premises[i] != saved_premises[i];
-    }
-    let result = ct_derive_global(formulas, premises, goal, steps, .limits = limits)!;
-    return error ReplayErr.TaskMismatch while dependencies.len() != result.used_assumptions.len();
-    for i in 0..dependencies.len() {
-        return error ReplayErr.TaskMismatch while dependencies[i] != result.used_assumptions[i];
-    }
-    result
+    let task = CtGlobalTask { signature: signature, formulas: formulas, premises: premises, goal: goal }
+    let saved = CtGlobalTask { signature: saved_signature, formulas: saved_formulas, premises: saved_premises, goal: saved_goal }
+    let artifact = CtTheoremArtifact { version: version, task: saved, steps: steps, dependencies: dependencies }
+    task.check_import(artifact, .limits = limits)
 }
 
 {-

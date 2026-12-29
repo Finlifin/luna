@@ -1,0 +1,109 @@
+use builtin.math.algo as rt;
+use meta.math.algo as ct;
+use std.prelude.*;
+
+test search_without_storage {
+    let hi = usize.MAX;
+    std.panic.assert(rt.is_sorted(Slice<i32>.empty()));
+    std.panic.assert(rt.first_true(7usize, 3usize, |x| true) matches null);
+    std.panic.assert_eq(rt.first_true(hi - 10usize, hi, |x| x >= hi - 2usize).unwrap(), hi - 2usize);
+    std.panic.assert_eq(rt.last_true(0usize, 9usize, |x| x <= 5usize).unwrap(), 5usize);
+    std.panic.assert(rt.first_true(2usize, 2usize, |x| true) matches null);
+    std.panic.assert(rt.last_true(0usize, 7usize, |x| false) matches null);
+}
+
+test extrema_and_groups {
+    var data = [2i32, 2i32, 4i32, 4i32, 9i32];
+    let s = data.as_slice();
+    let key = 4i32;
+    let bounds = rt.equal_range(s, key.ref);
+    std.panic.assert(bounds.start == 2usize and bounds.end == 4usize);
+    std.panic.assert(rt.is_sorted(s) and rt.argmin(s).unwrap() == 0usize and rt.argmax(s).unwrap() == 4usize);
+    let (low, high) = rt.minmax(s).unwrap();
+    std.panic.assert(low.* == 2i32 and high.* == 9i32);
+    std.panic.assert(rt.minmax(Slice<i32>.empty()) matches null);
+    std.panic.assert_eq(rt.unique(s), 3usize);
+    let head = data.as_slice().slice(0usize, 3usize).unwrap();
+    std.panic.assert_eq(rt.partition(head, |x| x.* > 3i32), 2usize);
+    let head = data.as_slice().slice(0usize, 3usize).unwrap();
+    std.panic.assert(head[0usize].* == 4i32 and head[1usize].* == 9i32 and head[2usize].* == 2i32);
+    std.panic.assert(not rt.is_sorted(head));
+}
+
+test ordered_streams {
+    let a = [1usize, 2usize, 2usize, 5usize];
+    let b = [2usize, 3usize, 6usize];
+    let left = a.as_slice();
+    let right = b.as_slice();
+    var trace = 0usize;
+    let sink = trace.ref;
+    rt
+        .merge(
+            left,
+            right,
+            |x| {
+                sink.* = sink.* * 10usize + x.*;
+            },
+        );
+    std.panic.assert_eq(trace, 1222356usize);
+    trace = 0usize;
+    rt
+        .set_union(
+            left,
+            right,
+            |x| {
+                sink.* = sink.* * 10usize + x.*;
+            },
+        );
+    std.panic.assert_eq(trace, 122356usize);
+    trace = 0usize;
+    rt
+        .set_intersection(
+            left,
+            right,
+            |x| {
+                sink.* = sink.* * 10usize + x.*;
+            },
+        );
+    std.panic.assert_eq(trace, 2usize);
+    trace = 0usize;
+    rt
+        .set_difference(
+            left,
+            right,
+            |x| {
+                sink.* = sink.* * 10usize + x.*;
+            },
+        );
+    std.panic.assert_eq(trace, 125usize);
+}
+
+comptime fn groups() -> bool {
+    let a: meta.List<Integer> = [1, 2, 2, 5];
+    let b: meta.List<Integer> = [2, 3, 6];
+    let bounds = ct.equal_range(a, 2);
+    let (low, high) = ct.minmax(a).unwrap();
+    let (parts, split) = ct.partition(a, |x| x == 2);
+    bounds.start == 1
+        and bounds.end == 3
+        and low == 1
+        and high == 5
+        and ct.is_sorted(a)
+        and not ct.is_sorted(parts)
+        and ct.argmin(a).unwrap() == 0
+        and ct.argmax(a).unwrap() == 3
+        and ct.first_true(-10, 10, |x| x >= -3).unwrap() == -3
+        and ct.last_true(-10, 10, |x| x < 2).unwrap() == 1
+        and split == 2
+        and parts == [2, 2, 1, 5]
+        and ct.unique(a) == [1, 2, 5]
+        and ct.merge(a, b) == [1, 2, 2, 2, 3, 5, 6]
+        and ct.set_union(a, b) == [1, 2, 2, 3, 5, 6]
+        and ct.set_intersection(a, b) == [2]
+        and ct.set_difference(a, b) == [1, 2, 5]
+}
+
+test list_algorithms {
+    const ok = groups();
+    std.panic.assert(ok);
+}

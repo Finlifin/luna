@@ -1,0 +1,53 @@
+use expressions.Pattern;
+use meta.{ComptimeEq, List}
+use std.prelude.*;
+
+enum Step {
+    premise(Symbol),
+    identity(Pattern),
+    merge(Integer, Integer),
+}
+
+comptime impl ComptimeEq for Step {
+    comptime fn eq(self, other: Self) -> bool {
+        self match {
+            .premise(a) => other matches .premise(b) if a == b,
+            .identity(a) => other matches .identity(b) if a.nodes.as(ComptimeEq).eq(b.nodes),
+            .merge(a, b) => other matches .merge(c, d) if a == c and b == d,
+        }
+    }
+}
+
+-- A reusable derivation expression. Resolve its names only against the
+-- consuming declaration, and keep repeated subproofs as shared rows.
+pub struct Proof {
+    steps: List<Step>,
+}
+
+pub pure comptime fn fact(name: Symbol) -> Proof = Proof { steps: [.premise(name)] }
+
+pub comptime fn refl(pattern: Pattern) -> Proof {
+    pattern.check_closed();
+    Proof { steps: [.identity(pattern)] }
+}
+
+impl Proof {
+    pub comptime fn merge(self, right: Proof) -> Proof {
+        var steps = self.steps;
+        var ids: List<Integer> = [];
+        for step in right.steps {
+            let local = step match {
+                .merge(a, b) => Step.merge(ids[a], ids[b]),
+                _ => step,
+            }
+            if steps.index_of(local) is found? do {
+                ids.push(found);
+            } else {
+                ids.push(steps.len());
+                steps.push(local);
+            }
+        }
+        steps.push(.merge(self.steps.len() - 1, ids.last().unwrap()));
+        Proof { steps: steps }
+    }
+}

@@ -1,0 +1,88 @@
+use catalog.value.{Value, decode}
+use catalog.wire.{CatalogErr, word}
+use std.prelude.*;
+
+pub struct Catalog {
+    data: Slice<u8>,
+    index: usize,
+    count: usize,
+}
+
+derive Clone, Copy for Catalog;
+
+impl AsCell for Catalog {
+    spec fn as_cell(self) -> MemoryView = self.data;
+}
+
+impl Catalog {
+    pub fn parse(data: Slice<u8>) -> &data !CatalogErr Self {
+        return error CatalogErr.Header while data.len() < 32usize;
+        let magic = [70u8, 72u8, 87u8, 68u8, 66u8, 1u8, 13u8, 10u8];
+        for i in 0usize..8usize {
+            return error CatalogErr.Header while data[i].* != magic[i].*;
+        }
+        let size = word(data, 8usize)!;
+        let index = word(data, 12usize)!;
+        let count = word(data, 16usize)!;
+        return error CatalogErr.Header while size != data.len() or index < 32usize or index > size;
+        return error CatalogErr.Header while (size - index) % 12usize != 0usize or (size - index) / 12usize != count;
+        let catalog = Catalog { data: data, index: index, count: count }
+        let _ = catalog.family()!;
+        let _ = catalog.target()!;
+        let _ = catalog.revision()!;
+        catalog
+    }
+
+    fn node(self, offset: usize) -> &self !CatalogErr Value {
+        decode(self.data, word(self.data, offset)!, self.index)!
+    }
+
+    fn label(self, offset: usize) -> &self !CatalogErr str {
+        let value = self.node(offset)!;
+        value.text()!
+    }
+
+    pub fn family(self) -> &self !CatalogErr str = self.label(20usize)!;
+    pub fn target(self) -> &self !CatalogErr str = self.label(24usize)!;
+    pub fn revision(self) -> &self !CatalogErr str = self.label(28usize)!;
+    pub fn len(self) -> usize = self.count;
+
+    pub fn kind_at(self, i: usize) -> &self !CatalogErr str {
+        return error CatalogErr.Bounds while i >= self.count;
+        self.label(self.index + i * 12usize)!
+    }
+
+    pub fn key_at(self, i: usize) -> &self !CatalogErr str {
+        return error CatalogErr.Bounds while i >= self.count;
+        self.label(self.index + i * 12usize + 4usize)!
+    }
+
+    pub fn value_at(self, i: usize) -> &self !CatalogErr Value {
+        return error CatalogErr.Bounds while i >= self.count;
+        self.node(self.index + i * 12usize + 8usize)!
+    }
+
+    pub fn lower_bound(self, kind: str, key: str) -> !CatalogErr usize {
+        var lo = 0usize;
+        var hi = self.count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            let group = self.kind_at(mid)!;
+            let label = self.key_at(mid)!;
+            if (group.cmp(kind.ref) matches .less) or (group == kind and (label.cmp(key.ref) matches .less)) {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    pub fn lookup(self, kind: str, key: str) -> &self !CatalogErr ?Value {
+        let i = self.lower_bound(kind, key)!;
+        return null while i == self.count or self.kind_at(i)! != kind or self.key_at(i)! != key;
+        self.value_at(i)!
+    }
+}
+
+impl use providers.llvm.machine.machine_queries;

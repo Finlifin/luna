@@ -21,6 +21,7 @@ pub use deriving.{
 }
 pub use dom.{JsonBorrowedDoc, JsonDoc, JsonEntry, JsonNode, JsonNodeId, JsonSpan, parse_json, parse_json_borrowed, write_escaped_json_str}
 pub use errors.{JsonDiagnostic, JsonErr, JsonLocation}
+pub use formatting.JsonFormat;
 pub use reader.{JsonRawReader, RawKeySpan}
 pub use scanner.{JsonScanner, JsonToken, JsonTokenKind, JsonTokenSpan, is_json_ws, on_json_token, scan_json_stream}
 
@@ -359,11 +360,23 @@ test json_compact_pretty_emit_and_serialization_protocol {
     expect(compact.equals_str("{\"name\":\"Flurry\",\"nums\":[1,2,3],\"ok\":true}"));
 
     -- Pretty emission with default indent=2
-    let pretty = doc.to_json_string(.pretty = true)! {
+    let pretty = doc.to_json_string(.format = JsonFormat.pretty(2usize))! {
         _ => fail(),
     }
     let expected_pretty = "{\n  \"name\": \"Flurry\",\n  \"nums\": [\n    1,\n    2,\n    3\n  ],\n  \"ok\": true\n}";
     expect(pretty.equals_str(expected_pretty));
+
+    let tabs = doc.to_json_string(.format = JsonFormat.pretty_tabs)! {
+        _ => fail(),
+    }
+    let expected_tabs = "{\n\t\"name\": \"Flurry\",\n\t\"nums\": [\n\t\t1,\n\t\t2,\n\t\t3\n\t],\n\t\"ok\": true\n}";
+    expect(tabs.equals_str(expected_tabs));
+
+    let custom = doc.to_json_string(.format = JsonFormat.custom("    ", false, true))! {
+        _ => fail(),
+    }
+    let expected_custom = "{\n    \"name\":\"Flurry\",\n    \"nums\":[\n        1,\n        2,\n        3\n    ],\n    \"ok\":true\n}\n";
+    expect(custom.equals_str(expected_custom));
 
     -- Round-trip pretty output through Tier 2 Serialize<.json> & Deserialize<.json>
     let wire_bytes = doc.as(Serialize<.json>).serialize()! {
@@ -390,7 +403,7 @@ test json_compact_pretty_emit_and_serialization_protocol {
     let arena_doc = parse_json<.A = ArenaAllocator, .allocator = arena.ref>(src)! {
         _ => fail(),
     }
-    let arena_out = arena_doc.to_json_string(.pretty = false)! {
+    let arena_out = arena_doc.to_json_string(.format = JsonFormat.compact)! {
         _ => fail(),
     }
     expect(arena_out.equals_str("{\"name\":\"Flurry\",\"nums\":[1,2,3],\"ok\":true}"));
@@ -1243,4 +1256,83 @@ test json_document_decoder_retains_only_borrowed_text {
     expect(item.symbol.equals_str("spot"));
     expect(item.note.is_owned());
     expect(item.note.equals_str("line\nbreak"));
+}
+
+struct FormatLeaf {
+    pub label: String,
+    pub tags: Vec<u32>,
+    pub empty_list: Vec<u32>,
+}
+
+derive Serialize<.json>.use(serialize_json) for FormatLeaf;
+
+struct FormatPrettyDoc {
+    pub title: String,
+    pub leaf: FormatLeaf,
+}
+
+derive Serialize<.json>.use(serialize_json(.format = JsonFormat.pretty(2usize))) for FormatPrettyDoc;
+
+struct FormatWrappedTabs {
+    pub ok: bool,
+    pub msg: String,
+}
+
+derive Serialize<.json>.use(serialize_json(.wrap_key = "envelope", .format = JsonFormat.pretty_tabs)) for FormatWrappedTabs;
+
+struct FormatCustomDoc {
+    pub a: u32,
+    pub b: bool,
+}
+
+derive Serialize<.json>.use(serialize_json(.format = JsonFormat.custom("    ", false, true))) for FormatCustomDoc;
+
+test json_format_deriver_clause_and_dom_options {
+    -- Default `serialize_json` without explicit `.format` emits compact JSON.
+    var tags1 = Vec<u32>.new();
+    tags1.push(1u32);
+    tags1.push(2u32);
+    let leaf1 = FormatLeaf {
+        label: String.from_str("a:b,c\"d"),
+        tags: tags1,
+        empty_list: Vec<u32>.new(),
+    };
+    let compact_leaf = to_json_string(leaf1.ref).unwrap();
+    expect(compact_leaf.equals_str("{\"label\":\"a:b,c\\\"d\",\"tags\":[1,2],\"empty_list\":[]}"));
+
+    -- Derived `.format = JsonFormat.pretty(2usize)` formats nested structs and arrays.
+    var tags2 = Vec<u32>.new();
+    tags2.push(1u32);
+    tags2.push(2u32);
+    let doc = FormatPrettyDoc {
+        title: String.from_str("demo"),
+        leaf: FormatLeaf {
+            label: String.from_str("a:b,c\"d"),
+            tags: tags2,
+            empty_list: Vec<u32>.new(),
+        },
+    };
+    let pretty_doc = to_json_string(doc.ref).unwrap();
+    let expected_pretty = "{\n  \"title\": \"demo\",\n  \"leaf\": {\n    \"label\": \"a:b,c\\\"d\",\n    \"tags\": [\n      1,\n      2\n    ],\n    \"empty_list\": []\n  }\n}";
+    expect(pretty_doc.equals_str(expected_pretty));
+
+    -- Combined `.wrap_key` + `.format = JsonFormat.pretty_tabs`.
+    let wrapped = FormatWrappedTabs {
+        ok: true,
+        msg: String.from_str("hi\nthere"),
+    };
+    let wrapped_str = to_json_string(wrapped.ref).unwrap();
+    let expected_wrapped = "{\n\t\"envelope\": {\n\t\t\"ok\": true,\n\t\t\"msg\": \"hi\\nthere\"\n\t}\n}";
+    expect(wrapped_str.equals_str(expected_wrapped));
+
+    -- Custom `JsonFormatSpec` (4 spaces, no colon space, trailing newline).
+    let custom = FormatCustomDoc { a: 7u32, b: false };
+    let custom_str = to_json_string(custom.ref).unwrap();
+    expect(custom_str.equals_str("{\n    \"a\":7,\n    \"b\":false\n}\n"));
+
+    -- Borrowed DOM optional `.format` parameter.
+    let bdoc = parse_json_borrowed("{\"k\":[1,2],\"e\":{}}").unwrap();
+    expect(bdoc.to_json_string().unwrap().equals_str("{\"k\":[1,2],\"e\":{}}"));
+    let bpretty = bdoc.to_json_string(.format = JsonFormat.pretty(2usize)).unwrap();
+    expect(bpretty.equals_str("{\n  \"k\": [\n    1,\n    2\n  ],\n  \"e\": {}\n}"));
 }

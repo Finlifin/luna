@@ -2,6 +2,7 @@ use attrs.compilation.{cold, inline_always, inline_never}
 use builtin.fmt.{ByteWriter, Display}
 use builtin.text.FromStr;
 use errors.{JsonErr, detach_ser_alloc_res}
+use formatting.{JsonFormat, JsonPrettyWriter}
 use fast_num.{
     eisel_lemire_bits,
     parse_json_number_dom,
@@ -1919,12 +1920,13 @@ where
         if found_path { current } else { null }
     }
 
-    fn emit_node_impl(*self, id: JsonNodeId, out: *W, pretty: bool, indent: usize, depth: usize) -> ![SerializeErr, W.Err] void
+    fn emit_node_impl(*self, id: JsonNodeId, out: *W, format: JsonFormat, depth: usize) -> ![SerializeErr, W.Err] void
     where
         W :- ByteWriter,
-        outcomes read(self) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
+        outcomes read(self, format) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
     {
         return error SerializeErr.DepthLimitExceeded while depth > 256usize;
+        let pretty = not format.is_compact();
         let cn? = self.nodes.get(id.index()) else { return error SerializeErr.InvalidValue; }
         if cn.tag == TAG_NULL {
             sink_write_word_u64(out, 0x6C6C756Eu64, 4usize)!;
@@ -1961,18 +1963,18 @@ where
                 }
                 if pretty {
                     sink_write_byte(out, 10u8)!;
-                    write_spaces(out, next_depth.saturating_mul(indent))!;
+                    format.write_indent(out, next_depth)!;
                 }
                 let child = self.array_items.get(start.wrapping_add(i)) match {
                     c? => JsonNodeId.new(c.as(usize)),
                     null => return error SerializeErr.InvalidValue,
                 }
-                self.emit_node_impl(child, out, pretty, indent, next_depth)!;
+                self.emit_node_impl(child, out, format, next_depth)!;
                 i = i.wrapping_add(1usize);
             }
             if pretty {
                 sink_write_byte(out, 10u8)!;
-                write_spaces(out, depth.saturating_mul(indent))!;
+                format.write_indent(out, depth)!;
             }
             sink_write_byte(out, 93u8)!;
         } else {
@@ -1991,7 +1993,7 @@ where
                 }
                 if pretty {
                     sink_write_byte(out, 10u8)!;
-                    write_spaces(out, next_depth.saturating_mul(indent))!;
+                    format.write_indent(out, next_depth)!;
                 }
                 let entry? = self.object_entries.get(start.wrapping_add(i)) else { return error SerializeErr.InvalidValue; }
                 let key_str = self
@@ -2000,28 +2002,28 @@ where
                     null => return error SerializeErr.InvalidValue,
                 }
                 write_escaped_json_str(key_str, out)!;
-                if pretty {
+                if format.colon_space() {
                     sink_write_word_u64(out, 0x203Au64, 2usize)!;
                 } else {
                     sink_write_byte(out, 58u8)!;
                 }
-                self.emit_node_impl(JsonNodeId.new(entry.value_idx.as(usize)), out, pretty, indent, next_depth)!;
+                self.emit_node_impl(JsonNodeId.new(entry.value_idx.as(usize)), out, format, next_depth)!;
                 i = i.wrapping_add(1usize);
             }
             if pretty {
                 sink_write_byte(out, 10u8)!;
-                write_spaces(out, depth.saturating_mul(indent))!;
+                format.write_indent(out, depth)!;
             }
             sink_write_byte(out, 125u8)!;
         }
     }
 
-    pub fn emit_into(*self, out: *W, .pretty: bool = false, .indent: usize = 2usize) -> ![SerializeErr, W.Err] void
+    pub fn emit_into(*self, out: *W, .format: JsonFormat = JsonFormat.compact) -> ![SerializeErr, W.Err] void
     where
         W :- ByteWriter,
-        outcomes read(self) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
+        outcomes read(self, format) and modify(out) and heap_effect() and W.as(ByteWriter).sink_effect(out),
     {
-        if not pretty and self.trusted_padded.* and sink_is_raw(W) {
+        if format.is_compact() and self.trusted_padded.* and sink_is_raw(W) {
             let est =
                 self
                     .string_slab
@@ -2070,10 +2072,13 @@ where
             }
             return;
         }
-        self.emit_node_impl(self.root_handle.*, out, pretty, indent, 0usize)
+        self.emit_node_impl(self.root_handle.*, out, format, 0usize)!;
+        if format.trailing_newline() {
+            sink_write_byte(out, 10u8)!;
+        }
     }
 
-    fn to_json_string_alloc(*self, pretty: bool, indent: usize) -> ![AllocErr, SerializeErr] String<.A = A, .allocator = alloc> {
+    fn to_json_string_alloc(*self, format: JsonFormat) -> ![AllocErr, SerializeErr] String<.A = A, .allocator = alloc> {
         let est =
             self
                 .string_slab
@@ -2083,7 +2088,7 @@ where
                 .wrapping_add(512usize);
         var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(est)!;
         var sink = JsonRawSink.for_vec(buf.ref);
-        let res = self.emit_into(sink.ref, .pretty = pretty, .indent = indent);
+        let res = self.emit_into(sink.ref, .format = format);
         sink.sync_len(buf.ref);
         detach_ser_alloc_res(res)!;
         unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(buf) }
@@ -2091,16 +2096,15 @@ where
 
     pub fn to_json_string(
         *self,
-        .pretty: bool = false,
-        .indent: usize = 2usize,
+        .format: JsonFormat = JsonFormat.compact,
     ) -> !DecideAllocErr(alloc) !SerializeErr String<.A = A, .allocator = alloc> {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
-            self.to_json_string_alloc(pretty, indent)! {
+            self.to_json_string_alloc(format)! {
                 AllocErr.OutOfMemory => std.process.abort(),
                 AllocErr.InvalidLayout => std.process.abort(),
             }
         } else {
-            self.to_json_string_alloc(pretty, indent)
+            self.to_json_string_alloc(format)
         }
     }
 }
@@ -2112,7 +2116,7 @@ where
     quote alloc: lift *A,
 {
     fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
-        self.emit_into(writer, .pretty = false, .indent = 2usize)
+        self.emit_into(writer, .format = JsonFormat.compact)
     }
 }
 
@@ -7266,6 +7270,35 @@ where
         sink.sync_len(raw.ref);
         detach_ser_alloc_res(r)!;
         unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(raw) }
+    }
+
+    fn to_json_string_alloc(*self, format: JsonFormat) -> ![AllocErr, SerializeErr] String<.A = A, .allocator = alloc> {
+        if format.is_compact() {
+            return self.to_compact_json_string_alloc();
+        }
+        var raw = Vec<u8, .A = A, .allocator = alloc>.new();
+        var sink = JsonRawSink.for_vec(raw.ref);
+        var pretty = JsonPrettyWriter<JsonRawSink>.new(sink.ref, format);
+        let r = self.write_node_compact(self.root_handle.*, pretty.ref);
+        let rf = pretty.finish();
+        sink.sync_len(raw.ref);
+        detach_ser_alloc_res(r)!;
+        rf!;
+        unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(raw) }
+    }
+
+    pub fn to_json_string(
+        *self,
+        .format: JsonFormat = JsonFormat.compact,
+    ) -> !DecideAllocErr(alloc) !SerializeErr String<.A = A, .allocator = alloc> {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            self.to_json_string_alloc(format)! {
+                AllocErr.OutOfMemory => std.process.abort(),
+                AllocErr.InvalidLayout => std.process.abort(),
+            }
+        } else {
+            self.to_json_string_alloc(format)
+        }
     }
 
     pub fn to_compact_json_string(*self) -> !DecideAllocErr(alloc) !SerializeErr String<.A = A, .allocator = alloc> {

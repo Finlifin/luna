@@ -1,0 +1,105 @@
+use mem.raw.MemoryView as RawMemoryView;
+use mem.raw.addresses_disjoint;
+use mem.slice.Slice;
+use numeric.algo.matching.ScratchErr;
+use numeric.consts.f64.TAU;
+use numeric.math_intrinsics.{cos, sin}
+use primitives.{bool, f64, usize, void}
+use types.tuple.Tuple;
+
+pub fn fft(values: Slice<Tuple<f64, f64>>) -> ?void
+where
+    outcomes modify(values) and kill(values) and io_effect(),
+{
+    transform(values, false)
+}
+
+pub fn ifft(values: Slice<Tuple<f64, f64>>) -> ?void
+where
+    outcomes modify(values) and kill(values) and io_effect(),
+{
+    transform(values, true)
+}
+
+fn transform(values: Slice<Tuple<f64, f64>>, inverse: bool) -> ?void
+where
+    outcomes modify(values) and kill(values) and io_effect(),
+{
+    let n = values.len();
+    var remaining = n;
+    while remaining > 1 {
+        return null while remaining % 2 != 0;
+        remaining = remaining / 2;
+    }
+
+    -- Increment the reversed index from its high bit.
+    var j: usize = 0;
+    for i in 1usize..n {
+        var bit = n / 2;
+        while j >= bit {
+            j = j - bit;
+            bit = bit / 2;
+        }
+        j = j + bit;
+        if i < j {
+            values.swap(i, j).unwrap();
+        }
+    }
+
+    -- Radix-2 butterflies. Scale each inverse stage by one half.
+    var half: usize = 1;
+    var angle = if inverse { TAU } else { -TAU }
+    let scale = if inverse { 0.5f64 } else { 1.0f64 }
+    while half < n {
+        angle = angle * 0.5f64;
+        let step_re = cos(angle);
+        let step_im = sin(angle);
+        var base: usize = 0;
+        while base < n {
+            var wr = 1.0f64;
+            var wi = 0.0f64;
+            for offset in 0usize..half {
+                let a = base + offset;
+                let b = a + half;
+                let (ar, ai) = values[a].*;
+                let (br, bi) = values[b].*;
+                let tr = wr * (br * scale) - wi * (bi * scale);
+                let ti = wr * (bi * scale) + wi * (br * scale);
+                values[a].* = (ar * scale + tr, ai * scale + ti);
+                values[b].* = (ar * scale - tr, ai * scale - ti);
+                let next_re = wr * step_re - wi * step_im;
+                wi = wr * step_im + wi * step_re;
+                wr = next_re;
+            }
+            base = base + half * 2;
+        }
+        half = half * 2;
+    }
+    ()
+}
+
+pub fn convolution(left: Slice<f64>, right: Slice<f64>, output: Slice<f64>) -> !ScratchErr usize
+where
+    outcomes read(left, right) and modify(output) and system(),
+{
+    return 0usize while left.is_empty() or right.is_empty();
+    if left.len() > output.len() or right.len() - 1 > output.len() - left.len() {
+        return error ScratchErr.TooShort;
+    }
+    let (dest, size) = output.as(RawMemoryView).view_range();
+    let (a, na) = left.as(RawMemoryView).view_range();
+    let (b, nb) = right.as(RawMemoryView).view_range();
+    if not addresses_disjoint(a, na, dest, size) or not addresses_disjoint(b, nb, dest, size) {
+        return error ScratchErr.Overlap;
+    }
+    let n = left.len() + (right.len() - 1);
+    for k in 0usize..n {
+        output[k].* = 0.0f64;
+    }
+    for i in 0usize..left.len() {
+        for j in 0usize..right.len() {
+            output[i + j].* = output[i + j].* + left[i].* * right[j].*;
+        }
+    }
+    n
+}

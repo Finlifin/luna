@@ -7,9 +7,9 @@ use std.prelude.*;
 -- Identity is supplied by the consumer's import resolution. Symbols are
 -- dense IDs in this versioned signature, never resolved by display name.
 pub struct GlobalTask {
-    pub signature: Slice<u8>,
+    pub signature: Slice<u8> = Slice<u8>.empty(),
     pub formulas: Slice<Formula>,
-    pub premises: Slice<usize>,
+    pub premises: Slice<usize> = Slice<usize>.empty(),
     pub goal: usize,
 }
 
@@ -25,6 +25,28 @@ pub struct TheoremArtifact {
 derive Clone, Copy for TheoremArtifact;
 
 impl GlobalTask {
+    pub fn try_check(self, steps: Slice<Line>, .limits: Limits = Limits {}) -> ![AllocErr, ReplayErr] Sequent<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        try_derive_global<.A = A, .allocator = allocator>(self.formulas, self.premises, self.goal, steps, .limits = limits)
+    }
+
+    pub fn check(
+        self,
+        steps: Slice<Line>,
+        .limits: Limits = Limits {},
+    ) -> !DecideAllocErr(allocator) !ReplayErr Sequent<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_replay_alloc<allocator>(self.try_check<.A = A, .allocator = allocator>(steps, .limits = limits))
+    }
+
     -- Imports support exact identity and inlined derivations in this version.
     pub fn try_check_import(
         self,
@@ -57,7 +79,7 @@ impl GlobalTask {
         for i in 0usize..self.premises.len() {
             return error ReplayErr.TaskMismatch while self.premises[i].* != saved.premises[i].*;
         }
-        let result = try_derive_global<.A = A, .allocator = allocator>(self.formulas, self.premises, self.goal, artifact.steps, .limits = limits)!;
+        let result = self.try_check<.A = A, .allocator = allocator>(artifact.steps, .limits = limits)!;
         return error ReplayErr.TaskMismatch while artifact.dependencies.len() != result.used_assumptions.len();
         for i in 0usize..artifact.dependencies.len() {
             return error ReplayErr.TaskMismatch while artifact.dependencies[i].* != result.used_assumptions.get(i).unwrap();

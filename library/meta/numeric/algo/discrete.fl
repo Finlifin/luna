@@ -1,0 +1,123 @@
+use List;
+use builtin.{Integer, Tuple, bool}
+
+pub pure comptime fn gcd(a: Integer, b: Integer) -> Integer {
+    a.gcd(b)
+}
+
+pub pure comptime fn lcm(a: Integer, b: Integer) -> Integer {
+    a.lcm(b)
+}
+
+pub pure comptime fn midpoint(a: Integer, b: Integer) -> Integer {
+    (a + b).div_trunc(2)
+}
+
+pub pure comptime fn isqrt(n: Integer) -> ?Integer {
+    return null while n < 0;
+    return n while n < 2;
+    var x = n;
+    var next = (n + 1).div_trunc(2);
+    while next < x {
+        x = next;
+        next = (x + n.div_trunc(x)).div_trunc(2);
+    }
+    x
+}
+
+pub pure comptime fn ilog(n: Integer, base: Integer) -> ?Integer {
+    return null while n <= 0 or base < 2;
+    var power: Integer = 0;
+    var remaining = n;
+    while remaining >= base {
+        remaining = remaining.div_trunc(base);
+        power = power + 1;
+    }
+    power
+}
+
+pub pure comptime fn ceil_div(a: Integer, b: Integer) -> ?Integer {
+    return null while b == 0;
+    let q = a.div_trunc(b);
+    let r = a.rem_trunc(b);
+    if r != 0 and (r < 0 == (b < 0)) { q + 1 } else { q }
+}
+
+pub pure comptime fn floor_div(a: Integer, b: Integer) -> ?Integer {
+    return null while b == 0;
+    let q = a.div_trunc(b);
+    let r = a.rem_trunc(b);
+    if r != 0 and (r < 0 != (b < 0)) { q - 1 } else { q }
+}
+
+pub pure comptime fn factorial(n: Integer) -> ?Integer {
+    return null while n < 0;
+    var result: Integer = 1;
+    for i in 2..(n + 1) {
+        result = result * i;
+    }
+    result
+}
+
+pub pure comptime fn binomial(n: Integer, k: Integer) -> ?Integer {
+    return null while n < 0 or k < 0;
+    return 0 while k > n;
+    let count = k.min(n - k);
+    var result: Integer = 1;
+    for i in 1..(count + 1) {
+        result = (result * (n - count + i)).div_trunc(i);
+    }
+    result
+}
+
+-- Return (g, x, y) with a*x + b*y = g >= 0.
+pub pure comptime fn extended_gcd(a: Integer, b: Integer) -> Tuple<Integer, Integer, Integer> {
+    var r = a;
+    var s = b;
+    var x: Integer = 1;
+    var y: Integer = 0;
+    var u: Integer = 0;
+    var v: Integer = 1;
+    while s != 0 {
+        let q = r.div_trunc(s);
+        let next = r - q * s;
+        let next_x = x - q * u;
+        let next_y = y - q * v;
+        r = s;
+        s = next;
+        x = u;
+        y = v;
+        u = next_x;
+        v = next_y;
+    }
+    if r < 0 { (-r, -x, -y) } else { (r, x, y) }
+}
+
+pub pure comptime fn is_prime(n: Integer) -> bool {
+    return false while n < 2;
+    return n == 2 while n.rem_trunc(2) == 0;
+    var d: Integer = 3;
+    while d <= n.div_trunc(d) {
+        return false while n.rem_trunc(d) == 0;
+        d = d + 2;
+    }
+    true
+}
+
+pub comptime fn prime_factors(n: Integer) -> ?List<Integer> {
+    return null while n <= 0;
+    var factors: List<Integer> = [];
+    var remaining = n;
+    var d: Integer = 2;
+    while d <= remaining.div_trunc(d) {
+        while remaining.rem_trunc(d) == 0 {
+            factors.push(d);
+            remaining = remaining.div_trunc(d);
+        }
+        d = if d == 2 { 3 } else { d + 2 }
+    }
+    if remaining > 1 {
+        factors.push(remaining);
+    }
+    factors
+}

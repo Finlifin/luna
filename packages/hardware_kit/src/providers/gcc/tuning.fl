@@ -1,0 +1,51 @@
+use arch.x86.forms.X86Form;
+use model.cpu.Cpu;
+use std.prelude.*;
+
+-- Observed with x86_64-pc-linux-gnu and an explicit baseline ISA.
+pub const GCC_VERSION: str = "16.2.1 20260810";
+
+{-
+    GCC tuning defaults from -O3 -march=x86-64 -mtune=CPU -Q --help=params.
+    The prefetch pass scales the capacity parameters by 1024. All four
+    fields describe compiler policy. Physical cache topology is independent.
+-}
+pub struct GccCacheParams {
+    pub l1_line_bytes: u32,
+    pub l1_kib: u32,
+    pub l2_kib: u32,
+    pub simultaneous_prefetches: u32,
+}
+
+derive Clone, Copy, Eq, Debug for GccCacheParams;
+
+impl:gcc_tuning Cpu {
+    pub pure fn gcc_cache_params(self) -> ?GccCacheParams {
+        self match {
+            .generic_x86_64 => GccCacheParams { l1_line_bytes: 64, l1_kib: 32, l2_kib: 512, simultaneous_prefetches: 6 },
+            .skylake => GccCacheParams { l1_line_bytes: 64, l1_kib: 64, l2_kib: 512, simultaneous_prefetches: 6 },
+            .zen4 => GccCacheParams { l1_line_bytes: 64, l1_kib: 32, l2_kib: 1024, simultaneous_prefetches: 100 },
+            .zen5 => GccCacheParams { l1_line_bytes: 64, l1_kib: 48, l2_kib: 1024, simultaneous_prefetches: 100 },
+            _ => null,
+        }
+    }
+
+    {-
+        The sched2 dependence dump reports a per-insn cost in cycles.
+        Keep it separate from throughput, bypasses and LLVM estimates.
+        Restrict each result to the exact form confirmed in assembly.
+    -}
+    pub pure fn gcc_sched_cycles(self, form: X86Form) -> ?u16 {
+        let zen = self match {
+            .generic_x86_64 or .skylake => false,
+            .zen4 or .zen5 => true,
+            _ => return null,
+        }
+        form match {
+            .imul_rr64 or .imul_rri32 or .addsd_rr => 3u16,
+            .mulsd_rr => if zen { 3u16 } else { 5u16 },
+            .divsd_rr => if zen { 13u16 } else { 28u16 },
+            _ => null,
+        }
+    }
+}

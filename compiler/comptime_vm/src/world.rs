@@ -93,6 +93,11 @@ pub trait ComptimeHost {
 
     fn ensure_decl_sig(&mut self, decl: DeclId) -> VmResult<DeclSigData>;
 
+    /// Hosts without an active elaborator preserve residual projections.
+    fn normalize_projection(&mut self, term: TermId) -> VmResult<TermId> {
+        Ok(term)
+    }
+
     fn form_nominal_type(
         &mut self,
         _decl: DeclId,
@@ -651,6 +656,20 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
     fn ensure_decl_sig(&mut self, decl: DeclId) -> VmResult<DeclSigData> {
         self.tap_dep(Dependee::DeclSig(decl));
         Ok(*self.pt.ensure_decl_sig(decl, self.exec)?)
+    }
+
+    fn normalize_projection(&mut self, term: TermId) -> VmResult<TermId> {
+        let TermData::AssociatedType {
+            interface, subject, ..
+        } = self.pool().view(term)
+        else {
+            return Ok(term);
+        };
+        // Use the elaborator's selection and substitution rules. Ensuring the
+        // implementation set also records dependencies for concrete and blanket impls.
+        self.pt
+            .ensure_trait_impl_headers_for_term(interface, subject, self.exec);
+        Ok(self.exec.normalize_term(self.pt, term))
     }
 
     fn form_nominal_type(

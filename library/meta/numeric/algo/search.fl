@@ -1,0 +1,79 @@
+use List;
+use builtin.Range;
+use builtin.{Integer, Order, Type, bool}
+use integer.div_trunc;
+use numeric.ordering.ComptimeOrd;
+
+-- List indices stay exact even without a target machine width.
+pub enum BinarySearch {
+    found(Integer),
+    not_found(Integer),
+}
+
+pub comptime fn binary_search(values: List<T>, needle: T) -> BinarySearch where T :- ComptimeOrd {
+    binary_search_by(values, |value| value.as(ComptimeOrd).cmp(needle))
+}
+
+-- Probe a fixed snapshot. A hit may be any equal element.
+pub comptime fn binary_search_by(values: List<T>, lambda compare: %c comptime fn(T) -> Order) -> BinarySearch where T, c: Type.vars.Closure {
+    let input = values;
+    var lo: Integer = 0;
+    var hi = input.len();
+    while lo < hi {
+        let mid = lo + div_trunc(hi - lo, 2);
+        compare(input[mid]) match {
+            .less => lo = mid + 1,
+            .greater => hi = mid,
+            .equal => return .found(mid),
+        }
+    }
+    .not_found(lo)
+}
+
+-- Return the length of the true prefix. The suffix must be entirely false.
+pub comptime fn partition_point(values: List<T>, lambda pred: %c comptime fn(T) -> bool) -> Integer where T, c: Type.vars.Closure {
+    values.partition_point(pred)
+}
+
+-- On a sorted list the matching range is [lower_bound, upper_bound).
+pub comptime fn lower_bound(values: List<T>, needle: T) -> Integer where T :- ComptimeOrd {
+    values.lower_bound(needle, |a, b| a.as(ComptimeOrd).lt(b))
+}
+
+pub comptime fn upper_bound(values: List<T>, needle: T) -> Integer where T :- ComptimeOrd {
+    values.upper_bound(needle, |a, b| a.as(ComptimeOrd).lt(b))
+}
+
+pub comptime fn equal_range(values: List<T>, needle: T) -> Range<Integer> where T :- ComptimeOrd {
+    lower_bound(values, needle)..upper_bound(values, needle)
+}
+
+-- On [start, end), expect a false prefix followed by a true suffix.
+pub comptime fn first_true(start: Integer, end: Integer, lambda pred: %c comptime fn(Integer) -> bool) -> ?Integer where c: Type.vars.Closure {
+    var lo = start;
+    var hi = end;
+    while lo < hi {
+        let mid = lo + div_trunc(hi - lo, 2);
+        if not pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < end { lo } else { null }
+}
+
+-- On [start, end), expect a true prefix followed by a false suffix.
+pub comptime fn last_true(start: Integer, end: Integer, lambda pred: %c comptime fn(Integer) -> bool) -> ?Integer where c: Type.vars.Closure {
+    var lo = start;
+    var hi = end;
+    while lo < hi {
+        let mid = lo + div_trunc(hi - lo, 2);
+        if pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo > start { lo - 1 } else { null }
+}

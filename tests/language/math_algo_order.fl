@@ -1,0 +1,75 @@
+use builtin.math.algo as rt;
+use meta.math.algo as ct;
+use std.prelude.*;
+
+test heap_prefixes {
+    var a = [4i32, 1i32, 5i32, 2i32, 3i32, 6i32];
+    rt.make_heap(a.as_slice().slice(0usize, 5usize).unwrap());
+    std.panic.assert(a[0usize].* == 5i32);
+    rt.push_heap(a.as_slice());
+    std.panic.assert(rt.is_heap(a.as_slice()) and a[0usize].* == 6i32);
+    rt.pop_heap(a.as_slice());
+    std.panic.assert(a[5usize].* == 6i32 and rt.is_heap(a.as_slice().slice(0usize, 5usize).unwrap()));
+    rt.sort_heap(a.as_slice().slice(0usize, 5usize).unwrap());
+    std.panic.assert(rt.is_sorted(a.as_slice()));
+    rt.make_heap(Slice<i32>.empty());
+}
+
+test order_statistics {
+    var a = [7i32, 5i32, 1i32, 2i32, 5i32, 4i32];
+    std.panic.assert(rt.partial_sort(a.as_slice(), 7usize) matches null);
+    rt.partial_sort(a.as_slice(), 3usize).unwrap();
+    std.panic.assert(a[0usize].* == 1i32 and a[1usize].* == 2i32 and a[2usize].* == 4i32);
+    var view = a.as_slice();
+    std.panic.assert(rt.nth_element(view.ref, 3usize).unwrap().* == 5i32);
+    std.panic.assert(rt.nth_element(view.ref, 6usize) matches null);
+    rt.sort_by(a.as_slice(), |x, y| y.cmp(x));
+    std.panic.assert(a[0usize].* == 7i32);
+    rt.sort_unstable(a.as_slice());
+    std.panic.assert(rt.is_sorted(a.as_slice()));
+    rt.reverse(a.as_slice());
+    std.panic.assert(a[0usize].* == 7i32);
+    rt.sort(a.as_slice());
+    std.panic.assert(rt.is_sorted(a.as_slice()));
+}
+
+test stable_operations {
+    var a = [1i32, 2i32, 3i32, 4i32];
+    let split = rt.stable_partition(a.as_slice(), |v| v.* % 2i32 == 0i32);
+    std.panic.assert(split == 2usize and a[0usize].* == 2i32 and a[1usize].* == 4i32 and a[2usize].* == 1i32);
+    rt.inplace_merge(a.as_slice(), split).unwrap();
+    std.panic.assert(rt.is_sorted(a.as_slice()));
+    rt.rotate(a.as_slice(), 1usize).unwrap();
+    std.panic.assert(a[0usize].* == 2i32 and a[3usize].* == 1i32);
+}
+
+comptime fn list_order() -> bool {
+    let a: meta.List<Integer> = [4, 1, 5, 2, 3];
+    let heap = ct.make_heap(a);
+    let added = ct.push_heap(heap.appended(6));
+    let popped = ct.pop_heap(added);
+    let sorted = ct.sort(a);
+    let prefix = ct.partial_sort(a, 2).unwrap();
+    let (parts, split) = ct.stable_partition(a, |v| meta.rem_trunc(v, 2) == 0);
+    ct.is_heap(heap)
+        and ct.is_heap(added)
+        and added[0] == 6
+        and popped[5] == 6
+        and ct.is_heap(popped.sliced(0, 5).unwrap())
+        and ct.sort_heap(heap) == [1, 2, 3, 4, 5]
+        and ct.sort_unstable(a) == sorted
+        and ct.sort_by(a, |x, y| y.cmp(x)) == ct.reverse(sorted)
+        and prefix[0] == 1
+        and prefix[1] == 2
+        and ct.nth_element(a, 2).unwrap() == 3
+        and (ct.nth_element(a, -1) matches null)
+        and split == 2
+        and parts == [4, 2, 1, 5, 3]
+        and ct.rotate(sorted, 2).unwrap() == [3, 4, 5, 1, 2]
+        and a == [4, 1, 5, 2, 3]
+}
+
+test list_heap_and_order {
+    const ok = list_order();
+    std.panic.assert(ok);
+}

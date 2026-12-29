@@ -1,0 +1,37 @@
+use errors.{Limits, ReplayErr}
+use evidence.{fact, refl}
+use expressions.{atom, mu}
+use std.panic.assert;
+use std.prelude.*;
+use theorem.{Theorem, by, given, goal}
+
+const target = atom(9u32);
+const region = atom(8u32);
+const reaches = mu() do |x| target.either(x.prev());
+const Reach = Theorem { given { seed: target.subset(region), step: region.prev().subset(region) }, goal(reaches.subset(region)) }
+
+test compiled_theorem {
+    assert(Reach.replay(.limits = Limits { steps: 3usize }) matches error ReplayErr.Budget);
+    let result = Reach.replay().unwrap();
+    assert(result.assumptions().len() == 2usize);
+}
+
+const named = fact(.seed).merge(fact(.step));
+const assumptions = given { step: region.prev().subset(region), seed: target.subset(region) }
+const Explicit = Theorem { given { spare: target.subset(region) }, assumptions, goal(reaches.subset(region)), by(named) }
+
+const base = mu() do |x| target.either(x);
+const same = refl(target);
+const Closed = Theorem { goal(base.subset(target)), by(same.merge(same)) }
+
+test named_and_closed_proofs {
+    let names_ok = comptime {
+        let names = Explicit.dependencies();
+        names.len() == 2 and names[0] == .step and names[1] == .seed
+    }
+    assert(names_ok);
+    let result = Explicit.replay().unwrap();
+    assert(result.assumptions()[0usize].* == 1u32 and result.assumptions()[1usize].* == 2u32);
+    let closed = Closed.replay(.limits = Limits { steps: 3usize }).unwrap();
+    assert(closed.assumptions().is_empty());
+}

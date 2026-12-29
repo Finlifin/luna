@@ -1,0 +1,43 @@
+-- The same subject selects distinct associated types by trait argument.
+pure comptime trait Project where Key {
+    assoc Output: Type;
+}
+
+struct Record {}
+
+comptime impl Project<u8> for Record {
+    assoc Output: Type = bool;
+}
+
+comptime impl Project<u16> for Record {
+    assoc Output: Type = u32;
+}
+
+comptime fn check_projection(value: T, key: K, comptime Expected: Type) -> bool
+where
+    T,
+    K,
+    requires T :- Project<K>,
+{
+    T.as(Project<K>).Output == Expected
+}
+
+comptime fn closed_product(value: T) -> T
+where
+    T :- ComptimeMul,
+    requires T.as(ComptimeMul).Output == T,
+{
+    T.as(ComptimeMul).mul(value, value)
+}
+
+test associated_types_resolve_in_expressions_and_contracts {
+    const first = check_projection(Record {}, 1u8, bool);
+    const second = check_projection(Record {}, 2u16, u32);
+    const different = check_projection(Record {}, 3u16, bool);
+    const concrete = Integer.as(ComptimeMul).Output == Integer;
+    const square = closed_product(7);
+    std.panic.assert(first and second and not different and concrete);
+    inline if square != 49 {
+        std.process.abort();
+    }
+}

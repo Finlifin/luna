@@ -1,0 +1,98 @@
+use builtin.math.algo as rt;
+use builtin.math.algo.ScratchErr;
+use meta.math.algo as ct;
+
+test spectrum_and_inverse {
+    var signal = [(1.0f64, 0.0f64), (2.0f64, 0.0f64), (3.0f64, 0.0f64), (4.0f64, 0.0f64)];
+    let expected = [(10.0f64, 0.0f64), (-2.0f64, 2.0f64), (-2.0f64, 0.0f64), (-2.0f64, -2.0f64)];
+    rt.fft(signal.as_slice()).unwrap();
+    for i in 0usize..4usize {
+        let (re, im) = signal[i].*;
+        let (x, y) = expected[i].*;
+        std.panic.assert(math.abs(re - x) < 1.0e-9f64 and math.abs(im - y) < 1.0e-9f64);
+    }
+    rt.ifft(signal.as_slice()).unwrap();
+    let original = [1.0f64, 2.0f64, 3.0f64, 4.0f64];
+    for i in 0usize..4usize {
+        let (re, im) = signal[i].*;
+        std.panic.assert(math.abs(re - original[i].*) < 1.0e-9f64 and math.abs(im) < 1.0e-9f64);
+    }
+}
+
+test lengths {
+    var signal = [(1.0f64, 1.0f64), (2.0f64, 0.0f64), (3.0f64, 0.0f64)];
+    std.panic.assert(rt.fft(signal.as_slice()) matches null);
+    rt.ifft(signal.as_slice().slice(0usize, 1usize).unwrap()).unwrap();
+    rt.fft(Slice<Tuple<f64, f64>>.empty()).unwrap();
+    let (re, im) = signal[0usize].*;
+    std.panic.assert(re == 1.0f64 and im == 1.0f64);
+}
+
+test linear_convolution {
+    var a = [1.0f64, 2.0f64, 3.0f64];
+    let b = [2.0f64, -1.0f64];
+    var output = Array<f64, 5usize>.from_repeat(99.0f64);
+    std.panic.assert(rt.convolution(a.as_slice(), b.as_slice(), output.as_slice()).unwrap() == 4usize);
+    let expected = [2.0f64, 3.0f64, 4.0f64, -3.0f64, 99.0f64];
+    for i in 0usize..5usize {
+        std.panic.assert(output[i].* == expected[i].*);
+    }
+    rt.convolution(a.as_slice(), b.as_slice(), a.as_slice()) match {
+        error ScratchErr.TooShort => {},
+        _ => std.process.abort(),
+    }
+    rt.convolution(b.as_slice(), b.as_slice(), output.as_slice().slice(0usize, 2usize).unwrap()) match {
+        error ScratchErr.TooShort => {},
+        _ => std.process.abort(),
+    }
+    rt.convolution(b.as_slice(), a.as_slice().slice(0usize, 2usize).unwrap(), a.as_slice()) match {
+        error ScratchErr.Overlap => {},
+        _ => std.process.abort(),
+    }
+    std.panic.assert(a[0usize].* == 1.0f64 and output[0usize].* == 2.0f64);
+    std.panic.assert(rt.convolution(a.as_slice(), Slice<f64>.empty(), a.as_slice()).unwrap() == 0usize);
+}
+
+comptime fn transforms() -> bool {
+    let signal: meta.List<Tuple<f64, f64>> = [(1.0f64, 0.0f64), (2.0f64, 0.0f64), (3.0f64, 0.0f64), (4.0f64, 0.0f64)];
+    let invalid: meta.List<Tuple<f64, f64>> = [(1.0f64, 0.0f64), (2.0f64, 0.0f64), (3.0f64, 0.0f64)];
+    let spectrum = ct.fft(signal).unwrap();
+    let (re, im) = spectrum[1];
+    let restored = ct.ifft(spectrum).unwrap();
+    for i in 0..4 {
+        let (x, y) = restored[i];
+        let (a, b) = signal[i];
+        return false while meta.math.abs(x - a) > 1.0e-9f64 or meta.math.abs(y - b) > 1.0e-9f64;
+    }
+    let left: meta.List<f64> = [1.0f64, 2.0f64, 3.0f64];
+    let right: meta.List<f64> = [2.0f64, -1.0f64];
+    let out = ct.convolution(left, right);
+    (ct.ifft(invalid) matches null)
+        and meta.math.abs(re + 2.0f64) < 1.0e-9f64
+        and meta.math.abs(im - 2.0f64) < 1.0e-9f64
+        and out.len() == 4
+        and out[2] == 4.0f64
+        and out[3] == -3.0f64
+}
+
+test list_transforms {
+    const ok = transforms();
+    std.panic.assert(ok);
+}
+
+test shifted_imaginary_impulse {
+    var signal = Array<Tuple<f64, f64>, 8usize>.from_fn(|i| (0.0f64, 0.0f64));
+    signal[1usize].* = (0.0f64, 1.0f64);
+    rt.fft(signal.as_slice()).unwrap();
+    let (re, im) = signal[1usize].*;
+    let (xr, xi) = signal[7usize].*;
+    let k = 0.7071067811865475f64;
+    std.panic.assert(math.abs(re - k) < 1.0e-9f64 and math.abs(im - k) < 1.0e-9f64);
+    std.panic.assert(math.abs(xr + k) < 1.0e-9f64 and math.abs(xi - k) < 1.0e-9f64);
+    rt.ifft(signal.as_slice()).unwrap();
+    for i in 0usize..8usize {
+        let (x, y) = signal[i].*;
+        let expected = if i == 1 { 1.0f64 } else { 0.0f64 }
+        std.panic.assert(math.abs(x) < 1.0e-9f64 and math.abs(y - expected) < 1.0e-9f64);
+    }
+}

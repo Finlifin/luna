@@ -1,0 +1,53 @@
+use builtin.math.algo as rt;
+use meta.math.algo as ct;
+
+test polynomial_and_compensated_sum {
+    let coefficients = [2.0f32, -3.0f32, 4.0f32];
+    std.panic.assert(rt.horner(coefficients.as_slice(), 2.0f32) == 6.0f32);
+    let values = [16777216.0f32, 1.0f32, 1.0f32];
+    std.panic.assert(rt.kahan_sum(values.as_slice()) == 16777218.0f32);
+    std.panic.assert(rt.lerp(-1.0e308f64, 1.0e308f64, 0.5f64) == 0.0f64);
+}
+
+test bounded_roots {
+    let target = 2.0f64;
+    let a = rt.bisect(0.0f64, 2.0f64, 1.0e-9f64, 64usize, |x| x * x - target).unwrap();
+    let b = rt.newton(1.0f64, 1.0e-9f64, 10usize, |x| x * x - target, |x| x + x).unwrap();
+    std.panic.assert(math.abs(a * a - target) < 1.0e-8f64 and math.abs(b * b - target) < 1.0e-8f64);
+    std.panic.assert(rt.bisect(0.0f32, 2.0f32, 0.0f32, 8usize, |x| x + 1.0f32) matches null);
+    std.panic.assert(rt.newton(0.0f64, 0.0f64, 1usize, |x| x - target, |x| x) matches null);
+    std.panic.assert(rt.bisect(0.0f64, 3.0f64, 0.0f64, 1usize, |x| x - target) matches null);
+}
+
+comptime fn numeric() -> bool {
+    let values: meta.List<f32> = [16777216.0f32, 1.0f32, 1.0f32];
+    let poly: meta.List<f64> = [2.0f64, -3.0f64, 4.0f64];
+    let root = ct.bisect(2.0f64, 6.0f64, 0.0f64, 2, |x| 3.0f64 - x);
+    let guess = ct.newton(1.0f64, 1.0e-8f64, 10, |x| x * x - 2.0f64, |x| x + x).unwrap();
+    root.unwrap() == 3.0f64
+        and meta.math.abs(guess * guess - 2.0f64) < 1.0e-8f64
+        and ct.horner(poly, 2.0f64) == 6.0f64
+        and ct.kahan_sum(values) == 16777218.0f32
+        and ct.lerp(2.0f32, 4.0f32, 0.25f32) == 2.5f32
+        and (ct.newton(1.0f64, 0.0f64, 0, |x| x, |x| x) matches null)
+}
+
+test list_numerics {
+    const ok = numeric();
+    std.panic.assert(ok);
+}
+
+comptime fn ranks() -> bool {
+    let sorted: meta.List<Integer> = [2, 4, 6, 8];
+    ct.median(sorted).unwrap() == 4 and ct.quantile(sorted, 2, 3).unwrap() == 6 and (ct.quantile(sorted, 1, 0) matches null)
+}
+
+test lower_quantiles {
+    const ok = ranks();
+    std.panic.assert(ok);
+    let sorted = [2u8, 4u8, 6u8, 8u8];
+    std.panic.assert(rt.median(sorted.as_slice()).unwrap().* == 4u8);
+    std.panic.assert(rt.quantile(sorted.as_slice(), u32.MAX, u32.MAX).unwrap().* == 8u8);
+    std.panic.assert(rt.quantile(sorted.as_slice(), 3u32, 2u32) matches null);
+    std.panic.assert(rt.median(Slice<u8>.empty()) matches null);
+}

@@ -99,6 +99,7 @@ explains how to compare the output with Ariadne 0.5.1.
 | Package | Direct dependencies | Use |
 |---|---|---|
 | [binary_kit](binary_kit/README.md) | `std` | Read and write byte streams in either byte order and pack bits least significant first |
+| [hardware_kit](hardware_kit/README.md) | `std` | Browse LLVM and GCC target catalogs, check ISA profiles and query instruction costs |
 | [target_kit](target_kit/README.md) | `std`, `binary_kit` | Parse target triples and feature overrides and determine pointer layout and object format |
 | [object_kit](object_kit/README.md) | `std`, `binary_kit` | Inspect sections, symbols and relocations in ELF64, COFF and 64-bit Mach-O object files |
 | [archive_kit](archive_kit/README.md) | `std`, `binary_kit` | Read GNU ar members and write deterministic static libraries with a 32-bit symbol index |

@@ -1,0 +1,256 @@
+use numeric.math_ext.{mul_overflow, umul_with_overflow}
+use primitives.{Type, bool, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize, void}
+
+use types.tuple.Tuple;
+
+pub pure fn gcd(a: T, b: T) -> T
+where
+    T,
+    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+{
+    var x = a;
+    var y = b;
+    while y != 0 {
+        let rem = x % y;
+        x = y;
+        y = rem;
+    }
+    x
+}
+
+pub pure fn lcm(a: T, b: T) -> ?T
+where
+    T,
+    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+{
+    let zero: T = 0;
+    return zero while a == 0 or b == 0;
+    let (product, overflow) = umul_with_overflow(a / gcd(a, b), b);
+    if overflow { null } else { product }
+}
+
+pub pure fn midpoint(a: T, b: T) -> T
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == usize
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == isize,
+{
+    -- Opposite signs cannot overflow. For equal signs the remainders
+    -- have the same sign as the sum and division rounds toward zero.
+    if (a < 0 and b >= 0) or (a >= 0 and b < 0) { (a + b) / 2 } else { a / 2 + b / 2 + (a % 2 + b % 2) / 2 }
+}
+
+pub pure fn isqrt(a: T) -> ?T
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == usize
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == isize,
+{
+    return null while a < 0;
+    return a while a < 2;
+    var lo: T = 1;
+    var hi = a;
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if mid <= a / mid {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+pub pure fn ilog(a: T, b: T) -> ?u32
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == usize
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == isize,
+{
+    return null while a <= 0 or b < 2;
+    var remaining = a;
+    var result = 0u32;
+    while remaining >= b {
+        remaining = remaining / b;
+        result += 1u32;
+    }
+    result
+}
+
+pub pure fn ceil_div(a: T, b: T) -> ?T
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == usize
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == isize,
+{
+    -- The only signed division overflow is MIN divided by -1.
+    return null while b == 0 or (b < 0 and b + 1 == 0 and mul_overflow(a, b));
+    let q = a / b;
+    let r = a % b;
+    let rounded: T = if r != 0 and (r < 0 == (b < 0)) { q + 1 } else { q }
+    rounded
+}
+
+pub pure fn floor_div(a: T, b: T) -> ?T
+where
+    T,
+    requires
+        T == u8
+            or T == u16
+            or T == u32
+            or T == u64
+            or T == u128
+            or T == usize
+            or T == i8
+            or T == i16
+            or T == i32
+            or T == i64
+            or T == i128
+            or T == isize,
+{
+    -- The only signed division overflow is MIN divided by -1.
+    return null while b == 0 or (b < 0 and b + 1 == 0 and mul_overflow(a, b));
+    let q = a / b;
+    let r = a % b;
+    let rounded: T = if r != 0 and (r < 0 != (b < 0)) { q - 1 } else { q }
+    rounded
+}
+
+pub pure fn factorial(n: T) -> ?T
+where
+    T,
+    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+{
+    var result: T = 1;
+    var i: T = 1;
+    while i < n {
+        i = i + 1;
+        let (next, overflow) = umul_with_overflow(result, i);
+        return null while overflow;
+        result = next;
+    }
+    result
+}
+
+pub pure fn binomial(n: T, k: T) -> ?T
+where
+    T,
+    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
+{
+    let zero: T = 0;
+    return zero while k > n;
+    let count = if k < n - k { k } else { n - k }
+    var result: T = 1;
+    var i: T = 0;
+    while i < count {
+        i = i + 1;
+        let numerator = n - count + i;
+
+        -- Cancel before multiplying so a representable coefficient never overflows.
+        let common = gcd(numerator, i);
+        let (next, overflow) = umul_with_overflow(result / (i / common), numerator / common);
+        return null while overflow;
+        result = next;
+    }
+    result
+}
+
+-- Return (g, x, y) with a*x + b*y = g >= 0.
+pub pure fn extended_gcd(a: i64, b: i64) -> Tuple<i128, i128, i128> {
+    var r = a.as(i128);
+    var s = b.as(i128);
+    var x: i128 = 1;
+    var y: i128 = 0;
+    var u: i128 = 0;
+    var v: i128 = 1;
+    while s != 0 {
+        let q = r / s;
+        let next = r - q * s;
+        let next_x = x - q * u;
+        let next_y = y - q * v;
+        r = s;
+        s = next;
+        x = u;
+        y = v;
+        u = next_x;
+        v = next_y;
+    }
+    if r < 0 { (-r, -x, -y) } else { (r, x, y) }
+}
+
+pub pure fn is_prime(n: usize) -> bool {
+    return false while n < 2;
+    return n == 2 while n % 2 == 0;
+    var d: usize = 3;
+    while d <= n / d {
+        return false while n % d == 0;
+        d = d + 2;
+    }
+    true
+}
+
+pub fn prime_factors(n: usize, lambda emit: %c fn(usize) -> void) -> ?void
+where
+    c: Type.vars.Closure,
+    requires repeatable(emit),
+    outcomes modify(emit'reach) and io_effect(),
+{
+    return null while n == 0;
+    var remaining = n;
+    var d: usize = 2;
+    while d <= remaining / d {
+        while remaining % d == 0 {
+            emit(d);
+            remaining = remaining / d;
+        }
+        d = if d == 2 { 3usize } else { d + 2 }
+    }
+    if remaining > 1 {
+        emit(remaining);
+    }
+    ()
+}

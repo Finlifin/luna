@@ -1,0 +1,24 @@
+-- LLVM 21.1.8 processor data. See LICENSE-LLVM and tools/processors.py.
+use model.processor.{LlvmProcessor, defaults}
+use std.prelude.*;
+
+pub fn lookup(name: str) -> ?LlvmProcessor {
+    name match {
+        "generic" => defaults("BPF", "generic", "NoSchedModel", [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "probe" => defaults("BPF", "probe", "NoSchedModel", [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "v1" => defaults("BPF", "v1", "NoSchedModel", [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "v2" => defaults("BPF", "v2", "NoSchedModel", [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "v3" => defaults("BPF", "v3", "NoSchedModel", [1u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "v4" => defaults("BPF", "v4", "NoSchedModel", [1u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        _ => null,
+    }
+}
+
+pub fn flag(name: str) -> ?usize {
+    name match {
+        "alu32" => 0usize,
+        "dummy" => 1usize,
+        "dwarfris" => 2usize,
+        _ => null,
+    }
+}

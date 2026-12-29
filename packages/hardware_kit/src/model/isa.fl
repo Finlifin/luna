@@ -1,0 +1,88 @@
+pub enum Architecture {
+    x86_64,
+    aarch64,
+}
+
+derive Clone, Copy, Eq, Debug for Architecture;
+
+-- Only features queried by this package are represented.
+pub enum Feature {
+    x86_base,
+    sse2,
+    popcnt,
+    bmi,
+    bmi2,
+    lzcnt,
+    avx,
+    avx2,
+    fma,
+    avx512f,
+    pclmul,
+    arm_base,
+    fp,
+    simd,
+}
+
+derive Clone, Copy, Eq, Debug for Feature;
+
+pub enum Isa {
+    x86_64,
+    x86_64_v2,
+    x86_64_v3,
+    x86_64_v4,
+    aarch64,
+    aarch64_simd,
+}
+
+derive Clone, Copy, Eq, Debug for Isa;
+
+impl Isa {
+    pub fn parse(name: str) -> ?Self {
+        name match {
+            "x86-64" => .x86_64,
+            "x86-64-v2" => .x86_64_v2,
+            "x86-64-v3" => .x86_64_v3,
+            "x86-64-v4" => .x86_64_v4,
+            "aarch64" => .aarch64,
+            "aarch64+simd" => .aarch64_simd,
+            _ => null,
+        }
+    }
+
+    pub pure fn architecture(self) -> Architecture {
+        self match {
+            .x86_64 or .x86_64_v2 or .x86_64_v3 or .x86_64_v4 => .x86_64,
+            .aarch64 or .aarch64_simd => .aarch64,
+        }
+    }
+
+    {-
+        x86-64 projection checked with GCC 16.2.1 (x86_64-pc-linux-gnu)
+        using gcc -Q -march=<level> --help=target. None of the four
+        levels enables PCLMUL. AArch64 separates integer-only code
+        from the explicit FP and Advanced SIMD profile.
+    -}
+    pub pure fn supports(self, feature: Feature) -> bool {
+        feature match {
+            .x86_base or .sse2 => self.architecture() matches .x86_64,
+            .popcnt => self matches .x86_64_v2 or .x86_64_v3 or .x86_64_v4,
+            .bmi or .bmi2 or .lzcnt or .avx or .avx2 or .fma => self matches .x86_64_v3 or .x86_64_v4,
+            .avx512f => self matches .x86_64_v4,
+            .pclmul => false,
+            .arm_base => self.architecture() matches .aarch64,
+            .fp or .simd => self matches .aarch64_simd,
+        }
+    }
+}
+
+impl Feature {
+    pure comptime fn check_architecture(self, arch: Architecture) {
+        let valid = self match {
+            .arm_base or .fp or .simd => arch matches .aarch64,
+            .x86_base or .sse2 or .popcnt or .bmi or .bmi2 or .lzcnt or .avx or .avx2 or .fma or .avx512f or .pclmul => arch matches .x86_64,
+        }
+        if not valid {
+            meta.compilation.err("hardware_kit: instruction feature belongs to a different architecture");
+        }
+    }
+}

@@ -1,0 +1,40 @@
+use providers.llvm.processors;
+use std.prelude.*;
+
+-- A canonical MC CPU from LLVM's primary or R600 backend. Both masks
+-- contain implication closures. Tuning bits never grant ISA features.
+pub struct LlvmProcessor {
+    backend: str,
+    cpu: str,
+    schedule: str,
+    features: Array<u64, 6>,
+    tuning: Array<u64, 6>,
+}
+
+derive Clone, Copy for LlvmProcessor;
+
+pub fn defaults(backend: str, cpu: str, schedule: str, features: Array<u64, 6>, tuning: Array<u64, 6>) -> &backend &cpu &schedule LlvmProcessor {
+    LlvmProcessor { backend: backend, cpu: cpu, schedule: schedule, features: features, tuning: tuning }
+}
+
+fn contains(words: Array<u64, 6>, bit: usize) -> bool {
+    let word = words[bit / 64usize].*;
+    let mask = 1u64'bitvec.shl((bit % 64usize).as(u32));
+    (word'bitvec and mask).to_uint() != 0u64
+}
+
+impl LlvmProcessor {
+    pub fn lookup(backend: str, cpu: str) -> ?Self = processors.lookup(backend, cpu);
+    pub fn name(self) -> &self.cpu str = self.cpu;
+    pub fn model(self) -> &self.schedule str = self.schedule;
+
+    pub fn has_feature(self, flag: str) -> ?bool {
+        let bit? = processors.flag(self.backend, flag) else { return null; }
+        contains(self.features, bit)
+    }
+
+    pub fn has_tuning(self, flag: str) -> ?bool {
+        let bit? = processors.flag(self.backend, flag) else { return null; }
+        contains(self.tuning, bit)
+    }
+}

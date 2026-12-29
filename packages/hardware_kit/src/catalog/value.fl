@@ -1,0 +1,149 @@
+use catalog.wire.{CatalogErr, word}
+use std.prelude.*;
+
+pub enum ValueKind {
+    absent,
+    boolean,
+    integer,
+    string,
+    list,
+    object,
+}
+
+derive Clone, Copy, Eq, Debug for ValueKind;
+
+-- All child nodes precede their parent. Each descent tightens the end bound.
+pub struct Value {
+    data: Slice<u8>,
+    start: usize,
+    count: usize,
+    tag: u8,
+}
+
+derive Clone, Copy for Value;
+
+impl AsCell for Value {
+    spec fn as_cell(self) -> MemoryView = self.data;
+}
+
+pub fn decode(data: Slice<u8>, start: usize, end: usize) -> &data !CatalogErr Value {
+    return error CatalogErr.Bounds while start < 32usize or start >= end or end > data.len();
+    let tag = data[start].*;
+    return error CatalogErr.InvalidTag while tag > 6u8;
+    var count = 0usize;
+    if tag >= 3u8 {
+        return error CatalogErr.Bounds while end - start < 5usize;
+        count = word(data, start + 1usize)!;
+        let stride = tag match {
+            5u8 => 4usize,
+            6u8 => 8usize,
+            _ => 1usize,
+        }
+        return error CatalogErr.Bounds while count > (end - start - 5usize) / stride;
+    }
+    Value { data: data, start: start, count: count, tag: tag }
+}
+
+impl Value {
+    pub fn kind(self) -> ValueKind {
+        self.tag match {
+            0u8 => .absent,
+            1u8 or 2u8 => .boolean,
+            3u8 => .integer,
+            4u8 => .string,
+            5u8 => .list,
+            _ => .object,
+        }
+    }
+
+    pub fn boolean(self) -> !CatalogErr bool {
+        return error CatalogErr.TypeMismatch while self.kind() != ValueKind.boolean;
+        self.tag == 2u8
+    }
+
+    fn content(self) -> &self !CatalogErr str {
+        let pos = self.start + 5usize;
+        let bytes? = self.data.slice(pos, pos + self.count) else { return error CatalogErr.Bounds; }
+        builtin.text.from_utf8(bytes.ref)! {
+            _ => return error CatalogErr.InvalidText,
+        }
+    }
+
+    pub fn text(self) -> &self !CatalogErr str {
+        return error CatalogErr.TypeMismatch while self.tag != 4u8;
+        self.content()!
+    }
+
+    -- TableGen integers need not fit an unsigned machine word.
+    pub fn decimal(self) -> &self !CatalogErr str {
+        return error CatalogErr.TypeMismatch while self.tag != 3u8;
+        let digits = self.content()!;
+        let skip = if digits.byte(0u64) matches 45u8? { 1usize } else { 0usize }
+        return error CatalogErr.InvalidInteger while self.count <= skip;
+        for i in skip..self.count {
+            let d = self.data[self.start + 5usize + i].*;
+            return error CatalogErr.InvalidInteger while d < 48u8 or d > 57u8;
+        }
+        digits
+    }
+
+    pub fn number(self) -> !CatalogErr usize {
+        let digits = self.decimal()!;
+        return error CatalogErr.InvalidInteger while digits.byte(0u64) matches 45u8?;
+        var value = 0usize;
+        for i in 0usize..self.count {
+            let d = self.data[self.start + 5usize + i].*;
+            let scaled? = value.checked_mul(10usize) else { return error CatalogErr.InvalidInteger; }
+            let next? = scaled.checked_add((d - 48u8).as(usize)) else { return error CatalogErr.InvalidInteger; }
+            value = next;
+        }
+        value
+    }
+
+    pub fn len(self) -> !CatalogErr usize {
+        return error CatalogErr.TypeMismatch while self.tag < 5u8;
+        self.count
+    }
+
+    fn child(self, offset: usize) -> &self !CatalogErr Value {
+        let pos = word(self.data, self.start + 5usize + offset)!;
+        decode(self.data, pos, self.start)!
+    }
+
+    pub fn element(self, i: usize) -> &self !CatalogErr Value {
+        return error CatalogErr.TypeMismatch while self.tag != 5u8;
+        return error CatalogErr.Bounds while i >= self.count;
+        self.child(4usize * i)!
+    }
+
+    pub fn field_name(self, i: usize) -> &self !CatalogErr str {
+        return error CatalogErr.TypeMismatch while self.tag != 6u8;
+        return error CatalogErr.Bounds while i >= self.count;
+        let field = self.child(8usize * i)!;
+        field.text()!
+    }
+
+    pub fn field(self, name: str) -> &self !CatalogErr ?Value {
+        return error CatalogErr.TypeMismatch while self.tag != 6u8;
+        var lo = 0usize;
+        var hi = self.count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            let key = self.field_name(mid)!;
+            if key == name {
+                return self.child(mid * 8usize + 4usize)!;
+            }
+            if key.cmp(name.ref) matches .less {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        null
+    }
+
+    pub fn require(self, name: str) -> &self !CatalogErr Value {
+        let value? = self.field(name)! else { return error CatalogErr.MissingField; }
+        value
+    }
+}

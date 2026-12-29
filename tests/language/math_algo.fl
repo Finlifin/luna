@@ -1,0 +1,131 @@
+use std.prelude.*;
+
+test math_algo_sorted_slice {
+    let data = [1i32, 3i32, 3i32, 3i32, 7i32];
+    let values = data.as_slice();
+    let key = 3i32;
+    std.panic.assert_eq(math.algo.lower_bound(values, key.ref), 1usize);
+    std.panic.assert_eq(math.algo.upper_bound(values, key.ref), 4usize);
+    math.algo.binary_search(values, key.ref) match {
+        .found(i) => std.panic.assert(i >= 1usize and i < 4usize),
+        .not_found(_) => std.process.abort(),
+    }
+    let missing = 5i32;
+    let result: builtin.math.algo.BinarySearch = math.algo.binary_search(values, missing.ref);
+    std.panic.assert(result == .not_found(4usize));
+}
+
+comptime fn list_search() -> bool {
+    let values: meta.List<Integer> = [1, 3, 3, 3, 7];
+    let result: meta.math.algo.BinarySearch = meta.math.algo.binary_search(values, 3);
+    let hit = result match {
+        .found(i) => i >= 1 and i < 4,
+        .not_found(_) => false,
+    }
+    let miss = meta.math.algo.binary_search(values, 5) match {
+        .not_found(i) => i == 4,
+        .found(_) => false,
+    }
+    hit and miss and meta.math.algo.lower_bound(values, 3) == 1 and meta.math.algo.upper_bound(values, 3) == 4
+}
+
+test math_algo_sorted_list {
+    const ok = list_search();
+    std.panic.assert(ok);
+}
+
+test math_algo_slice_edges {
+    let empty = Slice<i32>.empty();
+    let key = 3i32;
+    std.panic.assert(math.algo.binary_search_by(empty, |v: *i32| -> Order { std.process.abort() }) == .not_found(0usize));
+    std.panic.assert_eq(math.algo.partition_point(empty, |v: *i32| -> bool { std.process.abort() }), 0usize);
+    std.panic.assert_eq(math.algo.lower_bound(empty, key.ref), 0usize);
+    std.panic.assert_eq(math.algo.upper_bound(empty, key.ref), 0usize);
+
+    let one = [3i32];
+    let values = one.as_slice();
+    let before = 2i32;
+    let after = 4i32;
+    std.panic.assert(math.algo.binary_search(values, before.ref) == .not_found(0usize));
+    std.panic.assert(math.algo.binary_search(values, key.ref) == .found(0usize));
+    std.panic.assert(math.algo.binary_search(values, after.ref) == .not_found(1usize));
+    std.panic.assert_eq(math.algo.lower_bound(values, key.ref), 0usize);
+    std.panic.assert_eq(math.algo.upper_bound(values, key.ref), 1usize);
+}
+
+test math_algo_descending_slice {
+    let data = [9i32, 7i32, 5i32, 3i32, 1i32];
+    let values = data.as_slice();
+    let key = 8i32;
+    var probes = 0usize;
+    let count = probes.ref;
+    let result =
+        math
+            .algo
+            .binary_search_by(
+                values,
+                |v: *i32| -> Order {
+                    count.* += 1usize;
+                    key.cmp(v)
+                },
+            );
+    std.panic.assert(result == .not_found(1usize));
+    std.panic.assert(probes > 0usize and probes <= 3usize);
+    std.panic.assert_eq(math.algo.partition_point(values, |v: *i32| v.* > 3i32), 3usize);
+}
+
+comptime fn list_edges() -> bool {
+    let empty: meta.List<Integer> = [];
+    let miss = meta.math.algo.binary_search_by(empty, |v| empty[0].cmp(v)) match {
+        .not_found(i) => i == 0,
+        .found(_) => false,
+    }
+    let one: meta.List<Integer> = [3];
+    let before = meta.math.algo.binary_search(one, 2) match {
+        .not_found(i) => i == 0,
+        .found(_) => false,
+    }
+    let after = meta.math.algo.binary_search(one, 4) match {
+        .not_found(i) => i == 1,
+        .found(_) => false,
+    }
+    miss
+        and before
+        and after
+        and meta.math.algo.partition_point(empty, |v| empty[0] < v) == 0
+        and meta.math.algo.lower_bound(empty, 3) == 0
+        and meta.math.algo.upper_bound(empty, 3) == 0
+        and meta.math.algo.lower_bound(one, 3) == 0
+        and meta.math.algo.upper_bound(one, 3) == 1
+}
+
+comptime fn descending_list() -> bool {
+    let values: meta.List<Integer> = [9, 7, 5, 3, 1];
+    let key: Integer = 8;
+    let miss = meta.math.algo.binary_search_by(values, |v| key.cmp(v)) match {
+        .not_found(i) => i == 1,
+        .found(_) => false,
+    }
+    miss and meta.math.algo.partition_point(values, |v| v > 3) == 3
+}
+
+test math_algo_list_boundaries_and_comparator {
+    const edges = list_edges();
+    const descending = descending_list();
+    std.panic.assert(edges and descending);
+}
+
+-- Neither Copy nor Ord is needed for a borrowed key projection.
+struct Entry {
+    key: i32,
+}
+
+test math_algo_borrows_records {
+    let data = [Entry { key: 2i32 }, Entry { key: 4i32 }, Entry { key: 8i32 }];
+    let values = data.as_slice();
+    let target = 8i32;
+    let result = math.algo.binary_search_by(values, |v: *Entry| v.key.cmp(target.ref));
+    std.panic.assert(result == .found(2usize));
+    std.panic.assert_eq(math.algo.partition_point(values, |v: *Entry| v.key.* <= target), 3usize);
+    std.panic.assert_eq(math.algo.partition_point(values, |v: *Entry| v.key.* < 2i32), 0usize);
+}

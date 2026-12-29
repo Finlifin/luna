@@ -1,0 +1,65 @@
+use catalog.index.Catalog;
+use catalog.value.Value;
+use catalog.wire.CatalogErr;
+use std.prelude.*;
+
+pub enum MachineTable {
+    primary,
+    r600,
+}
+
+derive Clone, Copy, Eq, Debug for MachineTable;
+
+pub enum ScheduleSpan {
+    write_latency,
+    write_resource,
+    read_advance,
+}
+
+derive Clone, Copy, Eq, Debug for ScheduleSpan;
+
+impl ScheduleSpan {
+    fn name(self) -> str {
+        self match {
+            .write_latency => "write_latency",
+            .write_resource => "write_resource",
+            .read_advance => "read_advance",
+        }
+    }
+}
+
+impl:machine_queries Catalog {
+    fn machine_row(self, table: MachineTable, kind: str, key: str) -> &self !CatalogErr ?Value {
+        return error CatalogErr.WrongFamily while self.family()! != "schedule";
+        let prefix = table match {
+            .primary => "mc.",
+            .r600 => "R600.mc.",
+        }
+        let group = std.fmt.format("{}{}", prefix, kind);
+        self.lookup(group.as_str(), key)!
+    }
+
+    -- Return the original status even when a target needs a variant resolver.
+    pub fn schedule_class(self, cpu: str, opcode: str, .table: MachineTable = .primary) -> &self !CatalogErr ?Value {
+        let processor? = self.machine_row(table, "cpu", cpu)! else { return null; }
+        let instruction? = self.machine_row(table, "opcode", opcode)! else { return null; }
+        let model = processor.require("model")!;
+        let id = instruction.require("sched_class")!;
+        let key = std.fmt.format("{}/{}", model.text()!, id.decimal()!);
+        self.machine_row(table, "class", key.as_str())!
+    }
+
+    pub fn schedule_entry(self, cpu: str, opcode: str, span: ScheduleSpan, i: usize, .table: MachineTable = .primary) -> &self !CatalogErr ?Value {
+        let row? = self.schedule_class(cpu, opcode, .table = table)! else { return null; }
+        let status = row.require("status")!;
+        return null while status.text()! != "static";
+        let range = row.require(span.name())!;
+        let size = range.element(1usize)!;
+        return null while i >= size.number()!;
+        let start = range.element(0usize)!;
+        let offset? = start.number()!.checked_add(i) else { return error CatalogErr.Bounds; }
+        let key = std.fmt.format("{}", offset);
+        let item? = self.machine_row(table, span.name(), key.as_str())! else { return error CatalogErr.Bounds; }
+        item
+    }
+}

@@ -1,0 +1,119 @@
+use List;
+use builtin.{Integer, Type, f32, f64}
+use numeric.scalar_math.{abs, isfinite}
+
+pub pure comptime fn lerp(a: T, b: T, t: T) -> T
+where
+    T,
+    requires T == f32 or T == f64,
+{
+    return a while t == 0.0;
+    return b while t == 1.0;
+
+    -- Avoid overflowing b - a for endpoints with opposite signs.
+    if (a < 0.0 and b > 0.0) or (a > 0.0 and b < 0.0) {
+        let one: T = 1.0;
+        (one - t) * a + t * b
+    } else {
+        a + t * (b - a)
+    }
+}
+
+-- Highest degree first. The empty polynomial is zero.
+pub comptime fn horner(coefficients: List<T>, x: T) -> T
+where
+    T,
+    requires T == f32 or T == f64,
+{
+    var result: T = 0.0;
+    for i in 0..coefficients.len() {
+        result = result * x + coefficients[i];
+    }
+    result
+}
+
+pub comptime fn kahan_sum(values: List<T>) -> T
+where
+    T,
+    requires T == f32 or T == f64,
+{
+    var total: T = 0.0;
+    var lost: T = 0.0;
+    for i in 0..values.len() {
+        let adjusted = values[i] - lost;
+        let next = total + adjusted;
+        lost = next - total - adjusted;
+        total = next;
+    }
+    total
+}
+
+-- Continuous functions only. Stop at an exact zero or within absolute x tolerance.
+pub comptime fn bisect(start: T, end: T, tolerance: T, steps: Integer, lambda f: %c comptime fn(T) -> T) -> ?T
+where
+    T,
+    requires T == f32 or T == f64,
+    c: Type.vars.Closure,
+{
+    return null while not isfinite(start) or not isfinite(end) or start > end;
+    return null while not isfinite(tolerance) or tolerance < 0.0 or steps < 0;
+    var lo = start;
+    var hi = end;
+    let left = f(lo);
+    return null while not isfinite(left);
+    return lo while left == 0.0;
+    let right = f(hi);
+    return null while not isfinite(right);
+    return hi while right == 0.0;
+    let negative = left < 0.0;
+    return null while negative == (right < 0.0);
+    let half: T = 0.5;
+    for step in 0..steps {
+        let mid = lerp(lo, hi, half);
+        let value = f(mid);
+        return null while not isfinite(value);
+        return mid while value == 0.0 or (mid - lo <= tolerance and hi - mid <= tolerance);
+        return null while mid == lo or mid == hi;
+        if negative == (value < 0.0) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    null
+}
+
+-- Newton's stopping criterion is absolute residual, not step size.
+pub comptime fn newton(initial: T, tolerance: T, steps: Integer, f: %c comptime fn(T) -> T, lambda derivative: %d comptime fn(T) -> T) -> ?T
+where
+    T,
+    requires T == f32 or T == f64,
+    c: Type.vars.Closure,
+    d: Type.vars.Closure,
+{
+    return null while not isfinite(initial) or not isfinite(tolerance) or tolerance < 0.0 or steps < 0;
+    var x = initial;
+    var left = steps;
+    while true {
+        let value = f(x);
+        return null while not isfinite(value);
+        return x while abs(value) <= tolerance;
+        return null while left == 0;
+        let slope = derivative(x);
+        return null while not isfinite(slope) or slope == 0.0;
+        let next = x - value / slope;
+        return null while not isfinite(next) or next == x;
+        x = next;
+        left = left - 1;
+    }
+    null
+}
+
+pub comptime fn quantile(sorted: List<T>, numerator: Integer, denominator: Integer) -> ?T where T {
+    return null while sorted.is_empty() or denominator <= 0 or numerator < 0 or numerator > denominator;
+    sorted.get(((sorted.len() - 1) * numerator).div_trunc(denominator))
+}
+
+pub comptime fn median(sorted: List<T>) -> ?T where T {
+    quantile(sorted, 1, 2)
+}

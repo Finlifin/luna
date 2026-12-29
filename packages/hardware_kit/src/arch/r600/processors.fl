@@ -1,0 +1,55 @@
+-- LLVM 21.1.8 processor data. See LICENSE-LLVM and tools/processors.py.
+use model.processor.{LlvmProcessor, defaults}
+use std.prelude.*;
+
+pub fn lookup(name: str) -> ?LlvmProcessor {
+    name match {
+        "barts" => defaults("R600", "barts", "R600_VLIW5_ItinModel", [296457u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "caicos" =>
+            defaults("R600", "caicos", "R600_VLIW5_ItinModel", [263689u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "cayman" =>
+            defaults("R600", "cayman", "R600_VLIW4_ItinModel", [263761u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "cedar" => defaults("R600", "cedar", "R600_VLIW5_ItinModel", [164393u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "cypress" =>
+            defaults("R600", "cypress", "R600_VLIW5_ItinModel", [295521u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "juniper" =>
+            defaults("R600", "juniper", "R600_VLIW5_ItinModel", [295457u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "r600" => defaults("R600", "r600", "R600_VLIW5_ItinModel", [307456u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "r630" => defaults("R600", "r630", "R600_VLIW5_ItinModel", [176384u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "redwood" =>
+            defaults("R600", "redwood", "R600_VLIW5_ItinModel", [295465u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "rs880" => defaults("R600", "rs880", "R600_VLIW5_ItinModel", [78080u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "rv670" => defaults("R600", "rv670", "R600_VLIW5_ItinModel", [307456u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "rv710" => defaults("R600", "rv710", "R600_VLIW5_ItinModel", [180736u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "rv730" => defaults("R600", "rv730", "R600_VLIW5_ItinModel", [180736u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "rv770" => defaults("R600", "rv770", "R600_VLIW5_ItinModel", [311808u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sumo" => defaults("R600", "sumo", "R600_VLIW5_ItinModel", [262697u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "turks" => defaults("R600", "turks", "R600_VLIW5_ItinModel", [296457u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        _ => null,
+    }
+}
+
+pub fn flag(name: str) -> ?usize {
+    name match {
+        "HasVertexCache" => 15usize,
+        "R600ALUInst" => 13usize,
+        "addressablelocalmemorysize163840" => 2usize,
+        "addressablelocalmemorysize32768" => 0usize,
+        "addressablelocalmemorysize65536" => 1usize,
+        "caymanISA" => 4usize,
+        "cfalubug" => 3usize,
+        "evergreen" => 5usize,
+        "fetch16" => 9usize,
+        "fetch8" => 8usize,
+        "fmaf" => 6usize,
+        "fp64" => 7usize,
+        "northern-islands" => 10usize,
+        "promote-alloca" => 11usize,
+        "r600" => 12usize,
+        "r700" => 14usize,
+        "wavefrontsize16" => 16usize,
+        "wavefrontsize32" => 17usize,
+        "wavefrontsize64" => 18usize,
+        _ => null,
+    }
+}

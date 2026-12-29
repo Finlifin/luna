@@ -1,0 +1,82 @@
+use mem.slice.Slice;
+use numeric.comparison.{Ord, Order}
+use primitives.{Type, bool, usize}
+use range.Range;
+
+pub use mem.slice.BinarySearch;
+
+-- A hit may be any equal element. A miss carries the insertion index.
+pub fn binary_search(values: Slice<T>, needle: *T) -> BinarySearch where T :- Ord {
+    values.binary_search(needle)
+}
+
+-- Compare the probed element to the target in the slice's sort order.
+pub fn binary_search_by(values: Slice<T>, lambda compare: %c fn(*T) -> Order) -> BinarySearch
+where
+    T,
+    c: Type.vars.Closure,
+    requires repeatable(compare),
+{
+    values.binary_search_by(compare)
+}
+
+-- Return the length of the true prefix. The suffix must be entirely false.
+pub fn partition_point(values: Slice<T>, lambda pred: %c fn(*T) -> bool) -> usize
+where
+    T,
+    c: Type.vars.Closure,
+    requires repeatable(pred),
+{
+    values.partition_point(pred)
+}
+
+-- On a sorted slice the matching range is [lower_bound, upper_bound).
+pub fn lower_bound(values: Slice<T>, needle: *T) -> usize where T :- Ord {
+    values.partition_point(|value: *T| T.as(Ord).lt(value, needle))
+}
+
+pub fn upper_bound(values: Slice<T>, needle: *T) -> usize where T :- Ord {
+    values.partition_point(|value: *T| not T.as(Ord).lt(needle, value))
+}
+
+pub fn equal_range(values: Slice<T>, needle: *T) -> Range<usize> where T :- Ord {
+    lower_bound(values, needle)..upper_bound(values, needle)
+}
+
+-- On [start, end), expect a false prefix followed by a true suffix.
+pub fn first_true(start: usize, end: usize, lambda pred: %c fn(usize) -> bool) -> ?usize
+where
+    c: Type.vars.Closure,
+    requires repeatable(pred),
+{
+    var lo = start;
+    var hi = end;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize;
+        if not pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < end { lo } else { null }
+}
+
+-- On [start, end), expect a true prefix followed by a false suffix.
+pub fn last_true(start: usize, end: usize, lambda pred: %c fn(usize) -> bool) -> ?usize
+where
+    c: Type.vars.Closure,
+    requires repeatable(pred),
+{
+    var lo = start;
+    var hi = end;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize;
+        if pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo > start { lo - 1 } else { null }
+}

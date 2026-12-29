@@ -783,6 +783,63 @@ pub mod fmt {
 }
 
 pub mod math {
+    pub mod algo {
+        pub use numeric.algo.discrete.{
+            binomial,
+            ceil_div,
+            extended_gcd,
+            factorial,
+            floor_div,
+            gcd,
+            ilog,
+            is_prime,
+            isqrt,
+            lcm,
+            midpoint,
+            prime_factors,
+        }
+        pub use numeric.algo.heap.{is_heap, make_heap, partial_sort, pop_heap, push_heap, sort_heap}
+        pub use numeric.algo.matching.{
+            ScratchErr,
+            edit_distance,
+            find_subsequence,
+            longest_common_subsequence,
+            longest_common_subsequence_length,
+            longest_increasing_subsequence,
+            longest_increasing_subsequence_length,
+            mismatch,
+            prefix_function,
+            z_function,
+        }
+        pub use numeric.algo.merge.{merge, set_difference, set_intersection, set_union}
+        pub use numeric.algo.numerical.{bisect, horner, kahan_sum, lerp, median, newton, quantile}
+        pub use numeric.algo.permutation.{
+            CartesianProduct,
+            Combinations,
+            cartesian_product,
+            combinations,
+            next_combination,
+            next_permutation,
+            prev_permutation,
+        }
+        pub use numeric.algo.sampling.{SampleErr, reservoir_sample, sample, shuffle}
+        pub use numeric.algo.scan.{adjacent_difference, exclusive_scan, inclusive_scan, inner_product, transform_reduce}
+        pub use numeric.algo.search.{
+            BinarySearch,
+            binary_search,
+            binary_search_by,
+            equal_range,
+            first_true,
+            last_true,
+            lower_bound,
+            partition_point,
+            upper_bound,
+        }
+        pub use numeric.algo.sequence.{argmax, argmin, is_sorted, minmax, partition, unique}
+        pub use numeric.algo.sort.{inplace_merge, nth_element, reverse, rotate, sort, sort_by, sort_unstable, stable_partition}
+        pub use numeric.algo.transform.{convolution, fft, ifft}
+    }
+
     pub mod consts {
         pub use ..math_consts.{bf16, f16, f32, f64}
     }

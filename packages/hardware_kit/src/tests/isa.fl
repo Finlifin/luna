@@ -1,0 +1,43 @@
+use model.isa.{Architecture, Isa}
+use std.prelude.*;
+
+test parse_isa_levels {
+    std.panic.assert_eq(Isa.parse("x86-64").unwrap(), Isa.x86_64);
+    std.panic.assert_eq(Isa.parse("x86-64-v2").unwrap(), Isa.x86_64_v2);
+    std.panic.assert_eq(Isa.parse("x86-64-v3").unwrap(), Isa.x86_64_v3);
+    std.panic.assert_eq(Isa.parse("x86-64-v4").unwrap(), Isa.x86_64_v4);
+    std.panic.assert_eq(Isa.parse("aarch64").unwrap(), Isa.aarch64);
+    std.panic.assert_eq(Isa.parse("aarch64+simd").unwrap(), Isa.aarch64_simd);
+    std.panic.assert(Isa.parse("x86-64-v5").is_none());
+    std.panic.assert(Isa.parse("zen4").is_none());
+    std.panic.assert(Isa.parse("native").is_none());
+}
+
+test x86_feature_boundaries {
+    std.panic.assert_eq(Isa.x86_64_v3.architecture(), Architecture.x86_64);
+    std.panic.assert(Isa.x86_64.supports(.sse2));
+    std.panic.assert(not Isa.x86_64.supports(.popcnt));
+    std.panic.assert(Isa.x86_64_v2.supports(.popcnt));
+    std.panic.assert(not Isa.x86_64_v2.supports(.avx));
+    std.panic.assert(not Isa.x86_64_v2.supports(.bmi2));
+    std.panic.assert(Isa.x86_64_v3.supports(.avx2));
+    std.panic.assert(Isa.x86_64_v3.supports(.bmi2));
+    std.panic.assert(not Isa.x86_64_v3.supports(.avx512f));
+    std.panic.assert(Isa.x86_64_v4.supports(.avx512f));
+    std.panic.assert(Isa.x86_64_v4.supports(.fma));
+    std.panic.assert(not Isa.x86_64_v3.supports(.pclmul));
+    std.panic.assert(not Isa.x86_64_v4.supports(.pclmul));
+}
+
+test arm_features_are_explicit {
+    std.panic.assert_eq(Isa.aarch64.architecture(), Architecture.aarch64);
+    std.panic.assert(Isa.aarch64.supports(.arm_base));
+    std.panic.assert(not Isa.aarch64.supports(.simd));
+    std.panic.assert(not Isa.aarch64.supports(.fp));
+    std.panic.assert(Isa.aarch64_simd.supports(.fp));
+    std.panic.assert(Isa.aarch64_simd.supports(.simd));
+    std.panic.assert(not Isa.aarch64_simd.supports(.x86_base));
+    std.panic.assert(not Isa.aarch64_simd.supports(.avx2));
+    std.panic.assert(not Isa.x86_64_v4.supports(.arm_base));
+    std.panic.assert(not Isa.x86_64_v4.supports(.simd));
+}

@@ -1,0 +1,84 @@
+use mml as ml;
+use mml.{CtInduction, CtTheory, CtV1Judgment, Formula, GlobalTask, Line, ReplayErr, replay}
+use std.panic.{assert, assert_eq}
+use std.prelude.*;
+
+comptime fn check_union(task: CtInduction, left: usize, right: usize) -> !ReplayErr CtV1Judgment {
+    var proof = task.proof();
+    let a = proof.fact(left)!;
+    let b = proof.fact(right)!;
+    let both = proof.merge(a, b)!;
+    task.require(proof.park(both)!)
+}
+
+comptime fn prove_reachability() -> !ReplayErr CtV1Judgment {
+    var t = CtTheory.new();
+    let target = t.atom(9u32);
+    let region = t.atom(8u32);
+    let x = t.open_set();
+    let body = t.either(target, t.prev(t.use_set(x)!));
+    let reaches = t.close_least(x, body)!;
+    let goal = t.implies(reaches, region);
+    let seed = t.implies(target, region);
+    let step = t.implies(t.prev(region), region);
+    let spare = t.implies(target, target);
+    let task = t.induction(goal, .premises = [step, spare, seed])!;
+    let _ = check_union(task, seed, step)!;
+    task.require(task.synthesize()!)
+}
+
+test public_induction_api {
+    let exact = comptime {
+        let deps = prove_reachability().unwrap().used_assumptions;
+        deps.len() == 2 and deps[0] == 0u32 and deps[1] == 2u32
+    }
+    assert(exact);
+}
+
+test public_global_tasks {
+    let accepted = comptime {
+        var t = CtTheory.new();
+        let a = t.atom(5u32);
+        let goal = t.implies(a, a);
+        let task = t.task(goal, .signature = [3u8]).unwrap();
+        let steps: meta.List<Line> = [Line { conclusion: a, rule: .assume }, Line { conclusion: goal, rule: .discharge(0usize) }];
+        let artifact = task.theorem(steps).unwrap();
+        task.check_import(artifact).unwrap().used_assumptions.is_empty()
+    }
+    assert(accepted);
+    let formulas = [Formula.atom(5u32), Formula.implies(0usize, 0usize)];
+    let task = GlobalTask { formulas: formulas.as_slice(), goal: 1usize }
+    let steps = [Line { conclusion: 0usize, rule: .assume }, Line { conclusion: 1usize, rule: .discharge(0usize) }];
+    let result = task.check(steps.as_slice()).unwrap();
+    assert(result.assumptions().is_empty());
+}
+
+const target = ml.atom(9u32);
+const region = ml.atom(8u32);
+const reaches = ml.mu() do |x| target.either(x.prev());
+const Reach = ml.Theorem {
+    ml.given { step: region.prev().subset(region), spare: target.subset(target), seed: target.subset(region) },
+    ml.goal(reaches.subset(region)),
+}
+
+const Guided = ml.Theorem {
+    ml.goal(reaches.subset(region)),
+    ml.given { step: region.prev().subset(region), seed: target.subset(region) },
+    ml.by(ml.fact(.seed).merge(ml.fact(.step))),
+}
+
+test public_declarative_theorem {
+    let data = Guided.task_bytes();
+    let proof = Guided.certificate();
+    let manual = ml.replay(data.as_slice(), proof.as_slice()).unwrap();
+    assert_eq(manual.assumptions().len(), 2usize);
+    assert(Reach.try_replay(.limits = ml.Limits { steps: 1usize }) matches error ml.ReplayErr.Budget);
+    let exact = comptime {
+        let names = Reach.dependencies();
+        names.len() == 2 and names[0] == .step and names[1] == .seed
+    }
+    assert(exact);
+    let checked = Reach.replay().unwrap();
+    assert_eq(checked.assumptions()[0usize].*, 0u32);
+    assert_eq(checked.assumptions()[1usize].*, 2u32);
+}

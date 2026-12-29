@@ -1,0 +1,182 @@
+{-
+    Selected estimates from LLVM 21.1.8 llvm-mca, adapted to typed Flurry
+    forms and reduced fractions. See LICENSE-LLVM and README.md.
+-}
+use model.isa.Feature;
+use providers.llvm.schedule.{Cost, Schedule, cost}
+use std.prelude.*;
+
+pub enum X86Form {
+    add_rr64,
+    add_rm64,
+    sub_rr64,
+    and_rr64,
+    xor_rr64,
+    cmp_rr64,
+    cmovne_rr64,
+    lea_sib64,
+    shl_cl64,
+    imul_rr64,
+    imul_rri32,
+    mul_r64,
+    idiv_r64,
+    div_r64,
+    mov_rm64,
+    mov_rm64_sib,
+    mov_mr64,
+    movzx_r64_m8,
+    addsd_rr,
+    mulsd_rr,
+    divsd_rr,
+    sqrtsd_rr,
+    popcnt_rr64,
+    tzcnt_rr64,
+    lzcnt_rr64,
+    pext_rrr64,
+    pdep_rrr64,
+    shlx_rrr64,
+    vaddps_yyy,
+    vmulpd_yyy,
+    vdivpd_yyy,
+    vmovdqu_ym,
+    vmovdqu_my,
+    vpshufb_yyy,
+    vpaddb_yyy,
+    vpmovmskb_ry,
+    vpcmpeqb_yyy,
+    vfmadd231ps_yyy,
+    vaddps_zzz,
+}
+
+derive Clone, Copy, Eq, Debug for X86Form;
+
+struct Row {
+    form: X86Form,
+    feature: Feature,
+    sandy_bridge: ?Cost,
+    skylake_client: ?Cost,
+    znver4: ?Cost,
+}
+
+derive Clone, Copy for Row;
+
+-- Rows contain only immutable scalar values, enums and optional value records.
+unsafe impl Sync for Row {}
+
+pure comptime fn row(form: X86Form, feature: Feature, sandy_bridge: ?Cost, skylake_client: ?Cost, znver4: ?Cost) -> Row {
+    Row { form: form, feature: feature, sandy_bridge: sandy_bridge, skylake_client: skylake_client, znver4: znver4 }
+}
+
+const COUNT: usize = meta.enum_variant_paths(X86Form).len().as(usize);
+
+pure comptime fn freeze(rows: meta.List<Row>) -> Array<Row, COUNT> {
+    if rows.len() != COUNT.as(Integer) {
+        meta.compilation.err("hardware_kit: missing or extra X86Form row");
+    }
+    for i in 0..rows.len() {
+        rows[i].feature.check_architecture(.x86_64);
+        if meta.enums.comptime_enum_variant_index<X86Form>(rows[i].form) != i {
+            meta.compilation.err("hardware_kit: duplicate or misplaced X86Form row");
+        }
+    }
+    Array<Row, COUNT>.from_comptime_list(rows)
+}
+
+-- Columns after the feature are sandy_bridge, skylake_client, znver4.
+static TABLE: Array<Row, COUNT> =
+    freeze(
+        [
+            -- addq %rax, %rcx
+            row(.add_rr64, .x86_base, cost(1, 1, 1, 3), cost(1, 1, 1, 4), cost(1, 1, 1, 4)),
+            -- addq (%rax), %rcx
+            row(.add_rm64, .x86_base, cost(6, 2, 1, 2), cost(6, 2, 1, 2), cost(5, 1, 1, 3)),
+            -- subq %rax, %rcx
+            row(.sub_rr64, .x86_base, cost(1, 1, 1, 3), cost(1, 1, 1, 4), cost(1, 1, 1, 4)),
+            -- andq %rax, %rcx
+            row(.and_rr64, .x86_base, cost(1, 1, 1, 3), cost(1, 1, 1, 4), cost(1, 1, 1, 4)),
+            -- xorq %rax, %rcx
+            row(.xor_rr64, .x86_base, cost(1, 1, 1, 3), cost(1, 1, 1, 4), cost(1, 1, 1, 4)),
+            -- cmpq %rax, %rcx
+            row(.cmp_rr64, .x86_base, cost(1, 1, 1, 3), cost(1, 1, 1, 4), cost(1, 1, 1, 4)),
+            -- cmovneq %rax, %rcx
+            row(.cmovne_rr64, .x86_base, cost(2, 2, 2, 3), cost(1, 1, 1, 2), cost(1, 1, 1, 2)),
+            -- leaq 16(%rax,%rcx,4), %rdx
+            row(.lea_sib64, .x86_base, cost(1, 1, 1, 2), cost(1, 1, 1, 2), cost(2, 2, 1, 4)),
+            -- shlq %cl, %rax
+            row(.shl_cl64, .x86_base, cost(3, 3, 3, 2), cost(3, 3, 3, 2), cost(1, 1, 1, 2)),
+            -- imulq %rax, %rcx
+            row(.imul_rr64, .x86_base, cost(3, 1, 1, 1), cost(3, 1, 1, 1), cost(3, 1, 1, 1)),
+            -- imulq $12345, %rax, %rcx
+            row(.imul_rri32, .x86_base, cost(3, 1, 1, 1), cost(3, 1, 1, 1), cost(3, 1, 1, 1)),
+            -- mulq %rcx
+            row(.mul_r64, .x86_base, cost(4, 2, 1, 1), cost(4, 2, 1, 1), cost(3, 2, 3, 1)),
+            -- idivq %rcx
+            row(.idiv_r64, .x86_base, cost(25, 1, 10, 1), cost(102, 66, 33, 2), cost(17, 2, 17, 1)),
+            -- divq %rcx
+            row(.div_r64, .x86_base, cost(25, 1, 10, 1), cost(76, 32, 8, 1), cost(17, 2, 17, 1)),
+            -- movq (%rax), %rcx
+            row(.mov_rm64, .x86_base, cost(5, 1, 1, 2), cost(5, 1, 1, 2), cost(5, 1, 1, 3)),
+            -- movq 16(%rax,%rcx,4), %rdx
+            row(.mov_rm64_sib, .x86_base, cost(5, 1, 1, 2), cost(5, 1, 1, 2), cost(5, 1, 1, 3)),
+            -- movq %rcx, (%rax)
+            row(.mov_mr64, .x86_base, cost(1, 1, 1, 1), cost(1, 1, 1, 1), cost(1, 1, 1, 1)),
+            -- movzbq (%rax), %rcx
+            row(.movzx_r64_m8, .x86_base, cost(5, 1, 1, 2), cost(5, 1, 1, 2), cost(5, 1, 1, 3)),
+            -- addsd %xmm1, %xmm0
+            row(.addsd_rr, .sse2, cost(3, 1, 1, 1), cost(4, 1, 1, 2), cost(3, 1, 1, 2)),
+            -- mulsd %xmm1, %xmm0
+            row(.mulsd_rr, .sse2, cost(5, 1, 1, 1), cost(4, 1, 1, 2), cost(3, 1, 1, 2)),
+            -- divsd %xmm1, %xmm0
+            row(.divsd_rr, .sse2, cost(22, 1, 22, 1), cost(14, 1, 4, 1), cost(13, 1, 5, 1)),
+            -- sqrtsd %xmm1, %xmm0
+            row(.sqrtsd_rr, .sse2, cost(21, 1, 21, 1), cost(18, 1, 6, 1), cost(21, 1, 9, 1)),
+            -- popcntq %rax, %rcx
+            row(.popcnt_rr64, .popcnt, cost(3, 1, 1, 1), cost(3, 1, 1, 1), cost(1, 1, 1, 4)),
+            -- tzcntq %rax, %rcx
+            row(.tzcnt_rr64, .bmi, cost(3, 1, 1, 1), cost(3, 1, 1, 1), cost(2, 2, 1, 2)),
+            -- lzcntq %rax, %rcx
+            row(.lzcnt_rr64, .lzcnt, cost(3, 1, 1, 1), cost(3, 1, 1, 1), cost(1, 1, 1, 4)),
+            -- pextq %rax, %rcx, %rdx
+            row(.pext_rrr64, .bmi2, cost(1, 1, 1, 3), cost(3, 1, 1, 1), cost(3, 1, 1, 1)),
+            -- pdepq %rax, %rcx, %rdx
+            row(.pdep_rrr64, .bmi2, cost(1, 1, 1, 3), cost(3, 1, 1, 1), cost(3, 1, 1, 1)),
+            -- shlxq %rax, %rcx, %rdx
+            row(.shlx_rrr64, .bmi2, cost(1, 1, 1, 2), cost(1, 1, 1, 2), cost(1, 1, 1, 2)),
+            -- vaddps %ymm0, %ymm1, %ymm2
+            row(.vaddps_yyy, .avx, cost(3, 1, 1, 1), cost(4, 1, 1, 2), cost(3, 1, 1, 2)),
+            -- vmulpd %ymm0, %ymm1, %ymm2
+            row(.vmulpd_yyy, .avx, cost(5, 1, 1, 1), cost(4, 1, 1, 2), cost(3, 1, 1, 2)),
+            -- vdivpd %ymm0, %ymm1, %ymm2
+            row(.vdivpd_yyy, .avx, cost(45, 3, 44, 1), cost(14, 1, 8, 1), cost(13, 1, 5, 1)),
+            -- vmovdqu (%rax), %ymm0
+            row(.vmovdqu_ym, .avx, cost(7, 1, 1, 2), cost(7, 1, 1, 2), cost(8, 1, 1, 2)),
+            -- vmovdqu %ymm0, (%rax)
+            row(.vmovdqu_my, .avx, cost(1, 1, 1, 1), cost(1, 2, 1, 1), cost(1, 1, 1, 1)),
+            -- vpshufb %ymm0, %ymm1, %ymm2
+            row(.vpshufb_yyy, .avx2, cost(1, 1, 1, 2), cost(1, 1, 1, 1), cost(2, 1, 1, 1)),
+            -- vpaddb %ymm0, %ymm1, %ymm2
+            row(.vpaddb_yyy, .avx2, cost(1, 1, 1, 2), cost(1, 1, 1, 3), cost(1, 1, 1, 4)),
+            -- vpmovmskb %ymm1, %eax
+            row(.vpmovmskb_ry, .avx2, cost(2, 1, 1, 1), cost(2, 1, 1, 1), cost(1, 1, 1, 1)),
+            -- vpcmpeqb %ymm0, %ymm1, %ymm2
+            row(.vpcmpeqb_yyy, .avx2, cost(1, 1, 1, 2), cost(1, 1, 1, 2), cost(1, 1, 1, 4)),
+            -- vfmadd231ps %ymm0, %ymm1, %ymm2
+            row(.vfmadd231ps_yyy, .fma, cost(5, 1, 1, 2), cost(4, 1, 1, 2), cost(4, 1, 1, 2)),
+            -- vaddps %zmm0, %zmm1, %zmm2
+            row(.vaddps_zzz, .avx512f, null, null, cost(3, 1, 1, 1)),
+        ],
+    );
+
+impl X86Form {
+    pub fn feature(self) -> Feature = TABLE[meta.enums.enum_variant_index(self.ref)].feature.*;
+
+    fn estimate(self, schedule: Schedule) -> ?Cost {
+        let data = TABLE[meta.enums.enum_variant_index(self.ref)].*;
+        schedule match {
+            .sandy_bridge => data.sandy_bridge,
+            .skylake_client => data.skylake_client,
+            .znver4 => data.znver4,
+            _ => null,
+        }
+    }
+}

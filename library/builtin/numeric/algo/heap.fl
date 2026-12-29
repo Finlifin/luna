@@ -1,0 +1,122 @@
+use mem.slice.Slice;
+use numeric.comparison.Ord;
+use primitives.{bool, usize, void}
+
+impl Slice<T> where T :- Ord {
+    fn sift_down(*self, start: usize, end: usize)
+    where
+        outcomes modify(self) and kill(self.*) and io_effect(),
+    {
+        var root = start;
+
+        -- Only internal nodes have children. This also bounds the product.
+        while root < end / 2usize {
+            var child = root * 2 + 1;
+            if child + 1 < end and T.as(Ord).lt(self[child], self[child + 1]) {
+                child = child + 1;
+            }
+            break while not T.as(Ord).lt(self[root], self[child]);
+            self.swap(root, child).unwrap();
+            root = child;
+        }
+    }
+
+    fn heapify_prefix(*self, count: usize)
+    where
+        outcomes modify(self) and kill(self.*) and io_effect(),
+    {
+        var i = count / 2usize;
+        while i > 0 {
+            i = i - 1;
+            self.sift_down(i, count);
+        }
+    }
+
+    fn drain_heap(*self, count: usize)
+    where
+        outcomes modify(self) and kill(self.*) and io_effect(),
+    {
+        var end = count;
+        while end > 1 {
+            end = end - 1;
+            self.swap(0, end).unwrap();
+            self.sift_down(0, end);
+        }
+    }
+}
+
+pub fn is_heap(values: Slice<T>) -> bool where T :- Ord {
+    for i in 1usize..values.len() {
+        return false while T.as(Ord).lt(values[(i - 1) / 2usize], values[i]);
+    }
+    true
+}
+
+pub fn make_heap(values: Slice<T>)
+where
+    T :- Ord,
+    outcomes modify(values) and kill(values) and io_effect(),
+{
+    let work = values.ref;
+    work.heapify_prefix(work.len());
+}
+
+pub fn push_heap(values: Slice<T>)
+where
+    T :- Ord,
+    outcomes modify(values) and kill(values) and io_effect(),
+{
+    let work = values.ref;
+    if work.len() > 1 {
+        var child = work.len() - 1;
+        while child > 0 {
+            let parent = (child - 1) / 2usize;
+            break while not T.as(Ord).lt(work[parent], work[child]);
+            work.swap(parent, child).unwrap();
+            child = parent;
+        }
+    }
+}
+
+pub fn pop_heap(values: Slice<T>)
+where
+    T :- Ord,
+    outcomes modify(values) and kill(values) and io_effect(),
+{
+    let work = values.ref;
+    if work.len() > 1 {
+        let end = work.len() - 1;
+        work.swap(0, end).unwrap();
+        work.sift_down(0, end);
+    }
+}
+
+pub fn sort_heap(values: Slice<T>)
+where
+    T :- Ord,
+    outcomes modify(values) and kill(values) and io_effect(),
+{
+    let work = values.ref;
+    work.drain_heap(work.len());
+}
+
+-- Keep the smallest count elements in a bounded max heap.
+pub fn partial_sort(values: Slice<T>, count: usize) -> ?void
+where
+    T :- Ord,
+    outcomes modify(values) and kill(values) and io_effect(),
+{
+    return null while count > values.len();
+    let work = values.ref;
+    if count > 0 {
+        work.heapify_prefix(count);
+        for i in count..work.len() {
+            if T.as(Ord).lt(work[i], work[0]) {
+                work.swap(0, i).unwrap();
+                work.sift_down(0, count);
+            }
+        }
+        work.drain_heap(count);
+    }
+    ()
+}

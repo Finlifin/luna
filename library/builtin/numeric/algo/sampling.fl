@@ -1,0 +1,70 @@
+use mem.slice.Slice;
+use primitives.{Type, usize, void}
+
+pub enum SampleErr {
+    InvalidCount,
+    InvalidDraw,
+    CountOverflow,
+}
+
+-- Partial Fisher-Yates. A draw must be uniform on [0, bound).
+pub fn sample(values: Slice<T>, count: usize, lambda draw: %c fn(usize) -> usize) -> !SampleErr void
+where
+    T,
+    c: Type.vars.Closure,
+    requires repeatable(draw),
+    outcomes modify(values, draw'reach) and kill(values) and io_effect(),
+{
+    return error SampleErr.InvalidCount while count > values.len();
+    for i in 0usize..count {
+        let bound = values.len() - i;
+        break while bound == 1;
+        let offset = draw(bound);
+        return error SampleErr.InvalidDraw while offset >= bound;
+        values.swap(i, i + offset).unwrap();
+    }
+}
+
+pub fn shuffle(values: Slice<T>, lambda draw: %c fn(usize) -> usize) -> !SampleErr void
+where
+    T,
+    c: Type.vars.Closure,
+    requires repeatable(draw),
+    outcomes modify(values, draw'reach) and kill(values) and io_effect(),
+{
+    sample(values, values.len(), draw)
+}
+
+-- Consume an unknown-length source in one pass. A zero-sized reservoir
+-- does not poll the producer or the random source.
+pub fn reservoir_sample(output: *Slice<T>, next: %d fn() -> ?T, lambda draw: %c fn(usize) -> usize) -> !SampleErr usize
+where
+    T,
+    d: Type.vars.Closure,
+    c: Type.vars.Closure,
+    requires repeatable(next),
+    requires repeatable(draw),
+    outcomes modify(output, next'reach, draw'reach) and kill(output.*) and connect(next'reach, output.*) and io_effect(),
+{
+    let count = output.len();
+    return 0usize while count == 0;
+    var seen: usize = 0;
+    while true {
+        let item = next() match {
+            value? => value,
+            null => break,
+        }
+        return error SampleErr.CountOverflow while seen == usize.MAX;
+        if seen < count {
+            output[seen].* = item;
+        } else {
+            let slot = draw(seen + 1);
+            return error SampleErr.InvalidDraw while slot > seen;
+            if slot < count {
+                output[slot].* = item;
+            }
+        }
+        seen = seen + 1;
+    }
+    seen.min(count)
+}

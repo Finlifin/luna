@@ -1,0 +1,32 @@
+use List;
+use builtin.{Integer, Order, Tuple, Type, bool}
+use numeric.algo.heap.partial_sort;
+use numeric.algo.sequence.partition;
+use numeric.ordering.ComptimeOrd;
+
+pub comptime fn sort(values: List<T>) -> List<T> where T :- ComptimeOrd {
+    values.sorted()
+}
+
+pub comptime fn sort_by(values: List<T>, lambda cmp: %c comptime fn(T, T) -> Order) -> List<T> where T, c: Type.vars.Closure {
+    values.sorted_by(|a, b| cmp(a, b) matches .less)
+}
+
+pub comptime fn nth_element(values: List<T>, index: Integer) -> ?T where T :- ComptimeOrd {
+    return null while index < 0 or index >= values.len();
+    let selected = partial_sort(values, index + 1).unwrap();
+    selected[index]
+}
+
+pub comptime fn reverse(values: List<T>) -> List<T> where T {
+    values.reversed()
+}
+
+pub comptime fn rotate(values: List<T>, mid: Integer) -> ?List<T> where T {
+    return null while mid < 0 or mid > values.len();
+    values.sliced(mid, values.len()).unwrap().concat(values.sliced(0, mid).unwrap())
+}
+
+pub comptime fn stable_partition(values: List<T>, lambda pred: %c comptime fn(T) -> bool) -> Tuple<List<T>, Integer> where T, c: Type.vars.Closure {
+    partition(values, pred)
+}

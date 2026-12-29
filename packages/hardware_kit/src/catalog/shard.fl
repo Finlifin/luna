@@ -1,0 +1,10 @@
+use std.prelude.*;
+
+pub struct Shard {
+    pub target: str,
+    pub records: usize,
+    pub bytes: usize,
+    pub sha256: str,
+}
+
+derive Clone, Copy for Shard;

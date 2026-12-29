@@ -42,7 +42,7 @@ pub trait SoaRecord {
     -- Store and recover dependencies carried by its fields explicitly.
     fn soa_scatter_row(base: ?*u8, cap: usize, index: usize, value: Self)
     where
-        outcomes modify(base'reach) and connect(value'reach, base'reach) and system();
+        outcomes modify(base'reach, value'cell) and connect(value'reach, base'reach) and system();
     fn soa_gather_row(base: ?*u8, cap: usize, index: usize) -> &base'reach Self
     where
         outcomes read(base'reach) and system();
@@ -146,7 +146,7 @@ where
     ^attrs.compilation.inline_always
     fn soa_scatter_row(base: ?*u8, cap: usize, index: usize, value: Self)
     where
-        outcomes modify(base'reach) and connect(value'reach, base'reach) and system(),
+        outcomes modify(base'reach, value'cell) and connect(value'reach, base'reach) and system(),
     {
         var wrapped = MaybeUninit<Self>.new(value);
 
@@ -162,12 +162,12 @@ where
                 let fp = meta.structs.field_ptr(src_ptr, sym);
 
                 -- This field moves exactly once into its new column.
-                let value = unsafe { builtin.mem.read(fp) }
+                let field_val = unsafe { builtin.mem.read(fp) }
                 if Type.size_of(F) == 0usize {
-                    col_write_aligned<F>(raw_base, 0usize, index, value);
+                    col_write_aligned<F>(raw_base, 0usize, index, field_val);
                 } else {
                     let aligned = align_up_validated(off, Type.align_of(F));
-                    col_write_aligned<F>(raw_base, aligned, index, value);
+                    col_write_aligned<F>(raw_base, aligned, index, field_val);
                     off = aligned + cap * builtin.mem.stride_of(F);
                 }
             }

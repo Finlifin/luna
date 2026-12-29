@@ -553,7 +553,7 @@ where
         let span = next.wrapping_sub(cur_off);
         let src = p.padding_add(cur_off);
         let dst = base.padding_add(out_len);
-        if span <= 16usize and e.byte_diff(src) >= 16usize {
+        if span <= 16usize {
             std.simd.u8x16.load_unaligned_addr(src.addr()).store_unaligned_addr(dst.addr());
         } else {
             simd.bytes.copy_bytes_short_64(dst.addr(), src.addr(), span);
@@ -577,7 +577,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    var cap = if first_clean < 64 { 160usize } else { first_clean.wrapping_add(96) }
+    var cap = if first_clean < 64 { 256usize } else { first_clean.wrapping_add(192usize) }
     var buf = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(cap) match {
         v! => v,
         error _ => {
@@ -606,12 +606,13 @@ where
             }
         }
 
-        while unsafe { e.byte_diff(p) } >= 64 {
+        while unsafe { e.byte_diff(p) } >= 80 {
             if out_len.wrapping_add(80) > cap {
                 unsafe {
                     buf.set_len(out_len);
                 }
-                buf.try_reserve(128) match {
+                let grow = if cap > 256usize { cap } else { 256usize }
+                buf.try_reserve(grow) match {
                     _! => {},
                     error _ => {
                         inline if Id<alloc> == Id<DefaultAllocator.default> {

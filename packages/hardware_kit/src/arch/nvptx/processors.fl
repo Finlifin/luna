@@ -1,0 +1,149 @@
+-- LLVM 21.1.8 processor data. See LICENSE-LLVM and tools/processors.py.
+use model.processor.{LlvmProcessor, defaults}
+use std.prelude.*;
+
+pub fn lookup(name: str) -> ?LlvmProcessor {
+    name match {
+        "sm_100" =>
+            defaults("NVPTX", "sm_100", "NoSchedModel", [2251799947902976u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_100a" =>
+            defaults("NVPTX", "sm_100a", "NoSchedModel", [4503599761588224u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_100f" =>
+            defaults("NVPTX", "sm_100f", "NoSchedModel", [9007199791611904u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_101" =>
+            defaults("NVPTX", "sm_101", "NoSchedModel", [18014398643699712u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_101a" =>
+            defaults("NVPTX", "sm_101a", "NoSchedModel", [36028797153181696u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_101f" =>
+            defaults("NVPTX", "sm_101f", "NoSchedModel", [72057594574798848u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_103" =>
+            defaults("NVPTX", "sm_103", "NoSchedModel", [144115188612726784u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_103a" =>
+            defaults("NVPTX", "sm_103a", "NoSchedModel", [288230376688582656u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_103f" =>
+            defaults("NVPTX", "sm_103f", "NoSchedModel", [576460752840294400u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_120" =>
+            defaults("NVPTX", "sm_120", "NoSchedModel", [1152921504875282432u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_120a" =>
+            defaults(
+                "NVPTX",
+                "sm_120a",
+                "NoSchedModel",
+                [2305843009482129408u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "sm_120f" =>
+            defaults(
+                "NVPTX",
+                "sm_120f",
+                "NoSchedModel",
+                [4611686018964258816u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            ),
+        "sm_121" =>
+            defaults("NVPTX", "sm_121", "NoSchedModel", [9223372037391646720u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_121a" => defaults("NVPTX", "sm_121a", "NoSchedModel", [536870912u64, 1u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_121f" => defaults("NVPTX", "sm_121f", "NoSchedModel", [536870912u64, 2u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_20" => defaults("NVPTX", "sm_20", "NoSchedModel", [1073741825u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_21" => defaults("NVPTX", "sm_21", "NoSchedModel", [2147483649u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_30" => defaults("NVPTX", "sm_30", "NoSchedModel", [4294967296u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_32" => defaults("NVPTX", "sm_32", "NoSchedModel", [8589934594u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_35" => defaults("NVPTX", "sm_35", "NoSchedModel", [17179869185u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_37" => defaults("NVPTX", "sm_37", "NoSchedModel", [34359738372u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_50" => defaults("NVPTX", "sm_50", "NoSchedModel", [68719476738u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_52" => defaults("NVPTX", "sm_52", "NoSchedModel", [137438953476u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_53" => defaults("NVPTX", "sm_53", "NoSchedModel", [274877906952u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_60" => defaults("NVPTX", "sm_60", "NoSchedModel", [549755813920u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_61" => defaults("NVPTX", "sm_61", "NoSchedModel", [1099511627808u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_62" => defaults("NVPTX", "sm_62", "NoSchedModel", [2199023255584u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_70" => defaults("NVPTX", "sm_70", "NoSchedModel", [4398046511168u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_72" => defaults("NVPTX", "sm_72", "NoSchedModel", [8796093022336u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_75" =>
+            defaults("NVPTX", "sm_75", "NoSchedModel", [17592186044928u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_80" =>
+            defaults("NVPTX", "sm_80", "NoSchedModel", [35184372092928u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_86" =>
+            defaults("NVPTX", "sm_86", "NoSchedModel", [70368744185856u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_87" =>
+            defaults("NVPTX", "sm_87", "NoSchedModel", [140737488420864u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_89" =>
+            defaults("NVPTX", "sm_89", "NoSchedModel", [281474977759232u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_90" =>
+            defaults("NVPTX", "sm_90", "NoSchedModel", [562949954469888u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        "sm_90a" =>
+            defaults("NVPTX", "sm_90a", "NoSchedModel", [1125899908939776u64, 0u64, 0u64, 0u64, 0u64, 0u64], [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]),
+        _ => null,
+    }
+}
+
+pub fn flag(name: str) -> ?usize {
+    name match {
+        "ptx32" => 0usize,
+        "ptx40" => 1usize,
+        "ptx41" => 2usize,
+        "ptx42" => 3usize,
+        "ptx43" => 4usize,
+        "ptx50" => 5usize,
+        "ptx60" => 6usize,
+        "ptx61" => 7usize,
+        "ptx62" => 8usize,
+        "ptx63" => 9usize,
+        "ptx64" => 10usize,
+        "ptx65" => 11usize,
+        "ptx70" => 12usize,
+        "ptx71" => 13usize,
+        "ptx72" => 14usize,
+        "ptx73" => 15usize,
+        "ptx74" => 16usize,
+        "ptx75" => 17usize,
+        "ptx76" => 18usize,
+        "ptx77" => 19usize,
+        "ptx78" => 20usize,
+        "ptx80" => 21usize,
+        "ptx81" => 22usize,
+        "ptx82" => 23usize,
+        "ptx83" => 24usize,
+        "ptx84" => 25usize,
+        "ptx85" => 26usize,
+        "ptx86" => 27usize,
+        "ptx87" => 28usize,
+        "ptx88" => 29usize,
+        "sm_100" => 51usize,
+        "sm_100a" => 52usize,
+        "sm_100f" => 53usize,
+        "sm_101" => 54usize,
+        "sm_101a" => 55usize,
+        "sm_101f" => 56usize,
+        "sm_103" => 57usize,
+        "sm_103a" => 58usize,
+        "sm_103f" => 59usize,
+        "sm_120" => 60usize,
+        "sm_120a" => 61usize,
+        "sm_120f" => 62usize,
+        "sm_121" => 63usize,
+        "sm_121a" => 64usize,
+        "sm_121f" => 65usize,
+        "sm_20" => 30usize,
+        "sm_21" => 31usize,
+        "sm_30" => 32usize,
+        "sm_32" => 33usize,
+        "sm_35" => 34usize,
+        "sm_37" => 35usize,
+        "sm_50" => 36usize,
+        "sm_52" => 37usize,
+        "sm_53" => 38usize,
+        "sm_60" => 39usize,
+        "sm_61" => 40usize,
+        "sm_62" => 41usize,
+        "sm_70" => 42usize,
+        "sm_72" => 43usize,
+        "sm_75" => 44usize,
+        "sm_80" => 45usize,
+        "sm_86" => 46usize,
+        "sm_87" => 47usize,
+        "sm_89" => 48usize,
+        "sm_90" => 49usize,
+        "sm_90a" => 50usize,
+        _ => null,
+    }
+}

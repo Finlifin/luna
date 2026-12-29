@@ -1,0 +1,119 @@
+use List;
+use builtin.{Integer, Tuple, Type, bool}
+use iterator.ComptimeIterator;
+use numeric.ordering.ComptimeOrd;
+
+-- Find the rightmost pivot and its nearest successor before reversing the suffix.
+comptime fn advance(values: List<T>, descending: bool) -> ?List<T> where T :- ComptimeOrd {
+    var work = values;
+    let n = work.len();
+    return null while n < 2;
+    var pivot = n - 2;
+    while true {
+        let rises = if descending { work[pivot + 1].as(ComptimeOrd).lt(work[pivot]) } else { work[pivot].as(ComptimeOrd).lt(work[pivot + 1]) }
+        break while rises;
+        return null while pivot == 0;
+        pivot = pivot - 1;
+    }
+    var j = n - 1;
+    while true {
+        let succeeds = if descending { work[j].as(ComptimeOrd).lt(work[pivot]) } else { work[pivot].as(ComptimeOrd).lt(work[j]) }
+        break while succeeds;
+        j = j - 1;
+    }
+    let prev = work.set(pivot, work[j]).unwrap();
+    work.set(j, prev).unwrap();
+    var lo = pivot + 1;
+    var hi = n - 1;
+    while lo < hi {
+        let prev = work.set(lo, work[hi]).unwrap();
+        work.set(hi, prev).unwrap();
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+    work
+}
+
+pub comptime fn next_permutation(values: List<T>) -> ?List<T> where T :- ComptimeOrd {
+    advance(values, false)
+}
+
+pub comptime fn prev_permutation(values: List<T>) -> ?List<T> where T :- ComptimeOrd {
+    advance(values, true)
+}
+
+-- Validate the complete index tuple before modifying any entry.
+pub comptime fn next_combination(values: List<Integer>, n: Integer) -> ?List<Integer> {
+    let k = values.len();
+    return null while k > n;
+    for i in 0..k {
+        let v = values[i];
+        return null while v < 0 or v >= n or (i > 0 and values[i - 1] >= v);
+    }
+    var pos = k;
+    while pos > 0 {
+        pos = pos - 1;
+        let current = values[pos];
+        if current < n - k + pos {
+            var work = values;
+            for i in pos..k {
+                let next = current + 1 + (i - pos);
+                work.set(i, next).unwrap();
+            }
+            return work;
+        }
+    }
+    null
+}
+
+pub struct Combinations {
+    n: Integer,
+    pending: ?List<Integer>,
+}
+
+pub comptime fn combinations(n: Integer, k: Integer) -> Combinations {
+    if k < 0 or k > n {
+        return Combinations { n: n, pending: null }
+    }
+    var first: List<Integer> = [];
+    for i in 0..k {
+        first.push(i);
+    }
+    Combinations { n: n, pending: first }
+}
+
+comptime impl ComptimeIterator for Combinations {
+    assoc Item: Type = List<Integer>;
+
+    comptime fn next(self) -> ?List<Integer> {
+        let current = self.pending?;
+        self.pending = next_combination(current, self.n);
+        current
+    }
+}
+
+pub struct CartesianProduct where T, U {
+    left: List<T>,
+    right: List<U>,
+    i: Integer,
+    j: Integer,
+}
+
+pub comptime fn cartesian_product(left: List<T>, right: List<U>) -> CartesianProduct<T, U> where T, U {
+    CartesianProduct<T, U> { left: left, right: right, i: 0, j: 0 }
+}
+
+comptime impl ComptimeIterator for CartesianProduct<T, U> where T, U {
+    assoc Item: Type = Tuple<T, U>;
+
+    comptime fn next(self) -> ?Tuple<T, U> {
+        return null while self.i >= self.left.len() or self.right.is_empty();
+        let item = (self.left[self.i], self.right[self.j]);
+        self.j = self.j + 1;
+        if self.j == self.right.len() {
+            self.j = 0;
+            self.i = self.i + 1;
+        }
+        item
+    }
+}

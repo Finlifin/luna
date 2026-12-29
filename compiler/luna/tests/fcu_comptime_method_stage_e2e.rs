@@ -301,3 +301,67 @@ pub fn main() -> i32 { 0i32 }
     let errors = report.diagnostics.join("\n");
     assert!(errors.contains("E2202"), "{errors}");
 }
+
+const FORWARD_PREDICATE: &str = r#"
+comptime fn forward(value: T, lambda pred: %c comptime fn(T) -> bool) -> bool
+where T, c: Type.vars.Closure
+{
+    evaluate(value, pred)
+}
+"#;
+
+#[test]
+fn forward_comptime_predicates_with_empty_and_captured_contexts() {
+    let program = Program::new(&format!(
+        r#"
+{FORWARD_PREDICATE}
+comptime fn evaluate(value: T, lambda pred: %c comptime fn(T) -> bool) -> bool
+where T, c: Type.vars.Closure
+{{
+    pred(value)
+}}
+
+comptime fn check() -> bool {{
+    let limit: Integer = 5;
+    forward(3, |v| v < 4) and not forward(6, |v| v < limit)
+}}
+
+pub fn main() -> i32 {{
+    const ok = check();
+    if ok {{ 0i32 }} else {{ 1i32 }}
+}}
+"#
+    ));
+    program.run();
+}
+
+#[test]
+fn empty_comptime_context_cannot_supply_a_required_capture() {
+    let program = Program::new(&format!(
+        r#"
+{FORWARD_PREDICATE}
+comptime fn evaluate(value: T, lambda pred: %{{limit: Integer}} comptime fn(T) -> bool) -> bool
+where T
+{{
+    pred(value)
+}}
+
+pub fn main() -> i32 {{
+    const ok = forward(3, |v| v < 4);
+    if ok {{ 0i32 }} else {{ 1i32 }}
+}}
+"#
+    ));
+    let report = check_path_fcu(
+        &program.0.join("main.fl"),
+        &sysroot(),
+        &program.0.join("cache"),
+        2,
+    )
+    .unwrap();
+    let errors = report.diagnostics.join("\n");
+    assert!(
+        errors.contains("E2202") && errors.contains("pred"),
+        "{errors}"
+    );
+}

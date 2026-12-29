@@ -1,0 +1,118 @@
+use builtin.math.algo as rt;
+use meta.math.algo as ct;
+use std.prelude.*;
+
+test rounded_integers {
+    std.panic.assert(rt.midpoint(i32.MIN, i32.MAX) == 0i32);
+    std.panic.assert(rt.midpoint(usize.MAX, usize.MAX) == usize.MAX);
+    std.panic.assert(rt.ceil_div(-7i32, 3i32).unwrap() == -2i32 and rt.floor_div(-7i32, 3i32).unwrap() == -3i32);
+    std.panic.assert(rt.ceil_div(7i32, -3i32).unwrap() == -2i32 and rt.floor_div(7i32, -3i32).unwrap() == -3i32);
+    std.panic.assert(rt.ceil_div(i32.MIN, -1i32) matches null);
+    std.panic.assert(rt.floor_div(9u8, 0u8) matches null);
+    std.panic.assert(rt.isqrt(99u32).unwrap() == 9u32);
+    std.panic.assert(rt.isqrt(-1i32) matches null);
+    std.panic.assert(rt.ilog(81u64, 3u64).unwrap() == 4u32);
+    std.panic.assert(rt.ilog(1u8, 1u8) matches null);
+}
+
+test exact_counts {
+    std.panic.assert(rt.gcd(0u64, 0u64) == 0u64 and rt.gcd(84u32, 30u32) == 6u32);
+    std.panic.assert(rt.lcm(12usize, 15usize).unwrap() == 60usize);
+    std.panic.assert(rt.lcm(250u8, 3u8) matches null);
+    std.panic.assert(rt.factorial(0usize).unwrap() == 1usize);
+    std.panic.assert(rt.factorial(6u8) matches null);
+    std.panic.assert(rt.binomial(10u8, 5u8).unwrap() == 252u8);
+    std.panic.assert(rt.binomial(11u8, 5u8) matches null);
+    std.panic.assert(rt.binomial(5u32, 9u32).unwrap() == 0u32);
+}
+
+comptime fn exact_integers() -> bool {
+    ct.gcd(-84, 30) == 6
+        and ct.lcm(12, -15) == 60
+        and ct.midpoint(-3, 2) == 0
+        and ct.ceil_div(-7, 3).unwrap() == -2
+        and ct.floor_div(7, -3).unwrap() == -3
+        and (ct.floor_div(0, 0) matches null)
+        and ct.isqrt(10000000000000000000000000000000000000000).unwrap() == 100000000000000000000
+        and (ct.isqrt(-1) matches null)
+        and ct.ilog(80, 3).unwrap() == 3
+        and (ct.ilog(5, 1) matches null)
+        and ct.factorial(20).unwrap() == 2432902008176640000
+        and (ct.factorial(-1) matches null)
+        and ct.binomial(100, 50).unwrap() == 100891344545564193334812497256
+        and ct.binomial(0, 0).unwrap() == 1
+}
+
+test unbounded_integer_algorithms {
+    const ok = exact_integers();
+    std.panic.assert(ok);
+}
+
+comptime fn integer_relations() -> bool {
+    let (g, x, y) = ct.extended_gcd(-21, 15);
+    g == 3 and -21 * x + 15 * y == g and ct.is_prime(97) and not ct.is_prime(121)
+}
+
+test integer_relations_and_primes {
+    const ok = integer_relations();
+    std.panic.assert(ok);
+    let (g, x, y) = rt.extended_gcd(-21i64, 15i64);
+    std.panic.assert(g == 3i128 and -21i128 * x + 15i128 * y == g);
+    std.panic.assert(rt.is_prime(2usize) and rt.is_prime(97usize) and not rt.is_prime(1usize) and not rt.is_prime(121usize));
+}
+
+comptime fn small_factors() -> bool {
+    (ct.prime_factors(-2) matches null)
+        and (ct.prime_factors(0) matches null)
+        and ct.prime_factors(1).unwrap().is_empty()
+        and ct.prime_factors(49).unwrap() == [7, 7]
+        and ct.prime_factors(60).unwrap() == [2, 2, 3, 5]
+        and ct.prime_factors(13).unwrap() == [13]
+}
+
+test factor_multiplicities {
+    const ok = small_factors();
+    std.panic.assert(ok);
+    var trace = 0usize;
+    let sink = trace.ref;
+    std
+        .panic
+        .assert(
+            rt
+                .prime_factors(
+                    0usize,
+                    |d| {
+                        sink.* = d;
+                    },
+                )
+                matches null,
+        );
+    rt
+        .prime_factors(
+            1usize,
+            |d| {
+                sink.* = d;
+            },
+        )
+        .unwrap();
+    std.panic.assert(trace == 0usize);
+    rt
+        .prime_factors(
+            60usize,
+            |d| {
+                sink.* = sink.* * 10usize + d;
+            },
+        )
+        .unwrap();
+    std.panic.assert(trace == 2235usize);
+    trace = 0usize;
+    rt
+        .prime_factors(
+            49usize,
+            |d| {
+                sink.* = sink.* * 10usize + d;
+            },
+        )
+        .unwrap();
+    std.panic.assert(trace == 77usize);
+}

@@ -215,7 +215,7 @@ where
 
     pub fn push_raw(*self, value: T) -> !AllocErr void
     where
-        outcomes realloc_effect(self, self.buffer(), alloc) and connect(value'reach, self.buffer()),
+        outcomes realloc_effect(self, self.buffer(), alloc) and modify(value'cell) and connect(value'reach, self.buffer()),
     {
         let len = self.raw_len.*;
         if T.soa_is_all_zst() {
@@ -229,14 +229,14 @@ where
 
     pub fn try_push(*self, value: T) -> !AllocErr void
     where
-        outcomes realloc_effect(self, self.buffer(), alloc) and connect(value'reach, self.buffer()),
+        outcomes realloc_effect(self, self.buffer(), alloc) and modify(value'cell) and connect(value'reach, self.buffer()),
     {
         self.push_raw(value)
     }
 
     pub fn push(*self, value: T) -> !DecideAllocErr(alloc) void
     where
-        outcomes realloc_effect(self, self.buffer(), alloc) and connect(value'reach, self.buffer()),
+        outcomes realloc_effect(self, self.buffer(), alloc) and modify(value'cell) and connect(value'reach, self.buffer()),
     {
         deliver_alloc<alloc>(self.push_raw(value))
     }
@@ -251,7 +251,7 @@ where
 
     pub fn set(*self, index: usize, value: T) -> bool
     where
-        outcomes modify(self, self.buffer()) and connect(value'reach, self.buffer())
+        outcomes modify(self, self.buffer(), value'cell) and connect(value'reach, self.buffer())
             and heap_effect(),
     {
         if index >= self.raw_len.* {
