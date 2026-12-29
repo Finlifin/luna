@@ -368,46 +368,107 @@ where
     return while src == dst;
     if src.as_recipe() is id? do {
         let recipe? = remat_recipe(func, id) else { return error X86CodegenErr.InvalidMachOperand; }
-        let reg? = dst.as_reg() else { return error X86CodegenErr.InvalidMachOperand; }
+        let dst_reg_opt = dst.as_reg();
+        let dst_slot_opt = dst.as_stack_slot();
+        return error X86CodegenErr.InvalidMachOperand while dst_reg_opt.is_none()
+            and dst_slot_opt.is_none();
         recipe match {
             .imm32(value) => {
                 return error X86CodegenErr.InvalidMachOperand while reg_class != .gpr64;
-                let gpr? = preg_to_gpr(reg) else { return error X86CodegenErr.InvalidMachOperand; }
-                code.try_mov_ri32(gpr, value)!;
+                if dst_reg_opt is reg? do {
+                    let gpr? = preg_to_gpr(reg) else { return error X86CodegenErr.InvalidMachOperand; }
+                    code.try_mov_ri32(gpr, value)!;
+                } else if dst_slot_opt is si? do {
+                    let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*)!;
+                    code.try_mov_ri32(Gpr64.r11, value)!;
+                    code.try_mov_mr64(addr, Gpr64.r11)!;
+                }
             },
             .imm64(value) => {
                 return error X86CodegenErr.InvalidMachOperand while reg_class != .gpr64;
-                let gpr? = preg_to_gpr(reg) else { return error X86CodegenErr.InvalidMachOperand; }
-                code.try_mov_ri64(gpr, value)!;
+                if dst_reg_opt is reg? do {
+                    let gpr? = preg_to_gpr(reg) else { return error X86CodegenErr.InvalidMachOperand; }
+                    code.try_mov_ri64(gpr, value)!;
+                } else if dst_slot_opt is si? do {
+                    let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*)!;
+                    code.try_mov_ri64(Gpr64.r11, value)!;
+                    code.try_mov_mr64(addr, Gpr64.r11)!;
+                }
             },
             .frame { base, disp } => {
                 return error X86CodegenErr.InvalidMachOperand while reg_class != .gpr64;
-                let gpr? = preg_to_gpr(reg) else { return error X86CodegenErr.InvalidMachOperand; }
-                code.try_lea(gpr, resolve_disp_addr(func, base, disp, .depth = code.fixed_frame_depth.*)!)!;
+                if dst_reg_opt is reg? do {
+                    let gpr? = preg_to_gpr(reg) else { return error X86CodegenErr.InvalidMachOperand; }
+                    code.try_lea(gpr, resolve_disp_addr(func, base, disp, .depth = code.fixed_frame_depth.*)!)!;
+                } else if dst_slot_opt is si? do {
+                    let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*)!;
+                    code
+                        .try_lea(
+                            Gpr64.r11,
+                            resolve_disp_addr(func, base, disp, .depth = code.fixed_frame_depth.*)!,
+                        )!;
+                    code.try_mov_mr64(addr, Gpr64.r11)!;
+                }
             },
             .vec_zero(cls) => {
                 return error X86CodegenErr.InvalidMachOperand while reg_class.bank_index() != 1usize;
                 if cls == .vec512 or reg_class == .vec512 {
-                    let dz? = preg_to_zmm(reg) else { return error X86CodegenErr.InvalidMachOperand; }
+                    let dz = if dst_reg_opt is reg? do {
+                        preg_to_zmm(reg).ok_or(X86CodegenErr.InvalidMachOperand)!
+                    } else {
+                        ZmmReg.from_u8(15u8).unwrap()
+                    }
                     code.try_vpxorq_zzz(dz, dz, dz, WriteMask.none)!;
+                    if dst_slot_opt is si? do {
+                        let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*)!;
+                        code.try_vmovdqu8_mz(addr, dz, MergeOnlyMask.none)!;
+                    }
                 } else {
-                    let dy? = preg_to_ymm(reg) else { return error X86CodegenErr.InvalidMachOperand; }
+                    let dy = if dst_reg_opt is reg? do {
+                        preg_to_ymm(reg).ok_or(X86CodegenErr.InvalidMachOperand)!
+                    } else {
+                        YmmReg.from_u8(15u8).unwrap()
+                    }
                     let dx = dy.as_xmm();
                     if use_vex {
                         code.try_vpxor_xxx(dx, dx, dx)!;
                     } else {
                         code.try_sse_p66_xx(0xEFu8, dx, dx)!;
                     }
+                    if dst_slot_opt is si? do {
+                        let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*)!;
+                        if reg_class == .vec128 {
+                            if use_vex {
+                                code.try_vmovdqu_mx(addr, dx)!;
+                            } else {
+                                code.try_movdqu_mx(addr, dx)!;
+                            }
+                        } else {
+                            code.try_vmovdqu_my(addr, dy)!;
+                        }
+                    }
                 }
             },
             .vec_ones_z => {
                 return error X86CodegenErr.InvalidMachOperand while reg_class != .vec512;
-                let dz? = preg_to_zmm(reg) else { return error X86CodegenErr.InvalidMachOperand; }
+                let dz = if dst_reg_opt is reg? do {
+                    preg_to_zmm(reg).ok_or(X86CodegenErr.InvalidMachOperand)!
+                } else {
+                    ZmmReg.from_u8(15u8).unwrap()
+                }
                 code.try_vpternlogd_zzzi(dz, dz, dz, 0xFFu8, WriteMask.none)!;
+                if dst_slot_opt is si? do {
+                    let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*)!;
+                    code.try_vmovdqu8_mz(addr, dz, MergeOnlyMask.none)!;
+                }
             },
             .vec_splat_z { value, elem_bytes } => {
                 return error X86CodegenErr.InvalidMachOperand while reg_class != .vec512 or not allow_tables;
-                let dz? = preg_to_zmm(reg) else { return error X86CodegenErr.InvalidMachOperand; }
+                let dz = if dst_reg_opt is reg? do {
+                    preg_to_zmm(reg).ok_or(X86CodegenErr.InvalidMachOperand)!
+                } else {
+                    ZmmReg.from_u8(15u8).unwrap()
+                }
                 let narrow = elem_bytes < 8u8;
                 let masked = elem_bytes match {
                     1u8 => builtin.math.bit_and(value, 0xFFu64),
@@ -439,6 +500,10 @@ where
                     fresh
                 }
                 map_enc(code.try_vpbroadcast_z_rip_rel32(elem_bytes, dz, lbl))!;
+                if dst_slot_opt is si? do {
+                    let addr = edit_stack_addr(func, si, reg_class, code.fixed_frame_depth.*)!;
+                    code.try_vmovdqu8_mz(addr, dz, MergeOnlyMask.none)!;
+                }
             },
         }
         return;

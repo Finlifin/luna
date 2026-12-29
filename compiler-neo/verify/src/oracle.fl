@@ -361,12 +361,14 @@ impl Draft {
             _ => return error VerifyErr.CfgMalformed,
         }
         var bound_views: ?Vec<u32> = null;
+        var using_trait_bound = false;
         if implementation is member? do {
             let inherited = fc.contract_words(member, .trait_bound = true)! {
                 _ => return error VerifyErr.CfgMalformed,
             }
             if inherited is bound? do {
                 contract = bound;
+                using_trait_bound = true;
                 bound_views = fc.effect_views(member, .trait_bound = true)! {
                     _ => return error VerifyErr.CfgMalformed,
                 }
@@ -379,7 +381,7 @@ impl Draft {
 
                 -- Projection templates belong to signature resolution.
                 -- Never widen an explicit implementation return constraint.
-                let views: ?Vec<u32> = if method_bound {
+                let views: ?Vec<u32> = if using_trait_bound {
                     bound_views
                 } else {
                     fc.effect_views(id)! {

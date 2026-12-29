@@ -147,10 +147,12 @@ fn lower_ready(
 ) -> !luna_flow_ir.LoweringErr luna_flow_ir.native_lower.StructuredLowerOutput {
     var summary: ?FnVerificationSummary = null;
     var words = Vec<u32>.new();
+    var effect_members = Vec<u32>.new();
     if fc.certificate(u.key.decl.*) is saved! do {
         if saved is cert? do {
             summary = cert.summary;
             words = cert.words;
+            effect_members = cert.effect_members;
         }
     }
     lower_codegen_unit(
@@ -167,6 +169,7 @@ fn lower_ready(
         .effect_synth = synth,
         .tuning = tuning,
         .isa = isa,
+        .effect_members = effect_members.as_slice(),
     )
 }
 
@@ -2854,10 +2857,12 @@ where
 
     var maybe_summary: ?FnVerificationSummary = null;
     var extra_words = Vec<u32>.new();
+    var extra_effect_members = Vec<u32>.new();
     if fc.certificate(target_decl) is cert_opt! do {
         if cert_opt is cert? do {
             maybe_summary = cert.summary;
             extra_words.extend_from_slice(cert.words.as_slice());
+            extra_effect_members.extend_from_slice(cert.effect_members.as_slice());
         }
     }
 
@@ -2874,6 +2879,7 @@ where
         false,
         .tuning = tuning,
         .isa = req_features,
+        .effect_members = extra_effect_members.as_slice(),
     )! {
         _ => return error DriverErr.CompilationFailed,
     }

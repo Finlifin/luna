@@ -416,6 +416,7 @@ fn publish_upstream_cache(
             flimg_path.as_str(),
             .include_all_bodies = true,
             .durability_fsync = false,
+            .jobs = opts.jobs.as(usize),
         )! {
         _ => return false,
     }
@@ -2727,7 +2728,13 @@ fn process_request(
     -- Resident worlds retain old interner entries. Publishing those would
     -- make the image depend on edit history. Only persist a fresh world.
     if code == 0i32 and cache and diags.is_empty() and edit.warm_revisions == 0usize and not external {
-        let _ = publish_cache_entry(fc.ref, project.primary, req.cache_dir, project.key)! {
+        let _ = publish_cache_entry(
+            fc.ref,
+            project.primary,
+            req.cache_dir,
+            project.key,
+            .jobs = opts.jobs.as(usize),
+        )! {
             _ => return error DriverErr.IoFailed,
         }
     }

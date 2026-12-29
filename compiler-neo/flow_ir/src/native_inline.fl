@@ -1227,6 +1227,7 @@ where
 
     var hoisted_root_nids = Vec<u32>.new();
     var root_cloned_nids = Vec<u32>.new();
+    let first_new_node = caller.node_count();
 
     let clone_res =
         clone_callee_region_recursive(
@@ -1246,6 +1247,9 @@ where
             0u32,
         )!;
     return false while not clone_res.ok;
+    inline_chains.reattach_detached_loads(caller, first_new_node)! {
+        _ => return error LoweringErr.InvalidLowering,
+    }
     let root_exit_opt = clone_res.root_exit;
     let last_val_opt = clone_res.last_val;
 

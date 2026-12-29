@@ -18,6 +18,7 @@ use luna_flow_ir.native_inline.{
     site_budget,
     try_specialized_call,
     try_splice_callee_graph,
+    try_splice_callee_graph_ro,
     try_splice_single_call,
 }
 use luna_flow_ir.{
@@ -152,7 +153,7 @@ fn pre_inline_clean_flow(
     -- testing the single-return invariant of the structured graph splicer
     -- and re-pricing callers in the next Inline -> Simplify -> Re-inline round.
     if profile == .max_opt and graph.node_count() <= 2048usize.wrapping_mul(inline_scale.as(usize)) {
-        let _ = run_flow_sccp_and_copy_prop(graph, SccpConfig.DEFAULT)! {
+        let _ = run_flow_sccp_and_copy_prop(graph, SccpConfig.for_pointer_bytes(ptr_bytes))! {
             e =>
                 return error fail_midend(
                     fc,
@@ -545,7 +546,7 @@ where
                     }
                     let is_always = callee_sum.hint.* == .always;
                     var splice_res =
-                        try_splice_callee_graph(
+                        try_splice_callee_graph_ro(
                             pool,
                             caller,
                             nid,
@@ -609,7 +610,7 @@ where
                         _ => return error DriverErr.CompilationFailed,
                     }
                     let attempt =
-                        try_splice_callee_graph(
+                        try_splice_callee_graph_ro(
                             pool,
                             caller,
                             nid,
@@ -740,7 +741,8 @@ fn optimize_flow_midend(
         },
     }
 
-    let _sccp_pre = run_flow_sccp_and_copy_prop(graph, SccpConfig.DEFAULT)! {
+    let sccp_cfg = SccpConfig.for_pointer_bytes(ptr_bytes);
+    let _sccp_pre = run_flow_sccp_and_copy_prop(graph, sccp_cfg)! {
         e => {
             let dmsg = std.fmt.format("run_flow_sccp_and_copy_prop pre failed: {}", e'tag_name);
             return error fail_midend(fc, decl, "max-opt sccp_pre", dmsg.as_str(), .err_out = err_out);
@@ -823,7 +825,7 @@ fn optimize_flow_midend(
     }
 
     if profile == .max_opt or profile == .release_safe {
-        let _sccp_post = run_flow_sccp_and_copy_prop(graph, SccpConfig.DEFAULT)! {
+        let _sccp_post = run_flow_sccp_and_copy_prop(graph, sccp_cfg)! {
             e => {
                 let dmsg = std.fmt.format("run_flow_sccp_and_copy_prop post failed: {}", e'tag_name);
                 return error fail_midend(fc, decl, "max-opt sccp_post", dmsg.as_str(), .err_out = err_out);
@@ -927,7 +929,7 @@ fn optimize_flow_midend(
             },
         }
         if _unroll.fully_expanded != 0u32 or _unroll.loops_unrolled != 0u32 {
-            let _ = run_flow_sccp_and_copy_prop(graph, SccpConfig.DEFAULT)! {
+            let _ = run_flow_sccp_and_copy_prop(graph, sccp_cfg)! {
                 e =>
                     return error fail_midend(
                         fc,

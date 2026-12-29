@@ -1133,9 +1133,22 @@ where
                 row.opcode == X86MachOp.vpbroadcastq_zr.code() => 8u8,
                 else => return null,
             }
-            let src_v = ops[1usize].*.as_vreg()?;
-            let def_id = func.vreg_def_inst.get(src_v.index()).unwrap_or(null)?;
-            let val = scalar_const_recipe_u64(func, def_id)?;
+            let raw_src = ops[1usize].*.as_vreg()?;
+            let src_v = func.canonical_vreg(raw_src);
+            let val: u64 = if func.vreg_def_inst.get(src_v.index()).unwrap_or(null) is def_id? do {
+                scalar_const_recipe_u64(func, def_id)?
+            } else if func.vreg_remat_const.get(src_v.index()).unwrap_or(null) is cid? do {
+                let rloc = PhysLoc.from_remat_token(cid)?;
+                if rloc.as_remat() is lit? do {
+                    lit.as(u64)
+                } else if rloc.as_recipe() is rid? do {
+                    scalar_const_recipe_u64(func, rid)?
+                } else {
+                    return null;
+                }
+            } else {
+                return null;
+            }
             return .vec_splat_z { value: val, elem_bytes: elem_bytes };
         }
         return null;

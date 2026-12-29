@@ -2387,7 +2387,14 @@ where
 }
 
 -- Record checked declaration identities, never method spellings.
-fn append_projection(body: *BodyIr, views: *Vec<u32>, index: usize, member: DeclId, place: Place) -> bool {
+fn append_projection(
+    body: *BodyIr,
+    views: *Vec<u32>,
+    index: usize,
+    member: DeclId,
+    place: Place,
+    .fc: ?*Fcu = null,
+) -> bool {
     for j in 0usize..body.expr_count() {
         let id = ExprId.new(j.as(u32)).unwrap();
         let head = BodyExprView<.body = body> { id: id }
@@ -2403,6 +2410,21 @@ fn append_projection(body: *BodyIr, views: *Vec<u32>, index: usize, member: Decl
             }
             return true;
         }
+    }
+    -- Expanded `spec fn` helpers may reference view members outside the caller's
+    -- syntactic `BodyIr`. Preserve the member projection using `member` as the
+    -- valid interface handle when an FCU is available so `Draft.decode` retains
+    -- exact narrow views.
+    if fc.is_some() {
+        views.push(index.as(u32));
+        views.push(member.raw_u32());
+        views.push(member.raw_u32());
+        if place.view_application is app? do {
+            views.push(luna_fcu.VIEW_APPLICATION);
+            views.push(app.raw_u32());
+            views.push(member.raw_u32());
+        }
+        return true;
     }
     false
 }
@@ -2433,7 +2455,7 @@ fn contract_data(
         let require_exact = f.action matches .separated or .sub_view or .capability;
         if f.action.supports_place_projection() {
             if f.place.projection is member? do {
-                if append_projection(body, views.ref, i, member, f.place) {
+                if append_projection(body, views.ref, i, member, f.place, .fc = fc) {
                     emitted_place = true;
                 } else if require_exact {
                     -- Losing a projection on a precondition (`separated`, `sub_view`,
@@ -2444,7 +2466,7 @@ fn contract_data(
         }
         if f.action.supports_target_projection() {
             if f.target.projection is other? do {
-                if append_projection(body, views.ref, i, other, f.target) {
+                if append_projection(body, views.ref, i, other, f.target, .fc = fc) {
                     emitted_target = true;
                 } else if require_exact {
                     return error VerifyErr.CfgMalformed;
