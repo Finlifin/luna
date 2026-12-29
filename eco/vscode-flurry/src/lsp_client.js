@@ -36,7 +36,7 @@ class LspClient extends EventEmitter {
     this.proc = null;
     this.nextId = 1;
     this.pending = new Map();
-    this.buffer = Buffer.alloc(0);
+    this._resetFrame();
     this.stopping = false;
     this.serverCapabilities = null;
     this.serverInfo = null;
@@ -51,7 +51,7 @@ class LspClient extends EventEmitter {
       return;
     }
     this.stopping = false;
-    this.buffer = Buffer.alloc(0);
+    this._resetFrame();
 
     const child = spawn(this.command, this.args, {
       cwd: this.cwd,
@@ -295,36 +295,42 @@ class LspClient extends EventEmitter {
     }
   }
 
+  _resetFrame() {
+    this.header = Buffer.alloc(0);
+    this.bodyParts = [];
+    this.remaining = null;
+  }
+
   _onStdoutData(chunk) {
-    this.buffer =
-      this.buffer.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.buffer, chunk]);
-
-    while (true) {
-      const headerEnd = this.buffer.indexOf(HEADER_DELIMITER);
-      if (headerEnd === -1) {
-        return;
+    // Retain slices of incomplete bodies. Concatenating the accumulated
+    // prefix for each pipe read copies a multi-MiB token list quadratically.
+    while (chunk.length) {
+      if (this.remaining === null) {
+        const input = this.header.length ? Buffer.concat([this.header, chunk]) : chunk;
+        const end = input.indexOf(HEADER_DELIMITER);
+        if (end === -1) {
+          this.header = input;
+          return;
+        }
+        this.header = Buffer.alloc(0);
+        const header = input.subarray(0, end).toString("ascii");
+        chunk = input.subarray(end + HEADER_DELIMITER.length);
+        const length = parseContentLength(header);
+        if (length === null || length < 0) {
+          this.logger(`[luna lsp protocol error] invalid LSP header: ${JSON.stringify(header)}`);
+          continue;
+        }
+        this.remaining = length;
       }
 
-      const headerStr = this.buffer.subarray(0, headerEnd).toString("ascii");
-      const contentLength = parseContentLength(headerStr);
-      if (contentLength === null || contentLength < 0) {
-        this.logger(`[luna lsp protocol error] invalid LSP header: ${JSON.stringify(headerStr)}`);
-        this.buffer = this.buffer.subarray(headerEnd + HEADER_DELIMITER.length);
-        continue;
-      }
-
-      const messageStart = headerEnd + HEADER_DELIMITER.length;
-      const messageEnd = messageStart + contentLength;
-      if (this.buffer.length < messageEnd) {
-        return;
-      }
-
-      const rawBody = this.buffer.subarray(messageStart, messageEnd).toString("utf8");
-      this.buffer =
-        messageEnd === this.buffer.length
-          ? Buffer.alloc(0)
-          : Buffer.from(this.buffer.subarray(messageEnd));
-
+      const take = Math.min(chunk.length, this.remaining);
+      if (take) this.bodyParts.push(chunk.subarray(0, take));
+      this.remaining -= take;
+      if (this.remaining) return;
+      chunk = chunk.subarray(take);
+      const body = this.bodyParts.length === 1 ? this.bodyParts[0] : Buffer.concat(this.bodyParts);
+      this._resetFrame();
+      const rawBody = body.toString("utf8");
       let msg;
       try {
         msg = JSON.parse(rawBody);
