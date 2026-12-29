@@ -2091,18 +2091,18 @@ fn contract_declares_receiver_sub_view(
         _ => return false,
     }
     let views? = views_opt else { return false; }
-    return false while words.len() % Fact.WIDTH != 0usize or views.len() % 3usize != 0usize;
-    let fact_count = words.len() / Fact.WIDTH;
-    for j in 0usize..views.len() / 3usize {
-        let index = views.get(3usize * j).unwrap().as(usize);
-        continue while index >= fact_count;
-        let view_member? = DeclId.new(views.get(3usize * j + 1usize).unwrap()) else { continue; }
-        continue while view_member != member;
-        -- This fallback has no substitution for the called interface.
-        -- Applied bounds can only come from the exact obligation closure.
-        continue while views.get(3usize * j + 3usize) == luna_fcu.VIEW_APPLICATION;
-        let f? = Fact.decode(words.as_slice(), index * Fact.WIDTH) else { continue; }
+    var draft = oracle.Draft.seed();
+    draft.decode(words.as_slice(), .spec_projection = true, .views = views.ref)! {
+        _ => return false,
+    }
+    for i in 0usize..draft.facts.len() {
+        let f = draft.facts.get(i).unwrap();
         continue while f.action != .sub_view;
+        -- This fallback has no substitution for the called interface.
+        -- Applied bounds and projected upper bounds stay in exact closure.
+        continue while f.place.projection != member
+            or f.place.view_application.is_some()
+            or f.target.projection.is_some();
         return true while f.place.root == root
             and f.place.ordinal == ordinal
             and f.place.depth == 0u32

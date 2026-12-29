@@ -69,6 +69,12 @@ impl Place {
     -- use the largest equal-width slots that fit, without losing ordinals.
     const MAX_DEPTH: u32 = 15u32;
 
+    -- Unused depth-slot bit 6 (depth uses 0..=15) marks that this end of an
+    -- encoded Fact has a paired side-table projection in `effect_views` or
+    -- `effect_members`, distinguishing left-only, right-only, and dual
+    -- projections on asymmetric relations such as `sub_view` and `connect`.
+    const PROJECTED_MARKER_BIT: u32 = 64u32;
+
     fn stride(depth: u32) -> u32 {
         if depth <= 8u32 { 8u32 } else { 64u32 / depth }
     }
@@ -307,6 +313,10 @@ impl Place {
     }
 
     fn encode(self, out: *Vec<u32>) {
+        self.encode_with_projection_marker(out, false);
+    }
+
+    fn encode_with_projection_marker(self, out: *Vec<u32>, projected: bool) {
         -- Mask bits 8..15 use the spare root bits 9..16. The upper
         -- halves of the root and metadata words carry the high four
         -- steps, preserving the existing encoding for shorter paths.
@@ -321,6 +331,7 @@ impl Place {
         out
             .push(
                 self.depth
+                    + projected.select(Self.PROJECTED_MARKER_BIT, 0u32)
                     + self.distinct_payload.select(128u32, 0u32)
                     + self.indirect'bitvec[0..8].as(u32).wrapping_shl(8u32)
                     + self.path'bitvec[32..48].as(u32).wrapping_shl(16u32),
@@ -329,13 +340,19 @@ impl Place {
     }
 
     fn decode(words: Slice<u32>, at: usize) -> ?Self {
+        let (place, _) = Self.decode_with_projection_marker(words, at)?;
+        place
+    }
+
+    fn decode_with_projection_marker(words: Slice<u32>, at: usize) -> ?Tuple<Self, bool> {
         return null while at > words.len() or words.len() - at < 4usize;
         let first = words[at].*;
         let root = Root.decode(first'bitvec[0..8].as(u32))?;
         let carried = first'bitvec[8..9].as(u32) != 0u32;
         return null while carried and root != .param;
         let packed = words[at + 2usize].*;
-        let depth = packed'bitvec[0..7].as(u32);
+        let depth = packed'bitvec[0..6].as(u32);
+        let projected = packed'bitvec[6..7].as(u32) != 0u32;
         let distinct = packed'bitvec[7..8].as(u32) != 0u32;
         return null while distinct and not (root matches .env_param or .impl_quote or .global);
         let indirect = packed'bitvec[8..16].as(u32) + first'bitvec[9..16].as(u32).wrapping_shl(8u32);
@@ -351,15 +368,18 @@ impl Place {
                 and builtin.math.bit_and(path.wrapping_shr(width * i), mask) > 1u64;
         }
         return null while (width * depth < 64u32 and path.wrapping_shr(width * depth) != 0u64);
-        Self {
-            root: root,
-            ordinal: words[at + 1usize].*,
-            depth: depth,
-            path: path,
-            indirect: indirect,
-            carried: carried,
-            distinct_payload: distinct,
-        }
+        (
+            Self {
+                root: root,
+                ordinal: words[at + 1usize].*,
+                depth: depth,
+                path: path,
+                indirect: indirect,
+                carried: carried,
+                distinct_payload: distinct,
+            },
+            projected,
+        )
     }
 }
 
@@ -414,6 +434,19 @@ impl Action {
             .empty => 6u32,
         }
     }
+
+    fn supports_place_projection(self) -> bool =
+        self
+            matches .read
+            or .write
+            or .kill
+            or .move
+            or .connect
+            or .separated
+            or .sub_view
+            or .capability;
+
+    fn supports_target_projection(self) -> bool = self matches .separated or .sub_view or .connect;
 
     fn decode(tag: u32) -> ?Self {
         tag match {
@@ -471,6 +504,15 @@ impl Fact {
     }
 
     fn encode(self, out: *Vec<u32>) {
+        self.encode_with_projection_markers(out, false, false);
+    }
+
+    fn encode_with_projection_markers(
+        self,
+        out: *Vec<u32>,
+        place_projected: bool,
+        target_projected: bool,
+    ) {
         if self.application is head? do {
             std.panic.assert(self.action == .trait_effect and self.target.root == .global);
             out.push(luna_fcu.APPLIED_TRAIT_EFFECT);
@@ -482,26 +524,37 @@ impl Fact {
             return;
         }
         out.push(self.action.tag());
-        self.place.encode(out);
-        self.target.encode(out);
+        self.place.encode_with_projection_marker(out, place_projected);
+        self.target.encode_with_projection_marker(out, target_projected);
     }
 
     fn decode(words: Slice<u32>, at: usize) -> ?Self {
+        let (fact, _, _) = Self.decode_with_projection_markers(words, at)?;
+        fact
+    }
+
+    fn decode_with_projection_markers(words: Slice<u32>, at: usize) -> ?Tuple<Self, bool, bool> {
         return null while at > words.len() or words.len() - at < Self.WIDTH;
-        let place = Place.decode(words, at + 1usize)?;
+        let (place, place_projected) = Place.decode_with_projection_marker(words, at + 1usize)?;
         if words[at].* == luna_fcu.APPLIED_TRAIT_EFFECT {
-            return null while words[at + 5usize].* != Root.global.tag() or words[at + 7usize].* != 0u32;
+            return null while place_projected
+                or words[at + 5usize].* != Root.global.tag()
+                or words[at + 7usize].* != 0u32;
             let member = luna_base.DeclId.new(words[at + 6usize].*)?;
             let head = luna_pool.TermId.from_raw(words[at + 8usize].*)?;
-            return Self {
-                action: .trait_effect,
-                place: place,
-                target: Place { root: .global, ordinal: member.raw_u32() },
-                application: head,
-            }
+            return (
+                Self {
+                    action: .trait_effect,
+                    place: place,
+                    target: Place { root: .global, ordinal: member.raw_u32() },
+                    application: head,
+                },
+                false,
+                false,
+            )
         }
         let action = Action.decode(words[at].*)?;
-        let target = Place.decode(words, at + 5usize)?;
+        let (target, target_projected) = Place.decode_with_projection_marker(words, at + 5usize)?;
         return null while action == .drop_outcomes
             and (place.root != .param
                 or place.indirect != 0u32
@@ -510,7 +563,7 @@ impl Fact {
         return null while action == .capability
             and (target.root != .external
                 or luna_body_ir.AccessRequirement.decode(target.ordinal).is_none());
-        Self { action: action, place: place, target: target }
+        (Self { action: action, place: place, target: target }, place_projected, target_projected)
     }
 
     fn covers(self, other: Self) -> bool {

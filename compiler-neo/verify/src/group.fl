@@ -103,6 +103,7 @@ struct Member {
     failure: ?VerifyErr = null,
     cyclic: bool = false,
     reads: Vec<usize> = Vec<usize>.new(),
+    edges: Vec<scc.RawEdge> = Vec<scc.RawEdge>.new(),
     dirty: bool = true,
 }
 
@@ -136,7 +137,9 @@ impl Member {
         body: *BodyIr,
     ) -> !VerifyErr void where quote fc: *Fcu {
         if step == .prepare_body {
-            self.proof.* = prepare(pt, body, overlay, .private_group = true, .assumptions = self.facts.*)!;
+            let evidence = prepare(pt, body, overlay, .private_group = true, .assumptions = self.facts.*)!;
+            scc.collect_raw_edges_into(fc, body, evidence.cfg.ref, self.edges)!;
+            self.proof.* = evidence;
             return;
         }
         let proof? = self.proof else { return error VerifyErr.CfgMalformed; }
@@ -200,6 +203,7 @@ impl VerificationTask {
             self.member.*.draft'cell,
             self.member.*.output'cell,
             self.member.*.reads.buffer(),
+            self.member.*.edges.buffer(),
             self.member.*.deferred'cell,
         )
     }
