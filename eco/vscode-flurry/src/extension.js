@@ -732,6 +732,90 @@ function registerFeatureProviders(initResult) {
     Array.isArray(legendSpec.tokenModifiers) ? legendSpec.tokenModifiers : DEFAULT_TOKEN_MODIFIERS
   );
 
+  if (caps.typeDefinitionProvider) {
+    serverFeatureDisposables.push(vscode.languages.registerTypeDefinitionProvider(DOCUMENT_SELECTOR, {
+      async provideTypeDefinition(doc, pos, token) {
+        return fromLspLocations(await safeLspRequest(
+          "textDocument/typeDefinition", toTextDocumentPosition(doc, pos), token, null
+        ));
+      },
+    }));
+  }
+  if (caps.implementationProvider) {
+    serverFeatureDisposables.push(vscode.languages.registerImplementationProvider(DOCUMENT_SELECTOR, {
+      async provideImplementation(doc, pos, token) {
+        return fromLspLocations(await safeLspRequest(
+          "textDocument/implementation", toTextDocumentPosition(doc, pos), token, null
+        ));
+      },
+    }));
+  }
+  if (caps.selectionRangeProvider) {
+    serverFeatureDisposables.push(vscode.languages.registerSelectionRangeProvider(DOCUMENT_SELECTOR, {
+      async provideSelectionRanges(doc, positions, token) {
+        const result = await safeLspRequest("textDocument/selectionRange", {
+          textDocument: { uri: doc.uri.toString() }, positions: positions.map(toLspPosition),
+        }, token, null);
+        if (!Array.isArray(result) || result.length !== positions.length) return undefined;
+        return result.map((item) => {
+          const ranges = [];
+          for (let part = item; part; part = part.parent) ranges.push(fromLspRange(part.range));
+          return ranges.reduceRight((parent, range) => new vscode.SelectionRange(range, parent), undefined);
+        });
+      },
+    }));
+  }
+  if (caps.inlayHintProvider) {
+    serverFeatureDisposables.push(vscode.languages.registerInlayHintsProvider(DOCUMENT_SELECTOR, {
+      async provideInlayHints(doc, range, token) {
+        const version = doc.version;
+        const result = await safeLspRequest("textDocument/inlayHint", {
+          textDocument: { uri: doc.uri.toString() }, range: toLspRange(range),
+        }, token, []);
+        if (!currentDocument(doc, version) || !Array.isArray(result)) return [];
+        return result.filter((row) => typeof row.label === "string").map((row) => {
+          const hint = new vscode.InlayHint(fromLspPosition(row.position), row.label, row.kind);
+          hint.paddingLeft = Boolean(row.paddingLeft);
+          hint.paddingRight = Boolean(row.paddingRight);
+          return hint;
+        });
+      },
+    }));
+  }
+  if (caps.codeActionProvider) {
+    serverFeatureDisposables.push(vscode.languages.registerCodeActionsProvider(DOCUMENT_SELECTOR, {
+      async provideCodeActions(doc, range, context, token) {
+        const kind = vscode.CodeActionKind.QuickFix;
+        if (context.only && !context.only.contains(kind)) return [];
+        const version = doc.version;
+        const uri = doc.uri.toString();
+        const revision = workspaceRevision;
+        const client = activeClient;
+        const result = await safeLspRequest("textDocument/codeAction", {
+          textDocument: { uri, version }, range: toLspRange(range),
+          context: { only: [kind.value], diagnostics: [] },
+        }, token, []);
+        if (!currentDocument(doc, version) || client !== activeClient ||
+            revision !== workspaceRevision || !Array.isArray(result)) return [];
+        const actions = [];
+        for (const row of result) {
+          const changes = row.edit?.documentChanges;
+          if (row.kind !== kind.value || changes?.length !== 1) continue;
+          const change = changes[0];
+          if (change.textDocument?.uri !== uri || change.textDocument.version !== version ||
+              !Array.isArray(change.edits) || !change.edits.length) continue;
+          const action = new vscode.CodeAction(row.title, kind);
+          action.edit = new vscode.WorkspaceEdit();
+          for (const edit of change.edits) {
+            action.edit.replace(doc.uri, fromLspRange(edit.range), edit.newText);
+          }
+          actions.push(action);
+        }
+        return actions;
+      },
+    }, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }));
+  }
+
   serverFeatureDisposables.push(
     vscode.languages.registerDefinitionProvider(DOCUMENT_SELECTOR, {
       async provideDefinition(doc, pos, token) {
@@ -869,6 +953,7 @@ function registerFeatureProviders(initResult) {
         },
       },
       "(",
+      "<",
       ","
     ),
 
@@ -1292,6 +1377,7 @@ function buildClientCapabilities() {
   return {
     workspace: {
       workspaceFolders: true,
+      workspaceEdit: { documentChanges: true },
       configuration: true,
       didChangeConfiguration: { dynamicRegistration: false },
       didChangeWatchedFiles: { dynamicRegistration: true, relativePatternSupport: true },
@@ -1310,10 +1396,16 @@ function buildClientCapabilities() {
       signatureHelp: {
         signatureInformation: {
           documentationFormat: ["markdown", "plaintext"],
+          parameterInformation: { labelOffsetSupport: true },
         },
       },
       definition: { linkSupport: false },
       declaration: { linkSupport: false },
+      typeDefinition: { linkSupport: false },
+      implementation: { linkSupport: false },
+      selectionRange: {},
+      inlayHint: {},
+      codeAction: { codeActionLiteralSupport: { codeActionKind: { valueSet: ["quickfix"] } } },
       references: {},
       documentHighlight: {},
       documentSymbol: { hierarchicalDocumentSymbolSupport: true },
