@@ -1,0 +1,68 @@
+use builtin.math.algo as rt;
+use meta.math.algo as ct;
+use std.prelude.*;
+
+test permutations_with_ties {
+    var a = [1i32, 1i32, 2i32];
+    std.panic.assert(rt.next_permutation(a.as_slice()));
+    std.panic.assert(a[1usize].* == 2i32);
+    std.panic.assert(rt.next_permutation(a.as_slice()));
+    std.panic.assert(not rt.next_permutation(a.as_slice()));
+    std.panic.assert(a[0usize].* == 2i32);
+    std.panic.assert(rt.prev_permutation(a.as_slice()));
+    std.panic.assert(a[1usize].* == 2i32);
+    var bad = [2usize, 2usize];
+    std.panic.assert(not rt.next_combination(bad.as_slice(), 4usize));
+    std.panic.assert(bad[1usize].* == 2usize);
+}
+
+test enumerate_indices_and_pairs {
+    var trace = 0u64;
+    for pair in rt.combinations<2usize>(4usize) {
+        trace = trace * 100u64 + pair[0usize].*.as(u64) * 10u64 + pair[1usize].*.as(u64);
+    }
+    std.panic.assert(trace == 10203121323u64);
+    let a = [1usize, 2usize];
+    let b = [3usize, 4usize];
+    var code = 0usize;
+    for (x, y) in rt.cartesian_product(a.as_slice(), b.as_slice()) {
+        code = code * 100usize + x.* * 10usize + y.*;
+    }
+    std.panic.assert(code == 13142324usize);
+}
+
+comptime fn list_enumeration() -> bool {
+    let a: meta.List<Integer> = [1, 1, 2];
+    let next = ct.next_permutation(a).unwrap();
+    let last = ct.next_permutation(next).unwrap();
+    var pairs = ct.combinations(4, 2);
+    var trace: Integer = 0;
+    while true {
+        let pair = pairs.next() match {
+            value? => value,
+            null => break,
+        }
+        trace = trace * 100 + pair[0] * 10 + pair[1];
+    }
+    let b: meta.List<Integer> = [3, 4];
+    var product = ct.cartesian_product(b, b);
+    let (x, y) = product.next().unwrap();
+    let (z, w) = product.next().unwrap();
+    var empty = ct.combinations(3, 0);
+    next == [1, 2, 1]
+        and last == [2, 1, 1]
+        and (ct.next_permutation(last) matches null)
+        and ct.prev_permutation(next).unwrap() == a
+        and trace == 10203121323
+        and x == 3
+        and y == 3
+        and z == 3
+        and w == 4
+        and empty.next().unwrap().is_empty()
+        and (empty.next() matches null)
+}
+
+test lazy_lists {
+    const ok = list_enumeration();
+    std.panic.assert(ok);
+}

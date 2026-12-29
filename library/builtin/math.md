@@ -147,3 +147,21 @@ let end = math.algo.upper_bound(values, key.ref);    -- 3
 保留首项，后续传入当前和前一个原始值。三者按下标递增原地处理可复制元素。
 `transform_reduce(values, initial, transform, reduce)` 逐项借用、映射并左折叠。
 `inner_product(left, right, initial)` 左结合累加乘积，长度不同返回 null。
+
+## 整数与离散算法
+
+`midpoint` 向零取整并避免加法溢出。`ceil_div`、`floor_div` 分别向上、向下取整，
+除零和有符号溢出返回 null。`isqrt`、`ilog` 向下取整，负数开方、非正真数或
+小于 2 的底数返回 null。上述函数接受各宽度整数，`ilog` 的结果下标类型为 u32。
+
+`gcd`、`lcm`、`factorial`、`binomial` 接受无符号整数。后三个函数在结果
+超出原类型范围时返回 null。约定 gcd(0,0) 为 0，0! 为 1，k > n 时组合数为 0。
+`extended_gcd(a, b)` 用 i128 中间值处理 i64 输入，返回满足
+a·x + b·y = g ≥ 0 的 (g, x, y)。`is_prime` 对 usize 做试除判定。
+
+`next_permutation`、`prev_permutation` 原地按字典序前进、后退一步，
+到达边界时保持原序列并返回 false。`next_combination(indices, n)` 要求下标
+在 0..n 内严格递增，非法或已穷尽时返回 false 且不写入。
+`combinations<K>(n)` 逐项生成 `Array<usize, K>`，K 为 0 时生成一次空组合。
+`cartesian_product(left, right)` 按左侧优先顺序逐项交付两个元素的借用。
+两种迭代均无需物化全部结果。

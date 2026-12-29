@@ -1,0 +1,117 @@
+use mem.array.Array;
+use mem.slice.Slice;
+use numeric.comparison.Ord;
+use primitives.{Type, bool, usize, void}
+use protocols.iterator.{Iterator, emit_item}
+use types.tuple.Tuple;
+
+-- Find the rightmost pivot and its nearest successor before reversing the suffix.
+fn advance(values: Slice<T>, descending: bool) -> bool
+where
+    T :- Ord,
+    outcomes modify(values) and kill(values) and io_effect(),
+{
+    let n = values.len();
+    return false while n < 2;
+    var pivot = n - 2;
+    while true {
+        let rises = if descending { T.as(Ord).lt(values[pivot + 1], values[pivot]) } else { T.as(Ord).lt(values[pivot], values[pivot + 1]) }
+        break while rises;
+        return false while pivot == 0;
+        pivot = pivot - 1;
+    }
+    var j = n - 1;
+    while true {
+        let succeeds = if descending { T.as(Ord).lt(values[j], values[pivot]) } else { T.as(Ord).lt(values[pivot], values[j]) }
+        break while succeeds;
+        j = j - 1;
+    }
+    values.swap(pivot, j).unwrap();
+    values.slice(pivot + 1, n).unwrap().reverse();
+    true
+}
+
+pub fn next_permutation(values: Slice<T>) -> bool
+where
+    T :- Ord,
+    outcomes modify(values) and kill(values) and io_effect(),
+{
+    advance(values, false)
+}
+
+pub fn prev_permutation(values: Slice<T>) -> bool
+where
+    T :- Ord,
+    outcomes modify(values) and kill(values) and io_effect(),
+{
+    advance(values, true)
+}
+
+-- Validate the complete index tuple before modifying any entry.
+pub fn next_combination(values: Slice<usize>, n: usize) -> bool
+where
+    outcomes modify(values) and kill(values) and system(),
+{
+    let k = values.len();
+    return false while k > n;
+    for i in 0usize..k {
+        let v = values[i].*;
+        return false while v >= n or (i > 0 and values[i - 1].* >= v);
+    }
+    var pos = k;
+    while pos > 0 {
+        pos = pos - 1;
+        let current = values[pos].*;
+        if current < n - k + pos {
+            for i in pos..k {
+                let next = current + 1 + (i - pos);
+                values[i].* = next;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+pub struct Combinations where K: usize {
+    n: usize,
+}
+
+pub fn combinations(n: usize) -> Combinations<K> where K: usize {
+    Combinations<K> { n: n }
+}
+
+impl Iterator for Combinations<K> where K: usize {
+    assoc Item: Type = Array<usize, K>;
+
+    inline fn iterate(self) -> #emit_item<Array<usize, K>> void {
+        if K <= self.n {
+            var indices = Array<usize, K>.from_fn(|i: usize| i);
+            while true {
+                emit_item(indices)#;
+                break while not next_combination(indices.as_slice(), self.n);
+            }
+        }
+    }
+}
+
+pub struct CartesianProduct where T, U {
+    left: Slice<T>,
+    right: Slice<U>,
+}
+
+pub fn cartesian_product(left: Slice<T>, right: Slice<U>) -> &(left, right) CartesianProduct<T, U> where T, U {
+    CartesianProduct<T, U> { left: left, right: right }
+}
+
+impl Iterator for CartesianProduct<T, U> where T, U {
+    assoc Item: Type = Tuple<*T, *U>;
+
+    inline fn iterate(self) -> #emit_item<Tuple<*T, *U>> void {
+        for i in 0usize..self.left.len() {
+            for j in 0usize..self.right.len() {
+                emit_item((self.left[i], self.right[j]))#;
+            }
+        }
+    }
+}

@@ -175,3 +175,19 @@ the first value and combines each subsequent value with its predecessor.
 These operations return new lists. `transform_reduce` maps then folds from
 the left. `inner_product` adds products to the initial value in order and
 returns null for unequal lengths.
+
+### Discrete algorithms
+
+`gcd`, `lcm`, `extended_gcd`, `is_prime`, `factorial` and `binomial`
+operate on exact integers. The extended result is (g, x, y) with
+a·x + b·y = g ≥ 0. Negative counting arguments give null, k > n gives
+zero and 0! is one. `midpoint` truncates toward zero. `ceil_div` and
+`floor_div` return null for zero divisors. `isqrt` and `ilog` round down
+and return null outside their domains.
+
+`next_permutation` and `prev_permutation` return an optional adjacent
+lexicographic ordering. `next_combination(indices, n)` advances strictly
+increasing indices in 0..n. Invalid or exhausted indices give null.
+`combinations(n, k)` lazily yields index lists. `cartesian_product(a, b)`
+yields pairs with the right index varying fastest. Both support
+`ComptimeIterator.next` with value-reference state.
