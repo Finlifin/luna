@@ -445,6 +445,9 @@ impl:origins Analysis {
                 -- The result is the selected arm value. Preserve its
                 -- record selectors just as at a conditional join.
                 graph.transfer(.register(arm.body), .register(id), id, .forward_record = true)!;
+                if self.enforce_error_reach.* {
+                    self.copy_error_origins(.register(arm.body), .register(id));
+                }
             } else {
                 graph.reset(.register(arm.body));
                 self.bind(graph, arm.pattern, source, 0usize)!;
@@ -556,6 +559,7 @@ impl:origins Analysis {
         .result_view: bool = false,
         .observe: bool = false,
         .environment: bool = false,
+        .callback_external_connect: bool = false,
     ) -> !VerifyErr void {
         let t = self.body.*.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
         return while not carries_view(self.fc.*, t, 0u32, .ptc = self.ptc.*);
@@ -635,6 +639,7 @@ impl:origins Analysis {
                         id,
                         .projected = projected,
                         .fc = self.fc.*,
+                        .callback_external_connect = callback_external_connect,
                     )!;
             }
 
