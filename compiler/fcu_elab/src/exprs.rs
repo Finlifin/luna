@@ -22849,7 +22849,10 @@ fn elaborate_closure_expr(
                                 } else {
                                     TypeRef::from_closed(exp_cap_ty)
                                 };
-                                if cap_tr != exp_cap_tr {
+                                let env_mismatch = exp_cap_tr.env
+                                    != semantic_pool::RuntimeEnvId::EMPTY
+                                    && cap_tr.env != exp_cap_tr.env;
+                                if cap_tr.core != exp_cap_tr.core || env_mismatch {
                                     let exp_s = elab.format_type_ref(exp_cap_tr);
                                     let got_s = elab.format_type_ref(cap_tr);
                                     let diag = elab.emit_error(
@@ -33877,7 +33880,9 @@ fn unify_expected_inner(
                         } else {
                             TypeRef::from_closed(exp_cap_ty)
                         };
-                        if cap_tr != exp_cap_tr {
+                        let env_mismatch = exp_cap_tr.env != semantic_pool::RuntimeEnvId::EMPTY
+                            && cap_tr.env != exp_cap_tr.env;
+                        if cap_tr.core != exp_cap_tr.core || env_mismatch {
                             let exp_s = elab.format_type_ref(exp_cap_tr);
                             let got_s = elab.format_type_ref(cap_tr);
                             let diag = elab.emit_error(
@@ -33979,7 +33984,9 @@ fn unify_expected_inner(
                         } else {
                             TypeRef::from_closed(exp_cap_ty)
                         };
-                        if cap_tr != exp_cap_tr {
+                        let env_mismatch = exp_cap_tr.env != semantic_pool::RuntimeEnvId::EMPTY
+                            && cap_tr.env != exp_cap_tr.env;
+                        if cap_tr.core != exp_cap_tr.core || env_mismatch {
                             let exp_s = elab.format_type_ref(exp_cap_tr);
                             let got_s = elab.format_type_ref(cap_tr);
                             let diag = elab.emit_error(
