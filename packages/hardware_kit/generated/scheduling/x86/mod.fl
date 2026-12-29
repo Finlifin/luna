@@ -1,0 +1,963 @@
+-- LLVM 21.1.8 x86 scheduling data. See ../../../LICENSE-LLVM.
+use ..x86.{Instruction, ScheduleClass}
+use std.prelude.*;
+pub use resources.{Resource, ResourceKind, ResourceUse}
+pub use timing.{ReadAdvance, WriteLatency}
+
+pub enum Cpu {
+    alderlake,
+    amdfam10,
+    arrowlake,
+    arrowlake_s,
+    llvm_arrowlake_s,
+    athlon,
+    athlon_4,
+    athlon_fx,
+    athlon_mp,
+    athlon_tbird,
+    athlon_xp,
+    athlon64,
+    athlon64_sse3,
+    atom,
+    atom_sse4_2,
+    atom_sse4_2_movbe,
+    barcelona,
+    bdver1,
+    bdver2,
+    bdver3,
+    bdver4,
+    bonnell,
+    broadwell,
+    btver1,
+    btver2,
+    c3,
+    c3_2,
+    cannonlake,
+    cascadelake,
+    clearwaterforest,
+    cooperlake,
+    core_avx_i,
+    core_avx2,
+    core2,
+    core_2_duo_sse4_1,
+    core_2_duo_ssse3,
+    core_2nd_gen_avx,
+    core_3rd_gen_avx,
+    core_4th_gen_avx,
+    core_4th_gen_avx_tsx,
+    core_5th_gen_avx,
+    core_5th_gen_avx_tsx,
+    core_aes_pclmulqdq,
+    core_i7_sse4_2,
+    corei7,
+    corei7_avx,
+    diamondrapids,
+    emeraldrapids,
+    generic,
+    geode,
+    goldmont,
+    goldmont_plus,
+    llvm_goldmont_plus,
+    gracemont,
+    grandridge,
+    graniterapids,
+    graniterapids_d,
+    llvm_graniterapids_d,
+    haswell,
+    i386,
+    i486,
+    i586,
+    i686,
+    icelake_client,
+    icelake_server,
+    llvm_icelake_client,
+    llvm_icelake_server,
+    ivybridge,
+    k6,
+    k6_2,
+    k6_3,
+    k8,
+    k8_sse3,
+    knl,
+    knm,
+    lakemont,
+    lunarlake,
+    meteorlake,
+    mic_avx512,
+    nehalem,
+    nocona,
+    opteron,
+    opteron_sse3,
+    pantherlake,
+    penryn,
+    pentium,
+    pentium_m,
+    pentium_mmx,
+    pentium2,
+    pentium3,
+    pentium3m,
+    pentium4,
+    pentium4m,
+    pentium_4,
+    pentium_4_sse3,
+    pentium_ii,
+    pentium_iii,
+    pentium_iii_no_xmm_regs,
+    llvm_pentium_m,
+    llvm_pentium_mmx,
+    pentium_pro,
+    pentiumpro,
+    prescott,
+    raptorlake,
+    rocketlake,
+    sandybridge,
+    sapphirerapids,
+    sierraforest,
+    silvermont,
+    skx,
+    skylake,
+    skylake_avx512,
+    llvm_skylake_avx512,
+    slm,
+    tigerlake,
+    tremont,
+    westmere,
+    winchip_c6,
+    winchip2,
+    x86_64,
+    x86_64_v2,
+    x86_64_v3,
+    x86_64_v4,
+    yonah,
+    zen1,
+    zen2,
+    zen3,
+    zen4,
+    zen5,
+}
+
+derive Clone, Copy, Eq for Cpu;
+
+impl Cpu {
+    pub const znver1: Cpu = Cpu.zen1;
+    pub const znver2: Cpu = Cpu.zen2;
+    pub const znver3: Cpu = Cpu.zen3;
+    pub const znver4: Cpu = Cpu.zen4;
+    pub const znver5: Cpu = Cpu.zen5;
+    pub const COUNT: usize = 129;
+
+    pub fn at(index: usize) -> ?Self {
+        return null while index >= Self.COUNT;
+        PROCESSORS[index].cpu.*
+    }
+
+    pub fn model(self) -> Model = PROCESSORS[meta.enums.enum_variant_index(self.ref)].model.*;
+
+    -- Scheduling is independent of whether the target ISA enables this opcode.
+    pub fn resolve(self, op: Instruction) -> Resolution {
+        let id? = op.schedule() else { return .no_class; }
+        self.model().resolve(id)
+    }
+
+    pub fn schedule(self, op: Instruction) -> ?Schedule {
+        self.resolve(op) match {
+            .known(cost) => cost,
+            _ => null,
+        }
+    }
+}
+
+struct Processor {
+    cpu: Cpu,
+    model: Model,
+}
+
+derive Clone, Copy for Processor;
+
+unsafe impl Sync for Processor {}
+
+static PROCESSORS: Array<Processor, Cpu.COUNT> =
+    [
+        Processor { cpu: .alderlake, model: .alderlake_p },
+        Processor { cpu: .amdfam10, model: .generic },
+        Processor { cpu: .arrowlake, model: .alderlake_p },
+        Processor { cpu: .arrowlake_s, model: .alderlake_p },
+        Processor { cpu: .llvm_arrowlake_s, model: .alderlake_p },
+        Processor { cpu: .athlon, model: .generic },
+        Processor { cpu: .athlon_4, model: .generic },
+        Processor { cpu: .athlon_fx, model: .generic },
+        Processor { cpu: .athlon_mp, model: .generic },
+        Processor { cpu: .athlon_tbird, model: .generic },
+        Processor { cpu: .athlon_xp, model: .generic },
+        Processor { cpu: .athlon64, model: .generic },
+        Processor { cpu: .athlon64_sse3, model: .generic },
+        Processor { cpu: .atom, model: .atom },
+        Processor { cpu: .atom_sse4_2, model: .slm },
+        Processor { cpu: .atom_sse4_2_movbe, model: .slm },
+        Processor { cpu: .barcelona, model: .generic },
+        Processor { cpu: .bdver1, model: .bd_ver2 },
+        Processor { cpu: .bdver2, model: .bd_ver2 },
+        Processor { cpu: .bdver3, model: .bd_ver2 },
+        Processor { cpu: .bdver4, model: .zen1 },
+        Processor { cpu: .bonnell, model: .atom },
+        Processor { cpu: .broadwell, model: .broadwell },
+        Processor { cpu: .btver1, model: .generic },
+        Processor { cpu: .btver2, model: .bt_ver2 },
+        Processor { cpu: .c3, model: .generic },
+        Processor { cpu: .c3_2, model: .generic },
+        Processor { cpu: .cannonlake, model: .skylake_server },
+        Processor { cpu: .cascadelake, model: .skylake_server },
+        Processor { cpu: .clearwaterforest, model: .alderlake_p },
+        Processor { cpu: .cooperlake, model: .skylake_server },
+        Processor { cpu: .core_avx_i, model: .sandy_bridge },
+        Processor { cpu: .core_avx2, model: .haswell },
+        Processor { cpu: .core2, model: .sandy_bridge },
+        Processor { cpu: .core_2_duo_sse4_1, model: .sandy_bridge },
+        Processor { cpu: .core_2_duo_ssse3, model: .sandy_bridge },
+        Processor { cpu: .core_2nd_gen_avx, model: .sandy_bridge },
+        Processor { cpu: .core_3rd_gen_avx, model: .sandy_bridge },
+        Processor { cpu: .core_4th_gen_avx, model: .haswell },
+        Processor { cpu: .core_4th_gen_avx_tsx, model: .haswell },
+        Processor { cpu: .core_5th_gen_avx, model: .broadwell },
+        Processor { cpu: .core_5th_gen_avx_tsx, model: .broadwell },
+        Processor { cpu: .core_aes_pclmulqdq, model: .sandy_bridge },
+        Processor { cpu: .core_i7_sse4_2, model: .sandy_bridge },
+        Processor { cpu: .corei7, model: .sandy_bridge },
+        Processor { cpu: .corei7_avx, model: .sandy_bridge },
+        Processor { cpu: .diamondrapids, model: .sapphire_rapids },
+        Processor { cpu: .emeraldrapids, model: .sapphire_rapids },
+        Processor { cpu: .generic, model: .sandy_bridge },
+        Processor { cpu: .geode, model: .generic },
+        Processor { cpu: .goldmont, model: .slm },
+        Processor { cpu: .goldmont_plus, model: .slm },
+        Processor { cpu: .llvm_goldmont_plus, model: .slm },
+        Processor { cpu: .gracemont, model: .alderlake_p },
+        Processor { cpu: .grandridge, model: .alderlake_p },
+        Processor { cpu: .graniterapids, model: .sapphire_rapids },
+        Processor { cpu: .graniterapids_d, model: .sapphire_rapids },
+        Processor { cpu: .llvm_graniterapids_d, model: .sapphire_rapids },
+        Processor { cpu: .haswell, model: .haswell },
+        Processor { cpu: .i386, model: .generic },
+        Processor { cpu: .i486, model: .generic },
+        Processor { cpu: .i586, model: .generic },
+        Processor { cpu: .i686, model: .generic },
+        Processor { cpu: .icelake_client, model: .ice_lake },
+        Processor { cpu: .icelake_server, model: .ice_lake },
+        Processor { cpu: .llvm_icelake_client, model: .ice_lake },
+        Processor { cpu: .llvm_icelake_server, model: .ice_lake },
+        Processor { cpu: .ivybridge, model: .sandy_bridge },
+        Processor { cpu: .k6, model: .generic },
+        Processor { cpu: .k6_2, model: .generic },
+        Processor { cpu: .k6_3, model: .generic },
+        Processor { cpu: .k8, model: .generic },
+        Processor { cpu: .k8_sse3, model: .generic },
+        Processor { cpu: .knl, model: .haswell },
+        Processor { cpu: .knm, model: .haswell },
+        Processor { cpu: .lakemont, model: .generic },
+        Processor { cpu: .lunarlake, model: .lunarlake_p },
+        Processor { cpu: .meteorlake, model: .alderlake_p },
+        Processor { cpu: .mic_avx512, model: .haswell },
+        Processor { cpu: .nehalem, model: .sandy_bridge },
+        Processor { cpu: .nocona, model: .generic_post_ra },
+        Processor { cpu: .opteron, model: .generic },
+        Processor { cpu: .opteron_sse3, model: .generic },
+        Processor { cpu: .pantherlake, model: .alderlake_p },
+        Processor { cpu: .penryn, model: .sandy_bridge },
+        Processor { cpu: .pentium, model: .generic },
+        Processor { cpu: .pentium_m, model: .generic_post_ra },
+        Processor { cpu: .pentium_mmx, model: .generic },
+        Processor { cpu: .pentium2, model: .generic },
+        Processor { cpu: .pentium3, model: .generic },
+        Processor { cpu: .pentium3m, model: .generic },
+        Processor { cpu: .pentium4, model: .generic_post_ra },
+        Processor { cpu: .pentium4m, model: .generic_post_ra },
+        Processor { cpu: .pentium_4, model: .generic_post_ra },
+        Processor { cpu: .pentium_4_sse3, model: .generic_post_ra },
+        Processor { cpu: .pentium_ii, model: .generic },
+        Processor { cpu: .pentium_iii, model: .generic },
+        Processor { cpu: .pentium_iii_no_xmm_regs, model: .generic },
+        Processor { cpu: .llvm_pentium_m, model: .generic_post_ra },
+        Processor { cpu: .llvm_pentium_mmx, model: .generic },
+        Processor { cpu: .pentium_pro, model: .generic },
+        Processor { cpu: .pentiumpro, model: .generic },
+        Processor { cpu: .prescott, model: .generic_post_ra },
+        Processor { cpu: .raptorlake, model: .alderlake_p },
+        Processor { cpu: .rocketlake, model: .ice_lake },
+        Processor { cpu: .sandybridge, model: .sandy_bridge },
+        Processor { cpu: .sapphirerapids, model: .sapphire_rapids },
+        Processor { cpu: .sierraforest, model: .alderlake_p },
+        Processor { cpu: .silvermont, model: .slm },
+        Processor { cpu: .skx, model: .skylake_server },
+        Processor { cpu: .skylake, model: .skylake_client },
+        Processor { cpu: .skylake_avx512, model: .skylake_server },
+        Processor { cpu: .llvm_skylake_avx512, model: .skylake_server },
+        Processor { cpu: .slm, model: .slm },
+        Processor { cpu: .tigerlake, model: .ice_lake },
+        Processor { cpu: .tremont, model: .slm },
+        Processor { cpu: .westmere, model: .sandy_bridge },
+        Processor { cpu: .winchip_c6, model: .generic },
+        Processor { cpu: .winchip2, model: .generic },
+        Processor { cpu: .x86_64, model: .sandy_bridge },
+        Processor { cpu: .x86_64_v2, model: .sandy_bridge },
+        Processor { cpu: .x86_64_v3, model: .haswell },
+        Processor { cpu: .x86_64_v4, model: .skylake_server },
+        Processor { cpu: .yonah, model: .sandy_bridge },
+        Processor { cpu: .zen1, model: .zen1 },
+        Processor { cpu: .zen2, model: .zen2 },
+        Processor { cpu: .zen3, model: .zen3 },
+        Processor { cpu: .zen4, model: .zen4 },
+        Processor { cpu: .zen5, model: .zen4 },
+    ];
+
+pub enum Model {
+    none,
+    alderlake_p,
+    generic,
+    atom,
+    slm,
+    bd_ver2,
+    zen1,
+    broadwell,
+    bt_ver2,
+    skylake_server,
+    sandy_bridge,
+    haswell,
+    sapphire_rapids,
+    ice_lake,
+    lunarlake_p,
+    generic_post_ra,
+    skylake_client,
+    zen2,
+    zen3,
+    zen4,
+}
+
+derive Clone, Copy, Eq for Model;
+
+pub struct ModelInfo {
+    pub issue_width: u8,
+    pub micro_op_buffer: u16,
+    pub loop_micro_op_buffer: u16,
+    pub load_latency: u8,
+    pub high_latency: u8,
+    pub mispredict_penalty: u8,
+    pub complete: bool,
+    pub post_ra: bool,
+    pub intervals: bool,
+    pub class_count: u16,
+    pub resource_count: u8,
+    pub defaults: Defaults,
+    class_base: u16,
+    resource_base: u16,
+}
+
+-- True fields were filled from LLVM's generic scheduling defaults.
+pub struct Defaults {
+    pub issue_width: bool,
+    pub micro_op_buffer: bool,
+    pub loop_micro_op_buffer: bool,
+    pub load_latency: bool,
+    pub high_latency: bool,
+    pub mispredict_penalty: bool,
+}
+
+derive Clone, Copy for Defaults;
+derive Clone, Copy for ModelInfo;
+
+unsafe impl Sync for ModelInfo {}
+
+impl Model {
+    pub fn info(self) -> ModelInfo = MODELS[meta.enums.enum_variant_index(self.ref)].*;
+
+    -- Zero-based public indices skip LLVM's InvalidUnit placeholder.
+    pub fn resource(self, index: usize) -> ?Resource {
+        let info = self.info();
+        return null while index >= info.resource_count.as(usize);
+        resources.get(info.resource_base.as(usize) + index)
+    }
+
+    pub fn resolve(self, id: ScheduleClass) -> Resolution {
+        let info = self.info();
+        return .no_model while info.class_count == 0u16;
+        let index = id.number();
+        return .invalid while index >= info.class_count;
+        classes.resolve(info.class_base.as(usize) + index.as(usize))
+    }
+}
+
+static MODELS: Array<ModelInfo, 20> =
+    [
+        ModelInfo {
+            issue_width: 1,
+            micro_op_buffer: 0,
+            loop_micro_op_buffer: 0,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 10,
+            complete: false,
+            post_ra: false,
+            intervals: false,
+            class_count: 0,
+            resource_count: 0,
+            defaults: Defaults {
+                issue_width: true,
+                micro_op_buffer: true,
+                loop_micro_op_buffer: true,
+                load_latency: true,
+                high_latency: true,
+                mispredict_penalty: true,
+            },
+            class_base: 0,
+            resource_base: 0,
+        },
+        ModelInfo {
+            issue_width: 6,
+            micro_op_buffer: 512,
+            loop_micro_op_buffer: 72,
+            load_latency: 5,
+            high_latency: 10,
+            mispredict_penalty: 14,
+            complete: false,
+            post_ra: false,
+            intervals: false,
+            class_count: 2548,
+            resource_count: 29,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 0,
+            resource_base: 0,
+        },
+        ModelInfo {
+            issue_width: 4,
+            micro_op_buffer: 32,
+            loop_micro_op_buffer: 0,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 10,
+            complete: false,
+            post_ra: false,
+            intervals: false,
+            class_count: 0,
+            resource_count: 0,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: true,
+                load_latency: false,
+                high_latency: false,
+                mispredict_penalty: true,
+            },
+            class_base: 2560,
+            resource_base: 29,
+        },
+        ModelInfo {
+            issue_width: 2,
+            micro_op_buffer: 0,
+            loop_micro_op_buffer: 10,
+            load_latency: 3,
+            high_latency: 30,
+            mispredict_penalty: 10,
+            complete: false,
+            post_ra: true,
+            intervals: false,
+            class_count: 2548,
+            resource_count: 3,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: false,
+                mispredict_penalty: true,
+            },
+            class_base: 2560,
+            resource_base: 29,
+        },
+        ModelInfo {
+            issue_width: 2,
+            micro_op_buffer: 32,
+            loop_micro_op_buffer: 10,
+            load_latency: 3,
+            high_latency: 10,
+            mispredict_penalty: 10,
+            complete: false,
+            post_ra: true,
+            intervals: false,
+            class_count: 2548,
+            resource_count: 10,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 5120,
+            resource_base: 32,
+        },
+        ModelInfo {
+            issue_width: 4,
+            micro_op_buffer: 128,
+            loop_micro_op_buffer: 0,
+            load_latency: 4,
+            high_latency: 25,
+            mispredict_penalty: 20,
+            complete: false,
+            post_ra: true,
+            intervals: false,
+            class_count: 2548,
+            resource_count: 24,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: true,
+                load_latency: false,
+                high_latency: false,
+                mispredict_penalty: false,
+            },
+            class_base: 7680,
+            resource_base: 42,
+        },
+        ModelInfo {
+            issue_width: 4,
+            micro_op_buffer: 192,
+            loop_micro_op_buffer: 0,
+            load_latency: 4,
+            high_latency: 25,
+            mispredict_penalty: 17,
+            complete: false,
+            post_ra: true,
+            intervals: false,
+            class_count: 2548,
+            resource_count: 23,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: true,
+                load_latency: false,
+                high_latency: false,
+                mispredict_penalty: false,
+            },
+            class_base: 10240,
+            resource_base: 66,
+        },
+        ModelInfo {
+            issue_width: 4,
+            micro_op_buffer: 192,
+            loop_micro_op_buffer: 50,
+            load_latency: 5,
+            high_latency: 10,
+            mispredict_penalty: 16,
+            complete: false,
+            post_ra: false,
+            intervals: false,
+            class_count: 2548,
+            resource_count: 23,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 12800,
+            resource_base: 89,
+        },
+        ModelInfo {
+            issue_width: 2,
+            micro_op_buffer: 64,
+            loop_micro_op_buffer: 0,
+            load_latency: 5,
+            high_latency: 25,
+            mispredict_penalty: 14,
+            complete: false,
+            post_ra: true,
+            intervals: false,
+            class_count: 2548,
+            resource_count: 19,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: true,
+                load_latency: false,
+                high_latency: false,
+                mispredict_penalty: false,
+            },
+            class_base: 15360,
+            resource_base: 112,
+        },
+        ModelInfo {
+            issue_width: 6,
+            micro_op_buffer: 224,
+            loop_micro_op_buffer: 50,
+            load_latency: 5,
+            high_latency: 10,
+            mispredict_penalty: 14,
+            complete: false,
+            post_ra: false,
+            intervals: false,
+            class_count: 2548,
+            resource_count: 23,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 17920,
+            resource_base: 131,
+        },
+        ModelInfo {
+            issue_width: 4,
+            micro_op_buffer: 168,
+            loop_micro_op_buffer: 28,
+            load_latency: 5,
+            high_latency: 10,
+            mispredict_penalty: 16,
+            complete: false,
+            post_ra: false,
+            intervals: false,
+            class_count: 2548,
+            resource_count: 12,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 20480,
+            resource_base: 154,
+        },
+        ModelInfo {
+            issue_width: 4,
+            micro_op_buffer: 192,
+            loop_micro_op_buffer: 50,
+            load_latency: 5,
+            high_latency: 10,
+            mispredict_penalty: 16,
+            complete: false,
+            post_ra: false,
+            intervals: false,
+            class_count: 2548,
+            resource_count: 23,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 23040,
+            resource_base: 166,
+        },
+        ModelInfo {
+            issue_width: 6,
+            micro_op_buffer: 512,
+            loop_micro_op_buffer: 72,
+            load_latency: 5,
+            high_latency: 10,
+            mispredict_penalty: 14,
+            complete: false,
+            post_ra: false,
+            intervals: false,
+            class_count: 2548,
+            resource_count: 29,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 25600,
+            resource_base: 189,
+        },
+        ModelInfo {
+            issue_width: 6,
+            micro_op_buffer: 352,
+            loop_micro_op_buffer: 50,
+            load_latency: 5,
+            high_latency: 10,
+            mispredict_penalty: 14,
+            complete: false,
+            post_ra: false,
+            intervals: false,
+            class_count: 2548,
+            resource_count: 26,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 28160,
+            resource_base: 218,
+        },
+        ModelInfo {
+            issue_width: 8,
+            micro_op_buffer: 792,
+            loop_micro_op_buffer: 200,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 14,
+            complete: false,
+            post_ra: false,
+            intervals: false,
+            class_count: 2548,
+            resource_count: 30,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 30720,
+            resource_base: 244,
+        },
+        ModelInfo {
+            issue_width: 4,
+            micro_op_buffer: 32,
+            loop_micro_op_buffer: 0,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 10,
+            complete: false,
+            post_ra: true,
+            intervals: false,
+            class_count: 0,
+            resource_count: 0,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: true,
+                load_latency: false,
+                high_latency: false,
+                mispredict_penalty: true,
+            },
+            class_base: 33280,
+            resource_base: 274,
+        },
+        ModelInfo {
+            issue_width: 6,
+            micro_op_buffer: 224,
+            loop_micro_op_buffer: 50,
+            load_latency: 5,
+            high_latency: 10,
+            mispredict_penalty: 14,
+            complete: false,
+            post_ra: false,
+            intervals: false,
+            class_count: 2548,
+            resource_count: 23,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 33280,
+            resource_base: 274,
+        },
+        ModelInfo {
+            issue_width: 4,
+            micro_op_buffer: 224,
+            loop_micro_op_buffer: 0,
+            load_latency: 4,
+            high_latency: 25,
+            mispredict_penalty: 17,
+            complete: false,
+            post_ra: true,
+            intervals: false,
+            class_count: 2548,
+            resource_count: 24,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: true,
+                load_latency: false,
+                high_latency: false,
+                mispredict_penalty: false,
+            },
+            class_base: 35840,
+            resource_base: 297,
+        },
+        ModelInfo {
+            issue_width: 6,
+            micro_op_buffer: 256,
+            loop_micro_op_buffer: 96,
+            load_latency: 4,
+            high_latency: 25,
+            mispredict_penalty: 13,
+            complete: true,
+            post_ra: true,
+            intervals: false,
+            class_count: 2548,
+            resource_count: 39,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: false,
+                mispredict_penalty: false,
+            },
+            class_base: 38400,
+            resource_base: 321,
+        },
+        ModelInfo {
+            issue_width: 6,
+            micro_op_buffer: 320,
+            loop_micro_op_buffer: 108,
+            load_latency: 4,
+            high_latency: 25,
+            mispredict_penalty: 13,
+            complete: true,
+            post_ra: true,
+            intervals: false,
+            class_count: 2548,
+            resource_count: 44,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: false,
+                mispredict_penalty: false,
+            },
+            class_base: 40960,
+            resource_base: 360,
+        },
+    ];
+
+-- A variant needs target or operand information before a cost can be assigned.
+pub enum Resolution {
+    no_class,
+    no_model,
+    invalid,
+    variant,
+    known(Schedule),
+}
+
+derive Clone, Copy for Resolution;
+
+pub struct Schedule {
+    pub model: Model,
+    pub micro_ops: u8,
+    pub begin_group: bool = false,
+    pub end_group: bool = false,
+    pub retire_ooo: bool = false,
+    writes: Range<u16>,
+    occupancy: Range<u16>,
+    reads: Range<u16>,
+}
+
+derive Clone, Copy for Schedule;
+
+unsafe impl Sync for Schedule {}
+
+impl Schedule {
+    pub fn write_count(self) -> usize = (self.writes.end - self.writes.start).as(usize);
+    pub fn read_count(self) -> usize = (self.reads.end - self.reads.start).as(usize);
+    pub fn resource_count(self) -> usize = (self.occupancy.end - self.occupancy.start).as(usize);
+
+    -- Output order follows LLVM's write latency list. Negative means unknown.
+    pub fn latency(self, output: usize) -> ?u16 {
+        let w? = self.write_latency(output) else { return null; }
+        return null while w.cycles < 0i16;
+        w.cycles.as(u16)
+    }
+
+    pub fn write_latency(self, index: usize) -> ?WriteLatency {
+        return null while index >= self.write_count();
+        timing.write(self.writes.start.as(usize) + index)
+    }
+
+    pub fn read_advance(self, index: usize) -> ?ReadAdvance {
+        return null while index >= self.read_count();
+        timing.advance(self.reads.start.as(usize) + index)
+    }
+
+    pub fn resource_use(self, index: usize) -> ?ResourceUse {
+        return null while index >= self.resource_count();
+        resources.usage(self.model, self.occupancy.start.as(usize) + index)
+    }
+
+    -- LLVM MC instruction latency is the maximum over all definitions.
+    pub fn max_latency(self) -> ?u16 {
+        var cycles = 0u16;
+        for i in 0usize..self.write_count() {
+            let value? = self.latency(i) else { return null; }
+            if value > cycles {
+                cycles = value;
+            }
+        }
+        cycles
+    }
+
+    -- Match the first advance for this operand and producer (zero is a wildcard).
+    pub fn read_advance_cycles(self, operand: u8, write_id: u16) -> i16 {
+        for i in 0usize..self.read_count() {
+            let item = self.read_advance(i).unwrap();
+            if item.use_index == operand and (item.write_id == 0u16 or item.write_id == write_id) {
+                return item.cycles;
+            }
+        }
+        0i16
+    }
+
+    -- LLVM MC reciprocal throughput, expressed as an exact cycles/instructions ratio.
+    pub fn reciprocal_throughput(self) -> Throughput {
+        var cycles = 0u16;
+        var units = 1u16;
+        for i in 0usize..self.resource_count() {
+            let use_slot = self.resource_use(i).unwrap();
+            if use_slot.release > use_slot.acquire {
+                let duration = use_slot.release - use_slot.acquire;
+                let count = use_slot.resource.units.as(u16);
+                if duration.as(u32) * units.as(u32) > cycles.as(u32) * count.as(u32) {
+                    cycles = duration;
+                    units = count;
+                }
+            }
+        }
+        if cycles == 0u16 {
+            cycles = self.micro_ops.as(u16);
+            units = self.model.info().issue_width.as(u16);
+        }
+        var a = cycles;
+        var b = units;
+        while b != 0u16 {
+            let remainder = a % b;
+            a = b;
+            b = remainder;
+        }
+        Throughput { cycles: cycles / a, instructions: units / a }
+    }
+}
+
+pub struct Throughput {
+    pub cycles: u16,
+    pub instructions: u16,
+}
+
+derive Clone, Copy, Eq for Throughput;

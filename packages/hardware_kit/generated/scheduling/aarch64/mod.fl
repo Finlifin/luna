@@ -1,0 +1,988 @@
+-- LLVM 21.1.8 aarch64 scheduling data. See ../../../LICENSE-LLVM.
+use ..aarch64.{Instruction, ScheduleClass}
+use std.prelude.*;
+pub use resources.{Resource, ResourceKind, ResourceUse}
+pub use timing.{ReadAdvance, WriteLatency}
+
+pub enum Cpu {
+    a64fx,
+    ampere1,
+    ampere1a,
+    ampere1b,
+    apple_a10,
+    apple_a11,
+    apple_a12,
+    apple_a13,
+    apple_a14,
+    apple_a15,
+    apple_a16,
+    apple_a17,
+    apple_a7,
+    apple_m4,
+    carmel,
+    cortex_a320,
+    cortex_a34,
+    cortex_a35,
+    cortex_a510,
+    cortex_a520,
+    cortex_a520ae,
+    cortex_a53,
+    cortex_a55,
+    cortex_a57,
+    cortex_a65,
+    cortex_a65ae,
+    cortex_a710,
+    cortex_a715,
+    cortex_a72,
+    cortex_a720,
+    cortex_a720ae,
+    cortex_a725,
+    cortex_a73,
+    cortex_a75,
+    cortex_a76,
+    cortex_a76ae,
+    cortex_a77,
+    cortex_a78,
+    cortex_a78ae,
+    cortex_a78c,
+    cortex_r82,
+    cortex_r82ae,
+    cortex_x1,
+    cortex_x1c,
+    cortex_x2,
+    cortex_x3,
+    cortex_x4,
+    cortex_x925,
+    exynos_m3,
+    exynos_m4,
+    exynos_m5,
+    falkor,
+    fujitsu_monaka,
+    gb10,
+    generic,
+    grace,
+    kryo,
+    neoverse_512tvb,
+    neoverse_e1,
+    neoverse_n1,
+    neoverse_n2,
+    neoverse_n3,
+    neoverse_v1,
+    neoverse_v2,
+    neoverse_v3,
+    neoverse_v3ae,
+    olympus,
+    oryon_1,
+    saphira,
+    thunderx,
+    thunderx2t99,
+    thunderx3t110,
+    thunderxt81,
+    thunderxt83,
+    thunderxt88,
+    tsv110,
+}
+
+derive Clone, Copy, Eq for Cpu;
+
+impl Cpu {
+    pub const apple_s4: Cpu = Cpu.apple_a12;
+    pub const apple_s5: Cpu = Cpu.apple_a12;
+    pub const apple_s6: Cpu = Cpu.apple_a13;
+    pub const apple_s7: Cpu = Cpu.apple_a13;
+    pub const apple_s8: Cpu = Cpu.apple_a13;
+    pub const apple_m1: Cpu = Cpu.apple_a14;
+    pub const apple_m2: Cpu = Cpu.apple_a15;
+    pub const apple_m3: Cpu = Cpu.apple_a16;
+    pub const apple_s10: Cpu = Cpu.apple_a16;
+    pub const apple_s9: Cpu = Cpu.apple_a16;
+    pub const apple_a8: Cpu = Cpu.apple_a7;
+    pub const apple_a9: Cpu = Cpu.apple_a7;
+    pub const cyclone: Cpu = Cpu.apple_a7;
+    pub const apple_a18: Cpu = Cpu.apple_m4;
+    pub const apple_latest: Cpu = Cpu.apple_m4;
+    pub const cobalt_100: Cpu = Cpu.neoverse_n2;
+    pub const COUNT: usize = 76;
+
+    pub fn at(index: usize) -> ?Self {
+        return null while index >= Self.COUNT;
+        PROCESSORS[index].cpu.*
+    }
+
+    pub fn model(self) -> Model = PROCESSORS[meta.enums.enum_variant_index(self.ref)].model.*;
+
+    -- Scheduling is independent of whether the target ISA enables this opcode.
+    pub fn resolve(self, op: Instruction) -> Resolution {
+        let id? = op.schedule() else { return .no_class; }
+        self.model().resolve(id)
+    }
+
+    pub fn schedule(self, op: Instruction) -> ?Schedule {
+        self.resolve(op) match {
+            .known(cost) => cost,
+            _ => null,
+        }
+    }
+}
+
+struct Processor {
+    cpu: Cpu,
+    model: Model,
+}
+
+derive Clone, Copy for Processor;
+
+unsafe impl Sync for Processor {}
+
+static PROCESSORS: Array<Processor, Cpu.COUNT> =
+    [
+        Processor { cpu: .a64fx, model: .a64_fx },
+        Processor { cpu: .ampere1, model: .ampere1 },
+        Processor { cpu: .ampere1a, model: .ampere1 },
+        Processor { cpu: .ampere1b, model: .ampere1_b },
+        Processor { cpu: .apple_a10, model: .cyclone },
+        Processor { cpu: .apple_a11, model: .cyclone },
+        Processor { cpu: .apple_a12, model: .cyclone },
+        Processor { cpu: .apple_a13, model: .cyclone },
+        Processor { cpu: .apple_a14, model: .cyclone },
+        Processor { cpu: .apple_a15, model: .cyclone },
+        Processor { cpu: .apple_a16, model: .cyclone },
+        Processor { cpu: .apple_a17, model: .cyclone },
+        Processor { cpu: .apple_a7, model: .cyclone },
+        Processor { cpu: .apple_m4, model: .cyclone },
+        Processor { cpu: .carmel, model: .none },
+        Processor { cpu: .cortex_a320, model: .cortex_a320 },
+        Processor { cpu: .cortex_a34, model: .cortex_a53 },
+        Processor { cpu: .cortex_a35, model: .cortex_a53 },
+        Processor { cpu: .cortex_a510, model: .cortex_a510 },
+        Processor { cpu: .cortex_a520, model: .cortex_a510 },
+        Processor { cpu: .cortex_a520ae, model: .cortex_a510 },
+        Processor { cpu: .cortex_a53, model: .cortex_a53 },
+        Processor { cpu: .cortex_a55, model: .cortex_a55 },
+        Processor { cpu: .cortex_a57, model: .cortex_a57 },
+        Processor { cpu: .cortex_a65, model: .cortex_a53 },
+        Processor { cpu: .cortex_a65ae, model: .cortex_a53 },
+        Processor { cpu: .cortex_a710, model: .neoverse_n2 },
+        Processor { cpu: .cortex_a715, model: .neoverse_n2 },
+        Processor { cpu: .cortex_a72, model: .cortex_a57 },
+        Processor { cpu: .cortex_a720, model: .neoverse_n2 },
+        Processor { cpu: .cortex_a720ae, model: .neoverse_n2 },
+        Processor { cpu: .cortex_a725, model: .neoverse_n3 },
+        Processor { cpu: .cortex_a73, model: .cortex_a57 },
+        Processor { cpu: .cortex_a75, model: .cortex_a57 },
+        Processor { cpu: .cortex_a76, model: .cortex_a57 },
+        Processor { cpu: .cortex_a76ae, model: .cortex_a57 },
+        Processor { cpu: .cortex_a77, model: .cortex_a57 },
+        Processor { cpu: .cortex_a78, model: .cortex_a57 },
+        Processor { cpu: .cortex_a78ae, model: .cortex_a57 },
+        Processor { cpu: .cortex_a78c, model: .cortex_a57 },
+        Processor { cpu: .cortex_r82, model: .cortex_a55 },
+        Processor { cpu: .cortex_r82ae, model: .cortex_a55 },
+        Processor { cpu: .cortex_x1, model: .neoverse_v1 },
+        Processor { cpu: .cortex_x1c, model: .neoverse_v1 },
+        Processor { cpu: .cortex_x2, model: .neoverse_v2 },
+        Processor { cpu: .cortex_x3, model: .neoverse_v2 },
+        Processor { cpu: .cortex_x4, model: .neoverse_v2 },
+        Processor { cpu: .cortex_x925, model: .neoverse_v2 },
+        Processor { cpu: .exynos_m3, model: .exynos_m3 },
+        Processor { cpu: .exynos_m4, model: .exynos_m4 },
+        Processor { cpu: .exynos_m5, model: .exynos_m5 },
+        Processor { cpu: .falkor, model: .falkor },
+        Processor { cpu: .fujitsu_monaka, model: .a64_fx },
+        Processor { cpu: .gb10, model: .neoverse_v2 },
+        Processor { cpu: .generic, model: .cortex_a510 },
+        Processor { cpu: .grace, model: .neoverse_v2 },
+        Processor { cpu: .kryo, model: .kryo },
+        Processor { cpu: .neoverse_512tvb, model: .neoverse_v1 },
+        Processor { cpu: .neoverse_e1, model: .cortex_a53 },
+        Processor { cpu: .neoverse_n1, model: .neoverse_n1 },
+        Processor { cpu: .neoverse_n2, model: .neoverse_n2 },
+        Processor { cpu: .neoverse_n3, model: .neoverse_n3 },
+        Processor { cpu: .neoverse_v1, model: .neoverse_v1 },
+        Processor { cpu: .neoverse_v2, model: .neoverse_v2 },
+        Processor { cpu: .neoverse_v3, model: .neoverse_v2 },
+        Processor { cpu: .neoverse_v3ae, model: .neoverse_v2 },
+        Processor { cpu: .olympus, model: .neoverse_v2 },
+        Processor { cpu: .oryon_1, model: .oryon },
+        Processor { cpu: .saphira, model: .falkor },
+        Processor { cpu: .thunderx, model: .thunder_xt8_x },
+        Processor { cpu: .thunderx2t99, model: .thunder_x2_t99 },
+        Processor { cpu: .thunderx3t110, model: .thunder_x3_t110 },
+        Processor { cpu: .thunderxt81, model: .thunder_xt8_x },
+        Processor { cpu: .thunderxt83, model: .thunder_xt8_x },
+        Processor { cpu: .thunderxt88, model: .thunder_xt8_x },
+        Processor { cpu: .tsv110, model: .tsv110 },
+    ];
+
+pub enum Model {
+    none,
+    a64_fx,
+    ampere1,
+    ampere1_b,
+    cyclone,
+    cortex_a320,
+    cortex_a53,
+    cortex_a510,
+    cortex_a55,
+    cortex_a57,
+    neoverse_n2,
+    neoverse_n3,
+    neoverse_v1,
+    neoverse_v2,
+    exynos_m3,
+    exynos_m4,
+    exynos_m5,
+    falkor,
+    kryo,
+    neoverse_n1,
+    oryon,
+    thunder_xt8_x,
+    thunder_x2_t99,
+    thunder_x3_t110,
+    tsv110,
+}
+
+derive Clone, Copy, Eq for Model;
+
+pub struct ModelInfo {
+    pub issue_width: u8,
+    pub micro_op_buffer: u16,
+    pub loop_micro_op_buffer: u16,
+    pub load_latency: u8,
+    pub high_latency: u8,
+    pub mispredict_penalty: u8,
+    pub complete: bool,
+    pub post_ra: bool,
+    pub intervals: bool,
+    pub class_count: u16,
+    pub resource_count: u8,
+    pub defaults: Defaults,
+    class_base: u16,
+    resource_base: u16,
+}
+
+-- True fields were filled from LLVM's generic scheduling defaults.
+pub struct Defaults {
+    pub issue_width: bool,
+    pub micro_op_buffer: bool,
+    pub loop_micro_op_buffer: bool,
+    pub load_latency: bool,
+    pub high_latency: bool,
+    pub mispredict_penalty: bool,
+}
+
+derive Clone, Copy for Defaults;
+derive Clone, Copy for ModelInfo;
+
+unsafe impl Sync for ModelInfo {}
+
+impl Model {
+    pub fn info(self) -> ModelInfo = MODELS[meta.enums.enum_variant_index(self.ref)].*;
+
+    -- Zero-based public indices skip LLVM's InvalidUnit placeholder.
+    pub fn resource(self, index: usize) -> ?Resource {
+        let info = self.info();
+        return null while index >= info.resource_count.as(usize);
+        resources.get(info.resource_base.as(usize) + index)
+    }
+
+    pub fn resolve(self, id: ScheduleClass) -> Resolution {
+        let info = self.info();
+        return .no_model while info.class_count == 0u16;
+        let index = id.number();
+        return .invalid while index >= info.class_count;
+        classes.resolve(info.class_base.as(usize) + index.as(usize))
+    }
+}
+
+static MODELS: Array<ModelInfo, 25> =
+    [
+        ModelInfo {
+            issue_width: 1,
+            micro_op_buffer: 0,
+            loop_micro_op_buffer: 0,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 10,
+            complete: false,
+            post_ra: false,
+            intervals: false,
+            class_count: 0,
+            resource_count: 0,
+            defaults: Defaults {
+                issue_width: true,
+                micro_op_buffer: true,
+                loop_micro_op_buffer: true,
+                load_latency: true,
+                high_latency: true,
+                mispredict_penalty: true,
+            },
+            class_base: 0,
+            resource_base: 0,
+        },
+        ModelInfo {
+            issue_width: 6,
+            micro_op_buffer: 180,
+            loop_micro_op_buffer: 128,
+            load_latency: 5,
+            high_latency: 10,
+            mispredict_penalty: 12,
+            complete: true,
+            post_ra: true,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 23,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 0,
+            resource_base: 0,
+        },
+        ModelInfo {
+            issue_width: 4,
+            micro_op_buffer: 192,
+            loop_micro_op_buffer: 32,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 10,
+            complete: false,
+            post_ra: false,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 10,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 1776,
+            resource_base: 23,
+        },
+        ModelInfo {
+            issue_width: 12,
+            micro_op_buffer: 208,
+            loop_micro_op_buffer: 32,
+            load_latency: 3,
+            high_latency: 10,
+            mispredict_penalty: 10,
+            complete: true,
+            post_ra: false,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 10,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 3552,
+            resource_base: 33,
+        },
+        ModelInfo {
+            issue_width: 6,
+            micro_op_buffer: 192,
+            loop_micro_op_buffer: 0,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 16,
+            complete: true,
+            post_ra: false,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 13,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: true,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 5328,
+            resource_base: 43,
+        },
+        ModelInfo {
+            issue_width: 1,
+            micro_op_buffer: 0,
+            loop_micro_op_buffer: 0,
+            load_latency: 5,
+            high_latency: 10,
+            mispredict_penalty: 10,
+            complete: false,
+            post_ra: true,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 9,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: true,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: true,
+            },
+            class_base: 7104,
+            resource_base: 56,
+        },
+        ModelInfo {
+            issue_width: 2,
+            micro_op_buffer: 0,
+            loop_micro_op_buffer: 0,
+            load_latency: 3,
+            high_latency: 10,
+            mispredict_penalty: 9,
+            complete: true,
+            post_ra: false,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 7,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: true,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 8880,
+            resource_base: 65,
+        },
+        ModelInfo {
+            issue_width: 3,
+            micro_op_buffer: 0,
+            loop_micro_op_buffer: 0,
+            load_latency: 3,
+            high_latency: 10,
+            mispredict_penalty: 10,
+            complete: false,
+            post_ra: true,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 15,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: true,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: true,
+            },
+            class_base: 10656,
+            resource_base: 72,
+        },
+        ModelInfo {
+            issue_width: 2,
+            micro_op_buffer: 0,
+            loop_micro_op_buffer: 0,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 8,
+            complete: false,
+            post_ra: true,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 9,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: true,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 12432,
+            resource_base: 87,
+        },
+        ModelInfo {
+            issue_width: 3,
+            micro_op_buffer: 128,
+            loop_micro_op_buffer: 16,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 14,
+            complete: true,
+            post_ra: false,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 8,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 14208,
+            resource_base: 96,
+        },
+        ModelInfo {
+            issue_width: 5,
+            micro_op_buffer: 160,
+            loop_micro_op_buffer: 16,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 10,
+            complete: true,
+            post_ra: false,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 13,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 15984,
+            resource_base: 104,
+        },
+        ModelInfo {
+            issue_width: 10,
+            micro_op_buffer: 160,
+            loop_micro_op_buffer: 16,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 10,
+            complete: true,
+            post_ra: false,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 13,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 17760,
+            resource_base: 117,
+        },
+        ModelInfo {
+            issue_width: 15,
+            micro_op_buffer: 256,
+            loop_micro_op_buffer: 16,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 11,
+            complete: true,
+            post_ra: false,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 19,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 19536,
+            resource_base: 130,
+        },
+        ModelInfo {
+            issue_width: 6,
+            micro_op_buffer: 320,
+            loop_micro_op_buffer: 16,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 10,
+            complete: true,
+            post_ra: false,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 26,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 21312,
+            resource_base: 149,
+        },
+        ModelInfo {
+            issue_width: 6,
+            micro_op_buffer: 228,
+            loop_micro_op_buffer: 40,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 16,
+            complete: true,
+            post_ra: false,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 45,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 23088,
+            resource_base: 175,
+        },
+        ModelInfo {
+            issue_width: 6,
+            micro_op_buffer: 228,
+            loop_micro_op_buffer: 48,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 16,
+            complete: true,
+            post_ra: false,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 62,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 24864,
+            resource_base: 220,
+        },
+        ModelInfo {
+            issue_width: 6,
+            micro_op_buffer: 228,
+            loop_micro_op_buffer: 60,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 15,
+            complete: true,
+            post_ra: false,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 61,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 26640,
+            resource_base: 282,
+        },
+        ModelInfo {
+            issue_width: 8,
+            micro_op_buffer: 128,
+            loop_micro_op_buffer: 16,
+            load_latency: 3,
+            high_latency: 10,
+            mispredict_penalty: 11,
+            complete: true,
+            post_ra: false,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 17,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 28416,
+            resource_base: 343,
+        },
+        ModelInfo {
+            issue_width: 5,
+            micro_op_buffer: 128,
+            loop_micro_op_buffer: 16,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 14,
+            complete: true,
+            post_ra: false,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 10,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 30192,
+            resource_base: 360,
+        },
+        ModelInfo {
+            issue_width: 8,
+            micro_op_buffer: 128,
+            loop_micro_op_buffer: 16,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 11,
+            complete: true,
+            post_ra: false,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 9,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 31968,
+            resource_base: 370,
+        },
+        ModelInfo {
+            issue_width: 14,
+            micro_op_buffer: 376,
+            loop_micro_op_buffer: 0,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 13,
+            complete: true,
+            post_ra: true,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 39,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 33744,
+            resource_base: 379,
+        },
+        ModelInfo {
+            issue_width: 2,
+            micro_op_buffer: 0,
+            loop_micro_op_buffer: 0,
+            load_latency: 3,
+            high_latency: 10,
+            mispredict_penalty: 8,
+            complete: true,
+            post_ra: true,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 7,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: true,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 35520,
+            resource_base: 418,
+        },
+        ModelInfo {
+            issue_width: 4,
+            micro_op_buffer: 180,
+            loop_micro_op_buffer: 128,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 12,
+            complete: true,
+            post_ra: true,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 14,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 37296,
+            resource_base: 425,
+        },
+        ModelInfo {
+            issue_width: 4,
+            micro_op_buffer: 70,
+            loop_micro_op_buffer: 128,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 12,
+            complete: true,
+            post_ra: true,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 22,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 39072,
+            resource_base: 439,
+        },
+        ModelInfo {
+            issue_width: 4,
+            micro_op_buffer: 128,
+            loop_micro_op_buffer: 16,
+            load_latency: 4,
+            high_latency: 10,
+            mispredict_penalty: 14,
+            complete: true,
+            post_ra: false,
+            intervals: false,
+            class_count: 1774,
+            resource_count: 10,
+            defaults: Defaults {
+                issue_width: false,
+                micro_op_buffer: false,
+                loop_micro_op_buffer: false,
+                load_latency: false,
+                high_latency: true,
+                mispredict_penalty: false,
+            },
+            class_base: 40848,
+            resource_base: 461,
+        },
+    ];
+
+-- A variant needs target or operand information before a cost can be assigned.
+pub enum Resolution {
+    no_class,
+    no_model,
+    invalid,
+    variant,
+    known(Schedule),
+}
+
+derive Clone, Copy for Resolution;
+
+pub struct Schedule {
+    pub model: Model,
+    pub micro_ops: u8,
+    pub begin_group: bool = false,
+    pub end_group: bool = false,
+    pub retire_ooo: bool = false,
+    writes: Range<u16>,
+    occupancy: Range<u16>,
+    reads: Range<u16>,
+}
+
+derive Clone, Copy for Schedule;
+
+unsafe impl Sync for Schedule {}
+
+impl Schedule {
+    pub fn write_count(self) -> usize = (self.writes.end - self.writes.start).as(usize);
+    pub fn read_count(self) -> usize = (self.reads.end - self.reads.start).as(usize);
+    pub fn resource_count(self) -> usize = (self.occupancy.end - self.occupancy.start).as(usize);
+
+    -- Output order follows LLVM's write latency list. Negative means unknown.
+    pub fn latency(self, output: usize) -> ?u16 {
+        let w? = self.write_latency(output) else { return null; }
+        return null while w.cycles < 0i16;
+        w.cycles.as(u16)
+    }
+
+    pub fn write_latency(self, index: usize) -> ?WriteLatency {
+        return null while index >= self.write_count();
+        timing.write(self.writes.start.as(usize) + index)
+    }
+
+    pub fn read_advance(self, index: usize) -> ?ReadAdvance {
+        return null while index >= self.read_count();
+        timing.advance(self.reads.start.as(usize) + index)
+    }
+
+    pub fn resource_use(self, index: usize) -> ?ResourceUse {
+        return null while index >= self.resource_count();
+        resources.usage(self.model, self.occupancy.start.as(usize) + index)
+    }
+
+    -- LLVM MC instruction latency is the maximum over all definitions.
+    pub fn max_latency(self) -> ?u16 {
+        var cycles = 0u16;
+        for i in 0usize..self.write_count() {
+            let value? = self.latency(i) else { return null; }
+            if value > cycles {
+                cycles = value;
+            }
+        }
+        cycles
+    }
+
+    -- Match the first advance for this operand and producer (zero is a wildcard).
+    pub fn read_advance_cycles(self, operand: u8, write_id: u16) -> i16 {
+        for i in 0usize..self.read_count() {
+            let item = self.read_advance(i).unwrap();
+            if item.use_index == operand and (item.write_id == 0u16 or item.write_id == write_id) {
+                return item.cycles;
+            }
+        }
+        0i16
+    }
+
+    -- LLVM MC reciprocal throughput, expressed as an exact cycles/instructions ratio.
+    pub fn reciprocal_throughput(self) -> Throughput {
+        var cycles = 0u16;
+        var units = 1u16;
+        for i in 0usize..self.resource_count() {
+            let use_slot = self.resource_use(i).unwrap();
+            if use_slot.release > use_slot.acquire {
+                let duration = use_slot.release - use_slot.acquire;
+                let count = use_slot.resource.units.as(u16);
+                if duration.as(u32) * units.as(u32) > cycles.as(u32) * count.as(u32) {
+                    cycles = duration;
+                    units = count;
+                }
+            }
+        }
+        if cycles == 0u16 {
+            cycles = self.micro_ops.as(u16);
+            units = self.model.info().issue_width.as(u16);
+        }
+        var a = cycles;
+        var b = units;
+        while b != 0u16 {
+            let remainder = a % b;
+            a = b;
+            b = remainder;
+        }
+        Throughput { cycles: cycles / a, instructions: units / a }
+    }
+}
+
+pub struct Throughput {
+    pub cycles: u16,
+    pub instructions: u16,
+}
+
+derive Clone, Copy, Eq for Throughput;
