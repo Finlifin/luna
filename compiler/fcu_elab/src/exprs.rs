@@ -16789,7 +16789,10 @@ fn finish_decl_call_with_carried_env(
                                 environment,
                                 signature,
                             } => (environment.into_iter().collect(), Some(signature)),
+                            // Forwarding a callback with an empty context yields its
+                            // bare signature, including the comptime stage qualifier.
                             TermData::Function { .. }
+                            | TermData::ComptimeFunction(_)
                             | TermData::PureFunction(_)
                             | TermData::UnsafeFunction(_) => (SmallVec::new(), Some(a_ty.core)),
                             _ => (SmallVec::new(), None),
