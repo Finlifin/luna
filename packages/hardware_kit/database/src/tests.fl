@@ -1,0 +1,70 @@
+use arena.{Arena, DatabaseErr}
+use hardware_kit.{Catalog, CatalogErr}
+use source_map.SourceMap;
+use std.prelude.*;
+
+fn module(source: str, pool: Arena) -> !DatabaseErr Arena {
+    var map = SourceMap.new();
+    let file = map.add("test.fl", source);
+    declaration.parse(map, file, pool)!
+}
+
+fn verify(db: Catalog) -> !CatalogErr void {
+    let members? = db.lookup("class", "Operation")! else { std.process.abort() }
+    std.panic.assert_eq(members.len()!, 2usize);
+    let first = members.element(0usize)!;
+    let last = members.element(1usize)!;
+    std.panic.assert_eq(first.text()!, "A");
+    std.panic.assert_eq(last.text()!, "Z");
+    let row? = db.lookup("def", "A")! else { std.process.abort() }
+    let name = row.require("!name")!;
+    let width = row.require("width")!;
+    std.panic.assert_eq(name.text()!, "A");
+    std.panic.assert_eq(width.number()!, 64usize);
+    let other? = db.lookup("def", "Z")! else { std.process.abort() }
+    let inherited = other.require("width")!;
+    std.panic.assert_eq(inherited.number()!, 32usize);
+}
+
+test merge_and_index {
+    let pool = module(
+        "pub const DATA = { kind: \"def\", defaults: { classes: [\"Operation\"], width: 32 }, records: [{ key: \"Z\", value: { x: 1 } }, { key: \"A\", value: { width: 64 } }] }",
+        Arena.new(),
+    )! {
+        _ => std.process.abort(),
+    }
+    let indexed = classes.derive_classes(pool)! {
+        _ => std.process.abort(),
+    }
+    let bytes = indexed.finish("llvm", "test", "1")! {
+        _ => std.process.abort(),
+    }
+    let db = Catalog.parse(bytes.as_slice())! {
+        _ => std.process.abort(),
+    }
+    verify(db)! {
+        _ => std.process.abort(),
+    }
+}
+
+test reject_duplicates {
+    let row = "pub const DATA = { kind: \"mc.cpu\", records: [{ key: \"x\", value: null }] }";
+    let once = module(row, Arena.new())! {
+        _ => std.process.abort(),
+    }
+    let twice = module(row, once)! {
+        _ => std.process.abort(),
+    }
+    std.panic.assert(twice.finish("schedule", "test", "1") matches error DatabaseErr.Duplicate);
+    let fields = "pub const DATA = { kind: \"def\", records: [{ key: \"x\", value: { width: 8, width: 16 } }] }";
+    std.panic.assert(module(fields, Arena.new()) matches error DatabaseErr.Duplicate);
+}
+
+test require_literal_declaration {
+    let call = "pub const DATA = { kind: \"mc.cpu\", records: [{ key: \"x\", value: f() }] }";
+    std.panic.assert(module(call, Arena.new()) matches error DatabaseErr.Declaration);
+    let bit = "pub const DATA = { kind: \"def\", records: [{ key: \"x\", value: { operand: { variable: \"x\", bit: 1 + f() } } }] }";
+    std.panic.assert(module(bit, Arena.new()) matches error DatabaseErr.Declaration);
+    std.panic.assert(module("pub const DATA = [", Arena.new()) matches error DatabaseErr.Syntax);
+    std.panic.assert(module("pub const WRONG = { kind: \"def\", records: [] }", Arena.new()) matches error DatabaseErr.Declaration);
+}

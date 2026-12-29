@@ -45,4 +45,3 @@ impl Cpu {
 }
 
 impl use providers.llvm.schedule.llvm_schedule;
-impl use providers.gcc.tuning.gcc_tuning;

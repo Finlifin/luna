@@ -227,7 +227,7 @@ test reject_invalid_catalog {
 }
 
 test directory_is_complete {
-    for family in [Family.llvm, Family.schedule, Family.gcc, Family.descriptions] {
+    for family in [Family.llvm, Family.schedule] {
         for i in 0usize..family.len() {
             let shard? = family.at(i) else { std.process.abort() }
             std.panic.assert(shard.records > 0usize);

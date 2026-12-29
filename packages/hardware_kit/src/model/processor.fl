@@ -1,23 +1,24 @@
+use model.feature_set.FeatureSet;
 use providers.llvm.processors;
 use std.prelude.*;
 
--- A canonical MC CPU from LLVM's primary or R600 backend. Both masks
+-- A canonical MC CPU from the LLVM X86 or AArch64 backend. Both masks
 -- contain implication closures. Tuning bits never grant ISA features.
 pub struct LlvmProcessor {
     backend: str,
     cpu: str,
     schedule: str,
-    features: Array<u64, 6>,
-    tuning: Array<u64, 6>,
+    features: FeatureSet,
+    tuning: FeatureSet,
 }
 
 derive Clone, Copy for LlvmProcessor;
 
-pub fn defaults(backend: str, cpu: str, schedule: str, features: Array<u64, 6>, tuning: Array<u64, 6>) -> &backend &cpu &schedule LlvmProcessor {
+pub fn defaults(backend: str, cpu: str, schedule: str, features: FeatureSet, tuning: FeatureSet) -> &backend &cpu &schedule LlvmProcessor {
     LlvmProcessor { backend: backend, cpu: cpu, schedule: schedule, features: features, tuning: tuning }
 }
 
-fn contains(words: Array<u64, 6>, bit: usize) -> bool {
+fn contains(words: FeatureSet, bit: usize) -> bool {
     let word = words[bit / 64usize].*;
     let mask = 1u64'bitvec.shl((bit % 64usize).as(u32));
     (word'bitvec and mask).to_uint() != 0u64

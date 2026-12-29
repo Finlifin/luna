@@ -1,4 +1,4 @@
-use hardware_kit.{GCC_VERSION, LLVM_VERSION, Target}
+use hardware_kit.{LLVM_VERSION, Target}
 use std.prelude.*;
 
 pub fn main() -> i32 {
@@ -10,22 +10,17 @@ pub fn main() -> i32 {
             _ => return 2i32,
         }
         let cost? = data.llvm else { return 3i32; }
-        let gcc? = data.gcc_sched_cycles else { return 4i32; }
-        let cache? = data.cpu.gcc_cache_params() else { return 5i32; }
         std
             .fmt
             .println(
-                "{} DIVSD   LLVM {} latency {} cycles, reciprocal throughput {}/{} cycles/instruction   GCC {} sched cost {}, L1 parameter {} KiB",
+                "{} DIVSD   LLVM {} latency {} cycles, reciprocal throughput {}/{} cycles/instruction",
                 name,
                 LLVM_VERSION,
                 cost.latency_cycles,
                 cost.cycles,
                 cost.instructions,
-                GCC_VERSION,
-                gcc,
-                cache.l1_kib,
             )! {
-            _ => return 6i32,
+            _ => return 4i32,
         }
     }
     0i32

@@ -1,0 +1,13 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.examples",
+    name: "rebuild_hardware",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        crypto_hash: { path: "../../../crypto_hash" },
+        hardware_database: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../database" },
+        std: { namespace: "lang.flurry" },
+        hardware_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../.." },
+    },
+}

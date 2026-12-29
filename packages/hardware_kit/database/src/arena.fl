@@ -1,0 +1,187 @@
+use std.collections.HashMap;
+use std.prelude.*;
+
+pub enum DatabaseErr {
+    UnknownTarget,
+    Read,
+    Syntax,
+    Declaration,
+    Duplicate,
+    Size,
+    Missing,
+}
+
+derive Clone, Copy, Eq, Debug for DatabaseErr;
+
+pub struct Field {
+    pub name: u32,
+    pub value: u32,
+}
+
+derive Clone, Copy for Field;
+
+pub struct Record {
+    pub kind: u32,
+    pub key: u32,
+    pub value: u32,
+}
+
+derive Clone, Copy for Record;
+
+fn append(out: *Vec<u8>, n: u32) {
+    let bytes = n.to_le_bytes();
+    out.extend_from_slice(bytes.as_slice());
+}
+
+pub fn read(data: Slice<u8>, pos: usize) -> u32 {
+    u32.from_le_bytes([data[pos].*, data[pos + 1usize].*, data[pos + 2usize].*, data[pos + 3usize].*])
+}
+
+pub fn text(data: Slice<u8>, offset: u32) -> &data str {
+    let start = offset.as(usize);
+    let count = read(data, start + 1usize).as(usize);
+    let raw = data.slice(start + 5usize, start + 5usize + count).unwrap();
+    builtin.text.from_utf8(raw.ref)! {
+        _ => std.process.abort(),
+    }
+}
+
+fn compare(data: Slice<u8>, left: u32, right: u32) -> Order {
+    return .equal while left == right;
+    let a = text(data, left);
+    let b = text(data, right);
+    a.cmp(b.ref)
+}
+
+pub struct Arena {
+    pub data: Vec<u8>,
+    pub seen: HashMap<u64, u32>,
+    pub rows: Vec<Record>,
+}
+
+impl Arena {
+    pub fn new() -> Self {
+        var data = Vec<u8>.new();
+        let magic = [70u8, 72u8, 87u8, 68u8, 66u8, 1u8, 13u8, 10u8];
+        data.extend_from_slice(magic.as_slice());
+        for _ in 0usize..6usize {
+            append(data.ref, 0u32);
+        }
+        Arena { data: data, seen: HashMap<u64, u32>.new(), rows: Vec<Record>.new() }
+    }
+
+    fn intern(*self, start: usize) -> u32 {
+        let all = self.data.as_slice();
+        let bytes = all.slice(start, all.len()).unwrap();
+        var hash = std.hash.rapid_hash_slice(bytes);
+        while true {
+            let found? = self.seen.get(hash) else { break; }
+            let pos = found.as(usize);
+            let old = all.slice(pos, pos + bytes.len()).unwrap();
+            if old == bytes {
+                self.data.truncate(start);
+                return found;
+            }
+            hash = hash.wrapping_add(1u64);
+        }
+        let id = start.as(u32);
+        let _ = self.seen.insert(hash, id);
+        id
+    }
+
+    pub fn scalar(*self, tag: u8, value: str) -> u32
+    where
+        outcomes modify(self) and verification.read(value) and kill(self.data.buffer(), self.seen.buffer()) and heap_effect(),
+    {
+        let start = self.data.len();
+        self.data.push(tag);
+        if tag >= 3u8 {
+            append(self.data, value.len().as(u32));
+            self.data.extend_from_str(value);
+        }
+        self.intern(start)
+    }
+
+    pub fn string(*self, value: str) -> u32
+    where
+        outcomes modify(self) and verification.read(value) and kill(self.data.buffer(), self.seen.buffer()) and heap_effect(),
+    {
+        self.scalar(4u8, value)
+    }
+
+    pub fn list(*self, owned: Vec<u32>) -> u32
+    where
+        outcomes modify(self) and kill(self.data.buffer(), self.seen.buffer()) and heap_effect(),
+    {
+        let start = self.data.len();
+        let values = owned.as_slice();
+        self.data.push(5u8);
+        append(self.data, values.len().as(u32));
+        for i in 0usize..values.len() {
+            append(self.data, values[i].*);
+        }
+        self.intern(start)
+    }
+
+    pub fn object(*self, owned: Vec<Field>) -> !DatabaseErr u32
+    where
+        outcomes modify(self, .external) and kill(self.data.buffer(), self.seen.buffer(), .external) and system(),
+    {
+        let fields = owned.as_slice();
+        let data = self.data.as_slice();
+        fields.sort_unstable_by(|a: *Field, b: *Field| -> Order { compare(data, a.name.*, b.name.*) });
+        let start = self.data.len();
+        self.data.push(6u8);
+        append(self.data, fields.len().as(u32));
+        for i in 0usize..fields.len() {
+            let field = fields[i].*;
+            return error DatabaseErr.Duplicate while i != 0usize and fields[i - 1usize].name.* == field.name;
+            append(self.data, field.name);
+            append(self.data, field.value);
+        }
+        self.intern(start)
+    }
+
+    pub fn order(*self)
+    where
+        outcomes modify(self, .external) and kill(self.rows.buffer(), .external) and system(),
+    {
+        let data = self.data.as_slice();
+        self
+            .rows
+            .as_slice()
+            .sort_unstable_by(
+                |a: *Record, b: *Record| -> Order {
+                    if a.kind.* == b.kind.* { compare(data, a.key.*, b.key.*) } else { compare(data, a.kind.*, b.kind.*) }
+                },
+            );
+    }
+
+    pub fn finish(self, family: str, target: str, revision: str) -> !DatabaseErr Vec<u8> {
+        var pool = self;
+        pool.order();
+        let source = pool.string(family);
+        let arch = pool.string(target);
+        let version = pool.string(revision);
+        let start = pool.data.len();
+        for i in 0usize..pool.rows.len() {
+            let record = pool.rows[i].*;
+            if i != 0usize {
+                let previous = pool.rows[i - 1usize].*;
+                return error DatabaseErr.Duplicate while previous.kind == record.kind and previous.key == record.key;
+            }
+            append(pool.data.ref, record.kind);
+            append(pool.data.ref, record.key);
+            append(pool.data.ref, record.value);
+        }
+        return error DatabaseErr.Size while pool.data.len() > u32.MAX.as(usize);
+        let header = [pool.data.len().as(u32), start.as(u32), pool.rows.len().as(u32), source, arch, version];
+        for i in 0usize..6usize {
+            let bytes = header[i].*.to_le_bytes();
+            for j in 0usize..4usize {
+                pool.data[8usize + i * 4usize + j].* = bytes[j].*;
+            }
+        }
+        pool.data
+    }
+}

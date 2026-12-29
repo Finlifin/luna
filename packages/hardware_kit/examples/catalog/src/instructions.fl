@@ -16,13 +16,9 @@ fn compare(definitions: Catalog, schedule: Catalog, classes: str, opcodes: str) 
 }
 
 pub fn verify(definitions: Catalog, target: str) -> !CatalogErr void {
-    let path = std.fmt.format("packages/hardware_kit/snapshots/schedule/{}.fhdb", target);
-    let data = std.fs.read(path.as_str())! {
+    let data = hardware_database.materialize(.schedule, target)! {
         _ => return error CatalogErr.Header,
     }
     let schedule = Catalog.parse(data.as_slice())!;
     compare(definitions, schedule, "class", "mc.opcode")!;
-    if target == "AMDGPU" {
-        compare(definitions, schedule, "R600.class", "R600.mc.opcode")!;
-    }
 }

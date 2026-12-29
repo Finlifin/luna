@@ -1,0 +1,29 @@
+-- LLVM 21 MC feature sets have six 64-bit words. Keep this encoding
+-- private to the compiled representation of the named flag declarations.
+pub typealias FeatureSet = Array<u64, 6>;
+
+-- Resolve each graph independently. Mark before following outgoing edges
+-- so cycles and shared prerequisites enqueue no further work on revisits.
+pub pure comptime fn close(selected: meta.List<F>) -> FeatureSet where F: Type {
+    if meta.enum_variant_paths(F).len() > 384 {
+        meta.compilation.err("hardware_kit: LLVM feature set exceeds six words");
+    }
+    var words: meta.List<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    var pending = selected;
+    var next: Integer = 0;
+    while next < pending.len() {
+        let flag = pending[next];
+        next += 1;
+        let bit = meta.enums.comptime_enum_variant_index<F>(flag);
+        let index = bit / 64;
+        let mask = meta.math.wrapping_shl<u64>(1u64, (bit % 64).as(u32));
+        let old = words[index];
+        continue while meta.math.bit_and<u64>(old, mask) != 0u64;
+        words.set(index, meta.math.bit_or<u64>(old, mask)) match {
+            _! => {},
+            error _ => meta.compilation.err("hardware_kit: invalid feature word"),
+        }
+        pending.extend_with(flag.implies());
+    }
+    Array<u64, 6>.from_comptime_list(words)
+}

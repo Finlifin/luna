@@ -1,12 +1,10 @@
-use catalog.inventory.{descriptions, gcc, llvm, schedule}
+use catalog.inventory.{llvm, schedule}
 use catalog.shard.Shard;
 use std.prelude.*;
 
 pub enum Family {
     llvm,
     schedule,
-    descriptions,
-    gcc,
 }
 
 derive Clone, Copy, Eq, Debug for Family;
@@ -16,8 +14,6 @@ impl Family {
         self match {
             .llvm => "llvm",
             .schedule => "schedule",
-            .descriptions => "descriptions",
-            .gcc => "gcc",
         }
     }
 
@@ -25,8 +21,6 @@ impl Family {
         self match {
             .llvm => llvm.REVISION,
             .schedule => schedule.REVISION,
-            .descriptions => descriptions.REVISION,
-            .gcc => gcc.REVISION,
         }
     }
 
@@ -34,8 +28,6 @@ impl Family {
         self match {
             .llvm => llvm.COUNT,
             .schedule => schedule.COUNT,
-            .descriptions => descriptions.COUNT,
-            .gcc => gcc.COUNT,
         }
     }
 
@@ -43,8 +35,6 @@ impl Family {
         self match {
             .llvm => llvm.at(i),
             .schedule => schedule.at(i),
-            .descriptions => descriptions.at(i),
-            .gcc => gcc.at(i),
         }
     }
 

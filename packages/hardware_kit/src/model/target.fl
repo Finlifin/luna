@@ -72,12 +72,10 @@ impl Target {
     }
 }
 
--- Keep evidence from distinct compilers separate even when their numbers coincide.
 pub struct Evidence {
     pub cpu: Cpu,
     pub form: Form,
     pub llvm: ?Cost,
-    pub gcc_sched_cycles: ?u16,
 }
 
 derive Clone, Copy, Eq, Debug for Evidence;
@@ -85,10 +83,6 @@ derive Clone, Copy, Eq, Debug for Evidence;
 impl Target {
     pub fn evidence(self, form: Form) -> !HardwareErr Evidence {
         let estimate = self.lookup(form)!;
-        let gcc_cycles: ?u16 = form match {
-            .x86(key) => self.cpu.gcc_sched_cycles(key),
-            .arm(_) => null,
-        }
-        Evidence { cpu: self.cpu, form: form, llvm: estimate, gcc_sched_cycles: gcc_cycles }
+        Evidence { cpu: self.cpu, form: form, llvm: estimate }
     }
 }

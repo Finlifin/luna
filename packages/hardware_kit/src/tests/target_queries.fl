@@ -55,13 +55,12 @@ test legal_form_without_estimate {
     std.panic.assert_eq(estimate(zen, .x86(.vaddps_zzz)).latency_cycles, 3u16);
 }
 
-test distinct_forms_and_independent_sources {
+test distinct_register_and_memory_forms {
     let target = tuning(.x86_64, .skylake);
     let data = target.evidence(.x86(.divsd_rr))! {
         _ => std.process.abort(),
     }
     std.panic.assert_eq(data.llvm.unwrap().latency_cycles, 14u16);
-    std.panic.assert_eq(data.gcc_sched_cycles.unwrap(), 28u16);
     std.panic.assert_eq(estimate(target, .x86(.add_rr64)).micro_ops, 1u16);
     std.panic.assert_eq(estimate(target, .x86(.add_rm64)).micro_ops, 2u16);
     let division = estimate(target, .x86(.idiv_r64));
@@ -82,7 +81,6 @@ test shared_schedule_preserves_cpu_identity {
         _ => std.process.abort(),
     }
     std.panic.assert_eq(simd.llvm.unwrap().latency_cycles, 2u16);
-    std.panic.assert(simd.gcc_sched_cycles.is_none());
 }
 
 test reduced_throughput_preserves_zero_latency {

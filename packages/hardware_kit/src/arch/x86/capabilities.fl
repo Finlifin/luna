@@ -1,0 +1,939 @@
+-- LLVM 21.1.8 processor data. See LICENSE-LLVM.
+use arch.x86.features.{Flag, flags}
+use model.feature_set.FeatureSet;
+
+const ZEN_COMMON: meta.List<Flag> =
+    [
+        .adx,
+        .aes,
+        .avx2,
+        .bmi,
+        .bmi2,
+        .clflushopt,
+        .clzero,
+        .cmov,
+        .crc32,
+        .cx16,
+        .f16c,
+        .fma,
+        .fsgsbase,
+        .fxsr,
+        .sahf,
+        .lzcnt,
+        .mmx,
+        .movbe,
+        .mwaitx,
+        .nopl,
+        .pclmul,
+        .popcnt,
+        .prfchw,
+        .rdrnd,
+        .rdseed,
+        .sha,
+        .sse4a,
+        .mode_64bit,
+        .x87,
+        .xsave,
+        .xsavec,
+        .xsaveopt,
+        .xsaves,
+    ];
+pub const ZNVER1: FeatureSet = flags(ZEN_COMMON);
+pub const ZNVER2: FeatureSet = flags(ZEN_COMMON.concat([.clwb, .rdpid, .rdpru, .wbnoinvd]));
+pub const ZNVER3: FeatureSet = flags(ZEN_COMMON.concat([.clwb, .fsrm, .invpcid, .pku, .rdpid, .rdpru, .vaes, .vpclmulqdq, .wbnoinvd]));
+pub const ZNVER4: FeatureSet =
+    flags(
+        ZEN_COMMON
+            .concat(
+                [
+                    .avx512f,
+                    .avx512bf16,
+                    .avx512bitalg,
+                    .avx512bw,
+                    .avx512cd,
+                    .clwb,
+                    .avx512dq,
+                    .evex512,
+                    .fsrm,
+                    .gfni,
+                    .avx512ifma,
+                    .invpcid,
+                    .pku,
+                    .rdpid,
+                    .rdpru,
+                    .shstk,
+                    .vaes,
+                    .avx512vbmi,
+                    .avx512vbmi2,
+                    .avx512vl,
+                    .avx512vnni,
+                    .vpclmulqdq,
+                    .avx512vpopcntdq,
+                    .wbnoinvd,
+                ],
+            ),
+    );
+pub const ZNVER5: FeatureSet =
+    flags(
+        ZEN_COMMON
+            .concat(
+                [
+                    .avx512f,
+                    .avxvnni,
+                    .avx512bf16,
+                    .avx512bitalg,
+                    .avx512bw,
+                    .avx512cd,
+                    .clwb,
+                    .avx512dq,
+                    .evex512,
+                    .fsrm,
+                    .gfni,
+                    .avx512ifma,
+                    .invpcid,
+                    .movdir64b,
+                    .movdiri,
+                    .pku,
+                    .prefetchi,
+                    .rdpid,
+                    .rdpru,
+                    .shstk,
+                    .vaes,
+                    .avx512vbmi,
+                    .avx512vbmi2,
+                    .avx512vl,
+                    .avx512vnni,
+                    .avx512vp2intersect,
+                    .vpclmulqdq,
+                    .avx512vpopcntdq,
+                    .wbnoinvd,
+                ],
+            ),
+    );
+
+const BULLDOZER_COMMON: meta.List<Flag> =
+    [.aes, .cmov, .crc32, .cx8, .cx16, .fxsr, .sahf, .lwp, .lzcnt, .mmx, .nopl, .pclmul, .popcnt, .prfchw, .mode_64bit, .x87, .xop, .xsave];
+pub const BDVER1: FeatureSet = flags(BULLDOZER_COMMON);
+pub const BDVER2: FeatureSet = flags(BULLDOZER_COMMON.concat([.bmi, .f16c, .fma, .tbm]));
+pub const BDVER3: FeatureSet = flags(BULLDOZER_COMMON.concat([.bmi, .f16c, .fma, .fsgsbase, .tbm, .xsaveopt]));
+pub const BDVER4: FeatureSet = flags(BULLDOZER_COMMON.concat([.avx2, .bmi, .bmi2, .f16c, .fma, .fsgsbase, .movbe, .mwaitx, .rdrnd, .tbm, .xsaveopt]));
+
+const BOBCAT_COMMON: meta.List<Flag> = [.cmov, .cx8, .cx16, .fxsr, .sahf, .lzcnt, .mmx, .nopl, .popcnt, .prfchw, .sse4a, .ssse3, .mode_64bit, .x87];
+pub const BTVER1: FeatureSet = flags(BOBCAT_COMMON);
+pub const BTVER2: FeatureSet = flags(BOBCAT_COMMON.concat([.aes, .avx, .bmi, .crc32, .f16c, .movbe, .pclmul, .xsave, .xsaveopt]));
+
+const ATHLON_FAMILY_COMMON: meta.List<Flag> = [.cmov, .cx8, .nopl, .prfchw, .x87];
+pub const ATHLON: FeatureSet = flags(ATHLON_FAMILY_COMMON.concat([.mmx]));
+pub const ATHLON_4: FeatureSet = flags(ATHLON_FAMILY_COMMON.concat([.fxsr, .mmx, .sse]));
+pub const K8: FeatureSet = flags(ATHLON_FAMILY_COMMON.concat([.fxsr, .mmx, .sse2, .mode_64bit]));
+pub const K8_SSE3: FeatureSet = flags(ATHLON_FAMILY_COMMON.concat([.cx16, .fxsr, .mmx, .sse3, .mode_64bit]));
+pub const AMDFAM10: FeatureSet = flags(ATHLON_FAMILY_COMMON.concat([.cx16, .fxsr, .sahf, .lzcnt, .popcnt, .sse4a, .mode_64bit]));
+
+const CORE_COMMON: meta.List<Flag> = [.cmov, .cx8, .cx16, .fxsr, .sahf, .mmx, .nopl, .mode_64bit, .x87];
+pub const CORE2: FeatureSet = flags(CORE_COMMON.concat([.ssse3]));
+pub const PENRYN: FeatureSet = flags(CORE_COMMON.concat([.sse4_1]));
+pub const COREI7: FeatureSet = flags(CORE_COMMON.concat([.crc32, .popcnt, .sse2, .sse4_2]));
+pub const WESTMERE: FeatureSet = flags(CORE_COMMON.concat([.crc32, .pclmul, .popcnt, .sse2, .sse4_2]));
+pub const COREI7_AVX: FeatureSet = flags(CORE_COMMON.concat([.avx, .crc32, .pclmul, .popcnt, .sse2, .sse4_2, .xsave, .xsaveopt]));
+pub const IVYBRIDGE: FeatureSet =
+    flags(CORE_COMMON.concat([.avx, .crc32, .f16c, .fsgsbase, .pclmul, .popcnt, .rdrnd, .sse2, .sse4_2, .xsave, .xsaveopt]));
+pub const HASWELL: FeatureSet =
+    flags(
+        CORE_COMMON
+            .concat(
+                [
+                    .avx,
+                    .avx2,
+                    .bmi,
+                    .bmi2,
+                    .crc32,
+                    .ermsb,
+                    .f16c,
+                    .fma,
+                    .fsgsbase,
+                    .invpcid,
+                    .lzcnt,
+                    .movbe,
+                    .pclmul,
+                    .popcnt,
+                    .rdrnd,
+                    .sse2,
+                    .sse4_2,
+                    .xsave,
+                    .xsaveopt,
+                ],
+            ),
+    );
+pub const BROADWELL: FeatureSet =
+    flags(
+        CORE_COMMON
+            .concat(
+                [
+                    .adx,
+                    .avx,
+                    .avx2,
+                    .bmi,
+                    .bmi2,
+                    .crc32,
+                    .ermsb,
+                    .f16c,
+                    .fma,
+                    .fsgsbase,
+                    .invpcid,
+                    .lzcnt,
+                    .movbe,
+                    .pclmul,
+                    .popcnt,
+                    .prfchw,
+                    .rdrnd,
+                    .rdseed,
+                    .sse2,
+                    .sse4_2,
+                    .xsave,
+                    .xsaveopt,
+                ],
+            ),
+    );
+pub const SKYLAKE: FeatureSet =
+    flags(
+        CORE_COMMON
+            .concat(
+                [
+                    .adx,
+                    .aes,
+                    .avx,
+                    .avx2,
+                    .bmi,
+                    .bmi2,
+                    .clflushopt,
+                    .crc32,
+                    .ermsb,
+                    .f16c,
+                    .fma,
+                    .fsgsbase,
+                    .invpcid,
+                    .lzcnt,
+                    .movbe,
+                    .pclmul,
+                    .popcnt,
+                    .prfchw,
+                    .rdrnd,
+                    .rdseed,
+                    .sse2,
+                    .sse4_2,
+                    .xsave,
+                    .xsavec,
+                    .xsaveopt,
+                    .xsaves,
+                ],
+            ),
+    );
+
+const LAKE_COMMON: meta.List<Flag> =
+    [
+        .adx,
+        .aes,
+        .avx,
+        .avx2,
+        .avx512f,
+        .bmi,
+        .bmi2,
+        .avx512bw,
+        .avx512cd,
+        .clflushopt,
+        .cmov,
+        .crc32,
+        .cx8,
+        .cx16,
+        .avx512dq,
+        .ermsb,
+        .evex512,
+        .f16c,
+        .fma,
+        .fsgsbase,
+        .fxsr,
+        .avx512ifma,
+        .invpcid,
+        .sahf,
+        .lzcnt,
+        .mmx,
+        .movbe,
+        .nopl,
+        .pclmul,
+        .pku,
+        .popcnt,
+        .prfchw,
+        .rdrnd,
+        .rdseed,
+        .sha,
+        .sse2,
+        .sse4_2,
+        .avx512vbmi,
+        .avx512vl,
+        .mode_64bit,
+        .x87,
+        .xsave,
+        .xsavec,
+        .xsaveopt,
+        .xsaves,
+    ];
+pub const CANNONLAKE: FeatureSet = flags(LAKE_COMMON);
+pub const ROCKETLAKE: FeatureSet =
+    flags(LAKE_COMMON.concat([.avx512bitalg, .fsrm, .gfni, .rdpid, .vaes, .avx512vbmi2, .avx512vnni, .vpclmulqdq, .avx512vpopcntdq]));
+pub const TIGERLAKE: FeatureSet =
+    flags(
+        LAKE_COMMON
+            .concat(
+                [
+                    .avx512bitalg,
+                    .clwb,
+                    .fsrm,
+                    .gfni,
+                    .movdir64b,
+                    .movdiri,
+                    .rdpid,
+                    .shstk,
+                    .vaes,
+                    .avx512vbmi2,
+                    .avx512vnni,
+                    .avx512vp2intersect,
+                    .vpclmulqdq,
+                    .avx512vpopcntdq,
+                ],
+            ),
+    );
+
+const ALDER_LAKE_COMMON: meta.List<Flag> =
+    [
+        .adx,
+        .aes,
+        .avxvnni,
+        .bmi,
+        .bmi2,
+        .clflushopt,
+        .clwb,
+        .cmov,
+        .crc32,
+        .cx8,
+        .cx16,
+        .f16c,
+        .fma,
+        .fsgsbase,
+        .fxsr,
+        .gfni,
+        .hreset,
+        .invpcid,
+        .sahf,
+        .lzcnt,
+        .mmx,
+        .movbe,
+        .movdir64b,
+        .movdiri,
+        .nopl,
+        .pclmul,
+        .pconfig,
+        .pku,
+        .popcnt,
+        .prfchw,
+        .ptwrite,
+        .rdpid,
+        .rdrnd,
+        .rdseed,
+        .serialize,
+        .sha,
+        .shstk,
+        .sse4_2,
+        .ssse3,
+        .vaes,
+        .vpclmulqdq,
+        .waitpkg,
+        .mode_64bit,
+        .x87,
+        .xsave,
+        .xsavec,
+        .xsaveopt,
+        .xsaves,
+    ];
+pub const ALDERLAKE: FeatureSet = flags(ALDER_LAKE_COMMON.concat([.widekl]));
+pub const ARROWLAKE: FeatureSet = flags(ALDER_LAKE_COMMON.concat([.avxifma, .avxneconvert, .avxvnniint8, .cmpccxadd, .enqcmd, .uintr, .widekl]));
+pub const LUNARLAKE: FeatureSet =
+    flags(
+        ALDER_LAKE_COMMON.concat([.avxifma, .avxneconvert, .avxvnniint8, .avxvnniint16, .cmpccxadd, .enqcmd, .sha512, .sm3, .sm4, .uintr, .widekl]),
+    );
+pub const PANTHERLAKE: FeatureSet =
+    flags(
+        ALDER_LAKE_COMMON
+            .concat([.avxifma, .avxneconvert, .avxvnniint8, .avxvnniint16, .cmpccxadd, .enqcmd, .prefetchi, .sha512, .sm3, .sm4, .uintr]),
+    );
+
+const ATOM_FAMILY_COMMON: meta.List<Flag> = [.cmov, .cx8, .cx16, .fxsr, .sahf, .mmx, .movbe, .nopl, .ssse3, .mode_64bit, .x87];
+pub const ATOM: FeatureSet = flags(ATOM_FAMILY_COMMON);
+pub const SLM: FeatureSet = flags(ATOM_FAMILY_COMMON.concat([.crc32, .pclmul, .popcnt, .prfchw, .rdrnd, .sse4_2]));
+pub const GOLDMONT: FeatureSet =
+    flags(
+        ATOM_FAMILY_COMMON
+            .concat(
+                [
+                    .aes,
+                    .clflushopt,
+                    .crc32,
+                    .fsgsbase,
+                    .pclmul,
+                    .popcnt,
+                    .prfchw,
+                    .rdrnd,
+                    .rdseed,
+                    .sha,
+                    .sse4_2,
+                    .xsave,
+                    .xsavec,
+                    .xsaveopt,
+                    .xsaves,
+                ],
+            ),
+    );
+pub const GOLDMONT_PLUS: FeatureSet =
+    flags(
+        ATOM_FAMILY_COMMON
+            .concat(
+                [
+                    .aes,
+                    .clflushopt,
+                    .crc32,
+                    .fsgsbase,
+                    .pclmul,
+                    .popcnt,
+                    .prfchw,
+                    .ptwrite,
+                    .rdpid,
+                    .rdrnd,
+                    .rdseed,
+                    .sha,
+                    .sse4_2,
+                    .xsave,
+                    .xsavec,
+                    .xsaveopt,
+                    .xsaves,
+                ],
+            ),
+    );
+pub const TREMONT: FeatureSet =
+    flags(
+        ATOM_FAMILY_COMMON
+            .concat(
+                [
+                    .aes,
+                    .clflushopt,
+                    .clwb,
+                    .crc32,
+                    .fsgsbase,
+                    .gfni,
+                    .pclmul,
+                    .popcnt,
+                    .prfchw,
+                    .ptwrite,
+                    .rdpid,
+                    .rdrnd,
+                    .rdseed,
+                    .sha,
+                    .sse4_2,
+                    .xsave,
+                    .xsavec,
+                    .xsaveopt,
+                    .xsaves,
+                ],
+            ),
+    );
+
+const XEON_COMMON: meta.List<Flag> =
+    [
+        .adx,
+        .aes,
+        .avx,
+        .avx2,
+        .avx512f,
+        .bmi,
+        .bmi2,
+        .avx512bw,
+        .avx512cd,
+        .clflushopt,
+        .clwb,
+        .cmov,
+        .crc32,
+        .cx8,
+        .cx16,
+        .avx512dq,
+        .ermsb,
+        .evex512,
+        .f16c,
+        .fma,
+        .fsgsbase,
+        .fxsr,
+        .invpcid,
+        .sahf,
+        .lzcnt,
+        .mmx,
+        .movbe,
+        .nopl,
+        .pclmul,
+        .pku,
+        .popcnt,
+        .prfchw,
+        .rdrnd,
+        .rdseed,
+        .sse2,
+        .sse4_2,
+        .avx512vl,
+        .mode_64bit,
+        .x87,
+        .xsave,
+        .xsavec,
+        .xsaveopt,
+        .xsaves,
+    ];
+pub const SKX: FeatureSet = flags(XEON_COMMON);
+pub const CASCADELAKE: FeatureSet = flags(XEON_COMMON.concat([.avx512vnni]));
+pub const COOPERLAKE: FeatureSet = flags(XEON_COMMON.concat([.avx512bf16, .avx512vnni]));
+pub const ICELAKE_SERVER: FeatureSet =
+    flags(
+        XEON_COMMON
+            .concat(
+                [
+                    .avx512bitalg,
+                    .fsrm,
+                    .gfni,
+                    .avx512ifma,
+                    .pconfig,
+                    .rdpid,
+                    .sha,
+                    .vaes,
+                    .avx512vbmi,
+                    .avx512vbmi2,
+                    .avx512vnni,
+                    .vpclmulqdq,
+                    .avx512vpopcntdq,
+                    .wbnoinvd,
+                ],
+            ),
+    );
+pub const DIAMONDRAPIDS: FeatureSet =
+    flags(
+        XEON_COMMON
+            .concat(
+                [
+                    .amx_avx512,
+                    .amx_bf16,
+                    .amx_complex,
+                    .amx_fp8,
+                    .amx_fp16,
+                    .amx_int8,
+                    .amx_movrs,
+                    .amx_tf32,
+                    .amx_tile,
+                    .amx_transpose,
+                    .avx10_2_512,
+                    .avxifma,
+                    .avxneconvert,
+                    .avxvnni,
+                    .avxvnniint8,
+                    .avxvnniint16,
+                    .avx512bf16,
+                    .avx512bitalg,
+                    .ccmp,
+                    .cf,
+                    .cldemote,
+                    .cmpccxadd,
+                    .egpr,
+                    .enqcmd,
+                    .avx512fp16,
+                    .fsrm,
+                    .gfni,
+                    .avx512ifma,
+                    .movdir64b,
+                    .movdiri,
+                    .movrs,
+                    .ndd,
+                    .nf,
+                    .pconfig,
+                    .ppx,
+                    .prefetchi,
+                    .ptwrite,
+                    .push2pop2,
+                    .rdpid,
+                    .serialize,
+                    .sha,
+                    .sha512,
+                    .shstk,
+                    .sm3,
+                    .sm4,
+                    .tsxldtrk,
+                    .uintr,
+                    .usermsr,
+                    .vaes,
+                    .avx512vbmi,
+                    .avx512vbmi2,
+                    .avx512vnni,
+                    .vpclmulqdq,
+                    .avx512vpopcntdq,
+                    .waitpkg,
+                    .wbnoinvd,
+                    .zu,
+                ],
+            ),
+    );
+pub const EMERALDRAPIDS: FeatureSet =
+    flags(
+        XEON_COMMON
+            .concat(
+                [
+                    .amx_bf16,
+                    .amx_int8,
+                    .amx_tile,
+                    .avxvnni,
+                    .avx512bf16,
+                    .avx512bitalg,
+                    .cldemote,
+                    .enqcmd,
+                    .avx512fp16,
+                    .fsrm,
+                    .gfni,
+                    .avx512ifma,
+                    .movdir64b,
+                    .movdiri,
+                    .pconfig,
+                    .ptwrite,
+                    .rdpid,
+                    .serialize,
+                    .sha,
+                    .shstk,
+                    .tsxldtrk,
+                    .uintr,
+                    .vaes,
+                    .avx512vbmi,
+                    .avx512vbmi2,
+                    .avx512vnni,
+                    .vpclmulqdq,
+                    .avx512vpopcntdq,
+                    .waitpkg,
+                    .wbnoinvd,
+                ],
+            ),
+    );
+pub const GRANITERAPIDS: FeatureSet =
+    flags(
+        XEON_COMMON
+            .concat(
+                [
+                    .amx_bf16,
+                    .amx_fp16,
+                    .amx_int8,
+                    .amx_tile,
+                    .avxvnni,
+                    .avx512bf16,
+                    .avx512bitalg,
+                    .cldemote,
+                    .enqcmd,
+                    .avx512fp16,
+                    .fsrm,
+                    .gfni,
+                    .avx512ifma,
+                    .movdir64b,
+                    .movdiri,
+                    .pconfig,
+                    .prefetchi,
+                    .ptwrite,
+                    .rdpid,
+                    .serialize,
+                    .sha,
+                    .shstk,
+                    .tsxldtrk,
+                    .uintr,
+                    .vaes,
+                    .avx512vbmi,
+                    .avx512vbmi2,
+                    .avx512vnni,
+                    .vpclmulqdq,
+                    .avx512vpopcntdq,
+                    .waitpkg,
+                    .wbnoinvd,
+                ],
+            ),
+    );
+pub const GRANITERAPIDS_D: FeatureSet =
+    flags(
+        XEON_COMMON
+            .concat(
+                [
+                    .amx_bf16,
+                    .amx_complex,
+                    .amx_fp16,
+                    .amx_int8,
+                    .amx_tile,
+                    .avxvnni,
+                    .avx512bf16,
+                    .avx512bitalg,
+                    .cldemote,
+                    .enqcmd,
+                    .avx512fp16,
+                    .fsrm,
+                    .gfni,
+                    .avx512ifma,
+                    .movdir64b,
+                    .movdiri,
+                    .pconfig,
+                    .prefetchi,
+                    .ptwrite,
+                    .rdpid,
+                    .serialize,
+                    .sha,
+                    .shstk,
+                    .tsxldtrk,
+                    .uintr,
+                    .vaes,
+                    .avx512vbmi,
+                    .avx512vbmi2,
+                    .avx512vnni,
+                    .vpclmulqdq,
+                    .avx512vpopcntdq,
+                    .waitpkg,
+                    .wbnoinvd,
+                ],
+            ),
+    );
+
+const XEON_PHI_COMMON: meta.List<Flag> =
+    [
+        .adx,
+        .aes,
+        .avx512f,
+        .bmi,
+        .bmi2,
+        .avx512cd,
+        .cmov,
+        .crc32,
+        .cx8,
+        .cx16,
+        .evex512,
+        .f16c,
+        .fma,
+        .fsgsbase,
+        .fxsr,
+        .sahf,
+        .lzcnt,
+        .mmx,
+        .movbe,
+        .nopl,
+        .pclmul,
+        .popcnt,
+        .prfchw,
+        .rdrnd,
+        .rdseed,
+        .mode_64bit,
+        .x87,
+        .xsave,
+        .xsaveopt,
+    ];
+pub const KNL: FeatureSet = flags(XEON_PHI_COMMON);
+pub const KNM: FeatureSet = flags(XEON_PHI_COMMON.concat([.avx512vpopcntdq]));
+
+pub const C3: FeatureSet = flags([.mmx, .prfchw, .x87]);
+pub const C3_2: FeatureSet = flags([.cmov, .cx8, .fxsr, .mmx, .sse, .x87]);
+pub const CLEARWATERFOREST: FeatureSet =
+    flags(
+        [
+            .adx,
+            .aes,
+            .avxifma,
+            .avxneconvert,
+            .avxvnni,
+            .avxvnniint8,
+            .avxvnniint16,
+            .bmi,
+            .bmi2,
+            .cldemote,
+            .clflushopt,
+            .clwb,
+            .cmov,
+            .cmpccxadd,
+            .crc32,
+            .cx8,
+            .cx16,
+            .enqcmd,
+            .f16c,
+            .fma,
+            .fsgsbase,
+            .fxsr,
+            .gfni,
+            .hreset,
+            .invpcid,
+            .sahf,
+            .lzcnt,
+            .mmx,
+            .movbe,
+            .movdir64b,
+            .movdiri,
+            .nopl,
+            .pclmul,
+            .pconfig,
+            .pku,
+            .popcnt,
+            .prefetchi,
+            .prfchw,
+            .ptwrite,
+            .rdpid,
+            .rdrnd,
+            .rdseed,
+            .serialize,
+            .sha,
+            .sha512,
+            .shstk,
+            .sm3,
+            .sm4,
+            .sse4_2,
+            .ssse3,
+            .uintr,
+            .usermsr,
+            .vaes,
+            .vpclmulqdq,
+            .waitpkg,
+            .mode_64bit,
+            .x87,
+            .xsave,
+            .xsavec,
+            .xsaveopt,
+            .xsaves,
+        ],
+    );
+pub const GENERIC: FeatureSet = flags([.cx8, .mode_64bit, .x87]);
+pub const GRANDRIDGE: FeatureSet =
+    flags(
+        [
+            .adx,
+            .aes,
+            .avxifma,
+            .avxneconvert,
+            .avxvnni,
+            .avxvnniint8,
+            .bmi,
+            .bmi2,
+            .cldemote,
+            .clflushopt,
+            .clwb,
+            .cmov,
+            .cmpccxadd,
+            .crc32,
+            .cx8,
+            .cx16,
+            .enqcmd,
+            .f16c,
+            .fma,
+            .fsgsbase,
+            .fxsr,
+            .gfni,
+            .hreset,
+            .invpcid,
+            .sahf,
+            .lzcnt,
+            .mmx,
+            .movbe,
+            .movdir64b,
+            .movdiri,
+            .nopl,
+            .pclmul,
+            .pconfig,
+            .pku,
+            .popcnt,
+            .prfchw,
+            .ptwrite,
+            .rdpid,
+            .rdrnd,
+            .rdseed,
+            .serialize,
+            .sha,
+            .shstk,
+            .sse4_2,
+            .ssse3,
+            .uintr,
+            .vaes,
+            .vpclmulqdq,
+            .waitpkg,
+            .widekl,
+            .mode_64bit,
+            .x87,
+            .xsave,
+            .xsavec,
+            .xsaveopt,
+            .xsaves,
+        ],
+    );
+pub const I386: FeatureSet = flags([.x87]);
+pub const I586: FeatureSet = flags([.cx8, .x87]);
+pub const I686: FeatureSet = flags([.cmov, .cx8, .x87]);
+pub const K6: FeatureSet = flags([.cx8, .mmx, .x87]);
+pub const K6_2: FeatureSet = flags([.cx8, .mmx, .prfchw, .x87]);
+pub const LAKEMONT: FeatureSet = flags([.cx8]);
+pub const NOCONA: FeatureSet = flags([.cmov, .cx8, .cx16, .fxsr, .mmx, .nopl, .sse3, .mode_64bit, .x87]);
+pub const PENTIUM2: FeatureSet = flags([.cmov, .cx8, .fxsr, .mmx, .nopl, .x87]);
+pub const PENTIUM3: FeatureSet = flags([.cmov, .cx8, .fxsr, .mmx, .nopl, .sse, .x87]);
+pub const PENTIUM4: FeatureSet = flags([.cmov, .cx8, .fxsr, .mmx, .nopl, .sse2, .x87]);
+pub const PENTIUMPRO: FeatureSet = flags([.cmov, .cx8, .nopl, .x87]);
+pub const WINCHIP_C6: FeatureSet = flags([.mmx, .x87]);
+pub const X86_64: FeatureSet = flags([.cmov, .cx8, .fxsr, .mmx, .nopl, .sse2, .mode_64bit, .x87]);
+pub const X86_64_V3: FeatureSet =
+    flags(
+        [
+            .avx2,
+            .bmi,
+            .bmi2,
+            .cmov,
+            .crc32,
+            .cx8,
+            .cx16,
+            .f16c,
+            .fma,
+            .fxsr,
+            .sahf,
+            .lzcnt,
+            .mmx,
+            .movbe,
+            .nopl,
+            .popcnt,
+            .sse2,
+            .sse4_2,
+            .mode_64bit,
+            .x87,
+            .xsave,
+        ],
+    );
+pub const X86_64_V4: FeatureSet =
+    flags(
+        [
+            .avx2,
+            .bmi,
+            .bmi2,
+            .avx512bw,
+            .avx512cd,
+            .cmov,
+            .crc32,
+            .cx8,
+            .cx16,
+            .avx512dq,
+            .evex512,
+            .f16c,
+            .fma,
+            .fxsr,
+            .sahf,
+            .lzcnt,
+            .mmx,
+            .movbe,
+            .nopl,
+            .popcnt,
+            .sse2,
+            .sse4_2,
+            .avx512vl,
+            .mode_64bit,
+            .x87,
+            .xsave,
+        ],
+    );
+pub const YONAH: FeatureSet = flags([.cmov, .cx8, .fxsr, .mmx, .nopl, .sse3, .x87]);

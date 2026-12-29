@@ -1,20 +1,60 @@
 # hardware_kit
 
-The [public Flurry API](src/lib.fl) exposes a directory of LLVM and GCC
-targets and a borrowed reader for their complete local catalogs. The
-[typed model](#using-the-model) also provides checked estimates for 39
-x86-64 and 28 AArch64 forms, eight tuning identities and seven schedules.
-The package depends only on `std`. Normal builds, the directory and the
-typed model require no external files, host probing or generators.
+[hardware_kit](src/lib.fl) provides ISA checks, LLVM CPU defaults and a
+borrowed catalog reader. It depends only on `std`. The typed cost model
+covers 39 x86-64 and 28 AArch64 forms, eight tuning identities and seven
+schedules. Querying those tables requires no files or host probing.
 
-## Processor defaults without a snapshot
+## Build and verify
 
-[Per-backend modules](src/arch) hold the 1,175 LLVM processor entries,
-16 aliases and 1,875 named switches as ordinary Flurry data. The public
-[processor type](src/model/processor.fl) keeps the canonical CPU name,
-schedule identity and independent feature and tuning masks. It uses the
-exact upstream target spelling, including `X86`, `AArch64`, `AMDGPU`
-and the separate `R600` entry.
+Run from the repository root. These tests and the comparison example
+use the typed tables and small in-memory fixtures.
+
+```sh
+luna test packages -p hardware_kit
+luna test packages/hardware_kit/database
+luna run packages/hardware_kit/examples/compare
+```
+
+## Optional catalog tooling
+
+The generated LLVM declaration tree and binary snapshots are excluded.
+The [index builder](database/package.fl) and the [reader](src/catalog/index.fl)
+remain available. The [inventory](src/catalog/inventory) records reference
+counts and digests for LLVM 21.1.8. It does not imply local availability.
+
+The [catalog check](examples/catalog/src/main.fl) and
+[rebuild example](examples/rebuild/src/main.fl) require the full declaration
+tree under `database/data`. A clean checkout cannot run those two examples.
+The [builder tests](database/src/tests.fl) exercise the declaration format
+without those files.
+
+## Querying supplied records
+
+Given a catalog such as `llvm/X86.fhdb`, pass its byte slice to
+`Catalog.parse` and keep the
+buffer alive while using the catalog and its [values](src/catalog/value.fl).
+The reader performs no implicit file I/O.
+
+- `lookup("class", "Instruction")` returns the names of all instruction
+  definitions. `lookup("def", "VADDPSZrr")` exposes the predicates and
+  fields of the 512-bit add. Use `lower_bound`, `kind_at`, `key_at` and
+  `value_at` for ranges. A missing key returns `null`. A stored null
+  has kind `.absent`. Use `decimal()` for arbitrary signed integers.
+- In `schedule/X86.fhdb`, the [MC adapter](src/providers/llvm/machine.fl)
+  joins CPU, opcode and class with `schedule_class("znver4", "VADDPSZrr")`.
+  Use `schedule_entry("znver4", "VADDPSZrr", .write_latency, 0usize)`
+  for the first latency. Only static classes yield entries. Variants
+  require operand and target context. The [catalog example](examples/catalog/src/main.fl)
+  checks both cases.
+
+## Processor defaults
+
+The [X86](src/arch/x86) and [AArch64](src/arch/aarch64) modules hold
+205 canonical LLVM processors and 16 aliases. Named capability and
+tuning declarations share a [comptime closure algorithm](src/model/feature_set.fl).
+The public [processor type](src/model/processor.fl) keeps both sets
+independent.
 
 ```flurry
 use hardware_kit.LlvmProcessor;
@@ -33,109 +73,10 @@ when calling `Catalog.schedule_class`. These are LLVM MC defaults before
 triple-specific processing and user overrides. They cannot establish
 host capabilities, OS state or legality of a particular encoding.
 
-## Full catalogs
-
-The [inventory](src/catalog/inventory) pins 130 local shards with their
-upstream revisions, sizes, counts and SHA-256 digests. Feed a shard to
-`Catalog.parse` to access its contents. The package performs no implicit
-file I/O. The [catalog example](examples/catalog/src/main.fl) reads each
-shard, checks every primary LLVM instruction and R600 instruction against
-the corresponding MC opcode table, queries Zen 4 and looks up a GCC
-reservation.
-
-| Family | Shards | Records | Contents at the pinned revisions |
-| --- | ---: | ---: | --- |
-| `llvm` | 25 | 1,666,360 | All 30 CMake TableGen roots, including experimental backends, with every JSON v1 definition, field, class membership list and format version |
-| `schedule` | 25 | 451,884 | 26 MC table sets with 135,956 opcodes, 1,175 processor rows, 1,875 named feature switches, 154 models, 239,771 schedule classes, resources, timings and itineraries |
-| `descriptions` | 26 | 202,219 | LLVM target source indexes and original lines, including template definitions, the three unused Hexagon fragments and shared TargetParser inputs |
-| `gcc` | 54 | 136,845 | 53 config directory names and a common shard, covering 2,189 files, 473 MD files and two MD templates, 7,412 instruction reservations, options and native tables |
-
-Record counts include shared definitions repeated by different TableGen
-roots. A directory name can group multiple machines or ABIs. Counts do
-not represent distinct physical instructions or implemented luna backends.
-
-### Rebuild or verify
-
-Run from the repository root with Python 3.10+, Git and `llvm-tblgen-21`
-21.1.8. Use clean [LLVM](https://github.com/llvm/llvm-project/tree/2078da43e25a4623cab2d0d60decddf709aaea28)
-and [GCC](https://github.com/gcc-mirror/gcc/tree/5b20e84da8481892231706e9a002f3a1fd06e9d4)
-checkouts under `~/gitsrc/llvm-project` and `~/gitsrc/gcc`, or pass their
-parent with `--sources`. The adapters perform no downloads. The processor projection uses the repository luna formatter. Allow several
-GiB of temporary disk and at least 20 GiB of available memory for AMDGPU.
-
-```sh
-python3 -B packages/hardware_kit/tools/import_all.py
-python3 -B packages/hardware_kit/tools/inventory.py
-python3 -B -m unittest discover -s packages/hardware_kit/tools
-luna run packages/hardware_kit/examples/catalog
-```
-
-For one shard use `import_all.py --family schedule --target X86`.
-The offline tools keep 630,328,788 bytes of derived data under
-`snapshots/<family>/<target>.fhdb` outside Git. These files include
-upstream source material. Keep LLVM and GCC separate and consult
-[LICENSE-LLVM](LICENSE-LLVM) and the [GCC source notices](https://github.com/gcc-mirror/gcc/blob/5b20e84da8481892231706e9a002f3a1fd06e9d4/COPYING3).
-A fresh checkout needs the import step to query the full catalogs.
-When updating pins, regenerate all shards and review the changes from
-`inventory.py --write`. Without that option it verifies the full value
-graph, index ordering, source identity and digests against the checked-in
-Flurry directory, then reproduces and compares the processor modules. `Catalog.parse` checks the header and bounds on access.
-It assumes immutable, previously verified input for ordering and identity.
-
-### Finding entries
-
-- `Family.schedule.find("X86")` returns size, count and digest.
-  Enumerate every family with `len()` and `at(i)`.
-- The [index](src/catalog/index.fl) sorts records by kind then key.
-  Use `lookup(kind, key)` for exact matches or `lower_bound` and
-  `kind_at`, `key_at`, `value_at` for ranges. Preserve the original byte
-  buffer while borrowing a catalog or [value](src/catalog/value.fl).
-  A missing key returns `null`. A stored null has kind `.absent`.
-  `decimal()` preserves arbitrary signed integers. `number()` checks
-  conversion to `usize`.
-- In `llvm/X86`, look up `("class", "Instruction")` for the list of names
-  and `("def", "VADDPSZrr")` for the 512-bit packed float add definition,
-  including predicates. Secondary TableGen roots prefix the kind with
-  their file stem, e.g. `R600.def` and `RISCVGISel.class`.
-- In `schedule/X86`, `mc.cpu` holds the model, explicit feature and tune
-  bits and their separate implication closures. `mc.flag` maps names like
-  `avx512f` to a bit and its implications. The [MC adapter](src/providers/llvm/machine.fl)
-  joins CPU, opcode and class with `schedule_class("znver4", "VADDPSZrr")`.
-  `schedule_entry("znver4", "VADDPSZrr", .write_latency, 0usize)` returns
-  the first latency entry. Class status can be `static`, `invalid` or
-  `variant`. Only static ranges yield entries. Resolve variants with
-  operand and target context before using them. R600 uses `.table = .r600`
-  in AMDGPU. Availability of an estimate never authorizes an instruction.
-- GCC records use the directive as kind and a name plus source location
-  as key. Seek `("define_insn_reservation", "znver1_call@")` in `gcc/i386`
-  and check the kind and full `name` field. Keys normalize spaces and
-  truncate the label to 128 characters. Unnamed and repeated patterns
-  keep unique file, line and column locations. The AST keeps includes,
-  strings, conditions, iterators and unexpanded forms. Both source
-  families retain file contents as `source.lines`. Native tables and
-  TableGen source declarations use lexical indexes. They do not evaluate
-  preprocessor branches, GCC generators or executable target hooks.
-
-### Layout
-
-`src/model` owns the typed ISA, CPU and target contracts. Architecture
-tables live in `src/arch/<architecture>`, compiler-specific queries in
-`src/providers/<compiler>`, and the binary format and inventory in
-`src/catalog`. `tools/upstream` holds only the offline translation code.
-The [writer](tools/snapshot.py) interns identical values within one shard.
-All offsets are absolute little-endian u32 values. Children precede
-parents. A 32-byte header locates the sorted index of 12-byte triples
-pointing to kind, key and value. Object fields are also sorted.
-
 ## Using the model
 
 The [comparison example](examples/compare/src/main.fl) keeps x86-64-v3
-fixed and changes only tuning. Run from the repository root.
-
-```sh
-luna test packages -p hardware_kit
-luna run packages/hardware_kit/examples/compare
-```
+fixed and changes only tuning.
 
 ```flurry
 use hardware_kit.{Cost, HardwareErr, Target}
@@ -154,20 +95,12 @@ pub fn extract_cost(tune: str) -> !HardwareErr ?Cost {
   rejects ZMM VADDPS with `HardwareErr.MissingFeature`. A v4 target tuned
   for Skylake Client admits the ISA but returns a successful `null` estimate.
   Keep the legal baseline when a comparison needs an unavailable cost.
-- `Target.evidence(form)` exposes the CPU, form, LLVM estimate and optional
-  GCC scheduling cost. Use `cpu.schedule()`, `LLVM_VERSION` and `GCC_VERSION`
-  to identify the models. `Cpu.gcc_cache_params()` returns compiler tuning
-  defaults. `Cpu.gcc_sched_cycles` is a direct model query without ISA checks.
+- `Target.evidence(form)` exposes the CPU, form and optional LLVM estimate.
 - The modeled x86 levels are `x86-64`, `x86-64-v2`, `x86-64-v3` and
   `x86-64-v4`. `aarch64` covers integer forms and `aarch64+simd` adds FP
   and Advanced SIMD. These profiles describe the package's feature subset.
   The backend remains responsible for actual encoding, OS availability and
   operand constraints.
-
-For Skylake Client DIVSD the LLVM latency is 14 cycles and the GCC sched2
-cost is 28. These are separate estimates under different models. They
-remain independently queryable. The library never averages them or
-silently substitutes one for a missing value.
 
 ## Maintaining the tables
 
@@ -225,34 +158,3 @@ The eight tuning names are `generic-x86-64`, `skylake`, `zen4`, `zen5`,
 `generic-aarch64`, `neoverse-n1`, `neoverse-v2` and `apple-m1`.
 Use LLVM selectors `x86-64`, `skylake`, `znver4`, `znver5`, `generic`,
 `neoverse-n1`, `neoverse-v2` and `apple-m1`, respectively.
-
-### Replaying the GCC observations
-
-The [GCC module](src/providers/gcc/tuning.fl) records results of small independent probes
-with GCC 16.2.1 20260810 for x86_64-pc-linux-gnu. No GCC source, generated
-automaton or raw compiler dump is bundled. Repeat the following with
-`generic`, `skylake`, `znver4` and `znver5` as the tune. Check the ISA
-projection separately with each x86 level.
-
-```sh
-gcc -Q -march=x86-64-v3 --help=target
-gcc -O3 -march=x86-64 -mtune=skylake -Q --help=params
-echo 'double f(double x, double y) { return x / y; }' |
-    gcc -O3 -march=x86-64 -mtune=skylake -x c -S -fsched-verbose=5 \
-        -fdump-rtl-sched2=/dev/stdout -o - -
-```
-
-Compare the emitted instruction with the requested form and take the
-`cost` column of the corresponding instruction in the region dependency
-dump. Probe `x + y`, `x * y` and `x / y` for `double`, then `x * y` and
-`x * 12345ul` for `unsigned long`. Skip any mismatched lowering. The cache
-parameters describe the compiler's assumed sizes in KiB, line size in bytes
-and prefetch count. They are unsuitable for determining physical topology.
-
-Source landmarks in the [GCC 16 branch](https://github.com/gcc-mirror/gcc/tree/5b20e84da8481892231706e9a002f3a1fd06e9d4/gcc/config/i386)
-include `x86-tune-costs.h`, `i386-options.cc`, `znver.md` and `haswell.md`.
-See also [insn_sched_cost](https://github.com/gcc-mirror/gcc/blob/5b20e84da8481892231706e9a002f3a1fd06e9d4/gcc/haifa-sched.cc#L1387).
-That checkout postdates the installed compiler. The versioned probe
-outputs determine the observations above. See GCC's
-[x86 options](https://gcc.gnu.org/onlinedocs/gcc/x86-Options.html) and
-[pipeline description](https://gcc.gnu.org/onlinedocs/gccint/Processor-pipeline-description.html).
