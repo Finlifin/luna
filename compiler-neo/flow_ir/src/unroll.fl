@@ -20,6 +20,7 @@ use inline_summary.FrameBudget;
 use lower_iir.verify_flow_graph;
 use luna_base.{ExtraSlice, ItemRelSpan, PurityTier, deliver_domain_alloc}
 use luna_body_ir.pack2;
+use luna_pipeline.TuningSnapshot;
 use luna_pool.{RuntimeEnvId, TypeId}
 use ops.{FlowCmpKind, FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, RegionKind, purity_min}
 use std.mem.alloc_effect;
@@ -36,12 +37,22 @@ const BOOL_OP_NOT: u32 = 0u32;
 const BOOL_OP_AND: u32 = 1u32;
 const BOOL_OP_OR: u32 = 2u32;
 
+pub pure fn effective_loop_uop_buffer(tuning: TuningSnapshot) -> u32 {
+    let lbuf = tuning.core.loop_micro_op_buffer.as(u32);
+    if lbuf > 0u32 {
+        lbuf
+    } else {
+        (tuning.core.micro_op_buffer.as(u32) / 4u32).clamp(28u32, 128u32)
+    }
+}
+
 pub struct UnrollConfig {
     pub factor: u32,
     pub max_body_nodes: u32,
     pub max_unrolled_nodes: u32,
     pub budget: FrameBudget,
     pub est_bytes_per_unroll: u32,
+    pub loop_uop_budget: u32 = 0u32,
 }
 
 derive Clone, Copy, Eq, Debug for UnrollConfig;
@@ -57,6 +68,38 @@ impl UnrollConfig {
         max_unrolled_nodes: DEFAULT_UNROLL_MAX_UNROLLED_NODES,
         budget: FrameBudget { certified_max_bytes: null, current_est_bytes: 0u32 },
         est_bytes_per_unroll: DEFAULT_UNROLL_EST_BYTES_PER_COPY,
+    }
+
+    pub pure fn from_tuning(
+        tuning: TuningSnapshot,
+        .budget: FrameBudget = FrameBudget { certified_max_bytes: null, current_est_bytes: 0u32 },
+    ) -> Self {
+        let uop_buf = effective_loop_uop_buffer(tuning);
+        let issue = tuning.core.issue_width.as(u32).max(1u32);
+        -- Bound unrolled loop uop budget against `loop_micro_op_buffer` so wide
+        -- loop-buffer / OpCache cores (e.g. Zen 4's 108 uops) allow wider unrolling
+        -- without overflowing LSD/OpCache on narrow-buffer cores (generic x86-64: 28 uops).
+        let factor = when {
+            uop_buf >= 96u32 and issue >= 6u32 => 8u32,
+            uop_buf >= 48u32 and issue >= 4u32 => 4u32,
+            else => 2u32,
+        }
+        let max_body = (uop_buf.saturating_mul(3u32) / 4u32).clamp(24u32, 96u32);
+        let max_unrolled = (uop_buf.saturating_mul(2u32)).clamp(32u32, 256u32);
+        Self {
+            factor: factor,
+            max_body_nodes: max_body,
+            max_unrolled_nodes: max_unrolled,
+            budget: budget,
+            est_bytes_per_unroll: DEFAULT_UNROLL_EST_BYTES_PER_COPY,
+            loop_uop_budget: uop_buf,
+        }
+    }
+
+    pub pure fn with_tuning(self, tuning: TuningSnapshot) -> Self {
+        var tuned = Self.from_tuning(tuning, .budget = self.budget);
+        tuned.est_bytes_per_unroll = self.est_bytes_per_unroll;
+        tuned
     }
 }
 
@@ -1518,6 +1561,7 @@ pub fn try_unroll_counted_theta(
     theta_nid: FlowNodeId,
     factor: u32,
     .config: UnrollConfig = UnrollConfig.DEFAULT,
+    .tuning: ?TuningSnapshot = null,
 ) -> ![AllocErr, FlowErr] UnrollReport
 where
     A: Type,
@@ -1532,8 +1576,9 @@ where
         return report;
     }
 
+    let eff_config = if tuning is snap? do { config.with_tuning(snap) } else { config }
     let tx = graph.begin_tx();
-    let res = try_unroll_one_theta_inner(graph, info, factor, config, report.ref);
+    let res = try_unroll_one_theta_inner(graph, info, factor, eff_config, report.ref);
     res match {
         did_unroll! => {
             if not did_unroll {
@@ -1564,6 +1609,7 @@ pub fn unroll_counted_theta(
     theta_nid: FlowNodeId,
     factor: u32,
     .config: UnrollConfig = UnrollConfig.DEFAULT,
+    .tuning: ?TuningSnapshot = null,
 ) -> !DecideAllocErr(alloc) !FlowErr UnrollReport
 where
     A: Type,
@@ -1573,7 +1619,7 @@ where
 {
     deliver_domain_alloc<alloc>(
         FlowErr,
-        try_unroll_counted_theta(graph, theta_nid, factor, .config = config),
+        try_unroll_counted_theta(graph, theta_nid, factor, .config = config, .tuning = tuning),
     )
 }
 
@@ -1581,6 +1627,7 @@ where
 pub fn try_unroll_counted_loops(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     .config: UnrollConfig = UnrollConfig.DEFAULT,
+    .tuning: ?TuningSnapshot = null,
 ) -> ![AllocErr, FlowErr] UnrollReport
 where
     A: Type,
@@ -1588,6 +1635,7 @@ where
     quote alloc: lift *A,
     outcomes graph.mutate_outcomes(alloc),
 {
+    let eff_config = if tuning is snap? do { config.with_tuning(snap) } else { config }
     var report = UnrollReport.EMPTY;
     let init_nodes = graph.node_count();
     var cands = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
@@ -1600,7 +1648,7 @@ where
         cands.try_push(nid)!;
     }
 
-    var rem_budget = config.budget;
+    var rem_budget = eff_config.budget;
     for ci in 0usize..cands.len() {
         let tid = cands[ci].*;
         report.loops_scanned += 1u32;
@@ -1608,15 +1656,28 @@ where
             report.skipped_not_counted += 1u32;
             continue;
         }
-        let exact = exact_unroll.trip_count(graph, candidate, config.factor);
+        let exact_cap = if tuning is snap? do {
+            exact_unroll.max_exact_trips_for(snap, candidate.live_body_nodes)
+        } else {
+            eff_config.factor
+        }
+        let exact = exact_unroll.trip_count(graph, candidate, exact_cap);
         if exact.is_none() and candidate.has_guards {
             report.skipped_not_counted += 1u32;
             continue;
         }
-        var cur_cfg = config;
+        var cur_cfg = eff_config;
         cur_cfg.budget = rem_budget;
         let tx = graph.begin_tx();
-        let factor = exact.unwrap_or(config.factor);
+        var factor = exact.unwrap_or(cur_cfg.factor);
+        if exact.is_none() and cur_cfg.loop_uop_budget > 0u32 {
+            while
+                factor > 2u32
+                    and candidate.live_body_nodes.saturating_mul(factor) > cur_cfg.max_unrolled_nodes
+            {
+                factor /= 2u32;
+            }
+        }
         let res =
             try_unroll_one_theta_inner(
                 graph,
@@ -1636,7 +1697,7 @@ where
                 vres match {
                     _! => {
                         tx.commit(graph);
-                        let delta = config.est_bytes_per_unroll.saturating_mul(factor - 1u32);
+                        let delta = eff_config.est_bytes_per_unroll.saturating_mul(factor - 1u32);
                         rem_budget.current_est_bytes = rem_budget.current_est_bytes.saturating_add(delta);
                     },
                     error e => {
@@ -1657,6 +1718,7 @@ where
 pub fn unroll_counted_loops(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     .config: UnrollConfig = UnrollConfig.DEFAULT,
+    .tuning: ?TuningSnapshot = null,
 ) -> !DecideAllocErr(alloc) !FlowErr UnrollReport
 where
     A: Type,
@@ -1664,5 +1726,8 @@ where
     quote alloc: lift *A,
     outcomes graph.mutate_outcomes(alloc),
 {
-    deliver_domain_alloc<alloc>(FlowErr, try_unroll_counted_loops(graph, .config = config))
+    deliver_domain_alloc<alloc>(
+        FlowErr,
+        try_unroll_counted_loops(graph, .config = config, .tuning = tuning),
+    )
 }

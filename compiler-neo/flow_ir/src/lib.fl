@@ -41,6 +41,7 @@ pub use enum_ordinal.{
     try_emit_fallback_enum_tag_get,
 }
 pub use errors.{CursorErr, FlowErr, LoweringErr, SplErr}
+pub use exact_unroll.max_exact_trips_for;
 pub use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow, FlowUndoEntry, SwitchTagDomain}
 pub use ho_dosl.{
     MAX_DISJOINT_MEM_CHAINS,
@@ -64,9 +65,11 @@ pub use if_convert.{
     CMOV_SELECT_SUBOP,
     DEFAULT_IF_CONVERT_MAX_ARM_NODES,
     IfConvertReport,
+    if_convert_max_arm_nodes_for,
     if_convert_pure_gammas,
     try_if_convert_pure_gammas,
 }
+pub use interleave.InterleaveConfig;
 pub use inline_summary.{
     DEFAULT_INLINE_COST_BUDGET,
     FrameBudget,
@@ -228,6 +231,7 @@ pub use unroll.{
     UnrollConfig,
     UnrollReport,
     analyze_counted_theta,
+    effective_loop_uop_buffer,
     try_unroll_counted_loops,
     try_unroll_counted_theta,
     unroll_counted_loops,
@@ -258,11 +262,13 @@ pub use views.{
 
 use enum_ordinal_tests;
 use tests;
+use tuning_simd512_tests;
 
 pub mod native_lower;
 pub mod native_rodata;
 pub mod native_symbols;
 
+pub use native_lower.simd_packet_bytes_for;
 pub use native_lower_calls.context_free_arm;
 
 pub mod native_inline;

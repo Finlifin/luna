@@ -5,11 +5,13 @@ use errors.FlowErr;
 use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_base.ExtraSlice;
+use luna_pipeline.TuningSnapshot;
 use luna_pool.TermId;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use unroll.{
     CountedThetaInfo,
+    effective_loop_uop_buffer,
     flow_const_int_of,
     lookup_val_remap,
     try_clone_flat_node_remapped,
@@ -47,6 +49,27 @@ fn is_guard(
         }
     }
     traps == 1usize
+}
+
+pub pure fn max_exact_trips_for(tuning: TuningSnapshot, live_body_nodes: u32) -> u32 {
+    let uop_buf = effective_loop_uop_buffer(tuning);
+    let body = live_body_nodes.max(1u32);
+    let budget = uop_buf.saturating_mul(2u32);
+    let by_uops = (budget / body).clamp(2u32, 8u32);
+    let cap = when {
+        uop_buf >= 96u32 => 8u32,
+        uop_buf >= 48u32 => 4u32,
+        else => 2u32,
+    }
+    by_uops.min(cap)
+}
+
+fn trip_count_for_tuning(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    info: CountedThetaInfo,
+    tuning: TuningSnapshot,
+) -> ?u32 where A: Type, requires A :- Allocator, quote alloc: lift *A {
+    trip_count(graph, info, max_exact_trips_for(tuning, info.live_body_nodes))
 }
 
 fn trip_count(

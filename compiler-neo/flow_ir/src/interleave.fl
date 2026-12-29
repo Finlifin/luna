@@ -3,11 +3,95 @@
 use errors.FlowErr;
 use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use luna_pipeline.{IsaFeatureMask as PipelineIsaMask, TuningSnapshot}
 use ops.SimdMemMode;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
-use unroll.{CountedThetaInfo, flow_const_int_of, lookup_val_remap, try_clone_flat_node_remapped}
+use std.sync.{Send, Sync}
+use unroll.{
+    CountedThetaInfo,
+    effective_loop_uop_buffer,
+    flow_const_int_of,
+    lookup_val_remap,
+    try_clone_flat_node_remapped,
+}
 use vectorize.{MemAccessRecord, ReductionInfo, VectorizeConfig, reduction_is_float, try_emit_simd_mem}
+
+pub struct InterleaveConfig {
+    pub max_interleave_factor: u32,
+    pub vec_reg_count: u8,
+    pub loop_uop_budget: u32,
+    pub load_latency: u16,
+    pub issue_width: u16,
+}
+
+derive Clone, Copy, Eq, Debug for InterleaveConfig;
+
+unsafe impl Send for InterleaveConfig {}
+
+unsafe impl Sync for InterleaveConfig {}
+
+impl InterleaveConfig {
+    pub const DEFAULT: Self = Self {
+        max_interleave_factor: 2u32,
+        vec_reg_count: 16u8,
+        loop_uop_budget: 28u32,
+        load_latency: 5u16,
+        issue_width: 4u16,
+    }
+
+    pub pure fn from_tuning(tuning: TuningSnapshot, .isa: ?PipelineIsaMask = null) -> Self {
+        let issue = tuning.core.issue_width.as(u32).max(1u32);
+        let load_lat = tuning.core.load_latency.as(u32).max(1u32);
+        let uop_buf = effective_loop_uop_buffer(tuning);
+        let vec_regs: u8 = tuning.arch match {
+            .aarch64 => 32u8,
+            .x86_64 => {
+                let has_32_zmm = if isa is mask? do {
+                    mask.avx512f
+                } else {
+                    tuning.flags.prefer_512_bit
+                }
+                if has_32_zmm { 32u8 } else { 16u8 }
+            },
+            _ => 16u8,
+        }
+        -- Scale interleave factor from `issue_width`, `load_latency`, and
+        -- `loop_micro_op_buffer` to hide load/mul/fp latency on wide OoO cores
+        -- without overflowing the loop buffer or starving vector registers.
+        let latency_product = issue.saturating_mul(load_lat);
+        let max_uf = when {
+            issue >= 8u32 and latency_product >= 32u32 and uop_buf >= 120u32 and vec_regs >= 32u8 => 8u32,
+            latency_product >= 24u32 and uop_buf >= 64u32 => 4u32,
+            latency_product >= 12u32 and uop_buf >= 28u32 => 2u32,
+            else => 1u32,
+        }
+        Self {
+            max_interleave_factor: max_uf,
+            vec_reg_count: vec_regs,
+            loop_uop_budget: uop_buf,
+            load_latency: tuning.core.load_latency,
+            issue_width: tuning.core.issue_width,
+        }
+    }
+
+    pub pure fn recommended_factor(
+        self,
+        body_ops: u32,
+        live_vecs_per_part: u32,
+        shared_vecs: u32,
+    ) -> u32 {
+        return 1u32 while self.max_interleave_factor <= 1u32;
+        let available = self.vec_reg_count.as(u32).saturating_sub(shared_vecs);
+        let reg_cap = (available / live_vecs_per_part.max(1u32)).max(1u32);
+        let uop_cap = if self.loop_uop_budget > 0u32 {
+            (self.loop_uop_budget / body_ops.max(1u32)).max(1u32)
+        } else {
+            self.max_interleave_factor
+        }
+        self.max_interleave_factor.min(reg_cap).min(uop_cap).max(1u32)
+    }
+}
 
 fn factor(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
@@ -79,7 +163,12 @@ fn factor(
     }
     let available = cfg.vec_reg_count.as(usize).saturating_sub(shared);
     let capacity = available / per_part.max(1usize);
-    uf.min(capacity.as(u32)).max(1u32)
+    var bounded = uf.min(capacity.as(u32)).max(1u32);
+    if cfg.loop_uop_budget > 0u32 {
+        let uop_cap = (cfg.loop_uop_budget / nodes.len().as(u32).max(1u32)).max(1u32);
+        bounded = bounded.min(uop_cap).max(1u32);
+    }
+    bounded
 }
 
 fn set_inline(

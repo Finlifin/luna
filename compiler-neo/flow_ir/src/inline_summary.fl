@@ -13,6 +13,7 @@ use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_base.{Blake3Hasher, Digest128, ExtraSlice, ItemRelSpan, PurityTier}
 use luna_body_ir.pack2;
 use luna_iir.PhysicalCodegenKey;
+use luna_pipeline.IsaFeatureMask as PipelineIsaMask;
 use luna_pool.TypeId;
 use ops.{FlowNodeFlags, FlowOpKind, purity_rank}
 use std.mem.alloc_effect;
@@ -64,6 +65,9 @@ impl IsaFeatureMask {
     pub const BIT_BMI1: u64 = 0x0000_0080u64;
     pub const BIT_BMI2: u64 = 0x0000_0100u64;
     pub const BIT_AVX2: u64 = 0x0000_0200u64;
+    pub const BIT_AVX512F: u64 = 0x0000_0800u64;
+    pub const BIT_AVX512BW: u64 = 0x0000_1000u64;
+    pub const BIT_AVX512VL: u64 = 0x0000_2000u64;
     pub const BIT_WASM_SIMD128: u64 = 0x0000_4000u64;
     pub const BIT_NEON: u64 = 0x0001_0000u64;
     pub const BIT_LSE: u64 = 0x0002_0000u64;
@@ -76,7 +80,11 @@ impl IsaFeatureMask {
 
     pub const X86_64_AVX2: Self = Self { bits: 0x0000_0207u64 }
 
+    pub const X86_64_AVX512BW: Self = Self { bits: 0x0000_3A07u64 }
+
     pub const AARCH64_BASELINE: Self = Self { bits: 0x0001_0000u64 }
+
+    pub pure fn from_pipeline(mask: PipelineIsaMask) -> Self = Self { bits: mask.bits() };
 
     pub pure fn has_bits(self, mask: u64) -> bool = bit_and(self.bits, mask) == mask;
 
@@ -85,6 +93,12 @@ impl IsaFeatureMask {
     pub pure fn has_ssse3(self) -> bool = self.has_bits(Self.BIT_SSSE3);
 
     pub pure fn has_avx2(self) -> bool = self.has_bits(Self.BIT_AVX2);
+
+    pub pure fn has_avx512f(self) -> bool = self.has_bits(Self.BIT_AVX512F);
+
+    pub pure fn has_avx512bw(self) -> bool = self.has_bits(Self.BIT_AVX512BW);
+
+    pub pure fn has_avx512vl(self) -> bool = self.has_bits(Self.BIT_AVX512VL);
 
     pub pure fn has_wasm_simd128(self) -> bool = self.has_bits(Self.BIT_WASM_SIMD128);
 

@@ -1,0 +1,872 @@
+{-
+    Controlled-cost microarchitectural tuning tests (Proposal 0018 H4) and
+    64-byte (`u8x64` / `Simd<u8, 64>` / `f32x16` / `f64x8`) AVX-512 SIMD
+    packet round-trip verification across FlowIR passes.
+-}
+use exact_unroll.max_exact_trips_for;
+use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use if_convert.{DEFAULT_IF_CONVERT_MAX_ARM_NODES, if_convert_max_arm_nodes_for, if_convert_pure_gammas}
+use interleave.InterleaveConfig;
+use loop_guard_tests.{node, region, set_region, value}
+use lower_iir.verify_flow_graph;
+use luna_base.{DeclId, Digest128, Digest256, ExtraSlice, ItemRelSpan, SymId, TargetSpec}
+use luna_body_ir.IntrinsicOperation;
+use luna_fcu.Fcu;
+use luna_iir.{CodegenDecl, CodegenInfo, IirInstId, IirUnit, MonoKey, PhysicalCodegenKey, RawIirOp}
+use luna_pipeline.{IsaFeatureMask as PipelineIsaMask, TuningSnapshot}
+use luna_pool.{PoolLayoutWorld, RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId}
+use mem2reg.promote_stack_slots_to_ssa;
+use native_lower.{UnitSymTable, lower_codegen_unit, simd_packet_bytes_for}
+use native_rodata.RodataTable;
+use ops.{
+    FlowCmpKind,
+    FlowFloatBinOp,
+    FlowIntBinOp,
+    FlowNodeFlags,
+    FlowOpKind,
+    OverflowMode,
+    SimdMemMode,
+    SimdSubOp,
+    StateChainKind,
+}
+use slp.{SlpConfig, slp_vectorize_graph}
+use std.prelude.*;
+use unroll.{UnrollConfig, unroll_counted_loops}
+use vectorize.{TargetVecPolicy, VectorizeConfig, auto_vectorize_loops}
+
+fn p3_mem_flags() -> FlowNodeFlags {
+    var f = FlowNodeFlags.STATEFUL_PACKET;
+    f.no_trap = true;
+    f.terminates = true;
+    f.with_purity(.p3)
+}
+
+fn build_pure_gamma_with_arm_nodes(pool: *SemanticPool, arm_len: usize) -> FlowGraph {
+    let ty_u64 = TypeId.from_term(pool, TermId.ty_u64).unwrap();
+    let ty_bool = TypeId.from_term(pool, TermId.ty_bool).unwrap();
+    let none = Slice<u32>.empty();
+
+    var g = FlowGraph.new(tests.test_phys_key(1801u32 + arm_len.as(u32)), SymId.empty);
+    let cond = g.alloc_region_arg_val().unwrap();
+    let x = g.alloc_region_arg_val().unwrap();
+    let y = g.alloc_region_arg_val().unwrap();
+    let root = region(g.ref, .fn_region, null, [cond.raw_u32(), x.raw_u32(), y.raw_u32()].as_slice());
+    g.root_region = root;
+
+    let yes = region(g.ref, .gamma, root, none);
+    let no = region(g.ref, .gamma, root, none);
+
+    var yes_nodes = Vec<u32>.new();
+    var acc = x;
+    for _ in 0usize..arm_len {
+        let step =
+            node(
+                g.ref,
+                yes,
+                .int_binary,
+                ty_u64,
+                [acc, y].as_slice(),
+                [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+        yes_nodes.push(step.raw_u32());
+        acc = value(step);
+    }
+
+    let branch =
+        node(
+            g.ref,
+            root,
+            .gamma_branch,
+            ty_u64,
+            [cond].as_slice(),
+            [yes.raw_u32(), no.raw_u32()].as_slice(),
+        );
+    set_region(g.ref, root, null, [branch.raw_u32()].as_slice(), [value(branch).raw_u32()].as_slice());
+    set_region(g.ref, yes, branch, yes_nodes.as_slice(), [acc.raw_u32()].as_slice());
+    set_region(g.ref, no, branch, none, [y.raw_u32()].as_slice());
+    verify_flow_graph(g.ref).unwrap();
+    g
+}
+
+fn build_counted_sum_loop(pool: *SemanticPool, extra_ops: usize) -> FlowGraph {
+    let ty_u64 = TypeId.from_term(pool, TermId.ty_u64).unwrap();
+    let ty_bool = TypeId.from_term(pool, TermId.ty_bool).unwrap();
+
+    var g = FlowGraph.new(tests.test_phys_key(1820u32 + extra_ops.as(u32)), SymId.empty);
+    let limit = g.alloc_region_arg_val().unwrap();
+    let iv = g.alloc_region_arg_val().unwrap();
+    let acc = g.alloc_region_arg_val().unwrap();
+    let root = region(g.ref, .fn_region, null, [limit.raw_u32()].as_slice());
+    g.root_region = root;
+    let body = region(g.ref, .theta, root, [iv.raw_u32(), acc.raw_u32()].as_slice());
+
+    var outer = Vec<u32>.new();
+    var inner = Vec<u32>.new();
+    let zero = unroll.try_emit_const_int(g.ref, root, ty_u64, 0u64, outer.ref)! {
+        _ => std.panic.panic("zero"),
+    }
+    let one = unroll.try_emit_const_int(g.ref, root, ty_u64, 1u64, outer.ref)! {
+        _ => std.panic.panic("one"),
+    }
+
+    var cur = acc;
+    for _ in 0usize..extra_ops {
+        cur = unroll.try_emit_int_binary(g.ref, body, ty_u64, .int_add, cur, iv, inner.ref)! {
+            _ => std.panic.panic("add"),
+        }
+    }
+    let next_iv = unroll.try_emit_int_binary(g.ref, body, ty_u64, .int_add, iv, one, inner.ref)! {
+        _ => std.panic.panic("next_iv"),
+    }
+    let latch =
+        node(
+            g.ref,
+            body,
+            .scalar_cmp,
+            ty_bool,
+            [next_iv, limit].as_slice(),
+            [FlowCmpKind.ult.code()].as_slice(),
+        );
+    inner.push(latch.raw_u32());
+
+    let theta_data =
+        g
+            .encode_packet(
+                [zero, zero].as_slice(),
+                Slice<StateChainId>.empty(),
+                [ty_u64, ty_u64].as_slice(),
+                Slice<StateChainId>.empty(),
+                [body.raw_u32(), 2u32].as_slice(),
+            );
+    let theta =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .theta_loop,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: theta_data,
+                },
+                tests.w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    outer.push(theta.raw_u32());
+
+    let out_acc =
+        node(g.ref, root, .region_out, ty_u64, [value(theta)].as_slice(), [1u32].as_slice());
+    outer.push(out_acc.raw_u32());
+
+    set_region(
+        g.ref,
+        body,
+        theta,
+        inner.as_slice(),
+        [value(latch).raw_u32(), next_iv.raw_u32(), cur.raw_u32()].as_slice(),
+    );
+    set_region(g.ref, root, null, outer.as_slice(), [value(out_acc).raw_u32()].as_slice());
+    verify_flow_graph(g.ref).unwrap();
+    g
+}
+
+fn build_unit_stride_u8_add_loop(pool: *SemanticPool) -> FlowGraph {
+    let ty_u64 = TypeId.from_term(pool, TermId.ty_u64).unwrap();
+    let ty_u8 = TypeId.from_term(pool, TermId.ty_u8).unwrap();
+    let ty_bool = TypeId.from_term(pool, TermId.ty_bool).unwrap();
+
+    var g = FlowGraph.new(tests.test_phys_key(1840u32), SymId.empty);
+    let ch_src = g.push_state_chain(StateChainKind.mem_disjoint(1u32));
+    let ch_dst = g.push_state_chain(StateChainKind.mem_disjoint(2u32));
+    let chains = [ch_src, ch_dst];
+    let chain_words = [ch_src.raw_u32(), ch_dst.raw_u32()];
+
+    let src = g.alloc_region_arg_val().unwrap();
+    let dst = g.alloc_region_arg_val().unwrap();
+    let limit = g.alloc_region_arg_val().unwrap();
+    let iv = g.alloc_region_arg_val().unwrap();
+
+    let root =
+        region(g.ref, .fn_region, null, [src.raw_u32(), dst.raw_u32(), limit.raw_u32()].as_slice());
+    g.root_region = root;
+    let body = region(g.ref, .theta, root, [iv.raw_u32()].as_slice());
+
+    var outer = Vec<u32>.new();
+    var inner = Vec<u32>.new();
+    let zero = unroll.try_emit_const_int(g.ref, root, ty_u64, 0u64, outer.ref)! {
+        _ => std.panic.panic("zero"),
+    }
+    let one = unroll.try_emit_const_int(g.ref, root, ty_u64, 1u64, outer.ref)! {
+        _ => std.panic.panic("one"),
+    }
+    let k7 = unroll.try_emit_const_int(g.ref, root, ty_u8, 7u64, outer.ref)! {
+        _ => std.panic.panic("k7"),
+    }
+
+    let src_p =
+        node(g.ref, body, .ptr_elem, ty_u64, [src, iv].as_slice(), [1u32, 0u32].as_slice());
+    inner.push(src_p.raw_u32());
+    let ld_data =
+        g
+            .encode_packet(
+                [value(src_p)].as_slice(),
+                [ch_src].as_slice(),
+                [ty_u8].as_slice(),
+                [ch_src].as_slice(),
+                [0u32, 1u32].as_slice(),
+            );
+    let ld =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_load,
+                    flags: p3_mem_flags(),
+                    region: body,
+                    result_ty: ty_u8,
+                    data: ld_data,
+                },
+                tests.w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    inner.push(ld.raw_u32());
+
+    let added =
+        unroll.try_emit_int_binary(g.ref, body, ty_u8, .int_add, value(ld), k7, inner.ref)! {
+            _ => std.panic.panic("added"),
+        }
+    let dst_p =
+        node(g.ref, body, .ptr_elem, ty_u64, [dst, iv].as_slice(), [1u32, 0u32].as_slice());
+    inner.push(dst_p.raw_u32());
+    let st_data =
+        g
+            .encode_packet(
+                [value(dst_p), added].as_slice(),
+                [ch_dst].as_slice(),
+                Slice<TypeId>.empty(),
+                [ch_dst].as_slice(),
+                [0u32, 1u32].as_slice(),
+            );
+    let st =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_store,
+                    flags: p3_mem_flags(),
+                    region: body,
+                    result_ty: ty_u8,
+                    data: st_data,
+                },
+                tests.w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    inner.push(st.raw_u32());
+
+    let next_iv = unroll.try_emit_int_binary(g.ref, body, ty_u64, .int_add, iv, one, inner.ref)! {
+        _ => std.panic.panic("next_iv"),
+    }
+    let latch =
+        node(
+            g.ref,
+            body,
+            .scalar_cmp,
+            ty_bool,
+            [next_iv, limit].as_slice(),
+            [FlowCmpKind.ult.code()].as_slice(),
+        );
+    inner.push(latch.raw_u32());
+
+    let theta_data =
+        g
+            .encode_packet(
+                [zero].as_slice(),
+                chains.as_slice(),
+                [ty_u64].as_slice(),
+                chains.as_slice(),
+                [body.raw_u32(), 1u32].as_slice(),
+            );
+    let theta =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .theta_loop,
+                    flags: p3_mem_flags(),
+                    region: root,
+                    result_ty: ty_u64,
+                    data: theta_data,
+                },
+                tests.w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    outer.push(theta.raw_u32());
+
+    set_region(g.ref, body, theta, inner.as_slice(), [value(latch).raw_u32(), next_iv.raw_u32()].as_slice());
+    set_region(g.ref, root, null, outer.as_slice(), [value(theta).raw_u32()].as_slice());
+
+    for rid in [root, body] {
+        var rrow = g.region_row(rid).unwrap();
+        rrow.purity_bound = .p1;
+        rrow.state_in = g.push_extra_words(chain_words.as_slice());
+        rrow.state_out = g.push_extra_words(chain_words.as_slice());
+        tests.expect_flow_void(g.try_update_region_row(rid, rrow));
+    }
+    verify_flow_graph(g.ref).unwrap();
+    g
+}
+
+fn max_simd_mem_width_in(g: *FlowGraph) -> u32 {
+    var best = 0u32;
+    for i in 0usize..g.node_count() {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot = g.hot_row(nid).unwrap();
+        continue while hot.flags.is_dead or hot.op != .simd_mem;
+        let pkt = g.decode_packet(nid).unwrap();
+        let w = g.packet_aux(pkt, 1usize).unwrap_or(0u32);
+        if w > best {
+            best = w;
+        }
+    }
+    best
+}
+
+fn max_simd_op_lanes_in(g: *FlowGraph) -> u32 {
+    var best = 0u32;
+    for i in 0usize..g.node_count() {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot = g.hot_row(nid).unwrap();
+        continue while hot.flags.is_dead or hot.op != .simd_op;
+        let pkt = g.decode_packet(nid).unwrap();
+        let lanes = g.packet_aux(pkt, 2usize).unwrap_or(0u32);
+        if lanes > best {
+            best = lanes;
+        }
+    }
+    best
+}
+
+test h4_tuning_snapshot_drives_unroll_interleave_if_convert_and_vector_width {
+    let gen_x86 = TuningSnapshot.generic_x86_64();
+    let zen4 = TuningSnapshot.zen4();
+    let skylake = TuningSnapshot.skylake();
+    let gen_arm = TuningSnapshot.generic_aarch64();
+    let neoverse = TuningSnapshot.neoverse_v2();
+    let m1 = TuningSnapshot.apple_m1();
+
+    -- 1. UnrollConfig bounded by loop_micro_op_buffer (Zen 4 108 uops > Skylake 64 > generic x86-64 28).
+    let u_gen = UnrollConfig.from_tuning(gen_x86);
+    let u_skl = UnrollConfig.from_tuning(skylake);
+    let u_zen4 = UnrollConfig.from_tuning(zen4);
+    let u_arm = UnrollConfig.from_tuning(gen_arm);
+    std.panic.assert_eq(u_gen.factor, 2u32);
+    std.panic.assert_eq(u_skl.factor, 4u32);
+    std.panic.assert_eq(u_zen4.factor, 8u32);
+    std.panic.assert_eq(u_arm.factor, 2u32);
+    std.panic.assert(u_zen4.max_unrolled_nodes > u_skl.max_unrolled_nodes);
+    std.panic.assert(u_skl.max_unrolled_nodes > u_gen.max_unrolled_nodes);
+    std.panic.assert_eq(max_exact_trips_for(gen_x86, 4u32), 2u32);
+    std.panic.assert_eq(max_exact_trips_for(skylake, 4u32), 4u32);
+    std.panic.assert_eq(max_exact_trips_for(zen4, 4u32), 8u32);
+
+    -- Reverting to generic recovers exact baseline config.
+    std.panic.assert_eq(UnrollConfig.from_tuning(TuningSnapshot.generic_x86_64()), u_gen);
+
+    -- 2. InterleaveConfig scales with issue_width, load_latency, and loop_micro_op_buffer.
+    let ilv_gen = InterleaveConfig.from_tuning(gen_x86);
+    let ilv_skl = InterleaveConfig.from_tuning(skylake);
+    let ilv_zen4 = InterleaveConfig.from_tuning(zen4, .isa = PipelineIsaMask.X86_64_MAX_PHASE1);
+    let ilv_arm = InterleaveConfig.from_tuning(gen_arm);
+    let ilv_nv2 = InterleaveConfig.from_tuning(neoverse);
+    let ilv_m1 = InterleaveConfig.from_tuning(m1);
+    std.panic.assert_eq(ilv_gen.max_interleave_factor, 2u32);
+    std.panic.assert_eq(ilv_skl.max_interleave_factor, 4u32);
+    std.panic.assert_eq(ilv_zen4.max_interleave_factor, 4u32);
+    std.panic.assert_eq(ilv_zen4.vec_reg_count, 32u8);
+    std.panic.assert_eq(ilv_arm.max_interleave_factor, 2u32);
+    std.panic.assert_eq(ilv_nv2.max_interleave_factor, 4u32);
+    std.panic.assert_eq(ilv_m1.max_interleave_factor, 8u32);
+    -- On a 20-op vector body, loop uop buffer separates generic (1x) < skylake (3x) < zen4 (4x).
+    std.panic.assert_eq(ilv_gen.recommended_factor(20u32, 2u32, 1u32), 1u32);
+    std.panic.assert_eq(ilv_skl.recommended_factor(20u32, 2u32, 1u32), 3u32);
+    std.panic.assert_eq(ilv_zen4.recommended_factor(20u32, 2u32, 1u32), 4u32);
+
+    -- 3. If-convert threshold responds to mispredict_penalty, cmov latency, and AArch64 select_opt.
+    std.panic.assert_eq(if_convert_max_arm_nodes_for(gen_x86), DEFAULT_IF_CONVERT_MAX_ARM_NODES);
+    std.panic.assert_eq(if_convert_max_arm_nodes_for(zen4), 3u32);
+    std.panic.assert_eq(if_convert_max_arm_nodes_for(gen_arm), 4u32);
+
+    var high_mispred = gen_x86;
+    high_mispred.core.mispredict_penalty = 24u16;
+    std.panic.assert_eq(if_convert_max_arm_nodes_for(high_mispred.finalize()), 6u32);
+
+    var slow_cmov = gen_x86;
+    slow_cmov.costs.cmov.latency_x10 = 20u16;
+    std.panic.assert_eq(if_convert_max_arm_nodes_for(slow_cmov.finalize()), 2u32);
+
+    var arm_no_sel = gen_arm;
+    arm_no_sel.flags.enable_select_opt = false;
+    std.panic.assert_eq(if_convert_max_arm_nodes_for(arm_no_sel.finalize()), 3u32);
+
+    -- 4. x86-64-v4 / AVX-512BW: Zen 4 picks 64B while Skylake (prefer_256_bit) picks 32B
+    --    under the EXACT SAME ISA feature mask!
+    let avx512bw = PipelineIsaMask.X86_64_MAX_PHASE1;
+    let v_zen4 = VectorizeConfig.from_tuning(zen4, avx512bw);
+    let v_skl = VectorizeConfig.from_tuning(skylake, avx512bw);
+    let v_sse2 = VectorizeConfig.from_tuning(gen_x86, PipelineIsaMask.X86_64_BASELINE);
+    let v_neon = VectorizeConfig.from_tuning(gen_arm, PipelineIsaMask.AARCH64_BASELINE);
+    std.panic.assert_eq(v_zen4.width_bytes, 64u32);
+    std.panic.assert_eq(v_skl.width_bytes, 32u32);
+    std.panic.assert_eq(v_sse2.width_bytes, 16u32);
+    std.panic.assert_eq(v_neon.width_bytes, 16u32);
+
+    let s_zen4 = SlpConfig.from_tuning(zen4, avx512bw);
+    let s_skl = SlpConfig.from_tuning(skylake, avx512bw);
+    std.panic.assert_eq(s_zen4.prefer_width_bytes, 64u32);
+    std.panic.assert_eq(s_skl.prefer_width_bytes, 32u32);
+
+    -- Gather and cross-lane shuffle pricing respects Skylake's fast_gather / fast_variable_crosslane_shuffle.
+    std.panic.assert(v_skl.fast_gather and v_skl.fast_variable_crosslane_shuffle);
+    std.panic.assert(not v_zen4.fast_gather and not v_zen4.fast_variable_crosslane_shuffle);
+    std.panic.assert(v_skl.gather_cost_x10() < v_zen4.gather_cost_x10());
+    std.panic.assert(v_skl.crosslane_shuffle_cost_x10() < v_zen4.crosslane_shuffle_cost_x10());
+    std.panic.assert(v_skl.is_shuffle_gather_profitable(3u32, 0u32, 8u32));
+    std.panic.assert(not v_sse2.is_shuffle_gather_profitable(3u32, 0u32, 8u32));
+    std.panic.assert_eq(TargetVecPolicy.from_tuning(zen4, avx512bw).preferred_vec_bytes, 64u32);
+    std.panic.assert_eq(TargetVecPolicy.from_tuning(skylake, avx512bw).preferred_vec_bytes, 32u32);
+}
+
+test h4_if_convert_tuning_and_baseline_recovery {
+    var pool = SemanticPool.new();
+    let gen_x86 = TuningSnapshot.generic_x86_64();
+    let zen4 = TuningSnapshot.zen4();
+
+    -- If-convert on a 4-node pure arm: generic_x86_64 converts (limit=4), zen4 skips (limit=3),
+    -- and reverting to generic_x86_64 recovers the exact baseline conversion.
+    var g_if_base = build_pure_gamma_with_arm_nodes(pool.ref, 4usize);
+    let r_if_base = if_convert_pure_gammas(g_if_base.ref, .tuning = gen_x86).unwrap();
+    std.panic.assert_eq(r_if_base.gammas_converted, 1u32);
+
+    var g_if_zen4 = build_pure_gamma_with_arm_nodes(pool.ref, 4usize);
+    let r_if_zen4 = if_convert_pure_gammas(g_if_zen4.ref, .tuning = zen4).unwrap();
+    std.panic.assert_eq(r_if_zen4.gammas_converted, 0u32);
+    std.panic.assert_eq(r_if_zen4.skipped_too_large, 1u32);
+
+    var g_if_revert = build_pure_gamma_with_arm_nodes(pool.ref, 4usize);
+    let r_if_revert = if_convert_pure_gammas(g_if_revert.ref, .tuning = TuningSnapshot.generic_x86_64()).unwrap();
+    std.panic.assert_eq(r_if_revert, r_if_base);
+}
+
+test h4_unroll_tuning_and_baseline_recovery {
+    var pool = SemanticPool.new();
+    let gen_x86 = TuningSnapshot.generic_x86_64();
+    let zen4 = TuningSnapshot.zen4();
+
+    -- Loop unroll on a 10-op counted loop: zen4 unrolls 8x (cloning more body nodes)
+    -- while generic_x86_64 unrolls 2x, and reverting recovers exact baseline report.
+    var g_un_base = build_counted_sum_loop(pool.ref, 8usize);
+    let r_un_base = unroll_counted_loops(g_un_base.ref, .tuning = gen_x86).unwrap();
+    std.panic.assert_eq(r_un_base.loops_unrolled, 1u32);
+
+    var g_un_zen4 = build_counted_sum_loop(pool.ref, 8usize);
+    let r_un_zen4 = unroll_counted_loops(g_un_zen4.ref, .tuning = zen4).unwrap();
+    std.panic.assert_eq(r_un_zen4.loops_unrolled, 1u32);
+    std.panic.assert(r_un_zen4.nodes_cloned > r_un_base.nodes_cloned);
+
+    var g_un_revert = build_counted_sum_loop(pool.ref, 8usize);
+    let r_un_revert = unroll_counted_loops(g_un_revert.ref, .tuning = TuningSnapshot.generic_x86_64()).unwrap();
+    std.panic.assert_eq(r_un_revert, r_un_base);
+}
+
+test h4_vectorize_64b_vs_32b_vs_16b_tuning {
+    var pool = SemanticPool.new();
+    let gen_x86 = TuningSnapshot.generic_x86_64();
+    let zen4 = TuningSnapshot.zen4();
+    let skylake = TuningSnapshot.skylake();
+    let avx512bw = PipelineIsaMask.X86_64_MAX_PHASE1;
+
+    -- Auto-vectorize on a unit-stride byte loop under identical AVX-512BW ISA:
+    -- zen4 emits 64B (64-lane u8x64) packets; skylake emits 32B (32-lane u8x32) packets;
+    -- generic_x86_64 baseline SSE2 emits 16B (16-lane u8x16) packets.
+    var g_vec_zen4 = build_unit_stride_u8_add_loop(pool.ref);
+    let r_vec_zen4 = auto_vectorize_loops(g_vec_zen4.ref, .tuning = zen4, .isa = avx512bw).unwrap();
+    std.panic.assert_eq(r_vec_zen4.loops_vectorized, 1u32);
+    std.panic.assert_eq(max_simd_mem_width_in(g_vec_zen4.ref), 64u32);
+    std.panic.assert_eq(max_simd_op_lanes_in(g_vec_zen4.ref), 64u32);
+    verify_flow_graph(g_vec_zen4.ref).unwrap();
+
+    var g_vec_skl = build_unit_stride_u8_add_loop(pool.ref);
+    let r_vec_skl = auto_vectorize_loops(g_vec_skl.ref, .tuning = skylake, .isa = avx512bw).unwrap();
+    std.panic.assert_eq(r_vec_skl.loops_vectorized, 1u32);
+    std.panic.assert_eq(max_simd_mem_width_in(g_vec_skl.ref), 32u32);
+    std.panic.assert_eq(max_simd_op_lanes_in(g_vec_skl.ref), 32u32);
+    verify_flow_graph(g_vec_skl.ref).unwrap();
+
+    var g_vec_sse2 = build_unit_stride_u8_add_loop(pool.ref);
+    let r_vec_sse2 =
+        auto_vectorize_loops(
+            g_vec_sse2.ref,
+            .tuning = gen_x86,
+            .isa = PipelineIsaMask.X86_64_BASELINE,
+        )
+            .unwrap();
+    std.panic.assert_eq(r_vec_sse2.loops_vectorized, 1u32);
+    std.panic.assert_eq(max_simd_mem_width_in(g_vec_sse2.ref), 16u32);
+    std.panic.assert_eq(max_simd_op_lanes_in(g_vec_sse2.ref), 16u32);
+    verify_flow_graph(g_vec_sse2.ref).unwrap();
+}
+
+fn push_simd_test_intrinsic(
+    ir: *IirUnit,
+    target: DeclId,
+    op: IntrinsicOperation,
+    vals: Slice<IirInstId>,
+    out: TypeId,
+) -> IirInstId {
+    let binding = [target.raw_u32(), 0u32, op.code(), 0u32];
+    let pkt = ir.encode(vals, binding.as_slice());
+    ir.append(RawIirOp.intrinsic_op, pkt, out, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC)
+}
+
+test simd_512_u8x64_native_lowering_and_verify {
+    -- 1. Verify 512-bit shapes in ops, simd_shift, and native_lower.simd_packet_bytes_for.
+    std.panic.assert(FlowFloatBinOp.supports_packed_shape(32u32, 16u32));
+    std.panic.assert(FlowFloatBinOp.supports_packed_shape(64u32, 8u32));
+    std.panic.assert_eq(
+        simd_packet_bytes_for(32u32, TuningSnapshot.zen4(), PipelineIsaMask.X86_64_MAX_PHASE1),
+        64u32,
+    );
+    std.panic.assert_eq(
+        simd_packet_bytes_for(32u32, TuningSnapshot.skylake(), PipelineIsaMask.X86_64_MAX_PHASE1),
+        32u32,
+    );
+    std.panic.assert_eq(simd_packet_bytes_for(64u32, null, null), 64u32);
+
+    -- 2. End-to-end `u8x64` (`Simd<u8, 64>`) IIR -> FlowIR lowering under Zen 4 + AVX-512BW:
+    --    covers load, splat, eq, gt, msb_mask, swizzle_dyn, select, store, plus explicit AVX-512 ops.
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fn_name = fc.strings.intern("u8x64_json_scan_probe").unwrap();
+    let target_name = fc.strings.intern("SimdProbe").unwrap();
+    let vec_name = fc.strings.intern("VecU8x64").unwrap();
+    let owner = fc.decls.add(.name = fn_name, .exported = true);
+    let target = fc.decls.add(.name = target_name);
+    let vec_decl = fc.decls.add(.name = vec_name);
+    let pool = fc.ref.pool;
+
+    let ty_u8 = TypeId.from_term(pool, TermId.ty_u8).unwrap();
+    let ty_u64 = TypeId.from_term(pool, TermId.ty_u64).unwrap();
+    let ty_unit = TypeId.from_term(pool, TermId.ty_unit).unwrap();
+    let len64 = pool.alloc_term(RawTermTag.val_int, 64u32);
+    let u8x64_term =
+        pool.application(.normal_form_type, vec_decl, [TermId.ty_u8, len64].as_slice());
+    let ty_u8x64 = TypeId.from_term(pool, u8x64_term).unwrap();
+
+    var decls = Vec<CodegenDecl>.new();
+    var selected = Vec<DeclId>.new();
+    selected.push(vec_decl);
+    decls
+        .push(
+            CodegenDecl {
+                name: vec_name,
+                kind: .vector,
+                fields: ExtraSlice.EMPTY,
+                value: null,
+                signature: null,
+            },
+        );
+    var info = CodegenInfo {
+        strings: fc.ref.strings,
+        declarations: decls,
+        fields: Vec<TermId>.new(),
+        selected: selected,
+        digest: Digest256.ZERO,
+    }
+    var layouts = PoolLayoutWorld.new(fc.ref.pool);
+    native_lower.populate_layout_world(layouts.ref, info.ref);
+    let layout = layouts.layout_of(u8x64_term).unwrap();
+    std.panic.assert_eq(layout.size, 64u64);
+
+    let env = RuntimeEnvId.empty;
+    let key = MonoKey {
+        decl: owner,
+        type_args: ExtraSlice.EMPTY,
+        env_shape: luna_iir.RuntimeEnvShapeId.empty,
+    }
+    let phys = PhysicalCodegenKey {
+        decl: owner,
+        erased_abi_args: Digest128.ZERO,
+        env_abi_kind: .empty_env,
+        dispatch_hash: Digest128.ZERO,
+    }
+    var ir = IirUnit.new(key, phys, ty_u64);
+    ir.symbol = fn_name;
+    ir.unsafe_function = true;
+
+    let ptr_a = ir.append(RawIirOp.lit_u64, 0x1000u64, ty_u64, env, ItemRelSpan.SYNTHETIC);
+    let ptr_b = ir.append(RawIirOp.lit_u64, 0x2000u64, ty_u64, env, ItemRelSpan.SYNTHETIC);
+    let quote_b = ir.append(RawIirOp.lit_u64, 0x22u64, ty_u8, env, ItemRelSpan.SYNTHETIC);
+
+    let v_ld = push_simd_test_intrinsic(ir.ref, target, .simd_load_unaligned, [ptr_a].as_slice(), ty_u8x64);
+    let v_sp = push_simd_test_intrinsic(ir.ref, target, .simd_splat, [quote_b].as_slice(), ty_u8x64);
+    let m_eq = push_simd_test_intrinsic(ir.ref, target, .simd_eq, [v_ld, v_sp].as_slice(), ty_u64);
+    let m_gt = push_simd_test_intrinsic(ir.ref, target, .simd_gt, [v_ld, v_sp].as_slice(), ty_u64);
+    let v_swz =
+        push_simd_test_intrinsic(ir.ref, target, .simd_swizzle_dyn, [v_ld, v_sp].as_slice(), ty_u8x64);
+    let v_sel =
+        push_simd_test_intrinsic(ir.ref, target, .simd_select, [m_eq, v_swz, v_sp].as_slice(), ty_u8x64);
+    let m_msb = push_simd_test_intrinsic(ir.ref, target, .simd_msb_mask, [v_sel].as_slice(), ty_u64);
+    let v_st =
+        push_simd_test_intrinsic(ir.ref, target, .simd_store_unaligned, [ptr_b, v_sel].as_slice(), ty_unit);
+    let m_512 =
+        push_simd_test_intrinsic(ir.ref, target, .x86_avx512_vpcmpeqb_mask, [v_ld, v_sp].as_slice(), ty_u64);
+
+    let stmts = [v_st, m_gt, m_msb, m_512];
+    let blk = ir.encode(stmts.as_slice(), [1u32].as_slice());
+    ir.root = ir.append(RawIirOp.block, blk, ty_u64, env, ItemRelSpan.SYNTHETIC);
+
+    var syms = UnitSymTable.from_units(fc.ref, Slice<IirUnit>.empty());
+    var rodata = RodataTable.new();
+    let out =
+        lower_codegen_unit(
+            fc.ref,
+            ir.ref,
+            syms.ref,
+            info.ref,
+            fn_name,
+            null,
+            Slice<u32>.empty(),
+            layouts.ref,
+            rodata.ref,
+            false,
+            .tuning = TuningSnapshot.zen4(),
+            .isa = PipelineIsaMask.X86_64_MAX_PHASE1,
+        )
+            .unwrap();
+
+    verify_flow_graph(out.graph.ref).unwrap();
+
+    var mem64_count: u32 = 0u32;
+    var op64_count: u32 = 0u32;
+    for i in 0usize..out.graph.node_count() {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot = out.graph.hot_row(nid).unwrap();
+        continue while hot.flags.is_dead;
+        if hot.op == .simd_mem {
+            let pkt = out.graph.decode_packet(nid).unwrap();
+            let w = out.graph.packet_aux(pkt, 1usize).unwrap();
+            std.panic.assert_eq(w, 64u32);
+            mem64_count += 1u32;
+        } else if hot.op == .simd_op {
+            let pkt = out.graph.decode_packet(nid).unwrap();
+            let lb = out.graph.packet_aux(pkt, 1usize).unwrap();
+            let ln = out.graph.packet_aux(pkt, 2usize).unwrap();
+            std.panic.assert_eq(lb, 8u32);
+            std.panic.assert_eq(ln, 64u32);
+            op64_count += 1u32;
+        }
+    }
+    -- Every emitted `simd_mem` has width 64B and every `simd_op` has 64 u8 lanes (zero clamping to 32B).
+    std.panic.assert(mem64_count >= 2u32);
+    std.panic.assert(op64_count >= 7u32);
+}
+
+test simd_512_u8x64_mem2reg_promotion {
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let ty_unit = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+
+    -- `mem2reg` (`mem2reg_simd`) promotes a 64-byte `u8x64` stack slot cleanly without truncation.
+    var g_mem = FlowGraph.new(tests.test_phys_key(1860u32), SymId.empty);
+    let ch = g_mem.push_state_chain(StateChainKind.mem_disjoint(0u32));
+    let src_ptr = g_mem.alloc_region_arg_val().unwrap();
+    let root_m = region(g_mem.ref, .fn_region, null, [src_ptr.raw_u32()].as_slice());
+    g_mem.root_region = root_m;
+    let slot_m =
+        g_mem
+            .append_node(
+                FlowNodeHotRow {
+                    op: .stack_slot,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_m,
+                    result_ty: ty_u64,
+                    data: 64u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let ld_in =
+        g_mem
+            .append_node(
+                FlowNodeHotRow {
+                    op: .simd_mem,
+                    flags: p3_mem_flags(),
+                    region: root_m,
+                    result_ty: ty_u64,
+                    data: g_mem.encode_packet(
+                        [src_ptr].as_slice(),
+                        [ch].as_slice(),
+                        [ty_u64].as_slice(),
+                        [ch].as_slice(),
+                        [SimdMemMode.loadu.code(), 64u32, 0u32].as_slice(),
+                    ),
+                },
+                tests.w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let st_slot =
+        g_mem
+            .append_node(
+                FlowNodeHotRow {
+                    op: .simd_mem,
+                    flags: p3_mem_flags(),
+                    region: root_m,
+                    result_ty: ty_unit,
+                    data: g_mem.encode_packet(
+                        [value(slot_m), value(ld_in)].as_slice(),
+                        [ch].as_slice(),
+                        Slice<TypeId>.empty(),
+                        [ch].as_slice(),
+                        [SimdMemMode.storeu.code(), 64u32, 0u32].as_slice(),
+                    ),
+                },
+                tests.w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let ld_slot =
+        g_mem
+            .append_node(
+                FlowNodeHotRow {
+                    op: .simd_mem,
+                    flags: p3_mem_flags(),
+                    region: root_m,
+                    result_ty: ty_u64,
+                    data: g_mem.encode_packet(
+                        [value(slot_m)].as_slice(),
+                        [ch].as_slice(),
+                        [ty_u64].as_slice(),
+                        [ch].as_slice(),
+                        [SimdMemMode.loadu.code(), 64u32, 0u32].as_slice(),
+                    ),
+                },
+                tests.w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let mask_out =
+        node(
+            g_mem.ref,
+            root_m,
+            .simd_op,
+            ty_u64,
+            [value(ld_slot)].as_slice(),
+            [SimdSubOp.msb_mask.code(), 8u32, 64u32, 0u32].as_slice(),
+        );
+    set_region(
+        g_mem.ref,
+        root_m,
+        null,
+        [slot_m.raw_u32(), ld_in.raw_u32(), st_slot.raw_u32(), ld_slot.raw_u32(), mask_out.raw_u32()]
+            .as_slice(),
+        [value(mask_out).raw_u32()].as_slice(),
+    );
+    var rrow_m = g_mem.region_row(root_m).unwrap();
+    rrow_m.purity_bound = .p3;
+    rrow_m.state_in = g_mem.push_extra_words([ch.raw_u32()].as_slice());
+    rrow_m.state_out = g_mem.push_extra_words([ch.raw_u32()].as_slice());
+    tests.expect_flow_void(g_mem.try_update_region_row(root_m, rrow_m));
+    verify_flow_graph(g_mem.ref).unwrap();
+
+    let mrep = promote_stack_slots_to_ssa(g_mem.ref).unwrap();
+    std.panic.assert_eq(mrep.slots_promoted, 1u32);
+    std.panic.assert_eq(mrep.loads_eliminated, 1u32);
+    std.panic.assert_eq(mrep.stores_eliminated, 1u32);
+    verify_flow_graph(g_mem.ref).unwrap();
+}
+
+test simd_512_u32x16_slp_bundling {
+    var pool = SemanticPool.new();
+    let ty_u32 = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let ty_unit = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+
+    -- SLP bundles 16 contiguous `u32` stores into a single 64-byte (`u32x16`) packet under Zen 4 + AVX-512BW.
+    var g_slp = FlowGraph.new(tests.test_phys_key(1870u32), SymId.empty);
+    let ch_s = g_slp.push_state_chain(StateChainKind.mem_disjoint(1u32));
+    let ch_d = g_slp.push_state_chain(StateChainKind.mem_disjoint(2u32));
+    let p_src = g_slp.alloc_region_arg_val().unwrap();
+    let p_dst = g_slp.alloc_region_arg_val().unwrap();
+    let root_s = region(g_slp.ref, .fn_region, null, [p_src.raw_u32(), p_dst.raw_u32()].as_slice());
+    g_slp.root_region = root_s;
+
+    var slp_nodes = Vec<u32>.new();
+    let c3 = unroll.try_emit_const_int(g_slp.ref, root_s, ty_u32, 3u64, slp_nodes.ref)! {
+        _ => std.panic.panic("c3"),
+    }
+    for lane in 0u32..16u32 {
+        let off = lane * 4u32;
+        let ld_n =
+            g_slp
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .mem_load,
+                        flags: p3_mem_flags(),
+                        region: root_s,
+                        result_ty: ty_u32,
+                        data: g_slp.encode_packet(
+                            [p_src].as_slice(),
+                            [ch_s].as_slice(),
+                            [ty_u32].as_slice(),
+                            [ch_s].as_slice(),
+                            [off, 4u32].as_slice(),
+                        ),
+                    },
+                    tests.w8_cold(),
+                    RuntimeEnvId.empty,
+                );
+        slp_nodes.push(ld_n.raw_u32());
+        let sum_v =
+            unroll.try_emit_int_binary(g_slp.ref, root_s, ty_u32, .int_add, value(ld_n), c3, slp_nodes.ref)! {
+                _ => std.panic.panic("sum_v"),
+            }
+        let st_n =
+            g_slp
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .mem_store,
+                        flags: p3_mem_flags(),
+                        region: root_s,
+                        result_ty: ty_unit,
+                        data: g_slp.encode_packet(
+                            [p_dst, sum_v].as_slice(),
+                            [ch_d].as_slice(),
+                            Slice<TypeId>.empty(),
+                            [ch_d].as_slice(),
+                            [off, 4u32].as_slice(),
+                        ),
+                    },
+                    tests.w8_cold(),
+                    RuntimeEnvId.empty,
+                );
+        slp_nodes.push(st_n.raw_u32());
+    }
+    set_region(g_slp.ref, root_s, null, slp_nodes.as_slice(), Slice<u32>.empty());
+    var rrow_s = g_slp.region_row(root_s).unwrap();
+    rrow_s.purity_bound = .p1;
+    rrow_s.state_in = g_slp.push_extra_words([ch_s.raw_u32(), ch_d.raw_u32()].as_slice());
+    rrow_s.state_out = g_slp.push_extra_words([ch_s.raw_u32(), ch_d.raw_u32()].as_slice());
+    tests.expect_flow_void(g_slp.try_update_region_row(root_s, rrow_s));
+    verify_flow_graph(g_slp.ref).unwrap();
+
+    let srep =
+        slp_vectorize_graph(
+            g_slp.ref,
+            .tuning = TuningSnapshot.zen4(),
+            .isa = PipelineIsaMask.X86_64_MAX_PHASE1,
+        )
+            .unwrap();
+    std.panic.assert_eq(srep.bundles_emitted, 1u32);
+    std.panic.assert_eq(srep.scalar_stores_bundled, 16u32);
+    std.panic.assert_eq(max_simd_mem_width_in(g_slp.ref), 64u32);
+    std.panic.assert_eq(max_simd_op_lanes_in(g_slp.ref), 16u32);
+    verify_flow_graph(g_slp.ref).unwrap();
+}

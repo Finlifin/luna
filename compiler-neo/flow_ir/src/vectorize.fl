@@ -24,6 +24,7 @@ use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use inline_summary.IsaFeatureMask;
 use lower_iir.verify_flow_graph;
 use luna_base.{ExtraSlice, ItemRelSpan, PurityTier, TargetSpec, deliver_domain_alloc}
+use luna_pipeline.{IsaFeatureMask as PipelineIsaMask, TuningSnapshot}
 use luna_pool.{RuntimeEnvId, TypeId}
 use ops.{
     FlowCmpKind,
@@ -93,6 +94,15 @@ unsafe impl Send for TargetVecPolicy {}
 unsafe impl Sync for TargetVecPolicy {}
 
 impl TargetVecPolicy {
+    pub const X86_64_AVX512BW: Self = Self {
+        arch: .x86_64,
+        preferred_vec_bytes: 64u32,
+        max_vec_bytes: 64u32,
+        preferred_unroll_factor: 4u8,
+        vec_reg_count: 32u8,
+        has_native_byte_lut: true,
+    }
+
     pub const X86_64_AVX2: Self = Self {
         arch: .x86_64,
         preferred_vec_bytes: 32u32,
@@ -134,7 +144,9 @@ impl TargetVecPolicy {
                     has_native_byte_lut: features.has_wasm_simd128(),
                 },
             .x86_64 =>
-                if features.has_avx2() {
+                if features.has_avx512f() and features.has_avx512bw() {
+                    Self.X86_64_AVX512BW
+                } else if features.has_avx2() {
                     Self.X86_64_AVX2
                 } else {
                     Self {
@@ -152,6 +164,40 @@ impl TargetVecPolicy {
     pub pure fn for_target(target: TargetSpec, features: IsaFeatureMask) -> Self {
         Self.for_arch(TargetArch.from_target_spec(target), features)
     }
+
+    pub pure fn from_tuning(tuning: TuningSnapshot, isa: PipelineIsaMask) -> Self {
+        let width = tuning.preferred_vector_bytes_for(isa).max(16u32);
+        let ilv = interleave.InterleaveConfig.from_tuning(tuning, .isa = isa);
+        let arch = tuning.arch match {
+            .aarch64 => TargetArch.aarch64,
+            .wasm32 => TargetArch.wasm32,
+            _ => TargetArch.x86_64,
+        }
+        let max_vec = tuning.arch match {
+            .x86_64 =>
+                if isa.avx512f and isa.avx512bw {
+                    64u32
+                } else if isa.avx2 {
+                    32u32
+                } else {
+                    16u32
+                },
+            _ => 16u32,
+        }
+        let native_lut = tuning.arch match {
+            .aarch64 => isa.neon,
+            .wasm32 => isa.wasm_simd128,
+            _ => isa.ssse3 or isa.avx2 or isa.avx512bw,
+        }
+        Self {
+            arch: arch,
+            preferred_vec_bytes: width,
+            max_vec_bytes: max_vec,
+            preferred_unroll_factor: ilv.max_interleave_factor.min(8u32).as(u8),
+            vec_reg_count: ilv.vec_reg_count,
+            has_native_byte_lut: native_lut,
+        }
+    }
 }
 
 pub struct VectorizeConfig {
@@ -163,6 +209,10 @@ pub struct VectorizeConfig {
     pub has_byte_movemask: bool = false,
     pub preferred_unroll_factor: u8 = 1u8,
     pub vec_reg_count: u8 = 16u8,
+    pub loop_uop_budget: u32 = 0u32,
+    pub fast_gather: bool = false,
+    pub fast_variable_crosslane_shuffle: bool = false,
+    pub max_shuffle_ops_in_body: u32 = 4u32,
 }
 
 derive Clone, Copy, Eq, Debug for VectorizeConfig;
@@ -172,6 +222,15 @@ unsafe impl Send for VectorizeConfig {}
 unsafe impl Sync for VectorizeConfig {}
 
 impl VectorizeConfig {
+    pub const AVX512BW: Self = Self {
+        width_bytes: TargetVecPolicy.X86_64_AVX512BW.preferred_vec_bytes,
+        max_body_nodes: DEFAULT_VEC_MAX_BODY_NODES,
+        allow_reductions: true,
+        has_byte_movemask: true,
+        preferred_unroll_factor: TargetVecPolicy.X86_64_AVX512BW.preferred_unroll_factor,
+        vec_reg_count: TargetVecPolicy.X86_64_AVX512BW.vec_reg_count,
+    }
+
     -- The single-loop entry point defaults to one vector per iteration.
     -- Automatic selection uses the target policy, including its UF.
     pub const AVX2: Self = Self {
@@ -217,6 +276,56 @@ impl VectorizeConfig {
 
     pub pure fn for_target(target: TargetSpec, features: IsaFeatureMask) -> Self {
         Self.for_policy(TargetVecPolicy.for_target(target, features))
+    }
+
+    pub pure fn from_tuning(tuning: TuningSnapshot, isa: PipelineIsaMask) -> Self {
+        let width = tuning.preferred_vector_bytes_for(isa).max(16u32);
+        let ilv = interleave.InterleaveConfig.from_tuning(tuning, .isa = isa);
+        let uop_buf = ilv.loop_uop_budget;
+        let max_body = (uop_buf.saturating_mul(3u32) / 2u32).clamp(48u32, 128u32);
+        let shuffle_budget = if tuning.flags.fast_variable_crosslane_shuffle {
+            8u32
+        } else if tuning.flags.fast_variable_perlane_shuffle {
+            4u32
+        } else {
+            2u32
+        }
+        Self {
+            width_bytes: width,
+            max_body_nodes: max_body,
+            allow_reductions: true,
+            has_byte_movemask: tuning.arch matches .x86_64 or .aarch64,
+            preferred_unroll_factor: ilv.max_interleave_factor.min(8u32).as(u8),
+            vec_reg_count: ilv.vec_reg_count,
+            loop_uop_budget: uop_buf,
+            fast_gather: tuning.flags.fast_gather,
+            fast_variable_crosslane_shuffle: tuning.flags.fast_variable_crosslane_shuffle,
+            max_shuffle_ops_in_body: shuffle_budget,
+        }
+    }
+
+    pub pure fn gather_cost_x10(self) -> u32 {
+        if self.fast_gather { 30u32 } else { 90u32 }
+    }
+
+    pub pure fn crosslane_shuffle_cost_x10(self) -> u32 {
+        if self.fast_variable_crosslane_shuffle { 20u32 } else { 60u32 }
+    }
+
+    pub pure fn is_shuffle_gather_profitable(
+        self,
+        shuffle_ops: u32,
+        gather_ops: u32,
+        total_ops: u32,
+    ) -> bool {
+        return true while shuffle_ops == 0u32 and gather_ops == 0u32;
+        return false while shuffle_ops > self.max_shuffle_ops_in_body;
+        let penalty =
+            shuffle_ops
+                .saturating_mul(self.crosslane_shuffle_cost_x10())
+                .saturating_add(gather_ops.saturating_mul(self.gather_cost_x10()));
+        let benefit = self.width_bytes.saturating_mul(total_ops.max(1u32)).saturating_mul(2u32);
+        penalty <= benefit
     }
 }
 
@@ -2067,7 +2176,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    return false while width_bytes != 16u32 and width_bytes != 32u32;
+    return false while width_bytes != 16u32 and width_bytes != 32u32 and width_bytes != 64u32;
     if info.step != 1u64 {
         report.skipped_not_counted.* += 1u32;
         return false;
@@ -2160,8 +2269,8 @@ where
     return false while lanes < 2u32;
 
     -- If trip count is a known small constant strictly below `lanes` (e.g. 4-lane `f32` loop
-    -- under 32B AVX2 config), bail out so `try_auto_vectorize_loops` can select 16B (4x32b).
-    if width_bytes == 32u32 {
+    -- under 32B/64B config), bail out so `try_auto_vectorize_loops` can select a narrower width.
+    if width_bytes > 16u32 {
         if flow_const_int_of(graph, info.iv_init) is c_lo? do {
             if flow_const_int_of(graph, info.limit_val) is c_hi? do {
                 if
@@ -2508,6 +2617,38 @@ where
     }
     let scan = mask_bits.is_some() or (copy and stores > 0usize);
     return false while scan_only and not scan;
+    if mask_bits is bits? do {
+        if width_bytes > bits {
+            report.skipped_unsupported_op.* += 1u32;
+            return false;
+        }
+    }
+
+    var shuffle_ops: u32 = 0u32;
+    for k in 0usize..body_nodes.len() {
+        let nid = body_nodes[k].*;
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        if hot.op == .simd_op {
+            if graph.decode_packet(nid) is pkt? do {
+                if graph.packet_aux(pkt, 0usize).and_then(|c: u32| SimdSubOp.decode(c)) is sub? do {
+                    if sub matches .shuf_lut or .interleave_lo or .interleave_hi {
+                        shuffle_ops += 1u32;
+                    }
+                }
+            }
+        } else if hot.op == .int_binary {
+            if graph.decode_packet(nid) is pkt? do {
+                if graph.packet_aux(pkt, 0usize) == FlowIntBinOp.simd_byte_lut.code() {
+                    shuffle_ops += 1u32;
+                }
+            }
+        }
+    }
+    if not cfg.is_shuffle_gather_profitable(shuffle_ops, 0u32, info.live_body_nodes) {
+        report.skipped_unsupported_op.* += 1u32;
+        return false;
+    }
 
     -- 4. 收集纯地址计算节点与验证循环体剩余节点 100% 纯且可 lane-wise 向量化
     var addr_only = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
@@ -4375,40 +4516,55 @@ where
             },
         }
 
-        -- If 32B width was skipped (e.g. small 4-element `f32` loop), try 16B (4x32b / 2x64b)
-        -- without double-counting `skipped_*` counters.
-        if not committed and config.width_bytes == 32u32 {
+        -- Cascade down from 64B -> 32B -> 16B (or 32B -> 16B) when a wider packet
+        -- is skipped (e.g. small trip count or u32 bitmask accumulator) without
+        -- double-counting `skipped_*` counters.
+        var fallback_widths = [0u32, 0u32];
+        var fallback_len: usize = 0usize;
+        if config.width_bytes == 64u32 {
+            fallback_widths[0usize].* = 32u32;
+            fallback_widths[1usize].* = 16u32;
+            fallback_len = 2usize;
+        } else if config.width_bytes == 32u32 {
+            fallback_widths[0usize].* = 16u32;
+            fallback_len = 1usize;
+        }
+        var fi: usize = 0usize;
+        while not committed and fi < fallback_len {
+            let try_w = fallback_widths[fi].*;
+            fi += 1usize;
             var retry_report = saved_report;
-            let tx16 = graph.begin_tx();
-            let res16 =
+            let tx_fb = graph.begin_tx();
+            let res_fb =
                 try_vectorize_one_theta_inner(
                     graph,
                     info,
-                    16u32,
+                    try_w,
                     config,
                     retry_report.ref,
                     .scan_only = scan_only,
                 );
-            res16 match {
+            res_fb match {
                 did_vec! => {
                     if not did_vec {
-                        tx16.rollback(graph);
+                        tx_fb.rollback(graph);
                         continue;
                     }
                     let vres = verify_flow_graph(graph);
                     vres match {
                         _! => {
-                            tx16.commit(graph);
+                            tx_fb.commit(graph);
                             report = retry_report;
+                            committed = true;
                         },
                         error e => {
-                            tx16.rollback(graph);
+                            tx_fb.rollback(graph);
                             return error e;
                         },
                     }
                 },
                 error e => {
-                    tx16.rollback(graph);
+                    tx_fb.rollback(graph);
                     return error e;
                 },
             }
@@ -4420,6 +4576,8 @@ where
 pub fn auto_vectorize_loops(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     .config: VectorizeConfig = VectorizeConfig.AVX2,
+    .tuning: ?TuningSnapshot = null,
+    .isa: ?PipelineIsaMask = null,
 ) -> !DecideAllocErr(alloc) !FlowErr VectorizeReport
 where
     A: Type,
@@ -4427,12 +4585,17 @@ where
     quote alloc: lift *A,
     outcomes graph.mutate_outcomes(alloc),
 {
-    deliver_domain_alloc<alloc>(FlowErr, try_auto_vectorize_loops(graph, .config = config))
+    deliver_domain_alloc<alloc>(
+        FlowErr,
+        try_auto_vectorize_loops(graph, .config = config, .tuning = tuning, .isa = isa),
+    )
 }
 
 pub fn try_auto_vectorize_loops(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     .config: VectorizeConfig = VectorizeConfig.AVX2,
+    .tuning: ?TuningSnapshot = null,
+    .isa: ?PipelineIsaMask = null,
 ) -> ![AllocErr, FlowErr] VectorizeReport
 where
     A: Type,
@@ -4440,12 +4603,20 @@ where
     quote alloc: lift *A,
     outcomes graph.mutate_outcomes(alloc),
 {
-    try_vectorize_candidates(false, graph, .config = config)
+    let eff_cfg = if tuning is snap? do {
+        let mask = isa.unwrap_or(PipelineIsaMask.X86_64_BASELINE);
+        VectorizeConfig.from_tuning(snap, mask)
+    } else {
+        config
+    }
+    try_vectorize_candidates(false, graph, .config = eff_cfg)
 }
 
 pub fn try_auto_vectorize_scan_loops(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     .config: VectorizeConfig = VectorizeConfig.AVX2,
+    .tuning: ?TuningSnapshot = null,
+    .isa: ?PipelineIsaMask = null,
 ) -> ![AllocErr, FlowErr] VectorizeReport
 where
     A: Type,
@@ -4453,12 +4624,20 @@ where
     quote alloc: lift *A,
     outcomes graph.mutate_outcomes(alloc),
 {
-    try_vectorize_candidates(true, graph, .config = config)
+    let eff_cfg = if tuning is snap? do {
+        let mask = isa.unwrap_or(PipelineIsaMask.X86_64_BASELINE);
+        VectorizeConfig.from_tuning(snap, mask)
+    } else {
+        config
+    }
+    try_vectorize_candidates(true, graph, .config = eff_cfg)
 }
 
 pub fn auto_vectorize_scan_loops(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     .config: VectorizeConfig = VectorizeConfig.AVX2,
+    .tuning: ?TuningSnapshot = null,
+    .isa: ?PipelineIsaMask = null,
 ) -> !DecideAllocErr(alloc) !FlowErr VectorizeReport
 where
     A: Type,
@@ -4466,5 +4645,8 @@ where
     quote alloc: lift *A,
     outcomes graph.mutate_outcomes(alloc),
 {
-    deliver_domain_alloc<alloc>(FlowErr, try_auto_vectorize_scan_loops(graph, .config = config))
+    deliver_domain_alloc<alloc>(
+        FlowErr,
+        try_auto_vectorize_scan_loops(graph, .config = config, .tuning = tuning, .isa = isa),
+    )
 }

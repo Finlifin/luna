@@ -111,7 +111,7 @@ where
     return error FlowErr.MalformedPacket while not (op matches .shl_imm or .shr_u_imm or .sar_s_imm)
         or not supported_width(width)
         or count >= width
-        or (lanes != 128u32 / width and lanes != 256u32 / width);
+        or (lanes != 128u32 / width and lanes != 256u32 / width and lanes != 512u32 / width);
     return src while count == 0u32;
     if width == 32u32 or (width == 64u32 and op != .sar_s_imm) {
         return try_emit_simd_op(graph, region, vec_ty, code, width, lanes, count, [src].as_slice(), out);

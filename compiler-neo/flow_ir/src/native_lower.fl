@@ -26,6 +26,7 @@ use luna_base.{DeclId, Digest128, Digest256, ExtraSlice, ItemRelSpan, StringPool
 use luna_body_ir.{IntrinsicOperation, LocalIdx, PatId, RawOp, RawPatOp}
 use luna_fcu.{Fcu, FnVerificationSummary}
 use luna_iir.{CodegenDecl, CodegenInfo, EnvAbiKind, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey}
+use luna_pipeline.{IsaFeatureMask as PipelineIsaMask, TuningSnapshot}
 use luna_pool.{LayoutWorld, PoolLayoutWorld, RawTermTag, SemanticPool, TermId, TypeId, TypeRef}
 use native_rodata.RodataTable;
 use ops.{
@@ -1331,6 +1332,7 @@ struct FlowLowerer {
     bound_call: ?BoundCall = null,
     bindings_in_scope: Vec<native_lower_calls.LocalBinding> = Vec<native_lower_calls.LocalBinding>.new(),
     effect_synth: ?*EffectSynthContext,
+    simd_packet_bytes: u32 = 32u32,
 }
 
 impl FlowLowerer {
@@ -1397,7 +1399,11 @@ impl FlowLowerer {
             break;
         }
         let sz = layout_type_size_bytes(self.layouts.*, term);
-        if sz >= 32u32 { (8u32, 32u32, TermId.ty_u8) } else { (8u32, 16u32, TermId.ty_u8) }
+        when {
+            sz >= 64u32 => (8u32, 64u32, TermId.ty_u8),
+            sz >= 32u32 => (8u32, 32u32, TermId.ty_u8),
+            else => (8u32, 16u32, TermId.ty_u8),
+        }
     }
 
     fn rebuild_import_slots(*self, cap: usize) {
@@ -1819,6 +1825,7 @@ impl FlowLowerer {
             arm_terminated: false,
             effect_scopes: Vec<ActiveEffectScope>.new(),
             effect_synth: self.effect_synth.*,
+            simd_packet_bytes: self.simd_packet_bytes.*,
         }
     }
 
@@ -1939,6 +1946,26 @@ impl FlowLowerer {
     }
 }
 
+pub pure fn simd_packet_bytes_for(
+    max_simd_bytes: u32,
+    tuning: ?TuningSnapshot,
+    isa: ?PipelineIsaMask,
+) -> u32 {
+    if max_simd_bytes >= 64u32 {
+        return 64u32;
+    }
+    if isa is mask? do {
+        if tuning is snap? do {
+            if snap.preferred_vector_bytes_for(mask) >= 64u32 {
+                return 64u32;
+            }
+        } else if mask.avx512f and mask.avx512bw {
+            return 64u32;
+        }
+    }
+    32u32
+}
+
 pub fn lower_codegen_unit(
     fc: *Fcu,
     unit: *IirUnit,
@@ -1952,6 +1979,9 @@ pub fn lower_codegen_unit(
     is_entry_or_test: bool,
     .effect_synth: ?*EffectSynthContext = null,
     .bound_call: ?BoundCall = null,
+    .max_simd_bytes: u32 = 32u32,
+    .tuning: ?TuningSnapshot = null,
+    .isa: ?PipelineIsaMask = null,
 ) -> !LoweringErr StructuredLowerOutput {
     if effect_synth is synth? do {
         synth.begin_unit(sym);
@@ -2048,6 +2078,7 @@ pub fn lower_codegen_unit(
         effect_scopes: Vec<ActiveEffectScope>.new(),
         effect_synth: effect_synth,
         bound_call: bound_call,
+        simd_packet_bytes: simd_packet_bytes_for(max_simd_bytes, tuning, isa),
     }
 
     lowerer.ref.lower_unit_body()!;
