@@ -16021,3 +16021,427 @@ test private_element_requires_storage_identity_and_all_return_edges {
         std.panic.assert(restored.transports_return(moved) == inferred.transports_return(moved));
     }
 }
+
+test verify_parity_group1_proposal_0017_error_reach_and_deliver_alloc {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let p0 = pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let p1 = pool.try_bound(0u32, 1u32, 2u32).unwrap();
+    let p2 = pool.try_bound(0u32, 2u32, 2u32).unwrap();
+
+    -- Scalar error type `AllocErr` (no fields) vs view-carrying error `ViewErr { Bad(str) }`.
+    let alloc_err_decl = fc.decls.add(.exported = true);
+    let alloc_err = pool.alloc_term(RawTermTag.nominal_nullary, alloc_err_decl.raw_u32());
+    let view_err_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(view_err_decl, [TermId.ty_str].as_slice()));
+    let view_err = pool.alloc_term(RawTermTag.nominal_nullary, view_err_decl.raw_u32());
+
+    -- Unevaluated error-row splice `DecideAllocErr(alloc)` returning `List<Type>` (not `Type`).
+    let list_decl = fc.decls.add(.exported = true);
+    let list_type = make_nominal(fc, list_decl, [TermId.ty_type].as_slice());
+    let decide_fn = fc.decls.add(.exported = true);
+    let decide_call = pool.intern(
+        RawTermTag.comptime_call,
+        0u32,
+        [decide_fn.raw_u32(), list_type.raw_u32(), 0u32, 0u32].as_slice(),
+    );
+
+    -- Group 1 (`command.fl`): `arg(*self) -> !DecideAllocErr(alloc) &self *Self` calling
+    -- `deliver_alloc(self.try_arg())` must PASS without falsely flagging `&self` as an error leak.
+    let ptr_u8 = ptr_of(fc, TermId.ty_u8);
+    let reach_p0_ptr = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [ptr_u8.core.raw_u32(), TermId.ty_reachability.raw_u32(), p0.raw_u32()].as_slice(),
+    );
+    let try_ret = pool.error_result(reach_p0_ptr, [alloc_err].as_slice());
+    let try_arg = fc.decls.add(.exported = true);
+    set_fn_sig(fc, try_arg, [ptr_u8.core].as_slice(), try_ret);
+
+    let deliver_inner = pool.error_result(ptr_u8.core, [decide_call].as_slice());
+    let deliver_ret = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [deliver_inner.raw_u32(), TermId.ty_reachability.raw_u32(), p0.raw_u32()].as_slice(),
+    );
+    let deliver_alloc = fc.decls.add(.exported = true);
+    set_fn_sig(fc, deliver_alloc, [try_ret].as_slice(), deliver_ret);
+
+    let arg_ret = pool.error_result(reach_p0_ptr, [decide_call].as_slice());
+    let arg_fn = fc.decls.add(.exported = true);
+    set_fn_sig(fc, arg_fn, [ptr_u8.core].as_slice(), arg_ret);
+    do {
+        var b = BodyIrBuilder.new(arg_fn);
+        let self_loc = b.push_local(param_meta(ptr_u8)).unwrap();
+        let f_try = b.push_expr(RawOp.function, try_arg.raw_u32().as(u64), ty(TermId.ty_unit));
+        let r_self = b.local_read(self_loc).unwrap();
+        let c_try = b.call(f_try, [r_self].as_slice(), ty(try_ret)).unwrap();
+        let f_del = b.push_expr(RawOp.function, deliver_alloc.raw_u32().as(u64), ty(TermId.ty_unit));
+        let c_del = b.call(f_del, [c_try].as_slice(), ty(deliver_inner)).unwrap();
+        let body = b.finish(c_del).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        std.panic.assert(verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty()).is_ok());
+    };
+
+    -- Proposal 0017 §5-6 negative & positive: `!ViewErr &s str` rejects `error ViewErr.Bad(s)`,
+    -- whereas `&s !ViewErr str` accepts it.
+    let reach_p0_str = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [TermId.ty_str.raw_u32(), TermId.ty_reachability.raw_u32(), p0.raw_u32()].as_slice(),
+    );
+    let err_view_str = pool.error_result(TermId.ty_str, [view_err].as_slice());
+    let sig_bad_ret = pool.error_result(reach_p0_str, [view_err].as_slice());
+    let sig_good_ret = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [err_view_str.raw_u32(), TermId.ty_reachability.raw_u32(), p0.raw_u32()].as_slice(),
+    );
+    for allow in [false, true] {
+        let f = fc.decls.add(.exported = true);
+        set_fn_sig(fc, f, [TermId.ty_str].as_slice(), if allow { sig_good_ret } else { sig_bad_ret });
+        var b = BodyIrBuilder.new(f);
+        let s = b.push_local(param_meta(ty(TermId.ty_str))).unwrap();
+        let rs = b.local_read(s).unwrap();
+        let fail = b.push_expr(RawOp.error_convert, luna_body_ir.pack_sub(1u8, rs.raw_u32()), ty(err_view_str));
+        let body = b.finish(fail).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let res = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty());
+        if allow {
+            std.panic.assert(res.is_ok());
+        } else {
+            std.panic.assert(res matches error VerifyErr.UndeclaredReachability(_));
+        }
+    }
+
+    -- Proposal 0017 mixed scope `&b !ViewErr &a str`:
+    -- returning `a` on success and `error ViewErr.Bad(b)` on failure MUST PASS,
+    -- while returning `error ViewErr.Bad(a)` on failure MUST FAIL `UndeclaredReachability`.
+    let inner_a = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [TermId.ty_str.raw_u32(), TermId.ty_reachability.raw_u32(), p1.raw_u32()].as_slice(),
+    );
+    let mid_err = pool.error_result(inner_a, [view_err].as_slice());
+    let mixed_ret = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [mid_err.raw_u32(), TermId.ty_reachability.raw_u32(), p2.raw_u32()].as_slice(),
+    );
+    for leak_a in [false, true] {
+        let f = fc.decls.add(.exported = true);
+        set_fn_sig(fc, f, [TermId.ty_bool, TermId.ty_str, TermId.ty_str].as_slice(), mixed_ret);
+        var b = BodyIrBuilder.new(f);
+        let cond = b.push_local(param_meta(ty(TermId.ty_bool))).unwrap();
+        let a = b.push_local(param_meta(ty(TermId.ty_str))).unwrap();
+        let bb = b.push_local(param_meta(ty(TermId.ty_str))).unwrap();
+        let rc = b.local_read(cond).unwrap();
+        let ra = b.local_read(a).unwrap();
+        let ok_br = b.push_expr(RawOp.error_convert, luna_body_ir.pack_sub(0u8, ra.raw_u32()), ty(err_view_str));
+        let rerr = b.local_read(if leak_a { a } else { bb }).unwrap();
+        let err_br = b.push_expr(RawOp.error_convert, luna_body_ir.pack_sub(1u8, rerr.raw_u32()), ty(err_view_str));
+        let br = b.packet_expr(RawOp.if_op, .expr(rc), [BodyOperand.expr(ok_br), .expr(err_br)].as_slice(), ty(err_view_str)).unwrap();
+        let body = b.finish(br).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let res = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty());
+        if leak_a {
+            std.panic.assert(res matches error VerifyErr.UndeclaredReachability(_));
+        } else {
+            std.panic.assert(res.is_ok());
+        }
+    }
+
+    -- Proposal 0017 call forwarding: calling `make_err(s) -> &s !ViewErr u32` and returning or
+    -- propagating it inside `!ViewErr &s ...` MUST FAIL; calling `make_ok(s) -> !ViewErr &s str` MUST PASS.
+    let err_view_u32 = pool.error_result(TermId.ty_u32, [view_err].as_slice());
+    let make_err_ret = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [err_view_u32.raw_u32(), TermId.ty_reachability.raw_u32(), p0.raw_u32()].as_slice(),
+    );
+    let make_err = fc.decls.add(.exported = true);
+    set_fn_sig(fc, make_err, [TermId.ty_str].as_slice(), make_err_ret);
+    let make_ok = fc.decls.add(.exported = true);
+    set_fn_sig(fc, make_ok, [TermId.ty_str].as_slice(), sig_bad_ret);
+
+    -- Forwarding `make_err(s)` via `?` (`error_propagate`) inside `!ViewErr &s str` -> FAIL.
+    do {
+        let bad_prop = fc.decls.add(.exported = true);
+        set_fn_sig(fc, bad_prop, [TermId.ty_str].as_slice(), sig_bad_ret);
+        var b = BodyIrBuilder.new(bad_prop);
+        let s = b.push_local(param_meta(ty(TermId.ty_str))).unwrap();
+        let f_me = b.push_expr(RawOp.function, make_err.raw_u32().as(u64), ty(TermId.ty_unit));
+        let rs0 = b.local_read(s).unwrap();
+        let call_me = b.call(f_me, [rs0].as_slice(), ty(err_view_u32)).unwrap();
+        let prop = b.push_expr(RawOp.error_propagate, call_me.raw_u32().as(u64), ty(TermId.ty_u32));
+        let rs1 = b.local_read(s).unwrap();
+        let ok_res = b.push_expr(RawOp.error_convert, luna_body_ir.pack_sub(0u8, rs1.raw_u32()), ty(err_view_str));
+        let blk = b.block([prop].as_slice(), ok_res, ty(err_view_str)).unwrap();
+        let body = b.finish(blk).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let res = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty());
+        std.panic.assert(res matches error VerifyErr.UndeclaredReachability(_));
+    };
+
+    -- Forwarding `make_ok(s)` (whose `&s` is success-only) inside `!ViewErr &s str` -> PASS.
+    do {
+        let ok_fwd = fc.decls.add(.exported = true);
+        set_fn_sig(fc, ok_fwd, [TermId.ty_str].as_slice(), sig_bad_ret);
+        var b = BodyIrBuilder.new(ok_fwd);
+        let s = b.push_local(param_meta(ty(TermId.ty_str))).unwrap();
+        let f_mo = b.push_expr(RawOp.function, make_ok.raw_u32().as(u64), ty(TermId.ty_unit));
+        let rs = b.local_read(s).unwrap();
+        let call_mo = b.call(f_mo, [rs].as_slice(), ty(err_view_str)).unwrap();
+        let body = b.finish(call_mo).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        std.panic.assert(verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty()).is_ok());
+    };
+}
+
+test verify_parity_group2_outer_spec_view_and_inherited_trait_error_reach {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let site = ExprId.new(0u32).unwrap();
+    let p0 = pool.try_bound(0u32, 0u32, 2u32).unwrap();
+
+    -- Group 2A (`buffered.fl`): `&self.buffer() !R.Err Slice<u8>` propagating `read_slice(self.inner)!`
+    -- must NOT falsely trigger `enforce_error_reach` on `self.inner.*`.
+    let reader_iface = fc.decls.add(.exported = true);
+    let err_member = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_associated(reader_iface, [err_member].as_slice()));
+    let r_param = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let r_err = pool.intern(
+        RawTermTag.associated_type,
+        0u32,
+        [reader_iface.raw_u32(), err_member.raw_u32(), r_param.raw_u32(), 0u32].as_slice(),
+    );
+    let buf_struct = fc.decls.add(.exported = true);
+    let ptr_u8 = ptr_of(fc, TermId.ty_u8);
+    std.panic.assert(fc.decls.set_fields(buf_struct, [r_param, ptr_u8.core].as_slice()));
+    let buf_ty = make_nominal(fc, buf_struct, [r_param].as_slice());
+    let ptr_buf = ptr_of(fc, buf_ty);
+
+    let spec_buf = fc.decls.add(.exported = true);
+    set_fn_sig(fc, spec_buf, [ptr_buf.core].as_slice(), TermId.ty_memory_view);
+    let buf_place = Place { root: .param, ordinal: 0u32 }.project(1u32, site).unwrap().pointee(site).unwrap();
+    var buf_words = Vec<u32>.new();
+    Fact { action: .returned, place: buf_place }.encode(buf_words.ref);
+    std.panic.assert(fc.decls.set_contract(spec_buf, buf_words.as_slice()));
+
+    let read_slice = fc.decls.add(.exported = true);
+    let read_ret = pool.error_result(TermId.ty_usize, [r_err].as_slice());
+    set_fn_sig(fc, read_slice, [ptr_of(fc, r_param).core].as_slice(), read_ret);
+
+    let peek = fc.decls.add(.exported = true);
+    let view_call = pool.intern(
+        RawTermTag.comptime_call,
+        0u32,
+        [spec_buf.raw_u32(), TermId.ty_memory_view.raw_u32(), 0u32, 1u32, p0.raw_u32()].as_slice(),
+    );
+    let peek_ret = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [TermId.ty_str.raw_u32(), TermId.ty_reachability.raw_u32(), view_call.raw_u32()].as_slice(),
+    );
+    set_fn_sig(fc, peek, [ptr_buf.core].as_slice(), peek_ret);
+
+    let fill_err = pool.error_result(TermId.ty_str, [r_err].as_slice());
+    let fill_ret = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [fill_err.raw_u32(), TermId.ty_reachability.raw_u32(), view_call.raw_u32()].as_slice(),
+    );
+    let fill = fc.decls.add(.exported = true);
+    set_fn_sig(fc, fill, [ptr_buf.core].as_slice(), fill_ret);
+    do {
+        var b = BodyIrBuilder.new(fill);
+        let self_loc = b.push_local(param_meta(ptr_buf)).unwrap();
+        let rs0 = b.local_read(self_loc).unwrap();
+        let inner_ptr = b.push_expr(RawOp.ptr_field, pack2(rs0.raw_u32(), 0u32), ptr_of(fc, r_param));
+        let f_rs = b.push_expr(RawOp.function, read_slice.raw_u32().as(u64), ty(TermId.ty_unit));
+        let c_rs = b.call(f_rs, [inner_ptr].as_slice(), ty(read_ret)).unwrap();
+        let prop = b.push_expr(RawOp.error_propagate, c_rs.raw_u32().as(u64), ty(TermId.ty_usize));
+        let rs1 = b.local_read(self_loc).unwrap();
+        let f_pk = b.push_expr(RawOp.function, peek.raw_u32().as(u64), ty(TermId.ty_unit));
+        let c_pk = b.call(f_pk, [rs1].as_slice(), ty(TermId.ty_str)).unwrap();
+        let ok_res = b.push_expr(RawOp.error_convert, luna_body_ir.pack_sub(0u8, c_pk.raw_u32()), ty(fill_err));
+        let blk = b.block([prop].as_slice(), ok_res, ty(fill_err)).unwrap();
+        let body = b.finish(blk).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        std.panic.assert(verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty()).is_ok());
+    };
+
+    -- Group 2C (`codec.fl`): impl method omitting `&reader.*` inherits outer `&reader.* !ViewErr str`
+    -- from its trait and accepts `reader.read_json_str()` returning `&self.pos.* !ViewErr str`,
+    -- while inheriting inner `!ViewErr &s str` STILL rejects `error ViewErr.Bad(s)`.
+    let view_err_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(view_err_decl, [TermId.ty_str].as_slice()));
+    let view_err = pool.alloc_term(RawTermTag.nominal_nullary, view_err_decl.raw_u32());
+    let reader_struct = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(reader_struct, [ptr_u8.core, ptr_u8.core].as_slice()));
+    let reader_ty = pool.alloc_term(RawTermTag.nominal_nullary, reader_struct.raw_u32());
+    let ptr_reader = ptr_of(fc, reader_ty);
+    let err_str = pool.error_result(TermId.ty_str, [view_err].as_slice());
+
+    let p0_deref = pool.intern(RawTermTag.runtime_field, 0u32, [p0.raw_u32(), u32.MAX].as_slice());
+    let p0_pos = pool.intern(RawTermTag.runtime_field, 0u32, [p0.raw_u32(), 1u32].as_slice());
+    let p0_pos_deref = pool.intern(RawTermTag.runtime_field, 0u32, [p0_pos.raw_u32(), u32.MAX].as_slice());
+
+    let read_json_str = fc.decls.add(.exported = true);
+    let read_json_ret = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [err_str.raw_u32(), TermId.ty_reachability.raw_u32(), p0_pos_deref.raw_u32()].as_slice(),
+    );
+    set_fn_sig(fc, read_json_str, [ptr_reader.core].as_slice(), read_json_ret);
+
+    let decode_iface = fc.decls.add(.exported = true);
+    let sym_dec = fc.strings.intern("decode_json_raw").unwrap();
+    let sym_dec_in = fc.strings.intern("decode_inner_only").unwrap();
+    let tr_decode = fc.decls.add(.name = sym_dec, .exported = true);
+    let tr_decode_inner = fc.decls.add(.name = sym_dec_in, .exported = true);
+    std.panic.assert(fc.decls.set_associated(decode_iface, [tr_decode, tr_decode_inner].as_slice()));
+
+    let tr_dec_ret = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [err_str.raw_u32(), TermId.ty_reachability.raw_u32(), p0_deref.raw_u32()].as_slice(),
+    );
+    let tr_in_ret = pool.error_result(
+        pool.intern(
+            RawTermTag.refinement,
+            0u32,
+            [TermId.ty_str.raw_u32(), TermId.ty_reachability.raw_u32(), p0.raw_u32()].as_slice(),
+        ),
+        [view_err].as_slice(),
+    );
+    set_fn_sig(fc, tr_decode, [ptr_reader.core].as_slice(), tr_dec_ret);
+    set_fn_sig(fc, tr_decode_inner, [TermId.ty_str].as_slice(), tr_in_ret);
+
+    let impl_dec = fc.decls.add(.exported = true);
+    let im_decode = fc.decls.add(.name = sym_dec, .exported = true);
+    let im_decode_inner = fc.decls.add(.name = sym_dec_in, .exported = true);
+    std.panic.assert(fc.decls.set_associated(impl_dec, [im_decode, im_decode_inner].as_slice()));
+    set_fn_sig(fc, im_decode, [ptr_reader.core].as_slice(), err_str);
+    set_fn_sig(fc, im_decode_inner, [TermId.ty_str].as_slice(), err_str);
+
+    var idx_builder = luna_fcu.ImplIndexBuilder.new();
+    std.panic.assert(
+        idx_builder.add_for(
+            pool,
+            luna_fcu.ImplEntry { impl_decl: impl_dec, trait_decl: decode_iface, subject: TermId.ty_str, phase: .runtime },
+        ),
+    );
+    fc.impl_index.* = idx_builder.freeze();
+
+    -- Positive: `decode_json_raw` inherits outer `&reader.* !ViewErr str` and accepts `reader.read_json_str()`.
+    do {
+        var b = BodyIrBuilder.new(im_decode);
+        let reader = b.push_local(param_meta(ptr_reader)).unwrap();
+        let f_rjs = b.push_expr(RawOp.function, read_json_str.raw_u32().as(u64), ty(TermId.ty_unit));
+        let rr = b.local_read(reader).unwrap();
+        let c_rjs = b.call(f_rjs, [rr].as_slice(), ty(err_str)).unwrap();
+        let body = b.finish(c_rjs).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        std.panic.assert(verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty()).is_ok());
+    };
+
+    -- Negative: `decode_inner_only` inherits inner `!ViewErr &s str` and STILL rejects `error ViewErr.Bad(s)`.
+    do {
+        var b = BodyIrBuilder.new(im_decode_inner);
+        let s = b.push_local(param_meta(ty(TermId.ty_str))).unwrap();
+        let rs = b.local_read(s).unwrap();
+        let fail = b.push_expr(RawOp.error_convert, luna_body_ir.pack_sub(1u8, rs.raw_u32()), ty(err_str));
+        let body = b.finish(fail).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let res = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty());
+        std.panic.assert(res matches error VerifyErr.UndeclaredReachability(_));
+    };
+}
+
+test verify_parity_group3_callback_io_effect_and_soundness_negatives {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let ptr_u32 = ptr_of(fc, TermId.ty_u32);
+    let ptr_ptr_u32 = ptr_of(fc, ptr_u32.core);
+    let cb_sig = make_fn_sig_exact(fc, [ptr_u32.core].as_slice(), TermId.ty_void);
+    let eff_ty = ty(TermId.ty_memory_effect);
+    let view_ty = ty(TermId.ty_memory_view);
+
+    -- Mode 0 (Positive, `scan.fl` shape): opaque callback under `io_effect()` (`read(.external)`,
+    --   `write(.external)`, `kill(.external)`, `system()`) passes AND still records `connect(p0, .external)`.
+    -- Mode 1 (Negative): same opaque callback under `heap_effect()` (`write(.heap)`, NO `write(.external)`)
+    --   MUST FAIL `FootprintExceeded`.
+    -- Mode 2 (Negative): passing a stack local address `x.ref` to the opaque callback under `io_effect()`
+    --   MUST FAIL `StackEscape`.
+    for mode in 0u32..3u32 {
+        let f = fc.decls.add(.exported = true);
+        set_fn_sig(fc, f, [ptr_u32.core, cb_sig].as_slice(), TermId.ty_void);
+        var b = BodyIrBuilder.new(f);
+        let p = b.push_local(param_meta(ptr_u32)).unwrap();
+        let cb = b.push_local(param_meta(ty(cb_sig))).unwrap();
+        let x = b.push_local(local_meta(ty(TermId.ty_u32))).unwrap();
+        let init_x = b.push_expr(RawOp.let_op, pack2(x.raw_u32(), b.push_expr(RawOp.lit_u64, 1u64, ty(TermId.ty_u32)).raw_u32()), ty(TermId.ty_void));
+        let arg = if mode == 2u32 {
+            let rx = b.local_read(x).unwrap();
+            b.push_expr(RawOp.address_of, rx.raw_u32().as(u64), ptr_u32)
+        } else {
+            b.local_read(p).unwrap()
+        }
+        let rcb = b.local_read(cb).unwrap();
+        let call = b.call(rcb, [arg].as_slice(), ty(TermId.ty_void)).unwrap();
+        let root = b.block([init_x].as_slice(), call, ty(TermId.ty_void)).unwrap();
+
+        let root_kind = if mode == 1u32 { 1u32 } else { 5u32 }
+        let rp = b.local_read(p).unwrap();
+        let rd_p = b.packet_expr(RawOp.mem_effect_atomic, .word(0u32), [BodyOperand.expr(rp), .word(u32.MAX)].as_slice(), eff_ty).unwrap();
+        let wr_p = b.packet_expr(RawOp.mem_effect_atomic, .word(1u32), [BodyOperand.expr(rp), .word(u32.MAX)].as_slice(), eff_ty).unwrap();
+        let reg_v = b.push_expr(RawOp.mem_spec_nullary, pack2(0u32, root_kind), view_ty);
+        let rd_r = b.packet_expr(RawOp.mem_effect_atomic, .word(0u32), [BodyOperand.expr(reg_v), .word(u32.MAX)].as_slice(), eff_ty).unwrap();
+        let wr_r = b.packet_expr(RawOp.mem_effect_atomic, .word(1u32), [BodyOperand.expr(reg_v), .word(u32.MAX)].as_slice(), eff_ty).unwrap();
+        let kl_r = b.packet_expr(RawOp.mem_effect_atomic, .word(2u32), [BodyOperand.expr(reg_v), .word(u32.MAX)].as_slice(), eff_ty).unwrap();
+        let sys = b.packet_expr(RawOp.mem_effect_atomic, .word(5u32), [BodyOperand.word(u32.MAX), .word(u32.MAX)].as_slice(), eff_ty).unwrap();
+        var contract = BodyContracts.EMPTY;
+        contract.outcomes_exprs = b.push_exprs([rd_p, wr_p, rd_r, wr_r, kl_r, sys].as_slice()).unwrap();
+        b.set_contracts(contract).unwrap();
+
+        let body = b.finish(root).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let res = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty());
+        if mode == 0u32 {
+            let mem = res.unwrap();
+            let expected = Fact { action: .connect, place: Place { root: .param, ordinal: 0u32 }, target: Place.EXTERNAL }
+            std.panic.assert(expected.permits(mem.resources.facts.as_slice()));
+        } else if mode == 1u32 {
+            std.panic.assert(res matches error VerifyErr.FootprintExceeded(_));
+        } else {
+            std.panic.assert(res matches error VerifyErr.StackEscape(_));
+        }
+    }
+
+    -- Soundness negative 3: direct store `out.* = p` into external global under `io_effect()`
+    -- (WITHOUT explicit `connect`) MUST STILL FAIL `FootprintExceeded`.
+    do {
+        let global_slot = fc.decls.add(.exported = true);
+        let f = fc.decls.add(.exported = true);
+        set_fn_sig(fc, f, [ptr_u32.core].as_slice(), TermId.ty_void);
+        var b = BodyIrBuilder.new(f);
+        let p = b.push_local(param_meta(ptr_u32)).unwrap();
+        let dst = b.push_expr(RawOp.static_address, global_slot.raw_u32().as(u64), ptr_ptr_u32);
+        let rp = b.local_read(p).unwrap();
+        let store = b.push_expr(RawOp.write_ptr, pack2(dst.raw_u32(), rp.raw_u32()), ty(TermId.ty_void));
+        let ext_v = b.push_expr(RawOp.mem_spec_nullary, pack2(0u32, 5u32), view_ty);
+        let wr_ext = b.packet_expr(RawOp.mem_effect_atomic, .word(1u32), [BodyOperand.expr(ext_v), .word(u32.MAX)].as_slice(), eff_ty).unwrap();
+        let sys = b.packet_expr(RawOp.mem_effect_atomic, .word(5u32), [BodyOperand.word(u32.MAX), .word(u32.MAX)].as_slice(), eff_ty).unwrap();
+        var contract = BodyContracts.EMPTY;
+        contract.outcomes_exprs = b.push_exprs([wr_ext, sys].as_slice()).unwrap();
+        b.set_contracts(contract).unwrap();
+        let body = b.finish(store).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let res = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty());
+        std.panic.assert(res matches error VerifyErr.FootprintExceeded(_));
+    };
+}

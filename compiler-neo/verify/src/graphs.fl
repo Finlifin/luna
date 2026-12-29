@@ -629,6 +629,7 @@ impl ResourceGraph {
         .created: ?ExprId = null,
         .local: ?LocalIdx = null,
         .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
+        .callback_external_connect: bool = false,
     ) -> !VerifyErr void {
         let p = fact.place;
         let immutable = immutable_storage(fc, p, .allow_array = true, .hir = hir);
@@ -740,9 +741,17 @@ impl ResourceGraph {
             }
         }
 
+        let callback_io_covered =
+            callback_external_connect
+                and fact.action == .connect
+                and fact.target == Place.EXTERNAL
+                and (Fact { action: .system_event, place: Place.EXTERNAL }).permits(self.obligations.as_slice())
+                and (Fact { action: .write, place: Place.EXTERNAL }).permits(self.obligations.as_slice());
+
         if
             self.explicit.*
                 and not (verified_drop and fact.action == .drop_outcomes)
+                and not callback_io_covered
                 and not (fact.action matches .returned or .separated or .empty)
                 and not fact.permits_bound(self.obligations.as_slice())
         {
