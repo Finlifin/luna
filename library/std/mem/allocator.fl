@@ -122,6 +122,18 @@ impl Splice for SystemAllocator {
 
 pub typealias DefaultAllocator = SystemAllocator;
 
+pub template where alloc_params {
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+}
+
+pub template where alloc_binding {
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+}
+
 pub struct Id where quote value: lift Type.vars.Any {}
 
 pub pure comptime fn is_default_allocator(quote allocator: lift Type.vars.Any) -> bool {

@@ -455,6 +455,7 @@ fn item_clauses<'hir>(item: &Item<'hir>) -> &'hir [ClauseParam<'hir>] {
         ItemKind::Associated(d) => d.clause_params,
         ItemKind::EffectGroup(d) => d.clause_params,
         ItemKind::TypeAlias(_, clauses, _) | ItemKind::Newtype(_, clauses, _) => clauses,
+        ItemKind::WhereTemplate(wt) => wt.clause_params,
         ItemKind::FunctionTemplateInstance {
             signature: None, ..
         }
@@ -1599,6 +1600,11 @@ impl<'a> IndexBuilder<'a> {
                 }
                 ItemKind::EffectGroup(eg) => {
                     for c in eg.clause_constraints {
+                        self.walk_clause_constraint(&ctx, c);
+                    }
+                }
+                ItemKind::WhereTemplate(wt) => {
+                    for c in wt.clause_constraints {
                         self.walk_clause_constraint(&ctx, c);
                     }
                 }
@@ -3229,7 +3235,7 @@ fn item_lsp_kinds(kind: &ItemKind<'_>) -> (u32, u32) {
         DefKind::Enum => (lsp_symbol_kind::ENUM, lsp_completion_kind::ENUM),
         DefKind::Mod => (lsp_symbol_kind::MODULE, lsp_completion_kind::MODULE),
         DefKind::Impl | DefKind::Derive => (lsp_symbol_kind::CLASS, lsp_completion_kind::CLASS),
-        DefKind::Trait | DefKind::Deriver => {
+        DefKind::Trait | DefKind::Deriver | DefKind::WhereTemplate => {
             (lsp_symbol_kind::INTERFACE, lsp_completion_kind::INTERFACE)
         }
         DefKind::Associated | DefKind::TypeAlias => {
@@ -3387,6 +3393,7 @@ pub fn format_item_signature(
                 Vec::new(),
             )
         }
+        ItemKind::WhereTemplate(_) => (format!("template where {name}"), Vec::new()),
         ItemKind::Use(_) | ItemKind::ImplUse(_) | ItemKind::Invalid => {
             (name.to_owned(), Vec::new())
         }

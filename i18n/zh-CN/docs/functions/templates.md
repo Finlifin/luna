@@ -17,6 +17,7 @@ Flurry 将这两类复杂度清晰分层：
 | 正文模板 | `template fn id(..., quote lambda body: <...>) -> R { ... ~<body> ... }` | 复用公共控制流、局部上下文与资源骨架 | 是（单正文入口） |
 | Open Code 规则模板 | `template quote fn id(...) -> R clauses?;` | 为包内分散的 `case` 规则提供共享接口与上下文 | 由目标匹配结构装配 |
 | 测试模板 | `template test id where body: <...>, ... { ... ~<body> ... }` | 为一组测试用例复用夹具初始化、上下文与变参校验 | 是（唯一锚定测试正文参数） |
+| 子句模板 | `template where id { item, ... }` | 跨类型、函数、trait、`impl` 与模板复用有序 `where` 子句序列 | 否（签名形成期展开） |
 
 ## 语法
 
@@ -29,6 +30,9 @@ template_instance -> fn id use expr block
     | quote fn id use expr block
 body_parameter -> quote lambda parameter
 template_test -> template test id clauses block
+template_where -> template where id "{" where_template_item ("," where_template_item)* ","? "}"
+where_template_item -> decl_clause | requires_clause | where_use
+where_use -> use path clause_args? (as "{" (id "=" id) ("," id "=" id)* ","? "}")?
 test_template_instance -> test id use expr block
 contextual_expr_type -> < runtime_binding* |- expr >
 splice_expr -> ~<expr>
@@ -859,3 +863,33 @@ comptime fn invalid_comptime_instance use unary_u32 {
 分散实例先按模板身份与所属 package 归组，再向目标交付带绑定关系的规则。模板实例形成过程与目标匹配结构的覆盖、效果及资源检查分层执行，详见[函数级模式的编译器引导](pattern-functions.md#编译器实现引导)。
 
 普通模板的静态检查可以把正文接入视为一个带前后接口的控制流节点：进入时提供模板声明授予的 runtime 绑定，退出时接收目标结果及资源状态变换。所有来自模板骨架和用户正文的局部责任最终在同一份控制流中接受核验，不能各自生成一份互不知情的清理计划。
+
+## 子句模板（`template where`）
+
+子句模板允许库声明一段可复用的有序 `where` 子句序列（包含声明子句、仅依赖子句环境的 `requires` 约束以及嵌套 `where use`），并在任意支持 `where` 子句的宿主声明中按位引入，而无需绑定到整个函数签名或正文：
+
+~~~flurry
+pub template where alloc_params {
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+}
+
+pub template where alloc_binding {
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+}
+~~~
+
+### 解析、特化与改名规则
+
+1. **定义环境解析**：`template where` 内部子句在模板自身的定义环境中按声明顺序解析。自由名称跨包保持定义处声明身份（即使消费方遮蔽了同名标识符）；未绑定名称在模板定义处即报错，不会由宿主同名局部变量补齐。
+2. **位置与声明种类边界**：`template where` 仅在子句模板位置表示一段子句序列，不具有值、类型或可调用入口。`where use p` 必须指向 `template where`；`fn f use p`、`test t use p` 与 `impl use p` 均拒绝 `template where`。
+3. **显式应用与开放引入**：尖括号是否出现具有明确语义区分：
+   - `use p` 保持开放槽位继续对外开放（默认值仅在宿主实例化实际需要时补齐）；
+   - `use p<...>`（含显式空的 `use p<>`）显式特化模板并固定全部槽位（省略的可选槽位按依赖顺序补默认值，缺失必需槽位则拒绝）。固定后的绑定在宿主内部仍可见，但调用者不能再次传入或覆写；
+   - 被显式覆写的可选默认值会被跳过，不会在编译期求值。
+4. **同时改名（`as { 原名 = 新名, ... }`）**：改名映射同时生效，并同步更新宿主绑定名与可选具名槽位的公开实参标签（例如 `use std.mem.alloc_params as { A = OA, allocator = out_alloc }` 后调用方使用 `.OA`、`.out_alloc`，旧标签 `.A` / `.allocator` 被拒绝）。特化实参仍使用改名前的原标签。未知原名、重复映射、最终重名以及与宿主作用域冲突均会被静态拒绝。
+5. **定义期检查与循环检测**：宿主展开后的完整签名在定义期即检查顺序、重复供给、变参位置、阶段与全部已确定形成约束（即使无调用者也不得跳过）。展开栈上检测直接与间接循环，同时允许在同一签名中通过改名独立多次使用同一模板。
+6. **与分配器类型推导一致**：手写子句与通过 `template where` 引入的子句产生完全一致的公开签名、类型身份、错误行、环境交付计划与通用分配器类型推导行为（参见[替换与运行时依赖交付](../type/substitution-inference.md)）。

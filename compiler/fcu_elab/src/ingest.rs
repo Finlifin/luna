@@ -389,6 +389,11 @@ pub fn ingest_packages_into(
                             matches!(&item.kind, hir::ItemKind::FnDeclaration(sig)
                                 if case_groups.contains(&case_key(ow, name_str.clone(), sig.params.len()))),
                         );
+                        if file_in.hir.owner_where_uses.contains_key(&ow)
+                            && !matches!(kind, DeclKind::WhereTemplate)
+                        {
+                            flags |= DeclFlags::IS_GENERIC;
+                        }
                         if file_in.hir.has_pub_newtype_repr(ow) {
                             flags |= DeclFlags::NEWTYPE_PUB_REPR;
                         }
@@ -729,6 +734,7 @@ pub fn ingest_packages_into(
                             is_public: item.is_public,
                             parent_decl: Some(item.decl_id),
                             span: item.span,
+                            where_uses: item.where_uses.clone(),
                             kind: OwnedItemKind::Derive {
                                 is_comptime: *is_comptime,
                                 targets: vec![t_expr],
@@ -1400,6 +1406,8 @@ fn classify_hir_item(
             } else if has_case_body {
                 flags.insert(DeclFlags::HAS_CASE_BODY);
                 DeclKind::Function
+            } else if sig.modifiers.is_function_template {
+                DeclKind::Function
             } else {
                 // Bodyless non-trait, non-normal-form function declarations are external FFI
                 // imports whose bodies the compiler cannot verify: they are always `unsafe`
@@ -1415,6 +1423,15 @@ fn classify_hir_item(
             DeclKind::Function
         }
         hir::ItemKind::TestTemplateInstance { .. } => DeclKind::Test,
+        hir::ItemKind::FunctionTemplateInstance { modifiers, .. } => {
+            apply_fn_modifiers(&mut flags, modifiers, false);
+            if has_parent {
+                DeclKind::Method
+            } else {
+                DeclKind::Function
+            }
+        }
+        hir::ItemKind::WhereTemplate(_) => DeclKind::WhereTemplate,
         hir::ItemKind::Effect(_, mods) => {
             if mods.is_inline {
                 flags |= DeclFlags::IS_INLINE;

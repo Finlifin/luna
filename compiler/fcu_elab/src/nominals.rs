@@ -84,6 +84,8 @@ pub fn elaborate_nominal_header(
         self_ty: Some(self_term),
         known_type_heads: SmallVec::new(),
         runtime_inputs: Vec::new(),
+        runtime_input_tys: SmallVec::new(),
+        defer_default_calls: false,
     };
     // If this nominal is nested inside a generic parent nominal or comptime function
     // (e.g. `struct Holder where T { newtype Wrapped = T; }` or
@@ -94,33 +96,57 @@ pub fn elaborate_nominal_header(
     {
         match &parent_item.kind {
             OwnedItemKind::Struct(ps) | OwnedItemKind::Union(ps) => {
-                for (i, cp) in ps.clause_params.iter().enumerate() {
+                let (opens, fixeds) = crate::sigs::collect_effective_clauses_for_decl(
+                    pt.fcu,
+                    parent_decl,
+                    &ps.clause_params,
+                    &[],
+                    0,
+                );
+                for oc in opens {
                     let b = pt.fcu.pool.intern_term(
                         pt.tid,
                         &TermKey::Bound {
                             depth: 0,
-                            index: i as u32,
-                            sort: Sort::Type,
+                            index: oc.open_index,
+                            sort: oc.sort,
                         },
                     );
                     scope
                         .params
-                        .push((cp.name.clone(), cp.def_id, b, TermId::TYPE, Sort::Type));
+                        .push((oc.name, oc.def_id, b, oc.domain, oc.sort));
+                }
+                for fc in fixeds {
+                    scope
+                        .params
+                        .push((fc.name, fc.def_id, fc.term, fc.domain, fc.sort));
                 }
             }
             OwnedItemKind::Enum(pe) => {
-                for (i, cp) in pe.clause_params.iter().enumerate() {
+                let (opens, fixeds) = crate::sigs::collect_effective_clauses_for_decl(
+                    pt.fcu,
+                    parent_decl,
+                    &pe.clause_params,
+                    &[],
+                    0,
+                );
+                for oc in opens {
                     let b = pt.fcu.pool.intern_term(
                         pt.tid,
                         &TermKey::Bound {
                             depth: 0,
-                            index: i as u32,
-                            sort: Sort::Type,
+                            index: oc.open_index,
+                            sort: oc.sort,
                         },
                     );
                     scope
                         .params
-                        .push((cp.name.clone(), cp.def_id, b, TermId::TYPE, Sort::Type));
+                        .push((oc.name, oc.def_id, b, oc.domain, oc.sort));
+                }
+                for fc in fixeds {
+                    scope
+                        .params
+                        .push((fc.name, fc.def_id, fc.term, fc.domain, fc.sort));
                 }
             }
             OwnedItemKind::Fn(pf, _) => {

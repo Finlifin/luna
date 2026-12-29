@@ -15121,16 +15121,18 @@ fn elaborate_call_expr(
                             }
                         }
                         if all_static
-                            && let Ok(term) = crate::sigs::resolve_decl_as_type_with_raw_args(
-                                exec,
-                                elab.pt,
-                                decl,
-                                &raw_args,
-                                true,
-                                scope.self_ty,
-                                elab.file,
-                                span,
-                            )
+                            && let Ok(term) =
+                                crate::sigs::resolve_decl_as_type_with_raw_args_in_scope(
+                                    exec,
+                                    elab.pt,
+                                    decl,
+                                    &raw_args,
+                                    true,
+                                    scope.self_ty,
+                                    Some(&scope),
+                                    elab.file,
+                                    span,
+                                )
                             && term != TermId::ANY_TYPE
                         {
                             let e =
@@ -15208,13 +15210,14 @@ fn elaborate_call_expr(
                         }
                     }
                 }
-                let term = crate::sigs::resolve_decl_as_type_with_raw_args(
+                let term = crate::sigs::resolve_decl_as_type_with_raw_args_in_scope(
                     exec,
                     elab.pt,
                     decl,
                     &raw_args,
                     true,
                     scope.self_ty,
+                    Some(&scope),
                     elab.file,
                     span,
                 )?;
@@ -18503,6 +18506,88 @@ fn finish_decl_call_with_carried_env(
         }
     }
 
+    // Proposal 0016 §4: Before filling defaults, infer omitted earlier type parameters from any
+    // explicitly supplied later quote/runtime argument whose carrier type is independently known
+    // (e.g. `*B` against formal domain `lift *A`), rejecting conflicts with explicit/fixed types.
+    if !explicit_runtime_deps.is_empty() && !clause_metas.is_empty() {
+        let mut explicit_slots: SmallVec<[Option<TermId>; 8]> =
+            SmallVec::with_capacity(clause_metas.len());
+        for (i, &m_id) in clause_metas.iter().enumerate() {
+            let solved = if type_param_decls[i].sort == Sort::Runtime {
+                None
+            } else {
+                freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), m_id)
+                    .ok()
+                    .map(|t| t.core)
+                    .filter(|&c| {
+                        c != TermId::ANY_TYPE
+                            && !crate::sigs::term_contains_any_marker(elab.pool(), c, 0)
+                    })
+            };
+            explicit_slots.push(solved);
+        }
+        let mut inferred_slots: SmallVec<[Option<TermId>; 8]> =
+            smallvec::smallvec![None; clause_metas.len()];
+        for &(ci, _, env_ty, _) in &explicit_runtime_deps {
+            if ci >= type_param_decls.len() || env_ty.core == TermId::ANY_TYPE {
+                continue;
+            }
+            if let Err((conflict_idx, existing, actual)) =
+                crate::sigs::match_domain_for_clause_inference(
+                    elab.pool(),
+                    type_param_decls[ci].domain,
+                    env_ty.core,
+                    &explicit_slots,
+                    &mut inferred_slots,
+                    0,
+                )
+            {
+                if elab.undo.in_speculative_probe() {
+                    return Err(ElabError::TransitiveFail);
+                }
+                let param_name = type_param_decls[conflict_idx]
+                    .name
+                    .get()
+                    .map(|s| format!(".{}", elab.pool().sym_str(s)))
+                    .unwrap_or_else(|| format!("#{conflict_idx}"));
+                let src_name = type_param_decls[ci]
+                    .name
+                    .get()
+                    .map(|s| format!(".{}", elab.pool().sym_str(s)))
+                    .unwrap_or_else(|| format!("#{ci}"));
+                let exp_s = crate::type_display::format_term(elab.pt.fcu, existing);
+                let act_s = crate::type_display::format_term(elab.pt.fcu, actual);
+                return Err(ElabError::Failed(elab.emit_error(
+                    span,
+                    Some(2202),
+                    format!(
+                        "conflicting type for parameter `{param_name}`: expected `{exp_s}`, but argument `{src_name}` requires `{act_s}`"
+                    ),
+                )));
+            }
+        }
+        for (j, inf_opt) in inferred_slots.into_iter().enumerate() {
+            if let Some(inf_ty) = inf_opt {
+                let target_inf = elab.inf.frozen(TypeRef::from_closed(inf_ty));
+                let pool = elab.pool();
+                let tid = elab.tid();
+                let mut world = FcuPtcWorld::new(elab.pt.fcu);
+                let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, tid);
+                let mut budget = TyBudget::default();
+                let _ = unify_with_ptc(
+                    &mut elab.inf,
+                    pool,
+                    tid,
+                    clause_metas[j],
+                    target_inf,
+                    &mut ptc_adapter,
+                    UnifyOptions::default(),
+                    &mut budget,
+                );
+            }
+        }
+    }
+
     // Freeze solved clause arguments, filling in declared optional defaults (e.g.
     // `.A: Type = DefaultAllocator`, `quote .allocator: lift *A = DefaultAllocator.default`)
     // whenever a clause parameter was left unspecified at the call site.
@@ -18852,7 +18937,13 @@ fn finish_decl_call_with_carried_env(
                     &frozen_core_inputs,
                 );
                 let def_core =
-                    crate::sigs::normalize_deferred_error_result(exec, elab.pt, def_core);
+                    if matches!(elab.pool().view(def_core), TermData::ComptimeCall { .. }) {
+                        crate::sigs::eval_deferred_default_term(
+                            exec, elab.pt, def_core, elab.file, span,
+                        )?
+                    } else {
+                        crate::sigs::normalize_deferred_error_result(exec, elab.pt, def_core)
+                    };
                 TypeRef::from_closed(def_core)
             } else {
                 TypeRef::from_closed(TermId::ANY_TYPE)
@@ -18866,6 +18957,18 @@ fn finish_decl_call_with_carried_env(
             crate::sigs::validate_term_matches_domain(
                 elab.pt, elab.file, span, elab.unit, tr.core, domain,
             )?;
+        } else if pd.sort == Sort::Runtime
+            && !elab.undo.in_speculative_probe()
+            && matches!(elab.pool().view(tr.core), TermData::RuntimeGlobal(_))
+        {
+            let domain = subst_term(elab.pool(), elab.tid(), pd.domain, 0, &frozen_core_inputs);
+            let pname = pd
+                .name
+                .get()
+                .map(|s| elab.pool().sym_str(s).to_string())
+                .unwrap_or_else(|| format!("#{idx}"));
+            crate::sigs::check_global_quote(exec, elab.pt, tr.core, domain, &pname)
+                .map_err(|msg| ElabError::Failed(elab.emit_error(span, Some(2202), msg)))?;
         }
         frozen_decl_inputs.push(tr);
         frozen_core_inputs.push(tr.core);
@@ -21400,6 +21503,17 @@ fn runtime_env_for_type_inputs(
                 },
             );
             scope.runtime_inputs.push((file.file_id, id, term));
+            let (_, address) = quote_path(file, id);
+            let loc_ty = elab.locals.slots[loc.index()].ty.core;
+            if loc_ty != TermId::ANY_TYPE {
+                let known_ty = if address {
+                    elab.pool()
+                        .intern_term(elab.tid(), &TermKey::Pointer(loc_ty))
+                } else {
+                    loc_ty
+                };
+                scope.runtime_input_tys.push((term, known_ty));
+            }
         }
     }
     if !explicit

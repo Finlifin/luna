@@ -2,7 +2,7 @@
 
 **Languages** · English · [简体中文](../../i18n/zh-CN/docs/proposal/0016-where-templates.md)
 
-**Discussion draft v0.1 · 2026-12-29**　This draft proposes an extension to signature templates. The syntax and standard library exports below are under review. The current grammar and library interfaces remain in force.
+**Adopted · Implemented in Stage-0 (`luna`) · 2026-12-29**　This proposal is adopted. `template where`, `where use` specialization and simultaneous renaming, Section 4 general allocator-type inference, and the `std.mem.{alloc_params, alloc_binding}` standard-library exports are implemented in the Stage-0 compiler (`compiler/`) and `library/std/mem/`.
 
 [Function templates](../functions/templates.md) let two functions share an entire signature. What if `Vec`, `String`, and a function that reads a file share only the three clauses that select an allocator?
 

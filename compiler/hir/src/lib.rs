@@ -38,6 +38,7 @@ pub use arena::HirArena;
 pub use body::{Body, BodyParam};
 pub use clause::{
     ClauseConstraint, ClauseConstraintKind, ClauseParam, ClauseParamKind, OutcomeCase, OutcomeExpr,
+    WhereUse, WhereUseBinding, WhereUseRename,
 };
 pub use common::{BinOp, BindingMode, Ident, Lit, LitKind, OpPostfix, Path, Symbol, UnOp};
 pub use decl::LetDecl;
@@ -48,7 +49,7 @@ pub use idx::{Idx, IndexVec};
 pub use item::{
     Configuration, DefKind, DeriveRequest, DeriveTarget, EnumDef, FieldDef, FnSig, ImplDef,
     ImplementationPhase, Item, ItemKind, ModDef, NFSig, StructDef, TraitDef, UnionDef, Variant,
-    VariantKind, Visibility,
+    VariantKind, Visibility, WhereTemplateDef,
 };
 pub use node::Node;
 pub use owner::{OwnerInfo, OwnerNode, OwnerNodes, ParentedNode};
@@ -155,6 +156,8 @@ pub struct Package<'hir> {
     /// DOD side table for `:label` annotations on verification statements
     /// (`assumes:lbl`, `asserts:lbl`, `invariant:lbl`, `decreases:lbl`).
     pub statement_labels: std::collections::BTreeMap<HirId, common::Ident>,
+    /// DOD side table recording `where use ...` clauses attached to each item owner.
+    pub owner_where_uses: FxHashMap<OwnerId, &'hir [clause::WhereUse<'hir>]>,
     /// Exclusive upper bound (`OwnerId.def_id.raw()`) of the closed upstream
     /// package prefix when lowered from a stratified upstream base.
     pub upstream_owner_end: Option<u32>,
@@ -198,6 +201,7 @@ impl<'hir> Package<'hir> {
             package_root_modules: std::collections::HashSet::new(),
             pattern_fn_arm_modules: std::collections::HashMap::new(),
             statement_labels: std::collections::BTreeMap::new(),
+            owner_where_uses: FxHashMap::default(),
             upstream_owner_end: None,
         }
     }

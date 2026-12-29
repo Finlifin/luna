@@ -128,6 +128,7 @@ pub(crate) enum ExprContext {
 
     // others
     ReachabilityAnnotation,
+    TemplateRef,
 }
 
 fn binary_operator(ast: &ast::Ast, node: NodeIndex, kind: NodeKind) -> Option<BinOp> {
@@ -675,15 +676,29 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                         return match member_res {
                             Ok(resolve::Resolution {
                                 kind: BindingKind::Definition(def_id, _),
-                            }) => Expr {
-                                hir_id: self.next_hir_id(),
-                                kind: ExprKind::ResolvedDef {
-                                    name: field.name,
-                                    has_clause_param: false,
-                                    def_id,
-                                },
-                                span,
-                            },
+                            }) => {
+                                if !matches!(ctx, ExprContext::TemplateRef)
+                                    && self.is_where_template_def(def_id)
+                                {
+                                    self.emit_malformed(
+                                        &format!(
+                                            "`template where` `{}` cannot be used as a value or type; use it in a `where use` clause",
+                                            field.name
+                                        ),
+                                        span,
+                                    );
+                                    return self.make_invalid_expr(span);
+                                }
+                                Expr {
+                                    hir_id: self.next_hir_id(),
+                                    kind: ExprKind::ResolvedDef {
+                                        name: field.name,
+                                        has_clause_param: false,
+                                        def_id,
+                                    },
+                                    span,
+                                }
+                            }
                             Ok(_) => {
                                 self.emit_malformed("static member is not a declaration", span);
                                 self.make_invalid_expr(span)
@@ -1509,6 +1524,18 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     span,
                 },
                 BindingKind::Definition(def_id, _scope_id) => {
+                    if !matches!(ctx, ExprContext::TemplateRef)
+                        && self.is_where_template_def(def_id)
+                    {
+                        self.emit_malformed(
+                            &format!(
+                                "`template where` `{}` cannot be used as a value or type; use it in a `where use` clause",
+                                identifier.name
+                            ),
+                            span,
+                        );
+                        return self.make_invalid_expr(span);
+                    }
                     Expr {
                         hir_id: next_hir_id,
                         kind: ExprKind::ResolvedDef {
@@ -1806,7 +1833,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                 | NodeKind::NewtypeDef
                                 | NodeKind::ConstDef
                                 | NodeKind::StaticDef
-                | NodeKind::StaticVarDef
+                                | NodeKind::StaticVarDef
                                 | NodeKind::TestDef
                                 | NodeKind::TestTemplateDef
                                 | NodeKind::TestTemplateInstance
@@ -3171,7 +3198,18 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         }
     }
 
-    fn lower_args(&mut self, ctx: ExprContext, args_multi: NodeIndex) -> &'hir [Arg<'hir>] {
+    pub(crate) fn is_where_template_def(&self, def_id: hir::common::DefId) -> bool {
+        self.resolver
+            .find_scope_for_def(def_id)
+            .and_then(|s| self.resolver.scope_tree().get(s))
+            .is_some_and(|s| s.kind == resolve::scope::ScopeKind::WhereTemplate)
+    }
+
+    pub(crate) fn lower_args(
+        &mut self,
+        ctx: ExprContext,
+        args_multi: NodeIndex,
+    ) -> &'hir [Arg<'hir>] {
         let arg_nodes = self.ast.get_multi_child_slice(args_multi).unwrap_or(&[]);
         let args: Vec<Arg<'hir>> = arg_nodes.iter().map(|&n| self.lower_arg(ctx, n)).collect();
         self.arena.alloc_arg_slice(args)

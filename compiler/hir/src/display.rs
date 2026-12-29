@@ -510,6 +510,9 @@ impl Display for ItemKind<'_> {
             }
             Self::Use(path) => form!(f, "use", "import" => path),
             Self::ImplUse(mount) => form!(f, "impl-use", "mount" => mount.use_path),
+            Self::WhereTemplate(wt) => {
+                form!(f, "where-template", "clause-params" => List(wt.clause_params), "constraints" => List(wt.clause_constraints))
+            }
             Self::Const(ty, value) => form!(f, "const", "type" => ty, "value" => value),
             Self::Static(ty, initializer, is_mut) => {
                 form!(f, "static", "mut" => *is_mut, "type" => ty, "initializer" => Maybe(*initializer))

@@ -233,6 +233,15 @@ fn hash_item_split(
             (kind, extract_id_symbol(ast, id, src))
         }
 
+        // template where id { item, ... }
+        NodeKind::WhereTemplateDef => {
+            let id = children[0];
+            let items_list = children[1];
+            hash_subtree(ast, id, src, header);
+            hash_list_slot(ast, items_list, src, header);
+            (kind, extract_id_symbol(ast, id, src))
+        }
+
         // const / static: (id, ty, init)
         NodeKind::ConstDef | NodeKind::StaticDef | NodeKind::StaticVarDef => {
             let id = children[0];

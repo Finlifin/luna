@@ -52,6 +52,15 @@ value.as(Trait)<.dependency = object>
 - **冲突不可覆盖**：如果主体目标类型已经固定依赖 `allocator1`，调用者又在显式绑定中给出 `allocator2`，编译器必须证明 `allocator1` 与 `allocator2` 指向同一个依赖身份；不允许用显式绑定去强行改绑目标类型已固定的依赖。两个对象即便类型完全相同或内存内容完全一致，也不足以证明它们的 runtime identity 相等。
 - **无来源即保持开放，禁止按名/按类型猜测**：若某个 `impl` 参数从以上三个渠道均未获得来源，则保持为开放参数（open parameter）。在能力交付执行之前必须由用户显式补齐；当前词法作用域中恰好存在一个同名（如也叫 `calibration`）或同类型（如 `*Calibration`）的局部变量，并非合法的自动补齐依据。
 
+#### 从后续显式实参推导先行的依赖类型参数
+
+当类型应用或函数调用的子句列表中存在依赖载体域（例如 `.A: Type = DefaultAllocator, requires A :- Allocator, quote .allocator: lift *A = DefaultAllocator.default`，无论手写还是通过 `template where` 引入）：
+
+- 若显式提供的后续实参具有独立已知的载体类型 `*B`，而其形参域为 `lift *A`（或 `*A`），编译器会在**补齐默认值之前**利用该结构证据求解被省略的 `A`（因此 `Vec<u8, .allocator = arena.ref>` 自动推导出 `.A = ArenaAllocator`）。
+- 若 `A` 已被显式指定或被外围类型固定，且与 `*B` 冲突（例如 `Vec<u8, .A = SystemAllocator, .allocator = arena.ref>`），编译器直接拒绝冲突，绝不静默覆盖任一方。
+- 若没有任何后续显式实参约束 `A`，则正常套用原有默认值（例如 `Vec<u8>` 选择 `DefaultAllocator` 与 `DefaultAllocator.default`）。
+- 仅指定或推导出分配器类型**绝不会**凭空合成具体分配器实例（例如仅写 `Vec<u8, .A = ArenaAllocator>` 而省略 `.allocator` 会因默认句柄 `DefaultAllocator.default` 与 `*ArenaAllocator` 不匹配而被拒绝）。
+
 ### 开放实现视角（Open Implementation View）
 
 当一份 `impl` 带有无法从主体类型自动恢复的开放参数时，可通过开放实现视角按步封闭：

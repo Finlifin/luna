@@ -45,10 +45,20 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 self.package.bind_definition(definition, owner);
             }
         }
-        let template = self.lower_expr(ExprContext::Type, template_node);
+        let template = self.lower_expr(ExprContext::TemplateRef, template_node);
         let mut head = &template;
         while let ExprKind::NFApplication(callee, _) = head.kind {
             head = callee;
+        }
+        if let ExprKind::ResolvedDef { def_id, .. } = head.kind
+            && self.is_where_template_def(def_id)
+        {
+            self.emit_malformed(
+                "`fn ... use` requires a `template fn` declaration, not a `template where`",
+                span,
+            );
+            self.current_owner = previous;
+            return self.make_error_item(span);
         }
         let names = match head.kind {
             ExprKind::ResolvedDef { def_id, .. } => self

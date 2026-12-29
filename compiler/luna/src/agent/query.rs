@@ -1832,6 +1832,7 @@ pub(crate) fn decl_kind_str(kind: DeclKind) -> &'static str {
         DeclKind::Module => "module",
         DeclKind::SyntheticEnum => "synthetic_enum",
         DeclKind::SyntheticStruct => "synthetic_struct",
+        DeclKind::WhereTemplate => "where_template",
     }
 }
 

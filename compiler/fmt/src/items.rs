@@ -132,7 +132,7 @@ impl<'a> Formatter<'a> {
             mods.is_pure = true;
             mods.is_comptime = true;
         }
-        if kind == NodeKind::TestTemplateDef {
+        if matches!(kind, NodeKind::TestTemplateDef | NodeKind::WhereTemplateDef) {
             mods.is_template = true;
         }
 
@@ -366,6 +366,38 @@ impl<'a> Formatter<'a> {
                     (Doc::concat([Doc::str("test "), b_doc]), true)
                 }
             }
+            NodeKind::WhereTemplateDef => {
+                // Note: `mods.is_template` already emits `template ` before `where ...`!
+                let ch = self.parsed.ast.get_children(inner_node);
+                let id_str = self.decode_id(ch[0], inner_slot.first + 1);
+                let items = self.parsed.ast.get_multi_child_slice(ch[1]).unwrap_or(&[]);
+                let open_brace = self
+                    .parsed
+                    .find_depth_zero_token(
+                        inner_slot.first + 2,
+                        inner_slot.last,
+                        |k| k == TokenKind::LBrace,
+                        false,
+                    )
+                    .unwrap_or(inner_slot.first + 2);
+                let body_doc = self.format_delimited_seq(
+                    items,
+                    open_brace,
+                    inner_slot.last,
+                    DelimStyle::SpacedBraces,
+                    Some(0),
+                    |fmt, item, item_slot| fmt.format_clause_or_param(item, item_slot),
+                );
+                (
+                    Doc::concat([
+                        Doc::str("where "),
+                        Doc::text(id_str),
+                        Doc::space(),
+                        body_doc,
+                    ]),
+                    true,
+                )
+            }
             NodeKind::TestTemplateDef => {
                 // Note: `mods.is_template` already emits `template ` before `test ...`!
                 let ch = self.parsed.ast.get_children(inner_node);
@@ -579,7 +611,11 @@ impl<'a> Formatter<'a> {
                 TokenKind::Pub => mods.vis == Some("pub"),
                 TokenKind::Private => mods.vis == Some("private"),
                 TokenKind::Template => {
-                    mods.is_template && inner_kind != Some(NodeKind::TestTemplateDef)
+                    mods.is_template
+                        && !matches!(
+                            inner_kind,
+                            Some(NodeKind::TestTemplateDef | NodeKind::WhereTemplateDef)
+                        )
                 }
                 TokenKind::Pure => mods.is_pure || inner_kind == Some(NodeKind::NormalFormHeadDef),
                 TokenKind::KwQuote => mods.is_quote,
@@ -601,12 +637,14 @@ impl<'a> Formatter<'a> {
             }
         }
 
-        if inner_kind == Some(NodeKind::TestTemplateDef)
-            && self
-                .parsed
-                .sig_tokens
-                .get(cursor)
-                .is_some_and(|t| t.kind == TokenKind::Template)
+        if matches!(
+            inner_kind,
+            Some(NodeKind::TestTemplateDef | NodeKind::WhereTemplateDef)
+        ) && self
+            .parsed
+            .sig_tokens
+            .get(cursor)
+            .is_some_and(|t| t.kind == TokenKind::Template)
         {
             cursor += 1;
         }
@@ -1588,13 +1626,16 @@ impl<'a> Formatter<'a> {
         let target = ch[2];
 
         let mut cursor = slot.first + 2;
-        let has_angles = !params.is_empty()
-            || self
-                .parsed
-                .sig_tokens
-                .get(cursor)
-                .is_some_and(|t| t.kind == TokenKind::Lt);
-        let params_doc = if has_angles {
+        let eq_tok = self
+            .parsed
+            .find_depth_zero_token(cursor, slot.last, |k| k == TokenKind::Eq, false)
+            .unwrap_or(cursor);
+        let has_angles = self
+            .parsed
+            .sig_tokens
+            .get(cursor)
+            .is_some_and(|t| t.kind == TokenKind::Lt);
+        let (angle_params, rest_params) = if has_angles {
             let open_lt = cursor;
             let close_gt = find_matching_delim(
                 &self.parsed.sig_tokens,
@@ -1603,31 +1644,77 @@ impl<'a> Formatter<'a> {
                 TokenKind::Gt,
             )
             .unwrap_or(open_lt + 1);
+            let close_byte = self
+                .parsed
+                .sig_tokens
+                .get(close_gt)
+                .map_or(usize::MAX, |t| t.to);
+            let split_idx = params
+                .iter()
+                .position(|&p| {
+                    self.parsed.ast.get_span(p).map_or(false, |sp| {
+                        sp.lo().0.saturating_sub(self.parsed.base_pos.0) as usize >= close_byte
+                    })
+                })
+                .unwrap_or(params.len());
             cursor = close_gt + 1;
-            self.format_delimited_seq(
-                params,
+            let (a, r) = params.split_at(split_idx);
+            let doc = self.format_delimited_seq(
+                a,
                 open_lt,
                 close_gt,
                 DelimStyle::Angles,
                 None,
                 |fmt, p, ps| fmt.format_clause_or_param(p, ps),
-            )
+            );
+            (doc, r)
         } else {
-            Doc::Nil
+            (Doc::Nil, params)
         };
 
-        let eq_tok = self
+        let eq_byte = self
             .parsed
-            .find_depth_zero_token(cursor, slot.last, |k| k == TokenKind::Eq, false)
-            .unwrap_or(cursor);
+            .sig_tokens
+            .get(eq_tok)
+            .map_or(usize::MAX, |t| t.from);
+        let pre_split = rest_params
+            .iter()
+            .position(|&p| {
+                self.parsed.ast.get_span(p).map_or(false, |sp| {
+                    sp.lo().0.saturating_sub(self.parsed.base_pos.0) as usize >= eq_byte
+                })
+            })
+            .unwrap_or(rest_params.len());
+        let (pre_clauses, post_clauses) = rest_params.split_at(pre_split);
+        let pre_where_doc = if pre_clauses.is_empty() {
+            Doc::Nil
+        } else {
+            self.format_where_clauses(pre_clauses, cursor, eq_tok.saturating_sub(1), false)
+        };
+
         let t_slot = slot.child_slot_from(self.parsed, eq_tok + 1, target);
-        let (t_doc, ends_b) = self.format_expr_with_rbrace(target, t_slot);
+        let (t_doc, ends_b) = if kind == NodeKind::NewtypeDef
+            && self.parsed.ast.get_node_kind(target) == Some(NodeKind::Pub)
+        {
+            let inner = self.parsed.ast.get_children(target)[0];
+            let inner_slot = t_slot.child_slot_from(self.parsed, t_slot.first + 1, inner);
+            let (inner_doc, eb) = self.format_expr_with_rbrace(inner, inner_slot);
+            (Doc::concat([Doc::str("pub "), inner_doc]), eb)
+        } else {
+            self.format_expr_with_rbrace(target, t_slot)
+        };
+        let post_where_doc = if post_clauses.is_empty() {
+            Doc::Nil
+        } else {
+            self.format_where_clauses(post_clauses, t_slot.last + 1, slot.last, false)
+        };
         let tab = self.tab_spaces();
-        let doc = if ends_b {
+        let doc = if ends_b && post_clauses.is_empty() {
             Doc::concat([
                 Doc::str(kw),
                 Doc::text(id_str),
-                params_doc,
+                angle_params,
+                pre_where_doc,
                 Doc::str(" = "),
                 t_doc,
             ])
@@ -1635,12 +1722,14 @@ impl<'a> Formatter<'a> {
             Doc::group(Doc::concat([
                 Doc::str(kw),
                 Doc::text(id_str),
-                params_doc,
+                angle_params,
+                pre_where_doc,
                 Doc::str(" ="),
                 Doc::indent(tab, Doc::concat([Doc::Line, t_doc])),
+                post_where_doc,
             ]))
         };
-        (doc, ends_b)
+        (doc, ends_b && post_clauses.is_empty())
     }
 
     fn format_const_def(&mut self, node: NodeIndex, slot: TokenSlot) -> (Doc, bool) {
@@ -1903,6 +1992,82 @@ impl<'a> Formatter<'a> {
             | NodeKind::Assumes
             | NodeKind::Axiom => self.format_verification_stmt_or_clause(node, kind, slot).0,
             NodeKind::Outcomes => self.format_outcomes_clause(node, slot),
+            NodeKind::WhereUse => {
+                let path_node = ch[0];
+                let args_node = ch[1];
+                let renames = self.parsed.ast.get_multi_child_slice(ch[2]).unwrap_or(&[]);
+                let path_slot = slot.child_slot_from(self.parsed, slot.first + 1, path_node);
+                let (path_doc, _, _) = self.format_use_path(path_node, path_slot, false);
+                let mut cursor = path_slot.last + 1;
+                let args_doc = if args_node != 0 {
+                    let arg_items = self
+                        .parsed
+                        .ast
+                        .get_multi_child_slice(self.parsed.ast.get_children(args_node)[0])
+                        .unwrap_or(&[]);
+                    let open_lt = self
+                        .parsed
+                        .find_depth_zero_token(cursor, slot.last, |k| k == TokenKind::Lt, false)
+                        .unwrap_or(cursor);
+                    let close_gt = find_matching_delim(
+                        &self.parsed.sig_tokens,
+                        open_lt,
+                        TokenKind::Lt,
+                        TokenKind::Gt,
+                    )
+                    .unwrap_or(open_lt + 1);
+                    cursor = close_gt + 1;
+                    self.format_delimited_seq(
+                        arg_items,
+                        open_lt,
+                        close_gt,
+                        DelimStyle::Angles,
+                        None,
+                        |fmt, a, aslot| fmt.format_call_arg(a, aslot),
+                    )
+                } else {
+                    Doc::Nil
+                };
+                let rename_doc = if !renames.is_empty() {
+                    let open_brace = self
+                        .parsed
+                        .find_depth_zero_token(cursor, slot.last, |k| k == TokenKind::LBrace, false)
+                        .unwrap_or(cursor);
+                    let close_brace = find_matching_delim(
+                        &self.parsed.sig_tokens,
+                        open_brace,
+                        TokenKind::LBrace,
+                        TokenKind::RBrace,
+                    )
+                    .unwrap_or(slot.last);
+                    let map_doc = self.format_delimited_seq(
+                        renames,
+                        open_brace,
+                        close_brace,
+                        DelimStyle::SpacedBraces,
+                        None,
+                        |fmt, r, rslot| {
+                            let rch = fmt.parsed.ast.get_children(r);
+                            let from_s = fmt.decode_id(rch[0], rslot.first);
+                            let eq_t = fmt
+                                .parsed
+                                .find_depth_zero_token(
+                                    rslot.first + 1,
+                                    rslot.last,
+                                    |k| k == TokenKind::Eq,
+                                    false,
+                                )
+                                .unwrap_or(rslot.first + 1);
+                            let to_s = fmt.decode_id(rch[1], eq_t + 1);
+                            Doc::concat([Doc::text(from_s), Doc::str(" = "), Doc::text(to_s)])
+                        },
+                    );
+                    Doc::concat([Doc::str(" as "), map_doc])
+                } else {
+                    Doc::Nil
+                };
+                Doc::concat([Doc::str("use "), path_doc, args_doc, rename_doc])
+            }
             _ => self.format_expr(node, slot),
         }
     }

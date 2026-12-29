@@ -511,7 +511,9 @@ fn token_can_start_node(node_kind: Option<NodeKind>, tok: TokenKind) -> bool {
         ) => tok == TokenKind::LBrace,
         Some(NodeKind::DoBlock) => tok == TokenKind::Do,
         Some(NodeKind::AsyncBlock) => tok == TokenKind::Async,
-        Some(NodeKind::UnsafeBlock | NodeKind::UnsafeContextualExprType) => tok == TokenKind::Unsafe,
+        Some(NodeKind::UnsafeBlock | NodeKind::UnsafeContextualExprType) => {
+            tok == TokenKind::Unsafe
+        }
         Some(NodeKind::ComptimeBlock) => tok == TokenKind::Comptime,
         Some(NodeKind::AtomicBlock) => tok == TokenKind::Atomic,
         Some(NodeKind::ListOf | NodeKind::ListPattern) => tok == TokenKind::LBracket,
@@ -536,14 +538,14 @@ fn token_can_start_node(node_kind: Option<NodeKind>, tok: TokenKind) -> bool {
         Some(NodeKind::VarDecl) => tok == TokenKind::Var,
         Some(NodeKind::ConstDecl | NodeKind::ConstDef) => tok == TokenKind::Const,
         Some(NodeKind::StaticDef | NodeKind::StaticVarDef) => tok == TokenKind::Static,
-        Some(NodeKind::UseStatement) => tok == TokenKind::Use,
+        Some(NodeKind::UseStatement | NodeKind::WhereUse) => tok == TokenKind::Use,
         Some(NodeKind::ModuleDef | NodeKind::ModStatement) => tok == TokenKind::Mod,
         Some(NodeKind::TypealiasDef) => tok == TokenKind::Typealias,
         Some(NodeKind::NewtypeDef) => tok == TokenKind::Newtype,
         Some(NodeKind::TestDef | NodeKind::TestTemplateInstance) => tok == TokenKind::Test,
-        Some(NodeKind::FunctionTemplateDef | NodeKind::TestTemplateDef) => {
-            tok == TokenKind::Template
-        }
+        Some(
+            NodeKind::FunctionTemplateDef | NodeKind::TestTemplateDef | NodeKind::WhereTemplateDef,
+        ) => tok == TokenKind::Template,
         Some(NodeKind::IfStatement | NodeKind::IfIsMatch | NodeKind::IfMatch) => {
             tok == TokenKind::If
         }

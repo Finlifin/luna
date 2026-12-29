@@ -112,6 +112,9 @@ impl<'a> AstScanner<'a> {
                 NodeKind::TypealiasDef | NodeKind::NewtypeDef => {
                     self.scan_named_type(parent_scope, inner, vis)?
                 }
+                NodeKind::WhereTemplateDef => {
+                    self.scan_where_template_def(parent_scope, inner, vis)?
+                }
                 NodeKind::ConstDef
                 | NodeKind::ConstDecl
                 | NodeKind::StaticDef
@@ -369,6 +372,35 @@ impl<'a> AstScanner<'a> {
             },
             Some(parent),
             None,
+            definition,
+            true,
+        ));
+        self.scope_tree.add_child(parent, scope);
+        self.define_in_scope(
+            name,
+            BindingKind::Definition(definition, parent),
+            Some(item),
+            parent,
+            vis,
+        )?;
+        self.def_names.push((definition, name));
+        self.scan_clauses(scope, definition, item, 1)
+    }
+
+    fn scan_where_template_def(
+        &mut self,
+        parent: ScopeId,
+        item: NodeIndex,
+        vis: Visibility,
+    ) -> ResolveResult<()> {
+        let name = self.extract_name(self.ast.get_children(item)[0])?;
+        let definition = self.def_gen.next();
+        let scope = self.scope_gen.next();
+        self.scope_tree.add_scope(Scope::new(
+            scope,
+            ScopeKind::WhereTemplate,
+            Some(parent),
+            Some(name),
             definition,
             true,
         ));
@@ -653,6 +685,7 @@ impl<'a> AstScanner<'a> {
                 | NodeKind::FunctionTemplateDef
                 | NodeKind::TestDef
                 | NodeKind::TestTemplateDef
+                | NodeKind::WhereTemplateDef
                 | NodeKind::TestTemplateInstance
                 | NodeKind::FunctionTemplateInstance
                 | NodeKind::FunctionTemplateInstanceWithParams
@@ -833,6 +866,45 @@ impl<'a> AstScanner<'a> {
 
         let mut seen = std::collections::HashSet::new();
         for &outer in clauses {
+            if self.ast.get_node_kind(outer) == Some(NodeKind::WhereUse) {
+                let use_children = self.ast.get_children(outer);
+                let path_node = use_children[0];
+                let args_node = use_children[1];
+                let rename_nodes = self
+                    .ast
+                    .get_multi_child_slice(use_children[2])
+                    .unwrap_or(&[]);
+                let (anchor, path_segments) = self.extract_where_use_path(path_node)?;
+                let mut renames = Vec::with_capacity(rename_nodes.len());
+                for &rnode in rename_nodes {
+                    if self.ast.get_node_kind(rnode) == Some(NodeKind::WhereUseRename) {
+                        let rch = self.ast.get_children(rnode);
+                        let from = self.extract_name(rch[0])?;
+                        let to = self.extract_name(rch[1])?;
+                        let rspan = self.ast.get_span(rnode).unwrap_or_default();
+                        renames.push((from, to, rspan));
+                    }
+                }
+                let span = self.ast.get_span(outer).unwrap_or_default();
+                let site = AstNodeRef::new(self.file_id, outer);
+                if let Some(scope) = self.scope_tree.get_mut(scope_id) {
+                    let idx = scope.pending_where_uses.len();
+                    scope
+                        .pending_where_uses
+                        .push(crate::scope::PendingWhereUse {
+                            site,
+                            anchor,
+                            path_segments,
+                            has_explicit_args: args_node != 0,
+                            renames,
+                            span,
+                        });
+                    scope
+                        .where_clause_order
+                        .push(crate::scope::WhereClauseSlot::Use(idx));
+                }
+                continue;
+            }
             let mut clause = outer;
             while matches!(
                 self.ast.get_node_kind(clause),
@@ -868,6 +940,7 @@ impl<'a> AstScanner<'a> {
                     });
                 }
                 let clause_def = self.def_gen.next();
+                let clause_span = self.ast.get_span(clause).unwrap_or_default();
                 let binding = Binding {
                     entry: None,
                     kind: BindingKind::ClauseParam(
@@ -878,6 +951,13 @@ impl<'a> AstScanner<'a> {
                 };
                 if let Some(scope) = self.scope_tree.get_mut(scope_id) {
                     scope.items.add_clause(name, binding);
+                    scope
+                        .where_clause_order
+                        .push(crate::scope::WhereClauseSlot::Direct {
+                            name,
+                            def_id: clause_def,
+                            span: clause_span,
+                        });
                 }
                 self.def_names.push((clause_def, name));
             }
@@ -889,6 +969,31 @@ impl<'a> AstScanner<'a> {
             self.scan_runtime_blocks(scope_id, clause)?;
         }
         Ok(())
+    }
+
+    fn extract_where_use_path(&self, node: NodeIndex) -> ResolveResult<(PathAnchor, Vec<Symbol>)> {
+        match self.ast.get_node_kind(node) {
+            Some(NodeKind::Id) => Ok((PathAnchor::Local, vec![self.extract_name(node)?])),
+            Some(NodeKind::SuperPath) => {
+                let child = self.ast.get_children(node)[0];
+                let (anchor, segs) = self.extract_where_use_path(child)?;
+                let next_anchor = match anchor {
+                    PathAnchor::Local => PathAnchor::Super(1),
+                    PathAnchor::Super(n) => PathAnchor::Super(n.saturating_add(1)),
+                };
+                Ok((next_anchor, segs))
+            }
+            Some(NodeKind::ProjectionPath) => {
+                let ch = self.ast.get_children(node);
+                let (anchor, mut segs) = self.extract_where_use_path(ch[0])?;
+                segs.push(self.extract_name(ch[1])?);
+                Ok((anchor, segs))
+            }
+            _ => Err(ResolveError::InvalidNodeType {
+                message: "invalid `where use` path".into(),
+                span: self.ast.get_span(node).unwrap_or_default(),
+            }),
+        }
     }
 
     fn collect_import(

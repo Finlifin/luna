@@ -15,7 +15,9 @@ use std::mem;
 use rustc_arena_modified::typed_arena::TypedArena;
 
 use crate::body::{Body, BodyParam};
-use crate::clause::{ClauseConstraint, ClauseParam, OutcomeCase};
+use crate::clause::{
+    ClauseConstraint, ClauseParam, OutcomeCase, WhereUse, WhereUseBinding, WhereUseRename,
+};
 use crate::common::{Arg, FnParam, PathSegment, TyParam};
 use crate::decl::LetDecl;
 use crate::expr::{Block, ClosureEnvironmentBinding, ClosureParam, CondictionArm, Expr, FieldExpr};
@@ -39,6 +41,9 @@ pub struct HirArena {
     variants: TypedArena<Variant<'static>>,
     clauses: TypedArena<ClauseConstraint<'static>>,
     outcome_cases: TypedArena<OutcomeCase<'static>>,
+    where_uses: TypedArena<WhereUse<'static>>,
+    where_use_renames: TypedArena<WhereUseRename>,
+    where_use_bindings: TypedArena<WhereUseBinding>,
     params: TypedArena<BodyParam<'static>>,
     let_decls: TypedArena<LetDecl<'static>>,
     closure_params: TypedArena<ClosureParam<'static>>,
@@ -80,6 +85,9 @@ impl HirArena {
             variants: TypedArena::new(),
             clauses: TypedArena::new(),
             outcome_cases: TypedArena::new(),
+            where_uses: TypedArena::new(),
+            where_use_renames: TypedArena::new(),
+            where_use_bindings: TypedArena::new(),
             params: TypedArena::new(),
             let_decls: TypedArena::new(),
             closure_params: TypedArena::new(),
@@ -177,6 +185,22 @@ impl HirArena {
         outcome_cases,
         OutcomeCase
     );
+
+    impl_arena_alloc!(alloc_where_use, alloc_where_use_slice, where_uses, WhereUse);
+
+    pub fn alloc_where_use_rename_slice(
+        &self,
+        vals: impl IntoIterator<Item = WhereUseRename>,
+    ) -> &[WhereUseRename] {
+        self.where_use_renames.alloc_from_iter_reg(vals)
+    }
+
+    pub fn alloc_where_use_binding_slice(
+        &self,
+        vals: impl IntoIterator<Item = WhereUseBinding>,
+    ) -> &[WhereUseBinding] {
+        self.where_use_bindings.alloc_from_iter_reg(vals)
+    }
 
     impl_arena_alloc!(alloc_param, alloc_param_slice, params, BodyParam);
 

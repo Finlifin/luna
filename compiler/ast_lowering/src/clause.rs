@@ -6,12 +6,17 @@ use crate::{LoweringContext, expr::ExprContext};
 use ast::{NodeIndex, NodeKind};
 use hir::{
     ClauseParam,
-    clause::{ClauseConstraint, ClauseConstraintKind, ClauseParamKind, OutcomeCase, OutcomeExpr},
+    clause::{
+        ClauseConstraint, ClauseConstraintKind, ClauseParamKind, OutcomeCase, OutcomeExpr,
+        WhereUse, WhereUseBinding, WhereUseRename,
+    },
+    expr::{Expr, ExprKind},
 };
 
 pub struct LoweredClauses<'hir> {
     pub params: Vec<ClauseParam<'hir>>,
     pub constraints: Vec<ClauseConstraint<'hir>>,
+    pub where_uses: Vec<WhereUse<'hir>>,
 }
 
 impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
@@ -24,7 +29,205 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         nodes: &[NodeIndex],
         result_binding: Option<(hir::Ident, NodeIndex, hir::HirId)>,
     ) -> LoweredClauses<'hir> {
-        self.lower_clauses_inner(nodes, result_binding, false)
+        let mut local_clause_defs = std::collections::HashSet::new();
+        self.collect_clause_list_defs(nodes, &mut local_clause_defs);
+        let mut declared_so_far = std::collections::HashSet::new();
+        let lowered = self.lower_clauses_inner(
+            nodes,
+            result_binding,
+            false,
+            &local_clause_defs,
+            &mut declared_so_far,
+        );
+        if !lowered.where_uses.is_empty() && self.current_owner != hir::OwnerId::INVALID {
+            let slice = self.arena.alloc_where_use_slice(lowered.where_uses.clone());
+            self.package
+                .owner_where_uses
+                .insert(self.current_owner, slice);
+        }
+        lowered
+    }
+
+    fn collect_clause_list_defs(
+        &self,
+        nodes: &[NodeIndex],
+        out: &mut std::collections::HashSet<hir::common::DefId>,
+    ) {
+        for &node in nodes {
+            if node == 0 {
+                continue;
+            }
+            let Some((kind, _, children)) = self.ast.get_node(node) else {
+                continue;
+            };
+            if kind == NodeKind::WhereUse {
+                let site = self.ast_node_ref(node);
+                if let Some(scope) = self.resolver.scope_tree().get(self.file_scope) {
+                    if let Some(rwu) = scope.resolved_where_uses.iter().find(|r| r.site == site) {
+                        for &(_, _, def_id, _) in &rwu.introduced {
+                            out.insert(def_id);
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut inner = node;
+            let mut inner_kind = kind;
+            let mut inner_children = children;
+            while matches!(inner_kind, NodeKind::QuoteDeclClause | NodeKind::QuoteParam) {
+                let next = inner_children[0];
+                if let Some((nk, _, nch)) = self.ast.get_node(next) {
+                    inner = next;
+                    inner_kind = nk;
+                    inner_children = nch;
+                } else {
+                    break;
+                }
+            }
+            if matches!(
+                inner_kind,
+                NodeKind::Id
+                    | NodeKind::TypeBoundParam
+                    | NodeKind::TraitBoundParam
+                    | NodeKind::TypeDeclClause
+                    | NodeKind::TypeBoundDeclClause
+                    | NodeKind::TraitBoundDeclClause
+                    | NodeKind::OptionalParam
+                    | NodeKind::OptionalDeclClause
+                    | NodeKind::VarargDeclClause
+                    | NodeKind::VarargParam
+            ) {
+                let name = self.node_to_ident(if inner_kind == NodeKind::Id {
+                    inner
+                } else {
+                    inner_children[0]
+                });
+                if let Some(scope) = self.resolver.scope_tree().get(self.file_scope) {
+                    if let Some(cb) = scope.items.clauses().iter().find(|c| c.name == name.name) {
+                        if let resolve::BindingKind::ClauseParam(id, _) = cb.binding.kind {
+                            out.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_forward_clause_refs(
+        &mut self,
+        expr: &Expr<'hir>,
+        local_clause_defs: &std::collections::HashSet<hir::common::DefId>,
+        declared_so_far: &std::collections::HashSet<hir::common::DefId>,
+    ) {
+        if local_clause_defs.is_empty() {
+            return;
+        }
+        match &expr.kind {
+            ExprKind::ResolvedClauseParam(name, def_id) => {
+                if local_clause_defs.contains(def_id) && !declared_so_far.contains(def_id) {
+                    self.emit_malformed(
+                        &format!(
+                            "forward reference to clause parameter `{name}` before its declaration"
+                        ),
+                        expr.span,
+                    );
+                }
+            }
+            ExprKind::Binary(_, l, r)
+            | ExprKind::TraitBound(l, r)
+            | ExprKind::EffectQualifiedType(l, r)
+            | ExprKind::ErrorQualifiedType(l, r)
+            | ExprKind::TyClosure(l, r)
+            | ExprKind::TyFnArrow(l, r)
+            | ExprKind::Cast(l, r)
+            | ExprKind::DynCast(l, r)
+            | ExprKind::Assign(l, r) => {
+                self.check_forward_clause_refs(l, local_clause_defs, declared_so_far);
+                self.check_forward_clause_refs(r, local_clause_defs, declared_so_far);
+            }
+            ExprKind::RefinedType { requirement, base } => {
+                self.check_forward_clause_refs(requirement, local_clause_defs, declared_so_far);
+                self.check_forward_clause_refs(base, local_clause_defs, declared_so_far);
+            }
+            ExprKind::ReachabilityQualifiedType { targets, inner } => {
+                for t in *targets {
+                    self.check_forward_clause_refs(t, local_clause_defs, declared_so_far);
+                }
+                self.check_forward_clause_refs(inner, local_clause_defs, declared_so_far);
+            }
+            ExprKind::Unary(_, e)
+            | ExprKind::TyOptional(e)
+            | ExprKind::TyPtr(e)
+            | ExprKind::LiftType(e)
+            | ExprKind::TyTraitObject(e)
+            | ExprKind::Projection(e, _)
+            | ExprKind::Deref(e)
+            | ExprKind::Ref(e)
+            | ExprKind::Defer(e)
+            | ExprKind::ErrorNew(e) => {
+                self.check_forward_clause_refs(e, local_clause_defs, declared_so_far);
+            }
+            ExprKind::Application(head, args)
+            | ExprKind::NFApplication(head, args)
+            | ExprKind::Index(head, args) => {
+                self.check_forward_clause_refs(head, local_clause_defs, declared_so_far);
+                for a in *args {
+                    let ae = match a {
+                        hir::common::Arg::Positional(e)
+                        | hir::common::Arg::Named(_, e)
+                        | hir::common::Arg::Implicit(e)
+                        | hir::common::Arg::Expand(e)
+                        | hir::common::Arg::PostLambda(e) => e,
+                    };
+                    self.check_forward_clause_refs(ae, local_clause_defs, declared_so_far);
+                }
+            }
+            ExprKind::Tuple(es) | ExprKind::List(es) => {
+                for e in *es {
+                    self.check_forward_clause_refs(e, local_clause_defs, declared_so_far);
+                }
+            }
+            ExprKind::If(cond, then_branch, else_branch) => {
+                self.check_forward_clause_refs(cond, local_clause_defs, declared_so_far);
+                for s in then_branch.stmts {
+                    self.check_forward_clause_refs(s, local_clause_defs, declared_so_far);
+                }
+                if let Some(t) = then_branch.expr {
+                    self.check_forward_clause_refs(t, local_clause_defs, declared_so_far);
+                }
+                if let Some(eb) = else_branch {
+                    self.check_forward_clause_refs(eb, local_clause_defs, declared_so_far);
+                }
+            }
+            ExprKind::Path(path) => {
+                for seg in path.segments {
+                    for a in seg.args {
+                        let ae = match a {
+                            hir::common::Arg::Positional(e)
+                            | hir::common::Arg::Named(_, e)
+                            | hir::common::Arg::Implicit(e)
+                            | hir::common::Arg::Expand(e)
+                            | hir::common::Arg::PostLambda(e) => e,
+                        };
+                        self.check_forward_clause_refs(ae, local_clause_defs, declared_so_far);
+                    }
+                }
+            }
+            ExprKind::ContextualExprType(context, result)
+            | ExprKind::UnsafeContextualExprType(context, result) => {
+                for binding in context {
+                    self.check_forward_clause_refs(binding.ty, local_clause_defs, declared_so_far);
+                }
+                self.check_forward_clause_refs(result, local_clause_defs, declared_so_far);
+            }
+            ExprKind::ContextualPatternType(subject, context) => {
+                self.check_forward_clause_refs(subject, local_clause_defs, declared_so_far);
+                for binding in context {
+                    self.check_forward_clause_refs(binding.ty, local_clause_defs, declared_so_far);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn lower_clauses_inner(
@@ -32,10 +235,13 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         nodes: &[NodeIndex],
         result_binding: Option<(hir::Ident, NodeIndex, hir::HirId)>,
         quoted: bool,
+        local_clause_defs: &std::collections::HashSet<hir::common::DefId>,
+        declared_so_far: &mut std::collections::HashSet<hir::common::DefId>,
     ) -> LoweredClauses<'hir> {
         let mut result = LoweredClauses {
             params: Vec::new(),
             constraints: Vec::new(),
+            where_uses: Vec::new(),
         };
         for &node in nodes {
             if node == 0 {
@@ -44,6 +250,87 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             let Some((kind, span, children)) = self.ast.get_node(node) else {
                 continue;
             };
+            if kind == NodeKind::WhereUse {
+                let path_node = children[0];
+                let args_node = children[1];
+                let rename_nodes = self
+                    .ast
+                    .get_multi_child_slice(children[2])
+                    .unwrap_or(&[])
+                    .to_vec();
+                let path_text = self
+                    .ast
+                    .source_content(path_node, self.source_map)
+                    .unwrap_or_else(|| "<where-use>".to_string());
+                let explicit_args = if args_node != 0 {
+                    let args_multi = self.ast.get_children(args_node)[0];
+                    let lowered_args = self.lower_args(ExprContext::ComptimeArgument, args_multi);
+                    for a in lowered_args {
+                        let ae = match a {
+                            hir::common::Arg::Positional(e)
+                            | hir::common::Arg::Named(_, e)
+                            | hir::common::Arg::Implicit(e)
+                            | hir::common::Arg::Expand(e)
+                            | hir::common::Arg::PostLambda(e) => e,
+                        };
+                        self.check_forward_clause_refs(ae, local_clause_defs, declared_so_far);
+                    }
+                    Some(lowered_args)
+                } else {
+                    None
+                };
+                let mut renames = Vec::with_capacity(rename_nodes.len());
+                for rnode in rename_nodes {
+                    if let Some((NodeKind::WhereUseRename, rspan, rch)) = self.ast.get_node(rnode) {
+                        renames.push(WhereUseRename {
+                            from: self.node_to_ident(rch[0]),
+                            to: self.node_to_ident(rch[1]),
+                            span: rspan,
+                        });
+                    }
+                }
+                let site = self.ast_node_ref(node);
+                let resolved = self
+                    .resolver
+                    .scope_tree()
+                    .get(self.file_scope)
+                    .and_then(|s| {
+                        s.resolved_where_uses
+                            .iter()
+                            .find(|r| r.site == site)
+                            .cloned()
+                    });
+                let (target_def, introduced_vec) = if let Some(rwu) = resolved {
+                    let bindings: Vec<WhereUseBinding> = rwu
+                        .introduced
+                        .iter()
+                        .map(|&(original_name, final_name, def_id, is_fixed)| {
+                            declared_so_far.insert(def_id);
+                            WhereUseBinding {
+                                original_name,
+                                final_name,
+                                def_id,
+                                is_fixed,
+                            }
+                        })
+                        .collect();
+                    (Some(rwu.target_def), bindings)
+                } else {
+                    (None, Vec::new())
+                };
+                result.where_uses.push(WhereUse {
+                    hir_id: self.next_hir_id(),
+                    param_index: result.params.len() as u32,
+                    constraint_index: result.constraints.len() as u32,
+                    target_def,
+                    path_text,
+                    explicit_args,
+                    renames: self.arena.alloc_where_use_rename_slice(renames),
+                    introduced: self.arena.alloc_where_use_binding_slice(introduced_vec),
+                    span,
+                });
+                continue;
+            }
             if matches!(
                 kind,
                 NodeKind::Requires | NodeKind::Ensures | NodeKind::Decreases
@@ -60,6 +347,9 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 let value = self.lower_expr(ExprContext::RuntimeProposition, children[1]);
                 if let Some(scope) = result_scope {
                     self.local_exit(scope);
+                }
+                if kind == NodeKind::Requires {
+                    self.check_forward_clause_refs(&value, local_clause_defs, declared_so_far);
                 }
                 let value = self.arena.alloc_expr(value);
                 let label = (children[0] != 0).then(|| self.node_to_ident(children[0]));
@@ -120,8 +410,17 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 continue;
             }
             if matches!(kind, NodeKind::QuoteDeclClause | NodeKind::QuoteParam) {
-                let mut inner = self.lower_clauses_inner(&[children[0]], None, true);
-                if inner.params.len() != 1 || !inner.constraints.is_empty() {
+                let mut inner = self.lower_clauses_inner(
+                    &[children[0]],
+                    None,
+                    true,
+                    local_clause_defs,
+                    declared_so_far,
+                );
+                if inner.params.len() != 1
+                    || !inner.constraints.is_empty()
+                    || !inner.where_uses.is_empty()
+                {
                     self.emit_unsupported_clause("quote requires a declaration parameter", span);
                 } else {
                     let mut parameter = inner.params.pop().unwrap();
@@ -158,18 +457,30 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             } else {
                 children[0]
             });
+            let definition = self
+                .resolve(name)
+                .ok()
+                .and_then(|binding| match binding.kind {
+                    resolve::BindingKind::ClauseParam(id, _) => Some(id),
+                    _ => None,
+                });
+            let is_trait_bound = matches!(
+                kind,
+                NodeKind::TraitBoundParam | NodeKind::TraitBoundDeclClause
+            );
+            if is_trait_bound && let Some(id) = definition {
+                declared_so_far.insert(id);
+            }
             let kind = if matches!(kind, NodeKind::Id | NodeKind::TypeDeclClause) {
                 ClauseParamKind::Type(name)
             } else {
-                let context = if matches!(
-                    kind,
-                    NodeKind::TraitBoundParam | NodeKind::TraitBoundDeclClause
-                ) {
+                let context = if is_trait_bound {
                     ExprContext::Trait
                 } else {
                     ExprContext::ClauseParamType
                 };
                 let ty = self.lower_expr(context, children[1]);
+                self.check_forward_clause_refs(&ty, local_clause_defs, declared_so_far);
                 let ty = self.arena.alloc_expr(ty);
                 match kind {
                     NodeKind::TraitBoundDeclClause | NodeKind::TraitBoundParam => {
@@ -190,18 +501,19 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                             ExprContext::ComptimeArgument
                         };
                         let default = self.lower_expr(default_context, children[2]);
+                        self.check_forward_clause_refs(
+                            &default,
+                            local_clause_defs,
+                            declared_so_far,
+                        );
                         ClauseParamKind::Optional(name, ty, self.arena.alloc_expr(default))
                     }
                     _ => unreachable!(),
                 }
             };
-            let definition = self
-                .resolve(name)
-                .ok()
-                .and_then(|binding| match binding.kind {
-                    resolve::BindingKind::ClauseParam(id, _) => Some(id),
-                    _ => None,
-                });
+            if let Some(id) = definition {
+                declared_so_far.insert(id);
+            }
             result.params.push(ClauseParam {
                 definition,
                 hir_id: self.next_hir_id(),

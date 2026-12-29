@@ -22,6 +22,9 @@ template_instance -> fn id use expr block
     | quote fn id use expr block
 body_parameter -> quote lambda parameter
 template_test -> template test id clauses block
+template_where -> template where id "{" where_template_item ("," where_template_item)* ","? "}"
+where_template_item -> decl_clause | requires_clause | where_use
+where_use -> use path clause_args? (as "{" (id "=" id) ("," id "=" id)* ","? "}")?
 test_template_instance -> test id use expr block
 contextual_expr_type -> < runtime_binding* |- expr >
 splice_expr -> ~<expr>
@@ -43,6 +46,7 @@ case_param -> case pattern
 | `template quote fn id(...) -> R;` | No (open-code arm interface) | Distributed `quote fn` + `case` branches | `quote fn` |
 | `template fn id(..., quote lambda body: <...>) -> R { ... ~<body> ... }` | Yes (CMTT splicing) | `fn name use id { ... }` binds `body` | `fn`, `inline fn`, `quote fn` (non-`comptime`) |
 | `template test id where body: <...>, ... { ... ~<body> ... }` | Yes (test fixture) | `test name use id { ... }` binds `body` | `test` |
+| `template where id { item, ... }` | No (clause sequence) | `where ..., use id<...>? as { ... }?` | Any declaration with a `where` clause |
 
 ## Formal Definition
 
@@ -867,3 +871,34 @@ Modeling `~<body>` in this way guarantees that hygienic name scoping, reachabili
 | Share reusable test fixtures and variadic comptime test matrices | `template test id where body: <...>` | Isolates initialization per test instance with deterministic `Drop` |
 | Organize many distributed pattern-matching rules across one package | `template quote fn` + `quote fn (case ...)` | Keeps each rule's pattern, success bindings, and body cohesive as an `arm` |
 | Guarantee call-site expansion of a single parameterized helper | `quote fn` | Enforces compile-time splicing without template scaffolding |
+| Share an ordered sequence of `where` clauses (parameters, defaults, `quote` dependencies, `requires`) | `template where id { ... }` | Expands at host signature formation with fresh identities, optional specialization, and simultaneous renaming |
+
+## Clause Templates (`template where`)
+
+A clause template declares a reusable, ordered sequence of `where` clauses—declaration clauses, `requires` constraints checkable in the clause environment, and nested `where use` imports—without coupling them to a full function signature or body.
+
+```flurry
+pub template where alloc_params {
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+}
+
+pub template where alloc_binding {
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+}
+```
+
+### Resolution, Specialization, and Renaming
+
+1. **Definition-site resolution**: Clauses inside `template where` resolve in declaration order in the template's own definition environment. Free names retain their definition-site identities across packages (even if a consumer shadows the same spelling), and unbound names fail at the template definition even if a host has a local with the same spelling.
+2. **Position and kind discipline**: A `template where` name denotes a clause sequence only; it has no value, type, or callable entry point. `where use p` requires a `template where`; `fn f use p`, `test t use p`, and `impl use p` reject `template where`.
+3. **Explicit application vs. open import**: Presence of angle brackets is significant:
+   - `use p` keeps open slots open in the host signature (evaluating defaults only when needed at host instantiation).
+   - `use p<...>` (including empty `use p<>`) explicitly specializes the template, fixing all slots (using defaults for omitted optional slots and rejecting missing required slots). Fixed bindings remain visible inside the host, but callers cannot supply or override them.
+   - Overridden optional defaults are skipped rather than evaluated.
+4. **Simultaneous renaming (`as { Orig = New, ... }`)**: Renaming applies simultaneously to both host bindings and public argument labels for optional named slots (e.g. `use std.mem.alloc_params as { A = OA, allocator = out_alloc }` exposes `.OA` and `.out_alloc` and rejects obsolete `.A` / `.allocator`). Explicit specialization arguments still use the template's original labels. Unknown source names, repeated source mappings, duplicate final names, and host scope collisions are rejected.
+5. **Definition-time validation and cycle detection**: Ordering, duplicate supply, variadic placement, stages, and every determined formation constraint are checked across the complete expanded host signature at definition time even without callers. Direct and indirect `template where` cycles are rejected on the active expansion stack while independent repeated uses (with distinct renamed bindings) remain legal.
+6. **Interaction with allocator type inference**: Handwritten clauses and clauses imported via `template where` produce identical public signatures, type identities, error rows, environment delivery plans, and general allocator-type inference (see [Substitution and Runtime Dependency Delivery](../type/substitution-inference.md)).

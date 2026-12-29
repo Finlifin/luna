@@ -164,6 +164,11 @@ impl<'a> ModuleBuilder<'a> {
             self.errors.push(e);
         }
 
+        // Phase 2.5: expand `template where` and host `where use` clauses
+        // (allocating fresh clause-parameter DefIds, validating renaming,
+        // collisions, target kind, and cycle detection).
+        self.resolve_where_uses_since(start_scope_id);
+
         // Produce the final artifact.
         let def_count = self.def_gen.count();
         base_def_names.extend(std::mem::take(&mut self.def_names));
@@ -981,6 +986,432 @@ impl<'a> ModuleBuilder<'a> {
     #[inline]
     fn find_scope_for_def(&self, def_id: DefId) -> Option<ScopeId> {
         self.def_to_scope.get(&def_id).copied()
+    }
+
+    fn resolve_where_uses_since(&mut self, start_scope_id: u32) {
+        let mut where_template_scopes: FxHashMap<DefId, ScopeId> = FxHashMap::default();
+        let mut templates_to_resolve: Vec<ScopeId> = Vec::new();
+        let mut hosts_to_resolve: Vec<ScopeId> = Vec::new();
+        for scope in self.scope_tree.iter() {
+            if scope.kind == ScopeKind::WhereTemplate {
+                where_template_scopes.insert(scope.owner_def, scope.id);
+                if scope.id.raw() >= start_scope_id && scope.where_template_exports.is_none() {
+                    templates_to_resolve.push(scope.id);
+                }
+            } else if scope.id.raw() >= start_scope_id && !scope.pending_where_uses.is_empty() {
+                hosts_to_resolve.push(scope.id);
+            }
+        }
+
+        let mut visiting: Vec<ScopeId> = Vec::new();
+        for tmpl_scope in templates_to_resolve {
+            self.resolve_where_template_scope(tmpl_scope, &where_template_scopes, &mut visiting);
+        }
+        for host_scope in hosts_to_resolve {
+            self.resolve_host_where_uses(host_scope, &where_template_scopes);
+        }
+    }
+
+    fn lookup_binding_in_scope_direct(
+        &self,
+        scope_id: ScopeId,
+        name: Symbol,
+        requester: ScopeId,
+        span: rustc_span::Span,
+    ) -> ResolveResult<Option<Binding>> {
+        let Some(scope) = self.scope_tree.get(scope_id) else {
+            return Ok(None);
+        };
+        if let Some(b) = scope.items.get_local(name) {
+            b.check_access(&self.scope_tree, requester, name, span)?;
+            return Ok(Some(b.clone()));
+        }
+        if let Some(cands) = scope.items.glob_candidates.get(&name) {
+            if cands.len() == 1 {
+                cands[0].check_access(&self.scope_tree, requester, name, span)?;
+                return Ok(Some(cands[0].clone()));
+            } else if cands.len() > 1 {
+                return Err(ResolveError::InvalidNodeType {
+                    message: format!("ambiguous `where use` target `{name}`"),
+                    span,
+                });
+            }
+        }
+        Ok(None)
+    }
+
+    fn resolve_where_use_target(
+        &self,
+        owner_scope: ScopeId,
+        anchor: PathAnchor,
+        segments: &[Symbol],
+        span: rustc_span::Span,
+    ) -> ResolveResult<Binding> {
+        if segments.is_empty() {
+            return Err(ResolveError::InvalidNodeType {
+                message: "empty `where use` path".into(),
+                span,
+            });
+        }
+        let requester = self
+            .scope_tree
+            .get(owner_scope)
+            .and_then(|s| s.parent)
+            .unwrap_or(owner_scope);
+        let mut current_binding = match anchor {
+            PathAnchor::Super(depth) => {
+                let mut cur = self
+                    .scope_tree
+                    .enclosing_module(requester)
+                    .unwrap_or(requester);
+                for _ in 0..depth {
+                    let parent = self
+                        .scope_tree
+                        .get(cur)
+                        .and_then(|s| s.parent)
+                        .and_then(|p| self.scope_tree.enclosing_module(p))
+                        .ok_or_else(|| ResolveError::UnresolvedImportSegment {
+                            segment: segments[0].to_string(),
+                            span,
+                            suggestion: None,
+                        })?;
+                    cur = parent;
+                }
+                self.lookup_binding_in_scope_direct(cur, segments[0], requester, span)?
+                    .ok_or_else(|| ResolveError::UnresolvedImportSegment {
+                        segment: segments[0].to_string(),
+                        span,
+                        suggestion: None,
+                    })?
+            }
+            PathAnchor::Local => {
+                let mut found = None;
+                for anc in self.scope_tree.ancestors(requester) {
+                    if let Some(b) =
+                        self.lookup_binding_in_scope_direct(anc.id, segments[0], requester, span)?
+                    {
+                        found = Some(b);
+                        break;
+                    }
+                }
+                found.ok_or_else(|| ResolveError::UnresolvedImportSegment {
+                    segment: segments[0].to_string(),
+                    span,
+                    suggestion: None,
+                })?
+            }
+        };
+
+        for &seg in &segments[1..] {
+            let BindingKind::Definition(container_def, _) = current_binding.kind else {
+                return Err(ResolveError::UnresolvedImportSegment {
+                    segment: seg.to_string(),
+                    span,
+                    suggestion: None,
+                });
+            };
+            let container_scope = self.find_scope_for_def(container_def).ok_or_else(|| {
+                ResolveError::UnresolvedImportSegment {
+                    segment: seg.to_string(),
+                    span,
+                    suggestion: None,
+                }
+            })?;
+            current_binding = self
+                .lookup_binding_in_scope_direct(container_scope, seg, requester, span)?
+                .ok_or_else(|| ResolveError::UnresolvedImportSegment {
+                    segment: seg.to_string(),
+                    span,
+                    suggestion: None,
+                })?;
+        }
+        Ok(current_binding)
+    }
+
+    fn apply_where_use_into_scope(
+        &mut self,
+        owner_scope: ScopeId,
+        pending: &crate::scope::PendingWhereUse,
+        target_def: DefId,
+        target_exports: &[crate::scope::WhereTemplateExport],
+        seen_names: &mut FxHashSet<Symbol>,
+    ) -> Vec<crate::scope::WhereTemplateExport> {
+        let path_display = pending
+            .path_segments
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        // 1. Validate renaming map: no repeated source keys, every source key exists in target_exports.
+        let mut rename_map: FxHashMap<Symbol, (Symbol, rustc_span::Span)> = FxHashMap::default();
+        for &(from, to, rspan) in &pending.renames {
+            if rename_map.contains_key(&from) {
+                self.errors.push(ResolveError::InvalidNodeType {
+                    message: format!(
+                        "duplicate renaming source `{from}` in `where use {path_display}`"
+                    ),
+                    span: rspan,
+                });
+                continue;
+            }
+            if !target_exports.iter().any(|e| e.name == from) {
+                self.errors.push(ResolveError::InvalidNodeType {
+                    message: format!(
+                        "unknown clause `{from}` in `as {{ ... }}` renaming for `where use {path_display}`"
+                    ),
+                    span: rspan,
+                });
+                continue;
+            }
+            rename_map.insert(from, (to, rspan));
+        }
+
+        // 2. Apply renaming simultaneously, checking duplicate final names & host scope collisions.
+        let mut introduced = Vec::with_capacity(target_exports.len());
+        let mut exported_out = Vec::with_capacity(target_exports.len());
+        let mut local_final_names: FxHashSet<Symbol> = FxHashSet::default();
+        for exp in target_exports {
+            let (final_name, rename_span) = rename_map
+                .get(&exp.name)
+                .copied()
+                .unwrap_or((exp.name, pending.span));
+            let is_fixed = exp.is_fixed || pending.has_explicit_args;
+            if !local_final_names.insert(final_name) {
+                self.errors.push(ResolveError::InvalidNodeType {
+                    message: format!(
+                        "duplicate final clause name `{final_name}` produced by renaming `where use {path_display}`"
+                    ),
+                    span: rename_span,
+                });
+                continue;
+            }
+            if !seen_names.insert(final_name) {
+                self.errors.push(ResolveError::InvalidNodeType {
+                    message: format!(
+                        "clause `{final_name}` introduced by `where use {path_display}` collides with an existing clause in the same scope"
+                    ),
+                    span: rename_span,
+                });
+                continue;
+            }
+            let fresh_def = self.def_gen.next();
+            self.def_names.push((fresh_def, final_name));
+            let binding = Binding {
+                entry: None,
+                kind: BindingKind::ClauseParam(fresh_def, pending.site),
+                vis: crate::binding::Visibility::Private,
+            };
+            if let Some(scope) = self.scope_tree.get_mut(owner_scope) {
+                scope.items.add_clause(final_name, binding);
+            }
+            introduced.push((exp.name, final_name, fresh_def, is_fixed));
+            exported_out.push(crate::scope::WhereTemplateExport {
+                name: final_name,
+                span: rename_span,
+                is_fixed,
+            });
+        }
+        if let Some(scope) = self.scope_tree.get_mut(owner_scope) {
+            scope
+                .resolved_where_uses
+                .push(crate::scope::ResolvedWhereUse {
+                    site: pending.site,
+                    target_def,
+                    introduced,
+                });
+        }
+        exported_out
+    }
+
+    fn resolve_where_template_scope(
+        &mut self,
+        scope_id: ScopeId,
+        where_template_scopes: &FxHashMap<DefId, ScopeId>,
+        visiting: &mut Vec<ScopeId>,
+    ) -> Vec<crate::scope::WhereTemplateExport> {
+        if let Some(exports) = self
+            .scope_tree
+            .get(scope_id)
+            .and_then(|s| s.where_template_exports.clone())
+        {
+            return exports;
+        }
+        visiting.push(scope_id);
+
+        let (pending_uses, clause_order) = {
+            let Some(scope) = self.scope_tree.get_mut(scope_id) else {
+                visiting.pop();
+                return Vec::new();
+            };
+            (
+                std::mem::take(&mut scope.pending_where_uses),
+                std::mem::take(&mut scope.where_clause_order),
+            )
+        };
+
+        let mut seen_names: FxHashSet<Symbol> = FxHashSet::default();
+        // Pre-seed direct clause names so collisions between direct clauses and uses are detected cleanly.
+        for slot in &clause_order {
+            if let crate::scope::WhereClauseSlot::Direct { name, .. } = slot {
+                seen_names.insert(*name);
+            }
+        }
+
+        let mut exports: Vec<crate::scope::WhereTemplateExport> = Vec::new();
+        for slot in clause_order {
+            match slot {
+                crate::scope::WhereClauseSlot::Direct { name, span, .. } => {
+                    exports.push(crate::scope::WhereTemplateExport {
+                        name,
+                        span,
+                        is_fixed: false,
+                    });
+                }
+                crate::scope::WhereClauseSlot::Use(idx) => {
+                    let pending = &pending_uses[idx];
+                    let path_display = pending
+                        .path_segments
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    let binding = match self.resolve_where_use_target(
+                        scope_id,
+                        pending.anchor,
+                        &pending.path_segments,
+                        pending.span,
+                    ) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            self.errors.push(err);
+                            continue;
+                        }
+                    };
+                    let BindingKind::Definition(target_def, _) = binding.kind else {
+                        self.errors.push(ResolveError::InvalidNodeType {
+                            message: format!(
+                                "`where use` requires a `template where` declaration; `{path_display}` is not a `template where`"
+                            ),
+                            span: pending.span,
+                        });
+                        continue;
+                    };
+                    let Some(&target_scope) = where_template_scopes.get(&target_def) else {
+                        self.errors.push(ResolveError::InvalidNodeType {
+                            message: format!(
+                                "`where use` requires a `template where` declaration; `{path_display}` is not a `template where`"
+                            ),
+                            span: pending.span,
+                        });
+                        continue;
+                    };
+                    if visiting.contains(&target_scope) {
+                        self.errors.push(ResolveError::InvalidNodeType {
+                            message: format!(
+                                "cyclic `template where` expansion involving `{path_display}`"
+                            ),
+                            span: pending.span,
+                        });
+                        continue;
+                    }
+                    let target_exports = self.resolve_where_template_scope(
+                        target_scope,
+                        where_template_scopes,
+                        visiting,
+                    );
+                    let added = self.apply_where_use_into_scope(
+                        scope_id,
+                        pending,
+                        target_def,
+                        &target_exports,
+                        &mut seen_names,
+                    );
+                    exports.extend(added);
+                }
+            }
+        }
+
+        visiting.pop();
+        if let Some(scope) = self.scope_tree.get_mut(scope_id) {
+            scope.where_template_exports = Some(exports.clone());
+        }
+        exports
+    }
+
+    fn resolve_host_where_uses(
+        &mut self,
+        scope_id: ScopeId,
+        where_template_scopes: &FxHashMap<DefId, ScopeId>,
+    ) {
+        let (pending_uses, clause_order) = {
+            let Some(scope) = self.scope_tree.get_mut(scope_id) else {
+                return;
+            };
+            (
+                std::mem::take(&mut scope.pending_where_uses),
+                std::mem::take(&mut scope.where_clause_order),
+            )
+        };
+        let mut seen_names: FxHashSet<Symbol> = FxHashSet::default();
+        for slot in &clause_order {
+            if let crate::scope::WhereClauseSlot::Direct { name, .. } = slot {
+                seen_names.insert(*name);
+            }
+        }
+        for slot in clause_order {
+            let crate::scope::WhereClauseSlot::Use(idx) = slot else {
+                continue;
+            };
+            let pending = &pending_uses[idx];
+            let path_display = pending
+                .path_segments
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            let binding = match self.resolve_where_use_target(
+                scope_id,
+                pending.anchor,
+                &pending.path_segments,
+                pending.span,
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    self.errors.push(err);
+                    continue;
+                }
+            };
+            let BindingKind::Definition(target_def, _) = binding.kind else {
+                self.errors.push(ResolveError::InvalidNodeType {
+                    message: format!(
+                        "`where use` requires a `template where` declaration; `{path_display}` is not a `template where`"
+                    ),
+                    span: pending.span,
+                });
+                continue;
+            };
+            let Some(&target_scope) = where_template_scopes.get(&target_def) else {
+                self.errors.push(ResolveError::InvalidNodeType {
+                    message: format!(
+                        "`where use` requires a `template where` declaration; `{path_display}` is not a `template where`"
+                    ),
+                    span: pending.span,
+                });
+                continue;
+            };
+            let target_exports = self
+                .scope_tree
+                .get(target_scope)
+                .and_then(|s| s.where_template_exports.clone())
+                .unwrap_or_default();
+            self.apply_where_use_into_scope(
+                scope_id,
+                pending,
+                target_def,
+                &target_exports,
+                &mut seen_names,
+            );
+        }
     }
 }
 

@@ -100,6 +100,8 @@ pub enum ItemKind<'hir> {
     Use(UsePath<'hir>),
     /// Canonical mounting of same-package named implementations (`impl use path;`).
     ImplUse(ImplUse<'hir>),
+    /// Reusable signature clause template (`template where id { ... }`).
+    WhereTemplate(WhereTemplateDef<'hir>),
     Const(&'hir Expr<'hir>, &'hir Expr<'hir>),
     Static(&'hir Expr<'hir>, Option<&'hir Expr<'hir>>, bool),
     Invalid,
@@ -418,6 +420,14 @@ pub struct UsePath<'hir> {
     pub span: Span,
 }
 
+/// Definition body of a `template where` item (`Proposal 0016`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WhereTemplateDef<'hir> {
+    pub clause_params: &'hir [ClauseParam<'hir>],
+    pub clause_constraints: &'hir [ClauseConstraint<'hir>],
+    pub where_uses: &'hir [crate::clause::WhereUse<'hir>],
+}
+
 /// Canonical mounting of one or more same-package named implementations (`impl use path;`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplUse<'hir> {
@@ -465,6 +475,7 @@ pub enum DefKind {
     Newtype,
     Use,
     ImplUse,
+    WhereTemplate,
     Const,
     Static,
     Invalid,
@@ -492,6 +503,7 @@ impl DefKind {
             ItemKind::Newtype(..) => DefKind::Newtype,
             ItemKind::Use(..) => DefKind::Use,
             ItemKind::ImplUse(..) => DefKind::ImplUse,
+            ItemKind::WhereTemplate(..) => DefKind::WhereTemplate,
             ItemKind::Const(..) => DefKind::Const,
             ItemKind::Static(..) => DefKind::Static,
             ItemKind::Invalid => DefKind::Invalid,

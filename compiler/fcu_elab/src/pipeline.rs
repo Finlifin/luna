@@ -92,6 +92,7 @@ pub fn elaborate_and_check_fcu_with_executor(
     // nominal header, trait/impl header, fn signature, layout, and associated recipe is
     // published and immutable BEFORE `body_wave` (`FnBody` / `FnVerify`) starts —
     // guaranteeing 100% 1T-vs-NT determinism and zero cooperative-stealing false cycles!
+    let mut wave_where_templates: Vec<WeightedUnit> = Vec::new();
     let mut wave_type_headers: Vec<WeightedUnit> = Vec::new();
     let mut wave_nominal_and_fn_sigs: Vec<WeightedUnit> = Vec::new();
     let mut wave_layouts: Vec<WeightedUnit> = Vec::new();
@@ -106,13 +107,13 @@ pub fn elaborate_and_check_fcu_with_executor(
             | fcu::AnalUnitKind::ImplHeader
             | fcu::AnalUnitKind::ImplBucket => wave_type_headers.push(wu),
             fcu::AnalUnitKind::DeclSig => {
-                let is_fn_like = fcu.decls.meta(DeclId(unit.id)).is_some_and(|m| {
-                    matches!(
-                        m.kind,
-                        DeclKind::Function | DeclKind::Method | DeclKind::OpenFn | DeclKind::Test
-                    )
-                });
-                if is_fn_like {
+                let kind = fcu.decls.meta(DeclId(unit.id)).map(|m| m.kind);
+                if kind == Some(DeclKind::WhereTemplate) {
+                    wave_where_templates.push(wu);
+                } else if matches!(
+                    kind,
+                    Some(DeclKind::Function | DeclKind::Method | DeclKind::OpenFn | DeclKind::Test)
+                ) {
                     wave_nominal_and_fn_sigs.push(wu);
                 } else {
                     wave_type_headers.push(wu);
@@ -204,6 +205,7 @@ pub fn elaborate_and_check_fcu_with_executor(
         }
     };
 
+    drive_wave(wave_where_templates);
     drive_wave(wave_type_headers);
     drive_wave(wave_nominal_and_fn_sigs);
     drive_wave(wave_layouts);
@@ -347,6 +349,9 @@ pub fn collect_package_check_roots(fcu: &Fcu, target_pkg: PackageId) -> Vec<Anal
                 roots.push(AnalUnit::comptime_block(decl));
             }
             DeclKind::CodeGenerator => {
+                roots.push(AnalUnit::decl_sig(decl));
+            }
+            DeclKind::WhereTemplate => {
                 roots.push(AnalUnit::decl_sig(decl));
             }
             _ => {}

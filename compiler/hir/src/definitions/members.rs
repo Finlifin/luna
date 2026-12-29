@@ -21,6 +21,7 @@ pub fn clauses<'hir>(item: &Item<'hir>) -> &'hir [ClauseParam<'hir>] {
         ItemKind::Derive(def) => def.clause_params,
         ItemKind::EffectGroup(def) => def.clause_params,
         ItemKind::TypeAlias(_, params, _) | ItemKind::Newtype(_, params, _) => params,
+        ItemKind::WhereTemplate(def) => def.clause_params,
         ItemKind::FunctionTemplateInstance { .. }
         | ItemKind::TestTemplateInstance { .. }
         | ItemKind::Mod(_)
@@ -90,6 +91,7 @@ pub(super) fn validate(item: &Item<'_>, fuel: &mut usize) -> Result<(), Error> {
         ItemKind::TypeAlias(_, params, constraints) | ItemKind::Newtype(_, params, constraints) => {
             (*params, *constraints)
         }
+        ItemKind::WhereTemplate(def) => (def.clause_params, def.clause_constraints),
         ItemKind::FunctionTemplateInstance {
             explicit_parameters,
             parameters,

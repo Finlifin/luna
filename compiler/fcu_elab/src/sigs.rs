@@ -39,17 +39,74 @@ pub struct TypeEvalScope {
     /// Runtime argument occurrences bound before evaluating the enclosing
     /// type. File-local IDs must never escape this evaluation.
     pub runtime_inputs: Vec<(fcu::FileId, OwnedExprId, TermId)>,
+    /// Independently known runtime types for runtime input holes (`(hole_term, carrier_ty)`),
+    /// e.g. `(Hole(0, Runtime), *ArenaAllocator)` for `.allocator = arena.ref`.
+    pub runtime_input_tys: SmallVec<[(TermId, TermId); 4]>,
     /// `(name, optional def_id, term_id, domain_ty, sort)`
     pub params: Vec<(String, Option<(u32, u32)>, TermId, TermId, Sort)>,
     /// Optional `Self` type in scope inside `trait` / `impl` / nominal blocks.
     pub self_ty: Option<TermId>,
     /// Known `TypeHeadKey` refinements seeded from `requires` predicates (e.g. `is_tuple(Tup)`).
     pub known_type_heads: SmallVec<[(TermId, fcu::TypeHeadKey); 4]>,
+    /// When true (elaborating optional defaults in `template where`), preserve nullary
+    /// `ComptimeCall` defaults unevaluated until actually needed so overridden defaults are skipped.
+    pub defer_default_calls: bool,
 }
 
 impl TypeEvalScope {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Return an independently known runtime/value carrier type for `term` if available
+    /// (from local `runtime_input_tys`, `RuntimeGlobal` origin, or lexical `quote` parameter domain).
+    pub fn known_arg_type(
+        &self,
+        exec: &FcuElabExecutor,
+        pt: &mut PerThread<'_>,
+        term: TermId,
+    ) -> Option<TermId> {
+        let pool = &pt.fcu.pool;
+        for &(hole, ty) in self.runtime_input_tys.iter().rev() {
+            if hole == term && ty != TermId::ANY_TYPE {
+                return Some(ty);
+            }
+        }
+        if let TermData::RuntimeGlobal(gid) = pool.view(term) {
+            return match pt.fcu.runtime_origins.origin(gid) {
+                Some(fcu::GlobalRuntimeOrigin::ConstAddr { ty, .. }) => Some(ty),
+                Some(fcu::GlobalRuntimeOrigin::StaticAddr(d)) => {
+                    let sig = pt.ensure_decl_sig(d, exec).ok()?.sig;
+                    Some(pool.intern_term(pt.tid, &TermKey::Pointer(sig)))
+                }
+                Some(fcu::GlobalRuntimeOrigin::DefaultAllocator) => {
+                    let d = pt.fcu.protocols.default_allocator_decl?;
+                    let ty = resolve_decl_as_type(exec, pt, d, &[]).ok()?;
+                    Some(pool.intern_term(pt.tid, &TermKey::Pointer(ty)))
+                }
+                None => None,
+            };
+        }
+        if matches!(
+            pool.view(term),
+            TermData::Bound {
+                sort: Sort::Runtime,
+                ..
+            } | TermData::Rigid {
+                sort: Sort::Runtime,
+                ..
+            }
+        ) {
+            for (_, _, pterm, dom, sort) in self.params.iter().rev() {
+                if *pterm == term && *sort == Sort::Runtime {
+                    return Some(match pool.view(*dom) {
+                        TermData::Lift(inner) => inner,
+                        _ => *dom,
+                    });
+                }
+            }
+        }
+        None
     }
 
     pub fn lookup_clause_param(&self, name: &str, def_id: Option<(u32, u32)>) -> Option<TermId> {
@@ -102,6 +159,8 @@ impl TypeEvalScope {
             self_ty,
             known_type_heads,
             runtime_inputs: self.runtime_inputs.clone(),
+            runtime_input_tys: self.runtime_input_tys.clone(),
+            defer_default_calls: self.defer_default_calls,
         }
     }
 }
@@ -390,6 +449,37 @@ pub fn elaborate_decl_sig(
                 &parent_caps,
             )?
         }
+        OwnedItemKind::FunctionTemplateInstance {
+            template,
+            clause_bindings,
+            modifiers,
+            span,
+            ..
+        } => elaborate_fn_template_instance_sig(
+            exec,
+            pt,
+            &file,
+            decl,
+            *template,
+            clause_bindings,
+            *modifiers,
+            *span,
+            attrs,
+            &mut scope,
+        )?,
+        OwnedItemKind::WhereTemplate {
+            clause_params,
+            clause_constraints,
+        } => elaborate_where_template_sig(
+            exec,
+            pt,
+            &file,
+            decl,
+            &item,
+            clause_params,
+            clause_constraints,
+            attrs,
+        )?,
         OwnedItemKind::TypeAlias {
             target,
             clause_params,
@@ -921,11 +1011,27 @@ fn elaborate_fn_sig_data(
     let mut param_domains: SmallVec<[TermId; 8]> = SmallVec::with_capacity(fn_sig.params.len());
     let mut default_param_indices: SmallVec<[u32; 4]> = SmallVec::new();
     let mut collector_index: Option<u32> = if fn_sig.modifiers.is_normal_form_head {
-        fn_sig
-            .clause_params
-            .iter()
-            .position(|cp| matches!(cp.kind, OwnedClauseParamKind::Variadic(_)))
-            .map(|idx| (parent_tparams.len() + idx) as u32)
+        pt.fcu
+            .decls
+            .expanded_clauses
+            .get(decl.0)
+            .and_then(|ec| {
+                ec.entries.iter().find_map(|e| match e {
+                    fcu::ExpandedClauseEntry::Open {
+                        open_index,
+                        is_variadic: true,
+                        ..
+                    } => Some(*open_index),
+                    _ => None,
+                })
+            })
+            .or_else(|| {
+                fn_sig
+                    .clause_params
+                    .iter()
+                    .position(|cp| matches!(cp.kind, OwnedClauseParamKind::Variadic(_)))
+                    .map(|idx| (parent_tparams.len() + idx) as u32)
+            })
     } else {
         None
     };
@@ -1261,6 +1367,7 @@ fn elaborate_fn_sig_data(
     let is_bodyless_extern = matches!(item.kind, OwnedItemKind::FnDeclaration(_))
         && !parent_is_trait
         && !fn_sig.modifiers.is_normal_form_head
+        && !fn_sig.modifiers.is_function_template
         && !pt
             .fcu
             .decls
@@ -1670,10 +1777,22 @@ fn elaborate_fn_sig_data(
     }) {
         attrs |= DeclAttrBits::HAS_OPTIONAL_OR_IMPLICIT_PARAM;
     }
-    if fn_sig
-        .clause_params
-        .iter()
-        .any(|cp| matches!(cp.kind, crate::hir_repr::OwnedClauseParamKind::Variadic(_)))
+    let has_expanded_variadic = pt.fcu.decls.expanded_clauses.get(decl.0).is_some_and(|ec| {
+        ec.entries.iter().any(|e| {
+            matches!(
+                e,
+                fcu::ExpandedClauseEntry::Open {
+                    is_variadic: true,
+                    ..
+                }
+            )
+        })
+    });
+    if has_expanded_variadic
+        || fn_sig
+            .clause_params
+            .iter()
+            .any(|cp| matches!(cp.kind, crate::hir_repr::OwnedClauseParamKind::Variadic(_)))
     {
         attrs |= DeclAttrBits::HAS_VARIADIC_CLAUSE;
     }
@@ -1712,9 +1831,1275 @@ fn elaborate_fn_sig_data(
     Ok((sig_data, contract_data))
 }
 
-/// Elaborate clause parameters (`where T, .A: Type = DefaultAllocator, quote .allocator: lift *A = ...`)
-/// and type-level constraints (`requires T :- Trait`, `T == U`) into canonical `ParamDecl` + `ClauseItem` lists.
+/// Elaborate clause parameters (`where T, .A: Type = DefaultAllocator, quote .allocator: lift *A = ...`),
+/// `where use` template expansions (`Proposal 0016`), and type-level constraints (`requires T :- Trait`,
+/// `T == U`) into canonical `ParamDecl` + `ClauseItem` lists.
 pub fn elaborate_clauses(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    owner_decl: DeclId,
+    clause_params: &[OwnedClauseParam],
+    clause_constraints: &[OwnedClauseConstraint],
+    scope: &mut TypeEvalScope,
+) -> ElabResult<(SmallVec<[ParamDecl; 4]>, SmallVec<[ClauseItem; 4]>)> {
+    let where_uses = file
+        .item_for_decl(owner_decl)
+        .map(|it| it.where_uses.as_slice())
+        .unwrap_or(&[]);
+    if where_uses.is_empty() {
+        return elaborate_clauses_direct(
+            exec,
+            pt,
+            file,
+            owner_decl,
+            clause_params,
+            clause_constraints,
+            scope,
+        );
+    }
+    let out = elaborate_clauses_with_uses(
+        exec,
+        pt,
+        file,
+        owner_decl,
+        clause_params,
+        clause_constraints,
+        where_uses,
+        scope,
+        false,
+    )?;
+    if pt.fcu.decls.expanded_clauses.get(owner_decl.0).is_none() {
+        pt.fcu.decls.expanded_clauses.publish(
+            owner_decl.0,
+            fcu::ExpandedHostClauses {
+                entries: out.expanded_entries,
+            },
+        );
+    }
+    Ok((out.param_decls, out.clauses))
+}
+
+struct ExpandedClausesOut {
+    param_decls: SmallVec<[ParamDecl; 4]>,
+    clauses: SmallVec<[ClauseItem; 4]>,
+    expanded_entries: Vec<fcu::ExpandedClauseEntry>,
+    template_slots: Vec<fcu::WhereTemplateSlot>,
+    referenced_templates: Vec<DeclId>,
+}
+
+fn elaborate_where_template_sig(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    decl: DeclId,
+    item: &OwnedItem,
+    clause_params: &[OwnedClauseParam],
+    clause_constraints: &[OwnedClauseConstraint],
+    attrs: DeclAttrBits,
+) -> ElabResult<(DeclSigData, Option<ContractData>)> {
+    let mut scope = TypeEvalScope::new();
+    let out = elaborate_clauses_with_uses(
+        exec,
+        pt,
+        file,
+        decl,
+        clause_params,
+        clause_constraints,
+        &item.where_uses,
+        &mut scope,
+        true,
+    )?;
+    let tp_slice = encode_param_decls(&pt.fcu.pool, pt.tid, &out.param_decls);
+    let cap_slice = encode_clauses(&pt.fcu.pool, pt.tid, &out.clauses);
+    pt.fcu.decls.where_templates.publish(
+        decl.0,
+        fcu::WhereTemplateData {
+            decl,
+            file: file.file_id,
+            span: item.span,
+            slots: out.template_slots,
+            capabilities: cap_slice,
+            referenced_templates: out.referenced_templates,
+        },
+    );
+    Ok((
+        DeclSigData {
+            sig: TermId::VOID,
+            type_params: tp_slice,
+            normal_params: ExtraSlice::EMPTY,
+            param_domains: ExtraSlice::EMPTY,
+            capabilities: cap_slice,
+            requirements: cap_slice,
+            result_guarantees: ExtraSlice::EMPTY,
+            defaults: ExtraSlice::EMPTY,
+            lexical_plan_id: 0,
+            safety_level: SafetyLevel::Safe,
+            attrs,
+        },
+        None,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn elaborate_fn_template_instance_sig(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    decl: DeclId,
+    template_expr: OwnedExprId,
+    clause_bindings: &[((u32, u32), (u32, u32))],
+    modifiers: crate::hir_repr::OwnedFnModifiers,
+    span: SourceSpan,
+    attrs: DeclAttrBits,
+    scope: &mut TypeEvalScope,
+) -> ElabResult<(DeclSigData, Option<ContractData>)> {
+    let (head_expr, explicit_args) = match &file.expr(template_expr).kind {
+        OwnedExprKind::NFApplication(h, args) => (*h, Some(args.as_slice())),
+        _ => (template_expr, None),
+    };
+    let Some(tmpl_decl) = resolve_expr_to_decl(pt, file, head_expr) else {
+        return Err(sig_error(
+            pt.fcu,
+            AnalUnit::decl_sig(decl),
+            file.file_id,
+            span,
+            "cannot resolve `template fn` target",
+        ));
+    };
+    let tmpl_meta = pt.fcu.decls.meta(tmpl_decl).copied();
+    if tmpl_meta.is_some_and(|m| m.kind == DeclKind::WhereTemplate) {
+        return Err(sig_error(
+            pt.fcu,
+            AnalUnit::decl_sig(decl),
+            file.file_id,
+            span,
+            "`fn ... use` requires a `template fn` declaration, not a `template where`",
+        ));
+    }
+    let tmpl_sig = *pt.ensure_decl_sig(tmpl_decl, exec)?;
+    let pool = &pt.fcu.pool;
+    let tid = pt.tid;
+    let tmpl_tparams = fcu_tyres::decode_param_decls(pool, tmpl_sig.type_params);
+    let tmpl_caps = fcu_tyres::decode_clauses(pool, tmpl_sig.capabilities);
+
+    // Map formal DefId -> instance DefId from `clause_bindings`.
+    let formal_to_inst: rustc_hash::FxHashMap<(u32, u32), (u32, u32)> =
+        clause_bindings.iter().copied().collect();
+
+    // Collect template's own clause entries (either from ExpandedHostClauses or HIR clause_params).
+    let tmpl_entries: Vec<fcu::ExpandedClauseEntry> =
+        if let Some(ec) = pt.fcu.decls.expanded_clauses.get(tmpl_decl.0) {
+            ec.entries.clone()
+        } else if let Some((_, tmpl_item)) = exec.load_decl_hir(pt.fcu, tmpl_decl) {
+            let cps: &[OwnedClauseParam] = match &tmpl_item.kind {
+                OwnedItemKind::Fn(s, _) | OwnedItemKind::FnDeclaration(s) => &s.clause_params,
+                _ => &[],
+            };
+            cps.iter()
+                .enumerate()
+                .map(|(i, cp)| {
+                    let pd = tmpl_tparams.get(i).copied().unwrap_or(ParamDecl::ty());
+                    fcu::ExpandedClauseEntry::Open {
+                        name: pool.intern_sym(tid, &cp.name),
+                        def_id: cp.def_id,
+                        open_index: i as u32,
+                        domain: pd.domain,
+                        sort: pd.sort,
+                        is_quote: cp.is_quote,
+                        is_variadic: matches!(cp.kind, OwnedClauseParamKind::Variadic(_)),
+                    }
+                })
+                .collect()
+        } else {
+            tmpl_tparams
+                .iter()
+                .enumerate()
+                .map(|(i, pd)| fcu::ExpandedClauseEntry::Open {
+                    name: pd.name.get().unwrap_or_else(|| pool.intern_sym(tid, "_")),
+                    def_id: None,
+                    open_index: i as u32,
+                    domain: pd.domain,
+                    sort: pd.sort,
+                    is_quote: pd.sort == Sort::Runtime,
+                    is_variadic: false,
+                })
+                .collect()
+        };
+
+    let mut inst_entries = Vec::with_capacity(tmpl_entries.len());
+    let (final_sig, final_param_domains, final_tparams, final_caps) = if let Some(raw_hir_args) =
+        explicit_args
+    {
+        let mut raw_args = SmallVec::<[RawTypeArg; 8]>::with_capacity(raw_hir_args.len());
+        for a in raw_hir_args {
+            match a {
+                OwnedArg::Named(name, e) => {
+                    let sym = pool.intern_sym(tid, name);
+                    let val = eval_type_expr(exec, pt, file, *e, scope)?;
+                    raw_args.push(RawTypeArg::Named(sym, val, file.expr(*e).span));
+                }
+                OwnedArg::Expand(e) => {
+                    let val = eval_type_expr(exec, pt, file, *e, scope)?;
+                    raw_args.push(RawTypeArg::Expand(val, file.expr(*e).span));
+                }
+                OwnedArg::Positional(e)
+                | OwnedArg::Implicit(e)
+                | OwnedArg::PostLambda(e)
+                | OwnedArg::Property(_, e) => {
+                    let val = eval_type_expr(exec, pt, file, *e, scope)?;
+                    raw_args.push(RawTypeArg::Positional(val, file.expr(*e).span));
+                }
+            }
+        }
+        let bound = bind_type_inputs_with_scope(
+            exec,
+            pt,
+            &tmpl_tparams,
+            &raw_args,
+            Some(scope),
+            file.file_id,
+            span,
+            tmpl_meta.map_or("template", |m| pool.sym_str(m.name)),
+            DeclKind::Function,
+        )?;
+        for (i, pd) in tmpl_tparams.iter().enumerate() {
+            let dom = semantic_pool::subst_term(pool, tid, pd.domain, 0, &bound[..i]);
+            if pd.sort != Sort::Runtime {
+                validate_term_matches_domain(
+                    pt,
+                    file.file_id,
+                    span,
+                    pt.active_unit,
+                    bound[i],
+                    dom,
+                )?;
+            } else if matches!(pool.view(bound[i]), TermData::RuntimeGlobal(_)) {
+                let pname = pd
+                    .name
+                    .get()
+                    .map(|s| pool.sym_str(s).to_string())
+                    .unwrap_or_else(|| format!("#{i}"));
+                check_global_quote(exec, pt, bound[i], dom, &pname)
+                    .map_err(|msg| sig_error(pt.fcu, pt.active_unit, file.file_id, span, msg))?;
+            }
+        }
+        // Check determined constraints immediately at instance definition time.
+        let mut remaining_caps = SmallVec::<[ClauseItem; 4]>::new();
+        for cap in &tmpl_caps {
+            let sub = subst_clause_item(pool, tid, cap, &bound);
+            if clause_item_is_determined(pool, &sub) {
+                let cap_slice = encode_clauses(pool, tid, std::slice::from_ref(&sub));
+                check_nominal_formation(exec, pt, cap_slice, &[])
+                    .map_err(|msg| sig_error(pt.fcu, pt.active_unit, file.file_id, span, msg))?;
+            } else {
+                remaining_caps.push(sub);
+            }
+        }
+        let inst_sig = semantic_pool::subst_term(pool, tid, tmpl_sig.sig, 0, &bound);
+        let inst_sig = normalize_deferred_error_result(exec, pt, inst_sig);
+        let old_pdoms = pool.term_slice(tmpl_sig.param_domains);
+        let inst_pdoms: SmallVec<[TermId; 8]> = old_pdoms
+            .iter()
+            .map(|&d| {
+                let s = semantic_pool::subst_term(pool, tid, d, 0, &bound);
+                normalize_deferred_error_result(exec, pt, s)
+            })
+            .collect();
+        for entry in &tmpl_entries {
+            match entry {
+                fcu::ExpandedClauseEntry::Open {
+                    name,
+                    def_id,
+                    open_index,
+                    domain,
+                    sort,
+                    is_quote,
+                    ..
+                } => {
+                    let inst_def = def_id.and_then(|d| formal_to_inst.get(&d).copied());
+                    let term = bound
+                        .get(*open_index as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let dom = semantic_pool::subst_term(pool, tid, *domain, 0, &bound);
+                    inst_entries.push(fcu::ExpandedClauseEntry::Fixed {
+                        name: *name,
+                        def_id: inst_def,
+                        term,
+                        domain: dom,
+                        sort: *sort,
+                        is_quote: *is_quote,
+                    });
+                }
+                fcu::ExpandedClauseEntry::Fixed {
+                    name,
+                    def_id,
+                    term,
+                    domain,
+                    sort,
+                    is_quote,
+                } => {
+                    let inst_def = def_id.and_then(|d| formal_to_inst.get(&d).copied());
+                    inst_entries.push(fcu::ExpandedClauseEntry::Fixed {
+                        name: *name,
+                        def_id: inst_def,
+                        term: semantic_pool::subst_term(pool, tid, *term, 0, &bound),
+                        domain: semantic_pool::subst_term(pool, tid, *domain, 0, &bound),
+                        sort: *sort,
+                        is_quote: *is_quote,
+                    });
+                }
+            }
+        }
+        (
+            inst_sig,
+            pool.alloc_term_slice(tid, &inst_pdoms),
+            ExtraSlice::EMPTY,
+            encode_clauses(pool, tid, &remaining_caps),
+        )
+    } else {
+        for entry in &tmpl_entries {
+            match entry {
+                fcu::ExpandedClauseEntry::Open {
+                    name,
+                    def_id,
+                    open_index,
+                    domain,
+                    sort,
+                    is_quote,
+                    is_variadic,
+                } => {
+                    let inst_def = def_id.and_then(|d| formal_to_inst.get(&d).copied());
+                    inst_entries.push(fcu::ExpandedClauseEntry::Open {
+                        name: *name,
+                        def_id: inst_def,
+                        open_index: *open_index,
+                        domain: *domain,
+                        sort: *sort,
+                        is_quote: *is_quote,
+                        is_variadic: *is_variadic,
+                    });
+                }
+                fcu::ExpandedClauseEntry::Fixed {
+                    name,
+                    def_id,
+                    term,
+                    domain,
+                    sort,
+                    is_quote,
+                } => {
+                    let inst_def = def_id.and_then(|d| formal_to_inst.get(&d).copied());
+                    inst_entries.push(fcu::ExpandedClauseEntry::Fixed {
+                        name: *name,
+                        def_id: inst_def,
+                        term: *term,
+                        domain: *domain,
+                        sort: *sort,
+                        is_quote: *is_quote,
+                    });
+                }
+            }
+        }
+        (
+            tmpl_sig.sig,
+            tmpl_sig.param_domains,
+            tmpl_sig.type_params,
+            tmpl_sig.capabilities,
+        )
+    };
+
+    if !inst_entries.is_empty() && pt.fcu.decls.expanded_clauses.get(decl.0).is_none() {
+        pt.fcu.decls.expanded_clauses.publish(
+            decl.0,
+            fcu::ExpandedHostClauses {
+                entries: inst_entries,
+            },
+        );
+    }
+    let mut final_attrs = attrs | tmpl_sig.attrs | DeclAttrBits::HAS_HIR_BODY;
+    if modifiers.is_quote {
+        final_attrs |= DeclAttrBits::IS_QUOTE_FN;
+    }
+    let safety_level = if modifiers.is_unsafe {
+        SafetyLevel::Unsafe
+    } else if modifiers.is_verified {
+        SafetyLevel::Verified
+    } else {
+        SafetyLevel::Safe
+    };
+    Ok((
+        DeclSigData {
+            sig: final_sig,
+            type_params: final_tparams,
+            normal_params: final_param_domains,
+            param_domains: final_param_domains,
+            capabilities: final_caps,
+            requirements: final_caps,
+            result_guarantees: tmpl_sig.result_guarantees,
+            defaults: tmpl_sig.defaults,
+            lexical_plan_id: 0,
+            safety_level,
+            attrs: final_attrs,
+        },
+        None,
+    ))
+}
+
+fn subst_clause_item(
+    pool: &semantic_pool::SemanticPool,
+    tid: ThreadId,
+    clause: &ClauseItem,
+    args: &[TermId],
+) -> ClauseItem {
+    let sub = |t: TermId| semantic_pool::subst_term(pool, tid, t, 0, args);
+    match clause {
+        ClauseItem::TraitBound {
+            subject,
+            trait_id,
+            trait_args,
+        } => ClauseItem::TraitBound {
+            subject: sub(*subject),
+            trait_id: *trait_id,
+            trait_args: trait_args.iter().map(|&a| sub(a)).collect(),
+        },
+        ClauseItem::NotTraitBound {
+            subject,
+            trait_id,
+            trait_args,
+        } => ClauseItem::NotTraitBound {
+            subject: sub(*subject),
+            trait_id: *trait_id,
+            trait_args: trait_args.iter().map(|&a| sub(a)).collect(),
+        },
+        ClauseItem::TypeEq { left, right } => ClauseItem::TypeEq {
+            left: sub(*left),
+            right: sub(*right),
+        },
+        ClauseItem::TypeNeq { left, right } => ClauseItem::TypeNeq {
+            left: sub(*left),
+            right: sub(*right),
+        },
+        ClauseItem::TypePred {
+            pred,
+            subject,
+            expected,
+        } => ClauseItem::TypePred {
+            pred: *pred,
+            subject: sub(*subject),
+            expected: *expected,
+        },
+        ClauseItem::ComptimePred { expr, expected } => ClauseItem::ComptimePred {
+            expr: sub(*expr),
+            expected: *expected,
+        },
+        other => other.clone(),
+    }
+}
+
+fn clause_item_is_determined(pool: &semantic_pool::SemanticPool, clause: &ClauseItem) -> bool {
+    let closed = |t: TermId| {
+        t != TermId::ANY_TYPE
+            && !term_contains_any_marker(pool, t, 0)
+            && crate::exprs::is_closed_concrete_term_rec(pool, t, 0, false)
+    };
+    match clause {
+        ClauseItem::TraitBound {
+            subject,
+            trait_args,
+            ..
+        }
+        | ClauseItem::NotTraitBound {
+            subject,
+            trait_args,
+            ..
+        } => closed(*subject) && trait_args.iter().all(|&a| closed(a)),
+        ClauseItem::TypeEq { left, right } | ClauseItem::TypeNeq { left, right } => {
+            closed(*left) && closed(*right)
+        }
+        ClauseItem::TypePred { subject, .. } => closed(*subject),
+        ClauseItem::ComptimePred { expr, .. } => closed(*expr),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn elaborate_clauses_with_uses(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    owner_decl: DeclId,
+    clause_params: &[OwnedClauseParam],
+    clause_constraints: &[OwnedClauseConstraint],
+    where_uses: &[crate::hir_repr::OwnedWhereUse],
+    scope: &mut TypeEvalScope,
+    is_where_template: bool,
+) -> ElabResult<ExpandedClausesOut> {
+    let mut param_decls: SmallVec<[ParamDecl; 4]> = SmallVec::new();
+    let mut clauses: SmallVec<[ClauseItem; 4]> = SmallVec::new();
+    let mut expanded_entries: Vec<fcu::ExpandedClauseEntry> = Vec::new();
+    let mut template_slots: Vec<fcu::WhereTemplateSlot> = Vec::new();
+    let mut referenced_templates: Vec<DeclId> = Vec::new();
+    let mut variadic_seen: Option<(String, SourceSpan)> = None;
+    let base_open = scope
+        .params
+        .iter()
+        .filter_map(|(_, _, t, _, _)| match pt.fcu.pool.view(*t) {
+            TermData::Bound {
+                depth: 0, index, ..
+            } => Some(index as usize + 1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+
+    enum ClauseEvent {
+        Param(usize),
+        Constraint(usize),
+        Use(usize),
+    }
+
+    // Reconstruct exact source interleaving of direct params, constraints, and `where use`s.
+    let mut events: Vec<ClauseEvent> =
+        Vec::with_capacity(clause_params.len() + clause_constraints.len() + where_uses.len());
+    let mut p_idx = 0usize;
+    let mut c_idx = 0usize;
+    let mut u_idx = 0usize;
+    while p_idx < clause_params.len()
+        || c_idx < clause_constraints.len()
+        || u_idx < where_uses.len()
+    {
+        if u_idx < where_uses.len()
+            && where_uses[u_idx].param_index as usize == p_idx
+            && where_uses[u_idx].constraint_index as usize == c_idx
+        {
+            events.push(ClauseEvent::Use(u_idx));
+            u_idx += 1;
+            continue;
+        }
+        if u_idx < where_uses.len()
+            && where_uses[u_idx].param_index as usize == p_idx
+            && c_idx < where_uses[u_idx].constraint_index as usize
+            && c_idx < clause_constraints.len()
+        {
+            events.push(ClauseEvent::Constraint(c_idx));
+            c_idx += 1;
+            continue;
+        }
+        if p_idx < clause_params.len() {
+            events.push(ClauseEvent::Param(p_idx));
+            p_idx += 1;
+            continue;
+        }
+        if u_idx < where_uses.len()
+            && c_idx < where_uses[u_idx].constraint_index as usize
+            && c_idx < clause_constraints.len()
+        {
+            events.push(ClauseEvent::Constraint(c_idx));
+            c_idx += 1;
+            continue;
+        }
+        if u_idx < where_uses.len() {
+            events.push(ClauseEvent::Use(u_idx));
+            u_idx += 1;
+            continue;
+        }
+        if c_idx < clause_constraints.len() {
+            events.push(ClauseEvent::Constraint(c_idx));
+            c_idx += 1;
+        }
+    }
+
+    for ev in events {
+        match ev {
+            ClauseEvent::Param(pi) => {
+                let cp = &clause_params[pi];
+                let is_variadic = matches!(cp.kind, OwnedClauseParamKind::Variadic(_));
+                let is_optional = matches!(cp.kind, OwnedClauseParamKind::Optional(..));
+                if is_variadic {
+                    if let Some((prev_name, _)) = &variadic_seen {
+                        return Err(sig_error(
+                            pt.fcu,
+                            pt.active_unit,
+                            file.file_id,
+                            cp.span,
+                            format!(
+                                "conflicting variadic clause parameter `{}`: signature already declares variadic clause `{prev_name}`",
+                                cp.name
+                            ),
+                        ));
+                    }
+                    variadic_seen = Some((cp.name.clone(), cp.span));
+                } else if !is_optional && let Some((prev_name, _)) = &variadic_seen {
+                    return Err(sig_error(
+                        pt.fcu,
+                        pt.active_unit,
+                        file.file_id,
+                        cp.span,
+                        format!(
+                            "positional clause parameter `{}` cannot follow variadic clause parameter `{prev_name}`",
+                            cp.name
+                        ),
+                    ));
+                }
+                let open_index = (base_open + param_decls.len()) as u32;
+                let (sort, domain) = if cp.is_quote {
+                    let dom_expr = match &cp.kind {
+                        OwnedClauseParamKind::Positional(e)
+                        | OwnedClauseParamKind::Optional(e, _)
+                        | OwnedClauseParamKind::Variadic(e)
+                        | OwnedClauseParamKind::TraitBound(e) => Some(*e),
+                        OwnedClauseParamKind::Type => None,
+                    };
+                    let dom_ty = match dom_expr {
+                        Some(e) => eval_type_expr(exec, pt, file, e, scope)?,
+                        None => TermId::TYPE,
+                    };
+                    (Sort::Runtime, dom_ty)
+                } else {
+                    match &cp.kind {
+                        OwnedClauseParamKind::Type => (Sort::Type, TermId::TYPE),
+                        OwnedClauseParamKind::TraitBound(trait_expr) => {
+                            let param_bound = pt.fcu.pool.intern_term(
+                                pt.tid,
+                                &TermKey::Bound {
+                                    depth: 0,
+                                    index: open_index,
+                                    sort: Sort::Type,
+                                },
+                            );
+                            collect_super_traits(
+                                exec,
+                                pt,
+                                file,
+                                *trait_expr,
+                                param_bound,
+                                scope,
+                                &mut clauses,
+                            )?;
+                            (Sort::Type, TermId::TYPE)
+                        }
+                        OwnedClauseParamKind::Positional(ty_expr)
+                        | OwnedClauseParamKind::Optional(ty_expr, _)
+                        | OwnedClauseParamKind::Variadic(ty_expr) => {
+                            let dom = eval_type_expr(exec, pt, file, *ty_expr, scope)?;
+                            let sort = if dom == TermId::TYPE {
+                                Sort::Type
+                            } else if matches!(pt.fcu.pool.view(dom), TermData::Lift(_)) {
+                                Sort::Runtime
+                            } else {
+                                Sort::ComptimeValue
+                            };
+                            (sort, dom)
+                        }
+                    }
+                };
+                let default_val = match &cp.kind {
+                    OwnedClauseParamKind::Optional(_, def_expr) => {
+                        let prev_defer = scope.defer_default_calls;
+                        if is_where_template {
+                            scope.defer_default_calls = true;
+                        }
+                        let dv = eval_type_expr(exec, pt, file, *def_expr, scope)?;
+                        scope.defer_default_calls = prev_defer;
+                        if sort != Sort::Runtime
+                            && dv != TermId::ANY_TYPE
+                            && !matches!(pt.fcu.pool.view(dv), TermData::ComptimeCall { .. })
+                            && crate::exprs::is_closed_concrete_term_rec(&pt.fcu.pool, dv, 0, false)
+                            && crate::exprs::is_closed_concrete_term_rec(
+                                &pt.fcu.pool,
+                                domain,
+                                0,
+                                false,
+                            )
+                        {
+                            validate_term_matches_domain(
+                                pt,
+                                file.file_id,
+                                cp.span,
+                                pt.active_unit,
+                                dv,
+                                domain,
+                            )?;
+                        } else if sort == Sort::Runtime
+                            && matches!(pt.fcu.pool.view(dv), TermData::RuntimeGlobal(_))
+                        {
+                            check_global_quote(exec, pt, dv, domain, &cp.name).map_err(|msg| {
+                                sig_error(pt.fcu, pt.active_unit, file.file_id, cp.span, msg)
+                            })?;
+                        }
+                        dv
+                    }
+                    _ => TermId::ANY_TYPE,
+                };
+                let name_sym = pt.fcu.pool.intern_sym(pt.tid, &cp.name);
+                let param_name = if cp.name.is_empty() {
+                    fcu::OptSymId::NONE
+                } else {
+                    fcu::OptSymId::some(name_sym)
+                };
+                param_decls.push(ParamDecl {
+                    sort,
+                    domain,
+                    default_val,
+                    name: param_name,
+                });
+                let param_term = pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::Bound {
+                        depth: 0,
+                        index: open_index,
+                        sort,
+                    },
+                );
+                scope
+                    .params
+                    .push((cp.name.clone(), cp.def_id, param_term, domain, sort));
+                expanded_entries.push(fcu::ExpandedClauseEntry::Open {
+                    name: name_sym,
+                    def_id: cp.def_id,
+                    open_index,
+                    domain,
+                    sort,
+                    is_quote: cp.is_quote,
+                    is_variadic,
+                });
+                if is_where_template {
+                    template_slots.push(fcu::WhereTemplateSlot::Open {
+                        name: name_sym,
+                        open_index,
+                        sort,
+                        domain,
+                        default_val,
+                        is_variadic,
+                        is_quote: cp.is_quote,
+                        span: cp.span,
+                    });
+                }
+            }
+            ClauseEvent::Constraint(ci) => {
+                let c = &clause_constraints[ci];
+                if let OwnedClauseConstraintKind::Requires(expr_id) = c.kind {
+                    let before = clauses.len();
+                    extract_type_clauses(exec, pt, file, expr_id, scope, &mut clauses)?;
+                    // Check any newly extracted constraint that is already completely determined!
+                    let mut keep_from = Vec::new();
+                    for item in clauses.drain(before..) {
+                        if clause_item_is_determined(&pt.fcu.pool, &item) {
+                            let sl =
+                                encode_clauses(&pt.fcu.pool, pt.tid, std::slice::from_ref(&item));
+                            check_nominal_formation(exec, pt, sl, &[]).map_err(|msg| {
+                                sig_error(pt.fcu, pt.active_unit, file.file_id, c.span, msg)
+                            })?;
+                        } else {
+                            keep_from.push(item);
+                        }
+                    }
+                    clauses.extend(keep_from);
+                }
+            }
+            ClauseEvent::Use(ui) => {
+                let wu = &where_uses[ui];
+                let Some(target_def) = wu.target_def else {
+                    return Err(sig_error(
+                        pt.fcu,
+                        pt.active_unit,
+                        file.file_id,
+                        wu.span,
+                        format!("unresolved `where use` target `{}`", wu.path_text),
+                    ));
+                };
+                let Some(target_decl) = file.resolve_def(target_def.0, target_def.1) else {
+                    return Err(sig_error(
+                        pt.fcu,
+                        pt.active_unit,
+                        file.file_id,
+                        wu.span,
+                        format!("cannot resolve `template where` `{}`", wu.path_text),
+                    ));
+                };
+                if pt
+                    .fcu
+                    .decls
+                    .meta(target_decl)
+                    .is_none_or(|m| m.kind != DeclKind::WhereTemplate)
+                {
+                    return Err(sig_error(
+                        pt.fcu,
+                        pt.active_unit,
+                        file.file_id,
+                        wu.span,
+                        format!(
+                            "`where use` requires a `template where` declaration; `{}` is not a `template where`",
+                            wu.path_text
+                        ),
+                    ));
+                }
+                referenced_templates.push(target_decl);
+                // Ensure the target `template where` is elaborated (records DepGraph edge & cycle detection!).
+                let _ = pt.ensure_decl_sig(target_decl, exec)?;
+                let Some(wt_data) = pt.fcu.decls.where_templates.get(target_decl.0).cloned() else {
+                    return Err(sig_error(
+                        pt.fcu,
+                        pt.active_unit,
+                        file.file_id,
+                        wu.span,
+                        format!(
+                            "missing elaborated `template where` data for `{}`",
+                            wu.path_text
+                        ),
+                    ));
+                };
+
+                // Map original export name -> (final_name, fresh_def_id) allocated by `resolve`.
+                let mut introduced_map: rustc_hash::FxHashMap<&str, (&str, (u32, u32))> =
+                    rustc_hash::FxHashMap::default();
+                for b in &wu.introduced {
+                    introduced_map
+                        .insert(b.original_name.as_str(), (b.final_name.as_str(), b.def_id));
+                }
+                let mut rename_map: rustc_hash::FxHashMap<&str, &str> =
+                    rustc_hash::FxHashMap::default();
+                for r in &wu.renames {
+                    rename_map.insert(r.from.as_str(), r.to.as_str());
+                }
+
+                let target_caps = fcu_tyres::decode_clauses(&pt.fcu.pool, wt_data.capabilities);
+                let target_open_params: SmallVec<[ParamDecl; 4]> = wt_data
+                    .slots
+                    .iter()
+                    .filter_map(|s| match s {
+                        fcu::WhereTemplateSlot::Open {
+                            name,
+                            sort,
+                            domain,
+                            default_val,
+                            ..
+                        } => Some(ParamDecl {
+                            sort: *sort,
+                            domain: *domain,
+                            default_val: *default_val,
+                            name: fcu::OptSymId::some(*name),
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+
+                if let Some(raw_hir_args) = &wu.explicit_args {
+                    // Explicit specialization (`use p<...>` or `use p<>`):
+                    // 1. Evaluate explicit arguments once each in source order using original labels.
+                    let mut raw_args =
+                        SmallVec::<[RawTypeArg; 8]>::with_capacity(raw_hir_args.len());
+                    for a in raw_hir_args {
+                        match a {
+                            OwnedArg::Named(name, e) => {
+                                let sym = pt.fcu.pool.intern_sym(pt.tid, name);
+                                let val = eval_type_expr(exec, pt, file, *e, scope)?;
+                                raw_args.push(RawTypeArg::Named(sym, val, file.expr(*e).span));
+                            }
+                            OwnedArg::Expand(e) => {
+                                let val = eval_type_expr(exec, pt, file, *e, scope)?;
+                                raw_args.push(RawTypeArg::Expand(val, file.expr(*e).span));
+                            }
+                            OwnedArg::Positional(e)
+                            | OwnedArg::Implicit(e)
+                            | OwnedArg::PostLambda(e)
+                            | OwnedArg::Property(_, e) => {
+                                let val = eval_type_expr(exec, pt, file, *e, scope)?;
+                                raw_args.push(RawTypeArg::Positional(val, file.expr(*e).span));
+                            }
+                        }
+                    }
+                    // 2. Bind args + infer omitted earlier type params from later quote args + complete defaults.
+                    let mut bound = bind_type_inputs_with_scope(
+                        exec,
+                        pt,
+                        &target_open_params,
+                        &raw_args,
+                        Some(scope),
+                        file.file_id,
+                        wu.span,
+                        &wu.path_text,
+                        DeclKind::WhereTemplate,
+                    )?;
+                    // Normalize any deferred ComptimeCall defaults ONLY for slots that used defaults!
+                    for (i, pd) in target_open_params.iter().enumerate() {
+                        if matches!(pt.fcu.pool.view(bound[i]), TermData::ComptimeCall { .. }) {
+                            bound[i] = eval_deferred_default_term(
+                                exec,
+                                pt,
+                                bound[i],
+                                file.file_id,
+                                wu.span,
+                            )?;
+                        }
+                        let dom = semantic_pool::subst_term(
+                            &pt.fcu.pool,
+                            pt.tid,
+                            pd.domain,
+                            0,
+                            &bound[..i],
+                        );
+                        if pd.sort != Sort::Runtime {
+                            validate_term_matches_domain(
+                                pt,
+                                file.file_id,
+                                wu.span,
+                                pt.active_unit,
+                                bound[i],
+                                dom,
+                            )?;
+                        } else if matches!(pt.fcu.pool.view(bound[i]), TermData::RuntimeGlobal(_)) {
+                            let pname = pd
+                                .name
+                                .get()
+                                .map(|s| pt.fcu.pool.sym_str(s).to_string())
+                                .unwrap_or_else(|| format!("#{i}"));
+                            check_global_quote(exec, pt, bound[i], dom, &pname).map_err(|msg| {
+                                sig_error(
+                                    pt.fcu,
+                                    pt.active_unit,
+                                    file.file_id,
+                                    wu.span,
+                                    format!("{msg} (in `where use {}`)", wu.path_text),
+                                )
+                            })?;
+                        }
+                    }
+                    // 3. Check determined requirements immediately; keep open ones on the signature.
+                    for cap in &target_caps {
+                        let sub = subst_clause_item(&pt.fcu.pool, pt.tid, cap, &bound);
+                        if clause_item_is_determined(&pt.fcu.pool, &sub) {
+                            let sl =
+                                encode_clauses(&pt.fcu.pool, pt.tid, std::slice::from_ref(&sub));
+                            check_nominal_formation(exec, pt, sl, &[]).map_err(|msg| {
+                                sig_error(
+                                    pt.fcu,
+                                    pt.active_unit,
+                                    file.file_id,
+                                    wu.span,
+                                    format!(
+                                        "{msg} (in specialization `where use {}`)",
+                                        wu.path_text
+                                    ),
+                                )
+                            })?;
+                        } else {
+                            clauses.push(sub);
+                        }
+                    }
+                    // 4. Introduce fixed bindings into host scope (visible to host, NOT caller-suppliable).
+                    for slot in &wt_data.slots {
+                        let (orig_sym, fixed_term, fixed_dom, sort, is_quote, slot_span) =
+                            match slot {
+                                fcu::WhereTemplateSlot::Open {
+                                    name,
+                                    open_index,
+                                    sort,
+                                    domain,
+                                    is_quote,
+                                    span,
+                                    ..
+                                } => (
+                                    *name,
+                                    bound[*open_index as usize],
+                                    semantic_pool::subst_term(
+                                        &pt.fcu.pool,
+                                        pt.tid,
+                                        *domain,
+                                        0,
+                                        &bound,
+                                    ),
+                                    *sort,
+                                    *is_quote,
+                                    *span,
+                                ),
+                                fcu::WhereTemplateSlot::Fixed {
+                                    name,
+                                    term,
+                                    domain,
+                                    sort,
+                                    is_quote,
+                                    span,
+                                } => (
+                                    *name,
+                                    semantic_pool::subst_term(
+                                        &pt.fcu.pool,
+                                        pt.tid,
+                                        *term,
+                                        0,
+                                        &bound,
+                                    ),
+                                    semantic_pool::subst_term(
+                                        &pt.fcu.pool,
+                                        pt.tid,
+                                        *domain,
+                                        0,
+                                        &bound,
+                                    ),
+                                    *sort,
+                                    *is_quote,
+                                    *span,
+                                ),
+                            };
+                        let orig_str = pt.fcu.pool.sym_str(orig_sym).to_string();
+                        let (final_name, fresh_def) = introduced_map
+                            .get(orig_str.as_str())
+                            .map(|&(fnm, did)| (fnm.to_string(), Some(did)))
+                            .unwrap_or_else(|| {
+                                let mapped = rename_map
+                                    .get(orig_str.as_str())
+                                    .copied()
+                                    .unwrap_or(orig_str.as_str());
+                                (mapped.to_string(), None)
+                            });
+                        let final_sym = pt.fcu.pool.intern_sym(pt.tid, &final_name);
+                        scope.params.push((
+                            final_name.clone(),
+                            fresh_def,
+                            fixed_term,
+                            fixed_dom,
+                            sort,
+                        ));
+                        expanded_entries.push(fcu::ExpandedClauseEntry::Fixed {
+                            name: final_sym,
+                            def_id: fresh_def,
+                            term: fixed_term,
+                            domain: fixed_dom,
+                            sort,
+                            is_quote,
+                        });
+                        if is_where_template {
+                            template_slots.push(fcu::WhereTemplateSlot::Fixed {
+                                name: final_sym,
+                                term: fixed_term,
+                                domain: fixed_dom,
+                                sort,
+                                is_quote,
+                                span: slot_span,
+                            });
+                        }
+                    }
+                } else {
+                    // Unapplied `use p` (no angle brackets): keep open slots open with fresh identities & renamings!
+                    let mut subst_open = SmallVec::<[TermId; 8]>::new();
+                    for slot in &wt_data.slots {
+                        match slot {
+                            fcu::WhereTemplateSlot::Open {
+                                name,
+                                sort,
+                                domain,
+                                default_val,
+                                is_variadic,
+                                is_quote,
+                                span,
+                                ..
+                            } => {
+                                let orig_str = pt.fcu.pool.sym_str(*name).to_string();
+                                let (final_name, fresh_def) = introduced_map
+                                    .get(orig_str.as_str())
+                                    .map(|&(fnm, did)| (fnm.to_string(), Some(did)))
+                                    .unwrap_or_else(|| {
+                                        let mapped = rename_map
+                                            .get(orig_str.as_str())
+                                            .copied()
+                                            .unwrap_or(orig_str.as_str());
+                                        (mapped.to_string(), None)
+                                    });
+                                if *is_variadic {
+                                    if let Some((prev_name, _)) = &variadic_seen {
+                                        return Err(sig_error(
+                                            pt.fcu,
+                                            pt.active_unit,
+                                            file.file_id,
+                                            wu.span,
+                                            format!(
+                                                "conflicting variadic clause parameter `{final_name}` imported from `where use {}`: signature already declares variadic clause `{prev_name}`",
+                                                wu.path_text
+                                            ),
+                                        ));
+                                    }
+                                    variadic_seen = Some((final_name.clone(), wu.span));
+                                } else if *default_val == TermId::ANY_TYPE
+                                    && let Some((prev_name, _)) = &variadic_seen
+                                {
+                                    return Err(sig_error(
+                                        pt.fcu,
+                                        pt.active_unit,
+                                        file.file_id,
+                                        wu.span,
+                                        format!(
+                                            "positional clause parameter `{final_name}` imported from `where use {}` cannot follow variadic clause parameter `{prev_name}`",
+                                            wu.path_text
+                                        ),
+                                    ));
+                                }
+                                let host_dom = if subst_open.is_empty() {
+                                    *domain
+                                } else {
+                                    semantic_pool::subst_term(
+                                        &pt.fcu.pool,
+                                        pt.tid,
+                                        *domain,
+                                        0,
+                                        &subst_open,
+                                    )
+                                };
+                                let host_def = if *default_val == TermId::ANY_TYPE {
+                                    TermId::ANY_TYPE
+                                } else if subst_open.is_empty() {
+                                    *default_val
+                                } else {
+                                    semantic_pool::subst_term(
+                                        &pt.fcu.pool,
+                                        pt.tid,
+                                        *default_val,
+                                        0,
+                                        &subst_open,
+                                    )
+                                };
+                                let new_open_idx = (base_open + param_decls.len()) as u32;
+                                let final_sym = pt.fcu.pool.intern_sym(pt.tid, &final_name);
+                                let new_bound = pt.fcu.pool.intern_term(
+                                    pt.tid,
+                                    &TermKey::Bound {
+                                        depth: 0,
+                                        index: new_open_idx,
+                                        sort: *sort,
+                                    },
+                                );
+                                subst_open.push(new_bound);
+                                param_decls.push(ParamDecl {
+                                    sort: *sort,
+                                    domain: host_dom,
+                                    default_val: host_def,
+                                    name: fcu::OptSymId::some(final_sym),
+                                });
+                                scope
+                                    .params
+                                    .push((final_name, fresh_def, new_bound, host_dom, *sort));
+                                expanded_entries.push(fcu::ExpandedClauseEntry::Open {
+                                    name: final_sym,
+                                    def_id: fresh_def,
+                                    open_index: new_open_idx,
+                                    domain: host_dom,
+                                    sort: *sort,
+                                    is_quote: *is_quote,
+                                    is_variadic: *is_variadic,
+                                });
+                                if is_where_template {
+                                    template_slots.push(fcu::WhereTemplateSlot::Open {
+                                        name: final_sym,
+                                        open_index: new_open_idx,
+                                        sort: *sort,
+                                        domain: host_dom,
+                                        default_val: host_def,
+                                        is_variadic: *is_variadic,
+                                        is_quote: *is_quote,
+                                        span: *span,
+                                    });
+                                }
+                            }
+                            fcu::WhereTemplateSlot::Fixed {
+                                name,
+                                term,
+                                domain,
+                                sort,
+                                is_quote,
+                                span,
+                            } => {
+                                let orig_str = pt.fcu.pool.sym_str(*name).to_string();
+                                let (final_name, fresh_def) = introduced_map
+                                    .get(orig_str.as_str())
+                                    .map(|&(fnm, did)| (fnm.to_string(), Some(did)))
+                                    .unwrap_or_else(|| {
+                                        let mapped = rename_map
+                                            .get(orig_str.as_str())
+                                            .copied()
+                                            .unwrap_or(orig_str.as_str());
+                                        (mapped.to_string(), None)
+                                    });
+                                let host_term = if subst_open.is_empty() {
+                                    *term
+                                } else {
+                                    semantic_pool::subst_term(
+                                        &pt.fcu.pool,
+                                        pt.tid,
+                                        *term,
+                                        0,
+                                        &subst_open,
+                                    )
+                                };
+                                let host_dom = if subst_open.is_empty() {
+                                    *domain
+                                } else {
+                                    semantic_pool::subst_term(
+                                        &pt.fcu.pool,
+                                        pt.tid,
+                                        *domain,
+                                        0,
+                                        &subst_open,
+                                    )
+                                };
+                                let final_sym = pt.fcu.pool.intern_sym(pt.tid, &final_name);
+                                scope
+                                    .params
+                                    .push((final_name, fresh_def, host_term, host_dom, *sort));
+                                expanded_entries.push(fcu::ExpandedClauseEntry::Fixed {
+                                    name: final_sym,
+                                    def_id: fresh_def,
+                                    term: host_term,
+                                    domain: host_dom,
+                                    sort: *sort,
+                                    is_quote: *is_quote,
+                                });
+                                if is_where_template {
+                                    template_slots.push(fcu::WhereTemplateSlot::Fixed {
+                                        name: final_sym,
+                                        term: host_term,
+                                        domain: host_dom,
+                                        sort: *sort,
+                                        is_quote: *is_quote,
+                                        span: *span,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    for cap in &target_caps {
+                        let sub = subst_clause_item(&pt.fcu.pool, pt.tid, cap, &subst_open);
+                        if clause_item_is_determined(&pt.fcu.pool, &sub) {
+                            let sl =
+                                encode_clauses(&pt.fcu.pool, pt.tid, std::slice::from_ref(&sub));
+                            check_nominal_formation(exec, pt, sl, &[]).map_err(|msg| {
+                                sig_error(
+                                    pt.fcu,
+                                    pt.active_unit,
+                                    file.file_id,
+                                    wu.span,
+                                    format!("{msg} (in `where use {}`)", wu.path_text),
+                                )
+                            })?;
+                        } else {
+                            clauses.push(sub);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = owner_decl;
+    Ok(ExpandedClausesOut {
+        param_decls,
+        clauses,
+        expanded_entries,
+        template_slots,
+        referenced_templates,
+    })
+}
+
+fn elaborate_clauses_direct(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
@@ -1725,7 +3110,17 @@ pub fn elaborate_clauses(
 ) -> ElabResult<(SmallVec<[ParamDecl; 4]>, SmallVec<[ClauseItem; 4]>)> {
     let mut param_decls: SmallVec<[ParamDecl; 4]> = SmallVec::with_capacity(clause_params.len());
     let mut clauses: SmallVec<[ClauseItem; 4]> = SmallVec::new();
-    let base_idx = scope.params.len();
+    let base_idx = scope
+        .params
+        .iter()
+        .filter_map(|(_, _, t, _, _)| match pt.fcu.pool.view(*t) {
+            TermData::Bound {
+                depth: 0, index, ..
+            } => Some(index as usize + 1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
 
     for (idx, cp) in clause_params.iter().enumerate() {
         let param_index = (base_idx + idx) as u32;
@@ -3035,13 +4430,14 @@ pub fn eval_type_expr(
                 {
                     return Ok(t);
                 }
-                return resolve_decl_as_type_with_raw_args(
+                return resolve_decl_as_type_with_raw_args_in_scope(
                     exec,
                     pt,
                     d,
                     &raw_args,
                     has_explicit_app,
                     scope.self_ty,
+                    Some(scope),
                     file.file_id,
                     expr.span,
                 );
@@ -3174,13 +4570,14 @@ pub fn eval_type_expr(
                     }
                     let mut all = bound;
                     all.extend_from_slice(&raw_args);
-                    return resolve_decl_as_type_with_raw_args(
+                    return resolve_decl_as_type_with_raw_args_in_scope(
                         exec,
                         pt,
                         decl,
                         &all,
                         true,
                         scope.self_ty,
+                        Some(scope),
                         file.file_id,
                         expr.span,
                     );
@@ -3221,7 +4618,8 @@ pub fn eval_type_expr(
                     }
                     return Ok(pool.intern_term(tid, &TermKey::ValFunction { decl, args: &bound }));
                 }
-                if matches!(expr.kind, OwnedExprKind::Application(..)) {
+                if matches!(expr.kind, OwnedExprKind::Application(..)) && !scope.defer_default_calls
+                {
                     let (clauses, ordinary) = raw_args.split_at(clause_count);
                     check_symbolic_call_domains(exec, pt, scope, decl, ordinary, file.file_id)?;
                     if let Some(value) = eval_applied_comptime_fn(
@@ -3236,13 +4634,14 @@ pub fn eval_type_expr(
                         return Ok(value);
                     }
                 }
-                return resolve_decl_as_type_with_raw_args(
+                return resolve_decl_as_type_with_raw_args_in_scope(
                     exec,
                     pt,
                     decl,
                     &raw_args,
                     true,
                     scope.self_ty,
+                    Some(scope),
                     file.file_id,
                     expr.span,
                 );
@@ -4947,7 +6346,15 @@ pub(crate) fn eval_assoc_type_closure_app(
         let tparams = fcu_tyres::decode_param_decls(&pt.fcu.pool, imp.type_params);
         if let Some((_, pitem)) = exec.load_decl_hir(pt.fcu, parent_decl) {
             if let OwnedItemKind::Impl(imp_def) = &pitem.kind {
-                for (idx, cp) in imp_def.clause_params.iter().enumerate() {
+                let (opens, fixeds) = collect_effective_clauses_for_decl(
+                    pt.fcu,
+                    parent_decl,
+                    &imp_def.clause_params,
+                    &tparams,
+                    0,
+                );
+                let mut open_vals = SmallVec::<[TermId; 8]>::with_capacity(opens.len());
+                for (idx, oc) in opens.iter().enumerate() {
                     let pd = tparams.get(idx).copied().unwrap_or(ParamDecl::ty());
                     let val = subj_args
                         .get(idx)
@@ -4963,9 +6370,23 @@ pub(crate) fn eval_assoc_type_closure_app(
                                 },
                             )
                         });
+                    open_vals.push(val);
                     scope
                         .params
-                        .push((cp.name.clone(), cp.def_id, val, pd.domain, pd.sort));
+                        .push((oc.name.clone(), oc.def_id, val, pd.domain, pd.sort));
+                }
+                for fc in fixeds {
+                    let val = if open_vals.is_empty() {
+                        fc.term
+                    } else {
+                        semantic_pool::subst_term(&pt.fcu.pool, pt.tid, fc.term, 0, &open_vals)
+                    };
+                    let dom = if open_vals.is_empty() {
+                        fc.domain
+                    } else {
+                        semantic_pool::subst_term(&pt.fcu.pool, pt.tid, fc.domain, 0, &open_vals)
+                    };
+                    scope.params.push((fc.name, fc.def_id, val, dom, fc.sort));
                 }
             }
         }
@@ -5147,10 +6568,17 @@ fn resolve_impl_assoc_type_in_scope(
     if let Some((_, pitem)) = exec.load_decl_hir(pt.fcu, parent_impl)
         && let OwnedItemKind::Impl(imp_def) = &pitem.kind
     {
-        for (idx, cp) in imp_def.clause_params.iter().enumerate() {
+        let (opens, _) = collect_effective_clauses_for_decl(
+            pt.fcu,
+            parent_impl,
+            &imp_def.clause_params,
+            &tparams,
+            0,
+        );
+        for (idx, oc) in opens.iter().enumerate() {
             let pd = tparams.get(idx).copied().unwrap_or(ParamDecl::ty());
             let val = scope
-                .lookup_clause_param(&cp.name, cp.def_id)
+                .lookup_clause_param(&oc.name, oc.def_id)
                 .or_else(|| subj_args.get(idx).copied())
                 .unwrap_or_else(|| {
                     pt.fcu.pool.intern_term(
@@ -5269,6 +6697,289 @@ pub fn resolve_decl_as_type_with_named_in_scope(
     )
 }
 
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct EffectiveOpenClause {
+    pub(crate) name: String,
+    pub(crate) def_id: Option<(u32, u32)>,
+    pub(crate) open_index: u32,
+    pub(crate) domain: TermId,
+    pub(crate) sort: Sort,
+    pub(crate) is_quote: bool,
+    pub(crate) is_variadic: bool,
+    pub(crate) local_id: u32,
+    pub(crate) span: SourceSpan,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct EffectiveFixedClause {
+    pub(crate) name: String,
+    pub(crate) def_id: Option<(u32, u32)>,
+    pub(crate) term: TermId,
+    pub(crate) domain: TermId,
+    pub(crate) sort: Sort,
+    pub(crate) is_quote: bool,
+}
+
+/// Collect effective open and fixed clause entries for `decl`, preferring the
+/// expanded clauses published during signature/header elaboration when present
+/// (which include clauses imported/specialized/renamed via `where use`) and
+/// falling back to the raw HIR `clause_params` otherwise.
+pub(crate) fn collect_effective_clauses_for_decl(
+    fcu: &fcu::Fcu,
+    decl: DeclId,
+    fallback_params: &[OwnedClauseParam],
+    tparams: &[ParamDecl],
+    base_open: usize,
+) -> (Vec<EffectiveOpenClause>, Vec<EffectiveFixedClause>) {
+    if let Some(ec) = fcu.decls.expanded_clauses.get(decl.0) {
+        let mut opens = Vec::new();
+        let mut fixeds = Vec::new();
+        for entry in &ec.entries {
+            match entry {
+                fcu::ExpandedClauseEntry::Open {
+                    name,
+                    def_id,
+                    open_index,
+                    domain,
+                    sort,
+                    is_quote,
+                    is_variadic,
+                } => {
+                    let name_str = fcu.pool.sym_str(*name).to_string();
+                    let matched_hir = fallback_params.iter().find(|cp| {
+                        (def_id.is_some() && cp.def_id == *def_id) || cp.name == name_str
+                    });
+                    opens.push(EffectiveOpenClause {
+                        name: name_str,
+                        def_id: *def_id,
+                        open_index: *open_index,
+                        domain: *domain,
+                        sort: *sort,
+                        is_quote: *is_quote,
+                        is_variadic: *is_variadic,
+                        local_id: matched_hir.map_or(u32::MAX, |cp| cp.local_id),
+                        span: matched_hir.map_or(SourceSpan::DUMMY, |cp| cp.span),
+                    });
+                }
+                fcu::ExpandedClauseEntry::Fixed {
+                    name,
+                    def_id,
+                    term,
+                    domain,
+                    sort,
+                    is_quote,
+                } => {
+                    fixeds.push(EffectiveFixedClause {
+                        name: fcu.pool.sym_str(*name).to_string(),
+                        def_id: *def_id,
+                        term: *term,
+                        domain: *domain,
+                        sort: *sort,
+                        is_quote: *is_quote,
+                    });
+                }
+            }
+        }
+        return (opens, fixeds);
+    }
+    let opens = fallback_params
+        .iter()
+        .enumerate()
+        .map(|(idx, cp)| {
+            let open_idx = base_open + idx;
+            let pd = tparams.get(open_idx).copied().unwrap_or(ParamDecl::ty());
+            EffectiveOpenClause {
+                name: cp.name.clone(),
+                def_id: cp.def_id,
+                open_index: open_idx as u32,
+                domain: pd.domain,
+                sort: pd.sort,
+                is_quote: cp.is_quote,
+                is_variadic: matches!(cp.kind, OwnedClauseParamKind::Variadic(_)),
+                local_id: cp.local_id,
+                span: cp.span,
+            }
+        })
+        .collect();
+    (opens, Vec::new())
+}
+
+pub(crate) fn eval_deferred_default_term(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    term: TermId,
+    file: fcu::FileId,
+    span: SourceSpan,
+) -> ElabResult<TermId> {
+    let TermData::ComptimeCall {
+        decl,
+        type_args,
+        args,
+        ..
+    } = pt.fcu.pool.view(term)
+    else {
+        return Ok(normalize_deferred_error_result(exec, pt, term));
+    };
+    let pool = &pt.fcu.pool;
+    let all_closed = type_args.iter().chain(args.iter()).all(|&a| {
+        a != TermId::ANY_TYPE
+            && !term_contains_any_marker(pool, a, 0)
+            && !term_contains_symbolic(pool, a, 0)
+    });
+    if !all_closed {
+        return Ok(term);
+    }
+    if type_args.is_empty() {
+        if let Some(v) = try_eval_mounted_allocator_error_row(pt, decl, &args) {
+            return Ok(v);
+        }
+        let vm_args: SmallVec<[comptime_vm::VmVal; 8]> =
+            args.iter().map(|&t| comptime_vm::VmVal::term(t)).collect();
+        return exec
+            .eval_comptime_call(pt, decl, &vm_args)
+            .map_err(|e| match e {
+                ElabError::Failed(d) => ElabError::Failed(d),
+                other => {
+                    let _ = (file, span);
+                    other
+                }
+            });
+    }
+    let Some(body) = exec.elaborate_specialized_fn_body(pt, decl, &type_args, false)? else {
+        return Ok(term);
+    };
+    let vm_args: SmallVec<[comptime_vm::VmVal; 8]> =
+        args.iter().map(|&t| comptime_vm::VmVal::term(t)).collect();
+    exec.eval_comptime_body(pt, decl, &body, &vm_args)
+}
+
+/// Proposal 0016 §4 general clause-type inference:
+/// Match a formal clause parameter's domain (e.g. `lift *A` -> `*Bound(0, idx)`) against an
+/// independently known argument carrier type (e.g. `*ArenaAllocator`) to solve omitted earlier
+/// type parameters before filling defaults, or report a conflict against an explicit/fixed type.
+pub(crate) fn match_domain_for_clause_inference(
+    pool: &semantic_pool::SemanticPool,
+    formal_domain: TermId,
+    actual_ty: TermId,
+    explicit_slots: &[Option<TermId>],
+    inferred_slots: &mut [Option<TermId>],
+    depth: u32,
+) -> Result<(), (usize, TermId, TermId)> {
+    if depth > 8 || formal_domain == TermId::ANY_TYPE || actual_ty == TermId::ANY_TYPE {
+        return Ok(());
+    }
+    let formal = if depth == 0 {
+        match pool.view(formal_domain) {
+            TermData::Lift(inner) => inner,
+            _ => formal_domain,
+        }
+    } else {
+        formal_domain
+    };
+    let actual = match pool.view(actual_ty) {
+        TermData::Lift(inner) => inner,
+        _ => actual_ty,
+    };
+    match (pool.view(formal), pool.view(actual)) {
+        (
+            TermData::Bound {
+                depth: 0,
+                index,
+                sort: Sort::Type,
+            },
+            _,
+        ) if (index as usize) < explicit_slots.len() => {
+            if term_contains_any_marker(pool, actual, 0) {
+                return Ok(());
+            }
+            let idx = index as usize;
+            if let Some(existing) = explicit_slots[idx] {
+                if existing != TermId::ANY_TYPE
+                    && !term_contains_any_marker(pool, existing, 0)
+                    && existing != actual
+                {
+                    return Err((idx, existing, actual));
+                }
+            } else if let Some(prev) = inferred_slots[idx] {
+                if prev != actual {
+                    return Err((idx, prev, actual));
+                }
+            } else {
+                inferred_slots[idx] = Some(actual);
+            }
+            Ok(())
+        }
+        (TermData::Pointer(fi), TermData::Pointer(ai))
+        | (TermData::Optional(fi), TermData::Optional(ai)) => match_domain_for_clause_inference(
+            pool,
+            fi,
+            ai,
+            explicit_slots,
+            inferred_slots,
+            depth + 1,
+        ),
+        (TermData::Tuple(fs), TermData::Tuple(as_)) if fs.len() == as_.len() => {
+            for (f, a) in fs.into_iter().zip(as_) {
+                match_domain_for_clause_inference(
+                    pool,
+                    f,
+                    a,
+                    explicit_slots,
+                    inferred_slots,
+                    depth + 1,
+                )?;
+            }
+            Ok(())
+        }
+        (TermData::Nominal { decl: fd, args: fa }, TermData::Nominal { decl: ad, args: aa })
+            if fd == ad && fa.len() == aa.len() =>
+        {
+            for (f, a) in fa.into_iter().zip(aa) {
+                match_domain_for_clause_inference(
+                    pool,
+                    f,
+                    a,
+                    explicit_slots,
+                    inferred_slots,
+                    depth + 1,
+                )?;
+            }
+            Ok(())
+        }
+        (
+            TermData::NormalForm {
+                head: fh, args: fa, ..
+            },
+            TermData::NormalForm {
+                head: ah, args: aa, ..
+            },
+        ) if fh == ah && fa.len() == aa.len() => {
+            for (f, a) in fa.into_iter().zip(aa) {
+                match_domain_for_clause_inference(
+                    pool,
+                    f,
+                    a,
+                    explicit_slots,
+                    inferred_slots,
+                    depth + 1,
+                )?;
+            }
+            Ok(())
+        }
+        (TermData::Lift(fi), _) => match_domain_for_clause_inference(
+            pool,
+            fi,
+            actual,
+            explicit_slots,
+            inferred_slots,
+            depth + 1,
+        ),
+        _ => Ok(()),
+    }
+}
+
 fn bind_type_inputs(
     pt: &PerThread<'_>,
     tparams: &[ParamDecl],
@@ -5290,6 +7001,157 @@ fn bind_type_inputs(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn bind_type_inputs_with_scope(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    tparams: &[ParamDecl],
+    raw_args: &[RawTypeArg],
+    scope: Option<&TypeEvalScope>,
+    file: fcu::FileId,
+    app_span: SourceSpan,
+    name: &str,
+    kind: DeclKind,
+) -> ElabResult<SmallVec<[TermId; 8]>> {
+    let pool = &pt.fcu.pool;
+    let tid = pt.tid;
+    let kind_str = match kind {
+        DeclKind::AssocType => "associated type family",
+        DeclKind::TypeAlias => "alias",
+        DeclKind::Function => "comptime function",
+        DeclKind::CodeGenerator => "derive strategy",
+        DeclKind::WhereTemplate => "where template",
+        _ => "nominal",
+    };
+    let mut slots: SmallVec<[Option<TermId>; 8]> = smallvec::smallvec![None; tparams.len()];
+    let mut slot_spans: SmallVec<[SourceSpan; 8]> = smallvec::smallvec![app_span; tparams.len()];
+    let mut cursor = 0usize;
+
+    let reject = |pt: &PerThread<'_>, span, code, reason: String| {
+        ElabError::Failed(pt.fcu.diags.emit(
+            pt.active_unit,
+            file,
+            span,
+            Severity::Error,
+            Some(code),
+            format!("{reason} in {kind_str} application `{name}`"),
+        ))
+    };
+    for &arg in raw_args {
+        let (idx, value, span) = match arg {
+            RawTypeArg::Named(sym, value, span) => {
+                let idx = tparams
+                    .iter()
+                    .position(|pd| pd.name.get() == Some(sym))
+                    .ok_or_else(|| {
+                        reject(
+                            pt,
+                            span,
+                            2266,
+                            format!("unknown named parameter `.{}`", pool.sym_str(sym)),
+                        )
+                    })?;
+                (idx, value, span)
+            }
+            RawTypeArg::Positional(value, span) | RawTypeArg::Expand(value, span) => {
+                while cursor < slots.len()
+                    && (slots[cursor].is_some() || tparams[cursor].default_val != TermId::ANY_TYPE)
+                {
+                    cursor += 1;
+                }
+                if cursor == slots.len() {
+                    return Err(reject(
+                        pt,
+                        span,
+                        2267,
+                        "too many positional arguments".into(),
+                    ));
+                }
+                (cursor, value, span)
+            }
+        };
+        if slots[idx].replace(value).is_some() {
+            return Err(reject(pt, span, 2266, "duplicate argument".into()));
+        }
+        slot_spans[idx] = span;
+    }
+
+    // Proposal 0016 §4: Before filling defaults, infer omitted earlier type parameters from any
+    // explicitly supplied later argument whose carrier type is independently known (e.g. `*B`
+    // against formal domain `lift *A`), rejecting conflicts with explicit/fixed types.
+    if let Some(sc) = scope {
+        let mut inferred: SmallVec<[Option<TermId>; 8]> = smallvec::smallvec![None; tparams.len()];
+        for (k, pd) in tparams.iter().enumerate() {
+            let Some(val) = slots[k] else {
+                continue;
+            };
+            let Some(known_ty) = sc.known_arg_type(exec, pt, val) else {
+                continue;
+            };
+            if let Err((conflict_idx, existing, actual)) = match_domain_for_clause_inference(
+                &pt.fcu.pool,
+                pd.domain,
+                known_ty,
+                &slots,
+                &mut inferred,
+                0,
+            ) {
+                let param_name = tparams[conflict_idx]
+                    .name
+                    .get()
+                    .map(|s| format!(".{}", pt.fcu.pool.sym_str(s)))
+                    .unwrap_or_else(|| format!("#{conflict_idx}"));
+                let src_name = pd
+                    .name
+                    .get()
+                    .map(|s| format!(".{}", pt.fcu.pool.sym_str(s)))
+                    .unwrap_or_else(|| format!("#{k}"));
+                let exp_s = crate::type_display::format_term(pt.fcu, existing);
+                let act_s = crate::type_display::format_term(pt.fcu, actual);
+                return Err(reject(
+                    pt,
+                    slot_spans[k],
+                    2202,
+                    format!(
+                        "conflicting type for parameter `{param_name}`: expected `{exp_s}`, but argument `{src_name}` requires `{act_s}`"
+                    ),
+                ));
+            }
+        }
+        for (i, inf) in inferred.into_iter().enumerate() {
+            if slots[i].is_none()
+                && let Some(ty) = inf
+            {
+                slots[i] = Some(ty);
+            }
+        }
+    }
+
+    let mut full_args: SmallVec<[TermId; 8]> = SmallVec::with_capacity(tparams.len());
+    for (idx, pd) in tparams.iter().enumerate() {
+        if let Some(v) = slots[idx] {
+            full_args.push(v);
+        } else if pd.default_val != TermId::ANY_TYPE {
+            let def_term =
+                semantic_pool::subst_term(&pt.fcu.pool, tid, pd.default_val, 0, &full_args);
+            let def_term = if matches!(pt.fcu.pool.view(def_term), TermData::ComptimeCall { .. }) {
+                eval_deferred_default_term(exec, pt, def_term, file, app_span)?
+            } else {
+                def_term
+            };
+            full_args.push(def_term);
+        } else {
+            return Err(reject(
+                pt,
+                app_span,
+                2267,
+                "missing required argument".into(),
+            ));
+        }
+    }
+    Ok(full_args)
+}
+
 fn bind_type_inputs_in_frame(
     pt: &PerThread<'_>,
     tparams: &[ParamDecl],
@@ -5307,6 +7169,7 @@ fn bind_type_inputs_in_frame(
         DeclKind::TypeAlias => "alias",
         DeclKind::Function => "comptime function",
         DeclKind::CodeGenerator => "derive strategy",
+        DeclKind::WhereTemplate => "where template",
         _ => "nominal",
     };
     // Bind in source order. A named input reserves its formal
@@ -5570,6 +7433,31 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
     file: fcu::FileId,
     app_span: SourceSpan,
 ) -> ElabResult<TermId> {
+    resolve_decl_as_type_with_raw_args_in_scope(
+        exec,
+        pt,
+        decl,
+        raw_args,
+        has_explicit_app,
+        self_ty,
+        None,
+        file,
+        app_span,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_decl_as_type_with_raw_args_in_scope(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+    raw_args: &[RawTypeArg],
+    has_explicit_app: bool,
+    self_ty: Option<TermId>,
+    scope: Option<&TypeEvalScope>,
+    file: fcu::FileId,
+    app_span: SourceSpan,
+) -> ElabResult<TermId> {
     let flat_args: SmallVec<[TermId; 8]> = raw_args
         .iter()
         .map(|arg| match *arg {
@@ -5669,6 +7557,19 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
     }
 
     match meta.kind {
+        DeclKind::WhereTemplate => {
+            let tname = pool.sym_str(meta.name);
+            return Err(ElabError::Failed(pt.fcu.diags.emit(
+                pt.active_unit,
+                file,
+                app_span,
+                Severity::Error,
+                Some(2201),
+                format!(
+                    "`template where` `{tname}` cannot be used as a type; use it in a `where use` clause"
+                ),
+            )));
+        }
         DeclKind::TypeAlias => {
             let alias = pt.ensure_alias_def(decl, exec)?;
             let substituted = if !has_explicit_app && raw_args.is_empty() {
@@ -5699,21 +7600,22 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
                 }
                 TermId::ANY_TYPE
             } else {
-                let sig = pt.ensure_decl_sig(decl, exec)?;
+                let sig = *pt.ensure_decl_sig(decl, exec)?;
                 let params = fcu_tyres::decode_param_decls(pool, sig.type_params);
-                let bound = bind_type_inputs(
+                let bound = bind_type_inputs_with_scope(
+                    exec,
                     pt,
                     &params,
                     raw_args,
+                    scope,
                     file,
                     app_span,
                     pool.sym_str(meta.name),
                     meta.kind,
                 )?;
                 for (i, param) in params.iter().enumerate() {
+                    let domain = semantic_pool::subst_term(pool, tid, param.domain, 0, &bound[..i]);
                     if param.sort != Sort::Runtime {
-                        let domain =
-                            semantic_pool::subst_term(pool, tid, param.domain, 0, &bound[..i]);
                         validate_term_matches_domain(
                             pt,
                             file,
@@ -5722,6 +7624,40 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
                             bound[i],
                             domain,
                         )?;
+                    } else if matches!(pool.view(bound[i]), TermData::RuntimeGlobal(_)) {
+                        let pname = param
+                            .name
+                            .get()
+                            .map(|s| pool.sym_str(s).to_string())
+                            .unwrap_or_else(|| format!("#{i}"));
+                        check_global_quote(exec, pt, bound[i], domain, &pname).map_err(|msg| {
+                            ElabError::Failed(pt.fcu.diags.emit(
+                                pt.active_unit,
+                                file,
+                                app_span,
+                                Severity::Error,
+                                Some(2202),
+                                msg,
+                            ))
+                        })?;
+                    }
+                }
+                if !sig.capabilities.is_empty() && bound.len() == params.len() {
+                    for cap in fcu_tyres::decode_clauses(pool, sig.capabilities) {
+                        let sub = subst_clause_item(pool, tid, &cap, &bound);
+                        if clause_item_is_determined(pool, &sub) {
+                            let sl = encode_clauses(pool, tid, std::slice::from_ref(&sub));
+                            check_nominal_formation(exec, pt, sl, &[]).map_err(|msg| {
+                                ElabError::Failed(pt.fcu.diags.emit(
+                                    pt.active_unit,
+                                    file,
+                                    app_span,
+                                    Severity::Error,
+                                    Some(2237),
+                                    msg,
+                                ))
+                            })?;
+                        }
                     }
                 }
                 semantic_pool::subst_term(pool, tid, alias.target_ty, 0, &bound)
@@ -5763,15 +7699,42 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
                     // An explicit application (including <>) must bind every
                     // required input. A bare head can still await inference.
                     if has_explicit_app {
-                        full_args = bind_type_inputs(
+                        full_args = bind_type_inputs_with_scope(
+                            exec,
                             pt,
                             &tparams,
                             raw_args,
+                            scope,
                             file,
                             app_span,
                             pool.sym_str(meta.name),
                             meta.kind,
                         )?;
+                    }
+                    if full_args.len() < tparams.len() {
+                        for pd in &tparams[full_args.len()..] {
+                            if pd.default_val != TermId::ANY_TYPE {
+                                let def_term = semantic_pool::subst_term(
+                                    pool,
+                                    tid,
+                                    pd.default_val,
+                                    0,
+                                    &full_args,
+                                );
+                                let def_term =
+                                    if matches!(pool.view(def_term), TermData::ComptimeCall { .. })
+                                    {
+                                        eval_deferred_default_term(
+                                            exec, pt, def_term, file, app_span,
+                                        )?
+                                    } else {
+                                        def_term
+                                    };
+                                full_args.push(def_term);
+                            } else {
+                                break;
+                            }
+                        }
                     }
                     let active_file = pt
                         .fcu
@@ -5832,47 +7795,29 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
                             }
                         }
                     }
-                    if full_args.len() < tparams.len() {
-                        for pd in &tparams[full_args.len()..] {
-                            if pd.default_val != TermId::ANY_TYPE {
-                                let def_term = semantic_pool::subst_term(
-                                    pool,
-                                    tid,
-                                    pd.default_val,
-                                    0,
-                                    &full_args,
-                                );
-                                full_args.push(def_term);
-                            } else {
-                                break;
-                            }
-                        }
-                    }
                     for arg in &mut full_args {
                         *arg = normalize_deferred_error_result(exec, pt, *arg);
                     }
-                    // A complete closed application forms a type here, even
-                    // when it occurs only in a field or a function signature.
-                    // Open binders and runtime holes still require substitution.
+                    // Check every determined formation requirement even when another
+                    // parameter carries a runtime Hole (e.g. `Vec<u8, .allocator = bad.ref>`).
                     let capabilities = sig_data.capabilities;
-                    if !capabilities.is_empty()
-                        && full_args.len() == tparams.len()
-                        && full_args.iter().all(|&arg| {
-                            crate::exprs::is_closed_concrete_term_rec(pool, arg, 0, false)
-                        })
-                    {
-                        check_nominal_formation(exec, pt, capabilities, &full_args).map_err(
-                            |msg| {
-                                ElabError::Failed(pt.fcu.diags.emit(
-                                    pt.active_unit,
-                                    file,
-                                    app_span,
-                                    Severity::Error,
-                                    Some(2237),
-                                    msg,
-                                ))
-                            },
-                        )?;
+                    if !capabilities.is_empty() && full_args.len() == tparams.len() {
+                        for cap in fcu_tyres::decode_clauses(pool, capabilities) {
+                            let sub = subst_clause_item(pool, tid, &cap, &full_args);
+                            if clause_item_is_determined(pool, &sub) {
+                                let sl = encode_clauses(pool, tid, std::slice::from_ref(&sub));
+                                check_nominal_formation(exec, pt, sl, &[]).map_err(|msg| {
+                                    ElabError::Failed(pt.fcu.diags.emit(
+                                        pt.active_unit,
+                                        file,
+                                        app_span,
+                                        Severity::Error,
+                                        Some(2237),
+                                        msg,
+                                    ))
+                                })?;
+                            }
+                        }
                     }
                 }
             }
@@ -5956,7 +7901,8 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
                         .is_some_and(|p| p.kind == DeclKind::Trait)
                 });
             let has_symbolic = args.iter().any(|&a| term_contains_symbolic(pool, a, 0));
-            if pending_member || has_symbolic {
+            let defer_call = scope.is_some_and(|s| s.defer_default_calls);
+            if pending_member || has_symbolic || defer_call {
                 let fn_ret_ty = pt
                     .ensure_decl_sig(decl, exec)
                     .ok()
@@ -6016,15 +7962,35 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
             // Direct `ComptimeVm` evaluation of type-computing comptime fn (ZERO `nir::Package`!)
             // If the callee has a variadic clause parameter (e.g. `where ...Ts: meta.List<Type>`),
             // pack the variadic tail arguments into an ordinary `meta.List` (`ValListConcat`).
-            let variadic_clause_idx = exec.load_decl_hir(pt.fcu, decl).and_then(|(_, item)| {
-                if let OwnedItemKind::Fn(sig, _) = &item.kind {
-                    sig.clause_params.iter().position(|cp| {
-                        matches!(cp.kind, crate::hir_repr::OwnedClauseParamKind::Variadic(_))
+            let variadic_clause_idx = pt
+                .fcu
+                .decls
+                .expanded_clauses
+                .get(decl.0)
+                .and_then(|ec| {
+                    ec.entries.iter().find_map(|e| match e {
+                        fcu::ExpandedClauseEntry::Open {
+                            open_index,
+                            is_variadic: true,
+                            ..
+                        } => Some(*open_index as usize),
+                        _ => None,
                     })
-                } else {
-                    None
-                }
-            });
+                })
+                .or_else(|| {
+                    exec.load_decl_hir(pt.fcu, decl).and_then(|(_, item)| {
+                        if let OwnedItemKind::Fn(sig, _) = &item.kind {
+                            sig.clause_params.iter().position(|cp| {
+                                matches!(
+                                    cp.kind,
+                                    crate::hir_repr::OwnedClauseParamKind::Variadic(_)
+                                )
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                });
             let vm_args: SmallVec<[comptime_vm::VmVal; 8]> = if let Some(vidx) = variadic_clause_idx
             {
                 let mut packed = SmallVec::<[comptime_vm::VmVal; 8]>::new();
@@ -6107,7 +8073,7 @@ pub(crate) fn is_any_domain(pool: &semantic_pool::SemanticPool, term: TermId) ->
     term == TermId::ANY_TYPE || is_type_var(pool, term, "Any")
 }
 
-fn check_global_quote(
+pub(crate) fn check_global_quote(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
     value: TermId,
@@ -7316,7 +9282,9 @@ pub(crate) fn associated_type_default(
     let mut scope = TypeEvalScope::new();
     scope.self_ty = Some(subject);
     let mut inputs = Vec::new();
-    for (i, (cp, pd)) in tr.clause_params.iter().zip(params).enumerate() {
+    let (opens, fixeds) =
+        collect_effective_clauses_for_decl(pt.fcu, interface, &tr.clause_params, &params, 0);
+    for (i, (oc, pd)) in opens.iter().zip(params).enumerate() {
         let value = args.get(i).copied().unwrap_or_else(|| {
             semantic_pool::subst_term(&pt.fcu.pool, pt.tid, pd.default_val, 0, &inputs)
         });
@@ -7326,7 +9294,20 @@ pub(crate) fn associated_type_default(
         inputs.push(value);
         scope
             .params
-            .push((cp.name.clone(), cp.def_id, value, pd.domain, pd.sort));
+            .push((oc.name.clone(), oc.def_id, value, pd.domain, pd.sort));
+    }
+    for fc in fixeds {
+        let val = if inputs.is_empty() {
+            fc.term
+        } else {
+            semantic_pool::subst_term(&pt.fcu.pool, pt.tid, fc.term, 0, &inputs)
+        };
+        let dom = if inputs.is_empty() {
+            fc.domain
+        } else {
+            semantic_pool::subst_term(&pt.fcu.pool, pt.tid, fc.domain, 0, &inputs)
+        };
+        scope.params.push((fc.name, fc.def_id, val, dom, fc.sort));
     }
     if eval_type_expr(exec, pt, &file, a.ty, &scope).ok()? != TermId::TYPE {
         return None;
@@ -8402,6 +10383,8 @@ pub fn elaborate_trait_header(
         self_ty: Some(self_param),
         known_type_heads: SmallVec::new(),
         runtime_inputs: Vec::new(),
+        runtime_input_tys: SmallVec::new(),
+        defer_default_calls: false,
     };
     let (tparams, mut super_caps) = elaborate_clauses(
         exec,

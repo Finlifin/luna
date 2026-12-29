@@ -599,6 +599,15 @@ pub enum NodeKind {
     TestDef, // a, b
     // template test id clauses block
     TestTemplateDef, // a, N, b
+    // template where id { item, ... }
+    WhereTemplateDef, // a, N
+    // where use path clause_args? renaming?
+    // child 0: path, child 1: WhereUseArgs (or 0 if no `<>`), child 2: N(WhereUseRename)
+    WhereUse, // a, b, N
+    // Explicit angle-bracket clause arguments on `where use` (`<>` or `<arg, ...>`).
+    WhereUseArgs, // N
+    // Single renaming entry `from = to` inside `as { ... }`.
+    WhereUseRename, // a, b
     // template followed by a function declaration (including its modifiers).
     FunctionTemplateDef, // a
     // fn id use expr block (parameter list inherited from the template).
@@ -1072,6 +1081,10 @@ impl NodeKind {
             ModuleDef,
             TestDef,
             TestTemplateDef,
+            WhereTemplateDef,
+            WhereUse,
+            WhereUseArgs,
+            WhereUseRename,
             FunctionTemplateDef,
             FunctionTemplateInstance,
             FunctionTemplateInstanceWithParams,
@@ -1276,6 +1289,7 @@ impl NodeKind {
             | Property
             | Configuration
             | OptionalArg
+            | WhereUseRename
             | ModuleDef
             | TestDef
             | Attribute
@@ -1317,7 +1331,7 @@ impl NodeKind {
             StringConcat | StringInterpolation | ListOf | Tuple | Object | TokenBuffer
             | ClosureEnvironment | Block | StructPattern | ListPattern | TuplePattern
             | WhenStatement | BitVecBinPattern | BitVecOctPattern | BitVecHexPattern
-            | FileScope => NodeType::MultiChildren,
+            | WhereUseArgs | FileScope => NodeType::MultiChildren,
 
             // Single with multi children (a, N)
             ForallType
@@ -1338,10 +1352,11 @@ impl NodeKind {
             | IfMatch
             | TupleEnumVariant
             | StructEnumVariant
-            | SubEnumEnumVariant => NodeType::SingleWithMultiChildren,
+            | SubEnumEnumVariant
+            | WhereTemplateDef => NodeType::SingleWithMultiChildren,
 
             // Double with multi children (a, b, N)
-            Lambda | WhileMatch => NodeType::DoubleWithMultiChildren,
+            Lambda | WhileMatch | WhereUse => NodeType::DoubleWithMultiChildren,
 
             // Complex children patterns
             Function | FunctionTemplateInstanceWithParams | DeriverDef => {

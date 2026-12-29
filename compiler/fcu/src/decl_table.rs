@@ -339,6 +339,7 @@ pub enum DeclKind {
     SyntheticEnum = 22,
     SyntheticStruct = 23,
     Union = 24,
+    WhereTemplate = 25,
 }
 
 /// Shared classification vocabulary for proposition solving and VM calls.
@@ -436,6 +437,7 @@ impl DeclKind {
             22 => Some(Self::SyntheticEnum),
             23 => Some(Self::SyntheticStruct),
             24 => Some(Self::Union),
+            25 => Some(Self::WhereTemplate),
             _ => None,
         }
     }
@@ -1033,6 +1035,68 @@ pub struct SynthMethodData {
     pub scope_module: ModuleId,
 }
 
+/// One slot in an elaborated `template where` definition (`Proposal 0016`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WhereTemplateSlot {
+    Open {
+        name: SymId,
+        open_index: u32,
+        sort: semantic_pool::Sort,
+        domain: TermId,
+        default_val: TermId,
+        is_variadic: bool,
+        is_quote: bool,
+        span: SourceSpan,
+    },
+    Fixed {
+        name: SymId,
+        term: TermId,
+        domain: TermId,
+        sort: semantic_pool::Sort,
+        is_quote: bool,
+        span: SourceSpan,
+    },
+}
+
+/// Elaborated semantic descriptor of a `template where` declaration (persisted in `.flimg`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhereTemplateData {
+    pub decl: DeclId,
+    pub file: FileId,
+    pub span: SourceSpan,
+    pub slots: Vec<WhereTemplateSlot>,
+    pub capabilities: ExtraSlice,
+    pub referenced_templates: Vec<DeclId>,
+}
+
+/// One expanded clause binding in a host declaration's lexical scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpandedClauseEntry {
+    Open {
+        name: SymId,
+        def_id: Option<(u32, u32)>,
+        open_index: u32,
+        domain: TermId,
+        sort: semantic_pool::Sort,
+        is_quote: bool,
+        is_variadic: bool,
+    },
+    Fixed {
+        name: SymId,
+        def_id: Option<(u32, u32)>,
+        term: TermId,
+        domain: TermId,
+        sort: semantic_pool::Sort,
+        is_quote: bool,
+    },
+}
+
+/// Expanded host clause bindings (open params + fixed specialized bindings).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExpandedHostClauses {
+    pub entries: Vec<ExpandedClauseEntry>,
+}
+
 /// Dense SoA declaration catalog indexed by `DeclId(u32)` (`02-fcu-and-concurrency.md` §2.2.2).
 pub struct DenseDeclTable {
     next_decl: AtomicU32,
@@ -1069,6 +1133,10 @@ pub struct DenseDeclTable {
     pub verify_summaries: ChunkedOnceSlab<FnSummaryId>,
     pub contracts: ChunkedOnceSlab<ContractData>,
     pub cold_diag: ChunkedOnceSlab<ColdDeclDiag>,
+    /// Elaborated `template where` descriptors (`Proposal 0016`).
+    pub where_templates: ChunkedOnceSlab<WhereTemplateData>,
+    /// Expanded host clause bindings (open params + fixed specialized bindings).
+    pub expanded_clauses: ChunkedOnceSlab<ExpandedHostClauses>,
     /// Synthesized method bodies published at comptime (`meta.ImplBuilder.publish`).
     pub synth_methods: RwLock<FxHashMap<DeclId, SynthMethodData>>,
     /// Explicit physical C link symbol names overriding `DeclMeta.name` (e.g. `.link_name`).
@@ -1109,6 +1177,8 @@ impl DenseDeclTable {
             verify_summaries: ChunkedOnceSlab::new(),
             contracts: ChunkedOnceSlab::new(),
             cold_diag: ChunkedOnceSlab::new(),
+            where_templates: ChunkedOnceSlab::new(),
+            expanded_clauses: ChunkedOnceSlab::new(),
             synth_methods: RwLock::new(FxHashMap::default()),
             external_link_names: RwLock::new(FxHashMap::default()),
             target_features: RwLock::new(FxHashMap::default()),

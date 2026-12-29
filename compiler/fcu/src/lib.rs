@@ -33,8 +33,9 @@ pub use semantic_pool::{
 pub use decl_table::{
     AliasDefData, AssociatedRecipeData, ChunkedBodyRefSlab, ChunkedOnceSlab, ColdDeclDiag,
     ConstValData, ContractData, DeclAttrBits, DeclFlags, DeclKind, DeclMeta, DeclSigData,
-    DenseDeclTable, GeneratorData, ImplHeaderData, ImplPhase, NominalHeaderData, NominalLayoutData,
-    OnceSlot, OpenDefData, StaticData, SynthDeclKey, SynthMethodData, TraitHeaderData,
+    DenseDeclTable, ExpandedClauseEntry, ExpandedHostClauses, GeneratorData, ImplHeaderData,
+    ImplPhase, NominalHeaderData, NominalLayoutData, OnceSlot, OpenDefData, StaticData,
+    SynthDeclKey, SynthMethodData, TraitHeaderData, WhereTemplateData, WhereTemplateSlot,
 };
 pub use dep_graph::{
     AtomicBitMap2, CSR_HIGH_BIT_INLINE, CSR_INLINE_MASK, CsrDepSnapshot, CsrDepSnapshotHeader,

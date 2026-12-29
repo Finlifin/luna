@@ -48,6 +48,15 @@ Substitution bindings for an `impl`'s parameters arise from three co-equal const
 - Two distinct runtime objects having the same type or holding equal field values at runtime does **not** prove they share runtime identity.
 - Any `impl` parameter with no constraint source remains an **open parameter**. Before capability delivery (such as calling a method or forming a `dyn Trait`), every open parameter must be closed explicitly; a local variable in scope with a matching name or type is **never** a legal implicit source.
 
+#### Dependent Clause Type Inference from Later Explicit Arguments
+
+In a type application or call whose clause parameters include a dependent carrier domain (such as `.A: Type = DefaultAllocator, requires A :- Allocator, quote .allocator: lift *A = DefaultAllocator.default`—whether written by hand or imported via `template where`):
+
+- When a later explicit argument has an independently known carrier type `*B` and its formal domain is `lift *A` (or `*A`), the compiler uses that structural evidence to solve an omitted `A` **before** filling defaults. Thus `Vec<u8, .allocator = arena.ref>` solves `.A = ArenaAllocator` automatically.
+- If `A` was already specified explicitly or fixed by an enclosing type and conflicts with `*B` (e.g., `Vec<u8, .A = SystemAllocator, .allocator = arena.ref>`), the compiler rejects the conflict rather than overriding either side.
+- When no later explicit argument constrains `A`, ordinary defaults apply (e.g., `Vec<u8>` selects `DefaultAllocator` and `DefaultAllocator.default`).
+- Specifying or inferring an allocator type alone **never** synthesizes a particular allocator instance (e.g., `Vec<u8, .A = ArenaAllocator>` without `.allocator` is rejected because `DefaultAllocator.default` does not match `*ArenaAllocator`).
+
 ### 2. Open Implementation Views (`value.as(Trait)<...>`)
 
 An open implementation view proceeds in two steps:

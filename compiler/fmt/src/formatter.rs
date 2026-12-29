@@ -1114,6 +1114,7 @@ fn is_multiline_item_def(ast: &ast::Ast, node: NodeIndex) -> bool {
             | NodeKind::EffectEnumDef
             | NodeKind::TestDef
             | NodeKind::TestTemplateDef
+            | NodeKind::WhereTemplateDef
             | NodeKind::TestTemplateInstance
             | NodeKind::FunctionTemplateInstance
             | NodeKind::FunctionTemplateInstanceWithParams => return true,
