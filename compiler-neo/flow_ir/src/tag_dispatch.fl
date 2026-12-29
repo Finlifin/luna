@@ -820,8 +820,10 @@ fn try_fuse_pure_direct_switch(
     }
     let def_raw = graph.packet_aux(pkt, 1usize).unwrap();
     let def_arm: ?FlowRegionId = if def_raw != 0u32 { FlowRegionId.new(def_raw) } else { null }
-    let left? = if left_opt is l? do { l } else { def_arm } else { return false; }
-    let right? = if right_opt is r? do { r } else { def_arm } else { return false; }
+    let left_cand: ?FlowRegionId = if left_opt is _? do { left_opt } else { def_arm }
+    let left? = left_cand else { return false; }
+    let right_cand: ?FlowRegionId = if right_opt is _? do { right_opt } else { def_arm }
+    let right? = right_cand else { return false; }
     return false while left == right;
     return false while not compatible_arm(graph, left, owner, pkt)
         or not compatible_arm(graph, right, owner, pkt);
