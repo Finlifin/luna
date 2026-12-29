@@ -200,7 +200,8 @@ fn dispatch_flow(batch: *FlowBatch, workers: usize) -> !DriverErr void {
     return while count == 0usize;
     let effective = workers.min(count);
     return while effective < 2usize;
-    var pool = ThreadPool<FlowJob>.new(effective)! {
+    let flow_stack_bytes: usize = 16usize * 1024usize * 1024usize;
+    var pool = ThreadPool<FlowJob>.new(effective, .stack_size = flow_stack_bytes)! {
         _ => return,
     }
     let _ = pool.run_lpt(tasks, weights.as_slice())! {

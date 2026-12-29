@@ -563,7 +563,8 @@ fn emit_batch(
     let to_emit = weights.len();
     let workers = requests.effective_workers(opts.jobs)!.min(to_emit);
     return while workers < 2usize;
-    var pool = ThreadPool<EmitJob>.new(workers)! {
+    let codegen_stack_bytes: usize = 16usize * 1024usize * 1024usize;
+    var pool = ThreadPool<EmitJob>.new(workers, .stack_size = codegen_stack_bytes)! {
         _ => return,
     }
     let _ = pool.run_lpt(tasks, weights.as_slice())! {
