@@ -13,6 +13,7 @@ pub use comptime_dsl.{
     require_derived,
     require_replayed_v1,
 }
+pub use comptime_task.{CtGlobalTask, CtTheoremArtifact}
 pub use deduction.{Line, Rule, Sequent, derive_global, try_derive_global}
 pub use errors.{Limits, ReplayErr}
 pub use imports.{GlobalTask, TheoremArtifact}

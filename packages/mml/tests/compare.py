@@ -113,7 +113,8 @@ def main():
     parser.add_argument("--luna", type=Path, default=ROOT / "target/release/luna")
     args = parser.parse_args()
     cases = list(vectors())
-    tests = [example(*v) for v in cases]
+    tests = [(PACKAGE / "tests/consumer.fl").read_text()]
+    tests.extend(example(*v) for v in cases)
     # A second shape exercises both proof and term sharing without expanding.
     chain = [(0, 11, 0), (1, 0, 0)] + [(3, i, i) for i in range(1, 129)]
     data = task(chain, [], 129, 0)
@@ -138,9 +139,7 @@ def main():
 """
         (consumer / "package.fl").write_text(manifest)
         (consumer / "src").mkdir()
-        (consumer / "src/lib.fl").write_text(
-            (PACKAGE / "tests/consumer.fl").read_text()
-            + "\n".join(tests) + "\n")
+        (consumer / "src/lib.fl").write_text("\n".join(tests) + "\n")
         result = subprocess.run([
             sys.executable, "-B", "development/reproduce.py", "--timeout", "120",
             "--binary", str(args.luna.resolve()), "--", "test", str(consumer),
@@ -149,7 +148,9 @@ def main():
         print(result.stdout, result.stderr, end="")
         report = Path(json.loads(result.stdout.splitlines()[-1])["report"]).parent
         out = (report / "stdout.log").read_text()
-        if result.returncode or f"{len(cases) + 1} passed" not in out:
+        expected = ["public_induction_api", "public_global_tasks"]
+        expected.extend(f"replay_{name}" for name, *_ in cases)
+        if result.returncode or any(f"test {name} ... ok" not in out for name in expected):
             sys.exit(out + (report / "stderr.log").read_text())
 
         # Also verify that compile-time `require_derived` statically blocks invalid proofs.
@@ -172,7 +173,7 @@ const BAD: usize = comptime {
         if reject.returncode == 0 or "negative recursive set-variable occurrence" not in err_log:
             sys.exit(f"expected comptime rejection, got rc={reject.returncode}:\n{err_log}")
 
-        print(f"matched {len(cases)} cases, public induction API, depth-128 DAG, and comptime rejection gate")
+        print(f"matched {len(cases)} cases, public task and induction APIs, depth-128 DAG, and comptime rejection gate")
 
 
 if __name__ == "__main__":

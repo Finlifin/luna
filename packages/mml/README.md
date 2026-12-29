@@ -30,10 +30,28 @@ comptime fn prove_reachability() -> !ReplayErr CtV1Judgment {
 }
 ```
 
-- `t.induction` 将目标和前提可达的正片段投影到 MMT1。目标必须是最小不动点到封闭上界的蕴含，前提必须是封闭的蕴含。省略 `.premises` 表示无前提。其他演算规则仍可用 `derive_global` 与 `ct_derive_global`。
+- `t.induction` 将目标和前提可达的正片段投影到 MMT1。目标必须是最小不动点到封闭上界的蕴含，前提必须是封闭的蕴含。省略 `.premises` 表示无前提。通用演算使用下文的 `t.task`。
 - `proof.fact` 按公式查找前提，重复声明时取第一项。`proof.refl(p)` 为任务内的封闭模式生成自反行。同一个 `CtRowRef` 可以重复使用，例如 `proof.merge(row, row)!`。公式编号只在原理论内使用，行引用只在原证明内使用。
 - `proof.park` 返回候选 MMP1 字节。`task.replay(certificate, .limits = ...)` 返回可恢复的检查结果，`task.require(certificate)` 在失败时阻断编译。运行期可将 `task.encode()` 和证书分别交给 `replay`。见[外部调用示例](tests/consumer.fl)和[跨阶段重放](src/comptime_tests.fl)。
 - 需要精确指定线格式编号或手写证书时，仍可直接使用 `V1Node`、`V1Fact`、`V1Step` 和原有编解码接口。
+
+## 通用推导与定理交换
+
+`t.task(goal, .premises = facts, .signature = signature)!` 创建 `CtGlobalTask`，保留当时的完整公式表、前提顺序、目标和签名。后续向 `t` 添加公式不会改变该任务。
+
+| 用途 | 编译期 | 运行期 |
+|---|---|---|
+| 检查推导 | `task.check(steps)` 或 `task.require(steps)` | `task.check(steps)` 或 `task.try_check(steps)` |
+| 导入定理 | `task.check_import(artifact)` | `task.check_import(artifact)` 或 `task.try_check_import(artifact)` |
+
+`steps` 在编译期为 `meta.List<Line>`，运行期为 `Slice<Line>`。运行期直接构造 `GlobalTask { formulas: formulas.as_slice(), goal: goal }`，需要时再提供 `premises` 与 `signature`。两阶段的本地推导均可省略前提和签名，交换定理时签名必须非空。
+
+```flurry
+let artifact = producer.theorem(steps)!;
+let result = consumer.check_import(artifact)!;
+```
+
+编译期 `theorem` 先检查推导，再把实际使用的有序前提编号写入 `CtTheoremArtifact`。消费方以自己的任务为准，校验版本和任务身份，重新检查每一步并核对依赖。原有 `ct_check_import`、`ct_derive_global` 和 `derive_global` 仍可使用。
 
 ## 三层能力边界
 

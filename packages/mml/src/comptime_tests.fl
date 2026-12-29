@@ -243,3 +243,48 @@ test induction_keeps_the_task_separate_from_candidate_rows {
     let ok = comptime { induction_boundaries().unwrap() }
     assert(ok);
 }
+
+comptime fn theorem_round_trip() -> !ReplayErr bool {
+    var t = CtTheory.new();
+    let a = t.atom(7u32);
+    let b = t.atom(8u32);
+    let ab = t.implies(a, b);
+    let facts: List<usize> = [ab, b, a];
+    let task = t.task(b, .premises = facts, .signature = [11u8, 22u8])!;
+    let steps: List<Line> =
+        [
+            Line { conclusion: b, rule: .fact(1usize) },
+            Line { conclusion: a, rule: .fact(2usize) },
+            Line { conclusion: ab, rule: .fact(0usize) },
+            Line { conclusion: b, rule: .apply(2usize, 1usize) },
+        ];
+    let local = t.task(b, .premises = facts)!;
+    return false while local.require(steps).root != b;
+    return false while not is_replay_err(local.theorem(steps), ReplayErr.TaskMismatch);
+    let small = Limits { steps: 3usize }
+    return false while not is_replay_err(task.theorem(steps, .limits = small), ReplayErr.Budget);
+    let artifact = task.theorem(steps)!;
+    return false while not artifact.dependencies.as(ComptimeEq).eq([0usize, 2usize]);
+    return false while not is_replay_err(task.check_import(artifact, .limits = small), ReplayErr.Budget);
+    var edited = artifact;
+    edited.version = 2u32;
+    return false while not is_replay_err(task.check_import(edited), ReplayErr.Version);
+    edited = artifact;
+    edited.dependencies = [2usize, 0usize];
+    return false while not is_replay_err(task.check_import(edited), ReplayErr.TaskMismatch);
+    edited = artifact;
+    edited.steps = [];
+    return false while not is_replay_err(task.check_import(edited), ReplayErr.Unfinished);
+    edited = artifact;
+    edited.task.premises = [ab, a, b];
+    return false while not is_replay_err(task.check_import(edited), ReplayErr.TaskMismatch);
+    let _ = t.neg(a);
+    let changed = t.task(b, .premises = facts, .signature = [11u8, 22u8])!;
+    return false while not is_replay_err(changed.check_import(artifact), ReplayErr.TaskMismatch);
+    task.check_import(artifact)!.root == b
+}
+
+test comptime_import_recomputes_ordered_dependencies {
+    let ok = comptime { theorem_round_trip().unwrap() }
+    assert(ok);
+}

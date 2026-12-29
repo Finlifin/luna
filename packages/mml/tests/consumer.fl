@@ -1,4 +1,4 @@
-use mml.{CtInduction, CtTheory, CtV1Judgment, ReplayErr, replay}
+use mml.{CtInduction, CtTheory, CtV1Judgment, Formula, GlobalTask, Line, ReplayErr, replay}
 use std.panic.{assert, assert_eq}
 use std.prelude.*;
 
@@ -31,4 +31,22 @@ test public_induction_api {
         deps.len() == 2 and deps[0] == 0u32 and deps[1] == 2u32
     }
     assert(exact);
+}
+
+test public_global_tasks {
+    let accepted = comptime {
+        var t = CtTheory.new();
+        let a = t.atom(5u32);
+        let goal = t.implies(a, a);
+        let task = t.task(goal, .signature = [3u8]).unwrap();
+        let steps: meta.List<Line> = [Line { conclusion: a, rule: .assume }, Line { conclusion: goal, rule: .discharge(0usize) }];
+        let artifact = task.theorem(steps).unwrap();
+        task.check_import(artifact).unwrap().used_assumptions.is_empty()
+    }
+    assert(accepted);
+    let formulas = [Formula.atom(5u32), Formula.implies(0usize, 0usize)];
+    let task = GlobalTask { formulas: formulas.as_slice(), goal: 1usize }
+    let steps = [Line { conclusion: 0usize, rule: .assume }, Line { conclusion: 1usize, rule: .discharge(0usize) }];
+    let result = task.check(steps.as_slice()).unwrap();
+    assert(result.assumptions().is_empty());
 }

@@ -1,6 +1,6 @@
 use calculus.Formula;
 use deduction.{Line, Rule, derive_global, try_derive_global}
-use errors.ReplayErr;
+use errors.{Limits, ReplayErr}
 use imports.{GlobalTask, TheoremArtifact}
 use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
 use std.panic.{assert, assert_eq}
@@ -137,6 +137,9 @@ test imported_proof_replays_in_the_consumers_theory {
     let uses = [0usize, 1usize];
     let steps = [line(0usize, .fact(1usize)), line(2usize, .fact(0usize)), line(1usize, .apply(1usize, 0usize))];
     let task = GlobalTask { signature: signature.as_slice(), formulas: props.as_slice(), premises: premises.as_slice(), goal: 1usize }
+    let direct = task.check(steps.as_slice()).unwrap();
+    assert_eq(direct.assumptions().len(), 2usize);
+    assert(task.check(steps.as_slice(), .limits = Limits { steps: 2usize }) matches error ReplayErr.Budget);
     var item = TheoremArtifact { version: 1u32, task: task, steps: steps.as_slice(), dependencies: uses.as_slice() }
     assert(task.check_import(item) matches _!);
     item.task.signature = other.as_slice();
@@ -159,6 +162,11 @@ test imported_proof_replays_in_the_consumers_theory {
     do {
         let oom =
             try_derive_global<.A = FixedBufferAllocator, .allocator = tiny.ref>(props.as_slice(), premises.as_slice(), 1usize, steps.as_slice());
+        assert(oom matches error AllocErr.OutOfMemory);
+    }
+    assert_eq(tiny.live_allocations(), 0usize);
+    do {
+        let oom = task.check<.A = FixedBufferAllocator, .allocator = tiny.ref>(steps.as_slice());
         assert(oom matches error AllocErr.OutOfMemory);
     }
     assert_eq(tiny.live_allocations(), 0usize);

@@ -1,0 +1,64 @@
+use calculus.Formula;
+use comptime_dsl.{CtSequent, CtTheory, ct_derive_global, require_derived}
+use deduction.Line;
+use errors.{Limits, ReplayErr}
+use meta.{ComptimeEq, List}
+use std.prelude.*;
+
+-- Standalone derivations need no signature. Exchanging a theorem requires
+-- both parties to supply the same nonempty signature and ordered theory.
+pub struct CtGlobalTask {
+    pub signature: List<u8>,
+    pub formulas: List<Formula>,
+    pub premises: List<usize>,
+    pub goal: usize,
+}
+
+pub struct CtTheoremArtifact {
+    pub version: u32,
+    pub task: CtGlobalTask,
+    pub steps: List<Line>,
+    pub dependencies: List<usize>,
+}
+
+impl:global_task CtTheory {
+    pub comptime fn task(self, goal: usize, .premises: List<usize> = [], .signature: List<u8> = []) -> !ReplayErr CtGlobalTask {
+        CtGlobalTask { signature: signature, formulas: self.formulas()!, premises: premises, goal: goal }
+    }
+}
+
+impl CtGlobalTask {
+    pub comptime fn check(self, steps: List<Line>, .limits: Limits = Limits {}) -> !ReplayErr CtSequent {
+        ct_derive_global(self.formulas, self.premises, self.goal, steps, .limits = limits)
+    }
+
+    pub comptime fn require(self, steps: List<Line>, .limits: Limits = Limits {}) -> CtSequent {
+        require_derived(self.formulas, self.premises, self.goal, steps, .limits = limits)
+    }
+
+    comptime fn check_identity(self, limits: Limits) -> !ReplayErr void {
+        return error ReplayErr.Budget while self.signature.len().as(usize) > limits.bytes
+            or self.formulas.len().as(usize) > limits.nodes
+            or self.premises.len().as(usize) > limits.facts;
+        return error ReplayErr.TaskMismatch while self.signature.is_empty();
+    }
+
+    pub comptime fn theorem(self, steps: List<Line>, .limits: Limits = Limits {}) -> !ReplayErr CtTheoremArtifact {
+        self.check_identity(limits)!;
+        let checked = self.check(steps, .limits = limits)!;
+        CtTheoremArtifact { version: 1u32, task: self, steps: steps, dependencies: checked.used_assumptions }
+    }
+
+    pub comptime fn check_import(self, artifact: CtTheoremArtifact, .limits: Limits = Limits {}) -> !ReplayErr CtSequent {
+        return error ReplayErr.Version while artifact.version != 1u32;
+        self.check_identity(limits)!;
+        let saved = artifact.task;
+        return error ReplayErr.TaskMismatch while self.goal != saved.goal
+            or not self.signature.as(ComptimeEq).eq(saved.signature)
+            or not self.formulas.as(ComptimeEq).eq(saved.formulas)
+            or not self.premises.as(ComptimeEq).eq(saved.premises);
+        let checked = self.check(artifact.steps, .limits = limits)!;
+        return error ReplayErr.TaskMismatch while not checked.used_assumptions.as(ComptimeEq).eq(artifact.dependencies);
+        checked
+    }
+}
