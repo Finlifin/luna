@@ -1,0 +1,63 @@
+use List;
+use builtin.{Integer, Tuple, Type, bool}
+use numeric.equality.ComptimeEq;
+use numeric.ordering.ComptimeOrd;
+
+pub comptime fn is_sorted(values: List<T>) -> bool where T :- ComptimeOrd {
+    values.is_sorted_by(|a, b| a.as(ComptimeOrd).lt(b))
+}
+
+-- Strict comparisons keep the first index on ties.
+pub comptime fn argmin(values: List<T>) -> ?Integer where T :- ComptimeOrd {
+    return null while values.is_empty();
+    var best: Integer = 0;
+    for i in 1..values.len() {
+        if values[i].as(ComptimeOrd).lt(values[best]) {
+            best = i;
+        }
+    }
+    best
+}
+
+pub comptime fn argmax(values: List<T>) -> ?Integer where T :- ComptimeOrd {
+    return null while values.is_empty();
+    var best: Integer = 0;
+    for i in 1..values.len() {
+        if values[best].as(ComptimeOrd).lt(values[i]) {
+            best = i;
+        }
+    }
+    best
+}
+
+pub comptime fn minmax(values: List<T>) -> ?Tuple<T, T> where T :- ComptimeOrd {
+    return null while values.is_empty();
+    var low: Integer = 0;
+    var high: Integer = 0;
+    for i in 1..values.len() {
+        if values[i].as(ComptimeOrd).lt(values[low]) {
+            low = i;
+        } else if values[high].as(ComptimeOrd).lt(values[i]) {
+            high = i;
+        }
+    }
+    (values[low], values[high])
+}
+
+pub comptime fn partition(values: List<T>, lambda pred: %c comptime fn(T) -> bool) -> Tuple<List<T>, Integer> where T, c: Type.vars.Closure {
+    var yes: List<T> = [];
+    var no: List<T> = [];
+    for i in 0..values.len() {
+        let value = values[i];
+        if pred(value) {
+            yes.push(value);
+        } else {
+            no.push(value);
+        }
+    }
+    (yes.concat(no), yes.len())
+}
+
+pub comptime fn unique(values: List<T>) -> List<T> where T :- ComptimeEq {
+    values.dedup_by(|a, b| a.as(ComptimeEq).eq(b))
+}

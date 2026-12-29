@@ -1,0 +1,98 @@
+use mem.slice.Slice;
+use numeric.comparison.{Ord, Order}
+use primitives.{Type, usize, void}
+
+enum Combine {
+    merge_all,
+    either,
+    both,
+    left_only,
+}
+
+-- Equal keys advance both streams, preferring the left representative.
+-- A stable merge advances only the left stream until its equal run ends.
+fn combine(left: Slice<T>, right: Slice<T>, mode: Combine, lambda emit: %c fn(*T) -> void)
+where
+    T :- Ord,
+    c: Type.vars.Closure,
+    requires repeatable_scoped(emit),
+    outcomes read(left, right) and modify(emit'reach) and io_effect(),
+{
+    var i: usize = 0;
+    var j: usize = 0;
+    while i < left.len() and j < right.len() {
+        T.as(Ord).cmp(left[i], right[j]) match {
+            .less => {
+                if not (mode matches .both) {
+                    emit(left[i]);
+                }
+                i = i + 1;
+            },
+            .greater => {
+                if mode matches .merge_all or .either {
+                    emit(right[j]);
+                }
+                j = j + 1;
+            },
+            .equal => {
+                if not (mode matches .left_only) {
+                    emit(left[i]);
+                }
+                i = i + 1;
+                if not (mode matches .merge_all) {
+                    j = j + 1;
+                }
+            },
+        }
+    }
+    if not (mode matches .both) {
+        for k in i..left.len() {
+            emit(left[k]);
+        }
+    }
+    if mode matches .merge_all or .either {
+        for k in j..right.len() {
+            emit(right[k]);
+        }
+    }
+}
+
+pub fn merge(left: Slice<T>, right: Slice<T>, lambda emit: %c fn(*T) -> void)
+where
+    T :- Ord,
+    c: Type.vars.Closure,
+    requires repeatable_scoped(emit),
+    outcomes read(left, right) and modify(emit'reach) and io_effect(),
+{
+    combine(left, right, .merge_all, emit);
+}
+
+pub fn set_union(left: Slice<T>, right: Slice<T>, lambda emit: %c fn(*T) -> void)
+where
+    T :- Ord,
+    c: Type.vars.Closure,
+    requires repeatable_scoped(emit),
+    outcomes read(left, right) and modify(emit'reach) and io_effect(),
+{
+    combine(left, right, .either, emit);
+}
+
+pub fn set_intersection(left: Slice<T>, right: Slice<T>, lambda emit: %c fn(*T) -> void)
+where
+    T :- Ord,
+    c: Type.vars.Closure,
+    requires repeatable_scoped(emit),
+    outcomes read(left, right) and modify(emit'reach) and io_effect(),
+{
+    combine(left, right, .both, emit);
+}
+
+pub fn set_difference(left: Slice<T>, right: Slice<T>, lambda emit: %c fn(*T) -> void)
+where
+    T :- Ord,
+    c: Type.vars.Closure,
+    requires repeatable_scoped(emit),
+    outcomes read(left, right) and modify(emit'reach) and io_effect(),
+{
+    combine(left, right, .left_only, emit);
+}

@@ -137,3 +137,20 @@ These searches make O(log n) probes and rely on the caller to establish
 the ordering or partition. Empty lists make no calls. A boundary may equal
 the list length. See [runtime slice search](../builtin/math.md#有序切片查找)
 and the [two-stage tests](../../tests/language/math_algo.fl).
+
+### Sequence operations
+
+`equal_range` returns the half-open range of matching indices.
+`first_true(start, end, pred)` searches a false then true partition of
+`[start, end)`. `last_true` searches a true then false partition. Both accept
+negative endpoints and return null for an empty interval or an absent match.
+
+`is_sorted` permits ties. `argmin` and `argmax` choose the first matching
+index. `minmax` returns the two values. All three extrema queries return
+null on empty lists. `partition` returns a stable partition and the size of
+its true prefix as a pair. `unique` keeps the first of each adjacent run.
+
+`merge`, `set_union`, `set_intersection` and `set_difference` take two sorted
+lists and return a new list. For equal keys with multiplicities m and n they
+emit m+n, max(m,n), min(m,n) and max(m−n,0) items respectively, preferring
+the left input on ties.

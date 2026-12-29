@@ -106,3 +106,21 @@ let end = math.algo.upper_bound(values, key.ref);    -- 3
 下标为 `usize`，插入位置和分界点可等于切片长度。以上操作均使用二分查找，
 比较次数为 O(log n)，不扫描验证有序性。空切片不调用回调。
 编译期列表接口见 [meta.math.algo](../meta/math.md#ordered-list-search)。
+
+## 通用序列算法
+
+- `equal_range(values, key.ref)` 返回匹配下标的半开区间。
+  `first_true(start, end, pred)` 在先假后真的区间中查找首个真值，
+  `last_true` 在先真后假的区间中查找最后一个真值。两者都搜索
+  `[start, end)`，无须构造切片，空区间或无匹配时返回 null。
+- `is_sorted` 允许相等的相邻项。`argmin`、`argmax` 取首次出现的下标，
+  `minmax` 一次遍历返回借用的最小和最大元素。后三者在空输入上返回 null。
+- `partition(values, pred)` 将满足谓词的元素移到前部并返回其数量。
+  `unique(values)` 把每组相邻等值项的首项移到前缀并返回前缀长度。
+  两者都原地交换，保留所有元素的所有权，不保证后缀顺序。
+  变更后从所有者重新取得切片。
+- `merge(left, right, emit)` 按升序逐个交付元素指针，相等时左侧优先。
+  两个输入须已升序，回调不得保留指针或改变排序依据。相同调用形式的
+  `set_union`、`set_intersection`、`set_difference` 按多重集处理。
+  若某键在左右输入中出现 m 和 n 次，输出次数分别为 max(m,n)、min(m,n)
+  和 max(m−n,0)。这些操作均线性扫描，不分配输出存储。

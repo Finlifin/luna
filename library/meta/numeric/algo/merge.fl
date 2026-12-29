@@ -1,0 +1,70 @@
+use List;
+use builtin.{Integer, Order}
+use numeric.ordering.ComptimeOrd;
+
+enum Combine {
+    merge_all,
+    either,
+    both,
+    left_only,
+}
+
+-- Equal keys advance both streams, preferring the left representative.
+-- A stable merge advances only the left stream until its equal run ends.
+comptime fn combine(left: List<T>, right: List<T>, mode: Combine) -> List<T> where T :- ComptimeOrd {
+    var output: List<T> = [];
+    var i: Integer = 0;
+    var j: Integer = 0;
+    while i < left.len() and j < right.len() {
+        left[i].as(ComptimeOrd).cmp(right[j]) match {
+            .less => {
+                if not (mode matches .both) {
+                    output.push(left[i]);
+                }
+                i = i + 1;
+            },
+            .greater => {
+                if mode matches .merge_all or .either {
+                    output.push(right[j]);
+                }
+                j = j + 1;
+            },
+            .equal => {
+                if not (mode matches .left_only) {
+                    output.push(left[i]);
+                }
+                i = i + 1;
+                if not (mode matches .merge_all) {
+                    j = j + 1;
+                }
+            },
+        }
+    }
+    if not (mode matches .both) {
+        for k in i..left.len() {
+            output.push(left[k]);
+        }
+    }
+    if mode matches .merge_all or .either {
+        for k in j..right.len() {
+            output.push(right[k]);
+        }
+    }
+    output
+}
+
+pub comptime fn merge(left: List<T>, right: List<T>) -> List<T> where T :- ComptimeOrd {
+    combine(left, right, .merge_all)
+}
+
+pub comptime fn set_union(left: List<T>, right: List<T>) -> List<T> where T :- ComptimeOrd {
+    combine(left, right, .either)
+}
+
+pub comptime fn set_intersection(left: List<T>, right: List<T>) -> List<T> where T :- ComptimeOrd {
+    combine(left, right, .both)
+}
+
+pub comptime fn set_difference(left: List<T>, right: List<T>) -> List<T> where T :- ComptimeOrd {
+    combine(left, right, .left_only)
+}

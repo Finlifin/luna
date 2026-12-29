@@ -784,7 +784,19 @@ pub mod fmt {
 
 pub mod math {
     pub mod algo {
-        pub use numeric.algo.{BinarySearch, binary_search, binary_search_by, lower_bound, partition_point, upper_bound}
+        pub use numeric.algo.merge.{merge, set_difference, set_intersection, set_union}
+        pub use numeric.algo.search.{
+            BinarySearch,
+            binary_search,
+            binary_search_by,
+            equal_range,
+            first_true,
+            last_true,
+            lower_bound,
+            partition_point,
+            upper_bound,
+        }
+        pub use numeric.algo.sequence.{argmax, argmin, is_sorted, minmax, partition, unique}
     }
 
     pub mod consts {

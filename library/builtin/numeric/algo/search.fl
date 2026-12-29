@@ -1,6 +1,7 @@
 use mem.slice.Slice;
 use numeric.comparison.{Ord, Order}
 use primitives.{Type, bool, usize}
+use range.Range;
 
 pub use mem.slice.BinarySearch;
 
@@ -36,4 +37,46 @@ pub fn lower_bound(values: Slice<T>, needle: *T) -> usize where T :- Ord {
 
 pub fn upper_bound(values: Slice<T>, needle: *T) -> usize where T :- Ord {
     values.partition_point(|value: *T| not T.as(Ord).lt(needle, value))
+}
+
+pub fn equal_range(values: Slice<T>, needle: *T) -> Range<usize> where T :- Ord {
+    lower_bound(values, needle)..upper_bound(values, needle)
+}
+
+-- On [start, end), expect a false prefix followed by a true suffix.
+pub fn first_true(start: usize, end: usize, lambda pred: %c fn(usize) -> bool) -> ?usize
+where
+    c: Type.vars.Closure,
+    requires repeatable(pred),
+{
+    var lo = start;
+    var hi = end;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize;
+        if not pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < end { lo } else { null }
+}
+
+-- On [start, end), expect a true prefix followed by a false suffix.
+pub fn last_true(start: usize, end: usize, lambda pred: %c fn(usize) -> bool) -> ?usize
+where
+    c: Type.vars.Closure,
+    requires repeatable(pred),
+{
+    var lo = start;
+    var hi = end;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize;
+        if pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo > start { lo - 1 } else { null }
 }

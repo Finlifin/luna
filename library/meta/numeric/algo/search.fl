@@ -1,4 +1,5 @@
 use List;
+use builtin.Range;
 use builtin.{Integer, Order, Type, bool}
 use integer.div_trunc;
 use numeric.ordering.ComptimeOrd;
@@ -41,4 +42,38 @@ pub comptime fn lower_bound(values: List<T>, needle: T) -> Integer where T :- Co
 
 pub comptime fn upper_bound(values: List<T>, needle: T) -> Integer where T :- ComptimeOrd {
     values.upper_bound(needle, |a, b| a.as(ComptimeOrd).lt(b))
+}
+
+pub comptime fn equal_range(values: List<T>, needle: T) -> Range<Integer> where T :- ComptimeOrd {
+    lower_bound(values, needle)..upper_bound(values, needle)
+}
+
+-- On [start, end), expect a false prefix followed by a true suffix.
+pub comptime fn first_true(start: Integer, end: Integer, lambda pred: %c comptime fn(Integer) -> bool) -> ?Integer where c: Type.vars.Closure {
+    var lo = start;
+    var hi = end;
+    while lo < hi {
+        let mid = lo + div_trunc(hi - lo, 2);
+        if not pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < end { lo } else { null }
+}
+
+-- On [start, end), expect a true prefix followed by a false suffix.
+pub comptime fn last_true(start: Integer, end: Integer, lambda pred: %c comptime fn(Integer) -> bool) -> ?Integer where c: Type.vars.Closure {
+    var lo = start;
+    var hi = end;
+    while lo < hi {
+        let mid = lo + div_trunc(hi - lo, 2);
+        if pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo > start { lo - 1 } else { null }
 }
