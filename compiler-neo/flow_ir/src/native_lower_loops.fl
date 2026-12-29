@@ -277,6 +277,128 @@ fn subtree_jumps_to_active_loop(
     }
 }
 
+fn inst_list_has_continue_for_loop(
+    unit: *IirUnit,
+    list: InstList,
+    target_label: LocalIdx,
+    depth: u32,
+) -> bool {
+    for k in 0usize..list.len() {
+        let child? = unit.input(list, k) else { continue; }
+        return true while subtree_has_continue_for_loop(unit, child, target_label, depth);
+    }
+    false
+}
+
+-- Conservative exact check whether `inst` contains any `continue` targeting `target_label`
+-- (including through nested loops or direct effect handler arms). Returns `true` at depth cap.
+fn subtree_has_continue_for_loop(
+    unit: *IirUnit,
+    inst: IirInstId,
+    target_label: LocalIdx,
+    depth: u32,
+) -> bool {
+    return true while depth >= 64u32;
+    let next_d = depth + 1u32;
+    let view = IirInstView<.unit = unit> { id: inst }
+    view match {
+        .continue_op(lbl) => lbl == target_label,
+        .break_op(lv) => {
+            if lv.result is rv? do {
+                return subtree_has_continue_for_loop(unit, rv, target_label, next_d);
+            }
+            false
+        },
+        .return_op(maybe_val) => {
+            if maybe_val is rv? do {
+                return subtree_has_continue_for_loop(unit, rv, target_label, next_d);
+            }
+            false
+        },
+        .loop_op(inner) => subtree_has_continue_for_loop(unit, inner.body, target_label, next_d),
+        .discard(inner)
+        or .unsafe_scope(inner)
+        or .optional_present(inner)
+        or .int_neg(inner)
+        or .float_neg(inner)
+        or .logical_not(inner)
+        or .read_ptr(inner)
+        or .address_of(inner)
+        or .enum_variant_index(inner)
+        or .effect_resume(inner) => subtree_has_continue_for_loop(unit, inner, target_label, next_d),
+        .error_wrap(ew) => subtree_has_continue_for_loop(unit, ew.source, target_label, next_d),
+        .unary_conv(cv) => subtree_has_continue_for_loop(unit, cv.source, target_label, next_d),
+        .bit_slice(bs) => subtree_has_continue_for_loop(unit, bs.source, target_label, next_d),
+        .bit_window(bw) =>
+            subtree_has_continue_for_loop(unit, bw.source, target_label, next_d)
+                or subtree_has_continue_for_loop(unit, bw.start, target_label, next_d)
+                or subtree_has_continue_for_loop(unit, bw.end, target_label, next_d),
+        .bit_assign(bs)
+        or .bit_update(bs) => subtree_has_continue_for_loop(unit, bs.source, target_label, next_d),
+        .bit_write_ptr(bw) =>
+            subtree_has_continue_for_loop(unit, bw.pointer, target_label, next_d)
+                or subtree_has_continue_for_loop(unit, bw.source, target_label, next_d),
+        .field(proj)
+        or .anon_field(proj)
+        or .ptr_field(proj)
+        or .ptr_anon_field(proj) => subtree_has_continue_for_loop(unit, proj.base, target_label, next_d),
+        .int_binary(b)
+        or .float_binary(b)
+        or .scalar_cmp(b)
+        or .bit_eq(b)
+        or .and_op(b)
+        or .or_op(b)
+        or .bit_concat(b)
+        or .bit_index(b)
+        or .ptr_elem(b)
+        or .write_ptr(b) =>
+            subtree_has_continue_for_loop(unit, b.left, target_label, next_d)
+                or subtree_has_continue_for_loop(unit, b.right, target_label, next_d),
+        .let_local(st)
+        or .assign_local(st)
+        or .assign_place(st) => subtree_has_continue_for_loop(unit, st.value, target_label, next_d),
+        .let_pattern(pb) => inst_list_has_continue_for_loop(unit, pb.inputs, target_label, next_d),
+        .block(blk) => inst_list_has_continue_for_loop(unit, blk.statements, target_label, next_d),
+        .if_op(br) => {
+            return true while subtree_has_continue_for_loop(unit, br.condition, target_label, next_d);
+            return true while subtree_has_continue_for_loop(unit, br.yes, target_label, next_d);
+            if br.no is no_id? do {
+                return subtree_has_continue_for_loop(unit, no_id, target_label, next_d);
+            }
+            false
+        },
+        .match_op(sw) =>
+            subtree_has_continue_for_loop(unit, sw.scrutinee, target_label, next_d)
+                or inst_list_has_continue_for_loop(unit, sw.branches, target_label, next_d),
+        .cleanup_scope(cl) => subtree_has_continue_for_loop(unit, cl.value, target_label, next_d),
+        .effect_computation(h)
+        or .effect_run(h)
+        or .effect_handle(h) =>
+            subtree_has_continue_for_loop(unit, h.computation, target_label, next_d)
+                or inst_list_has_continue_for_loop(unit, h.handlers, target_label, next_d),
+        .effect_request(er) => inst_list_has_continue_for_loop(unit, er.arguments, target_label, next_d),
+        .error_elim(ec) =>
+            subtree_has_continue_for_loop(unit, ec.source, target_label, next_d)
+                or subtree_has_continue_for_loop(unit, ec.success, target_label, next_d)
+                or inst_list_has_continue_for_loop(unit, ec.handlers, target_label, next_d),
+        .call_direct(c)
+        or .intrinsic(c) => inst_list_has_continue_for_loop(unit, c.arguments, target_label, next_d),
+        .call_indirect(ind) =>
+            subtree_has_continue_for_loop(unit, ind.callee, target_label, next_d)
+                or inst_list_has_continue_for_loop(unit, ind.arguments, target_label, next_d),
+        .dyn_cast(dc) => inst_list_has_continue_for_loop(unit, dc.arguments, target_label, next_d),
+        .dyn_call(dc) => inst_list_has_continue_for_loop(unit, dc.arguments, target_label, next_d),
+        .tuple_value(items)
+        or .array_value(items) => inst_list_has_continue_for_loop(unit, items, target_label, next_d),
+        .anon_record(ops) => inst_list_has_continue_for_loop(unit, ops.inputs, target_label, next_d),
+        .record_value(c)
+        or .variant_value(c)
+        or .union_init(c) => inst_list_has_continue_for_loop(unit, c.fields, target_label, next_d),
+        .closure(cl) => inst_list_has_continue_for_loop(unit, cl.captures, target_label, next_d),
+        _ => false,
+    }
+}
+
 fn is_plain_break_for_loop(unit: *IirUnit, inst: IirInstId, target_label: LocalIdx) -> bool {
     let view = IirInstView<.unit = unit> { id: inst }
     view match {
@@ -408,7 +530,9 @@ impl:loops FlowLowerer {
     ) {
         let c = self.emit_const_int(rid, self.ty_u64.*, flag_val, span);
         self.emit_mem_store(rid, cont_slot, c, self.ty_u64.*, 0i32, false, span, origin);
-        self.emit_mem_store(rid, iter_active_slot, c, self.ty_u64.*, 0i32, false, span, origin);
+        if iter_active_slot != cont_slot {
+            self.emit_mem_store(rid, iter_active_slot, c, self.ty_u64.*, 0i32, false, span, origin);
+        }
     }
 
     fn active_loop_guard_slot_for(*self, inst: IirInstId) -> ?FlowValId {
@@ -1933,7 +2057,13 @@ impl:loops FlowLowerer {
             pv
         } else {
             let cont_slot = self.alloc_root_stack_slot(8u32, span);
-            let iter_active_slot = self.alloc_root_stack_slot(8u32, span);
+            let needs_separate_active =
+                subtree_has_continue_for_loop(self.unit.*, cycle.body, cycle.label, 0u32);
+            let iter_active_slot = if needs_separate_active {
+                self.alloc_root_stack_slot(8u32, span)
+            } else {
+                cont_slot
+            }
             self
                 .loops
                 .push(
@@ -1981,7 +2111,9 @@ impl:loops FlowLowerer {
                 self.emit_mem_store(rid, cs, next, self.ty_u64.*, 0i32, false, span, inst);
             }
             if lp.iter_active_slot is active? do {
-                self.emit_mem_store(rid, active, zero, self.ty_u64.*, 0i32, false, span, inst);
+                if lp.cont_slot != active {
+                    self.emit_mem_store(rid, active, zero, self.ty_u64.*, 0i32, false, span, inst);
+                }
             }
         }
     }

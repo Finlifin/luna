@@ -8,7 +8,8 @@
 use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId, FlowValId}
 use luna_pool.TypeId;
-use ops.{FlowOpKind, RegionKind}
+use mem2reg_simd.is_simd_packet_value;
+use ops.{FlowOpKind, RegionKind, SimdMemMode}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -44,8 +45,10 @@ impl Mem2RegReport {
 struct SlotInfo {
     nid: FlowNodeId,
     default_ty: TypeId,
+    slot_size: u64,
     width_hint: u32,
     integer_loads: bool,
+    is_simd: bool,
     promotable: bool,
     has_any_load: bool,
 }
@@ -258,6 +261,20 @@ where
                     }
                 }
             },
+            .simd_mem => {
+                if graph.decode_packet(nid) is pkt? do {
+                    if graph.packet_aux(pkt, 0usize) == SimdMemMode.storeu.code() {
+                        if graph.packet_val_in(pkt, 0usize) is ptr_v? do {
+                            if find_slot_index(slots, ptr_v) is sidx? do {
+                                let info = slots[sidx].*;
+                                if info.promotable and info.is_simd and info.has_any_load {
+                                    written.set(sidx, true);
+                                }
+                            }
+                        }
+                    }
+                }
+            },
             .gamma_branch => {
                 if graph.decode_packet(nid) is pkt? do {
                     if graph.packet_aux(pkt, 0usize).and_then(|r: u32| FlowRegionId.new(r)) is tr? do {
@@ -324,6 +341,20 @@ where
                         if find_slot_index(slots, ptr_v) is sidx? do {
                             if slots[sidx].*.promotable {
                                 out_read.set(sidx, true);
+                            }
+                        }
+                    }
+                }
+            },
+            .simd_mem => {
+                if graph.decode_packet(nid) is pkt? do {
+                    if graph.packet_aux(pkt, 0usize) == SimdMemMode.loadu.code() {
+                        if graph.packet_val_in(pkt, 0usize) is ptr_v? do {
+                            if find_slot_index(slots, ptr_v) is sidx? do {
+                                let info = slots[sidx].*;
+                                if info.promotable and info.is_simd {
+                                    out_read.set(sidx, true);
+                                }
                             }
                         }
                     }
@@ -452,8 +483,10 @@ where
                 SlotInfo {
                     nid: nid,
                     default_ty: hot.result_ty,
+                    slot_size: hot.data,
                     width_hint: 0u32,
                     integer_loads: true,
+                    is_simd: false,
                     promotable: not slot_in_catch,
                     has_any_load: false,
                 },
@@ -511,16 +544,54 @@ where
                     and not hot.flags.is_volatile
                     and disp == 0u32;
 
+            let simd_mode = graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX);
+            let simd_w = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+            let simd_disp = graph.packet_aux(pkt, 2usize).unwrap_or(u32.MAX);
+            let simd_shape_ok =
+                hot.op.code() == FlowOpKind.simd_mem.code()
+                    and k == 0usize
+                    and not hot.flags.is_volatile
+                    and (info.slot_size == 16u64 or info.slot_size == 32u64)
+                    and simd_w.as(u64) == info.slot_size
+                    and simd_disp == 0u32
+                    and graph.env_of(nid).unwrap().is_empty();
+            let is_valid_simd_load =
+                simd_shape_ok
+                    and simd_mode == SimdMemMode.loadu.code()
+                    and pkt.val_in.len_usize() == 1usize
+                    and pkt.val_out_tys.len_usize() == 1usize;
+            let is_valid_simd_store =
+                simd_shape_ok
+                    and simd_mode == SimdMemMode.storeu.code()
+                    and pkt.val_in.len_usize() == 2usize
+                    and pkt.val_out_tys.is_empty()
+                    and is_simd_packet_value(graph, graph.packet_val_in(pkt, 1usize).unwrap(), simd_w);
+
             if is_valid_load or is_valid_store {
-                if is_valid_load {
-                    info.integer_loads = info.integer_loads and is_pad_safe_scalar_ty(hot.result_ty);
-                    info.has_any_load = true;
+                if info.is_simd {
+                    info.promotable = false;
+                } else {
+                    if is_valid_load {
+                        info.integer_loads = info.integer_loads and is_pad_safe_scalar_ty(hot.result_ty);
+                        info.has_any_load = true;
+                    }
+                    if width != 0u32 {
+                        if info.width_hint == 0u32 {
+                            info.width_hint = width;
+                        } else if info.width_hint != width {
+                            info.promotable = false;
+                        }
+                    }
                 }
-                if width != 0u32 {
-                    if info.width_hint == 0u32 {
-                        info.width_hint = width;
-                    } else if info.width_hint != width {
-                        info.promotable = false;
+            } else if is_valid_simd_load or is_valid_simd_store {
+                if info.width_hint != 0u32 and not info.is_simd {
+                    info.promotable = false;
+                } else {
+                    info.is_simd = true;
+                    info.integer_loads = false;
+                    info.width_hint = simd_w;
+                    if is_valid_simd_load {
+                        info.has_any_load = true;
                     }
                 }
             } else {
@@ -576,6 +647,28 @@ where
                         if find_slot_index(slots.as_slice(), ptr_v) is sidx? do {
                             if slots[sidx].*.promotable and slots[sidx].*.has_any_load {
                                 defined.set(sidx, true);
+                            }
+                        }
+                    }
+                }
+            },
+            .simd_mem => {
+                if graph.decode_packet(nid) is pkt? do {
+                    let mode = graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX);
+                    if graph.packet_val_in(pkt, 0usize) is ptr_v? do {
+                        if find_slot_index(slots.as_slice(), ptr_v) is sidx? do {
+                            let info = slots[sidx].*;
+                            if info.promotable and info.is_simd {
+                                if mode == SimdMemMode.loadu.code() {
+                                    if not defined[sidx].* {
+                                        var next = info;
+                                        next.promotable = false;
+                                        slots.set(sidx, next);
+                                        rejected_any = true;
+                                    }
+                                } else if mode == SimdMemMode.storeu.code() and info.has_any_load {
+                                    defined.set(sidx, true);
+                                }
                             }
                         }
                     }
@@ -818,7 +911,10 @@ where
                             -- next execution overwrite the previous value, even
                             -- when an intervening branch forwards it unchanged.
                             -- Retain the copy unless the fields were split.
-                            let wide_carry = slots[s].*.has_any_load and slots[s].*.width_hint > 8u32;
+                            let wide_carry =
+                                slots[s].*.has_any_load
+                                    and slots[s].*.width_hint > 8u32
+                                    and not slots[s].*.is_simd;
                             if not theta_compatible or not defined[s].* or wide_carry {
                                 var info = slots[s].*;
                                 info.promotable = false;

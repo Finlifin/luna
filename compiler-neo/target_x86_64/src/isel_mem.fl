@@ -656,13 +656,15 @@ where
             )
         }
 
-        -- Zero-copy `vec256` projection (e.g. `Simd<u8, N>.raw` at offset 0).
+        -- Zero-copy `vec256`/`vec128` projection (e.g. `Simd<u8, N>.raw` at offset 0).
         if not is_addr and byte_off == 0u32 and width_bytes >= 16u32 {
             if self.lookup_existing_val_vreg(src_v) is ev? do {
-                if self.func.vreg_class(ev) == RegClass.vec256 {
-                    self.try_ensure_node(out_slot)!;
-                    self.node_to_vreg.set(out_slot, ev);
-                    return;
+                if self.func.vreg_class(ev) is ec? do {
+                    if ec == RegClass.vec256 or ec == RegClass.vec128 {
+                        self.try_ensure_node(out_slot)!;
+                        self.node_to_vreg.set(out_slot, ev);
+                        return;
+                    }
                 }
             }
         }
@@ -1045,73 +1047,75 @@ where
             0u16
         }
 
-        -- Direct `vec256` store to 16B/32B memory slot (with SIB folding + zero GPR64/YMM class collision!).
+        -- Direct `vec256`/`vec128` store to 16B/32B memory slot (with SIB folding + zero GPR64/YMM class collision!).
         if width_hint == 16u32 or width_hint == 32u32 {
             if self.lookup_existing_val_vreg(val_v) is vv? do {
-                if self.func.vreg_class(vv) == RegClass.vec256 {
-                    var vf = MachInstFlags.empty();
-                    vf.has_mem_write = true;
-                    if self.sib_base_of(ptr_v) is sb? do {
-                        if
-                            checked_add_disp(
-                                self.node_sib_disp.get(ptr_slot).unwrap(),
-                                extra_disp,
-                            ) is sdisp? do
-                        {
-                            let si = self.node_sib_idx.get(ptr_slot).unwrap().unwrap();
-                            let sc = self.node_sib_scale.get(ptr_slot).unwrap();
-                            let sib_vop = if width_hint == 16u32 {
-                                X86MachOp.vmovdqu_mx_sib
-                            } else {
-                                X86MachOp.vmovdqu_my_sib
+                if self.func.vreg_class(vv) is vcls? do {
+                    if vcls == RegClass.vec256 or (vcls == RegClass.vec128 and width_hint == 16u32) {
+                        var vf = MachInstFlags.empty();
+                        vf.has_mem_write = true;
+                        if self.sib_base_of(ptr_v) is sb? do {
+                            if
+                                checked_add_disp(
+                                    self.node_sib_disp.get(ptr_slot).unwrap(),
+                                    extra_disp,
+                                ) is sdisp? do
+                            {
+                                let si = self.node_sib_idx.get(ptr_slot).unwrap().unwrap();
+                                let sc = self.node_sib_scale.get(ptr_slot).unwrap();
+                                let sib_vop = if width_hint == 16u32 {
+                                    X86MachOp.vmovdqu_mx_sib
+                                } else {
+                                    X86MachOp.vmovdqu_my_sib
+                                }
+                                let vid = self
+                                    .func
+                                    .try_push_inst(
+                                        sib_vop.code(),
+                                        [
+                                            MachOperand.use_reg(sb, RegClass.gpr64),
+                                            MachOperand.use_reg(si, RegClass.gpr64),
+                                            MachOperand.use_reg(vv, vcls),
+                                            MachOperand.imm_i32(sc.as(i32)),
+                                            MachOperand.imm_i32(sdisp),
+                                        ].as_slice(),
+                                        .flags = vf,
+                                        .mem_chain = mem_chain,
+                                    )! {
+                                    _ => return error X86CodegenErr.MachIrFailure,
+                                }
+                                insts.try_push(vid)!;
+                                return;
                             }
-                            let vid = self
-                                .func
-                                .try_push_inst(
-                                    sib_vop.code(),
-                                    [
-                                        MachOperand.use_reg(sb, RegClass.gpr64),
-                                        MachOperand.use_reg(si, RegClass.gpr64),
-                                        MachOperand.use_reg(vv, RegClass.vec256),
-                                        MachOperand.imm_i32(sc.as(i32)),
-                                        MachOperand.imm_i32(sdisp),
-                                    ].as_slice(),
-                                    .flags = vf,
-                                    .mem_chain = mem_chain,
-                                )! {
-                                _ => return error X86CodegenErr.MachIrFailure,
-                            }
-                            insts.try_push(vid)!;
-                            return;
                         }
+                        let (base_r, total_disp) = if self.ptr_field_base_of(ptr_v) is pb? do {
+                            if
+                                checked_add_disp(
+                                    self.node_ptr_field_disp.get(ptr_slot).unwrap(),
+                                    extra_disp,
+                                ) is nd? do
+                            { (pb, nd) } else { (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp) }
+                        } else {
+                            (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp)
+                        }
+                        let vop = if width_hint == 16u32 { X86MachOp.vmovdqu_mx } else { X86MachOp.vmovdqu_my }
+                        let vid = self
+                            .func
+                            .try_push_inst(
+                                vop.code(),
+                                [
+                                    MachOperand.use_reg(base_r, RegClass.gpr64),
+                                    MachOperand.use_reg(vv, vcls),
+                                    MachOperand.imm_i32(total_disp),
+                                ].as_slice(),
+                                .flags = vf,
+                                .mem_chain = mem_chain,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(vid)!;
+                        return;
                     }
-                    let (base_r, total_disp) = if self.ptr_field_base_of(ptr_v) is pb? do {
-                        if
-                            checked_add_disp(
-                                self.node_ptr_field_disp.get(ptr_slot).unwrap(),
-                                extra_disp,
-                            ) is nd? do
-                        { (pb, nd) } else { (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp) }
-                    } else {
-                        (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp)
-                    }
-                    let vop = if width_hint == 16u32 { X86MachOp.vmovdqu_mx } else { X86MachOp.vmovdqu_my }
-                    let vid = self
-                        .func
-                        .try_push_inst(
-                            vop.code(),
-                            [
-                                MachOperand.use_reg(base_r, RegClass.gpr64),
-                                MachOperand.use_reg(vv, RegClass.vec256),
-                                MachOperand.imm_i32(total_disp),
-                            ].as_slice(),
-                            .flags = vf,
-                            .mem_chain = mem_chain,
-                        )! {
-                        _ => return error X86CodegenErr.MachIrFailure,
-                    }
-                    insts.try_push(vid)!;
-                    return;
                 }
             }
         }
@@ -1382,12 +1386,14 @@ where
         if k == 1usize or hot.op == .union_make {
             let v0 = graph.packet_val_in(pkt, 0usize).unwrap();
 
-            -- Zero-copy `vec256` wrapper struct (e.g. `Simd<u8, N> { raw: v_vec }`).
+            -- Zero-copy `vec256`/`vec128` wrapper struct (e.g. `Simd<u8, N> { raw: v_vec }`).
             if self.lookup_existing_val_vreg(v0) is ev? do {
-                if self.func.vreg_class(ev) == RegClass.vec256 {
-                    self.try_ensure_node(out_slot)!;
-                    self.node_to_vreg.set(out_slot, ev);
-                    return;
+                if self.func.vreg_class(ev) is ec? do {
+                    if ec == RegClass.vec256 or ec == RegClass.vec128 {
+                        self.try_ensure_node(out_slot)!;
+                        self.node_to_vreg.set(out_slot, ev);
+                        return;
+                    }
                 }
             }
             let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;

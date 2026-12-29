@@ -2988,16 +2988,18 @@ where
             let then_rid? = then_rid_opt else { return error X86CodegenErr.MalformedFlowGraph; }
             let else_rid? = else_rid_opt else { return error X86CodegenErr.MalformedFlowGraph; }
 
-            -- Pre-bind `vec256` branch region args so vector values stay in YMM registers across `gamma_branch`!
+            -- Pre-bind `vec256`/`vec128` branch region args so vector values stay in YMM/XMM registers across `gamma_branch`!
             for arm_rid in [then_rid, else_rid] {
                 if graph.region_row(arm_rid) is arow? do {
                     for ai in 0usize..arow.args.len_usize() {
                         if graph.packet_val_in(pkt, 1usize + ai) is av? do {
                             if self.lookup_existing_val_vreg(av) is avr? do {
-                                if self.func.vreg_class(avr) == RegClass.vec256 {
-                                    if graph.extra_word(arow.args.start_usize() + ai) is raw_a? do {
-                                        if FlowValId.new(raw_a) is afv? do {
-                                            let _ = self.try_get_val_vreg(afv, RegClass.vec256)!;
+                                if self.func.vreg_class(avr) is arc? do {
+                                    if arc == RegClass.vec256 or arc == RegClass.vec128 {
+                                        if graph.extra_word(arow.args.start_usize() + ai) is raw_a? do {
+                                            if FlowValId.new(raw_a) is afv? do {
+                                                let _ = self.try_get_val_vreg(afv, arc)!;
+                                            }
                                         }
                                     }
                                 }
@@ -3246,13 +3248,19 @@ where
                             null
                         }
                         if (not t_alive or tfv_opt.is_some()) and (not e_alive or efv_opt.is_some()) {
-                            let t_is_vec =
-                                tfv_opt.and_then(|fv| self.lookup_existing_val_vreg(fv)).map(|v|
-                                    self.func.vreg_class(v) == RegClass.vec256).unwrap_or(false);
-                            let e_is_vec =
-                                efv_opt.and_then(|fv| self.lookup_existing_val_vreg(fv)).map(|v|
-                                    self.func.vreg_class(v) == RegClass.vec256).unwrap_or(false);
-                            let rc = if t_is_vec or e_is_vec { RegClass.vec256 } else { RegClass.gpr64 }
+                            let t_rc =
+                                tfv_opt.and_then(|fv| self.lookup_existing_val_vreg(fv)).and_then(|v|
+                                    self.func.vreg_class(v));
+                            let e_rc =
+                                efv_opt.and_then(|fv| self.lookup_existing_val_vreg(fv)).and_then(|v|
+                                    self.func.vreg_class(v));
+                            let rc = if t_rc == RegClass.vec256 or e_rc == RegClass.vec256 {
+                                RegClass.vec256
+                            } else if t_rc == RegClass.vec128 or e_rc == RegClass.vec128 {
+                                RegClass.vec128
+                            } else {
+                                RegClass.gpr64
+                            }
                             let pv = if ri == 0usize {
                                 self.try_get_node_vreg(out_slot, rc)!
                             } else {
@@ -3264,17 +3272,17 @@ where
                             }
                             join_params.try_push(pv)!;
                             if tfv_opt is tfv? do {
-                                if rc == RegClass.vec256 {
+                                if rc == RegClass.vec256 or rc == RegClass.vec128 {
                                     t_edge.try_push(self.try_get_val_as_vec256(t_tail_insts.ref, tfv)!)!;
                                 } else {
-                                    t_edge.try_push(self.try_get_val_vreg(tfv, RegClass.gpr64)!)!;
+                                    t_edge.try_push(self.try_get_val_vreg(tfv, rc)!)!;
                                 }
                             }
                             if efv_opt is efv? do {
-                                if rc == RegClass.vec256 {
+                                if rc == RegClass.vec256 or rc == RegClass.vec128 {
                                     e_edge.try_push(self.try_get_val_as_vec256(e_tail_insts.ref, efv)!)!;
                                 } else {
-                                    e_edge.try_push(self.try_get_val_vreg(efv, RegClass.gpr64)!)!;
+                                    e_edge.try_push(self.try_get_val_vreg(efv, rc)!)!;
                                 }
                             }
                         }
@@ -4324,11 +4332,49 @@ where
 
         let sw_want_res = if min_res == usize.MAX { 0usize } else { (sw_max_extra + 1usize).min(min_res) }
         var join_params = Vec<VReg, .A = A, .allocator = alloc>.new();
+        var join_rcs = Vec<RegClass, .A = A, .allocator = alloc>.new();
         for ri in 0usize..sw_want_res {
+            var jrc = RegClass.gpr64;
+            for ci in 0usize..num_cases {
+                continue while block_has_terminator(self.func, arm_exits.get(ci).unwrap());
+                if graph.region_row(arm_rids.get(ci).unwrap()) is arow? do {
+                    if
+                        graph
+                            .extra_word(arow.results.start_usize() + ri)
+                            .and_then(|w| FlowValId.new(w))
+                            .and_then(|fv| self.lookup_existing_val_vreg(fv))
+                            .and_then(|v| self.func.vreg_class(v)) is arc?
+                    do {
+                        if arc == RegClass.vec256 or (arc == RegClass.vec128 and jrc == RegClass.gpr64) {
+                            jrc = arc;
+                        }
+                    }
+                }
+            }
+            if def_exit_opt is dexit? do {
+                if not block_has_terminator(self.func, dexit) {
+                    if def_rid_opt is drid? do {
+                        if graph.region_row(drid) is drow? do {
+                            if
+                                graph
+                                    .extra_word(drow.results.start_usize() + ri)
+                                    .and_then(|w| FlowValId.new(w))
+                                    .and_then(|fv| self.lookup_existing_val_vreg(fv))
+                                    .and_then(|v| self.func.vreg_class(v)) is drc?
+                            do {
+                                if drc == RegClass.vec256 or (drc == RegClass.vec128 and jrc == RegClass.gpr64) {
+                                    jrc = drc;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            join_rcs.try_push(jrc)!;
             let pv = if ri == 0usize {
-                self.try_get_node_vreg(out_slot, RegClass.gpr64)!
+                self.try_get_node_vreg(out_slot, jrc)!
             } else {
-                let ev = self.func.try_new_vreg(RegClass.gpr64)! {
+                let ev = self.func.try_new_vreg(jrc)! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
                 self.try_record_region_extra_out(out_slot, ri, ev)!;
@@ -4345,9 +4391,10 @@ where
                     let arid = arm_rids.get(ci).unwrap();
                     if graph.region_row(arid) is arow? do {
                         for ri in 0usize..sw_want_res {
+                            let jrc = join_rcs.get(ri).unwrap();
                             if graph.extra_word(arow.results.start_usize() + ri) is aw? do {
                                 if FlowValId.new(aw) is afv? do {
-                                    a_edge.try_push(self.try_get_val_vreg(afv, RegClass.gpr64)!)!;
+                                    a_edge.try_push(self.try_get_val_vreg(afv, jrc)!)!;
                                 }
                             }
                         }
@@ -4379,9 +4426,10 @@ where
                     if def_rid_opt is drid? do {
                         if graph.region_row(drid) is drow? do {
                             for ri in 0usize..sw_want_res {
+                                let jrc = join_rcs.get(ri).unwrap();
                                 if graph.extra_word(drow.results.start_usize() + ri) is dw? do {
                                     if FlowValId.new(dw) is dfv? do {
-                                        d_edge.try_push(self.try_get_val_vreg(dfv, RegClass.gpr64)!)!;
+                                        d_edge.try_push(self.try_get_val_vreg(dfv, jrc)!)!;
                                     }
                                 }
                             }
@@ -4986,26 +5034,28 @@ where
             }
         }
 
-        -- Pre-bind loop-carried `RegClass.vec256` accumulator params before lowering `body_rid`
-        -- so vector accumulators stay in coalesced YMM registers with ZERO stack traffic or `vmovdqu` copies!
-        var loop_param_is_vec = Vec<bool, .A = A, .allocator = alloc>.new();
+        -- Pre-bind loop-carried `RegClass.vec256` / `RegClass.vec128` accumulator params before
+        -- lowering `body_rid` so vector accumulators stay in coalesced YMM/XMM registers with ZERO stack traffic!
+        var loop_param_rc = Vec<RegClass, .A = A, .allocator = alloc>.new();
         for ai in 0usize..n_body_args {
-            var is_vec = false;
+            var p_rc = RegClass.gpr64;
             if agg_sizes.get(ai).unwrap() == 0u32 {
                 if graph.packet_val_in(pkt, ai) is init_fv? do {
                     if self.lookup_existing_val_vreg(init_fv) is init_vr? do {
-                        if self.func.vreg_class(init_vr) == RegClass.vec256 {
-                            is_vec = true;
-                            if graph.extra_word(body_row.args.start_usize() + ai) is raw_a? do {
-                                if FlowValId.new(raw_a) is afv? do {
-                                    let _ = self.try_get_val_vreg(afv, RegClass.vec256)!;
+                        if self.func.vreg_class(init_vr) is init_rc? do {
+                            if init_rc == RegClass.vec256 or init_rc == RegClass.vec128 {
+                                p_rc = init_rc;
+                                if graph.extra_word(body_row.args.start_usize() + ai) is raw_a? do {
+                                    if FlowValId.new(raw_a) is afv? do {
+                                        let _ = self.try_get_val_vreg(afv, init_rc)!;
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-            loop_param_is_vec.try_push(is_vec)!;
+            loop_param_rc.try_push(p_rc)!;
         }
 
         -- Disable `latch_guard` threading whenever carried aggregates exist so backedge copies always run.
@@ -5061,11 +5111,15 @@ where
                     self.try_emit_multiword_copy(bb.insts, c_ptr, 0i32, init_r, 0i32, agg_sz, 0u16)!;
                     bb.edge_args.try_push(c_ptr)!;
                 } else {
-                    let want_vec = ai < loop_param_is_vec.len() and loop_param_is_vec.get(ai).unwrap();
-                    if want_vec {
+                    let want_rc = if ai < loop_param_rc.len() {
+                        loop_param_rc.get(ai).unwrap()
+                    } else {
+                        RegClass.gpr64
+                    }
+                    if want_rc == RegClass.vec256 or want_rc == RegClass.vec128 {
                         bb.edge_args.try_push(self.try_get_val_as_vec256(bb.insts, init_fv)!)!;
                     } else {
-                        bb.edge_args.try_push(self.try_get_val_vreg(init_fv, RegClass.gpr64)!)!;
+                        bb.edge_args.try_push(self.try_get_val_vreg(init_fv, want_rc)!)!;
                     }
                 }
             }
@@ -5228,11 +5282,16 @@ where
                 if 1usize + ai < res_len {
                     if graph.extra_word(res_base + 1usize + ai) is next_raw? do {
                         if FlowValId.new(next_raw) is next_fv? do {
-                            let want_vec =
-                                ai < loop_param_is_vec.len() and loop_param_is_vec.get(ai).unwrap();
-                            if want_vec {
+                            let want_rc = if ai < loop_param_rc.len() {
+                                loop_param_rc.get(ai).unwrap()
+                            } else {
+                                RegClass.gpr64
+                            }
+                            if want_rc == RegClass.vec256 {
                                 back_edge_args
                                     .try_push(self.try_get_val_as_vec256(back_insts.ref, next_fv)!)!;
+                            } else if want_rc == RegClass.vec128 {
+                                back_edge_args.try_push(self.try_get_val_vreg(next_fv, RegClass.vec128)!)!;
                             } else {
                                 back_edge_args
                                     .try_push(
