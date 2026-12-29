@@ -22,7 +22,7 @@ use emit_mach_inst.{
     try_emit_mach_inst,
     try_emit_pending_inline_tables,
     try_emit_pending_inline_tables_in_sec,
-    try_emit_phys_move,
+    try_emit_phys_move_with_tables,
 }
 use encode.{CodeBuffer, ResolvedCode}
 use errors.X86CodegenErr;
@@ -427,6 +427,7 @@ fn try_emit_edge_copies_for(
     from_bb: MachBlockId,
     to_bb: MachBlockId,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
+    tables: *Vec<PendingInlineTable, .A = A, .allocator = alloc>,
     .use_vex: bool = true,
     .branch: ?MachInstId = null,
 ) -> ![AllocErr, X86CodegenErr] void
@@ -444,7 +445,7 @@ where
         if branch is id? do {
             continue while func.branch_successor(from_bb, to_bb, id) != ec.succ_pos;
         }
-        try_emit_phys_move(func, code, ec.src, ec.dst, ec.reg_class, .use_vex = use_vex)!;
+        try_emit_phys_move_with_tables(func, code, ec.src, ec.dst, ec.reg_class, tables, .use_vex = use_vex)!;
     }
 }
 
@@ -1205,6 +1206,7 @@ fn try_handle_term_edge_split(
     block_sec: *Vec<u16, .A = A, .allocator = alloc>,
     bb_labels: *Vec<LabelId, .A = A, .allocator = alloc>,
     epilogue: ?SharedEpilogue,
+    pending_tables: *Vec<PendingInlineTable, .A = A, .allocator = alloc>,
     cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
     .use_vex: bool = true,
@@ -1240,7 +1242,15 @@ where
 
     if term_op == .jmp {
         let target_bb? = ops[0usize].*.as_block() else { return false; }
-        try_emit_edge_copies_for(func, b_id, target_bb, code, .use_vex = use_vex, .branch = inst_id)!;
+        try_emit_edge_copies_for(
+            func,
+            b_id,
+            target_bb,
+            code,
+            pending_tables,
+            .use_vex = use_vex,
+            .branch = inst_id,
+        )!;
         return pos + 1usize == inst_len
             and placement[bi].*.following == placement[target_bb.index()].*.destination
             and not has_non_noop_edit_at(func, index, b_id, pos, false);
@@ -1260,7 +1270,15 @@ where
             },
         }
         map_enc(code.try_jcc_label(inv_cc, skip_lbl))!;
-        try_emit_edge_copies_for(func, b_id, taken_bb, code, .use_vex = use_vex, .branch = inst_id)!;
+        try_emit_edge_copies_for(
+            func,
+            b_id,
+            taken_bb,
+            code,
+            pending_tables,
+            .use_vex = use_vex,
+            .branch = inst_id,
+        )!;
         let ti = taken_bb.index();
         try_emit_jmp_target(
             cur_sec,
@@ -1735,7 +1753,15 @@ where
                     e => return error X86CodegenErr.EncodeFailure(e),
                 }
                 let before_len = code.len();
-                try_emit_phys_move(func, code, src, ed.dst, ed.reg_class, .use_vex = use_vex)!;
+                try_emit_phys_move_with_tables(
+                    func,
+                    code,
+                    src,
+                    ed.dst,
+                    ed.reg_class,
+                    pending_tables,
+                    .use_vex = use_vex,
+                )!;
                 let patch_len = code.len() - before_len;
                 if patch_len > 0usize and patch_len <= u16.MAX.as(usize) {
                     pending_call_patches
@@ -1751,7 +1777,15 @@ where
                         )!;
                 }
             } else {
-                try_emit_phys_move(func, code, src, ed.dst, ed.reg_class, .use_vex = use_vex)!;
+                try_emit_phys_move_with_tables(
+                    func,
+                    code,
+                    src,
+                    ed.dst,
+                    ed.reg_class,
+                    pending_tables,
+                    .use_vex = use_vex,
+                )!;
             }
         }
         if end == start + 1usize {
@@ -1762,7 +1796,15 @@ where
                     -- The removed scratch definition has no live uses.
                     scratch = ScalarScratch {}
                     let src = reloads.edit_source(func, store);
-                    try_emit_phys_move(func, code, src, store.dst, store.reg_class, .use_vex = use_vex)!;
+                    try_emit_phys_move_with_tables(
+                        func,
+                        code,
+                        src,
+                        store.dst,
+                        store.reg_class,
+                        pending_tables,
+                        .use_vex = use_vex,
+                    )!;
                     continue;
                 }
             }
@@ -1787,7 +1829,7 @@ where
                     cross_fixups,
                     code,
                 )!;
-                try_emit_edge_copies_for(func, b_id, next, code, .use_vex = use_vex)!;
+                try_emit_edge_copies_for(func, b_id, next, code, pending_tables, .use_vex = use_vex)!;
                 return;
             }
         }
@@ -1795,7 +1837,14 @@ where
             if pos == hoist_pos {
                 reloads.known = 0u32;
                 scratch = ScalarScratch {}
-                try_emit_edge_copies_for(func, b_id, hoisted_taken_bb, code, .use_vex = use_vex)!;
+                try_emit_edge_copies_for(
+                    func,
+                    b_id,
+                    hoisted_taken_bb,
+                    code,
+                    pending_tables,
+                    .use_vex = use_vex,
+                )!;
             }
             if pos + 2usize == n_inst {
                 skip_split_for_hoisted_jcc = true;
@@ -1817,6 +1866,7 @@ where
                 block_sec,
                 bb_labels,
                 epilogue,
+                pending_tables,
                 cross_fixups,
                 code,
                 .use_vex = use_vex,
@@ -1972,7 +2022,15 @@ where
                     e => return error X86CodegenErr.EncodeFailure(e),
                 }
                 let before_len = code.len();
-                try_emit_phys_move(func, code, src, ed.dst, ed.reg_class, .use_vex = use_vex)!;
+                try_emit_phys_move_with_tables(
+                    func,
+                    code,
+                    src,
+                    ed.dst,
+                    ed.reg_class,
+                    pending_tables,
+                    .use_vex = use_vex,
+                )!;
                 let patch_len = code.len() - before_len;
                 if patch_len > 0usize and patch_len <= u16.MAX.as(usize) {
                     pending_call_patches
@@ -1988,7 +2046,15 @@ where
                         )!;
                 }
             } else {
-                try_emit_phys_move(func, code, src, ed.dst, ed.reg_class, .use_vex = use_vex)!;
+                try_emit_phys_move_with_tables(
+                    func,
+                    code,
+                    src,
+                    ed.dst,
+                    ed.reg_class,
+                    pending_tables,
+                    .use_vex = use_vex,
+                )!;
             }
         }
     }

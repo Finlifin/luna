@@ -466,6 +466,17 @@ impl RegTargetConfig {
         }
     }
 
+    -- Architectural per-class allocable mask: on x86-64 AVX-512, 512-bit EVEX (`vec512`)
+    -- can address all 30 allocable ZMMs (`zmm0..zmm13`, `zmm16..zmm31`), while VEX-encoded
+    -- `vec128`/`vec256` remain constrained to the low 16 registers (`xmm0..xmm15`/`ymm0..ymm15`).
+    pub pure fn allocable_mask_for_class(self, cls: RegClass) -> u32 {
+        let base = self.allocable_mask(cls.bank_index());
+        if self.arch == .x86_64 and (cls == .vec128 or cls == .vec256) {
+            return builtin.math.bit_and(base, 0x0000_FFFFu32);
+        }
+        base
+    }
+
     pub pure fn allocable_count(self, bank: usize) -> usize {
         self.allocable_mask(bank).count_ones().as(usize)
     }

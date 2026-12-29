@@ -370,10 +370,11 @@ fn build_graph(
     }
     for vi in 0usize..n {
         active.positions.push(0usize);
-        let bank = func.vreg_classes.get(vi).unwrap().bank_index();
+        let cls = func.vreg_classes.get(vi).unwrap();
+        let bank = cls.bank_index();
         let avoid = forbidden[vi][bank].*;
         let rule = constraints.get(vi).unwrap();
-        var domain = target.allocable_mask(bank);
+        var domain = target.allocable_mask_for_class(cls);
         var fixed = rule.fixed;
         if func.vreg_assigned.get(vi).unwrap_or(null) is loc? do {
             let reg? = loc.as_reg() else { return error SplFallbackReason.pressure_exceeds_regs; }
