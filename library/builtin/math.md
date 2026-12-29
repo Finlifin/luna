@@ -124,3 +124,26 @@ let end = math.algo.upper_bound(values, key.ref);    -- 3
   `set_union`、`set_intersection`、`set_difference` 按多重集处理。
   若某键在左右输入中出现 m 和 n 次，输出次数分别为 max(m,n)、min(m,n)
   和 max(m−n,0)。这些操作均线性扫描，不分配输出存储。
+
+## 排序、堆与扫描
+
+所有重排都作用于原存储，旧元素视图失效。`sort`、`sort_by` 稳定排序，
+`sort_unstable` 不保证稳定。`nth_element(view.ref, index)` 接收具名切片的
+指针，按升序把第 index 项放到对应位置并返回指向它的借用，越界返回 null。
+`partial_sort(values, count)` 用有界最大堆选出最小的 count 项，前缀升序，
+不要求后缀有序。超长请求不改动输入，返回 null。
+
+`make_heap` 原地建最大堆，`is_heap` 检查堆序。`push_heap` 需要除末项外
+的前缀已成堆。`pop_heap` 把最大项移到末尾，剩余前缀仍成堆，切片长度不变。
+`sort_heap` 将最大堆排为升序。空堆和单元素堆均无需调整。
+
+`reverse` 反转，`rotate(values, mid)` 左旋 mid 项，`inplace_merge(values, mid)`
+稳定合并相邻的两个升序段。mid 超过长度时返回 null。`stable_partition`
+保留两侧的相对顺序，返回真前缀长度。后两种稳定重排都按段旋转，
+常量额外空间，最坏需要二次方次移动。
+
+`inclusive_scan(values, combine)` 从首项开始累积。`exclusive_scan(values, initial, combine)`
+将每一步的旧累积值写回并处理当前项。`adjacent_difference(values, combine)`
+保留首项，后续传入当前和前一个原始值。三者按下标递增原地处理可复制元素。
+`transform_reduce(values, initial, transform, reduce)` 逐项借用、映射并左折叠。
+`inner_product(left, right, initial)` 左结合累加乘积，长度不同返回 null。

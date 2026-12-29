@@ -1,0 +1,112 @@
+use List;
+use builtin.{Integer, bool}
+use integer.div_trunc;
+use numeric.ordering.ComptimeOrd;
+
+impl List<T> where T {
+    comptime fn exchange(self, a: Integer, b: Integer) {
+        let previous = self.set(a, self[b]).unwrap();
+        self.set(b, previous).unwrap();
+    }
+}
+
+impl List<T> where T :- ComptimeOrd {
+    comptime fn sift_down(self, start: Integer, end: Integer) {
+        var root = start;
+
+        -- Only internal nodes have children. This also bounds the product.
+        while root < div_trunc(end, 2) {
+            var child = root * 2 + 1;
+            if child + 1 < end and self[child].as(ComptimeOrd).lt(self[child + 1]) {
+                child = child + 1;
+            }
+            break while not self[root].as(ComptimeOrd).lt(self[child]);
+            self.exchange(root, child);
+            root = child;
+        }
+    }
+
+    comptime fn heapify_prefix(self, count: Integer) {
+        var i = div_trunc(count, 2);
+        while i > 0 {
+            i = i - 1;
+            self.sift_down(i, count);
+        }
+    }
+
+    comptime fn drain_heap(self, count: Integer) {
+        var end = count;
+        while end > 1 {
+            end = end - 1;
+            self.exchange(0, end);
+            self.sift_down(0, end);
+        }
+    }
+}
+
+pub comptime fn is_heap(values: List<T>) -> bool where T :- ComptimeOrd {
+    for i in 1..values.len() {
+        return false while values[div_trunc(i - 1, 2)].as(ComptimeOrd).lt(values[i]);
+    }
+    true
+}
+
+pub comptime fn make_heap(values: List<T>) -> List<T> where T :- ComptimeOrd {
+    var work = values;
+    work.heapify_prefix(work.len());
+    work
+}
+
+pub comptime fn push_heap(values: List<T>) -> List<T> where T :- ComptimeOrd {
+    var work = values;
+    if work.len() > 1 {
+        var child = work.len() - 1;
+        while child > 0 {
+            let parent = div_trunc(child - 1, 2);
+            break while not work[parent].as(ComptimeOrd).lt(work[child]);
+            work.exchange(parent, child);
+            child = parent;
+        }
+    }
+    work
+}
+
+pub comptime fn pop_heap(values: List<T>) -> List<T> where T :- ComptimeOrd {
+    var work = values;
+    if work.len() > 1 {
+        let end = work.len() - 1;
+        work.exchange(0, end);
+        work.sift_down(0, end);
+    }
+    work
+}
+
+pub comptime fn sort_heap(values: List<T>) -> List<T> where T :- ComptimeOrd {
+    var work = values;
+    work.drain_heap(work.len());
+    work
+}
+
+pub comptime fn sort_unstable(values: List<T>) -> List<T> where T :- ComptimeOrd {
+    var work = values;
+    work.heapify_prefix(work.len());
+    work.drain_heap(work.len());
+    work
+}
+
+-- Keep the smallest count elements in a bounded max heap.
+pub comptime fn partial_sort(values: List<T>, count: Integer) -> ?List<T> where T :- ComptimeOrd {
+    return null while count < 0 or count > values.len();
+    var work = values;
+    if count > 0 {
+        work.heapify_prefix(count);
+        for i in count..work.len() {
+            if work[i].as(ComptimeOrd).lt(work[0]) {
+                work.exchange(0, i);
+                work.sift_down(0, count);
+            }
+        }
+        work.drain_heap(count);
+    }
+    work
+}

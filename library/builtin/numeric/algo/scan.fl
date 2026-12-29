@@ -1,0 +1,89 @@
+use mem.slice.Slice;
+use primitives.{Type, usize}
+use protocols.ops.{Add, Mul}
+use protocols.resources.Copy;
+
+-- Left-to-right, with no reassociation of the user's operation.
+pub fn inclusive_scan(values: Slice<T>, lambda combine: %c fn(T, T) -> T)
+where
+    T :- Copy,
+    c: Type.vars.Closure,
+    requires repeatable(combine),
+    outcomes modify(values, combine'reach) and kill(values) and connect(combine'reach, values) and io_effect(),
+{
+    return while values.is_empty();
+    var acc = values[0usize].*;
+    for i in 1usize..values.len() {
+        acc = combine(acc, values[i].*);
+        values[i].* = acc;
+    }
+}
+
+pub fn exclusive_scan(values: Slice<T>, initial: T, lambda combine: %c fn(T, T) -> T)
+where
+    T :- Copy,
+    c: Type.vars.Closure,
+    requires repeatable(combine),
+    outcomes modify(values, combine'reach) and kill(values) and connect(combine'reach, values) and connect(initial'reach, values) and io_effect(),
+{
+    var acc = initial;
+    for i in 0usize..values.len() {
+        let next = combine(acc, values[i].*);
+        values[i].* = acc;
+        acc = next;
+    }
+}
+
+pub fn adjacent_difference(values: Slice<T>, lambda combine: %c fn(T, T) -> T)
+where
+    T :- Copy,
+    c: Type.vars.Closure,
+    requires repeatable(combine),
+    outcomes modify(values, combine'reach) and kill(values) and connect(combine'reach, values) and io_effect(),
+{
+    return while values.is_empty();
+    var previous = values[0usize].*;
+    for i in 1usize..values.len() {
+        let current = values[i].*;
+        values[i].* = combine(current, previous);
+        previous = current;
+    }
+}
+
+pub fn transform_reduce(
+    values: Slice<T>,
+    initial: A,
+    transform: %c fn(*T) -> U,
+    lambda reduce: %d fn(A, U) -> A,
+) -> &(values, initial'reach, transform'reach, reduce'reach) A
+where
+    T,
+    U,
+    A,
+    c: Type.vars.Closure,
+    d: Type.vars.Closure,
+    requires repeatable(transform),
+    requires repeatable(reduce),
+    outcomes read(values) and modify(initial'reach, transform'reach, reduce'reach) and io_effect(),
+{
+    var acc = initial;
+    for i in 0usize..values.len() {
+        acc = reduce(acc, transform(values[i]));
+    }
+    acc
+}
+
+pub fn inner_product(left: Slice<T>, right: Slice<T>, initial: T) -> &(left, right, initial'reach) ?T
+where
+    T :- Copy + Add + Mul,
+    requires T.as(Add).Output == T,
+    requires T.as(Mul).Output == T,
+{
+    return null while left.len() != right.len();
+    var acc = initial;
+    for i in 0usize..left.len() {
+        let product: T = T.as(Mul).mul(left[i].*, right[i].*);
+        acc = T.as(Add).add(acc, product);
+    }
+    acc
+}

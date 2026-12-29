@@ -1,0 +1,40 @@
+use builtin.math.algo as rt;
+use meta.math.algo as ct;
+use std.prelude.*;
+
+test ordered_folds {
+    var a = [3i32, 1i32, 4i32];
+    let b = [1i32, 2i32, 3i32];
+    std.panic.assert(rt.inner_product(a.as_slice(), b.as_slice(), 1i32).unwrap() == 18i32);
+    std.panic.assert(rt.inner_product(a.as_slice(), Slice<i32>.empty(), 0i32) matches null);
+    let code = rt.transform_reduce(a.as_slice(), 0i32, |x: *i32| x.* + 1i32, |acc, v| acc * 10i32 + v);
+    std.panic.assert(code == 425i32);
+    rt.inclusive_scan(a.as_slice(), |x, y| x + y);
+    std.panic.assert(a[0usize].* == 3i32 and a[1usize].* == 4i32 and a[2usize].* == 8i32);
+    rt.adjacent_difference(a.as_slice(), |x, y| x - y);
+    std.panic.assert(a[0usize].* == 3i32 and a[1usize].* == 1i32 and a[2usize].* == 4i32);
+    rt.exclusive_scan(a.as_slice(), 2i32, |x, y| x + y);
+    std.panic.assert(a[0usize].* == 2i32 and a[1usize].* == 5i32 and a[2usize].* == 6i32);
+}
+
+comptime fn folds() -> bool {
+    let a: meta.List<Integer> = [3, 1, 4];
+    let b: meta.List<Integer> = [1, 2, 3];
+    let empty: meta.List<Integer> = [];
+    let inc = ct.inclusive_scan(a, |x, y| x + y);
+    let exc = ct.exclusive_scan(a, 2, |x, y| x + y);
+    let delta = ct.adjacent_difference(inc, |x, y| x - y);
+    let code = ct.transform_reduce(a, 0, |x: Integer| x + 1, |acc, v| acc * 10 + v);
+    inc == [3, 4, 8]
+        and exc == [2, 5, 6]
+        and delta == a
+        and code == 425
+        and ct.inner_product(a, b, 1).unwrap() == 18
+        and (ct.inner_product(a, empty, 1) matches null)
+        and ct.inclusive_scan(empty, |x, y| x + y).is_empty()
+}
+
+test list_folds {
+    const ok = folds();
+    std.panic.assert(ok);
+}

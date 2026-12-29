@@ -154,3 +154,24 @@ its true prefix as a pair. `unique` keeps the first of each adjacent run.
 lists and return a new list. For equal keys with multiplicities m and n they
 emit m+n, max(m,n), min(m,n) and max(m−n,0) items respectively, preferring
 the left input on ties.
+
+### Ordering and scans
+
+`sort` and `sort_by` are stable. The latter takes a three-way comparator.
+`reverse`, left `rotate`, `stable_partition` and all heap operations return
+snapshots. `stable_partition` also returns the split index. An invalid
+rotation or prefix length gives null.
+
+`make_heap` builds a max heap. `push_heap` incorporates an appended item.
+`pop_heap` moves the maximum to the last slot without shortening the list.
+`is_heap` checks heap order. `sort_heap` drains a heap into ascending order.
+`sort_unstable` builds and drains a heap. `partial_sort` sorts the smallest
+requested prefix with a bounded heap. `nth_element` returns the selected
+value or null for an invalid index.
+
+`inclusive_scan` starts at the first item. `exclusive_scan` emits the
+accumulator before combining each item. `adjacent_difference` preserves
+the first value and combines each subsequent value with its predecessor.
+These operations return new lists. `transform_reduce` maps then folds from
+the left. `inner_product` adds products to the initial value in order and
+returns null for unequal lengths.

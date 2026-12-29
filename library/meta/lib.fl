@@ -273,7 +273,9 @@ pub mod structs;
 
 pub mod math {
     pub mod algo {
+        pub use numeric.algo.heap.{is_heap, make_heap, partial_sort, pop_heap, push_heap, sort_heap, sort_unstable}
         pub use numeric.algo.merge.{merge, set_difference, set_intersection, set_union}
+        pub use numeric.algo.scan.{adjacent_difference, exclusive_scan, inclusive_scan, inner_product, transform_reduce}
         pub use numeric.algo.search.{
             BinarySearch,
             binary_search,
@@ -286,6 +288,7 @@ pub mod math {
             upper_bound,
         }
         pub use numeric.algo.sequence.{argmax, argmin, is_sorted, minmax, partition, unique}
+        pub use numeric.algo.sort.{nth_element, reverse, rotate, sort, sort_by, stable_partition}
     }
 
     pub mod consts {

@@ -1,0 +1,66 @@
+use List;
+use builtin.{Integer, Type}
+use ops.{ComptimeAdd, ComptimeMul}
+
+-- Left-to-right, with no reassociation of the user's operation.
+pub comptime fn inclusive_scan(values: List<T>, lambda combine: %c comptime fn(T, T) -> T) -> List<T> where T, c: Type.vars.Closure {
+    return values while values.is_empty();
+    var output: List<T> = [values[0]];
+    var acc = values[0];
+    for i in 1..values.len() {
+        acc = combine(acc, values[i]);
+        output.push(acc);
+    }
+    output
+}
+
+pub comptime fn exclusive_scan(values: List<T>, initial: T, lambda combine: %c comptime fn(T, T) -> T) -> List<T> where T, c: Type.vars.Closure {
+    var output: List<T> = [];
+    var acc = initial;
+    for i in 0..values.len() {
+        let next = combine(acc, values[i]);
+        output.push(acc);
+        acc = next;
+    }
+    output
+}
+
+pub comptime fn adjacent_difference(values: List<T>, lambda combine: %c comptime fn(T, T) -> T) -> List<T> where T, c: Type.vars.Closure {
+    return values while values.is_empty();
+    var output: List<T> = [values[0]];
+    var previous = values[0];
+    for i in 1..values.len() {
+        let current = values[i];
+        output.push(combine(current, previous));
+        previous = current;
+    }
+    output
+}
+
+pub comptime fn transform_reduce(
+    values: List<T>,
+    initial: A,
+    transform: %c comptime fn(T) -> U,
+    lambda reduce: %d comptime fn(A, U) -> A,
+) -> A where T, U, A, c: Type.vars.Closure, d: Type.vars.Closure {
+    var acc = initial;
+    for i in 0..values.len() {
+        acc = reduce(acc, transform(values[i]));
+    }
+    acc
+}
+
+pub comptime fn inner_product(left: List<T>, right: List<T>, initial: T) -> ?T
+where
+    T :- ComptimeAdd + ComptimeMul,
+    requires T.as(ComptimeAdd).Output == T,
+    requires T.as(ComptimeMul).Output == T,
+{
+    return null while left.len() != right.len();
+    var acc = initial;
+    for i in 0..left.len() {
+        let product: T = T.as(ComptimeMul).mul(left[i], right[i]);
+        acc = T.as(ComptimeAdd).add(acc, product);
+    }
+    acc
+}

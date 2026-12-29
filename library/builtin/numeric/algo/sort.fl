@@ -1,0 +1,94 @@
+use mem.slice.Slice;
+use numeric.comparison.{Ord, Order}
+use primitives.{Type, bool, usize, void}
+
+pub fn sort(values: Slice<T>)
+where
+    T :- Ord,
+    outcomes modify(values) and kill(values) and io_effect(),
+{
+    values.sort();
+}
+
+pub fn sort_unstable(values: Slice<T>)
+where
+    T :- Ord,
+    outcomes modify(values) and kill(values) and io_effect(),
+{
+    values.sort_unstable();
+}
+
+pub fn reverse(values: Slice<T>)
+where
+    T,
+    outcomes modify(values) and kill(values) and read(.heap) and write(.heap) and system(),
+{
+    values.reverse();
+}
+
+pub fn sort_by(values: Slice<T>, lambda cmp: %c fn(*T, *T) -> Order)
+where
+    T,
+    c: Type.vars.Closure,
+    requires repeatable_scoped(cmp),
+    outcomes modify(values, cmp'reach) and kill(values) and io_effect(),
+{
+    values.sort_by(cmp);
+}
+
+pub fn nth_element(values: *Slice<T>, index: usize) -> &values.* ?*T
+where
+    T :- Ord,
+    outcomes modify(values) and kill(values.*) and io_effect(),
+{
+    values.select_nth_unstable(index) match {
+        (_, pivot, _)? => pivot,
+        null => null,
+    }
+}
+
+pub fn rotate(values: Slice<T>, mid: usize) -> ?void
+where
+    T,
+    outcomes modify(values) and kill(values) and read(.heap) and write(.heap) and system(),
+{
+    return null while mid > values.len();
+    values.rotate_left(mid);
+    ()
+}
+
+-- Insert each accepted item just before the rejected run.
+pub fn stable_partition(values: Slice<T>, lambda pred: %c fn(*T) -> bool) -> usize
+where
+    T,
+    c: Type.vars.Closure,
+    requires repeatable_scoped(pred),
+    outcomes modify(values, pred'reach) and kill(values) and io_effect(),
+{
+    var split = 0usize;
+    for i in 0usize..values.len() {
+        if pred(values[i]) {
+            values.slice(split, i + 1usize).unwrap().rotate_right(1usize);
+            split += 1usize;
+        }
+    }
+    split
+}
+
+pub fn inplace_merge(values: Slice<T>, mid: usize) -> ?void
+where
+    T :- Ord,
+    outcomes modify(values) and kill(values) and io_effect(),
+{
+    return null while mid > values.len();
+    var i = 0usize;
+    var j = mid;
+    while i < j and j < values.len() {
+        if T.as(Ord).lt(values[j], values[i]) {
+            values.slice(i, j + 1usize).unwrap().rotate_right(1usize);
+            j += 1usize;
+        }
+        i += 1usize;
+    }
+    ()
+}
