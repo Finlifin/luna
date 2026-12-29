@@ -180,11 +180,14 @@ pub struct Cfg {
     edges: Vec<Edge>,
     parents: Vec<?ExprId>,
     owner: Vec<?RegionId>,
+    first_expr: Vec<ExprId> = Vec<ExprId>.new(),
     pub regions: Vec<Region>,
     pub pruned_branch: bool = false,
 }
 
 impl Cfg {
+    ^attrs.compilation.inline_always
+    pub fn first(*self, id: ExprId) -> ExprId = self.first_expr[id.index()].*;
     ^attrs.compilation.inline_always
     pub fn outgoing(*self, id: ExprId) -> &self.edges.buffer() Slice<Edge> {
         let list = self.edges.as_slice();
@@ -631,9 +634,16 @@ impl Builder {
         }
     }
 
-    fn alternatives(*self, body: *BodyIr, source: ExprId, pi: MatchPlanIdx) -> !VerifyErr void {
+    fn alternatives(
+        *self,
+        body: *BodyIr,
+        source: ExprId,
+        pi: MatchPlanIdx,
+        .exit: ?ExprId = null,
+    ) -> !VerifyErr void {
         let plan = body.plan_of(pi).ok_or(VerifyErr.CfgMalformed)!;
         return error VerifyErr.CfgMalformed while plan.arms.end_usize() > body.arms_slice().len();
+        let join = exit.unwrap_or(self.current.*);
         self.arm_guards.clear();
         var starts = Vec<ExprId>.new();
 
@@ -669,16 +679,16 @@ impl Builder {
                 }
             }
 
-            self.link(arm.body, self.current.*, .normal);
+            self.link(arm.body, join, .normal);
             if arm.guard is g? do {
                 self.arm_guards.push(g);
             }
         }
 
         if not plan.is_exhaustive {
-            self.link(source, self.current.*, .no);
+            self.link(source, join, .no);
             for j in 0usize..self.arm_guards.len() {
-                self.link(self.arm_guards[j].*, self.current.*, .no);
+                self.link(self.arm_guards[j].*, join, .no);
             }
         }
     }
@@ -1360,23 +1370,42 @@ impl Builder {
         e match {
             .convert { conversion: _, value } or .propagate(value) => self.append(value)!,
             .handle { value, pre: _, before, post: _, after, handlers } => {
+                -- Proposal 0017 §2: success skips all hooks/arms (via `self.append(value)`).
+                -- On error: `before?` -> matching arm -> `after?` (or miss -> `after?`);
+                -- early exits in `before` or an arm cut the sequence short because
+                -- `self.link` suppresses outgoing edges from `noreturn` expressions.
                 self.append(value)!;
 
-                if before is e? do {
-                    self.fork(value, e, .no)!;
+                let err_entry = if before is pre_e? do {
+                    let pre_start = self.child(pre_e)!;
+                    self.link(value, pre_start, .no);
+                    pre_e
+                } else {
+                    value
                 }
 
-                if after is e? do {
-                    self.fork(value, e, .no)!;
+                let post_start: ?ExprId = if after is post_e? do {
+                    let s = self.child(post_e)!;
+                    self.link(post_e, self.current.*, .normal);
+                    s
+                } else {
+                    null
                 }
+                let arm_exit = post_start.unwrap_or(self.current.*);
 
+                var has_miss = handlers.is_empty();
                 var off = handlers.start_usize() + 1usize;
                 while off < handlers.end_usize() {
                     if MatchPlanIdx.new(body.extra_slice()[off].*) is pi? do {
-                        self.alternatives(body, value, pi)!;
+                        self.alternatives(body, err_entry, pi, .exit = arm_exit)!;
+                    } else {
+                        has_miss = true;
                     }
 
                     off += 2usize;
+                }
+                if has_miss {
+                    self.link(err_entry, arm_exit, .no);
                 }
             },
         }
@@ -1507,6 +1536,7 @@ pub fn build_cfg(
     }
 
     result.visit(body, first.ref)!;
+    result.first_expr = first;
     result
 }
 

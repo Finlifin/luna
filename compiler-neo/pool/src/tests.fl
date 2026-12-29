@@ -2061,3 +2061,93 @@ test open_argument_projects_only_the_selected_normal_form {
             p.intern_checked(.normal_argument, 0u32, bad.as_slice()) matches error PoolErr.InvalidPayload,
         );
 }
+
+test proposal_0017_modal_identities_and_effect_layering {
+    var pool = SemanticPool.new();
+    let p = pool.ref;
+
+    -- 1. Error modal type: `!∅ A ≡ A`, `!ρ (!τ A) ≡ !(ρ ∪ τ) A`, and idempotence under substitution.
+    let e_a = p.alloc_term(RawTermTag.nominal_nullary, 100u32);
+    let e_b = p.alloc_term(RawTermTag.nominal_nullary, 101u32);
+    std.panic.assert_eq(p.error_result(TermId.ty_u32, Slice<TermId>.empty()), TermId.ty_u32);
+    let single_e = p.error_result(TermId.ty_u32, [e_a].as_slice());
+    let stacked_same = p.error_result(single_e, [e_a].as_slice());
+    std.panic.assert_eq(stacked_same, single_e);
+    let stacked_ab = p.error_result(p.error_result(TermId.ty_u32, [e_b].as_slice()), [e_a].as_slice());
+    let combined_ba = p.error_result(TermId.ty_u32, [e_b, e_a].as_slice());
+    std.panic.assert_eq(stacked_ab, combined_ba);
+
+    -- 2. Effect modal type: `#∅ A ≡ A`, `#check #check A` retains 2 layers.
+    let check_op = DeclId.new(200u32).unwrap();
+    let ask_op = DeclId.new(201u32).unwrap();
+    let other_op = DeclId.new(202u32).unwrap();
+    std.panic.assert_eq(p.effect_layer(TermId.ty_u32, Slice<u32>.empty(), 0u32), TermId.ty_u32);
+    let one_check = p.effect_result(TermId.ty_u32, check_op, Slice<TermId>.empty());
+    let two_check = p.effect_result(one_check, check_op, Slice<TermId>.empty());
+    std.panic.assert(two_check != one_check);
+    std.panic.assert_eq(p.tag_of(two_check), RawTermTag.effect_qualified);
+    let inner_check = TermId.from_raw(p.extra_word(two_check, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(inner_check, one_check);
+
+    -- 3. Layering vs single-layer row algebra (`#[ask<T>, ask<U>] A` vs `#ask<T> #ask<U> A`):
+    --    - Before substitution: distinct types, and `#ask<T> #ask<U> A != #ask<U> #ask<T> A`.
+    --    - After substituting `U = T`:
+    --        `#[ask<T>, ask<U>] A` collapses to 1 layer (`#[ask<T>] A`);
+    --        `#ask<T> #ask<U> A` RETAINS 2 layers (`#ask<T> #ask<T> A`).
+    --    - After substituting provably distinct `T = u32, U = bool`:
+    --        `#ask<u32> #ask<bool> A` merges cleanly with `#[ask<u32>, ask<bool>] A`.
+    let t_var = p.try_bound(0u32, 0u32, 0u32).unwrap();
+    let u_var = p.try_bound(0u32, 1u32, 0u32).unwrap();
+    let single_layer_words = [
+        ask_op.raw_u32(),
+        1u32,
+        t_var.raw_u32(),
+        ask_op.raw_u32(),
+        1u32,
+        u_var.raw_u32(),
+    ];
+    let single_tu = p.effect_layer(TermId.ty_str, single_layer_words.as_slice(), 2u32);
+    let inner_u = p.effect_result(TermId.ty_str, ask_op, [u_var].as_slice());
+    let stacked_tu = p.effect_result(inner_u, ask_op, [t_var].as_slice());
+    let inner_t = p.effect_result(TermId.ty_str, ask_op, [t_var].as_slice());
+    let stacked_ut = p.effect_result(inner_t, ask_op, [u_var].as_slice());
+    std.panic.assert(stacked_tu != single_tu);
+    std.panic.assert(stacked_tu != stacked_ut);
+
+    -- Substitute `T = u32, U = u32`:
+    let same_args = [TypeRef.pure_core(TermId.ty_u32), TypeRef.pure_core(TermId.ty_u32)];
+    let single_same = p.try_instantiate(TypeRef.pure_core(single_tu), same_args.as_slice()).unwrap().core;
+    let stacked_same_eff =
+        p.try_instantiate(TypeRef.pure_core(stacked_tu), same_args.as_slice()).unwrap().core;
+    let one_ask_u32 = p.effect_result(TermId.ty_str, ask_op, [TermId.ty_u32].as_slice());
+    let two_ask_u32 = p.effect_result(one_ask_u32, ask_op, [TermId.ty_u32].as_slice());
+    std.panic.assert_eq(single_same, one_ask_u32);
+    std.panic.assert_eq(stacked_same_eff, two_ask_u32);
+    std.panic.assert(stacked_same_eff != one_ask_u32);
+
+    -- Substitute provably distinct `T = u32, U = bool`:
+    let diff_args = [TypeRef.pure_core(TermId.ty_u32), TypeRef.pure_core(TermId.ty_bool)];
+    let single_diff = p.try_instantiate(TypeRef.pure_core(single_tu), diff_args.as_slice()).unwrap().core;
+    let stacked_diff = p.try_instantiate(TypeRef.pure_core(stacked_tu), diff_args.as_slice()).unwrap().core;
+    std.panic.assert_eq(stacked_diff, single_diff);
+
+    -- Provably distinct declarations merge across stacked layers.
+    let one_other = p.effect_result(TermId.ty_str, other_op, Slice<TermId>.empty());
+    let check_then_other = p.effect_result(one_other, check_op, Slice<TermId>.empty());
+    std.panic.assert_eq(p.extra_word(check_then_other, 0usize), TermId.ty_str.raw_u32());
+    std.panic.assert_eq(p.extra_word(check_then_other, 1usize), 2u32);
+
+    -- 4. Closure modal identity `%{} A ≡ A` under substitution.
+    let open_ctx = p.try_bound(0u32, 0u32, 1u32).unwrap();
+    let fn_ty = p.intern(RawTermTag.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice());
+    let open_clos = p.intern(RawTermTag.contextual_closure, 0u32, [open_ctx.raw_u32(), fn_ty.raw_u32()].as_slice());
+    let inst_empty =
+        p
+            .try_instantiate(
+                TypeRef.pure_core(open_clos),
+                [TypeRef.pure_core(TermId.val_empty_closure_ctx)].as_slice(),
+            )
+            .unwrap()
+            .core;
+    std.panic.assert_eq(inst_empty, fn_ty);
+}

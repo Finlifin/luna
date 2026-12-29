@@ -147,7 +147,12 @@ impl Clauses {
 }
 
 impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
-    fn local_type(*self, id: HirNodeId, .pattern_owner: bool = false) -> !ElabErr TypeRef {
+    fn local_type(
+        *self,
+        id: HirNodeId,
+        .pattern_owner: bool = false,
+        .callable_params: Slice<sigs.CallableParam> = Slice<sigs.CallableParam>.empty(),
+    ) -> !ElabErr TypeRef {
         let body = self.unit.*.body.body;
         var atoms = Vec<RuntimeAtom>.new();
         var scope = RuntimeScope {
@@ -205,6 +210,12 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         binder.evidence = self.unit.*;
         if self.input.default_owner.*.is_some() {
             binder.scope_start = self.scope_start.*;
+        }
+        if not callable_params.is_empty() {
+            binder.frames = 1u32;
+            for i in 0usize..callable_params.len() {
+                binder.params.push(callable_params[i].*);
+            }
         }
 
         let args = self.field_arguments()!;

@@ -771,6 +771,19 @@ where
         self.prove_using(self.active, prop, pool, fuel)
     }
 
+    fn prop_needs_row_theory(pool: *SemanticPool, prop: PtcProp) -> bool {
+        let (a, b) = prop match {
+            .ty_eq(x, y) or .ty_neq(x, y) or .val_eq(x, y) => (x, y),
+            _ => return false,
+        }
+        for t in [a, b] {
+            continue while not pool.contains(t);
+            let tag = pool.tag_of(t);
+            return true while tag matches .error_qualified or .effect_qualified or .error_row or .effect_row;
+        }
+        false
+    }
+
     fn prove_using(
         *self,
         active: *Active<A, alloc>,
@@ -778,7 +791,8 @@ where
         pool: ?*SemanticPool,
         fuel: u32,
     ) -> Evidence {
-        if prop.is_pure_euf() and not self.has_extended_theories() {
+        let needs_rows = if pool is p? do { Self.prop_needs_row_theory(p, prop) } else { false }
+        if prop.is_pure_euf() and not self.has_extended_theories() and not needs_rows {
             return active
                 .prove(
                     self.assumptions.as_slice(),

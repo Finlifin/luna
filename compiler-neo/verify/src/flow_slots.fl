@@ -8,7 +8,7 @@ use luna_base.{DeclId, ExtraSlice}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, RawPatOp}
 use luna_fcu.Fcu;
 use luna_pool.{EffectRowId, RawTermTag, TermId}
-use passes.VerifyErr;
+use passes.{OwnershipIssue, VerifyErr}
 use signatures.Signature;
 use std.collections.HashMap;
 use std.prelude.*;
@@ -47,6 +47,7 @@ struct Lifetime {
     literal: ?ExprId = null,
     active: bool = true,
     pattern_at: ?ExprId = null,
+    hook_entry: ?ExprId = null,
     arm: ?u32 = null,
     handler: ?u32 = null,
     guard: ?ExprId = null,
@@ -265,6 +266,76 @@ fn collect_inline_guards(
         }
     }
     found
+}
+
+-- True iff `pat` consumes (moves) at least one non-Copy (affine) binding from
+-- its scrutinee. Wildcards, observations, and `Copy` bindings return false.
+fn pattern_consumes_affine(
+    body: *BodyIr,
+    pat: PatId,
+    copy_locals: Slice<bool>,
+    depth: usize,
+) -> bool {
+    return true while depth >= 256usize;
+    let node = pattern_tree.Node.read(body, pat)! {
+        _ => return true,
+    }
+    node.op match {
+        .observe => {
+            if node.direct is inner_raw? do {
+                if inner_raw.as(usize) < node.id.index() {
+                    if PatId.new(inner_raw) is inner? do {
+                        return pattern_consumes_affine(body, inner, copy_locals, depth + 1usize);
+                    }
+                }
+            }
+            false
+        },
+        .code_evidence => true,
+        .binding => {
+            let is_copy = if node.local is loc? do {
+                copy_locals.get(loc.index()).unwrap_or(false)
+            } else {
+                false
+            }
+            return true while not is_copy;
+            if node.direct is inner_raw? do {
+                if inner_raw.as(usize) < node.id.index() {
+                    if PatId.new(inner_raw) is inner? do {
+                        return pattern_consumes_affine(body, inner, copy_locals, depth + 1usize);
+                    }
+                }
+            }
+            false
+        },
+        .variant_op
+        or .optional_present
+        or .error_result
+        or .record
+        or .tuple
+        or .type_tuple
+        or .nominal_type
+        or .normal_form
+        or .anon_record
+        or .guard
+        or .remap
+        or .or_op => {
+            for i in 0usize..node.children {
+                let child = node.child(body, i)! {
+                    _ => return true,
+                }
+                return true while pattern_consumes_affine(body, child, copy_locals, depth + 1usize);
+            }
+            false
+        },
+        .then_op => {
+            let first = node.child(body, 0usize)! {
+                _ => return true,
+            }
+            pattern_consumes_affine(body, first, copy_locals, depth + 1usize)
+        },
+        _ => false,
+    }
 }
 
 fn pattern_moves_scrutinee(
@@ -929,7 +1000,90 @@ impl Program {
                 Event {}
             },
             .error_op(.propagate(_)) => Event { error_exit: true },
-            .error_op(.handle { after, handlers, ... }) => {
+            .error_op(.handle { pre, before, post, after, handlers, ... }) => {
+                -- Register leading (`pre`) and trailing (`post`) catch hook
+                -- bindings in their respective hook scopes, activated only on
+                -- entry into each hook body.
+                if pre is pre_pat? do {
+                    if before is before_e? do {
+                        let life = Lifetime { scope: before_e, hook_entry: graph.first(before_e) }
+                        self.bindings(body, pre_pat.raw_u32(), body.pat_count(), life, 0usize)!;
+                    }
+                }
+                if post is post_pat? do {
+                    if after is after_e? do {
+                        let life = Lifetime { scope: after_e, hook_entry: graph.first(after_e) }
+                        self.bindings(body, post_pat.raw_u32(), body.pat_count(), life, 0usize)!;
+                    }
+                }
+
+                -- Proposal 0017 §2: the original error value is shared along
+                -- `pre -> arm -> post` (and `pre -> post` on miss), so an
+                -- affine (non-Copy) payload cannot be consumed twice along any
+                -- reachable path that does not cut the sequence short.
+                let pre_consumes = if pre is pre_pat? do {
+                    if before is before_e? do {
+                        not graph.outgoing(before_e).is_empty()
+                            and pattern_consumes_affine(body, pre_pat, copy_locals, 0usize)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                let post_consumes = if post is post_pat? do {
+                    if after is after_e? do {
+                        graph.reachable_including_closures(after_e)
+                            and pattern_consumes_affine(body, post_pat, copy_locals, 0usize)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                if pre_consumes and post_consumes {
+                    return error VerifyErr
+                        .UseAfterMove(
+                            OwnershipIssue {
+                                id: after.unwrap(),
+                                previous: before,
+                                kind: .double_move,
+                            },
+                        );
+                }
+                if pre_consumes or post_consumes {
+                    for i in 0usize..handlers.len_usize() / 2usize {
+                        let raw = body.extra_slice()[handlers.start_usize() + 2usize * i + 1usize].*;
+                        let plan? = MatchPlanIdx.new(raw) else { continue; }
+                        let row = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
+                        for ai in row.arms.start_usize()..row.arms.end_usize() {
+                            let arm = body.arms_slice()[ai].*;
+                            continue while not arm.reachable;
+                            continue while not pattern_consumes_affine(body, arm.pattern, copy_locals, 0usize);
+                            if pre_consumes {
+                                return error VerifyErr
+                                    .UseAfterMove(
+                                        OwnershipIssue {
+                                            id: arm.body,
+                                            previous: before,
+                                            kind: .double_move,
+                                        },
+                                    );
+                            }
+                            if post_consumes and not graph.outgoing(arm.body).is_empty() {
+                                return error VerifyErr
+                                    .UseAfterMove(
+                                        OwnershipIssue {
+                                            id: after.unwrap(),
+                                            previous: arm.body,
+                                            kind: .double_move,
+                                        },
+                                    );
+                            }
+                        }
+                    }
+                }
+
                 -- A suffix catch consumes every miss. Otherwise a missing
                 -- or partial member plan leaves an implicit return edge.
                 return Event {} while after.is_some();

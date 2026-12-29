@@ -150,7 +150,12 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return TypeRef.with_env(TermId.from_raw(fc.pool.data_of(t.core))?, t.env);
         }
         if kind == RawTermTag.effect_qualified {
-            return self.component(t, TermId.from_raw(fc.pool.extra_word(t.core, 0usize)?)?);
+            var core = t.core;
+            for _ in 0usize..128usize {
+                return self.component(t, core) while fc.pool.tag_of(core) != RawTermTag.effect_qualified;
+                core = TermId.from_raw(fc.pool.extra_word(core, 0usize)?)?;
+            }
+            return null;
         }
         if kind matches .error_qualified {
             var core = t.core;

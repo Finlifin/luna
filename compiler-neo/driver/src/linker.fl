@@ -160,7 +160,7 @@ fn test_dispatcher(tests: Slice<luna_base.DeclId>) -> String {
     code
 }
 
-fn build_link_command(
+fn run_link_command(
     program: str,
     result: str,
     input_paths: Slice<String>,
@@ -173,7 +173,8 @@ fn build_link_command(
     cache_dir: str,
     opt_level: u8,
     target_cpu: str,
-) -> !DriverErr Command {
+    log: *String,
+) -> !DriverErr std.process.Output {
     var command = Command.new(program);
     let _ = command.arg("-o").arg(result);
 
@@ -225,7 +226,13 @@ fn build_link_command(
     if req.link_args is flags? do {
         let _ = command.args(flags);
     }
-    command
+    command.output()! {
+        _ => {
+            log.push_str(std.fmt.format("luna: unable to start {}\n", program).as_str());
+
+            return error DriverErr.LinkFailed;
+        },
+    }
 }
 
 fn link(
@@ -272,8 +279,8 @@ fn link(
     }
 
     let try_lld = not thin and req.linker.is_empty() and is_host_linux_elf(target) and has_lld_available();
-    var command =
-        build_link_command(
+    var report =
+        run_link_command(
             program.as_str(),
             result.as_str(),
             input_paths.as_slice(),
@@ -286,22 +293,16 @@ fn link(
             cache_dir,
             opt_level,
             target_cpu,
+            log,
         )!;
-    var report = command.output()! {
-        _ => {
-            log.push_str(std.fmt.format("luna: unable to start {}\n", program.as_str()).as_str());
-
-            return error DriverErr.LinkFailed;
-        },
-    }
 
     if not report.status.success() and try_lld {
         let first_err = report.stderr_str()! {
             _ => "",
         }
         if first_err.contains("fuse-ld") or first_err.contains("lld") {
-            var fallback =
-                build_link_command(
+            report =
+                run_link_command(
                     program.as_str(),
                     result.as_str(),
                     input_paths.as_slice(),
@@ -314,14 +315,8 @@ fn link(
                     cache_dir,
                     opt_level,
                     target_cpu,
+                    log,
                 )!;
-            report = fallback.output()! {
-                _ => {
-                    log.push_str(std.fmt.format("luna: unable to start {}\n", program.as_str()).as_str());
-
-                    return error DriverErr.LinkFailed;
-                },
-            }
         }
     }
 

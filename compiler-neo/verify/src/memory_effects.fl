@@ -15,7 +15,7 @@ use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, RawOp, WitnessIdx}
 use luna_fcu.Fcu;
 use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
 use oracle.{Behavior, Draft, Oracle}
-use passes.{CleanupSite, VerifyErr, fcu_verify_outcomes}
+use passes.{CleanupSite, MemoryIssue, VerifyErr, fcu_verify_outcomes}
 use places.{Action, Fact, Place}
 use signatures.Signature;
 use std.prelude.*;
@@ -76,6 +76,10 @@ struct Analysis {
     hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
     scratch_origins: Vec<Place> = Vec<Place>.new(),
     specialize_depth: u32 = 0u32,
+    enforce_error_reach: bool = false,
+    error_returns: Vec<Place> = Vec<Place>.new(),
+    error_channel: Vec<bool> = Vec<bool>.new(),
+    error_local: Vec<bool> = Vec<bool>.new(),
 }
 
 fn comptime_phase(fc: *Fcu, decl: DeclId) -> ?bool {
@@ -253,8 +257,68 @@ fn record_stored_element(
     found
 }
 
+fn error_row_carries_view(fc: *Fcu, ty: TypeRef) -> bool {
+    let pool = fc.pool;
+    var t = ty.core;
+    for _ in 0usize..32usize {
+        let tag = pool.tag_of(t);
+        if tag == RawTermTag.error_qualified {
+            let n = pool.extra_slice(t).len_usize();
+            for i in 2usize..n {
+                let raw? = pool.extra_word(t, i) else { continue; }
+                let member? = TermId.from_raw(raw) else { continue; }
+                if not element_origins.dependency_free(fc, TypeRef.with_env(member, ty.env)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if tag == RawTermTag.refinement or tag == RawTermTag.effect_qualified {
+            let raw? = pool.extra_word(t, 0usize) else { return false; }
+            t = TermId.from_raw(raw).unwrap_or(t);
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+fn check_error_reach(
+    ctx: *Analysis,
+    graph: *DependencyGraph,
+    value: ExprId,
+    at: ExprId,
+    origins: Slice<Place>,
+) -> !VerifyErr void {
+    return while not ctx.enforce_error_reach.*;
+    for i in 0usize..origins.len() {
+        let p = origins[i].*;
+        continue while graphs.immutable_storage(ctx.fc.*, p, .hir = ctx.hir.*);
+        var covered = false;
+        for j in 0usize..ctx.error_returns.len() {
+            if ctx.error_returns.get(j).unwrap().covers(p) {
+                covered = true;
+                break;
+            }
+        }
+        if not covered {
+            return error VerifyErr
+                .UndeclaredReachability(
+                    MemoryIssue {
+                        id: at,
+                        fact: Fact { action: .returned, place: p },
+                        created: graph.origin(.register(value), p),
+                    },
+                );
+        }
+    }
+}
+
 fn returned(ctx: *Analysis, graph: *DependencyGraph, value: ExprId, at: ExprId) -> !VerifyErr void {
     graph.origins_into(.register(value), at, ctx.scratch_origins)!;
+    if ctx.enforce_error_reach.* and ctx.error_channel.get(value.index()).unwrap_or(false) {
+        check_error_reach(ctx, graph, value, at, ctx.scratch_origins.as_slice())!;
+    }
     for i in 0usize..ctx.scratch_origins.len() {
         let p = ctx.scratch_origins.get(i).unwrap();
         continue while record_stored_element(ctx, graph, value, at, p)!;
@@ -1269,6 +1333,9 @@ impl Analysis {
                 if not graph.edges.is_empty() {
                     graph.transfer(.local(l), reg, id, .preserve = true)!;
                 }
+                if self.enforce_error_reach.* and l.index() < self.error_local.len() {
+                    self.error_channel.set(idx, self.error_local.get(l.index()).unwrap_or(false));
+                }
                 if graph.is_isolated_local(l) and not graph.has_origin(.local(l)) {
                     self.isolated_exprs.set(idx, true);
                 }
@@ -1289,6 +1356,9 @@ impl Analysis {
                     self.output.scoped.bind(body, local, value);
                 } else {
                     self.check_mutation(id, address)!;
+                }
+                if self.enforce_error_reach.* and local.index() < self.error_local.len() {
+                    self.error_local.set(local.index(), self.error_channel.get(value.index()).unwrap_or(false));
                 }
                 self.check_local(graph, id, local, value)!;
                 let iso =
@@ -1359,6 +1429,9 @@ impl Analysis {
 
             .closure(c) => self.closure(graph, id, c.captures)!,
             .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
+                if self.enforce_error_reach.* and local.index() < self.error_local.len() {
+                    self.error_local.set(local.index(), self.error_channel.get(value.index()).unwrap_or(false));
+                }
                 if body.op_of(id) == RawOp.let_op {
                     self.output.scoped.bind(body, local, value);
                 }
@@ -1501,6 +1574,40 @@ impl Analysis {
             or .control_flow(.scope { op: _, child: x })
             or .error_op(.convert { conversion: _, value: x }) => {
                 graph.transfer(.register(x), reg, id)!;
+                if self.enforce_error_reach.* {
+                    v match {
+                        .error_op(.convert { conversion, value: src }) => {
+                            if conversion == 1u8 {
+                                var has_view = false;
+                                if body.ty_of(src) is sty? do {
+                                    if carries_view(self.fc.*, sty, 0u32, .ptc = self.ptc.*) {
+                                        let origins = graph.origins(.register(src), id)!;
+                                        for oi in 0usize..origins.len() {
+                                            if
+                                                not graphs
+                                                    .immutable_storage(
+                                                        self.fc.*,
+                                                        origins.get(oi).unwrap(),
+                                                        .hir = self.hir.*,
+                                                    )
+                                            {
+                                                has_view = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                self.error_channel.set(idx, has_view);
+                            } else if conversion == 2u8 {
+                                self.error_channel.set(idx, self.error_channel.get(src.index()).unwrap_or(false));
+                            }
+                        },
+                        .control_flow(.scope { op: _, child: src }) => {
+                            self.error_channel.set(idx, self.error_channel.get(src.index()).unwrap_or(false));
+                        },
+                        _ => {},
+                    }
+                }
                 if
                     self.isolated_exprs.get(x.index()).unwrap_or(false)
                         and not graph.has_origin(.register(x))
@@ -1511,6 +1618,13 @@ impl Analysis {
             .error_op(.propagate(x)) => {
                 -- This edge can return before the enclosing tail expression.
                 let origins = graph.origins(.register(x), id)!;
+                if self.enforce_error_reach.* {
+                    if body.ty_of(x) is xty? do {
+                        if error_row_carries_view(self.fc.*, xty) {
+                            check_error_reach(self, graph, x, id, origins.as_slice())!;
+                        }
+                    }
+                }
                 for i in 0usize..origins.len() {
                     if origins.get(i).unwrap().root == .param {
                         self.escaping_exit.* = true;
@@ -1533,6 +1647,9 @@ impl Analysis {
             -- A block returns its final operand unchanged. This includes
             -- the transparent ascription produced by a proven type equality.
             .control_flow(.block { op: _, statements: _, result: x? }) => {
+                if self.enforce_error_reach.* {
+                    self.error_channel.set(idx, self.error_channel.get(x.index()).unwrap_or(false));
+                }
                 graph.transfer(.register(x), reg, id, .preserve = true)!;
                 if
                     self.isolated_exprs.get(x.index()).unwrap_or(false)
@@ -1554,6 +1671,15 @@ impl Analysis {
             ) => self.aggregate(graph, id, fields, 1usize, .track_isolated = true)!,
             .control_flow(.ret(x?)) => returned(self, graph, x, id)!,
             .control_flow(.branch { condition: _, yes, no }) => {
+                if self.enforce_error_reach.* {
+                    let yes_err = self.error_channel.get(yes.index()).unwrap_or(false);
+                    let no_err = if no is other? do {
+                        self.error_channel.get(other.index()).unwrap_or(false)
+                    } else {
+                        false
+                    }
+                    self.error_channel.set(idx, yes_err or no_err);
+                }
                 graph.transfer(.register(yes), reg, id, .forward_record = true)!;
 
                 if no is other? do {
@@ -1572,15 +1698,21 @@ impl Analysis {
 
             .error_op(.handle { value, before, after, handlers, ... }) => {
                 graph.transfer(.register(value), reg, id)!;
-                if before is x? do {
-                    graph.transfer(.register(x), reg, id)!;
-                }
-
                 if after is x? do {
+                    -- Proposal 0017 §2: trailing `catch` supplies the result on
+                    -- the error path; `before` and arm results are discarded.
                     graph.transfer(.register(x), reg, id)!;
+                    if self.enforce_error_reach.* {
+                        self.error_channel.set(idx, self.error_channel.get(x.index()).unwrap_or(false));
+                    }
+                } else {
+                    if before is x? do {
+                        if handlers.is_empty() {
+                            graph.transfer(.register(x), reg, id)!;
+                        }
+                    }
+                    self.errors(graph, handlers, value, id)!;
                 }
-
-                self.errors(graph, handlers, value, id)!;
             },
             .effect_op(.request { arguments, ... }) => {
                 for i in 0usize..arguments.len_usize() {
@@ -1649,6 +1781,13 @@ impl Analysis {
                     }
                     if not staged {
                         self.invoke(graph, id, site, cfg)!;
+                    }
+                }
+                if self.enforce_error_reach.* {
+                    if body.ty_of(id) is rty? do {
+                        if error_row_carries_view(self.fc.*, rty) {
+                            self.error_channel.set(idx, true);
+                        }
                     }
                 }
             },
@@ -4179,6 +4318,19 @@ fn analyze(
         specialize_depth: specialize_depth,
     }
     ctx.drop_calls = drop_calls;
+    ctx.enforce_error_reach =
+        sig.declares_reach.*
+            and sig.errors.* != luna_pool.ErrorRowId.EMPTY
+            and sig.error_returns.len() < sig.returns.len();
+    if ctx.enforce_error_reach {
+        ctx.error_returns.extend_from_slice(sig.error_returns.as_slice());
+        for _ in 0usize..count {
+            ctx.error_channel.push(false);
+        }
+        for _ in 0usize..body.locals_slice().len() {
+            ctx.error_local.push(false);
+        }
+    }
     for _ in 0usize..count {
         ctx.isolated_exprs.push(false);
     }

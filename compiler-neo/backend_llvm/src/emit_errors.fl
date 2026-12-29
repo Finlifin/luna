@@ -178,12 +178,15 @@ impl:errors Writer {
             if self.ir.terminated.* {
                 return;
             }
-            if slot.ty != .unit_type and kind_of(prefix) == slot.ty {
+            if after == u32.MAX and slot.ty != .unit_type and kind_of(prefix) == slot.ty {
                 self.ir.store_slot(slot, prefix);
             }
         }
 
         self.catch_arms(id, e, state, count, after)!;
+        if self.ir.terminated.* {
+            return;
+        }
         if after != u32.MAX {
             self.bind_error(after, source)!;
             return error LlvmBackendErr.VerificationFailed while e.handlers.is_empty();
@@ -195,6 +198,9 @@ impl:errors Writer {
                     .input(e.handlers, e.handlers.len() - 1usize)
                     .ok_or(LlvmBackendErr.VerificationFailed)!;
             let v = self.visit(last)!;
+            if self.ir.terminated.* {
+                return;
+            }
             if slot.ty != .unit_type {
                 self.ir.store_slot(slot, v);
             }
@@ -290,7 +296,13 @@ impl:errors Writer {
                     decisions: range,
                     branches: self.frame.unit.*.operands(id).unwrap().inputs,
                 }
-                self.decision_tree(tree, inner, payload, slot, end, miss)!;
+                let arm_slot = if after != u32.MAX {
+                    self.ir.alloc_slot_exact(.unit_type, 1u32)
+                } else {
+                    slot
+                }
+                let arm_join = if after != u32.MAX { suffix } else { end }
+                self.decision_tree(tree, inner, payload, arm_slot, arm_join, miss)!;
                 cursor = range.end_usize();
             } else {
                 self.jump(miss);
@@ -311,7 +323,7 @@ impl:errors Writer {
             self.mark(next);
         }
         self.jump(suffix);
-        self.mark(suffix);
+        self.join(suffix);
     }
 }
 
