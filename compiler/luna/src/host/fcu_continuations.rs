@@ -423,8 +423,7 @@ pub fn compile_continuation_runtime_cgu(
     };
     let artifact_kind = CguArtifactKind::Flobj;
 
-    if let Some(cached_path) = disk_cache.lookup(cache_key, artifact_kind)
-        && let Ok(bytes) = std::fs::read(&cached_path)
+    if let Some((cached_path, bytes)) = disk_cache.lookup_with_bytes(cache_key, artifact_kind)
         && validate_artifact_bytes(
             &bytes,
             "cached continuation runtime CGU",

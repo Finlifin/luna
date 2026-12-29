@@ -571,3 +571,92 @@ fn closed_trait_answers_follow_publication_and_database_identity() {
     first.impl_index.publish_bucket(tr, head, Vec::new());
     check(&first, None);
 }
+
+#[test]
+fn deep_acyclic_chain_forward_and_reverse_across_1_4_16_workers_no_depth_cliff() {
+    const CHAIN_LEN: u32 = 400;
+
+    for reverse in [false, true] {
+        let mut results_by_jobs: Vec<Vec<u32>> = Vec::new();
+        for jobs in [1usize, 4, 16] {
+            let fcu = Fcu::new(jobs);
+            let mut roots: Vec<WeightedUnit> = (0..CHAIN_LEN)
+                .map(|i| WeightedUnit::new(AnalUnit::const_val(DeclId(i)), 1))
+                .collect();
+            if reverse {
+                roots.reverse();
+            }
+
+            struct ChainExec;
+            impl fcu::UnitExecutor for ChainExec {
+                fn execute_unit(
+                    &self,
+                    pt: &mut PerThread<'_>,
+                    unit: AnalUnit,
+                ) -> fcu::ElabResult<u32> {
+                    let id = unit.id;
+                    if id + 1 < CHAIN_LEN {
+                        let next_val = pt.drive_unit(AnalUnit::const_val(DeclId(id + 1)), self)?;
+                        Ok(next_val.wrapping_add(1))
+                    } else {
+                        Ok(1)
+                    }
+                }
+            }
+
+            let exec = ChainExec;
+            let _stats = fcu.run_units(roots, &exec);
+            assert!(
+                fcu.diags.sorted_diagnostics().is_empty(),
+                "acyclic {CHAIN_LEN}-unit chain (reverse={reverse}, jobs={jobs}) must emit zero diagnostics, got {:?}",
+                fcu.diags.sorted_diagnostics()
+            );
+
+            let mut pt = fcu.per_thread(ThreadId::MAIN);
+            let vals: Vec<u32> = (0..CHAIN_LEN)
+                .map(|i| {
+                    pt.drive_unit(AnalUnit::const_val(DeclId(i)), &exec)
+                        .expect("chain unit must succeed")
+                })
+                .collect();
+            assert_eq!(vals[0], CHAIN_LEN);
+            assert_eq!(vals[(CHAIN_LEN - 1) as usize], 1);
+            results_by_jobs.push(vals);
+        }
+        assert_eq!(results_by_jobs[0], results_by_jobs[1]);
+        assert_eq!(results_by_jobs[1], results_by_jobs[2]);
+    }
+}
+
+#[test]
+fn true_cycle_beyond_300_depth_still_detected_deterministically() {
+    const CHAIN_LEN: u32 = 320;
+    const CYCLE_START: u32 = 310;
+
+    struct DeepCycleExec;
+    impl fcu::UnitExecutor for DeepCycleExec {
+        fn execute_unit(&self, pt: &mut PerThread<'_>, unit: AnalUnit) -> fcu::ElabResult<u32> {
+            let next_id = if unit.id + 1 < CHAIN_LEN {
+                unit.id + 1
+            } else {
+                CYCLE_START
+            };
+            let v = pt.drive_unit(AnalUnit::const_val(DeclId(next_id)), self)?;
+            Ok(v + 1)
+        }
+    }
+
+    for jobs in [1usize, 4] {
+        let fcu = Fcu::new(jobs);
+        let roots: Vec<WeightedUnit> = (0..CHAIN_LEN)
+            .map(|i| WeightedUnit::new(AnalUnit::const_val(DeclId(i)), 1))
+            .collect();
+        let exec = DeepCycleExec;
+        let _stats = fcu.run_units(roots, &exec);
+        let diags = fcu.diags.sorted_diagnostics();
+        assert!(
+            diags.iter().any(|d| d.code == Some(9001)),
+            "true cycle at depth >300 (jobs={jobs}) must still emit cycle diagnostic E9001, got {diags:?}"
+        );
+    }
+}

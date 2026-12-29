@@ -670,9 +670,7 @@ fn hash_layout_dependencies(
         }
         for i in 0..unit.ops.len() {
             match unit.inst_view(IirId(i as u32)) {
-                Some(
-                    IirInstView::VariantUnit { decl, .. } | IirInstView::Variant { decl, .. },
-                ) => {
+                Some(IirInstView::VariantUnit { decl, .. } | IirInstView::Variant { decl, .. }) => {
                     if seen_enum_decls.insert(decl) {
                         enum_decls.push(decl);
                     }
@@ -911,11 +909,26 @@ pub fn compute_cgu_cache_key(
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Content-addressed on-disk CGU cache storing immutable `.flobj` / `.flbc` artifacts
-/// published via atomic rename (`cache_root/cgu/<hex[0..2]>/<hex>.{flobj,flbc}`).
+/// Content-addressed on-disk CGU cache storing immutable `.flobj` / `.flbc` blobs
+/// addressed by `(CguCacheKey, sha256(bytes))` and published via a single atomic `.ref`
+/// manifest rename (`cache_root/cgu/<key[0..2]>/<key>.<ext>.ref`).
+///
+/// Because each artifact blob is immutable and named by its content digest, concurrent
+/// writers publishing the same key never produce a checksum/artifact split-brain and
+/// concurrent readers never evict another writer's live artifact.
 #[derive(Clone, Debug)]
 pub struct CguDiskCache {
     root: PathBuf,
+}
+
+fn hex_digest_32(digest: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 impl CguDiskCache {
@@ -928,94 +941,146 @@ impl CguDiskCache {
         &self.root
     }
 
-    /// Full filesystem path for `(key, kind)`.
+    /// Canonical base path for `(key, kind)` (`<root>/cgu/<key[0..2]>/<key>.<ext>`).
     pub fn artifact_path(&self, key: CguCacheKey, kind: CguArtifactKind) -> PathBuf {
         self.root.join(key.relative_cache_path(kind))
     }
 
-    /// Sidecar integrity checksum path for `(key, kind)`.
-    fn checksum_path(&self, key: CguCacheKey, kind: CguArtifactKind) -> PathBuf {
+    /// Atomic single-file commit manifest path holding the 32-byte SHA-256 content digest.
+    fn ref_path(&self, key: CguCacheKey, kind: CguArtifactKind) -> PathBuf {
         let mut p = self.artifact_path(key, kind).into_os_string();
-        p.push(".sha256");
+        p.push(".ref");
         PathBuf::from(p)
     }
 
-    fn verify_artifact_file(&self, key: CguCacheKey, kind: CguArtifactKind) -> Option<Vec<u8>> {
-        let path = self.artifact_path(key, kind);
-        let chk_path = self.checksum_path(key, kind);
-        let bytes = match fs::read(&path) {
-            Ok(b) if !b.is_empty() => b,
-            Ok(_) => {
-                let _ = fs::remove_file(&path);
-                let _ = fs::remove_file(&chk_path);
-                return None;
-            }
-            Err(_) => return None,
+    /// Content-addressed immutable blob path (`<root>/cgu/<key[0..2]>/<key>.<digest>.<ext>`).
+    fn blob_path(&self, key: CguCacheKey, digest: &[u8; 32], kind: CguArtifactKind) -> PathBuf {
+        let key_hex = key.hex();
+        let digest_hex = hex_digest_32(digest);
+        self.root
+            .join("cgu")
+            .join(&key_hex[..2])
+            .join(format!("{key_hex}.{digest_hex}.{}", kind.extension()))
+    }
+
+    fn read_file_with_identity(path: &Path) -> io::Result<(Vec<u8>, Option<(u64, u64)>)> {
+        use std::io::Read;
+        let mut file = fs::File::open(path)?;
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            file.metadata().ok().map(|m| (m.dev(), m.ino()))
         };
-        let expected = match fs::read(&chk_path) {
-            Ok(d) if d.len() == 32 => d,
-            _ => {
-                let _ = fs::remove_file(&path);
-                let _ = fs::remove_file(&chk_path);
-                return None;
+        #[cfg(not(unix))]
+        let identity = None;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok((bytes, identity))
+    }
+
+    fn unlink_corrupt_blob_if_unchanged(path: &Path, read_identity: Option<(u64, u64)>) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Some((dev, ino)) = read_identity {
+                if let Ok(meta) = fs::symlink_metadata(path) {
+                    if meta.dev() == dev && meta.ino() == ino {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+                return;
             }
-        };
+        }
+        let _ = (path, read_identity);
+    }
+
+    /// Look up a verified cached `.flobj`/`.flbc` and return BOTH its immutable on-disk path
+    /// and its already-verified bytes in a single disk read.
+    ///
+    /// Never unlinks the live `.ref` manifest, so concurrent writers cannot have newly
+    /// committed entries evicted by a racing reader. Corrupted blobs are only unlinked if
+    /// their filesystem identity is unchanged since the failed read.
+    pub fn lookup_with_bytes(
+        &self,
+        key: CguCacheKey,
+        kind: CguArtifactKind,
+    ) -> Option<(PathBuf, Vec<u8>)> {
+        let ref_path = self.ref_path(key, kind);
+        let ref_bytes = fs::read(&ref_path).ok()?;
+        let expected: [u8; 32] = ref_bytes.as_slice().try_into().ok()?;
+        let blob_path = self.blob_path(key, &expected, kind);
+
+        let (bytes, identity) = Self::read_file_with_identity(&blob_path).ok()?;
+        if bytes.is_empty() {
+            Self::unlink_corrupt_blob_if_unchanged(&blob_path, identity);
+            return None;
+        }
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
         let actual = hasher.finalize();
         if actual.as_slice() != expected.as_slice() {
-            let _ = fs::remove_file(&path);
-            let _ = fs::remove_file(&chk_path);
+            Self::unlink_corrupt_blob_if_unchanged(&blob_path, identity);
             return None;
         }
-        Some(bytes)
+        Some((blob_path, bytes))
     }
 
     /// Return the path if a verified cached `.flobj`/`.flbc` exists on disk.
-    /// Evicts truncated or bit-flipped artifacts automatically so callers recompile cleanly.
     pub fn lookup(&self, key: CguCacheKey, kind: CguArtifactKind) -> Option<PathBuf> {
-        self.verify_artifact_file(key, kind)?;
-        Some(self.artifact_path(key, kind))
+        self.lookup_with_bytes(key, kind).map(|(path, _)| path)
     }
 
     /// Read verified cached artifact bytes if present.
     pub fn read(&self, key: CguCacheKey, kind: CguArtifactKind) -> io::Result<Option<Vec<u8>>> {
-        Ok(self.verify_artifact_file(key, kind))
+        Ok(self.lookup_with_bytes(key, kind).map(|(_, bytes)| bytes))
     }
 
-    /// Write `bytes` and its SHA-256 sidecar atomically into `<root>/cgu/<hex[0..2]>/<hex>.{flobj,flbc}`
-    /// using unique sibling temp files + atomic `rename()`, guaranteeing concurrent readers never
-    /// observe truncated or corrupt artifacts.
+    /// Atomically publish `bytes` into an immutable content-addressed blob and commit it via
+    /// a single atomic `.ref` rename, guaranteeing concurrent readers and writers never
+    /// observe truncated, split-brain, or prematurely evicted artifacts.
     pub fn write_atomic(
         &self,
         key: CguCacheKey,
         kind: CguArtifactKind,
         bytes: &[u8],
     ) -> io::Result<PathBuf> {
-        let final_path = self.artifact_path(key, kind);
-        let chk_path = self.checksum_path(key, kind);
-        if let Some(parent) = final_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let mut hasher = Sha256::new();
         hasher.update(bytes);
-        let digest = hasher.finalize();
+        let digest: [u8; 32] = hasher.finalize().into();
+
+        let blob_path = self.blob_path(key, &digest, kind);
+        let ref_path = self.ref_path(key, kind);
+        if let Some(parent) = blob_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
 
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
-        let tmp_chk = parent.join(format!(
-            ".{}.{}.sha256.tmp.{pid}.{seq}",
+        let parent = blob_path.parent().unwrap_or_else(|| Path::new("."));
+
+        // 1. Publish the immutable content-addressed artifact blob first.
+        let tmp_blob = parent.join(format!(
+            ".{}.{}.tmp.{pid}.{seq}",
             key.hex(),
             kind.extension()
         ));
-        fs::write(&tmp_chk, digest)?;
-        fs::rename(&tmp_chk, &chk_path)?;
+        if let Err(e) = fs::write(&tmp_blob, bytes).and_then(|()| fs::rename(&tmp_blob, &blob_path))
+        {
+            let _ = fs::remove_file(&tmp_blob);
+            return Err(e);
+        }
 
-        let tmp_name = format!(".{}.{}.tmp.{pid}.{seq}", key.hex(), kind.extension());
-        let tmp_path = parent.join(tmp_name);
-        fs::write(&tmp_path, bytes)?;
-        fs::rename(&tmp_path, &final_path)?;
-        Ok(final_path)
+        // 2. Single atomic commit point: swap the `.ref` manifest to point at `digest`.
+        let tmp_ref = parent.join(format!(
+            ".{}.{}.ref.tmp.{pid}.{seq}",
+            key.hex(),
+            kind.extension()
+        ));
+        if let Err(e) = fs::write(&tmp_ref, digest).and_then(|()| fs::rename(&tmp_ref, &ref_path)) {
+            let _ = fs::remove_file(&tmp_ref);
+            return Err(e);
+        }
+
+        Ok(blob_path)
     }
 }

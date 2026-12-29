@@ -22,6 +22,27 @@ pub(crate) struct ConcreteCalls {
     pub(crate) reaches_cycle: Vec<bool>,
 }
 
+/// Frozen read-only call graph and unit symbol lookup tables built once over `all_units`
+/// and shared across all parallel CGU emitter workers (eliminates O(M * U) per-CGU rebuilds).
+pub struct FrozenCodegenIndex<'a> {
+    pub(crate) by_key: FxHashMap<Instance, usize>,
+    pub(crate) by_symbol: FxHashMap<&'a str, usize>,
+    pub(crate) reaches_cycle: Vec<bool>,
+}
+
+impl<'a> FrozenCodegenIndex<'a> {
+    /// Build the frozen read-only index over all concrete `units`.
+    pub fn build(fcu: &Fcu, units: &'a [IirUnit]) -> Self {
+        let (by_key, by_symbol, reaches_cycle) =
+            ConcreteCalls::build_tables(fcu, units, 0..units.len());
+        Self {
+            by_key,
+            by_symbol,
+            reaches_cycle,
+        }
+    }
+}
+
 impl ConcreteCalls {
     /// Follow only instructions reachable from the supplied entry points.
     /// A reference to a function or the body of a lifted closure does not
@@ -31,6 +52,22 @@ impl ConcreteCalls {
         units: &[IirUnit],
         roots: impl IntoIterator<Item = usize>,
     ) -> Self {
+        let (by_key, _by_symbol, reaches_cycle) = Self::build_tables(fcu, units, roots);
+        Self {
+            by_key,
+            reaches_cycle,
+        }
+    }
+
+    fn build_tables<'a>(
+        fcu: &Fcu,
+        units: &'a [IirUnit],
+        roots: impl IntoIterator<Item = usize>,
+    ) -> (
+        FxHashMap<Instance, usize>,
+        FxHashMap<&'a str, usize>,
+        Vec<bool>,
+    ) {
         let by_key: FxHashMap<_, _> = units
             .iter()
             .enumerate()
@@ -115,10 +152,11 @@ impl ConcreteCalls {
                 }
             }
         }
-        Self {
+        (
             by_key,
-            reaches_cycle: degree.into_iter().map(|n| n != 0).collect(),
-        }
+            by_symbol,
+            degree.into_iter().map(|n| n != 0).collect(),
+        )
     }
 }
 
