@@ -654,6 +654,33 @@ impl Requirements<fc> where quote fc: *Fcu {
         }
     }
 
+    fn discharge_bound(*self, subject: TermId, bound: HirNodeId) -> !ElabErr void {
+        self.satisfy(subject, bound, 0u32)! {
+            .TypeMismatch => {
+                let cases =
+                    by_cases<fc>(
+                        self.binder.*.input.*,
+                        self.u.*,
+                        self.caller_frames.*,
+                    )!;
+                let forwarded = cases.ref.prove_all()# {
+                    prove_case(fact) =>
+                        fact
+                            .begin<fc>(self.u.*, self.binder.*.input.*)
+                            .check(self.u.*) do || -> !ElabErr bool {
+                            self.satisfy(subject, bound, 0u32)! {
+                                .TypeMismatch => return false,
+                                e => return error e,
+                            }
+                            true
+                        },
+                }
+                return error ElabErr.TypeMismatch while not forwarded!;
+            },
+            e => return error e,
+        }
+    }
+
     fn check(*self, owner: HirNodeId) -> !ElabErr void {
         var index = 0usize;
         for i in 0usize..self.binder.*.input.hir.*.node(owner).unwrap().children.len_usize() {
@@ -667,7 +694,7 @@ impl Requirements<fc> where quote fc: *Fcu {
                         self.binder.*.formal_term(index.as(u32), self.binder.*.domain_sort(edge, n))!;
                     self.checking.* = edge;
                     self.bound.* = null;
-                    self.satisfy(subject, self.binder.*.child(edge, 0usize)!, 0u32)!;
+                    self.discharge_bound(subject, self.binder.*.child(edge, 0usize)!)!;
                 }
                 index += 1usize;
                 continue;

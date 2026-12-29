@@ -250,6 +250,13 @@ fn fits_integer(magnitude: u128, negative: bool, width: u32, signed: bool) -> bo
 
 fn is_float(t: TermId) -> bool = t == TermId.ty_float or (t.raw_u32() >= 26u32 and t.raw_u32() <= 29u32);
 
+enum FloatTarget {
+    concrete(TermId),
+    abstract,
+}
+
+derive Copy, Clone for FloatTarget;
+
 fn decimal_term(
     fc: *Fcu,
     raw: str,
@@ -395,6 +402,18 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             return sign while fits_integer(magnitude, negative, bits, sign);
             rejected = known;
         } else if fc.pool.tag_of(target) matches .bound or .bound_large or .rigid_type or .associated_type {
+            if unit.ptc.proven_type_pred(fc.pool, target, 19u32) and not negative and magnitude == 0u128 {
+                return false;
+            }
+            if
+                unit.ptc.proven_type_pred(fc.pool, target, 20u32)
+                    and ((not negative and magnitude == 0u128) or (negative and magnitude <= 1u128))
+            {
+                return true;
+            }
+            if unit.ptc.proven_type_pred(fc.pool, target, 21u32) and not negative and magnitude <= 1u128 {
+                return false;
+            }
             -- Each trial builds a fresh by-value closure. Share the result
             -- slots explicitly so the next alternative sees this trial.
             var signed = true;
@@ -428,6 +447,57 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
         self.mismatch(ty(target), ty(TermId.ty_integer));
         error ElabErr.TypeMismatch
+    }
+
+    -- A contextual float literal requires every admissible constructor to
+    -- be floating-point. Single concrete constructors keep their exact
+    -- literal opcode; multi-branch float disjunctions retain a conversion
+    -- into the formal type so each specialization gets its own width.
+    fn float_target(*self, target: TermId) -> !ElabErr ?FloatTarget {
+        return .concrete(target) while is_float(target);
+        return null while not (fc.pool.tag_of(target)
+            matches .bound
+            or .bound_large
+            or .rigid_type
+            or .associated_type);
+        let unit = self.unit.*;
+        if unit.ptc.proven_constructor(fc.pool, target) is known? do {
+            return if is_float(known) { .concrete(known) } else { null };
+        }
+        return .abstract while unit.ptc.proven_type_pred(fc.pool, target, 22u32);
+        var common: ?TermId = null;
+        var varied = false;
+        let selected = common.ref;
+        let mixed = varied.ref;
+        let cases = requirements.by_cases<fc>(self.input.*, unit, 0u32)!;
+        let all = cases.ref.prove_all()# {
+            prove_case(fact) =>
+                fact.begin<fc>(unit, self.input.*).check(unit) do || -> !ElabErr bool {
+                    if unit.ptc.proven_constructor(fc.pool, target) is t? do {
+                        return false while not is_float(t);
+                        if selected.* is prev? do {
+                            if prev != t {
+                                mixed.* = true;
+                            }
+                        } else {
+                            selected.* = t;
+                        }
+                        return true;
+                    }
+                    if unit.ptc.proven_type_pred(fc.pool, target, 22u32) {
+                        mixed.* = true;
+                        return true;
+                    }
+                    false
+                },
+        }
+        return null while not all!;
+        if not varied {
+            if common is single? do {
+                return .concrete(single);
+            }
+        }
+        .abstract
     }
 
     fn comptime_number_term(*self, raw: str, float: bool, negative: bool) -> !ElabErr TermId {
@@ -572,16 +642,51 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
         -- Preserve the canonical decimal through comptime evaluation. Only
         -- an explicit machine format rounds a Float literal to binary.
-        if target == TermId.ty_float {
-            let term = self.comptime_number_term(raw, true, negative)!;
-            return self.emit(n, RawOp.lit_term, term.raw_u32().as(u64), ty(target));
-        }
-        if float or is_float(target) {
-            let (op, bits) = float_bits(raw, target)!;
-            let e = self.emit(n, op, bits, ty(target));
-            return self.emit(n, RawOp.float_neg, e.raw_u32().as(u64), ty(target)) while negative;
-
-            return e;
+        let float_kind = self.float_target(target)!;
+        if float or float_kind.is_some() {
+            let resolved? = float_kind else {
+                self.mismatch(ty(target), ty(TermId.ty_float));
+                return error ElabErr.TypeMismatch;
+            }
+            resolved match {
+                .concrete(concrete) => {
+                    if concrete == TermId.ty_float {
+                        let term = self.comptime_number_term(raw, true, negative)!;
+                        return self.emit(n, RawOp.lit_term, term.raw_u32().as(u64), ty(target));
+                    }
+                    let (op, bits) = float_bits(raw, concrete)!;
+                    let e = self.emit(n, op, bits, ty(target));
+                    return self.emit(n, RawOp.float_neg, e.raw_u32().as(u64), ty(target)) while negative;
+                    return e;
+                },
+                .abstract => {
+                    if self.phase() == .comptime_phase {
+                        let term = self.comptime_number_term(raw, true, negative)!;
+                        let exact = self.emit(n, RawOp.lit_term, term.raw_u32().as(u64), ty(TermId.ty_float));
+                        return self
+                            .emit(
+                                n,
+                                RawOp.unary_conv,
+                                luna_body_ir.pack_sub(6u8, exact.raw_u32()),
+                                ty(target),
+                            );
+                    }
+                    let (op, bits) = float_bits(raw, TermId.ty_f64)!;
+                    let lit = self.emit(n, op, bits, ty(TermId.ty_f64));
+                    let base = if negative {
+                        self.emit(n, RawOp.float_neg, lit.raw_u32().as(u64), ty(TermId.ty_f64))
+                    } else {
+                        lit
+                    }
+                    return self
+                        .emit(
+                            n,
+                            RawOp.unary_conv,
+                            luna_body_ir.pack_sub(6u8, base.raw_u32()),
+                            ty(target),
+                        );
+                },
+            }
         }
         if target == TermId.ty_integer {
             if integer(raw) is magnitude! do {
@@ -957,4 +1062,47 @@ test unbounded_comptime_integer_literals_exceeding_128_bits_encode_as_val_int_bi
     let bad = "fn run() -> u128 { 340282366920938463463374607431768211456 }";
     std.panic.assert(expr_tests.program(bad, code.ref).is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2238.number);
+}
+
+test contextual_floats_require_float_constructors_across_disjunctions {
+    var code = 0u16;
+    let rt =
+        "fn f() -> T where T, requires T == f32 or T == f64 { "
+        "var x: T = 0.0; let y: T = -0.5; x + y }";
+    let rt_body = expr_tests.program(rt, code.ref)! {
+        err => std.panic.panic("runtime float disjunction failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(rt_body.ref, RawOp.lit_f64));
+    std.panic.assert(expr_tests.contains(rt_body.ref, RawOp.float_neg));
+    std.panic.assert(expr_tests.contains(rt_body.ref, RawOp.unary_conv));
+
+    let ct =
+        "pure comptime fn f() -> T where T, requires T == f32 or T == f64 { "
+        "var x: T = 0.0; let y: T = 0.5; x + y }";
+    let ct_body = expr_tests.program(ct, code.ref)! {
+        err => std.panic.panic("comptime float disjunction failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(ct_body.ref, RawOp.lit_term));
+    std.panic.assert(expr_tests.contains(ct_body.ref, RawOp.unary_conv));
+
+    let single = "fn f() -> T where T, requires T == f32 { let x: T = 1.5; x }";
+    let single_body = expr_tests.program(single, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(single_body.ref, RawOp.lit_f32));
+    std.panic.assert(not expr_tests.contains(single_body.ref, RawOp.unary_conv));
+
+    let int_in_fp = "fn f() -> T where T, requires T == f32 or T == f64 { let x: T = 0; x }";
+    let _ = expr_tests.program(int_in_fp, code.ref).unwrap();
+
+    let pred = "fn f() -> T where T, requires Type.predicates.is_float(T) { let x: T = 0.0; x }";
+    let _ = expr_tests.program(pred, code.ref).unwrap();
+
+    for invalid in [
+        "fn f() -> T where T, requires T == f32 or T == i32 { 0.0 }",
+        "fn f() -> T where T, requires T == f32 or T == bool { 0.0 }",
+        "fn f() -> T where T, requires T == u8 or T == u64 { 0.0 }",
+        "fn f() -> T where T { 0.0 }",
+    ] {
+        code = 0u16;
+        std.panic.assert(expr_tests.program(invalid, code.ref) matches error ElabErr.TypeMismatch);
+    }
 }
