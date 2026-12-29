@@ -11,7 +11,7 @@ use luna_pool.{NominalKind, SemanticPool, TermId, TypeLayout, TypeRef}
 use source_map.FileId;
 use std.mem.{AllocErr, Allocator, DefaultAllocator, Layout, RawBlock, deliver_alloc}
 use std.prelude.*;
-use std.sync.{FrozenArc, RwLock, RwLockReadGuard, Send, Sync}
+use std.sync.{AtomicU64, FrozenArc, RwLock, RwLockReadGuard, Send, Sync}
 use verify_summary.{FnVerificationSummary, SummaryErr}
 
 pub struct DeclMeta {
@@ -148,6 +148,7 @@ pub struct DenseDeclTable {
     published: headers.Headers,
     storage: RwLock<DeclColumns>,
     synth_hirs: RwLock<SynthHirStore>,
+    archive_seq: AtomicU64,
 }
 
 unsafe impl Send for DenseDeclTable {}
@@ -210,6 +211,7 @@ impl DenseDeclTable {
             published: headers.Headers.new(),
             storage: RwLock<DeclColumns>.new(DeclColumns.new()),
             synth_hirs: RwLock<SynthHirStore>.new(SynthHirStore { entries: Vec<SynthHirEntry>.new() }),
+            archive_seq: AtomicU64.new(0u64),
         }
 
     pub fn with_keys(symbols: luna_base.SymbolKeys, keys: luna_pool.DeclKeys) -> Self {
@@ -220,6 +222,7 @@ impl DenseDeclTable {
             published: headers.Headers.new(),
             storage: RwLock<DeclColumns>.new(columns),
             synth_hirs: RwLock<SynthHirStore>.new(SynthHirStore { entries: Vec<SynthHirEntry>.new() }),
+            archive_seq: AtomicU64.new(0u64),
         }
     }
 
@@ -752,11 +755,13 @@ impl DenseDeclTable {
     where
         outcomes self.retain_body_outcomes(),
     {
-        let guard = self.storage.read();
-        let cols = unsafe { guard.as_ptr() }
-        let slot = cols.cached_body_slot(id)?;
-        let body = cols.body_arc(slot)?;
-        BodyRead { body: body }
+        let entry = do {
+            let guard = self.storage.read();
+            let cols = unsafe { guard.as_ptr() }
+            let slot = cols.cached_body_slot(id)?;
+            cols.body_snapshot(slot)?
+        }
+        BodyRead { body: entry.acquire_reader() }
     }
 
     pub fn try_set_body(
@@ -769,11 +774,46 @@ impl DenseDeclTable {
     where
         outcomes self.body_outcomes(body'cell),
     {
-        let guard = self.storage.write();
-        let cols = guard.as_ptr();
-        return false while not cols.set_body(id, body, .transparent = transparent, .replace = replace)!;
-        self.published.publish(cols, id);
-        true
+        return false while body.owner != id;
+        let size = body_store.footprint(body.ref);
+        let owner = body.owner;
+        var drop_outside: ?body_store.StoredBody = null;
+        let expected_rev = do {
+            let guard = self.storage.write();
+            let cols = guard.as_ptr();
+            let plan = cols.prepare_body_install(id, owner, size, replace)!;
+            plan match {
+                .reject => return false,
+                .resident => {
+                    let entry = body_store.StoredBody.resident(FrozenArc<BodyIr>.try_new(body)!);
+                    let (installed, deferred) =
+                        cols.commit_prepared_body(id, entry, size, transparent, replace, null)!;
+                    if installed {
+                        self.published.publish(cols, id);
+                    }
+                    drop_outside = deferred;
+                    return installed;
+                },
+                .archive(rev) => rev,
+            }
+        }
+        -- Archive outside `self.storage.write()` so serialization, temp-file I/O,
+        -- flush, and mmap never stall concurrent declaration readers or writers.
+        let nonce = self.archive_seq.fetch_add(1u64, .relaxed);
+        let archived? = body_store.StoredBody.archive(body.ref, .nonce = nonce) else { return false; }
+        let (ok, deferred) = do {
+            let guard = self.storage.write();
+            let cols = guard.as_ptr();
+            let (installed, leftover) =
+                cols.commit_prepared_body(id, archived, 0usize, transparent, replace, expected_rev)!;
+            if installed {
+                self.published.publish(cols, id);
+            }
+            (installed, leftover)
+        }
+        drop_outside = deferred;
+        let _ = drop_outside;
+        ok
     }
 
     pub fn set_body(

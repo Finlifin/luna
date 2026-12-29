@@ -18,8 +18,9 @@ use luna_base.{
 use luna_lex.{TokenId, TokenKind}
 use luna_syntax.{AstId, AstTag, AstTree}
 use ordered_map.{OrderedMap, OrderedSet}
-use scopes.{BindingTarget, ExportSlotKey, ImportKind, ModuleTree, PathAnchor, ResolveErr, Slot}
+use scopes.{BindingTarget, ExportEntry, ExportSlotKey, ImportKind, ModuleTree, PathAnchor, ResolveErr, Slot}
 use source_map.{FileId, SourceMap}
+use std.collections.HashMap;
 use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 
@@ -598,46 +599,689 @@ fn unresolved(
     }
 }
 
+enum WaitKey {
+    none,
+    slot(ExportSlotKey),
+    scope_globs(ModuleId),
+}
+
+derive Clone, Copy, Eq, Hash for WaitKey;
+
+struct WaitNode {
+    import_idx: u32,
+    next: u32,
+}
+
+derive Clone, Copy for WaitNode;
+
+enum SegmentLookup {
+    hit(Slot),
+    private_hit(Slot),
+    blocked(WaitKey, Missing),
+    missing(Missing),
+}
+
+enum ApplyStep {
+    settled,
+    waiting(WaitKey, Missing),
+}
+
+struct ImportLinker {
+    reserved_explicit: HashMap<ExportSlotKey, u32>,
+    pending_globs: Vec<u32>,
+    slot_wait_head: HashMap<ExportSlotKey, u32>,
+    glob_wait_head: Vec<u32>,
+    wait_nodes: Vec<WaitNode>,
+    provider_head: HashMap<ExportSlotKey, u32>,
+    provider_next: Vec<u32>,
+    settled: Vec<bool>,
+    in_ready: Vec<bool>,
+    wait_keys: Vec<WaitKey>,
+    last_missing: Vec<?Missing>,
+    ready: Vec<usize>,
+    next_ready: Vec<usize>,
+}
+
+impl ImportLinker {
+    fn new(tree: *ModuleTree, pending: *Vec<Import>) -> Self {
+        let mod_count = tree.module_count();
+        let imp_count = pending.len();
+        var pending_globs = Vec<u32>.with_capacity(mod_count);
+        var glob_wait_head = Vec<u32>.with_capacity(mod_count);
+        for _ in 0usize..mod_count {
+            pending_globs.push(0u32);
+            glob_wait_head.push(u32.MAX);
+        }
+
+        var reserved_explicit = HashMap<ExportSlotKey, u32>.new();
+        var provider_head = HashMap<ExportSlotKey, u32>.new();
+        var provider_next = Vec<u32>.with_capacity(imp_count);
+        var settled = Vec<bool>.with_capacity(imp_count);
+        var in_ready = Vec<bool>.with_capacity(imp_count);
+        var wait_keys = Vec<WaitKey>.with_capacity(imp_count);
+        var last_missing = Vec<?Missing>.with_capacity(imp_count);
+        var ready = Vec<usize>.with_capacity(imp_count);
+
+        for i in 0usize..imp_count {
+            provider_next.push(u32.MAX);
+            wait_keys.push(WaitKey.none);
+            last_missing.push(null);
+            if pending[i].mount.* {
+                settled.push(true);
+                in_ready.push(false);
+                continue;
+            }
+            settled.push(false);
+            in_ready.push(true);
+            ready.push(i);
+            if pending[i].kind.* == ImportKind.glob {
+                let m = pending[i].scope.*.index();
+                pending_globs[m].* += 1u32;
+            } else {
+                let key = pending[i].binding();
+                let count = reserved_explicit.get(key).unwrap_or(0u32);
+                let _ = reserved_explicit.insert(key, count + 1u32);
+                let prev = provider_head.get(key).unwrap_or(u32.MAX);
+                provider_next[i].* = prev;
+                let _ = provider_head.insert(key, i.as(u32));
+            }
+        }
+
+        Self {
+            reserved_explicit: reserved_explicit,
+            pending_globs: pending_globs,
+            slot_wait_head: HashMap<ExportSlotKey, u32>.new(),
+            glob_wait_head: glob_wait_head,
+            wait_nodes: Vec<WaitNode>.new(),
+            provider_head: provider_head,
+            provider_next: provider_next,
+            settled: settled,
+            in_ready: in_ready,
+            wait_keys: wait_keys,
+            last_missing: last_missing,
+            ready: ready,
+            next_ready: Vec<usize>.new(),
+        }
+    }
+
+    fn reserved_other(*self, key: ExportSlotKey, self_binding: ?ExportSlotKey) -> u32 {
+        let total = self.reserved_explicit.get(key).unwrap_or(0u32);
+        if self_binding == key and total > 0u32 { total - 1u32 } else { total }
+    }
+
+    fn enqueue_next(*self, idx: usize) {
+        return while self.settled[idx].* or self.in_ready[idx].*;
+        self.in_ready[idx].* = true;
+        self.next_ready.push(idx);
+    }
+
+    fn wake_slot(*self, key: ExportSlotKey) {
+        let head? = self.slot_wait_head.remove(key) else { return; }
+        var cur = head;
+        while cur != u32.MAX {
+            let node = self.wait_nodes[cur.as(usize)].*;
+            self.enqueue_next(node.import_idx.as(usize));
+            cur = node.next;
+        }
+    }
+
+    fn wake_glob(*self, scope: ModuleId) {
+        let m = scope.index();
+        return while m >= self.glob_wait_head.len();
+        var cur = self.glob_wait_head[m].*;
+        self.glob_wait_head[m].* = u32.MAX;
+        while cur != u32.MAX {
+            let node = self.wait_nodes[cur.as(usize)].*;
+            self.enqueue_next(node.import_idx.as(usize));
+            cur = node.next;
+        }
+    }
+
+    fn register_wait(*self, idx: usize, key: WaitKey, miss: Missing) {
+        self.wait_keys[idx].* = key;
+        self.last_missing[idx].* = miss;
+        key match {
+            .none => {},
+            .slot(slot_key) => {
+                let prev = self.slot_wait_head.get(slot_key).unwrap_or(u32.MAX);
+                let node_id = self.wait_nodes.len().as(u32);
+                self.wait_nodes.push(WaitNode { import_idx: idx.as(u32), next: prev });
+                let _ = self.slot_wait_head.insert(slot_key, node_id);
+            },
+            .scope_globs(scope) => {
+                let m = scope.index();
+                let prev = self.glob_wait_head[m].*;
+                let node_id = self.wait_nodes.len().as(u32);
+                self.wait_nodes.push(WaitNode { import_idx: idx.as(u32), next: prev });
+                self.glob_wait_head[m].* = node_id;
+            },
+        }
+    }
+
+    fn finish_import(*self, pending: *Vec<Import>, idx: usize) {
+        return while self.settled[idx].*;
+        self.settled[idx].* = true;
+        self.wait_keys[idx].* = WaitKey.none;
+        self.last_missing[idx].* = null;
+        if pending[idx].kind.* == ImportKind.glob {
+            let scope = pending[idx].scope.*;
+            let m = scope.index();
+            if self.pending_globs[m].* > 0u32 {
+                self.pending_globs[m].* -= 1u32;
+            }
+            if self.pending_globs[m].* == 0u32 {
+                self.wake_glob(scope);
+            }
+        } else {
+            let key = pending[idx].binding();
+            let cur = self.reserved_explicit.get(key).unwrap_or(0u32);
+            let next_count = if cur > 0u32 { cur - 1u32 } else { 0u32 }
+            if next_count == 0u32 {
+                let _ = self.reserved_explicit.remove(key);
+            } else {
+                let _ = self.reserved_explicit.insert(key, next_count);
+            }
+            -- Wake when count drops to 0 (all waiters) or 1 (possible self-binding waiter).
+            if next_count <= 1u32 {
+                self.wake_slot(key);
+            }
+        }
+    }
+
+    fn resolve_member(
+        *self,
+        tree: *ModuleTree,
+        caller: ModuleId,
+        scope: ModuleId,
+        name: SymId,
+        site: DiagSpan,
+        container: bool,
+        self_binding: ?ExportSlotKey,
+    ) -> SegmentLookup {
+        let key = ExportSlotKey { module: scope, name: name }
+        if self.reserved_other(key, self_binding) > 0u32 {
+            return SegmentLookup.blocked(
+                WaitKey.slot(key),
+                Missing { key: key, site: site, lexical: false, container: container },
+            );
+        }
+        if tree.slots.get(key) is slot? do {
+            return SegmentLookup.private_hit(slot) while not tree.visible(caller, scope, slot);
+            return SegmentLookup.hit(slot);
+        }
+        SegmentLookup.missing(Missing { key: key, site: site, lexical: false, container: container })
+    }
+
+    fn commit_watched(tree: *ModuleTree, caller: ModuleId, name: SymId, watched: Slice<ModuleId>) {
+        for i in 0usize..watched.len() {
+            let _ =
+                luna_base
+                    .deliver_domain_alloc<DefaultAllocator.default>(
+                        ResolveErr,
+                        ModuleTree.watch_absence(tree.negative_deps, caller, watched[i].*, name),
+                    );
+        }
+    }
+
+    fn resolve_lexical(
+        *self,
+        tree: *ModuleTree,
+        caller: ModuleId,
+        name: SymId,
+        site: DiagSpan,
+        container: bool,
+        self_binding: ?ExportSlotKey,
+        allow_pending_globs: bool,
+    ) -> !ResolveErr SegmentLookup {
+        var frame = caller;
+        var deferred_glob: ?ModuleId = null;
+        var watched = Vec<ModuleId>.new();
+
+        while true {
+            let meta? = tree.get(frame) else { return error ResolveErr.UnknownModule; }
+            let key = ExportSlotKey { module: frame, name: name }
+            if self.reserved_other(key, self_binding) > 0u32 {
+                return SegmentLookup.blocked(
+                    WaitKey.slot(key),
+                    Missing { key: key, site: site, lexical: true, container: container },
+                );
+            }
+            if tree.slots.get(key) is hit? do {
+                if not tree.visible(caller, frame, hit) {
+                    return SegmentLookup.private_hit(hit);
+                }
+                Self.commit_watched(tree, caller, name, watched.as_slice());
+                return SegmentLookup.hit(hit);
+            }
+
+            watched.push(frame);
+
+            if self.pending_globs[frame.index()].* > 0u32 {
+                if not allow_pending_globs {
+                    return SegmentLookup.blocked(
+                        WaitKey.scope_globs(frame),
+                        Missing {
+                            key: ExportSlotKey { module: caller, name: name },
+                            site: site,
+                            lexical: true,
+                            container: container,
+                        },
+                    );
+                }
+                if deferred_glob.is_none() {
+                    deferred_glob = frame;
+                }
+            }
+
+            -- Multi-hop glob traversal from `frame`, blocking on any pending
+            -- explicit slot for `name` or pending same-package glob reachable
+            -- from `frame` before committing to a hit or ambiguity error.
+            var result: ?Slot = null;
+            var ambiguous = false;
+            var cursor = tree.glob_head(frame);
+            if cursor != u32.MAX {
+                var visited = HashMap<u32, u8>.new();
+                let _ = visited.insert(frame.raw_u32(), 2u8);
+                var queue = Vec<Tuple<ModuleId, ModuleId>>.new();
+                while cursor != u32.MAX {
+                    let edge = tree.globs[cursor.as(usize)].*;
+                    cursor = tree.glob_next[cursor.as(usize)].*;
+                    continue while edge.source == frame;
+                    queue.push((frame, edge.source));
+                }
+
+                var head = 0usize;
+                while head < queue.len() {
+                    let (prev, target) = queue[head].*;
+                    head += 1usize;
+                    let level: u8 = if tree.descendant(prev, target) { 2u8 } else { 1u8 }
+                    continue while level <= visited.get(target.raw_u32()).unwrap_or(0u8);
+                    let _ = visited.insert(target.raw_u32(), level);
+
+                    let cur_key = ExportSlotKey { module: target, name: name }
+                    if self.reserved_other(cur_key, self_binding) > 0u32 {
+                        return SegmentLookup.blocked(
+                            WaitKey.slot(cur_key),
+                            Missing { key: cur_key, site: site, lexical: true, container: container },
+                        );
+                    }
+
+                    if tree.slots.get(cur_key) is entry? do {
+                        if tree.visible(prev, target, entry)
+                            and tree.accessible(frame, entry.owner, entry.entry.decl_vis)
+                        {
+                            ModuleTree.merge_glob_candidate(result.ref, entry)! {
+                                .AmbiguousName => ambiguous = true,
+                                err => return error err,
+                            }
+                        } else {
+                            watched.push(target);
+                        }
+                        -- Explicit slot in `target` shadows `target`'s own globs.
+                        continue;
+                    }
+
+                    watched.push(target);
+
+                    -- Globs are never `pub` (E4015), so pending globs in `target`
+                    -- can only affect `prev` when `prev` and `target` share a package.
+                    if
+                        tree.accessible(prev, target, .package)
+                            and self.pending_globs[target.index()].* > 0u32
+                    {
+                        if not allow_pending_globs {
+                            return SegmentLookup.blocked(
+                                WaitKey.scope_globs(target),
+                                Missing {
+                                    key: ExportSlotKey { module: caller, name: name },
+                                    site: site,
+                                    lexical: true,
+                                    container: container,
+                                },
+                            );
+                        }
+                        if deferred_glob.is_none() {
+                            deferred_glob = target;
+                        }
+                    }
+
+                    var sub = tree.glob_head(target);
+                    while sub != u32.MAX {
+                        let edge = tree.globs[sub.as(usize)].*;
+                        sub = tree.glob_next[sub.as(usize)].*;
+                        continue while not tree.accessible(prev, target, edge.vis);
+                        queue.push((target, edge.source));
+                    }
+                }
+            }
+
+            return error ResolveErr.AmbiguousName while ambiguous;
+            if result is hit? do {
+                Self.commit_watched(tree, caller, name, watched.as_slice());
+                return SegmentLookup.hit(hit);
+            }
+
+            let parent? = meta.parent else {
+                let fallback = tree.implicit_packages.get(ExportSlotKey { module: frame, name: name });
+                if meta.name == name or fallback.is_some() {
+                    let root = ExportEntry {
+                        target: .package_ref(if meta.name == name { meta.pkg } else { fallback.unwrap() }),
+                        decl_vis: .package,
+                        entry_vis: .package,
+                        entry_scope: tree.scope_id(frame).unwrap(),
+                    }
+                    Self.commit_watched(tree, caller, name, watched.as_slice());
+                    return SegmentLookup.hit(Slot { entry: root, owner: frame });
+                }
+                let miss = Missing {
+                    key: ExportSlotKey { module: caller, name: name },
+                    site: site,
+                    lexical: true,
+                    container: container,
+                }
+                if deferred_glob is gscope? do {
+                    return SegmentLookup.blocked(WaitKey.scope_globs(gscope), miss);
+                }
+                return SegmentLookup.missing(miss);
+            }
+            frame = parent;
+        }
+    }
+
+    fn apply_import(
+        *self,
+        item: *Import,
+        tree: *ModuleTree,
+        strings: *StringPool,
+        standalone: bool,
+        allow_pending_globs: bool,
+    ) -> #emit_diag !ResolveErr ApplyStep {
+        let caller = item.scope.*;
+        var scope = tree.anchor_scope(caller, item.anchor.*)! {
+            .InvalidPath => {
+                report_import(
+                    tree,
+                    report(
+                        diag_codes.E4002,
+                        item.span.*,
+                        "unavailable parent module in import path",
+                        "Check the number of leading dots in this import.",
+                    ),
+                )#;
+
+                return error ResolveErr.InvalidPath;
+            },
+        }
+
+        var lexical = item.anchor.* == PathAnchor.local_anchor;
+        let glob = item.kind.* == ImportKind.glob;
+        let self_binding: ?ExportSlotKey = if glob { null } else { item.binding() }
+        var invalid = false;
+
+        for i in 0usize..item.names.len() {
+            let name = item.names[i].*;
+            let site = item.segments[i].*;
+            let last = i + 1usize == item.names.len();
+            let need_container = not last or glob;
+
+            let outcome = if lexical {
+                self.resolve_lexical(
+                    tree,
+                    caller,
+                    name,
+                    site,
+                    need_container,
+                    self_binding,
+                    allow_pending_globs,
+                )! {
+                    .AmbiguousName => {
+                        let text = strings.get(name).unwrap_or("");
+                        report_import(
+                            tree,
+                            tree.name_conflict(caller, null, name, site, text, .importing = true),
+                        )#;
+
+                        return error ResolveErr.AmbiguousName;
+                    },
+                    err => return error err,
+                }
+            } else {
+                self.resolve_member(tree, caller, scope, name, site, need_container, self_binding)
+            }
+
+            let slot = outcome match {
+                .hit(s) => s,
+                .private_hit(s) => {
+                    if not invalid {
+                        let text = strings.get(name).unwrap_or("");
+                        report_import(tree, inaccessible(site, text, s))#;
+                    }
+                    invalid = true;
+                    s
+                },
+                .blocked(wait_key, miss) => return ApplyStep.waiting(wait_key, miss),
+                .missing(miss) => return ApplyStep.waiting(WaitKey.none, miss),
+            }
+
+            if need_container {
+                -- Recovery can preserve a leaf for diagnostics, but that
+                -- binding never grants access to a new namespace.
+                return error ResolveErr.PrivateImport while invalid or slot.recovered;
+                scope = tree.as_module(slot.entry.target)! {
+                    .InvalidPath => {
+                        let text = strings.get(name).unwrap_or("");
+                        let message = std.fmt.format("'{}' is not a module or container", text);
+                        var diag =
+                            report(
+                                diag_codes.E4014,
+                                site,
+                                message.as_str(),
+                                "Import the value directly or use a module path.",
+                            );
+                        label(diag.ref, slot.declaration, "value declared here");
+                        report_import(tree, diag)#;
+
+                        return error ResolveErr.InvalidPath;
+                    },
+                }
+
+                lexical = false;
+                continue;
+            }
+
+            let vis = item.vis.*;
+            let reexport = vis == .public and slot.entry.decl_vis != .public;
+            if reexport and not invalid {
+                let text = strings.get(name).unwrap_or("");
+                report_import(tree, inaccessible(site, text, slot))#;
+                return error ResolveErr.PrivateReexport while not standalone;
+                invalid = true;
+            }
+
+            var imported = slot;
+            imported.entry.entry_vis = if invalid { .private_vis } else { vis }
+            imported.entry.entry_scope = tree.scope_id(caller).unwrap();
+            imported.imported = item.span.*;
+            imported.recovered = invalid or slot.recovered;
+
+            let dest = item.binding();
+            luna_base
+                .deliver_domain_alloc<DefaultAllocator.default>(
+                    ResolveErr,
+                    tree.install(caller, dest.name, imported),
+                )! {
+                .DuplicateName => {
+                    let previous = tree.slots.get(dest);
+
+                    if previous is old? do {
+                        if old.imported.is_some() {
+                            var d =
+                                report(
+                                    diag_codes.E4013,
+                                    item.span.*,
+                                    "different imports introduce the same name",
+                                    "Give one import a distinct alias with 'as'.",
+                                );
+                            label(d.ref, old.imported, "previous import here");
+                            label(d.ref, old.declaration, "first candidate");
+                            label(d.ref, slot.declaration, "second candidate");
+                            report_import(tree, d)#;
+
+                            return error ResolveErr.DuplicateName;
+                        }
+                    }
+
+                    report_import(tree, duplicate(item.span.*, previous))#;
+                    return error ResolveErr.DuplicateName;
+                },
+            }
+
+            return ApplyStep.settled;
+        }
+
+        if glob and not invalid {
+            luna_base
+                .deliver_domain_alloc<DefaultAllocator.default>(
+                    ResolveErr,
+                    tree.add_glob(caller, scope, item.vis.*),
+                )!;
+        }
+        ApplyStep.settled
+    }
+
+    -- Collect waiting glob imports and any waiting explicit imports that
+    -- transitively block them, filtered to those currently waiting only on
+    -- `scope_globs` in source order.
+    fn collect_relaxed_glob_candidates(*self, pending: *Vec<Import>) -> Vec<usize> {
+        let n = pending.len();
+        var in_set = Vec<bool>.with_capacity(n);
+        for _ in 0usize..n {
+            in_set.push(false);
+        }
+        var bfs = Vec<usize>.new();
+        for i in 0usize..n {
+            continue while self.settled[i].*;
+            continue while pending[i].kind.* != ImportKind.glob;
+            in_set[i].* = true;
+            bfs.push(i);
+        }
+        var head = 0usize;
+        while head < bfs.len() {
+            let cur = bfs[head].*;
+            head += 1usize;
+            if self.wait_keys[cur].* is .slot(slot_key) do {
+                var p = self.provider_head.get(slot_key).unwrap_or(u32.MAX);
+                while p != u32.MAX {
+                    let pidx = p.as(usize);
+                    p = self.provider_next[pidx].*;
+                    continue while self.settled[pidx].* or in_set[pidx].*;
+                    in_set[pidx].* = true;
+                    bfs.push(pidx);
+                }
+            }
+        }
+        var candidates = Vec<usize>.new();
+        for i in 0usize..n {
+            continue while not in_set[i].*;
+            if self.wait_keys[i].* matches .scope_globs(_) {
+                candidates.push(i);
+            }
+        }
+        candidates
+    }
+}
+
 fn link_imports(
     tree: *ModuleTree,
     strings: *StringPool,
     pending: Vec<Import>,
     .standalone: bool = false,
 ) -> #emit_diag !ResolveErr void {
-    var work = Vec<usize>.with_capacity(pending.len());
-    for i in 0usize..pending.len() {
-        continue while pending[i].mount.*;
-        work.push(i);
+    var linker = ImportLinker.new(tree, pending.ref);
+
+    while true {
+        while not linker.ready.is_empty() {
+            for k in 0usize..linker.ready.len() {
+                let idx = linker.ready[k].*;
+                linker.in_ready[idx].* = false;
+                continue while linker.settled[idx].*;
+
+                let step = linker
+                    .apply_import(pending[idx], tree, strings, standalone, false)#! {
+                    .InvalidPath or .AmbiguousName or .DuplicateName or .PrivateImport
+                        if standalone => {
+                        linker.finish_import(pending.ref, idx);
+                        continue;
+                    },
+                    err => return error err,
+                }
+                step match {
+                    .settled => linker.finish_import(pending.ref, idx),
+                    .waiting(wait_key, miss) => linker.register_wait(idx, wait_key, miss),
+                }
+            }
+
+            linker.ready.clear();
+            if not linker.next_ready.is_empty() {
+                if linker.next_ready.len() > 1usize {
+                    linker.next_ready.as_slice().sort_unstable();
+                }
+                linker.ready.extend_from_slice(linker.next_ready.as_slice());
+                linker.next_ready.clear();
+            }
+        }
+
+        -- Strict mode reached quiescence. Check if a glob import (or an
+        -- explicit import blocking a glob import) can advance past a
+        -- pending-glob barrier while still honoring explicit reservations.
+        let relaxed = linker.collect_relaxed_glob_candidates(pending.ref);
+        var progressed = false;
+        for k in 0usize..relaxed.len() {
+            let idx = relaxed[k].*;
+            continue while linker.settled[idx].*;
+            let step = linker
+                .apply_import(pending[idx], tree, strings, standalone, true)#! {
+                .InvalidPath or .AmbiguousName or .DuplicateName or .PrivateImport
+                    if standalone => {
+                    linker.finish_import(pending.ref, idx);
+                    progressed = true;
+                    continue;
+                },
+                err => return error err,
+            }
+            step match {
+                .settled => {
+                    linker.finish_import(pending.ref, idx);
+                    progressed = true;
+                },
+                .waiting(wait_key, miss) => linker.register_wait(idx, wait_key, miss),
+            }
+        }
+
+        if not linker.next_ready.is_empty() {
+            if linker.next_ready.len() > 1usize {
+                linker.next_ready.as_slice().sort_unstable();
+            }
+            linker.ready.extend_from_slice(linker.next_ready.as_slice());
+            linker.next_ready.clear();
+            continue;
+        }
+        continue while progressed;
+        break;
     }
 
     var waiting = Vec<usize>.new();
     var missing = Vec<Missing>.new();
-    while not work.is_empty() {
-        let count = work.len();
-        waiting.clear();
-        missing.clear();
-
-        for k in 0usize..count {
-            let index = work.get(k).unwrap();
-            let dependency = pending[index].apply(tree, strings, standalone)#! {
-                .InvalidPath or .AmbiguousName or .DuplicateName or .PrivateImport
-                    if standalone => continue,
-                err => return error err,
-            }
-
-            if dependency is unresolved? do {
-                waiting.push(index);
-                missing.push(unresolved);
-            }
+    for i in 0usize..pending.len() {
+        continue while linker.settled[i].*;
+        if linker.last_missing[i].* is miss? do {
+            waiting.push(i);
+            missing.push(miss);
         }
-
-        if waiting.len() == count {
-            unresolved(tree, strings, pending.ref, waiting.as_slice(), missing.as_slice())#;
-            return error ResolveErr.MissingImport;
-        }
-
-        work.clear();
-        work.extend_from_slice(waiting.as_slice());
+    }
+    if not waiting.is_empty() {
+        unresolved(tree, strings, pending.ref, waiting.as_slice(), missing.as_slice())#;
+        return error ResolveErr.MissingImport;
     }
 
     -- Mounts depend on the lexical fixed point but never introduce a

@@ -2862,6 +2862,52 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         all_units: &[IirUnit],
         target_triple: &str,
     ) -> Result<Vec<u8>, EmitError> {
+        let bodies = cgu.unit_indices.iter().chain(&cgu.inline_imports).copied();
+        let calls = crate::concrete_calls::ConcreteCalls::new(self.fcu, all_units, bodies);
+        let unit_by_symbol: FxHashMap<&str, usize> = all_units
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (u.symbol.as_str(), i))
+            .collect();
+        self.emit_cgu_inner(
+            cgu,
+            all_units,
+            target_triple,
+            &calls.by_key,
+            &unit_by_symbol,
+            &calls.reaches_cycle,
+        )
+    }
+
+    /// Emit a complete [`CguDescriptor`] reusing a frozen read-only [`FrozenCodegenIndex`]
+    /// shared across parallel CGU workers (avoiding per-CGU `O(U)` call-graph and symbol-map
+    /// rebuilds).
+    pub fn emit_cgu_with_index(
+        &mut self,
+        cgu: &CguDescriptor,
+        all_units: &[IirUnit],
+        target_triple: &str,
+        index: &crate::concrete_calls::FrozenCodegenIndex<'_>,
+    ) -> Result<Vec<u8>, EmitError> {
+        self.emit_cgu_inner(
+            cgu,
+            all_units,
+            target_triple,
+            &index.by_key,
+            &index.by_symbol,
+            &index.reaches_cycle,
+        )
+    }
+
+    fn emit_cgu_inner(
+        &mut self,
+        cgu: &CguDescriptor,
+        all_units: &[IirUnit],
+        target_triple: &str,
+        by_key: &FxHashMap<(DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId), usize>,
+        unit_by_symbol: &FxHashMap<&str, usize>,
+        reaches_cycle: &[bool],
+    ) -> Result<Vec<u8>, EmitError> {
         self.target_triple = target_triple.to_string();
         self.sink.begin_module(&cgu.name, target_triple);
 
@@ -2872,13 +2918,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
 
         self.volatile = VolatileBodies::collect(self.fcu, bodies.clone().map(|i| &all_units[i]));
-        let calls = crate::concrete_calls::ConcreteCalls::new(self.fcu, all_units, bodies.clone());
-
-        let unit_by_symbol: FxHashMap<&str, usize> = all_units
-            .iter()
-            .enumerate()
-            .map(|(i, u)| (u.symbol.as_str(), i))
-            .collect();
 
         // 2. Resolve external declarations at their typed uses. A CGU dependency
         // contains an ABI hash, not enough information to declare a prototype.
@@ -2886,9 +2925,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             let func = self.emit_unit_body_unchecked(
                 &all_units[idx],
                 all_units,
-                &calls.by_key,
-                &unit_by_symbol,
-                calls.reaches_cycle[idx],
+                by_key,
+                unit_by_symbol,
+                reaches_cycle[idx],
             )?;
             if position >= cgu.unit_indices.len() {
                 self.sink.set_available_externally(func);

@@ -3,16 +3,22 @@
     vector encoders attached to `CodeBuffer` via `impl:avx2`.
 -}
 use encode.CodeBuffer;
+use errors.X86EncodeErr;
+use fixup.{FixupKind, LabelId}
 use isa.{
     Avx512BwCap,
     Disp8Scale,
     EncodedMem,
     EvexInst,
     EvexLen,
+    EvexP0,
+    EvexP1,
+    EvexP2,
     InstImm,
     LegacyInst,
     LegacyPrefix,
     MergeOnlyMask,
+    ModRmByte,
     OpcodeBytes,
     PclmulCtrl,
     Perm2i128Ctrl,
@@ -1802,6 +1808,48 @@ where
         outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_vpbroadcastq_zr(dst, src, mask))
+    }
+
+    -- Intel SDM: `EVEX.512.66.0F38.W0 78/79/58` & `W1 59` (`VPBROADCAST{B,W,D,Q} zmm, [rip + rel32]`).
+    -- Rematerializes constant-splat 512-bit vectors directly into any ZMM0..ZMM31 with zero GPR clobber.
+    fn try_vpbroadcast_z_rip_rel32(
+        *self,
+        elem_bytes: u8,
+        dst: ZmmReg,
+        label: LabelId,
+    ) -> ![AllocErr, X86EncodeErr] void {
+        let (opcode, w): Tuple<u8, BitVec<1>> = elem_bytes match {
+            1u8 => (0x78u8, 0),
+            2u8 => (0x79u8, 0),
+            4u8 => (0x58u8, 0),
+            _ => (0x59u8, 1),
+        }
+        let p0 = EvexP0 {
+            mm: VexMap.map_0f38.bits2(),
+            zero_bits: 0b00,
+            r_prime_inv: not dst.bit4(),
+            b_inv: 1,
+            x_inv: 1,
+            r_inv: not dst.bit3(),
+        }
+        let p1 = EvexP1 { pp: VexPp.p66.bits2(), one_bit: 1, vvvv_inv: 0b1111, w: w }
+        let p2 = EvexP2 {
+            aaa: 0b000,
+            v_prime_inv: 1,
+            broadcast: 0,
+            l_bits: EvexLen.l512.evex_ll(),
+            z_mask: 0,
+        }
+        self.try_emit_u8(0x62u8)!;
+        self.try_emit_u8(p0.to_u8())!;
+        self.try_emit_u8(p1.to_u8())!;
+        self.try_emit_u8(p2.to_u8())!;
+        self.try_emit_u8(opcode)!;
+        self.try_emit_u8(ModRmByte.mem(0b00, dst.low3(), 0b101).to_u8())!;
+        let patch = self.cur_offset_u32()!;
+        self.try_emit_i32(0i32)!;
+        let next = self.cur_offset_u32()!;
+        self.fixups.try_add_fixup(label, patch, next, FixupKind.rel32)!;
     }
 
     fn try_avx512_zzz(

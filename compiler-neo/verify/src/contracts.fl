@@ -2387,7 +2387,14 @@ where
 }
 
 -- Record checked declaration identities, never method spellings.
-fn append_projection(body: *BodyIr, views: *Vec<u32>, index: usize, member: DeclId, place: Place) -> bool {
+fn append_projection(
+    body: *BodyIr,
+    views: *Vec<u32>,
+    index: usize,
+    member: DeclId,
+    place: Place,
+    .fc: ?*Fcu = null,
+) -> bool {
     for j in 0usize..body.expr_count() {
         let id = ExprId.new(j.as(u32)).unwrap();
         let head = BodyExprView<.body = body> { id: id }
@@ -2403,6 +2410,21 @@ fn append_projection(body: *BodyIr, views: *Vec<u32>, index: usize, member: Decl
             }
             return true;
         }
+    }
+    -- Expanded `spec fn` helpers may reference view members outside the caller's
+    -- syntactic `BodyIr`. Preserve the member projection using `member` as the
+    -- valid interface handle when an FCU is available so `Draft.decode` retains
+    -- exact narrow views.
+    if fc.is_some() {
+        views.push(index.as(u32));
+        views.push(member.raw_u32());
+        views.push(member.raw_u32());
+        if place.view_application is app? do {
+            views.push(luna_fcu.VIEW_APPLICATION);
+            views.push(app.raw_u32());
+            views.push(member.raw_u32());
+        }
+        return true;
     }
     false
 }
@@ -2428,34 +2450,30 @@ fn contract_data(
     var words = Vec<u32>.new();
     for i in 0usize..facts.len() {
         let f = facts.get(i).unwrap().projected_first();
-        if f.place.projection is member? do {
-            if f.action == .separated {
-                -- Two adjacent rows for one fact describe left, then right.
-                -- A missing row would strengthen a narrow precondition.
-                return error VerifyErr.CfgMalformed while not append_projection(
-                    body,
-                    views.ref,
-                    i,
-                    member,
-                    f.place,
-                );
-                if f.target.projection is other? do {
-                    return error VerifyErr.CfgMalformed while not append_projection(
-                        body,
-                        views.ref,
-                        i,
-                        other,
-                        f.target,
-                    );
+        var emitted_place = false;
+        var emitted_target = false;
+        let require_exact = f.action matches .separated or .sub_view or .capability;
+        if f.action.supports_place_projection() {
+            if f.place.projection is member? do {
+                if append_projection(body, views.ref, i, member, f.place, .fc = fc) {
+                    emitted_place = true;
+                } else if require_exact {
+                    -- Losing a projection on a precondition (`separated`, `sub_view`,
+                    -- `capability`) would widen an assumption or weaken a check.
+                    return error VerifyErr.CfgMalformed;
                 }
-            } else if
-                (f.place.root matches .param or .impl_quote or .env_param)
-                    and (f.action matches .read or .write or .kill or .sub_view or .connect)
-            {
-                let _ = append_projection(body, views.ref, i, member, f.place);
             }
         }
-        f.encode(words.ref);
+        if f.action.supports_target_projection() {
+            if f.target.projection is other? do {
+                if append_projection(body, views.ref, i, other, f.target, .fc = fc) {
+                    emitted_target = true;
+                } else if require_exact {
+                    return error VerifyErr.CfgMalformed;
+                }
+            }
+        }
+        f.encode_with_projection_markers(words.ref, emitted_place, emitted_target);
     }
     (words, views)
 }

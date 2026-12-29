@@ -299,12 +299,21 @@ fn purity_from_summary(summary: ?FnVerificationSummary, unit: *IirUnit) -> Purit
     .p1
 }
 
+fn find_iir_param_by_formal(formal_ords: Slice<u32>, formal_ord: u32) -> ?usize {
+    for i in 0usize..formal_ords.len() {
+        return i while formal_ords[i].* == formal_ord;
+    }
+    null
+}
+
 pub fn try_build_state_partition(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     unit: *IirUnit,
     summary: ?FnVerificationSummary,
     summary_extra: Slice<u32>,
     .effect_members: Slice<u32> = Slice<u32>.empty(),
+    .param_ordinals: Slice<u32> = Slice<u32>.empty(),
+    .allow_summary_separation: bool = true,
 ) -> !AllocErr StatePartitionPlan<.A = A, .allocator = alloc>
 where
     A: Type,
@@ -313,7 +322,7 @@ where
     outcomes
         graph.mutate_view_outcomes(alloc, graph.state_view())
             and modify(unit)
-            and read(summary_extra, effect_members),
+            and read(summary_extra, effect_members, param_ordinals),
 {
     let fn_purity = purity_from_summary(summary, unit);
     let flags = if summary is s? do { s.flags } else { VerifyFlags.EMPTY }
@@ -341,16 +350,26 @@ where
 
     -- Decode published `footprint` (`.separated`, `.sub_view`, non-arg hazards) and `param_contracts`
     -- from `summary_extra` so HO-DOSL consumes real verification separation evidence.
+    var formal_ords = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(param_count)!;
     var param_globally_separated = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(param_count)!;
     var param_summary_readonly = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(param_count)!;
-    for _ in 0usize..param_count {
+    for pi in 0usize..param_count {
+        let ord = if pi < param_ordinals.len() {
+            param_ordinals[pi].*
+        } else if unit.params[pi].formal_ordinal.* is fo? do {
+            fo
+        } else {
+            pi.as(u32)
+        }
+        formal_ords.try_push(ord)!;
         param_globally_separated.try_push(false)!;
         param_summary_readonly.try_push(false)!;
     }
 
     if summary is s? do {
         let allow_summary_sep =
-            not is_conservative
+            allow_summary_separation
+                and not is_conservative
                 and not s.flags.has_dynamic_call
                 and not s.flags.has_non_direct_effect
                 and not unit.behavior.has_capturing_effect.*
@@ -456,16 +475,22 @@ where
                                         or action == SUMMARY_ACT_MOVE;
                                 if is_write {
                                     has_any_write = true;
-                                    if place.root == SUMMARY_ROOT_PARAM and place.ordinal.as(usize) < param_count {
-                                        param_written.set(place.ordinal.as(usize), true);
+                                    if place.root == SUMMARY_ROOT_PARAM {
+                                        if find_iir_param_by_formal(formal_ords.as_slice(), place.ordinal) is pi? do {
+                                            param_written.set(pi, true);
+                                        }
                                     }
                                 }
                                 if action == SUMMARY_ACT_CONNECT {
-                                    if place.root == SUMMARY_ROOT_PARAM and place.ordinal.as(usize) < param_count {
-                                        param_connected.set(place.ordinal.as(usize), true);
+                                    if place.root == SUMMARY_ROOT_PARAM {
+                                        if find_iir_param_by_formal(formal_ords.as_slice(), place.ordinal) is pi? do {
+                                            param_connected.set(pi, true);
+                                        }
                                     }
-                                    if target.root == SUMMARY_ROOT_PARAM and target.ordinal.as(usize) < param_count {
-                                        param_connected.set(target.ordinal.as(usize), true);
+                                    if target.root == SUMMARY_ROOT_PARAM {
+                                        if find_iir_param_by_formal(formal_ords.as_slice(), target.ordinal) is pi? do {
+                                            param_connected.set(pi, true);
+                                        }
                                     }
                                 }
                                 let arg_or_private =
@@ -488,7 +513,7 @@ where
                     let contracts_opt = summary_words_ro(s, summary_extra, 2usize);
                     if contracts_opt is cw? do {
                         for pi in 0usize..param_count {
-                            if cw.get(pi) is bits? do {
+                            if cw.get(formal_ords[pi].*.as(usize)) is bits? do {
                                 let write_bit = bits'bitvec[1..2].as(u1) != 0u1;
                                 let conn_bit = bits'bitvec[3..4].as(u1) != 0u1;
                                 if conn_bit {
@@ -506,9 +531,9 @@ where
                     if fp_ok and not sep_edges.is_empty() {
                         -- Record all verified pairwise separated formal parameters for `is_separated(a, b)`.
                         for a in 0usize..param_count {
-                            let ka = SummaryRootKey { root: SUMMARY_ROOT_PARAM, ordinal: a.as(u32) }
+                            let ka = SummaryRootKey { root: SUMMARY_ROOT_PARAM, ordinal: formal_ords[a].* }
                             for b in (a + 1usize)..param_count {
-                                let kb = SummaryRootKey { root: SUMMARY_ROOT_PARAM, ordinal: b.as(u32) }
+                                let kb = SummaryRootKey { root: SUMMARY_ROOT_PARAM, ordinal: formal_ords[b].* }
                                 let is_pair_sep =
                                     try_summary_roots_separated<.A = A, .alloc = alloc>(
                                         sep_edges.as_slice(),
@@ -529,14 +554,17 @@ where
                             for pi in 0usize..param_count {
                                 continue while param_connected[pi].*;
                                 continue while is_preinterned_scalar_term(unit.params[pi].ty.*.term());
-                                let pk = SummaryRootKey { root: SUMMARY_ROOT_PARAM, ordinal: pi.as(u32) }
+                                let pk = SummaryRootKey { root: SUMMARY_ROOT_PARAM, ordinal: formal_ords[pi].* }
                                 var has_other = false;
                                 var all_sep = true;
                                 for qi in 0usize..param_count {
                                     continue while qi == pi;
                                     continue while is_preinterned_scalar_term(unit.params[qi].ty.*.term());
                                     has_other = true;
-                                    let qk = SummaryRootKey { root: SUMMARY_ROOT_PARAM, ordinal: qi.as(u32) }
+                                    let qk = SummaryRootKey {
+                                        root: SUMMARY_ROOT_PARAM,
+                                        ordinal: formal_ords[qi].*,
+                                    }
                                     let q_sep =
                                         try_summary_roots_separated<.A = A, .alloc = alloc>(
                                             sep_edges.as_slice(),
@@ -659,6 +687,8 @@ pub fn build_state_partition(
     summary: ?FnVerificationSummary,
     summary_extra: Slice<u32>,
     .effect_members: Slice<u32> = Slice<u32>.empty(),
+    .param_ordinals: Slice<u32> = Slice<u32>.empty(),
+    .allow_summary_separation: bool = true,
 ) -> !DecideAllocErr(alloc) StatePartitionPlan<.A = A, .allocator = alloc>
 where
     A: Type,
@@ -667,10 +697,18 @@ where
     outcomes
         graph.mutate_view_outcomes(alloc, graph.state_view())
             and modify(unit)
-            and read(summary_extra, effect_members),
+            and read(summary_extra, effect_members, param_ordinals),
 {
     deliver_alloc<alloc>(
-        try_build_state_partition(graph, unit, summary, summary_extra, .effect_members = effect_members),
+        try_build_state_partition(
+            graph,
+            unit,
+            summary,
+            summary_extra,
+            .effect_members = effect_members,
+            .param_ordinals = param_ordinals,
+            .allow_summary_separation = allow_summary_separation,
+        ),
     )
 }
 

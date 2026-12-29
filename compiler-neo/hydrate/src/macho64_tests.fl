@@ -2061,3 +2061,131 @@ test macho64_pie_data_and_rodata_chained_rebases_and_path2_eq_path3 {
         std.panic.assert_eq(d_targets.get(1usize).unwrap(), (lay.text_vaddr + 4u64) - lay.text_seg_vaddr);
     }
 }
+
+test macho64_parallel_jobs_matches_single_worker_and_streaming_bit_exact {
+    for is_arm in [true, false] {
+        var strings = StringPool.new();
+        var products = Vec<CguProduct>.new();
+        var encoded = Vec<Vec<u8>>.new();
+
+        -- Build 16 independent CGUs with cross-CGU calls so parallel Mach-O emission
+        -- exercises multi-worker `collect_link_graph` AND multi-worker section/reloc writing.
+        let helper_count = 15usize;
+        for h in 0usize..helper_count {
+            let name = std.fmt.format("_helper_{}", h);
+            var code = Vec<u8>.new();
+            if is_arm {
+                push_u32_insn(code.ref, 0xD280_0000u32 + (h.as(u32) * 32u32)); -- mov x0, #h
+                push_u32_insn(code.ref, 0xD65F_03C0u32); -- ret
+            } else {
+                code.push(0xB8u8); -- mov eax, imm32
+                push_u32_insn(code.ref, h.as(u32));
+                code.push(0xC3u8); -- ret
+            }
+            let p =
+                make_macho_cgu_product(
+                    strings.ref,
+                    9800u32 + h.as(u32),
+                    name.as_str(),
+                    ".text",
+                    code.as_slice(),
+                    SectionKind.text_normal,
+                    4u8,
+                    Slice<str>.empty(),
+                    Slice<CompactReloc>.empty(),
+                );
+            products.push(p);
+        }
+
+        var main_code = Vec<u8>.new();
+        var main_rels = Vec<CompactReloc>.new();
+        var import_names = Vec<String>.new();
+        for h in 0usize..helper_count {
+            import_names.push(std.fmt.format("_helper_{}", h));
+            if is_arm {
+                let off = main_code.len().as(u32);
+                push_u32_insn(main_code.ref, 0x9400_0000u32); -- bl helper
+                main_rels
+                    .push(
+                        make_macho_compact_reloc(
+                            0u32,
+                            ARM64_RELOC_BRANCH26,
+                            off,
+                            DiskHandle.imported_at(h.as(u32)).unwrap(),
+                            0i32,
+                        ),
+                    );
+            } else {
+                main_code.push(0xE8u8); -- call rel32
+                let off = main_code.len().as(u32);
+                push_u32_insn(main_code.ref, 0u32);
+                main_rels
+                    .push(
+                        make_macho_compact_reloc(
+                            0u32,
+                            X86_64_RELOC_BRANCH,
+                            off,
+                            DiskHandle.imported_at(h.as(u32)).unwrap(),
+                            -4i32,
+                        ),
+                    );
+            }
+        }
+        if is_arm {
+            push_u32_insn(main_code.ref, 0xD65F_03C0u32);
+        } else {
+            main_code.push(0xC3u8);
+        }
+        var imp_views = Vec<str>.with_capacity(helper_count);
+        for h in 0usize..helper_count {
+            imp_views.push(import_names.get_ref(h).unwrap().as_str());
+        }
+        let p_main =
+            make_macho_cgu_product(
+                strings.ref,
+                9799u32,
+                "_main",
+                ".text",
+                main_code.as_slice(),
+                SectionKind.text_hot,
+                4u8,
+                imp_views.as_slice(),
+                main_rels.as_slice(),
+            );
+        products.push(p_main);
+
+        var prod_ptrs = Vec<*CguProduct>.with_capacity(products.len());
+        for i in 0usize..products.len() {
+            let pref = products.get_ref(i).unwrap();
+            prod_ptrs.push(pref);
+            encoded.push(encode_cgu(pref, strings.ref));
+        }
+        var enc_slices = Vec<Slice<u8>>.with_capacity(encoded.len());
+        for i in 0usize..encoded.len() {
+            enc_slices.push(encoded.get_ref(i).unwrap().as_slice());
+        }
+
+        let cfg = if is_arm { LinkConfig.default_macos_arm64() } else { LinkConfig.default_macos_x86_64() }
+        let single =
+            path_parallel.hydrate_link_parallel_products(prod_ptrs.as_slice(), strings.ref, cfg, .jobs = 1usize)! {
+                _ => std.panic.panic("macho64 jobs=1 failed"),
+            }
+        let multi =
+            path_parallel.hydrate_link_parallel_products(prod_ptrs.as_slice(), strings.ref, cfg, .jobs = 4usize)! {
+                _ => std.panic.panic("macho64 jobs=4 failed"),
+            }
+        let stream = link_macho64_streaming(enc_slices.as_slice(), strings.ref, cfg)! {
+            _ => std.panic.panic("macho64 streaming failed"),
+        }
+
+        std.panic.assert_eq(single.build_id, multi.build_id);
+        std.panic.assert_eq(single.build_id, stream.cdhash);
+        std.panic.assert_eq(single.bytes.len(), multi.bytes.len());
+        std.panic.assert_eq(single.bytes.len(), stream.bytes.len());
+        for bi in 0usize..single.bytes.len() {
+            let expected = single.bytes.get(bi).unwrap();
+            std.panic.assert_eq(expected, multi.bytes.get(bi).unwrap());
+            std.panic.assert_eq(expected, stream.bytes.get(bi).unwrap());
+        }
+    }
+}

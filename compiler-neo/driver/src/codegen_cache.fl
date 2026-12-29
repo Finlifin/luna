@@ -146,9 +146,11 @@ const INC_MAGIC_0: u8 = 70u8; -- 'F'
 const INC_MAGIC_1: u8 = 76u8; -- 'L'
 const INC_MAGIC_2: u8 = 73u8; -- 'I'
 const INC_MAGIC_3: u8 = 78u8; -- 'N'
+
 -- v5 uses owner-scoped helper symbols and has no global serial cursor.
 -- v6 binds cached verification to projection members and applications.
-const INC_VERSION: u32 = 6u32;
+-- v7 records external `@builtin.include_str`/`include_bytes` dependencies.
+const INC_VERSION: u32 = 7u32;
 
 const INC_OWNER_PLAIN_FN: u8 = 1u8;
 const INC_OWNER_PUB: u8 = 2u8;
@@ -220,6 +222,65 @@ struct IncVerifiedEntry {
     effect_members: Vec<u32>,
 }
 
+struct ExternalInputDep {
+    path: String,
+    digest: Digest128,
+}
+
+fn clone_external_deps(deps: Slice<ExternalInputDep>) -> Vec<ExternalInputDep> {
+    var out = Vec<ExternalInputDep>.with_capacity(deps.len());
+    for i in 0usize..deps.len() {
+        out
+            .push(
+                ExternalInputDep { path: String.from_str(deps[i].path.as_str()), digest: deps[i].digest.* },
+            );
+    }
+    out
+}
+
+-- Collect unique resolved external macro inputs (`@builtin.include_str` / `include_bytes`)
+-- and their exact BLAKE3 content digests. Returns `null` if any external file is no longer
+-- current or readable so callers never persist a stale cache entry.
+fn collect_external_deps(
+    fc: *Fcu,
+    sources: *source_map.SourceMap,
+    expansions: Slice<luna_resolve.ExpansionRecord>,
+) -> ?Vec<ExternalInputDep> {
+    var deps = Vec<ExternalInputDep>.new();
+    var seen = HashSet<SymId>.new();
+    for i in 0usize..expansions.len() {
+        let rec = expansions[i].*;
+        let sym? = rec.included_path else { continue; }
+        continue while seen.contains(sym);
+        let _ = seen.insert(sym);
+        return null while not rec.input_current(sources, fc.strings);
+        let path? = fc.strings.get(sym) else { return null; }
+        let bytes = std.fs.read_str(path)! {
+            _ => return null,
+        }
+        deps
+            .push(
+                ExternalInputDep {
+                    path: String.from_str(path),
+                    digest: Digest128.hash_bytes(bytes.as_slice()),
+                },
+            );
+    }
+    deps
+}
+
+-- Verify every recorded external macro input still exists on disk with identical bytes.
+fn validate_external_deps(deps: Slice<ExternalInputDep>) -> bool {
+    for i in 0usize..deps.len() {
+        let dep = deps[i];
+        let bytes = std.fs.read_str(dep.path.as_str())! {
+            _ => return false,
+        }
+        return false while Digest128.hash_bytes(bytes.as_slice()) != dep.digest.*;
+    }
+    true
+}
+
 struct IncBundle {
     upstream_key: Digest256,
     project_key: Digest256,
@@ -232,6 +293,7 @@ struct IncBundle {
     instances: Vec<IncInstanceEntry>,
     extras: Vec<IncExtraEntry>,
     ver_summaries: Vec<IncVerifiedEntry>,
+    external_deps: Vec<ExternalInputDep> = Vec<ExternalInputDep>.new(),
     raw_buf: Vec<u8>,
     payload_off: usize,
     payload_len: usize,
@@ -260,6 +322,8 @@ struct IncrementalContext {
     owners: Vec<IncOwnerEntry>,
     bundle: ?IncBundle,
     plan: ?DirtyPlan,
+    external_deps: Vec<ExternalInputDep> = Vec<ExternalInputDep>.new(),
+    external_deps_valid: bool = true,
     skipped_decls: Vec<DeclId> = Vec<DeclId>.new(),
     skipped_verify_count: usize = 0usize,
     private_summary_drifted: bool = false,
@@ -657,6 +721,9 @@ fn inc_bundle_meta_capacity(bundle: *IncBundle) -> usize {
         let v = bundle.ver_summaries[i];
         cap += 68usize + (v.words.len() + v.effect_members.len()) * 4usize;
     }
+    for i in 0usize..bundle.external_deps.len() {
+        cap += 20usize + bundle.external_deps[i].path.len();
+    }
     cap
 }
 
@@ -708,6 +775,7 @@ fn serialize_inc_bundle(bundle: *IncBundle) -> Vec<u8> {
     inc_push_u32(out.ref, bundle.instances.len().as(u32));
     inc_push_u32(out.ref, bundle.extras.len().as(u32));
     inc_push_u32(out.ref, bundle.ver_summaries.len().as(u32));
+    inc_push_u32(out.ref, bundle.external_deps.len().as(u32));
     inc_push_u32(out.ref, payload.len().as(u32));
 
     for i in 0usize..bundle.owners.len() {
@@ -752,6 +820,12 @@ fn serialize_inc_bundle(bundle: *IncBundle) -> Vec<u8> {
         push_inc_verified(out.ref, bundle.ver_summaries[i]);
     }
 
+    for i in 0usize..bundle.external_deps.len() {
+        let dep = bundle.external_deps[i];
+        inc_push_str(out.ref, dep.path.as_str());
+        inc_push_d128(out.ref, dep.digest.*);
+    }
+
     out.extend_from_slice(payload);
     let checksum = Digest128.fast_hash_bytes(out.as_slice());
     inc_push_d128(out.ref, checksum);
@@ -788,6 +862,7 @@ fn deserialize_inc_bundle_owned(raw_buf: Vec<u8>) -> ?IncBundle {
     let n_instances = inc_read_u32(cur.ref)?.as(usize);
     let n_extras = inc_read_u32(cur.ref)?.as(usize);
     let n_verified = inc_read_u32(cur.ref)?.as(usize);
+    let n_ext_deps = inc_read_u32(cur.ref)?.as(usize);
     let payload_len = inc_read_u32(cur.ref)?.as(usize);
 
     var owners = Vec<IncOwnerEntry>.with_capacity(n_owners);
@@ -917,6 +992,13 @@ fn deserialize_inc_bundle_owned(raw_buf: Vec<u8>) -> ?IncBundle {
             );
     }
 
+    var external_deps = Vec<ExternalInputDep>.with_capacity(n_ext_deps);
+    for _ in 0usize..n_ext_deps {
+        let path = inc_read_str(cur.ref)?;
+        let digest = inc_read_d128(cur.ref)?;
+        external_deps.push(ExternalInputDep { path: path, digest: digest });
+    }
+
     let payload_off = cur.ref.position();
     return null while cur.ref.remaining() != payload_len;
 
@@ -932,6 +1014,7 @@ fn deserialize_inc_bundle_owned(raw_buf: Vec<u8>) -> ?IncBundle {
         instances: instances,
         extras: extras,
         ver_summaries: ver_summaries,
+        external_deps: external_deps,
         raw_buf: raw_buf,
         payload_off: payload_off,
         payload_len: payload_len,
@@ -1061,11 +1144,7 @@ fn extract_sig_rows(fc: *Fcu, id: DeclId) -> ?Tuple<ErrorRowId, EffectRowId> {
 -- The compact summary seals physical facts. The side table refines
 -- those facts with identities whose raw ordinals are session-local.
 -- Reusing a certificate requires both parts to match in this pool.
-fn verification_key(
-    pool: *SemanticPool,
-    summary: Digest128,
-    members: Slice<u32>,
-) -> ?Digest128 {
+fn verification_key(pool: *SemanticPool, summary: Digest128, members: Slice<u32>) -> ?Digest128 {
     return summary while members.is_empty();
     return null while members.len() % 2usize != 0usize;
     var h = FastHasher128.new();
@@ -1259,8 +1338,8 @@ fn hydrate_from_cached_bundle(
     .link_args: ?Slice<str> = null,
 ) -> bool
 where
-    requires separated(fc.strings.meta_view(), bundle.raw_buf.buffer())
-        and separated(fc, image_digest'reach),
+    requires
+        separated(fc.strings.meta_view(), bundle.raw_buf.buffer()) and separated(fc, image_digest'reach),
 {
     var products? = decode_bundle_products(bundle, fc.strings, null) else { return false; }
     let entry_sym: ?SymId = if bundle.entry_sym_name.is_empty() {
@@ -1297,9 +1376,10 @@ fn try_exact_bundle_hydrate(
     fc: *Fcu,
     image_digest: ?*Digest128,
     .prof: ?*timings.PhaseTimings = null,
+    .ext_deps_out: ?*Vec<ExternalInputDep> = null,
 ) -> bool
 where
-    requires separated(fc, image_digest'reach),
+    requires separated(fc, union_view(image_digest'reach, ext_deps_out'reach)),
 {
     return false while not is_inc_eligible_build(cmd, req, opts, proj);
     let backend = opts.backend;
@@ -1307,6 +1387,7 @@ where
     let bpath? = inc_bundle_path(cdir.as_str(), proj, backend, opts, req) else { return false; }
     let bundle? = load_inc_bundle(bpath.as_str()) else { return false; }
     return false while bundle.project_key != proj.key.* or bundle.upstream_key != proj.upstream_key.*;
+    return false while not validate_external_deps(bundle.external_deps.as_slice());
     let output = native_build.destination(req, "")! {
         _ => return false,
     }
@@ -1322,6 +1403,11 @@ where
             .link_args = req.link_args,
         );
     timings.add_hydrate_us(prof, t_hyd);
+    if ok {
+        if ext_deps_out is out? do {
+            out.* = clone_external_deps(bundle.external_deps.as_slice());
+        }
+    }
     ok
 }
 
@@ -1359,7 +1445,7 @@ fn persist_full_session_bundle(
     entry_sym: ?SymId,
     inc_ctx: *IncrementalContext,
 ) {
-    return while inc_ctx.bundle_path.is_empty();
+    return while inc_ctx.bundle_path.is_empty() or not inc_ctx.external_deps_valid.*;
     let n_low = session.lowered.len();
     let n_synth = session.synth_helpers.len();
     return while products.len() < n_low + n_synth;
@@ -1488,6 +1574,7 @@ fn persist_full_session_bundle(
     var owners_copy = Vec<IncOwnerEntry>.with_capacity(inc_ctx.owners.len());
     owners_copy.extend_from_slice(inc_ctx.owners.as_slice());
     let ver_summaries = collect_local_verified_entries(fc);
+    let ext_deps = clone_external_deps(inc_ctx.external_deps.as_slice());
     let payload_len = payload.len();
     let bundle = IncBundle {
         upstream_key: proj.upstream_key.*,
@@ -1501,6 +1588,7 @@ fn persist_full_session_bundle(
         instances: instances,
         extras: extras,
         ver_summaries: ver_summaries,
+        external_deps: ext_deps,
         raw_buf: payload,
         payload_off: 0usize,
         payload_len: payload_len,
@@ -1577,11 +1665,7 @@ fn encode_dirty_batch_for_persist(
                 },
             );
     }
-    DirtyEncodedBatch {
-        unit_blobs: unit_blobs,
-        unit_is_entry: unit_is_entry,
-        extra_blobs: extra_blobs,
-    }
+    DirtyEncodedBatch { unit_blobs: unit_blobs, unit_is_entry: unit_is_entry, extra_blobs: extra_blobs }
 }
 
 -- Single-pass zero-double-copy incremental bundle persister:
@@ -1765,6 +1849,7 @@ where
     inc_push_u32(out.ref, n_inst_total.as(u32));
     inc_push_u32(out.ref, n_ex_total.as(u32));
     inc_push_u32(out.ref, n_ver_total.as(u32));
+    inc_push_u32(out.ref, old_bundle.external_deps.len().as(u32));
     inc_push_u32(out.ref, payload_cursor.as(u32));
 
     for i in 0usize..cur_owners.len() {
@@ -1862,6 +1947,11 @@ where
     }
     for i in 0usize..new_ver_list.len() {
         push_inc_verified(out.ref, new_ver_list[i]);
+    }
+    for i in 0usize..old_bundle.external_deps.len() {
+        let dep = old_bundle.external_deps[i];
+        inc_push_str(out.ref, dep.path.as_str());
+        inc_push_d128(out.ref, dep.digest.*);
     }
 
     -- Bulk-copy coalesced unchanged payload spans, then append freshly compiled blobs.

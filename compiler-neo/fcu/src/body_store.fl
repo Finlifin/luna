@@ -105,8 +105,8 @@ impl StoredBody {
         }
     }
 
-    fn archive(body: *BodyIr) -> ?Self {
-        let file? = private_file() else { return null; }
+    fn archive(body: *BodyIr, .nonce: u64 = 0u64) -> ?Self {
+        let file? = private_file(body.owner.*.raw_u32(), nonce) else { return null; }
         var sink = Writer { file: file }
         body.write_words(sink.ref)! {
             _ => return null,
@@ -129,15 +129,16 @@ impl StoredBody {
     }
 }
 
-fn private_file() -> ?File {
+fn private_file(owner: u32, nonce: u64) -> ?File {
     let root = std.env.temp_dir();
     var opts = OpenOptions.new();
     opts.read(true);
     opts.write(true);
     opts.create_new(true);
     opts.mode(384u32);
-    for attempt in 0usize..16usize {
-        let name = std.fmt.format("{}/luna-body-{}-{}", root.as_str(), std.process.id(), attempt);
+    for attempt in 0usize..64usize {
+        let name =
+            std.fmt.format("{}/luna-body-{}-{}-{}-{}", root.as_str(), std.process.id(), owner, nonce, attempt);
         if opts.open(name.as_str()) is file! do {
             std.fs.remove_file(name.as_str())! {
                 _ => return null,
@@ -280,4 +281,96 @@ test immutable_body_handles_keep_shared_views_alive_across_retain_and_release {
     }
     std.panic.assert_eq(first.strong_count(), 1usize);
     std.panic.assert_eq(unsafe { view.as_ptr() }.owner.*, owner);
+}
+
+struct ArchiveWorkerJob {
+    table: *decl_table.DenseDeclTable,
+    base_raw: u32,
+    start: usize,
+    end: usize,
+}
+
+unsafe impl std.sync.Send for ArchiveWorkerJob {}
+
+impl parallel_kit.Task for ArchiveWorkerJob {
+    fn run(self, worker: usize) -> parallel_kit.Control
+    where
+        outcomes modify(self'cell, self'reach) and kill(self.table.storage) and io_effect(),
+    {
+        let _ = worker;
+        let ty = luna_pool.TypeRef.pure_core(TermId.ty_u64);
+        for idx in self.start..self.end {
+            let id = DeclId.new(self.base_raw + idx.as(u32)).unwrap();
+            var b = luna_body_ir.BodyIrBuilder.new(id);
+            for k in 0usize..48usize {
+                let _ = b.push_expr(luna_body_ir.RawOp.lit_u64, (idx * 1000usize + k).as(u64), ty);
+            }
+            let expected = (idx.as(u64) + 1u64) * 0x0101_0101_0101_0101u64;
+            let root = b.push_expr(luna_body_ir.RawOp.lit_u64, expected, ty);
+            let body = b.finish(root).unwrap();
+            std.panic.assert(self.table.set_body(id, body, .transparent = (idx % 2usize == 0usize)));
+
+            -- Cold archive decode executes outside `storage.read()`.
+            let first = self.table.body(id).unwrap();
+            std.panic.assert_eq(first.view().owner.*, id);
+            std.panic.assert_eq(first.expr_count(), 49usize);
+            std.panic.assert_eq(first.raw_data_of(root), expected);
+
+            -- Exercise out-of-lock replace_body archiving and subsequent decode.
+            var b2 = luna_body_ir.BodyIrBuilder.new(id);
+            let replaced = builtin.math.bit_xor(expected, 0x5555_5555_5555_5555u64);
+            let root2 = b2.push_expr(luna_body_ir.RawOp.lit_u64, replaced, ty);
+            std.panic.assert(self.table.replace_body(id, b2.finish(root2).unwrap()));
+            let second = self.table.body(id).unwrap();
+            std.panic.assert_eq(second.expr_count(), 1usize);
+            std.panic.assert_eq(second.raw_data_of(root2), replaced);
+            -- Earlier BodyRead stays valid after replacement.
+            std.panic.assert_eq(first.raw_data_of(root), expected);
+        }
+        parallel_kit.Control.proceed
+    }
+}
+
+test concurrent_archived_body_round_trip_outside_storage_lock {
+    var table = decl_table.DenseDeclTable.new();
+    do {
+        let writer = table.ref.storage.write();
+        writer.as_ptr().budget.* = BodyIrBudget.new(.cap_bytes = 1usize);
+    }
+    let total = 32usize;
+    let first_id = table.ref.add();
+    for _ in 1usize..total {
+        let _ = table.ref.add();
+    }
+    let base_raw = first_id.raw_u32();
+    do {
+        var pool = parallel_kit.ThreadPool<ArchiveWorkerJob>.new(4usize)! {
+            _ => std.panic.panic("pool"),
+        }
+        var group = parallel_kit.TaskGroup<ArchiveWorkerJob>.new();
+        let per_worker = total / 4usize;
+        for w in 0usize..4usize {
+            group
+                .push(
+                    ArchiveWorkerJob {
+                        table: table.ref,
+                        base_raw: base_raw,
+                        start: w * per_worker,
+                        end: (w + 1usize) * per_worker,
+                    },
+                );
+        }
+        let stats = pool.run(group).unwrap();
+        std.panic.assert_eq(stats.completed(), 4usize);
+    }
+    std.panic.assert_eq(table.ref.resident_body_bytes(), 0usize);
+    for i in 0usize..total {
+        let id = DeclId.new(base_raw + i.as(u32)).unwrap();
+        let reader = table.ref.body(id).unwrap();
+        std.panic.assert_eq(reader.view().owner.*, id);
+        std.panic.assert_eq(reader.expr_count(), 1usize);
+        let expected =
+            builtin.math.bit_xor((i.as(u64) + 1u64) * 0x0101_0101_0101_0101u64, 0x5555_5555_5555_5555u64);
+        std.panic.assert_eq(reader.raw_data_of(reader.root().unwrap()), expected);
+    }
 }

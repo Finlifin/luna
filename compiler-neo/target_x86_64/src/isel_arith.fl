@@ -901,6 +901,71 @@ where
                         }
                     }
                 }
+                -- Algebraic immediate identities and absorbing zero:
+                -- `x & -1`, `x | 0`, `x ^ 0`, `x + 0`, `x - 0` need no ALU instruction
+                -- (eliminating e.g. `and $0xffffffffffffffff, %reg` from 64-lane bitmasks).
+                let is_identity =
+                    (bin_op == .bit_and and imm == -1i32)
+                        or ((bin_op == .bit_or
+                            or bin_op == .bit_xor
+                            or bin_op == .int_add
+                            or bin_op == .int_sub) and imm == 0i32);
+                if is_identity {
+                    if not is_w32 or self.is_zext32_val(base_v) {
+                        var cf = MachInstFlags.empty();
+                        cf.is_copy = true;
+                        let cid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.mov_rr64.code(),
+                                [
+                                    MachOperand.def_reg(dst, RegClass.gpr64),
+                                    MachOperand.use_reg(l_r, RegClass.gpr64),
+                                ].as_slice(),
+                                .flags = cf,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(cid)!;
+                        if is_w32 or self.is_zext32_val(base_v) {
+                            self.node_is_zext32.set(out_slot, true);
+                        }
+                        if not is_w32 and self.is_sext32_val(base_v) {
+                            self.node_is_sext32.set(out_slot, true);
+                        }
+                    } else {
+                        let mid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.mov_rr32.code(),
+                                [
+                                    MachOperand.def_reg(dst, RegClass.gpr64),
+                                    MachOperand.use_reg(l_r, RegClass.gpr64),
+                                ].as_slice(),
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(mid)!;
+                        self.node_is_zext32.set(out_slot, true);
+                    }
+                    return true;
+                }
+                if bin_op == .bit_and and imm == 0i32 {
+                    var zf = MachInstFlags.empty();
+                    zf.is_remat = true;
+                    let zid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.mov_ri32.code(),
+                            [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
+                            .flags = zf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(zid)!;
+                    self.try_record_node_const_val(out_slot, 0u64)!;
+                    return true;
+                }
                 let lt = self.try_copy_gpr(insts, l_r)!;
                 var flags = MachInstFlags.empty();
                 flags.is_two_addr = true;
@@ -1398,6 +1463,30 @@ where
             let r = self.node_const_u64_of(rhs_v);
             if l.is_some() != r.is_some() {
                 let mask = r.unwrap_or(l.unwrap_or(0u64));
+                if mask == u64.MAX {
+                    let src = if l.is_some() { rhs_v } else { lhs_v }
+                    let input = self.try_get_val_vreg(src, RegClass.gpr64)!;
+                    var cf = MachInstFlags.empty();
+                    cf.is_copy = true;
+                    let cid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.mov_rr64.code(),
+                            [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(input, RegClass.gpr64)]
+                                .as_slice(),
+                            .flags = cf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(cid)!;
+                    if self.is_zext32_val(src) {
+                        self.node_is_zext32.set(out_slot, true);
+                    }
+                    if self.is_sext32_val(src) {
+                        self.node_is_sext32.set(out_slot, true);
+                    }
+                    return;
+                }
                 if mask == 255u64 or mask == 65535u64 {
                     let src = if l.is_some() { rhs_v } else { lhs_v }
                     let width = if mask == 255u64 { 8u32 } else { 16u32 }

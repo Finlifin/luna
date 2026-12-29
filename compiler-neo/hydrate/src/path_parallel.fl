@@ -402,7 +402,7 @@ where
 {
     config.os match {
         .darwin => {
-            let out = link_macho64_parallel_products(products, strings, config)!;
+            let out = link_macho64_parallel_products(products, strings, config, .jobs = jobs)!;
             LinkedImageOutput {
                 format: BinaryFormat.macho64,
                 bytes: out.bytes,
@@ -445,6 +445,7 @@ pub fn hydrate_link_parallel(
     flprod_buffers: Slice<Slice<u8>>,
     strings: *StringPool,
     config: LinkConfig,
+    .jobs: usize = 1usize,
 ) -> ![AllocErr, HydrateErr] LinkedImageOutput
 where
     requires separated(strings.meta_view(), flprod_buffers'reach),
@@ -452,7 +453,7 @@ where
 {
     config.os match {
         .darwin => {
-            let out = link_macho64_parallel(flprod_buffers, strings, config)!;
+            let out = link_macho64_parallel(flprod_buffers, strings, config, .jobs = jobs)!;
             LinkedImageOutput {
                 format: BinaryFormat.macho64,
                 bytes: out.bytes,
@@ -465,7 +466,7 @@ where
             }
         },
         .linux => {
-            let out = link_path_parallel(flprod_buffers, strings, config)!;
+            let out = link_path_parallel(flprod_buffers, strings, config, .jobs = jobs)!;
             LinkedImageOutput {
                 format: BinaryFormat.elf64,
                 bytes: out.bytes,
@@ -629,6 +630,7 @@ pub fn link_path_parallel(
     flprod_buffers: Slice<Slice<u8>>,
     strings: *StringPool,
     config: LinkConfig,
+    .jobs: usize = 1usize,
 ) -> ![AllocErr, HydrateErr] LinkedElfOutput
 where
     requires separated(strings.meta_view(), flprod_buffers'reach),
@@ -689,7 +691,7 @@ where
         debuglink_filename: dbglink_copy.as_str(),
         tuning: link_tuning,
     }
-    link_path_parallel_products(prod_ptrs.as_slice(), strings, owned_cfg)
+    link_path_parallel_products(prod_ptrs.as_slice(), strings, owned_cfg, .jobs = jobs)
 }
 
 -- Only live ICF leaders with file storage may write. Check the complete

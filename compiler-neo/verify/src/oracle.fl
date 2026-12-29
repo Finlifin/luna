@@ -151,25 +151,64 @@ impl Draft {
         var decoded = Vec<Fact>.with_capacity(words.len() / Fact.WIDTH);
         var required = Vec<callbacks.Requirement>.new();
         var at = 0usize;
+        let width = spec_projection.select(3usize, 2usize);
         for i in 0usize..words.len() / Fact.WIDTH {
-            var fact = Fact.decode(words, i * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
-            if views is list? do {
-                if list.get(at) == i.as(u32) {
+            let (base_fact, place_marked, target_marked) =
+                Fact.decode_with_projection_markers(words, i * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
+            var fact = base_fact;
+            if place_marked or target_marked {
+                return error VerifyErr.CfgMalformed while (place_marked
+                    and not fact.action.supports_place_projection())
+                    or (target_marked and not fact.action.supports_target_projection());
+                let list? = views else { return error VerifyErr.CfgMalformed; }
+                if place_marked {
+                    return error VerifyErr.CfgMalformed while at + width > list.len()
+                        or list.get(at) != i.as(u32);
                     let raw = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
                     fact.place.projection = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
-                    let width = spec_projection.select(3usize, 2usize);
                     at += width;
                     if list.get(at) == luna_fcu.VIEW_APPLICATION {
+                        return error VerifyErr.CfgMalformed while at + width > list.len();
                         let term = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
                         fact.place.view_application =
                             luna_pool.TermId.from_raw(term).ok_or(VerifyErr.CfgMalformed)!;
                         at += width;
                     }
-                    if fact.action == .separated and list.get(at) == i.as(u32) {
+                }
+                if target_marked {
+                    return error VerifyErr.CfgMalformed while at + width > list.len()
+                        or list.get(at) != i.as(u32);
+                    let other = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
+                    fact.target.projection = DeclId.new(other).ok_or(VerifyErr.CfgMalformed)!;
+                    at += width;
+                    if list.get(at) == luna_fcu.VIEW_APPLICATION {
+                        return error VerifyErr.CfgMalformed while at + width > list.len();
+                        let term = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
+                        fact.target.view_application =
+                            luna_pool.TermId.from_raw(term).ok_or(VerifyErr.CfgMalformed)!;
+                        at += width;
+                    }
+                }
+            } else if views is list? do {
+                if list.get(at) == i.as(u32) {
+                    return error VerifyErr.CfgMalformed while at + width > list.len();
+                    let raw = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
+                    fact.place.projection = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
+                    at += width;
+                    if list.get(at) == luna_fcu.VIEW_APPLICATION {
+                        return error VerifyErr.CfgMalformed while at + width > list.len();
+                        let term = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
+                        fact.place.view_application =
+                            luna_pool.TermId.from_raw(term).ok_or(VerifyErr.CfgMalformed)!;
+                        at += width;
+                    }
+                    if fact.action.supports_target_projection() and list.get(at) == i.as(u32) {
+                        return error VerifyErr.CfgMalformed while at + width > list.len();
                         let other = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
                         fact.target.projection = DeclId.new(other).ok_or(VerifyErr.CfgMalformed)!;
                         at += width;
                         if list.get(at) == luna_fcu.VIEW_APPLICATION {
+                            return error VerifyErr.CfgMalformed while at + width > list.len();
                             let term = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
                             fact.target.view_application =
                                 luna_pool.TermId.from_raw(term).ok_or(VerifyErr.CfgMalformed)!;
@@ -322,12 +361,14 @@ impl Draft {
             _ => return error VerifyErr.CfgMalformed,
         }
         var bound_views: ?Vec<u32> = null;
+        var using_trait_bound = false;
         if implementation is member? do {
             let inherited = fc.contract_words(member, .trait_bound = true)! {
                 _ => return error VerifyErr.CfgMalformed,
             }
             if inherited is bound? do {
                 contract = bound;
+                using_trait_bound = true;
                 bound_views = fc.effect_views(member, .trait_bound = true)! {
                     _ => return error VerifyErr.CfgMalformed,
                 }
@@ -340,7 +381,7 @@ impl Draft {
 
                 -- Projection templates belong to signature resolution.
                 -- Never widen an explicit implementation return constraint.
-                let views: ?Vec<u32> = if method_bound {
+                let views: ?Vec<u32> = if using_trait_bound {
                     bound_views
                 } else {
                     fc.effect_views(id)! {

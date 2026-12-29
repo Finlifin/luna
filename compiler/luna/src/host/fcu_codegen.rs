@@ -17,19 +17,19 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use fcu::{CguId, Fcu, ModuleId, PackageId};
 use fcu_iir::{
     COMPILER_CODEGEN_ABI_VERSION, CguArtifactKind, CguCacheKey, CguDiskCache, CguKind, CguPlan,
-    CguPlannerConfig, IirToLlvmEmitter, IirUnit, LtoMode, OptimizationLevel as FcuOptLevel,
-    TargetConfig,
+    CguPlannerConfig, FrozenCodegenIndex, IirToLlvmEmitter, IirUnit, LtoMode,
+    OptimizationLevel as FcuOptLevel, TargetConfig,
 };
 use flurry_hash::{Sha256, hex_encode};
 
 use super::llvm_capi_builder::{
-    LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBuilderSink,
+    LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBuilderSink, SharedUnitSymbolIndex,
     bitcode_has_thinlto_summary_and_hash,
 };
 use super::tools::{
@@ -395,43 +395,91 @@ fn resolve_target_and_cpu(
     Ok((layout, cpu, attrs))
 }
 
-fn validate_cached_cgu_file(path: &Path, kind: CguArtifactKind) -> Option<usize> {
+fn validate_cached_cgu_bytes(bytes: &[u8], kind: CguArtifactKind) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
     match kind {
         CguArtifactKind::Flobj => {
-            use std::io::Read;
-            let mut file = std::fs::File::open(path).ok()?;
-            let file_len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-            if file_len == 0 {
-                return None;
-            }
             // Native object header checks (ELF <= 64B, Mach-O <= 32B, Wasm 8B, ar 8B, COFF 20B)
-            // only inspect the leading 64 bytes; avoid reading multi-MB cached `.flobj` files.
-            let mut header = [0u8; 64];
-            let mut read_len = 0usize;
-            while read_len < header.len() {
-                match file.read(&mut header[read_len..]) {
-                    Ok(0) => break,
-                    Ok(n) => read_len += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => return None,
-                }
-            }
+            // only inspect the leading 64 bytes; validate directly from the bytes already read
+            // during cache integrity verification (zero second open/read).
+            let header_len = bytes.len().min(64);
             validate_artifact_bytes(
-                &header[..read_len],
+                &bytes[..header_len],
                 "cached CGU",
                 ArtifactKind::NativeObject,
             )
             .ok()?;
-            Some(file_len)
+            Some(bytes.len())
         }
         CguArtifactKind::Flbc => {
-            let bytes = std::fs::read(path).ok()?;
-            validate_artifact_bytes(&bytes, "cached CGU", ArtifactKind::LlvmBitcode).ok()?;
-            if !bitcode_has_thinlto_summary_and_hash(&bytes) {
+            validate_artifact_bytes(bytes, "cached CGU", ArtifactKind::LlvmBitcode).ok()?;
+            if !bitcode_has_thinlto_summary_and_hash(bytes) {
                 return None;
             }
             Some(bytes.len())
         }
+    }
+}
+
+/// Per-invocation isolated object staging directory for cross/Wasm/Windows links so
+/// concurrent linker invocations sharing a cache directory never unlink or overwrite each
+/// other's staged `.o` files. Automatically cleans up on drop.
+struct LinkStagingDir {
+    dir: PathBuf,
+}
+
+impl LinkStagingDir {
+    fn create(cache_dir: &Path, bucket: &str) -> Result<Self, String> {
+        static LINK_STAGE_SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = cache_dir.join(bucket).join(format!(
+            "pid-{}-{}",
+            std::process::id(),
+            LINK_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            format!(
+                "cannot create isolated {bucket} staging directory {}: {e}",
+                dir.display()
+            )
+        })?;
+        Ok(Self { dir })
+    }
+
+    fn stage_objects(
+        &self,
+        artifacts: &[PathBuf],
+        passthrough_exts: &[&str],
+        label: &str,
+    ) -> Result<Vec<OsString>, String> {
+        let mut obj_args = Vec::with_capacity(artifacts.len());
+        for (idx, art) in artifacts.iter().enumerate() {
+            let ext = art.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if passthrough_exts.contains(&ext) {
+                obj_args.push(art.as_os_str().to_owned());
+            } else {
+                let stem = art.file_stem().and_then(|s| s.to_str()).unwrap_or("cgu");
+                let staged = self.dir.join(format!("{stem}_{idx}.o"));
+                if std::fs::hard_link(art, &staged).is_err() {
+                    std::fs::copy(art, &staged).map_err(|e| {
+                        format!(
+                            "cannot stage {label} object {} -> {}: {e}",
+                            art.display(),
+                            staged.display()
+                        )
+                    })?;
+                }
+                obj_args.push(staged.as_os_str().to_owned());
+            }
+        }
+        Ok(obj_args)
+    }
+}
+
+impl Drop for LinkStagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -486,8 +534,9 @@ pub fn compile_cgus_parallel(
         &cgu_plan.cgus,
         lookup_jobs,
         |cgu| -> Result<Option<(PathBuf, usize)>, ()> {
-            if let Some(cached_path) = disk_cache.lookup(cgu.cache_key, cgu.artifact_kind)
-                && let Some(byte_len) = validate_cached_cgu_file(&cached_path, cgu.artifact_kind)
+            if let Some((cached_path, bytes)) =
+                disk_cache.lookup_with_bytes(cgu.cache_key, cgu.artifact_kind)
+                && let Some(byte_len) = validate_cached_cgu_bytes(&bytes, cgu.artifact_kind)
             {
                 Ok(Some((cached_path, byte_len)))
             } else {
@@ -541,12 +590,19 @@ pub fn compile_cgus_parallel(
         let compiled_out: Mutex<Vec<(usize, Result<CompiledCguArtifact, String>)>> =
             Mutex::new(Vec::with_capacity(misses.len()));
 
+        // Build frozen program-wide read-only symbol and call-graph indexes ONCE and share
+        // them across all CGU workers instead of rebuilding O(U) tables per missed CGU.
+        let shared_sym_index = Arc::new(SharedUnitSymbolIndex::build(fcu, all_units));
+        let frozen_call_index = FrozenCodegenIndex::build(fcu, all_units);
+
         let misses_ref = &misses;
         let cgus_ref = &cgu_plan.cgus;
         let disk_cache_ref = &disk_cache;
         let target_ref = &target;
         let cpu_ref = &cpu;
         let attrs_ref = &attrs;
+        let shared_sym_ref = &shared_sym_index;
+        let frozen_call_ref = &frozen_call_index;
 
         std::thread::scope(|scope| {
             for w in 0..worker_threads_used {
@@ -571,6 +627,8 @@ pub fn compile_cgus_parallel(
                                 cpu_ref.clone(),
                                 attrs_ref.clone(),
                                 config,
+                                Arc::clone(shared_sym_ref),
+                                frozen_call_ref,
                             );
                             compiled_out
                                 .lock()
@@ -583,7 +641,8 @@ pub fn compile_cgus_parallel(
         });
         release_allocator_pages();
 
-        let pairs = compiled_out.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut pairs = compiled_out.into_inner().unwrap_or_else(|e| e.into_inner());
+        pairs.sort_unstable_by_key(|(cgu_idx, _)| *cgu_idx);
         for (cgu_idx, res) in pairs {
             results[cgu_idx] = Some(res?);
         }
@@ -717,6 +776,8 @@ fn compile_single_cgu(
     cpu: Option<String>,
     attrs: Option<String>,
     config: &FcuCodegenConfig,
+    shared_sym_index: Arc<SharedUnitSymbolIndex>,
+    frozen_call_index: &FrozenCodegenIndex<'_>,
 ) -> Result<CompiledCguArtifact, String> {
     let mut builder_opts =
         LlvmBuilderOptions::new(target.clone(), config.opt_level, config.lto_mode)
@@ -724,10 +785,19 @@ fn compile_single_cgu(
     builder_opts.debug = config.debug.clone();
     builder_opts.verify_module = config.verify_modules;
 
-    let mut sink = LlvmCapiBuilderSink::for_cgu(engine, builder_opts, fcu, cgu, all_units);
+    let mut sink = LlvmCapiBuilderSink::for_cgu_shared(
+        engine,
+        builder_opts,
+        fcu,
+        cgu,
+        all_units,
+        shared_sym_index,
+    );
     let mut emitter =
         IirToLlvmEmitter::new(fcu, &mut sink).with_bitvec_opt_config(config.bitvec_opt);
-    let bytes = emitter.emit_cgu(cgu, all_units, &target.triple).map_err(|e| {
+    let bytes = emitter
+        .emit_cgu_with_index(cgu, all_units, &target.triple, frozen_call_index)
+        .map_err(|e| {
         if let fcu_iir::EmitError::VerificationFailed(_) = &e {
             if let Some(&bad_idx) = cgu
                 .unit_indices
@@ -863,31 +933,8 @@ pub fn link_cgu_artifacts(
         let is_wasi = spec.is_wasi();
         let is_wasm64 = spec.arch == "wasm64";
 
-        let wasm_link_dir = cache_dir.join("wasm_link");
-        let _ = std::fs::create_dir_all(&wasm_link_dir);
-        let mut staged_objs: Vec<PathBuf> = Vec::with_capacity(artifacts.len());
-        let mut obj_args: Vec<OsString> = Vec::with_capacity(artifacts.len());
-        for (idx, art) in artifacts.iter().enumerate() {
-            let ext = art.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if matches!(ext, "o" | "obj" | "a") {
-                obj_args.push(art.as_os_str().to_owned());
-            } else {
-                let stem = art.file_stem().and_then(|s| s.to_str()).unwrap_or("cgu");
-                let staged = wasm_link_dir.join(format!("{stem}_{idx}.o"));
-                let _ = std::fs::remove_file(&staged);
-                if std::fs::hard_link(art, &staged).is_err() {
-                    std::fs::copy(art, &staged).map_err(|e| {
-                        format!(
-                            "cannot stage Wasm object {} -> {}: {e}",
-                            art.display(),
-                            staged.display()
-                        )
-                    })?;
-                }
-                obj_args.push(staged.as_os_str().to_owned());
-                staged_objs.push(staged);
-            }
-        }
+        let staging = LinkStagingDir::create(cache_dir, "wasm_link")?;
+        let obj_args = staging.stage_objects(artifacts, &["o", "obj", "a"], "Wasm")?;
 
         let default_linker = config.toolchain.linker == Path::new("cc");
         let (prog, mut args): (PathBuf, Vec<OsString>) =
@@ -936,9 +983,7 @@ pub fn link_cgu_artifacts(
                 prog.display()
             )
         })?;
-        for staged in staged_objs {
-            let _ = std::fs::remove_file(staged);
-        }
+        drop(staging);
         if !output.status.success() {
             return Err(format!(
                 "WebAssembly linker `{}` failed ({}):\nstdout: {}\nstderr: {}",
@@ -988,31 +1033,10 @@ pub fn link_cgu_artifacts(
             args.push("-shared".into());
         }
         // `zig cc` only triggers its built-in MinGW+LLD COFF linker for `.o`/`.obj` inputs;
-        // `.flobj` triggers a fallback to host `/usr/bin/ld`. Stage cheap `.o` links in cache_dir.
-        let win_link_dir = cache_dir.join("win_link");
-        let _ = std::fs::create_dir_all(&win_link_dir);
-        let mut staged_objs: Vec<PathBuf> = Vec::with_capacity(artifacts.len());
-        for (idx, art) in artifacts.iter().enumerate() {
-            let ext = art.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if matches!(ext, "o" | "obj" | "a" | "lib") {
-                args.push(art.as_os_str().to_owned());
-            } else {
-                let stem = art.file_stem().and_then(|s| s.to_str()).unwrap_or("cgu");
-                let staged = win_link_dir.join(format!("{stem}_{idx}.o"));
-                let _ = std::fs::remove_file(&staged);
-                if std::fs::hard_link(art, &staged).is_err() {
-                    std::fs::copy(art, &staged).map_err(|e| {
-                        format!(
-                            "cannot stage Windows object {} -> {}: {e}",
-                            art.display(),
-                            staged.display()
-                        )
-                    })?;
-                }
-                args.push(staged.as_os_str().to_owned());
-                staged_objs.push(staged);
-            }
-        }
+        // `.flobj` triggers a fallback to host `/usr/bin/ld`. Stage cheap `.o` links in an
+        // isolated per-invocation staging directory under cache_dir.
+        let staging = LinkStagingDir::create(cache_dir, "win_link")?;
+        args.extend(staging.stage_objects(artifacts, &["o", "obj", "a", "lib"], "Windows")?);
         for extra in &config.extra_link_args {
             args.push(extra.clone());
         }
@@ -1025,9 +1049,7 @@ pub fn link_cgu_artifacts(
             .args(&args)
             .output()
             .map_err(|e| format!("failed to invoke Windows linker `{}`: {e}", prog.display()))?;
-        for staged in staged_objs {
-            let _ = std::fs::remove_file(staged);
-        }
+        drop(staging);
         if !output.status.success() {
             return Err(format!(
                 "Windows linker `{}` failed ({}):\nstdout: {}\nstderr: {}",
@@ -1082,36 +1104,8 @@ pub fn link_cgu_artifacts(
         if !is_darwin {
             args.push("-Wl,-z,now".into());
         }
-        static CROSS_LINK_SEQ: AtomicUsize = AtomicUsize::new(0);
-        let cross_link_dir = cache_dir.join("cross_link").join(format!(
-            "pid-{}-{}",
-            std::process::id(),
-            CROSS_LINK_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::create_dir_all(&cross_link_dir);
-        let mut staged_objs: Vec<PathBuf> = Vec::with_capacity(artifacts.len());
-        for (idx, art) in artifacts.iter().enumerate() {
-            let ext = art.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if matches!(ext, "o" | "obj" | "a") {
-                args.push(art.as_os_str().to_owned());
-            } else {
-                let stem = art.file_stem().and_then(|s| s.to_str()).unwrap_or("cgu");
-                let staged = cross_link_dir.join(format!("{stem}_{idx}.o"));
-                let _ = std::fs::remove_file(&staged);
-                if std::fs::hard_link(art, &staged).is_err() {
-                    std::fs::copy(art, &staged).map_err(|e| {
-                        let _ = std::fs::remove_dir_all(&cross_link_dir);
-                        format!(
-                            "cannot stage cross object {} -> {}: {e}",
-                            art.display(),
-                            staged.display()
-                        )
-                    })?;
-                }
-                args.push(staged.as_os_str().to_owned());
-                staged_objs.push(staged);
-            }
-        }
+        let staging = LinkStagingDir::create(cache_dir, "cross_link")?;
+        args.extend(staging.stage_objects(artifacts, &["o", "obj", "a"], "cross")?);
         for extra in &config.extra_link_args {
             args.push(extra.clone());
         }
@@ -1121,10 +1115,7 @@ pub fn link_cgu_artifacts(
         args.push("-o".into());
         args.push(output_path.as_os_str().to_owned());
         let output = Command::new(&prog).args(&args).output();
-        for staged in staged_objs {
-            let _ = std::fs::remove_file(staged);
-        }
-        let _ = std::fs::remove_dir(&cross_link_dir);
+        drop(staging);
         let output = output
             .map_err(|e| format!("failed to invoke cross linker `{}`: {e}", prog.display()))?;
         if !output.status.success() {
@@ -1483,47 +1474,92 @@ mod thinlto_cache_tests {
         let plain_bc = emit(LtoMode::None);
         let thin_bc = emit(LtoMode::ThinLto);
 
-        let dir =
-            std::env::temp_dir().join(format!("luna_thinlto_cache_val_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let plain_path = dir.join("plain.flbc");
-        let thin_path = dir.join("thin.flbc");
-        std::fs::write(&plain_path, &plain_bc).expect("write plain");
-        std::fs::write(&thin_path, &thin_bc).expect("write thin");
-
         assert!(
-            validate_cached_cgu_file(&plain_path, CguArtifactKind::Flbc).is_none(),
+            validate_cached_cgu_bytes(&plain_bc, CguArtifactKind::Flbc).is_none(),
             "summary-less .flbc must be rejected as a cache miss"
         );
         assert_eq!(
-            validate_cached_cgu_file(&thin_path, CguArtifactKind::Flbc),
+            validate_cached_cgu_bytes(&thin_bc, CguArtifactKind::Flbc),
             Some(thin_bc.len()),
             "ThinLTO .flbc with GLOBALVAL_SUMMARY_BLOCK + HASH must validate as cache hit"
         );
 
-        // Verify header-only `.flobj` validation preserves exact file length on multi-KB ELF objects
-        // and rejects truncated or invalid objects.
+        // Verify header-only `.flobj` validation preserves exact length on multi-KB ELF objects
+        // and rejects truncated or invalid objects without a second file read.
         let mut fake_elf = vec![0u8; 4096];
         fake_elf[0..4].copy_from_slice(b"\x7fELF");
         fake_elf[4] = 2; // ELFCLASS64
         fake_elf[5] = 1; // ELFDATA2LSB
         fake_elf[6] = 1; // EV_CURRENT
         fake_elf[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
-        let obj_path = dir.join("unit.flobj");
-        let bad_obj_path = dir.join("bad.flobj");
-        std::fs::write(&obj_path, &fake_elf).expect("write obj");
-        std::fs::write(&bad_obj_path, b"not-an-object").expect("write bad obj");
         assert_eq!(
-            validate_cached_cgu_file(&obj_path, CguArtifactKind::Flobj),
+            validate_cached_cgu_bytes(&fake_elf, CguArtifactKind::Flobj),
             Some(fake_elf.len()),
-            "header-only .flobj validation must return full file length"
+            "header-only .flobj validation must return full byte length"
         );
         assert!(
-            validate_cached_cgu_file(&bad_obj_path, CguArtifactKind::Flobj).is_none(),
+            validate_cached_cgu_bytes(b"not-an-object", CguArtifactKind::Flobj).is_none(),
             "corrupt .flobj must be rejected as a cache miss"
         );
+    }
 
+    #[test]
+    fn link_staging_dir_isolates_concurrent_invocations_and_cleans_up() {
+        let dir =
+            std::env::temp_dir().join(format!("luna_link_staging_iso_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let art = dir.join("shared_cgu.flobj");
+        std::fs::write(&art, b"FAKE-OBJ-BYTES").expect("write art");
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let dirs: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for idx in 0..6usize {
+                let bucket = match idx % 3 {
+                    0 => "wasm_link",
+                    1 => "win_link",
+                    _ => "cross_link",
+                };
+                let dir_ref = &dir;
+                let art_ref = &art;
+                let barrier = std::sync::Arc::clone(&barrier);
+                let dirs_ref = &dirs;
+                s.spawn(move || {
+                    let staging =
+                        LinkStagingDir::create(dir_ref, bucket).expect("create staging dir");
+                    let stage_path = staging.dir.clone();
+                    dirs_ref.lock().unwrap().push(stage_path.clone());
+                    let staged_args = staging
+                        .stage_objects(std::slice::from_ref(art_ref), &["o", "obj", "a"], bucket)
+                        .expect("stage object");
+                    assert_eq!(staged_args.len(), 1);
+                    let staged_file = PathBuf::from(&staged_args[0]);
+                    assert!(staged_file.starts_with(&stage_path));
+                    // Wait until all concurrent invocations have staged before reading & dropping.
+                    barrier.wait();
+                    assert_eq!(
+                        std::fs::read(&staged_file).expect("staged object remains intact"),
+                        b"FAKE-OBJ-BYTES"
+                    );
+                    barrier.wait();
+                    drop(staging);
+                    assert!(
+                        !stage_path.exists(),
+                        "staging directory {} must be cleaned up on drop",
+                        stage_path.display()
+                    );
+                });
+            }
+        });
+
+        let collected = dirs.into_inner().unwrap();
+        let unique: std::collections::HashSet<_> = collected.iter().collect();
+        assert_eq!(
+            unique.len(),
+            collected.len(),
+            "every concurrent link invocation must receive a distinct staging directory"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

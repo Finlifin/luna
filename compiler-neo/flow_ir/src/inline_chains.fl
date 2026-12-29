@@ -3,7 +3,7 @@
 use errors.FlowErr;
 use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
-use ops.StateChainKind;
+use ops.{FlowOpKind, SimdMemMode, StateChainKind}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -34,6 +34,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(g, g.all_views()) and std.mem.alloc_effect(alloc),
 {
     var table = Vec<Origin, .A = A, .allocator = alloc>.try_with_capacity(g.state_chain_count())!;
     var has_private = false;
@@ -142,4 +143,113 @@ where
         out.try_push(id)!;
     }
     out
+}
+
+-- A callee lowered as readonly (`fn_no_writes` or `pure_readonly`) may emit
+-- non-volatile loads with zero state edges. That detachment is only valid
+-- inside the callee's own lifetime; once spliced into a caller that may mutate
+-- the same pointer, every non-`const_addr` detached load MUST re-attach to the
+-- caller's matching `mem_disjoint(k)` chain or shared `mem_disjoint(0)` chain.
+fn reattach_detached_loads(
+    caller: *FlowGraph<.A = A, .allocator = alloc>,
+    first_new_node: usize,
+) -> ![AllocErr, FlowErr] void
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes caller.mutate_outcomes(alloc),
+{
+    let total = caller.node_count();
+    return while first_new_node >= total;
+    var cached_ports = Vec<Origin, .A = A, .allocator = alloc>.new();
+    var ports_loaded = false;
+    let shared = StateChainKind.mem_disjoint(0u32);
+    for ni in first_new_node..total {
+        let nid? = FlowNodeId.from_index(ni) else { continue; }
+        var hot = caller.hot_row(nid).ok_or(FlowErr.InvalidNodeId)!;
+        continue while hot.flags.is_dead
+            or not hot.flags.is_packet
+            or hot.flags.has_state_edge
+            or hot.flags.is_volatile;
+        let pkt = caller.decode_packet(nid).ok_or(FlowErr.MalformedPacket)!;
+        continue while pkt.val_in.len_usize() < 1usize;
+        let is_mem_load = hot.op match {
+            .mem_load => true,
+            .simd_mem => if pkt.aux.len_usize() >= 1usize {
+                if SimdMemMode.decode(caller.packet_aux(pkt, 0usize).unwrap()) is mode? do {
+                    not mode.is_store()
+                } else {
+                    false
+                }
+            } else {
+                false
+            },
+            .field_get => pkt.aux.len_usize() == 4usize and caller.packet_aux(pkt, 3usize) == 1u32,
+            .enum_tag_get => pkt.aux.len_usize() == 3usize and caller.packet_aux(pkt, 2usize) == 1u32,
+            _ => false,
+        }
+        continue while not is_mem_load;
+
+        let ptr_v = caller.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+        let (root_val, _, _) = ho_dosl.resolve_ptr_root(caller, ptr_v, 0i64, true, 0usize);
+        if root_val.is_node_out() {
+            if FlowNodeId.from_index(root_val.slot_index()) is rnid? do {
+                if caller.hot_row(rnid) is rhot? do {
+                    continue while not rhot.flags.is_dead and rhot.op == .const_addr;
+                }
+            }
+        }
+
+        if not ports_loaded {
+            cached_ports = origins(caller)!;
+            ports_loaded = true;
+        }
+        var chosen: ?StateChainId = null;
+        if formal_index(caller, root_val) is fi? do {
+            let ports = cached_ports.as_slice();
+            for j in 0usize..ports.len() {
+                let port = ports[j].*;
+                continue while port.unknown or port.formal != fi;
+                if port.kind is .mem_disjoint(k) do {
+                    continue while k == 0u32;
+                    if chosen.is_some() {
+                        chosen = null;
+                        break;
+                    }
+                    chosen = StateChainId.from_index(j);
+                }
+            }
+        }
+        let cid = if chosen is found? do { found } else { ensure(caller, shared)! }
+
+        var vin = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(pkt.val_in.len_usize())!;
+        for k in 0usize..pkt.val_in.len_usize() {
+            vin.try_push(caller.packet_val_in(pkt, k).unwrap())!;
+        }
+        var vout = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(pkt.val_out_tys.len_usize())!;
+        for k in 0usize..pkt.val_out_tys.len_usize() {
+            vout.try_push(caller.extra_word(pkt.val_out_tys.start_usize() + k).unwrap())!;
+        }
+        var aux = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(pkt.aux.len_usize())!;
+        for k in 0usize..pkt.aux.len_usize() {
+            aux.try_push(caller.packet_aux(pkt, k).unwrap())!;
+        }
+        let st = [cid];
+        hot.data =
+            ho_dosl
+                .try_encode_packet_raw_tys(
+                    caller,
+                    vin.as_slice(),
+                    st.as_slice(),
+                    vout.as_slice(),
+                    st.as_slice(),
+                    aux.as_slice(),
+                )!;
+        hot.flags.has_state_edge = true;
+        if hot.flags.purity_bits > 2u3 {
+            hot.flags.purity_bits = 2u3;
+        }
+        caller.try_update_hot_row(nid, hot)!;
+        ho_dosl.try_append_chain_to_enclosing(caller, hot.region, cid)!;
+    }
 }

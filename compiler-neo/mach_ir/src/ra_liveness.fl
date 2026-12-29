@@ -1313,11 +1313,13 @@ where
 pub struct VRegConstraint {
     pub fixed: ?PReg = null,
     pub spill_protected: bool = false,
+    pub has_fixed_tie: bool = false,
 
     -- Never relax the ordinary masks. This second mask in the value's
     -- own bank excludes only the clobber of returning call(s) eligible for splitting.
     pub split_forbidden: u32 = 0u32,
     pub call_weight: u64 = 0u64,
+    pub call_count: u16 = 0u16,
     pub only_cold_calls: bool = true,
 }
 
@@ -1520,19 +1522,12 @@ where
                         var rule = constraints[vi].*;
                         rule.split_forbidden = builtin.math.bit_or(rule.split_forbidden, hard[bank].*);
                         if call {
-                            if is_cold_call {
-                                if rule.call_weight == 0u64 {
-                                    rule.call_weight = 1u64;
-                                } else if rule.only_cold_calls and rule.call_weight < 4u64 {
-                                    rule.call_weight += 1u64;
-                                } else {
-                                    rule.call_weight = u64.MAX;
-                                    rule.only_cold_calls = false;
-                                }
-                            } else {
+                            let inc = if is_cold_call { 1u64 } else { cost }
+                            if not is_cold_call {
                                 rule.only_cold_calls = false;
-                                rule.call_weight = if rule.call_weight == 0u64 { cost } else { u64.MAX }
                             }
+                            rule.call_count = rule.call_count.saturating_add(1u16);
+                            rule.call_weight = rule.call_weight.saturating_add(inc);
                         }
                         constraints.set(vi, rule);
                     }
@@ -1616,6 +1611,35 @@ where
             }
             if update {
                 forbidden.set(src, use_mask);
+                changed = true;
+            }
+            let dst_rule = constraints[dst].*;
+            var src_rule = constraints[src].*;
+            var rule_changed = false;
+            let new_split_forbid = builtin.math.bit_or(src_rule.split_forbidden, dst_rule.split_forbidden);
+            if new_split_forbid != src_rule.split_forbidden {
+                src_rule.split_forbidden = new_split_forbid;
+                rule_changed = true;
+            }
+            let dst_fixed = dst_rule.fixed.is_some() or dst_rule.has_fixed_tie;
+            if dst_fixed and not src_rule.has_fixed_tie {
+                src_rule.has_fixed_tie = true;
+                rule_changed = true;
+            }
+            if not dst_rule.only_cold_calls and src_rule.only_cold_calls {
+                src_rule.only_cold_calls = false;
+                rule_changed = true;
+            }
+            if dst_rule.call_weight > src_rule.call_weight {
+                src_rule.call_weight = dst_rule.call_weight;
+                rule_changed = true;
+            }
+            if dst_rule.call_count > src_rule.call_count {
+                src_rule.call_count = dst_rule.call_count;
+                rule_changed = true;
+            }
+            if rule_changed {
+                constraints.set(src, src_rule);
                 changed = true;
             }
         }

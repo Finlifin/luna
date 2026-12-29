@@ -51,6 +51,7 @@ fn select_upstream_tier(project: *Project) -> ?UpstreamTier {
 
     let primary_idx = project.primary.*.index();
     let sysroot_count = project.sysroot_count.*;
+
     -- The six registered packages are a closed prefix. Selecting its last
     -- entry must not turn the other five into a partial upstream image.
     return null while primary_idx < sysroot_count;
@@ -319,9 +320,7 @@ fn publish_upstream_cache(
         }
     }
     for i in 0usize..up_files.len() {
-        let _ =
-            luna_elab
-                .publish_where_templates(up_fc.ref, up_files[i], ranges[i].*, .links = links.ref);
+        let _ = luna_elab.publish_where_templates(up_fc.ref, up_files[i], ranges[i].*, .links = links.ref);
     }
 
     let features = native_attrs.effective_feature_names(project.isa_features.*, project.target_features.*);
@@ -353,6 +352,7 @@ fn publish_upstream_cache(
             input.module_name = modules.values.get(up_files[i].module.*.index());
             inputs.push(input);
         }
+
         -- Collect once from the complete file list. All workers borrow
         -- the same finalized table through the last joined analysis.
         if inputs.get(0usize) is first? do {
@@ -416,6 +416,7 @@ fn publish_upstream_cache(
             flimg_path.as_str(),
             .include_all_bodies = true,
             .durability_fsync = false,
+            .jobs = opts.jobs.as(usize),
         )! {
         _ => return false,
     }
@@ -459,6 +460,11 @@ fn publish_upstream_cache(
         template_words: template_words,
     }
     let flres_path = upstream_flres_path(cache_dir, tier.key);
+    let flres_jobs =
+        (requests.effective_workers(opts.jobs)! {
+            _ => 1usize,
+        })
+            .as(u16);
     luna_resolve
         .write_flres_file(
             flres_path.as_str(),
@@ -466,7 +472,7 @@ fn publish_upstream_cache(
             meta.ref,
             sources,
             up_fc.ref.strings,
-            .jobs = opts.jobs,
+            .jobs = flres_jobs,
         )! {
         _ => return false,
     }
@@ -513,6 +519,7 @@ where
 
     let t_res = timings.mark_opt(prof);
     let abi = compiler_abi_hash(target);
+    let flres_jobs = requests.effective_workers(jobs)!.as(u16);
     let bundle = luna_resolve
         .read_flres_file(
             flres_path.as_str(),
@@ -520,7 +527,7 @@ where
             fc.strings,
             .expected_abi = abi,
             .expected_key = tier.key,
-            .jobs = jobs,
+            .jobs = flres_jobs,
             .defer_templates = true,
         )! {
         _ => {
@@ -625,7 +632,7 @@ where
         pipeline_session
             .needs_upstream_syntax(fc, user_files.as_slice(), links.as_slice(), upstream_decl_end);
     if needs_syntax {
-        metadata.ref.load_templates(flres_path.as_str(), jobs)! {
+        metadata.ref.load_templates(flres_path.as_str(), flres_jobs)! {
             _ => {
                 if not read_only {
                     evict_upstream_files(flres_path.as_str(), flimg_path.as_str());
@@ -745,10 +752,10 @@ where
     all_files.append(user_files.ref);
 
     var mount_wt_diags = Vec<CompilerDiag>.new();
-    let mount_wt_res =
-        luna_elab.expand_where_templates(fc, all_files.as_slice(), .links = links.as_slice())# {
-            emit_diag(d) => frontend.record(mount_wt_diags.ref, d),
-        }
+    let mount_wt_res = luna_elab
+        .expand_where_templates(fc, all_files.as_slice(), .links = links.as_slice())# {
+        emit_diag(d) => frontend.record(mount_wt_diags.ref, d),
+    }
     let mount_wt_failed = (mount_wt_res matches error _) or has_errors(mount_wt_diags.ref);
     mount_wt_diags.reverse();
     while mount_wt_diags.pop() is d? do {
@@ -852,9 +859,7 @@ where
         }
     }
     for i in pre_user_count..all_files.len() {
-        let _ =
-            luna_elab
-                .publish_where_templates(fc, all_files[i], all_ranges[i].*, .links = links.ref);
+        let _ = luna_elab.publish_where_templates(fc, all_files[i], all_ranges[i].*, .links = links.ref);
     }
 
     if inc_ctx is ctx? do {
@@ -1287,6 +1292,7 @@ where
         resident.copy_diagnostics(diags, builder.front_messages);
         luna_resolve
             .restore_expansion_diagnostics(builder.front_messages, scope.tree.expansions.as_slice());
+
         -- A recovered tree can supply navigation but is never safe to elaborate.
         if has_errors(diags) {
             builder.tree.* = scope.tree;
@@ -1296,6 +1302,7 @@ where
     }
     timings.analysis_boundary("prepare");
     let t_elab = timings.mark_opt(prof);
+
     -- The driver owns this record independently of FCU storage that
     -- can be retired by a resident refresh.
     project.analysis.reset();
@@ -1382,19 +1389,102 @@ where
     root_pkgs.extend_from_slice(project.roots.as_slice());
 
     let paths = module_paths<scope>(fc)!;
-    var wt_diags = Vec<CompilerDiag>.new();
-    let wt_res = luna_elab.expand_where_templates(fc, files.as_slice())# {
-        emit_diag(d) => frontend.record(wt_diags.ref, d),
+    var need_wt_expand = revision.is_none();
+    if revision is edit? do {
+        for fi in 0usize..files.len() {
+            continue while edit.was_hir_reused(files[fi].file.*);
+            let f = files[fi];
+            for oi in 0usize..f.owner_count() {
+                if f.owners_slice()[oi].item_tag.* == .where_template {
+                    need_wt_expand = true;
+                    break;
+                }
+            }
+            break while need_wt_expand;
+            for ni in 0usize..f.node_count() {
+                let nid = luna_hir.HirNodeId.new(ni).unwrap();
+                if f.element(nid) matches .clause(.where_use)? {
+                    need_wt_expand = true;
+                    break;
+                }
+            }
+            break while need_wt_expand;
+        }
     }
-    let wt_failed = (wt_res matches error _) or has_errors(wt_diags.ref);
-    wt_diags.reverse();
-    while wt_diags.pop() is d? do {
-        fc.report(d);
+
+    -- Snapshot pre-expansion words for freshly lowered template-defining files,
+    -- and carry forward saved pre-expansion words for reused template files so
+    -- future revisions can run `expand_where_templates` against temporary clones
+    -- without mutating reused `FileHir` owners or node counts.
+    var saved_reused = Vec<Tuple<usize, luna_hir.FileHir>>.new();
+    if revision is edit? do {
+        var identity_syms = Vec<SymId>.new();
+        for fi in 0usize..files.len() {
+            var has_template = false;
+            let f = files[fi];
+            for oi in 0usize..f.owner_count() {
+                if f.owners_slice()[oi].item_tag.* == .where_template {
+                    has_template = true;
+                    break;
+                }
+            }
+            continue while not has_template;
+            if edit.was_hir_reused(f.file.*) {
+                if edit.carry_pre_wt(f.file.*) is words? do {
+                    if need_wt_expand {
+                        if identity_syms.is_empty() {
+                            identity_syms = Vec<SymId>.with_capacity(fc.strings.len());
+                            for si in 0usize..fc.strings.len() {
+                                identity_syms.push(SymId.new(si.as(u32)).unwrap());
+                            }
+                        }
+                        if
+                            luna_hir
+                                .read_hir_words(
+                                    f.pkg.*,
+                                    f.file.*,
+                                    f.module.*,
+                                    words.as_slice(),
+                                    identity_syms.as_slice(),
+                                ) is cloned? do
+                        {
+                            let last = files.len();
+                            files.push(cloned);
+                            let _ = files.swap(fi, last);
+                            let original = files.pop().unwrap();
+                            saved_reused.push((fi, original));
+                        }
+                    }
+                }
+            } else {
+                var words = Vec<u32>.new();
+                luna_hir.append_hir_words(f, words.ref);
+                edit.save_pre_wt(f.file.*, words);
+            }
+        }
     }
-    return error DriverErr.CompilationFailed while wt_failed;
+    if need_wt_expand {
+        var wt_diags = Vec<CompilerDiag>.new();
+        let wt_res = luna_elab.expand_where_templates(fc, files.as_slice())# {
+            emit_diag(d) => frontend.record(wt_diags.ref, d),
+        }
+        while saved_reused.pop() is (fi, original)? do {
+            let last = files.len();
+            files.push(original);
+            let _ = files.swap(fi, last);
+            let _ = files.pop();
+        }
+        let wt_failed = (wt_res matches error _) or has_errors(wt_diags.ref);
+        wt_diags.reverse();
+        while wt_diags.pop() is d? do {
+            fc.report(d);
+        }
+        return error DriverErr.CompilationFailed while wt_failed;
+    }
     var problems = Vec<CompilerDiag>.new();
     let markers = collect_structural_markers(fc, files.as_slice(), standard, paths.as_slice());
     cancellation.checkpoint(cancel)!;
+
     -- The revision cache is consumed during expansion. Keep the entry
     -- spelling independent until both selection and HIR capture finish.
     let entry_name = String.from_str(entry);
@@ -1479,6 +1569,7 @@ where
         cursor += range.len();
         let input = UnitInput.new(files[i], range).unwrap();
         link_owners(input, links.ref)!;
+
         -- The interner is carried forward whenever a revision is
         -- refreshed. Tokens, operator suffixes and decoded strings in
         -- clean HIR inputs are already interned against that same pool.
@@ -1500,9 +1591,7 @@ where
         ranges.push(range);
     }
     for i in 0usize..files.len() {
-        let _ =
-            luna_elab
-                .publish_where_templates(fc, files[i], ranges[i].*, .links = links.ref);
+        let _ = luna_elab.publish_where_templates(fc, files[i], ranges[i].*, .links = links.ref);
     }
 
     if inc_ctx is ctx? do {
@@ -1757,7 +1846,9 @@ fn process(
     .vfs: ?*vfs_kit.Vfs = null,
     .state: ?*resident.Session = null,
 ) -> !DriverErr DriverResponse {
-    let opts = native_attrs.resolve_cpu(options);
+    var opts = native_attrs.resolve_cpu(options);
+    opts.jobs = requests.effective_workers(opts.jobs)!.as(u16);
+
     -- Resolve the artifact directory once for the entire native request.
     -- Keep the original request for project keys and sysroot publication:
     -- only an explicit directory should redirect the shared upstream tier.
@@ -1767,7 +1858,11 @@ fn process(
             and not opts.no_cache
             and (opts.backend == .tpde or opts.backend == .max_opt)
             and opts.hydrate_mode != .hotpatch
-    { codegen_cache.directory(req.cache_dir, false)! } else { String.new() }
+    {
+        codegen_cache.directory(req.cache_dir, false)!
+    } else {
+        String.new()
+    }
     var build_req = req;
     if not artifact_dir.is_empty() {
         build_req.cache_dir = artifact_dir.as_str();
@@ -1882,6 +1977,7 @@ fn process_request(
     -- decode sealed CGU products and re-hydrate ELF64 without re-running front/mid-end.
     if vfs.is_none() and diags.is_empty() {
         var exact_digest = Digest128.ZERO;
+        var exact_ext_deps = Vec<codegen_cache.ExternalInputDep>.new();
         if
             codegen_cache
                 .try_exact_bundle_hydrate(
@@ -1892,11 +1988,20 @@ fn process_request(
                     fc.ref,
                     if cache_executable { exact_digest.ref } else { null },
                     .prof = prof.ref,
+                    .ext_deps_out = exact_ext_deps.ref,
                 )
         {
             if cache_executable {
                 native_hotpatch
-                    .persist_executable(project.ref, build_req, opts, exact_digest, diags.ref, input_files);
+                    .persist_executable(
+                        project.ref,
+                        build_req,
+                        opts,
+                        exact_digest,
+                        diags.ref,
+                        input_files,
+                        .ext_deps = exact_ext_deps.as_slice(),
+                    );
             }
             prof.ref.report_if_enabled();
             return DriverResponse {
@@ -1996,6 +2101,7 @@ fn process_request(
     let use_p13_stack =
         p13_dump
             or (native and (opts.backend != .llvm or (opts.target.arch == .wasm32 and not llvm_only_cmd)));
+
     -- Automatic roots need the original binders for omitted arguments.
     let keep_codegen_sources = use_p13_stack or (entry.is_empty() and native_build.emits_module(cmd, req));
     var bindings = codegen.Bindings {}
@@ -2033,7 +2139,12 @@ fn process_request(
             codegen_cache
                 .inc_bundle_path(build_req.cache_dir, project.ref, active_be, opts, build_req) is bpath? do
         {
-            let loaded_bundle = codegen_cache.load_inc_bundle(bpath.as_str());
+            var loaded_bundle = codegen_cache.load_inc_bundle(bpath.as_str());
+            if loaded_bundle.ref is b? do {
+                if not codegen_cache.validate_external_deps(b.external_deps.as_slice()) {
+                    loaded_bundle = null;
+                }
+            }
             inc_ctx_storage.bundle_path = bpath;
             inc_ctx_storage.bundle = loaded_bundle;
             has_inc_ctx = true;
@@ -2444,22 +2555,29 @@ fn process_request(
         }
     }
 
+    let external = resident.has_external_inputs(expansions.as_slice());
+    let ext_deps_opt = if code == 0i32 and vfs.is_none() {
+        codegen_cache.collect_external_deps(fc.ref, sources.ref, expansions.as_slice())
+    } else {
+        null
+    }
+    if maybe_inc_ctx is ctx? do {
+        if ext_deps_opt.ref is deps? do {
+            ctx.external_deps.* = codegen_cache.clone_external_deps(deps.as_slice());
+            ctx.external_deps_valid.* = true;
+        } else if external {
+            ctx.external_deps_valid.* = false;
+        }
+    }
+
     if code == 0i32 and cmd == .test_cmd and project.roots.len() > 1usize {
         if use_p13_stack {
             code = native_pipeline.test_roots<fc.ref>(project.ref, req, opts, bindings.ref, payload.ref)!;
         } else {
             let host = backend.ok_or(DriverErr.InvalidRequest)!;
             code =
-                test_roots<fc.ref>(
-                    host,
-                    project.ref,
-                    cmd,
-                    req,
-                    opts,
-                    bindings.ref,
-                    payload.ref,
-                    sources.ref,
-                )!;
+                test_roots<
+                    fc.ref>(host, project.ref, cmd, req, opts, bindings.ref, payload.ref, sources.ref)!;
         }
     } else if code == 0i32 and use_p13_stack and (entry.is_empty() or selected.is_some()) {
         let p13_status =
@@ -2477,6 +2595,7 @@ fn process_request(
                     .sources = sources.ref,
                     .prof = prof.ref,
                     .inc_ctx = maybe_inc_ctx,
+                    .has_external = external,
                 );
         code = p13_status! {
             .CompilationFailed or .LinkFailed => 1i32,
@@ -2486,7 +2605,9 @@ fn process_request(
         let host = backend.ok_or(DriverErr.InvalidRequest)!;
         let native_status =
             native_build
-                .execute<fc.ref>(
+                .execute<
+                    fc
+                        .ref>(
                     host,
                     project.primary,
                     selected,
@@ -2564,6 +2685,7 @@ fn process_request(
             );
     }
     cancellation.checkpoint(cancel)!;
+
     -- Before normalization or deduplication, each diagnostic after the
     -- front-end prefix is semantic. Front-end warnings are re-emitted by
     -- scanning, resolution and lowering on the next revision.
@@ -2589,15 +2711,30 @@ fn process_request(
     code = finish_analysis(sources.ref, diags.ref, expansions.as_slice(), code, native);
 
     if cache_executable and code == 0i32 and payload.is_empty() and bindings.pipeline.artifacts.is_empty() {
-        native_hotpatch
-            .persist_executable(project.ref, build_req, opts, image_digest, diags.ref, input_files);
+        if ext_deps_opt is ext_deps? do {
+            native_hotpatch
+                .persist_executable(
+                    project.ref,
+                    build_req,
+                    opts,
+                    image_digest,
+                    diags.ref,
+                    input_files,
+                    .ext_deps = ext_deps.as_slice(),
+                );
+        }
     }
 
     -- Resident worlds retain old interner entries. Publishing those would
     -- make the image depend on edit history. Only persist a fresh world.
-    let external = resident.has_external_inputs(expansions.as_slice());
     if code == 0i32 and cache and diags.is_empty() and edit.warm_revisions == 0usize and not external {
-        let _ = publish_cache_entry(fc.ref, project.primary, req.cache_dir, project.key)! {
+        let _ = publish_cache_entry(
+            fc.ref,
+            project.primary,
+            req.cache_dir,
+            project.key,
+            .jobs = opts.jobs.as(usize),
+        )! {
             _ => return error DriverErr.IoFailed,
         }
     }
@@ -3727,14 +3864,15 @@ test upstream_cache_mounted_stateless_allocator_with_capacity_reserve_slow_and_d
     std.fs.remove_dir(out_dir.as_str())! {
         _ => {},
     }
-    let sr_dirs = [
-        sr_attrs.as_str(),
-        sr_builtin.as_str(),
-        sr_build.as_str(),
-        sr_meta.as_str(),
-        sr_std.as_str(),
-        sr_verif.as_str(),
-    ];
+    let sr_dirs =
+        [
+            sr_attrs.as_str(),
+            sr_builtin.as_str(),
+            sr_build.as_str(),
+            sr_meta.as_str(),
+            sr_std.as_str(),
+            sr_verif.as_str(),
+        ];
     for i in 0usize..sr_dirs.len() {
         let dir = sr_dirs[i].*;
         let f = join_paths(dir, "lib.fl");

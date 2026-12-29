@@ -218,6 +218,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         out_path: str,
         .include_all_bodies: bool = false,
         .durability_fsync: bool = true,
+        .jobs: usize = 0usize,
     ) -> !FlimgErr Digest256
     where
         outcomes modify(self) and kill(self.deps.state_view()) and read(out_path) and io_effect(),
@@ -257,7 +258,8 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
                 vector_binding = i.as(u32) + 1u32;
             }
         }
-        let data = archive.finish(compiler_abi_hash(self.target.*), .vector_binding = vector_binding)!;
+        let data =
+            archive.finish(compiler_abi_hash(self.target.*), .vector_binding = vector_binding, .jobs = jobs)!;
         publish(out_path, data.ref, .durability_fsync = durability_fsync)
     }
 

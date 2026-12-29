@@ -14,7 +14,7 @@ use luna_hir.FileHir;
 use luna_pool.TermId;
 use luna_resolution.{BodyAssumptions, ImplOverlay}
 use memory_effects.{MemoryEffects, analyze}
-use oracle.Oracle;
+use oracle.{Oracle, published_scope}
 use passes.{CleanupSite, VerifyErr, VerifyOutput, pt_verify_outcomes}
 use places.{Fact, Place}
 use purity_stack.{Certification, certify}
@@ -165,30 +165,34 @@ fn encoded_facts(
     for i in 0usize..facts.len() {
         let item = facts[i].*.projected_first();
         if item.action == .returned == reach {
+            var emitted_place = false;
+            var emitted_target = false;
             if members is projections? do {
-                if item.place.projection is member? do {
-                    if item.action matches .read or .write or .kill or .separated or .connect {
-                        let index = ((out.len() - start) / Fact.WIDTH).as(u32);
+                let index = ((out.len() - start) / Fact.WIDTH).as(u32);
+                if item.action.supports_place_projection() {
+                    if item.place.projection is member? do {
                         projections.push(index);
                         projections.push(member.raw_u32());
                         if item.place.view_application is term? do {
                             projections.push(luna_fcu.VIEW_APPLICATION);
                             projections.push(term.raw_u32());
                         }
-                        if item.action == .separated {
-                            if item.target.projection is other? do {
-                                projections.push(index);
-                                projections.push(other.raw_u32());
-                                if item.target.view_application is term? do {
-                                    projections.push(luna_fcu.VIEW_APPLICATION);
-                                    projections.push(term.raw_u32());
-                                }
-                            }
+                        emitted_place = true;
+                    }
+                }
+                if item.action.supports_target_projection() {
+                    if item.target.projection is other? do {
+                        projections.push(index);
+                        projections.push(other.raw_u32());
+                        if item.target.view_application is term? do {
+                            projections.push(luna_fcu.VIEW_APPLICATION);
+                            projections.push(term.raw_u32());
                         }
+                        emitted_target = true;
                     }
                 }
             }
-            item.encode(out);
+            item.encode_with_projection_markers(out, emitted_place, emitted_target);
         }
     }
     return error VerifyErr.CfgMalformed while out.len() > u32.MAX.as(usize);
@@ -302,6 +306,14 @@ fn callee_captures_params(
         var has_evidence = false;
         cert_words.clear();
         if callee_opt is callee? do {
+            let ct_sig = Signature.declared(fc, callee)!;
+            if
+                ct_sig.comptime_phase
+                    and ct_sig.pure_call
+                    and ct_sig.effects == luna_pool.EffectRowId.EMPTY
+            {
+                continue;
+            }
             var draft_idx: ?usize = null;
             if oracle is table? do {
                 draft_idx = table.lookup(callee);
@@ -311,16 +323,32 @@ fn callee_captures_params(
                 cert_words.extend_from_slice(saved);
                 has_evidence = true;
             } else {
-                -- Unpublished callees have no certificate. A failed read of
-                -- published evidence must invalidate the entire caller draft.
-                let cert = fc.certificate(callee)! {
-                    _ => return error VerifyErr.CfgMalformed,
-                }
-                if cert is value? do {
-                    let cw =
-                        value.summary.words(value.words.as_slice(), 2usize).ok_or(VerifyErr.CfgMalformed)!;
-                    cert_words.extend_from_slice(cw);
-                    has_evidence = true;
+                -- Match `Oracle.resolve`'s public contract boundary:
+                -- local private callees (within `published_scope`) sealed before
+                -- the private barrier and mounted private helpers
+                -- (`contract_boundary == 0`) expose exact capture certificates.
+                -- Public/boundary callees (local or mounted `contract_boundary != 0`)
+                -- never read body certificates so parallel-wave scheduling cannot
+                -- alter caller capture summaries or downstream pointer attributes.
+                let local_private = not boundary(fc, callee);
+                let mounted = fc.decls.metadata(callee).is_none();
+                if (local_private or mounted) and (published_scope(fc, body.owner.*, callee)!) {
+                    -- Unpublished callees have no certificate. A failed read of
+                    -- published evidence must invalidate the entire caller draft.
+                    let cert = fc.certificate(callee)! {
+                        _ => return error VerifyErr.CfgMalformed,
+                    }
+                    if cert is value? do {
+                        if local_private or value.summary.contract_boundary == 0u8 {
+                            let cw =
+                                value
+                                    .summary
+                                    .words(value.words.as_slice(), 2usize)
+                                    .ok_or(VerifyErr.CfgMalformed)!;
+                            cert_words.extend_from_slice(cw);
+                            has_evidence = true;
+                        }
+                    }
                 }
             }
         }

@@ -14,6 +14,31 @@ use passes.VerifyErr;
 use std.collections.HashMap;
 use std.prelude.*;
 
+struct RawEdge {
+    callee: DeclId,
+    site: ExprId,
+    direct_reachable: bool,
+}
+
+derive Clone, Copy for RawEdge;
+
+fn collect_raw_edges_into(
+    fc: *Fcu,
+    body: *luna_body_ir.BodyIr,
+    cfg: *cfg.Cfg,
+    out: *Vec<RawEdge>,
+) -> !VerifyErr void {
+    out.clear();
+    for j in 0usize..body.expr_count() {
+        let id = ExprId.new(j.as(u32)).unwrap();
+        let call = Call.read(body, id)!;
+        let target = if call is site? do { site.callee } else { calls.target(body, id) }
+        let callee? = target else { continue; }
+        continue while boundary(fc, callee);
+        out.push(RawEdge { callee: callee, site: id, direct_reachable: call.is_some() and cfg.reachable(id) });
+    }
+}
+
 struct Component {
     members: Vec<usize>,
     cyclic: bool,
@@ -230,25 +255,20 @@ fn private_group(
         called_by.push(null);
     }
     for i in 0usize..members.len() {
-        let lease = members[i].source.*.open();
-        let body = lease.view();
-        let cfg = members[i].graph()!;
-        for j in 0usize..body.expr_count() {
-            let id = ExprId.new(j.as(u32)).unwrap();
-            let call = Call.read(body, id)!;
-            let target = if call is site? do { site.callee } else { calls.target(body, id) }
-            let callee? = target else { continue; }
-            let next? = indices.get(callee) else { continue; }
+        let edges = members[i].edges.as_slice();
+        for j in 0usize..edges.len() {
+            let edge = edges[j].*;
+            let next? = indices.get(edge.callee) else { continue; }
             continue while multi_package and member_pkgs[i].* != member_pkgs[next].*;
             if read_by[next].* != i {
                 read_by[next].* = i;
-                let _ = graph.add_edge(i, next, id)! {
+                let _ = graph.add_edge(i, next, edge.site)! {
                     _ => return error VerifyErr.CfgMalformed,
                 }
             }
-            continue while call.is_none() or called_by[next].* == i or not cfg.reachable(id);
+            continue while not edge.direct_reachable or called_by[next].* == i;
             called_by[next].* = i;
-            let _ = direct.add_edge(i, next, id)! {
+            let _ = direct.add_edge(i, next, edge.site)! {
                 _ => return error VerifyErr.CfgMalformed,
             }
         }

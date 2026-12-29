@@ -10,6 +10,7 @@ use luna_mach_ir.{
     VReg,
     compute_rflags_live_out,
     count_vreg_uses,
+    eliminate_dead_mach_insts,
     rflags_live_before,
 }
 use std.mem.{AllocErr, Allocator}
@@ -22,6 +23,13 @@ struct ByteMask {
 
 derive Copy, Clone for ByteMask;
 
+struct KMaskSource {
+    kmask: VReg,
+    pos: usize,
+}
+
+derive Copy, Clone for KMaskSource;
+
 pure fn vector_op(code: u16) -> ?X86MachOp {
     return X86MachOp.vpand_yyy while code == X86MachOp.and_rr64.code() or code == X86MachOp.and_rr32.code();
     return X86MachOp.vpor_yyy while code == X86MachOp.or_rr64.code() or code == X86MachOp.or_rr32.code();
@@ -29,8 +37,18 @@ pure fn vector_op(code: u16) -> ?X86MachOp {
     null
 }
 
--- Extracting the high bit of each byte commutes with AND, OR and XOR.
--- YMM VPMOVMSKB already zeros the upper half of the scalar register.
+-- 64-bit GPR bitwise ops commute with 64-bit `kmovq r64, k`.
+-- Exclude 32-bit GPR ops because they zero the upper 32 bits of the mask.
+pure fn kmask_op(code: u16) -> ?X86MachOp {
+    return X86MachOp.kandq_kkk while code == X86MachOp.and_rr64.code();
+    return X86MachOp.korq_kkk while code == X86MachOp.or_rr64.code();
+    return X86MachOp.kxorq_kkk while code == X86MachOp.xor_rr64.code();
+    null
+}
+
+-- Extracting byte/opmask bits commutes with AND, OR and XOR:
+-- 1. YMM `vpmovmskb` (zeros upper 32 bits) folds into `vpand`/`vpor`/`vpxor` + single `vpmovmskb`.
+-- 2. AVX-512 `kmovq r64, k` folds into `kandq`/`korq`/`kxorq` + single `kmovq` at tree exit.
 -- Keep each input private so that the following SSA DCE can discard
 -- the old extractions and their two-address copies.
 pub fn try_fold_byte_masks(func: *MachFunc<.A = A, .allocator = alloc>) -> ![AllocErr, X86CodegenErr] bool
@@ -45,20 +63,27 @@ where
         or not func.edge_copies.is_empty()
         or not func.vreg_assigned.is_empty();
     let extract = X86MachOp.vpmovmskb_ry.code();
-    var n = 0usize;
+    let kextract = X86MachOp.kmovq_rk.code();
+    var n_byte = 0usize;
+    var n_kmask = 0usize;
     let opcodes = func.opcodes();
     for i in 0usize..opcodes.len() {
-        if opcodes[i].* == extract {
-            n += 1usize;
-            break while n == 2usize;
+        let opc = opcodes[i].*;
+        if opc == extract {
+            n_byte += 1usize;
+        } else if opc == kextract {
+            n_kmask += 1usize;
         }
+        break while n_byte >= 2usize or n_kmask >= 2usize;
     }
-    return false while n < 2usize;
+    return false while n_byte < 2usize and n_kmask < 2usize;
     let uses = count_vreg_uses(func);
     let live_out = compute_rflags_live_out(func);
     var masks = Vec<?ByteMask, .A = A, .allocator = alloc>.new();
+    var kmasks = Vec<?KMaskSource, .A = A, .allocator = alloc>.new();
     for _ in 0usize..uses.len() {
         masks.try_push(null)!;
+        kmasks.try_push(null)!;
     }
     var live = Vec<bool, .A = A, .allocator = alloc>.new();
     var changed = false;
@@ -99,13 +124,24 @@ where
                 let src = ops[1usize].*.as_vreg().unwrap();
                 if row.opcode == extract and ops[1usize].*.reg_class == .vec256 {
                     masks.set(dst.index(), ByteMask { vector: src, pos: pos });
+                } else if row.opcode == kextract and ops[1usize].*.reg_class == .kmask {
+                    kmasks.set(dst.index(), KMaskSource { kmask: src, pos: pos });
                 } else if
                     (row.opcode == X86MachOp.mov_rr64.code() or row.opcode == X86MachOp.mov_rr32.code())
                         and ops[1usize].*.reg_class == .gpr64
                 {
-                    let input? = masks.get(src.index()).unwrap() else { continue; }
-                    continue while input.pos < floor or input.pos >= pos;
-                    masks.set(dst.index(), ByteMask { vector: input.vector, pos: pos });
+                    if masks.get(src.index()).unwrap() is input? do {
+                        if input.pos >= floor and input.pos < pos {
+                            masks.set(dst.index(), ByteMask { vector: input.vector, pos: pos });
+                        }
+                    }
+                    if row.opcode == X86MachOp.mov_rr64.code() {
+                        if kmasks.get(src.index()).unwrap() is kinput? do {
+                            if kinput.pos >= floor and kinput.pos < pos {
+                                kmasks.set(dst.index(), KMaskSource { kmask: kinput.kmask, pos: pos });
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -115,9 +151,60 @@ where
                 or ops[2usize].*.role != .use_vreg
                 or ops[1usize].*.reg_class != .gpr64
                 or ops[2usize].*.reg_class != .gpr64;
+            let lhs_idx = ops[1usize].*.as_vreg().unwrap().index();
+            let rhs_idx = ops[2usize].*.as_vreg().unwrap().index();
+
+            -- Fold AVX-512 opmask domain (`kmovq_rk` + 64-bit `or`/`and`/`xor` -> `korq`/`kandq`/`kxorq` + single `kmovq_rk`).
+            if kmask_op(row.opcode) is kop? do {
+                if kmasks.get(lhs_idx).unwrap() is klhs? and kmasks.get(rhs_idx).unwrap() is krhs? do {
+                    if
+                        klhs.pos >= floor
+                            and krhs.pos >= floor
+                            and klhs.pos < pos
+                            and krhs.pos < pos
+                            and pos - klhs.pos <= 32usize
+                            and pos - krhs.pos <= 32usize
+                    {
+                        let later = if klhs.pos > krhs.pos { klhs.pos } else { krhs.pos }
+                        let span = func.debug_spans.get(id.index()).unwrap();
+                        let tmp = func.try_new_vreg(.kmask)! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        let logic = func
+                            .try_push_inst(
+                                kop.code(),
+                                [
+                                    MachOperand.def_reg(tmp, .kmask),
+                                    MachOperand.use_reg(klhs.kmask, .kmask),
+                                    MachOperand.use_reg(krhs.kmask, .kmask),
+                                ].as_slice(),
+                                .span = span,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        let result = func
+                            .try_push_inst(
+                                kextract,
+                                [MachOperand.def_reg(dst, .gpr64), MachOperand.use_reg(tmp, .kmask)]
+                                    .as_slice(),
+                                .span = span,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        func.block_insts.set(later, logic);
+                        func.block_insts.set(pos, result);
+                        if private_result {
+                            kmasks.set(dst.index(), KMaskSource { kmask: tmp, pos: pos });
+                        }
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+
             let op? = vector_op(row.opcode) else { continue; }
-            let lhs? = masks.get(ops[1usize].*.as_vreg().unwrap().index()).unwrap() else { continue; }
-            let rhs? = masks.get(ops[2usize].*.as_vreg().unwrap().index()).unwrap() else { continue; }
+            let lhs? = masks.get(lhs_idx).unwrap() else { continue; }
+            let rhs? = masks.get(rhs_idx).unwrap() else { continue; }
             continue while lhs.pos < floor
                 or rhs.pos < floor
                 or lhs.pos >= pos
@@ -286,4 +373,180 @@ test private_byte_masks_fold_unless_scalar_flags_or_inputs_escape {
             std.panic.assert_eq(insts[3usize].*, calc);
         }
     }
+}
+
+test avx512_opmask_chain_fuses_to_korq_kandq_kxorq_and_single_kmovq {
+    -- 3-way JSON string scan pattern: `vpcmpeqb + vpcmpeqb + vpcmpub` combined via `or_rr64`
+    -- must fuse into 2x `korq_kkk` + 1x `kmovq_rk` and 0x `or_rr64` after DCE!
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block().unwrap();
+    let k1 = f.new_vreg(.kmask).unwrap();
+    let k2 = f.new_vreg(.kmask).unwrap();
+    let k3 = f.new_vreg(.kmask).unwrap();
+    let z0 = f.new_vreg(.vec512).unwrap();
+    let zq = f.new_vreg(.vec512).unwrap();
+    let zb = f.new_vreg(.vec512).unwrap();
+    let zc = f.new_vreg(.vec512).unwrap();
+    let r1 = f.new_vreg(.gpr64).unwrap();
+    let r2 = f.new_vreg(.gpr64).unwrap();
+    let r3 = f.new_vreg(.gpr64).unwrap();
+    let t1 = f.new_vreg(.gpr64).unwrap();
+    let r12 = f.new_vreg(.gpr64).unwrap();
+    let t2 = f.new_vreg(.gpr64).unwrap();
+    let r123 = f.new_vreg(.gpr64).unwrap();
+
+    let c1 =
+        f
+            .push_inst(
+                X86MachOp.vpcmpeqb_kzz.code(),
+                [
+                    MachOperand.def_reg(k1, .kmask),
+                    MachOperand.use_reg(z0, .vec512),
+                    MachOperand.use_reg(zq, .vec512),
+                ].as_slice(),
+            )
+            .unwrap();
+    let m1 =
+        f
+            .push_inst(
+                X86MachOp.kmovq_rk.code(),
+                [MachOperand.def_reg(r1, .gpr64), MachOperand.use_reg(k1, .kmask)].as_slice(),
+            )
+            .unwrap();
+    let c2 =
+        f
+            .push_inst(
+                X86MachOp.vpcmpeqb_kzz.code(),
+                [
+                    MachOperand.def_reg(k2, .kmask),
+                    MachOperand.use_reg(z0, .vec512),
+                    MachOperand.use_reg(zb, .vec512),
+                ].as_slice(),
+            )
+            .unwrap();
+    let m2 =
+        f
+            .push_inst(
+                X86MachOp.kmovq_rk.code(),
+                [MachOperand.def_reg(r2, .gpr64), MachOperand.use_reg(k2, .kmask)].as_slice(),
+            )
+            .unwrap();
+    var copy_f = MachInstFlags.empty();
+    copy_f.is_copy = true;
+    let cp1 =
+        f
+            .push_inst(
+                X86MachOp.mov_rr64.code(),
+                [MachOperand.def_reg(t1, .gpr64), MachOperand.use_reg(r1, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    var alu_f = MachInstFlags.empty();
+    alu_f.is_two_addr = true;
+    alu_f.defs_flags = true;
+    let or1 =
+        f
+            .push_inst(
+                X86MachOp.or_rr64.code(),
+                [
+                    MachOperand.def_reg(r12, .gpr64),
+                    MachOperand.tied_use(t1, .gpr64, 0u8),
+                    MachOperand.use_reg(r2, .gpr64),
+                ].as_slice(),
+                .flags = alu_f,
+            )
+            .unwrap();
+    let c3 =
+        f
+            .push_inst(
+                X86MachOp.vpcmpub_kzzi.code(),
+                [
+                    MachOperand.def_reg(k3, .kmask),
+                    MachOperand.use_reg(z0, .vec512),
+                    MachOperand.use_reg(zc, .vec512),
+                    MachOperand.imm_i32(2i32),
+                ].as_slice(),
+            )
+            .unwrap();
+    let m3 =
+        f
+            .push_inst(
+                X86MachOp.kmovq_rk.code(),
+                [MachOperand.def_reg(r3, .gpr64), MachOperand.use_reg(k3, .kmask)].as_slice(),
+            )
+            .unwrap();
+    let cp2 =
+        f
+            .push_inst(
+                X86MachOp.mov_rr64.code(),
+                [MachOperand.def_reg(t2, .gpr64), MachOperand.use_reg(r12, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let or2 =
+        f
+            .push_inst(
+                X86MachOp.or_rr64.code(),
+                [
+                    MachOperand.def_reg(r123, .gpr64),
+                    MachOperand.tied_use(t2, .gpr64, 0u8),
+                    MachOperand.use_reg(r3, .gpr64),
+                ].as_slice(),
+                .flags = alu_f,
+            )
+            .unwrap();
+    var ret_f = MachInstFlags.empty();
+    ret_f.is_terminator = true;
+    let ret = f.push_inst(X86MachOp.ret.code(), [MachOperand.use_reg(r123, .gpr64)].as_slice(), .flags = ret_f).unwrap();
+    f
+        .set_block_contents(
+            entry,
+            [c1, m1, c2, m2, cp1, or1, c3, m3, cp2, or2, ret].as_slice(),
+            [z0, zq, zb, zc].as_slice(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    let folded = try_fold_byte_masks(f.ref)! {
+        _ => std.panic.panic("kmask fold failed"),
+    }
+    std.panic.assert(folded);
+    let _ = eliminate_dead_mach_insts(f.ref);
+    let live = f.block_inst_slice(entry);
+    var korq_n = 0usize;
+    var kmovq_n = 0usize;
+    var or64_n = 0usize;
+    for i in 0usize..live.len() {
+        let opc = f.inst_row(live[i].*).unwrap().opcode;
+        if opc == X86MachOp.korq_kkk.code() {
+            korq_n += 1usize;
+        } else if opc == X86MachOp.kmovq_rk.code() {
+            kmovq_n += 1usize;
+        } else if opc == X86MachOp.or_rr64.code() {
+            or64_n += 1usize;
+        }
+    }
+    std.panic.assert_eq(korq_n, 2usize);
+    std.panic.assert_eq(kmovq_n, 1usize);
+    std.panic.assert_eq(or64_n, 0usize);
+
+    -- Verify 32-bit `or_rr32` does NOT fold (32-bit op zeroes upper 32 bits of 64-bit mask!).
+    var f32 = MachFunc.new(SymId.empty);
+    let b32 = f32.add_block().unwrap();
+    let ka = f32.new_vreg(.kmask).unwrap();
+    let kb = f32.new_vreg(.kmask).unwrap();
+    let ra = f32.new_vreg(.gpr64).unwrap();
+    let rb = f32.new_vreg(.gpr64).unwrap();
+    let rc = f32.new_vreg(.gpr64).unwrap();
+    let ma = f32.push_inst(X86MachOp.kmovq_rk.code(), [MachOperand.def_reg(ra, .gpr64), MachOperand.use_reg(ka, .kmask)].as_slice()).unwrap();
+    let mb = f32.push_inst(X86MachOp.kmovq_rk.code(), [MachOperand.def_reg(rb, .gpr64), MachOperand.use_reg(kb, .kmask)].as_slice()).unwrap();
+    let o32 = f32.push_inst(X86MachOp.or_rr32.code(), [MachOperand.def_reg(rc, .gpr64), MachOperand.tied_use(ra, .gpr64, 0u8), MachOperand.use_reg(rb, .gpr64)].as_slice(), .flags = alu_f).unwrap();
+    let r32 = f32.push_inst(X86MachOp.ret.code(), [MachOperand.use_reg(rc, .gpr64)].as_slice(), .flags = ret_f).unwrap();
+    f32.set_block_contents(b32, [ma, mb, o32, r32].as_slice(), [ka, kb].as_slice(), Slice<MachBlockId>.empty(), Slice<MachBlockId>.empty(), Slice<VReg>.empty()).unwrap();
+    let folded32 = try_fold_byte_masks(f32.ref)! {
+        _ => std.panic.panic("kmask 32-bit check failed"),
+    }
+    std.panic.assert(not folded32);
 }

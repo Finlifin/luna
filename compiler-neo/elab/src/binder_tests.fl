@@ -379,3 +379,482 @@ test early_method_index_matches_dense_lookup_across_mounted_ranges {
             );
     }
 }
+
+fn elaborate_sig_result(src: str, target_name: str) -> !unit_elab.ElabErr Tuple<TermId, RawTermTag> {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let file = frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
+    let target = infra_tests.find(fc.ref, input, target_name);
+    let term = (infra_headers.elaborate_decl_sig(pt.ref, input, target)# {
+        emit_diag(_) => {},
+    })!;
+    let tag = fc.ref.pool.tag_of(term);
+    (term, tag)
+}
+
+test normal_form_binder_validates_ordinary_dependent_default_and_list_domains {
+    -- Identity<T: Type> accepts types (preserving NF head without unfolding) and rejects values.
+    let (ok_id, ok_tag) =
+        elaborate_sig_result(
+            "pub pure comptime fn Identity<T: Type> -> Type { T } "
+            "typealias Good = Identity<u8>;",
+            "Good",
+        )
+            .unwrap();
+    std.panic.assert_eq(ok_tag, RawTermTag.normal_form_type);
+    std.panic.assert(ok_id != TermId.ty_u8);
+
+    for bad_src in [
+        "pub pure comptime fn Identity<T: Type> -> Type { T } typealias Bad = Identity<true>;",
+        "pub pure comptime fn Identity<T: Type> -> Type { T } typealias Bad = Identity<42>;",
+        "pub pure comptime fn Identity<T: Type> -> Type { T } typealias Bad = Identity<\"hi\">;",
+        "pub pure comptime fn Identity<T: Type> -> Type { T } "
+        "fn Bad() -> Identity<N> where N: usize;",
+    ] {
+        let res = elaborate_sig_result(bad_src, "Bad");
+        std.panic.assert(res matches error unit_elab.ElabErr.TypeMismatch);
+    }
+
+    -- Dependent value parameters validate against instantiated earlier formal domain.
+    let (tagged_u8, tagged_tag) =
+        elaborate_sig_result(
+            "pub pure comptime fn Tagged<T: Type, v: T> -> Type { T } "
+            "typealias Good = Tagged<u8, 9>;",
+            "Good",
+        )
+            .unwrap();
+    std.panic.assert_eq(tagged_tag, RawTermTag.normal_form_type);
+    std.panic.assert(tagged_u8 != TermId.ty_u8);
+
+    let _ =
+        elaborate_sig_result(
+            "pub pure comptime fn Tagged<T: Type, v: T> -> Type { T } "
+            "typealias Good = Tagged<bool, true>;",
+            "Good",
+        )
+            .unwrap();
+
+    let _ =
+        elaborate_sig_result(
+            "pub pure comptime fn Tagged<T: Type, v: T> -> Type { T } "
+            "fn Good() -> Tagged<A, x> where A: Type, x: A;",
+            "Good",
+        )
+            .unwrap();
+
+    for bad_dep in [
+        "pub pure comptime fn Tagged<T: Type, v: T> -> Type { T } typealias Bad = Tagged<u8, true>;",
+        "pub pure comptime fn Tagged<T: Type, v: T> -> Type { T } typealias Bad = Tagged<u8, 300>;",
+        "pub pure comptime fn Tagged<T: Type, v: T> -> Type { T } typealias Bad = Tagged<u8, -1>;",
+        "pub pure comptime fn Tagged<T: Type, v: T> -> Type { T } typealias Bad = Tagged<u8, 9u32>;",
+        "pub pure comptime fn Tagged<T: Type, v: T> -> Type { T } typealias Bad = Tagged<bool, u8>;",
+        "pub pure comptime fn Tagged<T: Type, v: T> -> Type { T } "
+        "fn Bad() -> Tagged<A, x> where A: Type, B: Type, x: B;",
+    ] {
+        let res = elaborate_sig_result(bad_dep, "Bad");
+        std.panic.assert(res matches error unit_elab.ElabErr.TypeMismatch);
+    }
+
+    -- Default parameters are validated against their instantiated formal domain.
+    let _ =
+        elaborate_sig_result(
+            "pub pure comptime fn BadDef<T: Type, .c: T = true> -> Type { T } "
+            "typealias Good = BadDef<bool>;",
+            "Good",
+        )
+            .unwrap();
+    std
+        .panic
+        .assert(
+            elaborate_sig_result(
+                "pub pure comptime fn BadDef<T: Type, .c: T = true> -> Type { T } "
+                "typealias Bad = BadDef<u8>;",
+                "Bad",
+            ) matches error unit_elab.ElabErr.TypeMismatch,
+        );
+
+    -- List collectors and named list arguments validate every element against the element type.
+    do {
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+        let file =
+            frontend(
+                "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+                "pub pure comptime fn Pack<...Es: List<Type>> -> Type { u8 } "
+                "typealias Direct = Pack<u8, bool>; "
+                "typealias Named = Pack<.Es = [u8, bool]>;",
+                fc.ref.strings,
+            );
+        var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+        input.builtin_root = file.module;
+        literals.prepare_literals(fc.ref, input);
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
+        infra_tests.register(input, pt.ref);
+        let d = sigs.published_sig(fc.ref, infra_tests.find(fc.ref, input, "Direct")).unwrap();
+        let n = sigs.published_sig(fc.ref, infra_tests.find(fc.ref, input, "Named")).unwrap();
+        std.panic.assert_eq(d, n);
+    };
+
+    for bad_list in [
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub pure comptime fn Pack<...Es: List<Type>> -> Type { u8 } typealias Bad = Pack<true>;",
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub pure comptime fn Pack<...Es: List<Type>> -> Type { u8 } typealias Bad = Pack<.Es = true>;",
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub pure comptime fn Pack<...Es: List<Type>> -> Type { u8 } typealias Bad = Pack<.Es = [u8, true]>;",
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub pure comptime fn Bytes<...Xs: List<u8>> -> Type { u8 } typealias Bad = Bytes<1, true>;",
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub pure comptime fn Bytes<...Xs: List<u8>> -> Type { u8 } typealias Bad = Bytes<1, 256>;",
+    ] {
+        std
+            .panic
+            .assert(elaborate_sig_result(bad_list, "Bad") matches error unit_elab.ElabErr.TypeMismatch);
+    }
+}
+
+test spread_arguments_and_named_collectors_work_in_type_positions {
+    -- TaggedPack literal tuple prefix + named list collector (docs/functions/comptime_fn.md#L718).
+    do {
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+        let src =
+            "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+            "pub pure comptime fn TaggedPack<T, value: T, ...Es: List<Type>> -> Type { T } "
+            "pub pure comptime fn CopiedPack<T, value: T, .copy: T = value, ...Es: List<Type>> -> Type { T } "
+            "typealias Spread = TaggedPack<...(u8, 9), .Es = [bool, u32]>; "
+            "typealias Direct = TaggedPack<u8, 9, bool, u32>; "
+            "typealias SpreadList = TaggedPack<u8, 9, ...[bool, u32]>; "
+            "typealias EmptyPrefix = TaggedPack<...(), u8, 9, bool, u32>; "
+            "typealias Defaulted = CopiedPack<...(bool, true)>; "
+            "typealias DefaultedDirect = CopiedPack<bool, true, .copy = true>;";
+        let file = frontend(src, fc.ref.strings);
+        var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+        input.builtin_root = file.module;
+        literals.prepare_literals(fc.ref, input);
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
+        infra_tests.register(input, pt.ref);
+        let spread = sigs.published_sig(fc.ref, infra_tests.find(fc.ref, input, "Spread")).unwrap();
+        let direct = sigs.published_sig(fc.ref, infra_tests.find(fc.ref, input, "Direct")).unwrap();
+        let spread_list = sigs.published_sig(fc.ref, infra_tests.find(fc.ref, input, "SpreadList")).unwrap();
+        let empty_prefix = sigs.published_sig(fc.ref, infra_tests.find(fc.ref, input, "EmptyPrefix")).unwrap();
+        std.panic.assert_eq(spread, direct);
+        std.panic.assert_eq(spread_list, direct);
+        std.panic.assert_eq(empty_prefix, direct);
+        let def_spread = sigs.published_sig(fc.ref, infra_tests.find(fc.ref, input, "Defaulted")).unwrap();
+        let def_direct = sigs.published_sig(fc.ref, infra_tests.find(fc.ref, input, "DefaultedDirect")).unwrap();
+        std.panic.assert_eq(def_spread, def_direct);
+    };
+
+    -- Mismatched spread prefix value is rejected against instantiated dependent domain.
+    std
+        .panic
+        .assert(
+            elaborate_sig_result(
+                "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+                "pub pure comptime fn TaggedPack<T, value: T, ...Es: List<Type>> -> Type { T } "
+                "typealias Bad = TaggedPack<...(u8, true), .Es = [bool, u32]>;",
+                "Bad",
+            ) matches error unit_elab.ElabErr.TypeMismatch,
+        );
+
+    -- Excess positional args with named collector and duplicate named args are rejected.
+    std
+        .panic
+        .assert(
+            elaborate_sig_result(
+                "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+                "pub pure comptime fn TaggedPack<T, value: T, ...Es: List<Type>> -> Type { T } "
+                "typealias Bad = TaggedPack<...(u8, 9), u16, .Es = [bool]>;",
+                "Bad",
+            ) matches error unit_elab.ElabErr.InvalidCall,
+        );
+    std
+        .panic
+        .assert(
+            elaborate_sig_result(
+                "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+                "pub pure comptime fn TaggedPack<T, value: T, ...Es: List<Type>> -> Type { T } "
+                "typealias Bad = TaggedPack<...(u8, 9), .Es = [bool], .Es = [u32]>;",
+                "Bad",
+            ) matches error unit_elab.ElabErr.InvalidCall,
+        );
+}
+
+test mounted_signatures_enforce_arity_domains_and_named_args_without_hir {
+    let target = TargetSpec.host_x86_64_linux();
+    let temp = std.fmt.format("/tmp/luna-mounted-binder-{}.flimg", std.process.id());
+    let path = temp.as_str();
+    let (digest, id_decl, tagged_decl, prod_decl, pair_decl, empty_decl, expected_tagged, expected_prod, item_names, item_meta) = do {
+        var up = Fcu.new(target);
+        let hir =
+            frontend(
+                "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+                "pub pure comptime fn Identity<T: Type> -> Type { T } "
+                "pub pure comptime fn Tagged<T: Type, v: T> -> Type { T } "
+                "pub pure comptime fn Product<H: Type, ...Parts: List<Type>, Z: Type> -> Type { H } "
+                "pub struct Pair where T {} "
+                "pub struct Empty {} "
+                "pub typealias RefTagged = Tagged<u8, 9>; "
+                "pub typealias RefProd = Product<u16, i32, bool, u64>;",
+                up.ref.strings,
+            );
+        var input = UnitInput.new(hir.ref, ingest_file(up.ref, hir.ref)).unwrap();
+        input.builtin_root = hir.module;
+        literals.prepare_literals(up.ref, input);
+        do {
+            var pt = luna_fcu.PerThread<up.ref>.new(0u16);
+            infra_tests.register(input, pt.ref);
+            for fn_name in ["Identity", "Tagged", "Product"] {
+                let d = infra_tests.find(up.ref, input, fn_name);
+                let body =
+                    (freeze.elaborate_fn_body(pt.ref, input, d)# {
+                        emit_diag(diag) => std.panic.panic("upstream body {} {}", diag.code.number, diag.message.as_str()),
+                    })
+                        .unwrap();
+                std.panic.assert(up.ref.decls.set_body(d, body));
+            }
+        }
+        let items = ingest.LanguageItems.collect(up.ref, input);
+        let raw_records = items.export_records();
+        var item_names = Vec<String>.new();
+        var item_meta = Vec<Tuple<u32, luna_base.DeclId, u32>>.new();
+        for ri in 0usize..raw_records.len() {
+            let (rk, rsym, rdecl, raux) = raw_records.get(ri).unwrap();
+            let rtext = up.ref.strings.get(rsym).unwrap_or("");
+            var owned = String.new();
+            owned.push_str(rtext);
+            item_names.push(owned);
+            item_meta.push((rk, rdecl, raux));
+        }
+        let id_d = infra_tests.find(up.ref, input, "Identity");
+        let tag_d = infra_tests.find(up.ref, input, "Tagged");
+        let prod_d = infra_tests.find(up.ref, input, "Product");
+        let pair_d = infra_tests.find(up.ref, input, "Pair");
+        let empty_d = infra_tests.find(up.ref, input, "Empty");
+        let ref_tag = infra_tests.find(up.ref, input, "RefTagged");
+        let ref_prod = infra_tests.find(up.ref, input, "RefProd");
+        let key = up.export_flimg(hir.pkg, path, .include_all_bodies = true).unwrap();
+        (key, id_d, tag_d, prod_d, pair_d, empty_d, ref_tag, ref_prod, item_names, item_meta)
+    }
+
+    var fc = Fcu.new(target);
+    fc.mount_upstream_flimg(path, digest).unwrap();
+    std.fs.remove_file(path).unwrap();
+    var down_records = Vec<Tuple<u32, luna_base.SymId, luna_base.DeclId, u32>>.new();
+    for ri in 0usize..item_names.len() {
+        let name = item_names.get_ref(ri).unwrap();
+        let (rk, rdecl, raux) = item_meta.get(ri).unwrap();
+        let sym = fc.ref.strings.intern(name.as_str()).unwrap();
+        down_records.push((rk, sym, rdecl, raux));
+    }
+    let mounted_items = ingest.LanguageItems.from_records(false, down_records.as_slice());
+    let local = frontend("fn consumer() {}", fc.ref.strings);
+    var input = UnitInput.new(local.ref, ingest_file(fc.ref, local.ref)).unwrap();
+    input.language_items = mounted_items.ref;
+    std.panic.assert(input.for_decl(id_decl).is_none());
+    std.panic.assert(input.for_decl(tagged_decl).is_none());
+    std.panic.assert(input.for_decl(prod_decl).is_none());
+    std.panic.assert(input.for_decl(pair_decl).is_none());
+
+    var binder = sigs.Binder.open(fc.ref, input, input.decl(0usize).unwrap()).unwrap();
+    let no_names = Slice<luna_base.SymId>.empty();
+    let no_terms = Slice<TermId>.empty();
+
+    -- Mounted Identity: arity + domain validation.
+    let good_id = binder.apply_terms(id_decl, [TermId.ty_u8].as_slice(), no_names, no_terms).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(good_id), RawTermTag.normal_form_type);
+    std
+        .panic
+        .assert(
+            binder.apply_terms(id_decl, no_terms, no_names, no_terms)
+                matches error unit_elab.ElabErr.InvalidCall,
+        );
+    std
+        .panic
+        .assert(
+            binder.apply_terms(id_decl, [TermId.ty_u8, TermId.ty_bool].as_slice(), no_names, no_terms)
+                matches error unit_elab.ElabErr.InvalidCall,
+        );
+    std
+        .panic
+        .assert(
+            binder.apply_terms(id_decl, [TermId.val_true].as_slice(), no_names, no_terms)
+                matches error unit_elab.ElabErr.TypeMismatch,
+        );
+
+    -- Mounted Tagged: dependent domain validation + named arguments via BodyIr param names.
+    let nine = fc.ref.pool.alloc_term(RawTermTag.val_int, 9u32);
+    let tagged_pos = binder.apply_terms(tagged_decl, [TermId.ty_u8, nine].as_slice(), no_names, no_terms).unwrap();
+    std.panic.assert_eq(tagged_pos, sigs.published_sig(fc.ref, expected_tagged).unwrap());
+    std
+        .panic
+        .assert(
+            binder.apply_terms(tagged_decl, [TermId.ty_u8, TermId.val_true].as_slice(), no_names, no_terms)
+                matches error unit_elab.ElabErr.TypeMismatch,
+        );
+    let sym_v = fc.ref.strings.intern("v").unwrap();
+    let sym_t = fc.ref.strings.intern("T").unwrap();
+    let tagged_named =
+        binder
+            .apply_terms(
+                tagged_decl,
+                no_terms,
+                [sym_v, sym_t].as_slice(),
+                [nine, TermId.ty_u8].as_slice(),
+            )
+            .unwrap();
+    std.panic.assert_eq(tagged_named, tagged_pos);
+
+    -- Mounted Product: named collector supply + element validation + excess arg rejection.
+    let ref_prod_sig = sigs.published_sig(fc.ref, expected_prod).unwrap();
+    let pack = TermId.from_raw(fc.ref.pool.extra_word(ref_prod_sig, 3usize).unwrap()).unwrap();
+    let sym_parts = fc.ref.strings.intern("Parts").unwrap();
+    let prod_named =
+        binder
+            .apply_terms(
+                prod_decl,
+                [TermId.ty_u16, TermId.ty_u64].as_slice(),
+                [sym_parts].as_slice(),
+                [pack].as_slice(),
+            )
+            .unwrap();
+    std.panic.assert_eq(prod_named, ref_prod_sig);
+    std
+        .panic
+        .assert(
+            binder
+                .apply_terms(
+                    prod_decl,
+                    [TermId.ty_u16, TermId.ty_i32, TermId.ty_u64].as_slice(),
+                    [sym_parts].as_slice(),
+                    [pack].as_slice(),
+                ) matches error unit_elab.ElabErr.InvalidCall,
+        );
+    std
+        .panic
+        .assert(
+            binder
+                .apply_terms(
+                    prod_decl,
+                    [TermId.ty_u16, TermId.val_true, TermId.ty_u64].as_slice(),
+                    no_names,
+                    no_terms,
+                ) matches error unit_elab.ElabErr.TypeMismatch,
+        );
+
+    -- Mounted nominals: exact arity and type-slot validation.
+    let _ = binder.apply_terms(pair_decl, [TermId.ty_u8].as_slice(), no_names, no_terms).unwrap();
+    std
+        .panic
+        .assert(
+            binder.apply_terms(pair_decl, no_terms, no_names, no_terms)
+                matches error unit_elab.ElabErr.InvalidCall,
+        );
+    std
+        .panic
+        .assert(
+            binder.apply_terms(pair_decl, [TermId.ty_u8, TermId.ty_bool].as_slice(), no_names, no_terms)
+                matches error unit_elab.ElabErr.InvalidCall,
+        );
+    std
+        .panic
+        .assert(
+            binder.apply_terms(pair_decl, [TermId.val_true].as_slice(), no_names, no_terms)
+                matches error unit_elab.ElabErr.TypeMismatch,
+        );
+    std
+        .panic
+        .assert(
+            binder.apply_terms(empty_decl, [TermId.ty_u8].as_slice(), no_names, no_terms)
+                matches error unit_elab.ElabErr.InvalidCall,
+        );
+}
+
+test non_type_lists_and_user_defined_collectors_avoid_hardcoded_list_type {
+    -- Non-Type List<u8> concatenation without fabricating List<Type>.
+    do {
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+        let src =
+            "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+            "pub pure comptime fn Bytes<...Xs: List<u8>> -> Type { u8 } "
+            "typealias Joined = Bytes<.Xs = [1, 2] ++ [3, 4]>; "
+            "typealias BadJoined = Bytes<.Xs = [1, 2] ++ [300]>;";
+        let file = frontend(src, fc.ref.strings);
+        var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+        input.builtin_root = file.module;
+        literals.prepare_literals(fc.ref, input);
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
+        let joined =
+            (infra_headers.elaborate_decl_sig(pt.ref, input, infra_tests.find(fc.ref, input, "Joined"))# {
+                emit_diag(_) => {},
+            })
+                .unwrap();
+        std.panic.assert_eq(fc.ref.pool.tag_of(joined), RawTermTag.normal_form_type);
+        let list_val = TermId.from_raw(fc.ref.pool.extra_word(joined, 2usize).unwrap()).unwrap();
+        let list_ty = TermId.from_raw(fc.ref.pool.extra_word(list_val, 0usize).unwrap()).unwrap();
+        std.panic.assert_eq(fc.ref.pool.extra_word(list_ty, 2usize), TermId.ty_u8.raw_u32());
+        let bad = infra_headers.elaborate_decl_sig(pt.ref, input, infra_tests.find(fc.ref, input, "BadJoined"))# {
+            emit_diag(_) => {},
+        }
+        std.panic.assert(bad matches error unit_elab.ElabErr.TypeMismatch);
+    };
+
+    -- Arbitrary single-arg NF is NOT treated as a List domain when List is absent.
+    do {
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+        let src =
+            "pub pure comptime fn Box<T: Type> -> Type { T } "
+            "pub pure comptime fn Combine<A: Box<u8>, B: Box<u8>> -> Type { u8 } "
+            "pub pure comptime fn Use<X: Box<u8>, Y: Box<u8>> -> Type { Combine<X ++ Y, X> }";
+        let file = frontend(src, fc.ref.strings);
+        let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+        var binder = sigs.Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "Use")).unwrap();
+        let box_u8 =
+            binder
+                .apply_terms(
+                    infra_tests.find(fc.ref, input, "Box"),
+                    [TermId.ty_u8].as_slice(),
+                    Slice<luna_base.SymId>.empty(),
+                    Slice<TermId>.empty(),
+                )
+                .unwrap();
+        std.panic.assert(not binder.is_list_domain(box_u8));
+    };
+
+    -- User-defined collector accepting non-Type elements via VariadicCollector.
+    do {
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+        let src =
+            "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+            "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+            "pub trait VariadicCollector { "
+            "    comptime fn comptime_variadic_collect(args: S) -> Self where S; "
+            "} "
+            "pub struct FlagBag { ok: bool, } "
+            "comptime impl VariadicCollector for FlagBag { "
+            "    comptime fn comptime_variadic_collect(args: S) -> FlagBag where S { FlagBag { ok: true } } "
+            "} "
+            "pub pure comptime fn FlagPack<...flags: FlagBag> -> Type { bool } "
+            "typealias StaticFlags = FlagPack<true, false, 7>;";
+        let file = frontend(src, fc.ref.strings);
+        var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+        input.builtin_root = file.module;
+        literals.prepare_literals(fc.ref, input);
+        var builder = luna_fcu.ImplIndexBuilder.new();
+        let indexed = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+            emit_diag(d) => std.panic.panic("collector impl {} {}", d.code.number, d.message.as_str()),
+        }
+        indexed.unwrap();
+        fc.ref.impl_index.* = builder.freeze();
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
+        infra_tests.register(input, pt.ref);
+        let static_flags = sigs.published_sig(fc.ref, infra_tests.find(fc.ref, input, "StaticFlags")).unwrap();
+        std.panic.assert_eq(fc.ref.pool.tag_of(static_flags), RawTermTag.normal_form_type);
+        let bag_val = TermId.from_raw(fc.ref.pool.extra_word(static_flags, 2usize).unwrap()).unwrap();
+        std.panic.assert_eq(fc.ref.pool.tag_of(bag_val), RawTermTag.val_nominal);
+        let ok_field = TermId.from_raw(fc.ref.pool.extra_word(bag_val, 3usize).unwrap()).unwrap();
+        std.panic.assert_eq(ok_field, TermId.val_true);
+    };
+}

@@ -436,10 +436,21 @@ impl:rows Binder {
             var positional = Vec<TermId>.new();
             var names = Vec<SymId>.new();
             var named = Vec<TermId>.new();
+            var pos_meta = Vec<infra_binders.ArgMeta>.new();
+            var named_meta = Vec<infra_binders.ArgMeta>.new();
             var values = Vec<TypeRef>.new();
 
             if applied {
-                let _ = self.actuals(raw_head, positional.ref, names.ref, named.ref)!;
+                let _ =
+                    self
+                        .actuals(
+                            raw_head,
+                            positional.ref,
+                            names.ref,
+                            named.ref,
+                            .pos_meta = pos_meta.ref,
+                            .named_meta = named_meta.ref,
+                        )!;
                 binder = self.nested(d)!;
             }
 
@@ -453,6 +464,8 @@ impl:rows Binder {
                     named.as_slice(),
                     values.ref,
                     method_subst.ref,
+                    .pos_meta = pos_meta.as_slice(),
+                    .named_meta = named_meta.as_slice(),
                 )!;
             for i in 0usize..values.len() {
                 types.push(values.get(i).unwrap().core);

@@ -37,12 +37,14 @@ use native_pipeline_hydrate.{
     publish_file_atomic,
 }
 use native_pipeline_lower.{LoweredSession, build_track_pass_dag, lower_all_units}
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use project.Project;
 use requests.{BackendKind, DriverCommand, DriverErr, SemanticRequest, SessionOptions}
 use source_map.SourceMap;
 use std.path.join_paths;
 use std.prelude.*;
 use std.process.Command;
+use std.sync.Send;
 use std.time.Instant;
 use target_backend.{
     compile_flow_to_allocated_mach_for_target,
@@ -137,11 +139,7 @@ where
                 .fc = fc,
             )!;
         rendered.push_str("\n  ");
-        let disp = MachFuncDisplay {
-            func: mfunc.ref,
-            strings: fc.strings,
-            isa_mnemonic: isa_mnemonic,
-        }
+        let disp = MachFuncDisplay { func: mfunc.ref, strings: fc.strings, isa_mnemonic: isa_mnemonic }
         std.fmt.format_into(rendered.ref, "{}", disp);
     }
     rendered.push_str(")\n");
@@ -225,16 +223,8 @@ where
 
     let compiled_opt =
         native_pipeline_lower
-            .compile_incremental_dirty_units<fc>(
-                pkg,
-                entry_decl,
-                backend,
-                opts,
-                bindings,
-                bundle,
-                plan,
-                .prof = prof,
-            )!;
+            .compile_incremental_dirty_units<
+                fc>(pkg, entry_decl, backend, opts, bindings, bundle, plan, .prof = prof)!;
     let compiled? = compiled_opt else { return false; }
 
     let output = native_build.destination(req, "")!;
@@ -300,14 +290,7 @@ where
             _ => return false,
         }
     }
-    let _pulled =
-        pull_rt_cgus_for_target(
-            fc,
-            products.ref,
-            entry_sym,
-            bundle.uses_capturing_rt.*,
-            opts,
-        )!;
+    let _pulled = pull_rt_cgus_for_target(fc, products.ref, entry_sym, bundle.uses_capturing_rt.*, opts)!;
     timings.add_codegen_rt_cert_us(prof, t_rt);
     timings.set_products(prof, products.len());
 
@@ -364,6 +347,7 @@ fn execute(
     .sources: ?*SourceMap = null,
     .prof: ?*timings.PhaseTimings = null,
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
+    .has_external: bool = false,
 ) -> !DriverErr i32
 where
     quote fc: *Fcu,
@@ -397,18 +381,8 @@ where
                     and (backend == .tpde or backend == .max_opt)
             {
                 let spliced =
-                    try_execute_incremental_splice<fc>(
-                        pkg,
-                        entry_decl,
-                        backend,
-                        req,
-                        opts,
-                        bindings,
-                        p,
-                        ctx,
-                        image_digest,
-                        prof,
-                    )!;
+                    try_execute_incremental_splice<
+                        fc>(pkg, entry_decl, backend, req, opts, bindings, p, ctx, image_digest, prof)!;
                 if spliced {
                     bindings.has_skipped_bodies.* = false;
                     return 0i32;
@@ -435,7 +409,13 @@ where
         null
     }
     let allow_cached_products = cmd == .build_cmd(.native_object) and not req.emit_only;
-    let dag = build_track_pass_dag(fc, backend, .target = opts.target)!;
+    let dag =
+        build_track_pass_dag(
+            fc,
+            backend,
+            .target = opts.target,
+            .profile = native_attrs.profile_for_options(backend, opts),
+        )!;
     var atom_set = AtomicCguSet.new();
     var session =
         lower_all_units<fc>(
@@ -533,6 +513,7 @@ where
         .link_args = req.link_args,
     )!;
     timings.add_hydrate_us(prof, t_hyd);
+
     -- A product cache hit is safe after lexical replay. A session
     -- snapshot cannot reconstruct all incoming specialization edges.
     return 0i32 while bindings.needs_field_replay.*;
@@ -553,11 +534,80 @@ where
                     req,
                     opts,
                     output.as_str(),
+                    .has_external = has_external,
                 );
             timings.add_hotpatch_persist_us(prof, t_pers);
         }
     }
     0i32
+}
+
+struct NativeTestOutcome {
+    micros: u64,
+    report: linker.TestExecResult,
+}
+
+struct NativeTestJob {
+    bin_path: String,
+    timeout_ms: u64,
+    output: *?NativeTestOutcome,
+}
+
+-- Each job runs an isolated child process and writes exclusively into
+-- its own slot; results are formatted in declaration order after joining.
+unsafe impl Send for NativeTestJob {}
+
+impl Task for NativeTestJob {
+    fn run(self, worker: usize) -> Control {
+        let then = Instant.now();
+        var report = linker.run_test_binary(self.bin_path.as_str(), self.timeout_ms)! {
+            _ => return Control.cancel,
+        }
+        let micros = then.elapsed().as_micros().as(u64);
+        if report.ok {
+            report.stdout = String.new();
+            report.stderr = String.new();
+        }
+        self.output.* = NativeTestOutcome { micros: micros, report: report }
+        Control.proceed
+    }
+}
+
+fn append_test_outcome(
+    log: *String,
+    test_name: str,
+    outcome: *NativeTestOutcome,
+    timeout_ms: u64,
+    passed: *usize,
+    failed: *usize,
+) {
+    let ok = outcome.report.ok.*;
+    log
+        .push_str(
+            std
+                .fmt
+                .format(
+                    "test {} ... {} ({} us)\n",
+                    test_name,
+                    if ok { "ok" } else { "FAILED" },
+                    outcome.micros.*,
+                )
+                .as_str(),
+        );
+    if ok {
+        passed.* += 1usize;
+    } else {
+        failed.* += 1usize;
+        if outcome.report.timed_out.* {
+            std.fmt.format_into(log, "  timed out after {} ms\n", timeout_ms);
+        } else if outcome.report.signal.* is signal? do {
+            std.fmt.format_into(log, "  terminated by signal {}\n", signal);
+        } else {
+            std.fmt.format_into(log, "  exit code {}\n", outcome.report.code.*);
+        }
+        log.push_str(outcome.report.stdout.as_str());
+        log.push_str(outcome.report.stderr.as_str());
+    }
 }
 
 fn run_tests(
@@ -575,88 +625,135 @@ where
     requires separated(fc, bindings),
 {
     let backend = active_backend(.test_cmd, opts);
+    let profile = native_attrs.profile_for_options(backend, opts);
     var passed = 0usize;
     var failed = 0usize;
     var filtered = 0usize;
     let start = Instant.now();
     let base = std.env.temp_dir();
 
+    var selected = Vec<Tuple<DeclId, SymId>>.new();
     for i in 0usize..fc.decls.len() {
         let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
         let src? = fc.decls.source(id) else { continue; }
         continue while src.pkg != pkg or src.owner.item_tag != .test_def;
 
         let name_sym = src.owner.name;
-        do {
-            let name = fc.strings.get(name_sym).unwrap_or("");
-            if not req.filter.is_empty() and not name.contains(req.filter) {
-                filtered += 1usize;
-                continue;
-            }
-            if req.list_tests {
-                log.push_str(std.fmt.format("{}\n", name).as_str());
-                continue;
-            }
+        let name = fc.strings.get(name_sym).unwrap_or("");
+        if not req.filter.is_empty() and not name.contains(req.filter) {
+            filtered += 1usize;
+            continue;
         }
-
-        let _dag = build_track_pass_dag(fc, backend, .target = opts.target)!;
-        var atom_set = AtomicCguSet.new();
-        var session = lower_all_units<fc>(pkg, id, id, backend, opts, bindings, atom_set.ref)!;
-        let entry_sym = lookup_lowered_entry_symbol(fc, session.ref, id);
-        var facts = CguFactsTable.new();
-        var products =
-            compile_native_products_for_target(
-                fc,
-                session.ref,
-                atom_set.ref,
-                facts.ref,
-                backend,
-                opts,
-                entry_sym,
-            )!;
-        let work = Scratch.create(base.as_str())!;
-        let bin_path = join_paths(work.path.as_str(), "test_bin");
-        hydrate_and_publish_elf64(
-            fc,
-            products.ref,
-            backend,
-            opts,
-            bin_path.as_str(),
-            .link_args = req.link_args,
-        )!;
-        let then = Instant.now();
-        let report = linker.run_test_binary(bin_path.as_str(), req.timeout_ms)!;
-        let micros = then.elapsed().as_micros().as(u64);
-        let ok = report.ok;
-        let test_name = fc.strings.get(name_sym).unwrap_or("");
-        log
-            .push_str(
-                std
-                    .fmt
-                    .format(
-                        "test {} ... {} ({} us)\n",
-                        test_name,
-                        if ok { "ok" } else { "FAILED" },
-                        micros,
-                    )
-                    .as_str()
-            );
-        if ok {
-            passed += 1usize;
-        } else {
-            failed += 1usize;
-            if report.timed_out {
-                std.fmt.format_into(log, "  timed out after {} ms\n", req.timeout_ms);
-            } else if report.signal is signal? do {
-                std.fmt.format_into(log, "  terminated by signal {}\n", signal);
-            } else {
-                std.fmt.format_into(log, "  exit code {}\n", report.code);
-            }
-            log.push_str(report.stdout.as_str());
-            log.push_str(report.stderr.as_str());
+        if req.list_tests {
+            log.push_str(std.fmt.format("{}\n", name).as_str());
+            continue;
         }
+        selected.push((id, name_sym));
     }
     return 0i32 while req.list_tests;
+
+    let count = selected.len();
+    let test_workers =
+        req.test_threads.as(usize).max(1usize).min(requests.effective_workers(opts.jobs)!).min(count);
+
+    if test_workers > 1usize {
+        let work = Scratch.create(base.as_str())!;
+        var bin_paths = Vec<String>.with_capacity(count);
+        for idx in 0usize..count {
+            let (id, _) = selected.get(idx).unwrap();
+            let _dag = build_track_pass_dag(fc, backend, .target = opts.target, .profile = profile)!;
+            var atom_set = AtomicCguSet.new();
+            var session = lower_all_units<fc>(pkg, id, id, backend, opts, bindings, atom_set.ref)!;
+            let entry_sym = lookup_lowered_entry_symbol(fc, session.ref, id);
+            var facts = CguFactsTable.new();
+            var products =
+                compile_native_products_for_target(
+                    fc,
+                    session.ref,
+                    atom_set.ref,
+                    facts.ref,
+                    backend,
+                    opts,
+                    entry_sym,
+                )!;
+            let bin_name = std.fmt.format("test_bin_{}", idx);
+            let bin_path = join_paths(work.path.as_str(), bin_name.as_str()).into_string();
+            hydrate_and_publish_elf64(
+                fc,
+                products.ref,
+                backend,
+                opts,
+                bin_path.as_str(),
+                .link_args = req.link_args,
+            )!;
+            bin_paths.push(bin_path);
+        }
+
+        var results = Vec<?NativeTestOutcome>.with_capacity(count);
+        for _ in 0usize..count {
+            results.push(null);
+        }
+        var pool = ThreadPool<NativeTestJob>.new(test_workers)! {
+            _ => return error DriverErr.IoFailed,
+        }
+        var tasks = TaskGroup<NativeTestJob>.new();
+        for idx in 0usize..count {
+            tasks
+                .push(
+                    NativeTestJob {
+                        bin_path: String.from_str(bin_paths[idx].as_str()),
+                        timeout_ms: req.timeout_ms,
+                        output: results[idx],
+                    },
+                );
+        }
+        let stats = pool.run(tasks)! {
+            _ => return error DriverErr.IoFailed,
+        }
+        return error DriverErr.IoFailed while stats.cancelled() or stats.completed() != count;
+
+        for idx in 0usize..count {
+            let (_, name_sym) = selected.get(idx).unwrap();
+            let test_name = fc.strings.get(name_sym).unwrap_or("");
+            var outcome = results[idx].take().unwrap();
+            append_test_outcome(log, test_name, outcome.ref, req.timeout_ms, passed.ref, failed.ref);
+        }
+    } else {
+        for idx in 0usize..count {
+            let (id, name_sym) = selected.get(idx).unwrap();
+            let _dag = build_track_pass_dag(fc, backend, .target = opts.target, .profile = profile)!;
+            var atom_set = AtomicCguSet.new();
+            var session = lower_all_units<fc>(pkg, id, id, backend, opts, bindings, atom_set.ref)!;
+            let entry_sym = lookup_lowered_entry_symbol(fc, session.ref, id);
+            var facts = CguFactsTable.new();
+            var products =
+                compile_native_products_for_target(
+                    fc,
+                    session.ref,
+                    atom_set.ref,
+                    facts.ref,
+                    backend,
+                    opts,
+                    entry_sym,
+                )!;
+            let work = Scratch.create(base.as_str())!;
+            let bin_path = join_paths(work.path.as_str(), "test_bin");
+            hydrate_and_publish_elf64(
+                fc,
+                products.ref,
+                backend,
+                opts,
+                bin_path.as_str(),
+                .link_args = req.link_args,
+            )!;
+            let then = Instant.now();
+            let report = linker.run_test_binary(bin_path.as_str(), req.timeout_ms)!;
+            let micros = then.elapsed().as_micros().as(u64);
+            var outcome = NativeTestOutcome { micros: micros, report: report }
+            let test_name = fc.strings.get(name_sym).unwrap_or("");
+            append_test_outcome(log, test_name, outcome.ref, req.timeout_ms, passed.ref, failed.ref);
+        }
+    }
 
     log
         .push_str(
@@ -670,7 +767,7 @@ where
                     filtered,
                     start.elapsed().as_millis().as(u64),
                 )
-                .as_str()
+                .as_str(),
         );
     (failed == 0usize).select(0i32, 1i32)
 }

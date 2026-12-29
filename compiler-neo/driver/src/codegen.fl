@@ -45,6 +45,7 @@ fn ensure_local_body_for_codegen(fc: *Fcu, id: DeclId, bindings: *Bindings) -> !
     var src = input;
     src.synth_decls = fc.decls;
     var pt = luna_fcu.PerThread<fc>.new(0u16);
+
     -- A successful streaming check keeps its query result and certificate,
     -- but has already released the opaque body. Rebuild only those bodies
     -- that the concrete cleanup graph actually requests.
@@ -348,6 +349,7 @@ impl CleanupReplay {
         self.bindings.world.* = luna_elab.protocol_overlay<fc>(input);
         let iface? = self.bindings.world.lookup(.resource(.drop)) else { return; }
         var subjects = HashSet<DeclId>.new();
+
         -- Each mounted image owns a separate impl lane. Resolve the actual
         -- contract there too, even if its defining package is already warm.
         let total_lanes = 1usize + fc.mounted_image_count();
@@ -399,6 +401,7 @@ impl CleanupReplay {
                 work.push(t.core);
             }
         }
+
         -- Type-changing recursive pointers can generate infinitely many
         -- distinct substitutions. Fall back to a full instance check if
         -- the layout walk grows beyond the frozen input pool.
@@ -548,6 +551,7 @@ impl CleanupReplay {
             continue while src.owner.item_tag != .fn_def;
             let sources? = self.bindings.pipeline.sources else { return error DriverErr.CompilationFailed; }
             let input? = sources.input(id) else { continue; }
+
             -- A method on a concrete impl can have a closed frame without
             -- any caller. An impl that needs its own substitutions cannot.
             if src.owner.lexical_parent is local? do {
@@ -603,10 +607,10 @@ fn collect_late_drops(fc: *Fcu, unit: *IirUnit, pending: *Vec<LateDropCheck>) ->
     }
 }
 
-fn validate_late_drops(queue: *MonoQueue<fc>, pending: *LateDropCheck) -> !DriverErr void
-where
-    quote fc: *Fcu,
-{
+fn validate_late_drops(
+    queue: *MonoQueue<fc>,
+    pending: *LateDropCheck,
+) -> !DriverErr void where quote fc: *Fcu {
     let operation = pending.operation.*;
     var seen = HashSet<luna_iir.MonoKey>.new();
     while pending.roots.pop() is key? do {
@@ -673,13 +677,14 @@ fn expand(
 
     let cert? = saved else { return error failure(fc, id, "lowering", "missing certificate"); }
     ensure_local_body_for_codegen(fc, id, bindings)!;
+
     -- Inspect and lower the same lease. Replaying an instance may enter
     -- the elaborator, so release this guard before doing any replay work.
     do {
         let guard = load_body_read(fc, id)! {
             _ => return error failure(fc, id, "lowering", "the verified body is unavailable"),
         }
-        if not requires_replay(guard.view()) {
+        if not requires_replay(guard.view(), cert.ref) {
             if not reusable {
                 return lower_verified(queue, item, bindings, guard.view(), cert.ref);
             }
@@ -764,6 +769,7 @@ fn specialize(
         record_hydrated(proofs, id, actuals, recv_ty, recv_iface);
     }
     var pt = luna_fcu.PerThread<fc>.new(0u16);
+
     -- A freshly elaborated body owns its hidden carrier locals. Reuse
     -- their physical order for discovery and lowering, without adding
     -- another copy of the same prefix in IIR.
@@ -882,19 +888,70 @@ fn lower_saved_direct(
     lower_verified(queue, item, bindings, guard.view(), cert)
 }
 
-fn requires_replay(body: *luna_body_ir.BodyIr) -> bool {
+fn requires_replay(body: *luna_body_ir.BodyIr, cert: ?*luna_fcu.Certificate) -> bool {
     return true while body.flags.*.has_inline_control or body.flags.*.has_residual_comptime;
 
-    -- A bound validates the generic call, but supplies no concrete callee.
-    -- Resolve the instance before both discovery and verification.
-    let evidence = body.witnesses_slice();
-    for i in 0usize..evidence.len() {
-        return true while evidence[i].*.kind matches .caller_assumption(_) or .dependent_member(_);
-    }
     let locals = body.locals_slice();
     for i in 0usize..locals.len() {
         let param = locals[i].*;
         return true while param.is_param and param.is_comptime and not param.is_env_param;
+    }
+
+    -- Direct IIR lowering resolves `.caller_assumption(_)` and `.dependent_member(_)`
+    -- witnesses on `call_witness`, `dyn_cast`, and pattern-view tag switches while
+    -- reusing the verified generic certificate. Replay only when the body contains
+    -- reflection/associated-value/comptime ops, a standalone `.trait_method` reference
+    -- outside `call_witness`, or an abstract witness attached to a cleanup site.
+    var has_abstract_witness = false;
+    let evidence = body.witnesses_slice();
+    for i in 0usize..evidence.len() {
+        if evidence[i].*.kind matches .caller_assumption(_) or .dependent_member(_) {
+            has_abstract_witness = true;
+            break;
+        }
+    }
+
+    let ops = body.ops_slice();
+    var trait_method_count = 0usize;
+    var call_count = 0usize;
+    for i in 0usize..ops.len() {
+        ops[i].* match {
+            .associated_value
+            or .comptime_fn_instance
+            or .planned_fn_instance
+            or .field_ptr
+            or .enum_variant_field_ptr
+            or .reflect_unary
+            or .list_concat
+            or .tuple_append => return true,
+            .trait_method => {
+                trait_method_count += 1usize;
+            },
+            .call => {
+                call_count += 1usize;
+            },
+            _ => {},
+        }
+    }
+    return true while has_abstract_witness and trait_method_count > call_count;
+
+    if has_abstract_witness {
+        if cert is saved? do {
+            if saved.summary.*.words(saved.words.as_slice(), 3usize) is words? do {
+                if luna_verify.cleanup_count(words) is count? do {
+                    for ci in 0usize..count {
+                        if luna_verify.cleanup_site(words, ci) is site? do {
+                            if site.witness is slot? do {
+                                if body.witness_of(slot) is w? do {
+                                    return true while w.kind
+                                        matches .caller_assumption(_) or .dependent_member(_);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     false
 }
@@ -904,7 +961,16 @@ fn needs_sources(fc: *Fcu) -> bool {
     for i in 0usize..fc.decls.len() {
         let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
         let guard? = fc.decls.body(id) else { continue; }
-        return true while requires_replay(guard.view());
+        let body = guard.view();
+        return true while not body.env_params_slice().is_empty();
+        let cert = fc.certificate(id)! {
+            _ => null,
+        }
+        if cert is saved? do {
+            return true while requires_replay(body, saved.ref);
+        } else {
+            return true while requires_replay(body, null);
+        }
     }
     false
 }
@@ -956,6 +1022,7 @@ fn lower_verified(
             .memo = bindings.memo,
             .verification = verification.ref,
             .pending_discovery = true,
+            .certificate = cert,
         )! {
         e => {
             if verification.started {
@@ -1032,6 +1099,399 @@ fn gate(fc: *Fcu, unit: *IirUnit, stage: str) -> !DriverErr void {
     }
 }
 
+const INSTANCE_STACK_BYTES: usize = 16usize * 1024usize * 1024usize;
+
+enum ReplayStage {
+    specialization,
+    verification,
+}
+
+derive Clone, Copy, Eq for ReplayStage;
+
+fn replay_stage_name(stage: ReplayStage) -> str {
+    stage match {
+        .specialization => "specialization",
+        .verification => "verification",
+    }
+}
+
+struct ReplayError {
+    stage: ReplayStage,
+    reason: String,
+    reported: bool = false,
+}
+
+struct ReplayOutput {
+    bound: ?Instance = null,
+    body: ?luna_body_ir.BodyIr = null,
+    declared_result: ?luna_pool.TypeRef = null,
+    access: Vec<luna_elab.FieldAccess> = Vec<luna_elab.FieldAccess>.new(),
+    cert: ?luna_fcu.Certificate = null,
+    diags: Vec<CompilerDiag> = Vec<CompilerDiag>.new(),
+    err: ?ReplayError = null,
+}
+
+struct PreparedReplay {
+    item: Instance,
+    bound: Instance,
+    actuals: Vec<luna_pool.TypeRef>,
+    hidden: Vec<luna_pool.TypeRef>,
+    weight: u32,
+}
+
+struct ReplayBatch {
+    fc: *Fcu,
+    world: *ImplOverlay,
+    sources: *pipeline_session.Sources,
+    memo: *luna_comptime.ComptimeMemo,
+    tasks: Slice<PreparedReplay>,
+    outputs: *Vec<ReplayOutput>,
+}
+
+struct ReplayJob {
+    batch: *ReplayBatch,
+    index: usize,
+}
+
+-- Each replay worker operates on coordinator-hydrated frozen inputs and
+-- writes exclusively into its own `ReplayOutput` slot with a distinct `PerThread` tid.
+unsafe impl Send for ReplayJob {}
+
+fn run_replay_task(
+    world: *ImplOverlay,
+    sources: *pipeline_session.Sources,
+    memo: *luna_comptime.ComptimeMemo,
+    task: *PreparedReplay,
+    tid: u16,
+) -> ReplayOutput where quote fc: *Fcu {
+    var out = ReplayOutput {}
+    let id = task.item.key.decl.*;
+    let input_raw? = sources.input(id) else {
+        out.err = ReplayError {
+            stage: .specialization,
+            reason: String.from_str("the declaration source is unavailable"),
+        }
+        return out;
+    }
+    var input = input_raw;
+    input.memo = memo;
+    let actuals = task.actuals.as_slice();
+    let hidden = task.hidden.as_slice();
+    let bound = task.bound.*;
+    var pt = luna_fcu.PerThread<fc>.new(tid);
+    let expanded = luna_elab
+        .elaborate_instance_with_access(
+            pt.ref,
+            input,
+            id,
+            actuals,
+            .runtime = task.item.runtime.*,
+            .carriers = hidden,
+            .delivery = bound.runtime,
+        )# {
+        luna_base.emit_diag(diag) => frontend.record(out.diags.ref, diag),
+    }
+    let (body, declared_result, access) = expanded! {
+        err => {
+            out.err = ReplayError {
+                stage: .specialization,
+                reason: std.fmt.format("could not instantiate the inline body ({})", err'tag_name),
+            }
+            return out;
+        },
+    }
+    if body.flags.has_inline_control {
+        out.err = ReplayError {
+            stage: .specialization,
+            reason: String.from_str("the inline selector is still open"),
+        }
+        return out;
+    }
+    var scope = luna_elab.body_assumptions<fc>(input, id, .actuals = actuals, .frame = body.impl_frame)! {
+        _ => {
+            out.err = ReplayError {
+                stage: .specialization,
+                reason: String.from_str("could not bind the declaration constraints"),
+            }
+            return out;
+        },
+    }
+    var reported = false;
+    let check = luna_verify
+        .verify_fn_unit(
+            pt.ref,
+            id,
+            body.ref,
+            world,
+            .hir = input.hir,
+            .owner = input.owner(id),
+            .assumptions = scope.ref,
+            .runtime = bound.runtime,
+            .actuals = actuals,
+        )# {
+        luna_base.emit_diag(diag) => {
+            if diag.severity == .error_sev {
+                reported = true;
+            }
+            frontend.record(out.diags.ref, diag);
+        },
+    }
+    let proof = check! {
+        err => {
+            out.err = ReplayError {
+                stage: .verification,
+                reason: String.from_str(err'tag_name),
+                reported: reported,
+            }
+            return out;
+        },
+    }
+    out.bound = bound;
+    out.body = body;
+    out.declared_result = declared_result;
+    out.access = access;
+    out.cert = luna_fcu.Certificate { summary: proof.summary, words: proof.extra_words }
+    out
+}
+
+impl Task for ReplayJob {
+    fn run(self, worker: usize) -> Control {
+        let batch = self.batch;
+        let idx = self.index;
+        let fc = batch.fc.*;
+        let tid = (worker + 1usize).as(u16);
+        let result =
+            run_replay_task<fc>(batch.world.*, batch.sources.*, batch.memo.*, batch.tasks.*[idx], tid);
+        batch.outputs.*[idx].* = result;
+        Control.proceed
+    }
+}
+
+fn dispatch_replay_batch(batch: *ReplayBatch, weights: Slice<u32>, workers: usize) -> !DriverErr bool {
+    let n = batch.tasks.*.len();
+    return false while workers <= 1usize or n < 2usize;
+    let eff = workers.min(n);
+    if ThreadPool<ReplayJob>.new(eff, .stack_size = INSTANCE_STACK_BYTES) is pool! do {
+        var tasks = TaskGroup<ReplayJob>.new();
+        for ri in 0usize..n {
+            tasks.push(ReplayJob { batch: batch, index: ri });
+        }
+        let stats = pool.run_lpt(tasks, weights)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        return error DriverErr.CompilationFailed while stats.completed() != n;
+        return true;
+    }
+    false
+}
+
+fn run_replay_wave(
+    world: *ImplOverlay,
+    sources: *pipeline_session.Sources,
+    memo: *luna_comptime.ComptimeMemo,
+    replay_tasks: Slice<PreparedReplay>,
+    replay_outputs: *Vec<ReplayOutput>,
+    weights: Slice<u32>,
+    workers: usize,
+) -> !DriverErr void where quote fc: *Fcu {
+    let n = replay_tasks.len();
+    if workers > 1usize and n >= 2usize {
+        var batch = ReplayBatch {
+            fc: fc,
+            world: world,
+            sources: sources,
+            memo: memo,
+            tasks: replay_tasks,
+            outputs: replay_outputs,
+        }
+        return while dispatch_replay_batch(batch.ref, weights, workers)!;
+    }
+    for ri in 0usize..n {
+        replay_outputs[ri].* = run_replay_task<fc>(world, sources, memo, replay_tasks[ri], 0u16);
+    }
+}
+
+struct IirOptError {
+    reason: String,
+    code: DiagCode,
+    span: ItemRelSpan,
+}
+
+struct IirOptBatch {
+    units: Slice<IirUnit>,
+    pool: *luna_pool.SemanticPool,
+    opt_level: u8,
+    errs: Vec<?IirOptError>,
+}
+
+struct IirOptJob {
+    batch: *IirOptBatch,
+    index: usize,
+}
+
+-- Each optimization job mutates one exclusive `IirUnit` against the frozen `SemanticPool`.
+unsafe impl Send for IirOptJob {}
+
+impl Task for IirOptJob {
+    fn run(self, worker: usize) -> Control {
+        let batch = self.batch;
+        let idx = self.index;
+        let unit = batch.units.*[idx];
+        let pool = batch.pool.*;
+        let changed =
+            luna_iir.run_iir_opt_passes_tracked(unit, pool, batch.opt_level.*, .pending_discovery = true);
+        if changed > 0usize {
+            var cursor = luna_iir.VerificationSite {}
+            luna_iir.verify_iir_unit(unit, pool, .site = cursor.ref)! {
+                e => {
+                    batch
+                        .errs[idx]
+                        .* = IirOptError {
+                        reason: String.from_str(e.description()),
+                        code: e.diagnostic_code(),
+                        span: cursor.span,
+                    }
+                    return Control.proceed;
+                },
+            }
+        }
+        Control.proceed
+    }
+}
+
+fn dispatch_iir_opt_batch(batch: *IirOptBatch, workers: usize) -> !DriverErr bool {
+    let n = batch.units.*.len();
+    return false while workers <= 1usize or n < 2usize;
+    let eff = workers.min(n);
+    if ThreadPool<IirOptJob>.new(eff) is pool! do {
+        var tasks = TaskGroup<IirOptJob>.new();
+        var weights = Vec<u32>.with_capacity(n);
+        for ui in 0usize..n {
+            weights.push(batch.units.*[ui].inst_count().max(1usize).as(u32));
+            tasks.push(IirOptJob { batch: batch, index: ui });
+        }
+        let stats = pool.run_lpt(tasks, weights.as_slice())! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        return error DriverErr.CompilationFailed while stats.completed() != n;
+        return true;
+    }
+    false
+}
+
+fn optimize_iir_wave(
+    units: Slice<IirUnit>,
+    opt_level: u8,
+    workers: usize,
+) -> !DriverErr void where quote fc: *Fcu {
+    let n = units.len();
+    if workers > 1usize and n >= 2usize {
+        var errs = Vec<?IirOptError>.with_capacity(n);
+        for _ in 0usize..n {
+            errs.push(null);
+        }
+        var batch = IirOptBatch { units: units, pool: fc.pool, opt_level: opt_level, errs: errs }
+        let dispatched = dispatch_iir_opt_batch(batch.ref, workers)!;
+        if dispatched {
+            for ui in 0usize..n {
+                if batch.errs[ui].take() is e? do {
+                    return error failure(
+                        fc,
+                        units[ui].key.decl.*,
+                        "optimized IIR verification",
+                        e.reason.as_str(),
+                        .code = e.code,
+                        .at = e.span,
+                    );
+                }
+            }
+            return;
+        }
+    }
+    for ui in 0usize..n {
+        let changed =
+            luna_iir.run_iir_opt_passes_tracked(units[ui], fc.pool, opt_level, .pending_discovery = true);
+        if changed > 0usize {
+            gate(fc, units[ui], "optimized IIR verification")!;
+        }
+    }
+}
+
+struct WaveEntry {
+    item: Instance,
+    replay_slot: ?usize = null,
+    sealed_slot: ?usize = null,
+}
+
+derive Clone, Copy for WaveEntry;
+
+fn hydrate_replay_item(
+    queue: *MonoQueue<fc>,
+    item: Instance,
+    bindings: *Bindings,
+    proofs: *DeclarationProofs,
+) -> !DriverErr void where quote fc: *Fcu {
+    let id = item.key.decl;
+    let sources? = bindings.pipeline.sources else {
+        return error failure(fc, id, "specialization", "the declaration source is unavailable");
+    }
+    let actuals? = queue.arguments(item.key) else {
+        return error failure(fc, id, "specialization", "missing monomorphization arguments");
+    }
+    var recv_ty: ?luna_pool.TermId = null;
+    var recv_iface: ?DeclId = null;
+    if item.key.receiver is r? do {
+        recv_ty = r.subject.core;
+        recv_iface = r.iface;
+    }
+    if needs_hydration(proofs, id, actuals, recv_ty, recv_iface) {
+        sources.ensure_hydrated(fc, id, .actuals = actuals, .receiver = recv_ty, .iface = recv_iface)!;
+        record_hydrated(proofs, id, actuals, recv_ty, recv_iface);
+    }
+}
+
+fn build_prepared_replay(
+    queue: *MonoQueue<fc>,
+    item: Instance,
+    weight: u32,
+) -> !DriverErr PreparedReplay where quote fc: *Fcu {
+    let id = item.key.decl;
+    let actuals_slice? = queue.arguments(item.key) else {
+        return error failure(fc, id, "specialization", "missing monomorphization arguments");
+    }
+    var actuals = Vec<luna_pool.TypeRef>.with_capacity(actuals_slice.len());
+    actuals.extend_from_slice(actuals_slice);
+
+    let physical? = queue.carriers(item) else { return error DriverErr.CacheCorrupted; }
+    let hidden_slice? = physical.slice(0usize, item.type_carriers.as(usize)) else {
+        return error DriverErr.CacheCorrupted;
+    }
+    var hidden = Vec<luna_pool.TypeRef>.with_capacity(hidden_slice.len());
+    hidden.extend_from_slice(hidden_slice);
+
+    var bound = item;
+    if not hidden.is_empty() {
+        var atoms = Vec<luna_pool.RuntimeAtom>.with_capacity(hidden.len() + fc.pool.env_len(item.runtime));
+        for i in 0usize..hidden.len() {
+            atoms
+                .push(
+                    luna_pool.RuntimeAtom {
+                        kind: .rigid_param,
+                        payload_a: id.raw_u32(),
+                        payload_b: i.as(u32),
+                    },
+                );
+        }
+        for i in 0usize..fc.pool.env_len(item.runtime) {
+            atoms.push(fc.pool.env_atom(item.runtime, i).unwrap());
+        }
+        bound.runtime = fc.pool.intern_env(atoms.as_slice());
+        bound.carried = luna_base.ExtraSlice.EMPTY;
+        bound.type_carriers = 0u32;
+    }
+    PreparedReplay { item: item, bound: bound, actuals: actuals, hidden: hidden, weight: weight }
+}
+
 struct Fingerprint {
     unit: *IirUnit,
     pool: *luna_pool.SemanticPool,
@@ -1081,11 +1541,13 @@ fn instances(
     .roots: Slice<DeclId> = Slice<DeclId>.empty(),
     .skip_physical: Slice<luna_iir.PhysicalCodegenKey> = Slice<luna_iir.PhysicalCodegenKey>.empty(),
     .skipped_out: ?*usize = null,
+    .prof: ?*timings.PhaseTimings = null,
 ) -> !DriverErr Vec<IirUnit>
 where
     quote fc: *Fcu,
-    requires separated(fc, union_view(dump'reach, skipped_out'reach))
-        and separated(bindings, union_view(dump'reach, skipped_out'reach)),
+    requires
+        separated(fc, union_view(dump'reach, skipped_out'reach))
+            and separated(bindings, union_view(dump'reach, skipped_out'reach)),
 {
     var queue = MonoQueue<fc>.new();
     let prev_skipped_flag = bindings.has_skipped_bodies.*;
@@ -1169,65 +1631,237 @@ where
     var dispatch = dynamic_methods.Discovery {}
     var proofs = DeclarationProofs {}
     var late_drops = Vec<LateDropCheck>.new();
-    while queue.next() is item? do {
-        continue while batch_hash and item.transport and emitted_physical.contains(item.physical);
-        var unit = expand(queue.ref, item, bindings, proofs.ref, batch_hash)!;
-        verify_callees(fc, unit.ref, "IIR verification")!;
-        collect_late_drops(fc, unit.ref, late_drops.ref)!;
-        let key = unit.resolved_physical_key(fc.pool, item.transport).ok_or(DriverErr.CompilationFailed)!;
-        if key != item.physical {
-            let _ = resolved.insert(item.physical, key);
-            unit.physical_key = key;
-        }
-        if batch_hash and queue.cached_physical(key) {
-            sealed_hits += 1usize;
-            continue;
-        }
-        if batch_hash {
-            continue while emitted_physical.contains(key);
-            let _ = emitted_physical.insert(key);
-        }
-        if dump.is_some() {
-            unit.refresh_hash(fc.pool);
-            before.push(luna_iir.dump_iir(unit.ref, fc.pool));
-        }
+    let workers = requests.effective_workers(opts.jobs)!;
 
-        if opts.opt_level > 0u8 {
-            let changed =
-                luna_iir
-                    .run_iir_opt_passes_tracked(
-                        unit.ref,
-                        fc.pool,
-                        opts.opt_level,
-                        .pending_discovery = true,
-                    );
-            if changed > 0usize {
-                gate(fc, unit.ref, "optimized IIR verification")!;
+    -- Process ready monomorphization instances in deterministic waves.
+    -- Coordinator assigns identities, hydrates sources, and registers new edges
+    -- in exact queue order; expensive specialization/re-verification and IIR
+    -- optimization run in parallel across each ready wave.
+    while true {
+        var wave = Vec<WaveEntry>.new();
+        var replay_weights = Vec<u32>.new();
+        var wave_transport = HashSet<luna_iir.PhysicalCodegenKey>.new();
+
+        while queue.next() is item? do {
+            if batch_hash and item.transport {
+                continue while emitted_physical.contains(item.physical)
+                    or wave_transport.contains(item.physical);
+                let _ = wave_transport.insert(item.physical);
+            }
+            let id = item.key.decl;
+            let reusable =
+                batch_hash
+                    and (item.key.type_args.len() != 0u32
+                        or item.key.receiver.is_some()
+                        or not (item.key.env_shape matches .empty));
+            var is_replay = false;
+            var sealed_slot: ?usize = null;
+            var weight = 1u32;
+            var resolved_slot = false;
+            if reusable {
+                if proofs.slots.get(id) is known? do {
+                    resolved_slot = true;
+                    known match {
+                        .replay => {
+                            is_replay = true;
+                            if fc.decls.body(id) is guard? do {
+                                weight = guard.view().expr_count().max(1usize).as(u32);
+                            }
+                        },
+                        .sealed(idx) => {
+                            sealed_slot = idx;
+                        },
+                    }
+                }
+            }
+            if not resolved_slot {
+                let saved = fc.certificate(id)! {
+                    _ => return error DriverErr.CacheCorrupted,
+                }
+                let cert? = saved else { return error failure(fc, id, "lowering", "missing certificate"); }
+                ensure_local_body_for_codegen(fc, id, bindings)!;
+                do {
+                    let guard = load_body_read(fc, id)! {
+                        _ => return error failure(fc, id, "lowering", "the verified body is unavailable"),
+                    }
+                    weight = guard.view().expr_count().max(1usize).as(u32);
+                    is_replay = requires_replay(guard.view(), cert.ref);
+                }
+                if is_replay {
+                    if reusable {
+                        let _ = proofs.slots.insert(id, Prepared.replay);
+                    }
+                } else {
+                    let index = proofs.sealed.len();
+                    proofs.sealed.push(cert);
+                    if reusable {
+                        let _ = proofs.slots.insert(id, Prepared.sealed(index));
+                    }
+                    sealed_slot = index;
+                }
+            }
+            if is_replay {
+                let rslot = replay_weights.len();
+                replay_weights.push(weight);
+                wave.push(WaveEntry { item: item, replay_slot: rslot });
+            } else {
+                wave.push(WaveEntry { item: item, sealed_slot: sealed_slot });
             }
         }
-        dispatch.discover(queue.ref, unit.ref, bindings)!;
+        break while wave.is_empty();
 
-        let before_options = unit.inst_count();
-        if bindings.world.lookup(.option_case) is iface? do {
-            let subjects = options.subjects<fc>(unit.ref)!;
-            for i in 0usize..subjects.len() {
-                options
-                    .bind(
+        -- Phase A: Execute wave specialization + verification (parallel when >= 2 replay items).
+        -- Scope `replay_tasks` here so all `UnitInput` borrows of `bindings.pipeline.sources`
+        -- expire cleanly before Phase B lowers and mutates `bindings` / `queue`.
+        var replay_outputs = Vec<ReplayOutput>.with_capacity(replay_weights.len());
+        if not replay_weights.is_empty() {
+            let t_spec = timings.mark_opt(prof);
+            for wi in 0usize..wave.len() {
+                let entry = wave.get(wi).unwrap();
+                if entry.replay_slot.is_some() {
+                    hydrate_replay_item(queue.ref, entry.item, bindings, proofs.ref)!;
+                }
+            }
+            do {
+                let sources? = bindings.pipeline.sources else { return error DriverErr.CompilationFailed; }
+                var replay_tasks = Vec<PreparedReplay>.with_capacity(replay_weights.len());
+                for wi in 0usize..wave.len() {
+                    let entry = wave.get(wi).unwrap();
+                    if entry.replay_slot is rslot? do {
+                        let prepared =
+                            build_prepared_replay(
+                                queue.ref,
+                                entry.item,
+                                replay_weights.get(rslot).unwrap(),
+                            )!;
+                        replay_tasks.push(prepared);
+                        replay_outputs.push(ReplayOutput {});
+                    }
+                }
+                run_replay_wave<fc>(
+                    bindings.world,
+                    sources,
+                    bindings.memo,
+                    replay_tasks.as_slice(),
+                    replay_outputs.ref,
+                    replay_weights.as_slice(),
+                    workers,
+                )!;
+            }
+            timings.add_iir_inst_specialize_us(prof, t_spec);
+        }
+
+        -- Phase B: Deterministically lower wave units & register discovered edges in queue order.
+        let t_low = timings.mark_opt(prof);
+        let wave_unit_start = units.len();
+        var wave_decls = Vec<DeclId>.new();
+        for wi in 0usize..wave.len() {
+            let entry = wave.get(wi).unwrap();
+            let item = entry.item;
+            continue while batch_hash and item.transport and emitted_physical.contains(item.physical);
+
+            var unit = if entry.replay_slot is rslot? do {
+                let id = item.key.decl;
+                let out = replay_outputs[rslot];
+                out.diags.reverse();
+                while out.diags.pop() is d? do {
+                    fc.report(d);
+                }
+                if out.err.take() is e? do {
+                    if not e.reported {
+                        return error failure(fc, id, replay_stage_name(e.stage), e.reason.as_str());
+                    }
+                    return error DriverErr.CompilationFailed;
+                }
+                let body = out.body.take().unwrap();
+                let cert = out.cert.take().unwrap();
+                let declared_result = out.declared_result.*;
+                let bound = out.bound.*.unwrap();
+                let lowered =
+                    lower_verified(
                         queue.ref,
-                        bindings.world,
-                        iface,
-                        item.key.decl,
-                        unit.ref,
-                        subjects.get(i).unwrap(),
-                        .bindings = bindings,
+                        bound,
+                        bindings,
+                        body.ref,
+                        cert.ref,
+                        .declared_result = declared_result,
+                        .declared_env_start = item.type_carriers.as(usize),
                     )!;
+                for ai in 0usize..out.access.len() {
+                    proofs
+                        .fields
+                        .push(PendingFieldAccess { target: item.key, access: out.access.get(ai).unwrap() });
+                }
+                lowered
+            } else {
+                let cert_idx = entry.sealed_slot.unwrap();
+                lower_saved_direct(queue.ref, item, bindings, proofs.sealed[cert_idx])!
             }
+
+            verify_callees(fc, unit.ref, "IIR verification")!;
+            collect_late_drops(fc, unit.ref, late_drops.ref)!;
+            let key =
+                unit.resolved_physical_key(fc.pool, item.transport).ok_or(DriverErr.CompilationFailed)!;
+            if key != item.physical {
+                let _ = resolved.insert(item.physical, key);
+                unit.physical_key = key;
+            }
+            if batch_hash and queue.cached_physical(key) {
+                sealed_hits += 1usize;
+                continue;
+            }
+            if batch_hash {
+                continue while emitted_physical.contains(key);
+                let _ = emitted_physical.insert(key);
+            }
+            if dump.is_some() {
+                unit.refresh_hash(fc.pool);
+                before.push(luna_iir.dump_iir(unit.ref, fc.pool));
+            }
+            units.push(unit);
+            wave_decls.push(item.key.decl);
+        }
+        timings.add_iir_inst_lower_us(prof, t_low);
+
+        -- Phase C: Parallel per-unit IIR optimization & verification for this wave.
+        let wave_unit_count = units.len() - wave_unit_start;
+        if opts.opt_level > 0u8 and wave_unit_count > 0usize {
+            let t_opt = timings.mark_opt(prof);
+            if units.as_slice().slice(wave_unit_start, wave_unit_count) is wave_units? do {
+                optimize_iir_wave<fc>(wave_units, opts.opt_level, workers)!;
+            }
+            timings.add_iir_inst_opt_us(prof, t_opt);
         }
 
-        if before_options != unit.inst_count() {
-            gate(fc, unit.ref, "optional environment verification")!;
+        -- Phase D: Deterministic dynamic dispatch & OptionCase discovery for this wave.
+        let t_disc = timings.mark_opt(prof);
+        for ui in 0usize..wave_unit_count {
+            let idx = wave_unit_start + ui;
+            let decl_id = wave_decls.get(ui).unwrap();
+            dispatch.discover(queue.ref, units[idx], bindings)!;
+
+            let before_options = units[idx].inst_count();
+            if bindings.world.lookup(.option_case) is iface? do {
+                let subjects = options.subjects<fc>(units[idx])!;
+                for si in 0usize..subjects.len() {
+                    options
+                        .bind(
+                            queue.ref,
+                            bindings.world,
+                            iface,
+                            decl_id,
+                            units[idx],
+                            subjects.get(si).unwrap(),
+                            .bindings = bindings,
+                        )!;
+                }
+            }
+
+            if before_options != units[idx].inst_count() {
+                gate(fc, units[idx], "optional environment verification")!;
+            }
         }
-        units.push(unit);
+        timings.add_iir_inst_lower_us(prof, t_disc);
     }
     if not late_drops.is_empty() {
         -- Reuse the instance replay barrier. A physical cache hit alone
@@ -1281,7 +1915,9 @@ where
             }
         }
     }
+    let t_hash = timings.mark_opt(prof);
     hash_instances(units.as_slice(), fc.pool, opts.jobs)!;
+    timings.add_iir_inst_hash_us(prof, t_hash);
     if not batch_hash {
         for i in 0usize..units.len() {
             -- Projection callbacks borrow the sealed unit exclusively.

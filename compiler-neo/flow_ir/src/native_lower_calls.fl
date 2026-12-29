@@ -657,7 +657,7 @@ impl:calls FlowLowerer {
             let ctx = self.active_ctx.*.ok_or(LoweringErr.InvalidLowering)!;
             vin.push(ctx);
         }
-        let st = [self.state_plan.io_chain.*];
+        let st = self.call_state_chains(vin.as_slice(), inst, true);
         let single_ty = [val_ty];
         let vout = if is_void_or_unit_term(val_term) { Slice<TypeId>.empty() } else { single_ty.as_slice() }
         let aux = [ret_abi];
@@ -707,7 +707,7 @@ impl:calls FlowLowerer {
         }
         let val_term = unwrap_effect_term(self.fc.*.pool, ty.term());
         let val_ty = TypeId.from_term(self.fc.*.pool, val_term).unwrap_or(ty);
-        let st = [self.state_plan.io_chain.*];
+        let st = self.call_state_chains(vin.as_slice(), inst, true);
         let single_ty = [val_ty];
         let vout = if is_void_or_unit_term(val_term) { Slice<TypeId>.empty() } else { single_ty.as_slice() }
         let aux = [dc.slot, dc.member.raw_u32()];

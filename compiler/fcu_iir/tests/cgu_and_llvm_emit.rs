@@ -4194,3 +4194,221 @@ fn enum_variant_index_lowers_to_structured_iir_op_and_maps_discrete_tags_to_ordi
         "4 discrete variants (1..=4) must emit 4 equality comparisons mapping raw tags to 0-based ordinals 0..=3"
     );
 }
+
+#[test]
+fn cgu_disk_cache_concurrent_same_key_writers_and_readers_never_corrupt_or_evict() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "fcu_iir_cgu_cache_concurrent_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let cache = Arc::new(CguDiskCache::new(&tmp_dir));
+
+    let key = fcu_iir::CguCacheKey([0xA5u8; 32]);
+    let kind = CguArtifactKind::Flobj;
+    let payloads: Arc<Vec<Vec<u8>>> = Arc::new(
+        (0u8..8)
+            .map(|v| {
+                let mut b = vec![v; 2048 + (v as usize) * 137];
+                b[0..6].copy_from_slice(b"FLOBJ\0");
+                b
+            })
+            .collect(),
+    );
+
+    // Seed initial entry so readers should NEVER observe a miss once populated.
+    cache
+        .write_atomic(key, kind, &payloads[0])
+        .expect("seed write_atomic");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let misses = Arc::new(AtomicUsize::new(0));
+
+    std::thread::scope(|s| {
+        for w in 0..4usize {
+            let cache = Arc::clone(&cache);
+            let payloads = Arc::clone(&payloads);
+            s.spawn(move || {
+                for iter in 0..80usize {
+                    let payload = &payloads[(w + iter) % payloads.len()];
+                    let path = cache
+                        .write_atomic(key, kind, payload)
+                        .expect("concurrent write_atomic");
+                    assert_eq!(path.extension().and_then(|e| e.to_str()), Some("flobj"));
+                }
+            });
+        }
+        for _ in 0..4usize {
+            let cache = Arc::clone(&cache);
+            let payloads = Arc::clone(&payloads);
+            let stop = Arc::clone(&stop);
+            let hits = Arc::clone(&hits);
+            let misses = Arc::clone(&misses);
+            s.spawn(move || {
+                for _ in 0..200usize {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match cache.lookup_with_bytes(key, kind) {
+                        Some((path, bytes)) => {
+                            assert!(
+                                payloads.iter().any(|p| p == &bytes),
+                                "reader observed corrupted/mixed bytes at {}",
+                                path.display()
+                            );
+                            hits.fetch_add(1, Ordering::Relaxed);
+                        }
+                        None => {
+                            misses.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    stop.store(true, Ordering::Relaxed);
+
+    assert!(hits.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        misses.load(Ordering::Relaxed),
+        0,
+        "concurrent same-key writes must NEVER cause split-brain misses or evict live entries"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn cgu_disk_cache_corrupted_blob_detected_and_recovers_cleanly() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("fcu_iir_cgu_cache_corrupt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let cache = CguDiskCache::new(&tmp_dir);
+    let key = fcu_iir::CguCacheKey([0x5Au8; 32]);
+    let kind = CguArtifactKind::Flbc;
+    let payload = b"BC\xc0\xdevalid-bitcode-payload".to_vec();
+
+    let blob_path = cache
+        .write_atomic(key, kind, &payload)
+        .expect("initial write");
+    assert_eq!(
+        cache.lookup_with_bytes(key, kind),
+        Some((blob_path.clone(), payload.clone()))
+    );
+
+    // Flip a byte in the immutable blob on disk to simulate external storage corruption.
+    let mut corrupted = payload.clone();
+    corrupted[8] ^= 0xFF;
+    std::fs::write(&blob_path, &corrupted).expect("corrupt blob");
+
+    assert!(
+        cache.lookup_with_bytes(key, kind).is_none(),
+        "bit-flipped blob must be rejected as a cache miss"
+    );
+    assert!(
+        !blob_path.exists(),
+        "unmodified corrupt blob should be unlinked after identity check"
+    );
+
+    // Re-publishing cleanly restores the cache entry.
+    let restored = cache
+        .write_atomic(key, kind, &payload)
+        .expect("republish after corruption");
+    assert_eq!(
+        cache.lookup_with_bytes(key, kind),
+        Some((restored, payload))
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn frozen_codegen_index_matches_per_cgu_emission_across_cgus() {
+    let fcu = Fcu::new(1);
+    let decl_a = reg_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "leaf_a",
+        "pkg.leaf_a",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    let decl_b = reg_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(1),
+        "caller_b",
+        "pkg.caller_b",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+
+    let mut ba = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        decl_a,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        span(0, 10),
+    );
+    let c42 = ba.emit_lit_i64(42, TypeRef::from_closed(TermId::I32), span(1, 3));
+    let body_a = ba.finish(c42);
+
+    let mut bb = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        decl_b,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        span(11, 20),
+    );
+    let fref_a = bb.emit_function(decl_a, TypeRef::from_closed(TermId::I32), span(12, 15));
+    let call_a = bb.emit_call_simple(fref_a, &[], TypeRef::from_closed(TermId::I32), span(12, 18));
+    let body_b = bb.finish(call_a);
+
+    let summary = publish_pure_summary(&fcu);
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let ua = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(decl_a),
+        body_a.as_ref(),
+        &summary,
+    )
+    .expect("lower leaf_a");
+    let ub = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(decl_b),
+        body_b.as_ref(),
+        &summary,
+    )
+    .expect("lower caller_b");
+    let units = vec![ua, ub];
+
+    let cfg = CguPlannerConfig::default();
+    let plan = plan_cgus(&fcu, &units, &cfg);
+    let frozen = fcu_iir::FrozenCodegenIndex::build(&fcu, &units);
+
+    for cgu in &plan.cgus {
+        let mut sink_plain = RecordingLlvmSink::new();
+        let bytes_plain = IirToLlvmEmitter::new(&fcu, &mut sink_plain)
+            .emit_cgu(cgu, &units, &cfg.target.triple)
+            .expect("emit_cgu");
+
+        let mut sink_frozen = RecordingLlvmSink::new();
+        let bytes_frozen = IirToLlvmEmitter::new(&fcu, &mut sink_frozen)
+            .emit_cgu_with_index(cgu, &units, &cfg.target.triple, &frozen)
+            .expect("emit_cgu_with_index");
+
+        assert_eq!(
+            bytes_plain, bytes_frozen,
+            "emit_cgu_with_index must produce bit-identical output to emit_cgu"
+        );
+    }
+}

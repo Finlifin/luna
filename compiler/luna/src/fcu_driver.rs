@@ -3263,6 +3263,148 @@ fn resolve_trait_method_target(
     Some((trait_method_decl, type_args.to_vec()))
 }
 
+#[derive(Clone, Copy)]
+enum CachedTermDepth {
+    Exact(u32),
+    AtLeast(u32),
+}
+
+fn term_nesting_depth(
+    pool: &semantic_pool::SemanticPool,
+    term: TermId,
+    limit: u32,
+    cache: &mut fcu_iir::FxHashMap<TermId, CachedTermDepth>,
+) -> u32 {
+    if limit == 0 {
+        return 1;
+    }
+    let cap = limit + 1;
+    if let Some(&cached) = cache.get(&term) {
+        match cached {
+            CachedTermDepth::Exact(d) => return d.min(cap),
+            CachedTermDepth::AtLeast(lb) if lb >= cap => return cap,
+            CachedTermDepth::AtLeast(_) => {}
+        }
+    }
+    use semantic_pool::TermData;
+    let depth = match pool.view(term) {
+        TermData::Pointer(inner)
+        | TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::PureFunction(inner)
+        | TermData::UnsafeFunction(inner)
+        | TermData::ComptimeFunction(inner)
+        | TermData::AbiFunction { inner, .. }
+        | TermData::NormalFormFunction { inner, .. }
+        | TermData::RefinedCallback { base: inner, .. }
+        | TermData::Computation { result: inner, .. } => {
+            1 + term_nesting_depth(pool, inner, limit - 1, cache)
+        }
+        TermData::Nominal { args, .. }
+        | TermData::NormalForm { args, .. }
+        | TermData::TraitObject { args, .. } => {
+            let mut best = 0;
+            for a in args {
+                best = best.max(term_nesting_depth(pool, a, limit - 1, cache));
+                if best >= limit {
+                    break;
+                }
+            }
+            1 + best
+        }
+        TermData::RefinedTrait { base, args, .. } => {
+            let mut best = term_nesting_depth(pool, base, limit - 1, cache);
+            if best < limit {
+                for a in args {
+                    best = best.max(term_nesting_depth(pool, a, limit - 1, cache));
+                    if best >= limit {
+                        break;
+                    }
+                }
+            }
+            1 + best
+        }
+        TermData::Tuple(elems)
+        | TermData::ValTuple(elems)
+        | TermData::ClosureContextValue(elems) => {
+            let mut best = 0;
+            for a in elems {
+                best = best.max(term_nesting_depth(pool, a, limit - 1, cache));
+                if best >= limit {
+                    break;
+                }
+            }
+            1 + best
+        }
+        TermData::Record(fields) => {
+            let mut best = 0;
+            for (_, ft) in fields {
+                best = best.max(term_nesting_depth(pool, ft, limit - 1, cache));
+                if best >= limit {
+                    break;
+                }
+            }
+            1 + best
+        }
+        TermData::Function { params, result } => {
+            let mut best = term_nesting_depth(pool, result, limit - 1, cache);
+            if best < limit {
+                for p in params {
+                    best = best.max(term_nesting_depth(pool, p.ty, limit - 1, cache));
+                    if best >= limit {
+                        break;
+                    }
+                }
+            }
+            1 + best
+        }
+        TermData::Closure {
+            environment,
+            signature,
+        } => {
+            let mut best = term_nesting_depth(pool, signature, limit - 1, cache);
+            if best < limit {
+                for e in environment {
+                    best = best.max(term_nesting_depth(pool, e, limit - 1, cache));
+                    if best >= limit {
+                        break;
+                    }
+                }
+            }
+            1 + best
+        }
+        TermData::ContextualClosure { context, signature } => {
+            let d1 = term_nesting_depth(pool, context, limit - 1, cache);
+            let d2 = if d1 >= limit {
+                d1
+            } else {
+                term_nesting_depth(pool, signature, limit - 1, cache)
+            };
+            1 + d1.max(d2)
+        }
+        TermData::ErrorResult { errors, result } => {
+            let mut best = term_nesting_depth(pool, result, limit - 1, cache);
+            if best < limit {
+                for e in errors {
+                    best = best.max(term_nesting_depth(pool, e, limit - 1, cache));
+                    if best >= limit {
+                        break;
+                    }
+                }
+            }
+            1 + best
+        }
+        _ => 1,
+    };
+    let entry = if depth <= limit {
+        CachedTermDepth::Exact(depth)
+    } else {
+        CachedTermDepth::AtLeast(cap)
+    };
+    cache.insert(term, entry);
+    depth
+}
+
 fn lower_reachable_mono_units(
     fcu: &Fcu,
     exec: &FcuElabExecutor,
@@ -3281,115 +3423,13 @@ fn lower_reachable_mono_units(
 
     let mut units: Vec<IirUnit> = Vec::new();
     let mut synth_counter: u32 = 0;
-    let mut synthesized_drops: BTreeSet<(u64, RuntimeEnvShapeId)> = BTreeSet::new();
+    let mut drop_cursor: usize = 0;
     let mut drop_glue_count = 0usize;
     let mut per_decl_mono_counts: BTreeMap<DeclId, usize> = BTreeMap::new();
+    let mut depth_cache: fcu_iir::FxHashMap<TermId, CachedTermDepth> =
+        fcu_iir::FxHashMap::default();
     const MAX_MONO_TYPE_DEPTH: u32 = 48;
     const MAX_MONO_PER_DECL: usize = 65536;
-
-    fn term_nesting_depth(pool: &semantic_pool::SemanticPool, term: TermId, limit: u32) -> u32 {
-        if limit == 0 {
-            return 1;
-        }
-        use semantic_pool::TermData;
-        match pool.view(term) {
-            TermData::Pointer(inner)
-            | TermData::Optional(inner)
-            | TermData::Lift(inner)
-            | TermData::PureFunction(inner)
-            | TermData::UnsafeFunction(inner)
-            | TermData::ComptimeFunction(inner)
-            | TermData::AbiFunction { inner, .. }
-            | TermData::NormalFormFunction { inner, .. }
-            | TermData::RefinedCallback { base: inner, .. }
-            | TermData::Computation { result: inner, .. } => {
-                1 + term_nesting_depth(pool, inner, limit - 1)
-            }
-            TermData::Nominal { args, .. }
-            | TermData::NormalForm { args, .. }
-            | TermData::TraitObject { args, .. } => {
-                let mut best = 0;
-                for a in args {
-                    best = best.max(term_nesting_depth(pool, a, limit - 1));
-                    if best >= limit {
-                        break;
-                    }
-                }
-                1 + best
-            }
-            TermData::RefinedTrait { base, args, .. } => {
-                let mut best = term_nesting_depth(pool, base, limit - 1);
-                for a in args {
-                    best = best.max(term_nesting_depth(pool, a, limit - 1));
-                    if best >= limit {
-                        break;
-                    }
-                }
-                1 + best
-            }
-            TermData::Tuple(elems)
-            | TermData::ValTuple(elems)
-            | TermData::ClosureContextValue(elems) => {
-                let mut best = 0;
-                for a in elems {
-                    best = best.max(term_nesting_depth(pool, a, limit - 1));
-                    if best >= limit {
-                        break;
-                    }
-                }
-                1 + best
-            }
-            TermData::Record(fields) => {
-                let mut best = 0;
-                for (_, ft) in fields {
-                    best = best.max(term_nesting_depth(pool, ft, limit - 1));
-                    if best >= limit {
-                        break;
-                    }
-                }
-                1 + best
-            }
-            TermData::Function { params, result } => {
-                let mut best = term_nesting_depth(pool, result, limit - 1);
-                for p in params {
-                    best = best.max(term_nesting_depth(pool, p.ty, limit - 1));
-                    if best >= limit {
-                        break;
-                    }
-                }
-                1 + best
-            }
-            TermData::Closure {
-                environment,
-                signature,
-            } => {
-                let mut best = term_nesting_depth(pool, signature, limit - 1);
-                for e in environment {
-                    best = best.max(term_nesting_depth(pool, e, limit - 1));
-                    if best >= limit {
-                        break;
-                    }
-                }
-                1 + best
-            }
-            TermData::ContextualClosure { context, signature } => {
-                let d1 = term_nesting_depth(pool, context, limit - 1);
-                let d2 = term_nesting_depth(pool, signature, limit - 1);
-                1 + d1.max(d2)
-            }
-            TermData::ErrorResult { errors, result } => {
-                let mut best = term_nesting_depth(pool, result, limit - 1);
-                for e in errors {
-                    best = best.max(term_nesting_depth(pool, e, limit - 1));
-                    if best >= limit {
-                        break;
-                    }
-                }
-                1 + best
-            }
-            _ => 1,
-        }
-    }
 
     let mono_jobs = fcu.num_threads().clamp(1, fcu::MAX_THREADS);
 
@@ -3653,7 +3693,9 @@ fn lower_reachable_mono_units(
 
             let max_arg_depth = orig_type_args
                 .iter()
-                .map(|&t| term_nesting_depth(&fcu.pool, t, MAX_MONO_TYPE_DEPTH + 1))
+                .map(|&t| {
+                    term_nesting_depth(&fcu.pool, t, MAX_MONO_TYPE_DEPTH + 1, &mut depth_cache)
+                })
                 .max()
                 .unwrap_or(0);
             if max_arg_depth > MAX_MONO_TYPE_DEPTH {
@@ -3749,14 +3791,13 @@ fn lower_reachable_mono_units(
             }
         }
 
-        // Drain newly discovered `DropGlueRoot`s and synthesize their FL3 drop glue units
-        // (which may enqueue `Drop.drop` callees and nested field `DropGlueRoot`s!).
-        let pending_drops: Vec<DropGlueRoot> = worklist.drop_glues().to_vec();
-        for root in pending_drops {
-            let th = fcu.pool.stable_hash(root.ty);
-            if !synthesized_drops.insert((th, root.env_shape)) {
-                continue;
-            }
+        // Drain ONLY newly discovered `DropGlueRoot`s since the previous wave (via an
+        // incremental cursor over `worklist.drop_glues()`, which is already structurally
+        // deduplicated and append-only).
+        let drop_end = worklist.drop_glues().len();
+        while drop_cursor < drop_end {
+            let root = worklist.drop_glues()[drop_cursor];
+            drop_cursor += 1;
             progressed = true;
             let synth_decl = DeclId(u32::MAX - 16 - synth_counter);
             synth_counter += 1;
@@ -6845,4 +6886,34 @@ fn scripts_exclusion(package_entry: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod depth_cache_tests {
+    use super::*;
+
+    #[test]
+    fn memoized_term_nesting_depth_handles_shared_dag_and_deep_chain() {
+        let pool = semantic_pool::SemanticPool::new();
+        let mut cache = fcu_iir::FxHashMap::default();
+
+        // Build a 32-level binary tuple DAG: T_0 = i32, T_{k+1} = (T_k, T_k).
+        // Without memoization this has 2^32 paths; with memoization it completes in 33 nodes.
+        let mut dag = TermId::I32;
+        for _ in 0..32 {
+            dag = pool.intern_term(ThreadId::MAIN, &semantic_pool::TermKey::Tuple(&[dag, dag]));
+        }
+        assert_eq!(term_nesting_depth(&pool, dag, 49, &mut cache), 33);
+        // Smaller budget query reuses cached Exact depth clamped to limit + 1.
+        assert_eq!(term_nesting_depth(&pool, dag, 10, &mut cache), 11);
+
+        // Deep chain exceeding budget returns limit + 1 = 50 and upgrades cleanly if queried deeper.
+        let mut chain = TermId::I32;
+        for _ in 0..60 {
+            chain = pool.intern_term(ThreadId::MAIN, &semantic_pool::TermKey::Pointer(chain));
+        }
+        assert_eq!(term_nesting_depth(&pool, chain, 20, &mut cache), 21);
+        assert_eq!(term_nesting_depth(&pool, chain, 49, &mut cache), 50);
+        assert_eq!(term_nesting_depth(&pool, chain, 70, &mut cache), 61);
+    }
 }

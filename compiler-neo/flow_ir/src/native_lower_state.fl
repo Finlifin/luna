@@ -406,6 +406,166 @@ impl:state FlowLowerer {
         false
     }
 
+    fn is_inline_const_int(*self, fv: FlowValId) -> bool {
+        return false while not fv.is_node_out();
+        let id? = FlowNodeId.from_index(fv.slot_index()) else { return false; }
+        let hot? = self.graph.hot_row(id) else { return false; }
+        hot.op == .const_int and not hot.flags.is_packet and not hot.flags.is_dead
+    }
+
+    fn resolve_param_index(*self, ptr_val: FlowValId) -> ?u32 {
+        var cur = ptr_val;
+        for _ in 0usize..8usize {
+            if cur.is_region_arg() {
+                for p in 0usize..self.param_root_vals.len() {
+                    if self.param_root_vals.get(p) == cur {
+                        let pty = self.unit.*.params[p].ty.*.term();
+                        return p.as(u32) while self.fc.*.pool.is_thin_pointer(pty);
+                        return null;
+                    }
+                }
+                return null;
+            }
+            let nid = FlowNodeId.from_index(cur.slot_index())?;
+            let hot = self.graph.hot_row(nid)?;
+            return null while hot.flags.is_dead or not hot.flags.is_packet or hot.flags.is_volatile;
+            let pkt = self.graph.decode_packet(nid)?;
+            hot.op match {
+                .ptr_field or .ptr_elem => {
+                    return null while pkt.val_in.len_usize() < 1usize;
+                    cur = self.graph.packet_val_in(pkt, 0usize)?;
+                },
+                .scalar_conv => {
+                    return null while pkt.val_in.len_usize() != 1usize
+                        or self.graph.packet_aux(pkt, 0usize).unwrap_or(1u32) != 0u32;
+                    cur = self.graph.packet_val_in(pkt, 0usize)?;
+                },
+                .int_binary => {
+                    return null while pkt.val_in.len_usize() != 2usize
+                        or self.graph.packet_aux(pkt, 0usize) != FlowIntBinOp.int_add.code();
+                    let lhs = self.graph.packet_val_in(pkt, 0usize)?;
+                    let rhs = self.graph.packet_val_in(pkt, 1usize)?;
+                    if self.is_inline_const_int(rhs) {
+                        cur = lhs;
+                        continue;
+                    }
+                    if self.is_inline_const_int(lhs) {
+                        cur = rhs;
+                        continue;
+                    }
+                    return null;
+                },
+                _ => return null,
+            }
+        }
+        null
+    }
+
+    fn mem_access_chain(*self, ptr_val: FlowValId, is_store: bool, is_volatile: bool) -> ?StateChainId {
+        if is_volatile {
+            return self.state_plan.volatile_chain.*.unwrap_or(self.state_plan.fallback_mem_chain());
+        }
+        if self.resolve_param_index(ptr_val) is pidx? do {
+            if self.state_plan.access_for_param(pidx) is acc? do {
+                if is_store {
+                    acc match {
+                        .disjoint_chain(cid) => return cid,
+                        .shared_mutable(cid) => return cid,
+                        .volatile_chain(cid) => return cid,
+                        .pure_readonly => return self.state_plan.fallback_mem_chain(),
+                    }
+                } else {
+                    acc match {
+                        .pure_readonly => return null,
+                        .disjoint_chain(cid) => return cid,
+                        .shared_mutable(cid) => return cid,
+                        .volatile_chain(cid) => return cid,
+                    }
+                }
+            }
+        }
+        self.state_plan.fallback_mem_chain()
+    }
+
+    fn push_unique_chain(chains: *Vec<StateChainId>, cid: StateChainId) {
+        for i in 0usize..chains.len() {
+            return while chains[i].* == cid;
+        }
+        chains.push(cid);
+    }
+
+    fn push_all_disjoint_param_chains(*self, chains: *Vec<StateChainId>) {
+        let parts = self.state_plan.param_partitions.as_slice();
+        for i in 0usize..parts.len() {
+            if parts[i].access.* is .disjoint_chain(cid) do {
+                Self.push_unique_chain(chains, cid);
+            }
+        }
+    }
+
+    -- Compute conservative call state-edge clobber set:
+    --   - Proven readonly direct calls (`is_pure + no_sync + no_free + !non_direct_effect`)
+    --     omit `io_chain` and thread `fallback_mem_chain` plus any passed disjoint param chains.
+    --   - Non-readonly / unknown-write-set / indirect / dyn calls thread `io_chain`,
+    --     `fallback_mem_chain`, and conservatively all clobberable disjoint param chains so
+    --     no downstream pass can reorder loads/stores across a call clobber.
+    fn call_state_chains(
+        *self,
+        args: Slice<FlowValId>,
+        origin: ?IirInstId,
+        is_opaque_or_indirect: bool,
+    ) -> Vec<StateChainId> {
+        var chains = Vec<StateChainId>.new();
+        let cs_flags: ?luna_fcu.VerifyFlags = if not is_opaque_or_indirect {
+            if origin is inst? do { self.state_plan.callsite_flags(inst.index()) } else { null }
+        } else {
+            null
+        }
+        let is_readonly_call = if cs_flags is cf? do {
+            cf.is_pure
+                and cf.no_sync
+                and cf.no_free
+                and not cf.has_non_direct_effect
+                and not cf.conservative_fallback
+        } else {
+            false
+        }
+        let is_scoped_direct = if cs_flags is cf? do {
+            cf.no_sync and cf.no_free and not cf.has_non_direct_effect and not cf.conservative_fallback
+        } else {
+            false
+        }
+        if not is_readonly_call {
+            Self.push_unique_chain(chains.ref, self.state_plan.io_chain.*);
+        }
+        Self.push_unique_chain(chains.ref, self.state_plan.fallback_mem_chain());
+        if self.state_plan.disjoint_count.* > 1u32 {
+            if is_opaque_or_indirect or not is_scoped_direct {
+                self.push_all_disjoint_param_chains(chains.ref);
+            } else {
+                var unknown_ptr_arg = false;
+                for i in 0usize..args.len() {
+                    let av = args[i].*;
+                    if self.resolve_param_index(av) is pidx? do {
+                        if self.state_plan.access_for_param(pidx) is .disjoint_chain(cid)? do {
+                            Self.push_unique_chain(chains.ref, cid);
+                        }
+                    } else if self.graph.value_type(av) is vty? do {
+                        if not ho_dosl.is_preinterned_scalar_term(vty.term()) {
+                            unknown_ptr_arg = true;
+                        }
+                    } else {
+                        unknown_ptr_arg = true;
+                    }
+                }
+                if unknown_ptr_arg {
+                    self.push_all_disjoint_param_chains(chains.ref);
+                }
+            }
+        }
+        chains
+    }
+
     fn emit_mem_load(
         *self,
         rid: FlowRegionId,
@@ -464,8 +624,12 @@ impl:state FlowLowerer {
             }
             return result;
         }
-        let chain = self.state_plan.fallback_mem_chain();
-        let st = [chain];
+        let chain_opt: ?StateChainId = if immutable and proven_readable and not is_volatile {
+            null
+        } else {
+            self.mem_access_chain(ptr_val, false, is_volatile)
+        }
+        let st = [chain_opt.unwrap_or(self.state_plan.fallback_mem_chain())];
         let vin = [ptr_val];
         let single_ty = [ty];
         let vout = if is_void_or_unit_term(ty.term()) {
@@ -474,9 +638,9 @@ impl:state FlowLowerer {
             single_ty.as_slice()
         }
         let aux = [disp'bitvec.as(u32), width_hint];
-        let stable_read = immutable and proven_readable and not is_volatile;
-        let states = if stable_read { Slice<StateChainId>.empty() } else { st.as_slice() }
-        var flags = if stable_read { FlowNodeFlags.PURE_PACKET } else { FlowNodeFlags.STATEFUL_PACKET }
+        let detached = chain_opt.is_none();
+        let states = if detached { Slice<StateChainId>.empty() } else { st.as_slice() }
+        var flags = if detached { FlowNodeFlags.PURE_PACKET } else { FlowNodeFlags.STATEFUL_PACKET }
         flags.no_trap = proven_readable and not is_volatile;
         if is_volatile {
             flags = flags.with_volatile(true);
@@ -548,8 +712,20 @@ impl:state FlowLowerer {
             }
             return;
         }
-        let chain = self.state_plan.fallback_mem_chain();
-        let st = [chain];
+        let dst_chain =
+            self.mem_access_chain(ptr_val, true, is_volatile).unwrap_or(self.state_plan.fallback_mem_chain());
+        let src_chain_opt: ?StateChainId = if width_hint > 8u32 {
+            self.mem_access_chain(val, false, is_volatile)
+        } else {
+            null
+        }
+        let st2 = [dst_chain, src_chain_opt.unwrap_or(dst_chain)];
+        let st_len = if src_chain_opt is sc? do {
+            if sc != dst_chain { 2usize } else { 1usize }
+        } else {
+            1usize
+        }
+        let st_slice = st2.as_slice().slice(0usize, st_len).unwrap();
         let vin = [ptr_val, val];
         let aux = [disp'bitvec.as(u32), width_hint];
         var flags = FlowNodeFlags.STATEFUL_PACKET;
@@ -564,9 +740,9 @@ impl:state FlowLowerer {
                     flags,
                     self.ty_unit.*,
                     vin.as_slice(),
-                    st.as_slice(),
+                    st_slice,
                     Slice<TypeId>.empty(),
-                    st.as_slice(),
+                    st_slice,
                     aux.as_slice(),
                     span,
                     origin,
@@ -736,10 +912,20 @@ impl:state FlowLowerer {
         origin: ?IirInstId,
         .lane_bits: u32 = 8u32,
     ) -> FlowValId {
-        let chain = self.state_plan.fallback_mem_chain();
-        let st = [chain];
-        let single_ty = [ty];
         let is_store = mode == 2u32 or mode == 3u32 or mode == 5u32;
+        let chain_opt: ?StateChainId = if not vin.is_empty() {
+            self.mem_access_chain(vin[0usize].*, is_store, false)
+        } else {
+            self.state_plan.fallback_mem_chain()
+        }
+        let st = [chain_opt.unwrap_or(self.state_plan.fallback_mem_chain())];
+        let detached = not is_store and chain_opt.is_none();
+        let st_slice = if detached { Slice<StateChainId>.empty() } else { st.as_slice() }
+        var simd_flags = if detached { FlowNodeFlags.PURE_PACKET } else { FlowNodeFlags.STATEFUL_PACKET }
+        if detached {
+            simd_flags.no_trap = false;
+        }
+        let single_ty = [ty];
         let vout = if is_store or is_void_or_unit_term(ty.term()) {
             Slice<TypeId>.empty()
         } else {
@@ -751,12 +937,12 @@ impl:state FlowLowerer {
                 .emit_packet(
                     rid,
                     .simd_mem,
-                    FlowNodeFlags.STATEFUL_PACKET,
+                    simd_flags,
                     if is_store { self.ty_unit.* } else { ty },
                     vin,
-                    st.as_slice(),
+                    st_slice,
                     vout,
-                    st.as_slice(),
+                    st_slice,
                     aux.as_slice(),
                     span,
                     origin,
@@ -845,7 +1031,7 @@ impl:state FlowLowerer {
     ) -> FlowValId {
         let flags = FlowNodeFlags.STATEFUL_PACKET.with_call_abi(abi);
         let imp_idx = self.intern_import(callee_sym);
-        let st = [self.state_plan.io_chain.*];
+        let st = self.call_state_chains(args, origin, false);
         let single_ty = [ty];
         let vout = if is_void_or_unit_term(ty.term()) {
             Slice<TypeId>.empty()
@@ -1068,6 +1254,46 @@ impl:state FlowLowerer {
         }
     }
 
+    fn collect_child_state_chains(
+        *self,
+        child_rids: Slice<FlowRegionId>,
+        force_stateful: bool,
+    ) -> Vec<StateChainId> {
+        var chains = Vec<StateChainId>.new();
+        var needs_control_defaults = force_stateful;
+        for i in 0usize..child_rids.len() {
+            let idx = child_rids[i].*.index();
+            continue while idx >= self.region_nodes.len();
+            let list = self.region_nodes[idx];
+            for k in 0usize..list.len() {
+                let nid? = FlowNodeId.new(list.get(k).unwrap()) else { continue; }
+                let hot? = self.graph.hot_row(nid) else { continue; }
+                if hot.op == .early_exit or hot.op == .runtime_trap {
+                    needs_control_defaults = true;
+                }
+                continue while not hot.flags.has_state_edge or not hot.flags.is_packet;
+                let pkt? = self.graph.decode_packet(nid) else { continue; }
+                for s in 0usize..pkt.state_in.len_usize() {
+                    if self.graph.packet_state_in(pkt, s) is cid? do {
+                        Self.push_unique_chain(chains.ref, cid);
+                    }
+                }
+                for s in 0usize..pkt.state_out.len_usize() {
+                    if self.graph.packet_state_out(pkt, s) is cid? do {
+                        Self.push_unique_chain(chains.ref, cid);
+                    }
+                }
+            }
+        }
+        if needs_control_defaults {
+            let pair = self.control_state_chains();
+            for s in 0usize..pair.count {
+                Self.push_unique_chain(chains.ref, pair.chains[s].*);
+            }
+        }
+        chains
+    }
+
     -- Emit structured control (`gamma_branch` / `gamma_switch` / `theta_loop`) with full
     -- memory/IO state edges whenever any child region touches memory or effects.
     fn emit_structured_control(
@@ -1083,12 +1309,19 @@ impl:state FlowLowerer {
         origin: ?IirInstId,
         .result_ty: ?TypeId = null,
     ) -> !LoweringErr FlowNodeId {
-        var stateful = force_stateful;
+        var collected = self.collect_child_state_chains(child_rids, force_stateful);
+        var stateful = force_stateful or not collected.is_empty();
         if not stateful {
             for i in 0usize..child_rids.len() {
                 if self.region_is_stateful(child_rids[i].*) {
                     stateful = true;
                     break;
+                }
+            }
+            if stateful {
+                let pair = self.control_state_chains();
+                for s in 0usize..pair.count {
+                    Self.push_unique_chain(collected.ref, pair.chains[s].*);
                 }
             }
         }
@@ -1100,17 +1333,13 @@ impl:state FlowLowerer {
                 }
             }
         }
-        let pair = self.control_state_chains();
-        let ch = pair.chains;
-        let ch_all = ch.as_slice();
-        let chains_slice = ch_all.slice(0usize, pair.count).unwrap();
         let st_slice = if stateful {
             flags.has_state_edge = true;
             flags.no_trap = false;
             if flags.purity_bits > 1u3 {
                 flags.purity_bits = 1u3;
             }
-            chains_slice
+            collected.as_slice()
         } else {
             Slice<StateChainId>.empty()
         }
@@ -1134,9 +1363,11 @@ impl:state FlowLowerer {
 
         var child_st = ExtraSlice.EMPTY;
         if stateful {
-            let st_words = [ch[0usize].*.raw_u32(), ch[1usize].*.raw_u32()];
-            let st_words_all = st_words.as_slice();
-            child_st = self.graph.push_extra_words(st_words_all.slice(0usize, pair.count).unwrap());
+            var st_words = Vec<u32>.with_capacity(collected.len());
+            for s in 0usize..collected.len() {
+                st_words.push(collected[s].*.raw_u32());
+            }
+            child_st = self.graph.push_extra_words(st_words.as_slice());
         }
         for i in 0usize..count {
             let crid = if count <= inline_ids.len() { inline_ids[i].* } else { extra_ids[i].* }
