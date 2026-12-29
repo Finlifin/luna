@@ -297,6 +297,7 @@ pub mod math {
             next_permutation,
             prev_permutation,
         }
+        pub use numeric.algo.sampling.{SampleErr, reservoir_sample, sample, shuffle}
         pub use numeric.algo.scan.{adjacent_difference, exclusive_scan, inclusive_scan, inner_product, transform_reduce}
         pub use numeric.algo.search.{
             BinarySearch,

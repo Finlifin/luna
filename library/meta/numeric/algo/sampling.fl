@@ -1,0 +1,60 @@
+use List;
+use builtin.{Integer, Type}
+
+pub enum SampleErr {
+    InvalidCount,
+    InvalidDraw,
+}
+
+-- Partial Fisher-Yates. A draw must be uniform on [0, bound).
+pub comptime fn sample(
+    values: List<T>,
+    count: Integer,
+    lambda draw: %c comptime fn(Integer) -> Integer,
+) -> !SampleErr List<T> where T, c: Type.vars.Closure {
+    return error SampleErr.InvalidCount while count < 0 or count > values.len();
+    var work = values;
+    for i in 0..count {
+        let bound = values.len() - i;
+        break while bound == 1;
+        let offset = draw(bound);
+        return error SampleErr.InvalidDraw while offset < 0 or offset >= bound;
+        let old = work.set(i, work[i + offset]).unwrap();
+        work.set(i + offset, old).unwrap();
+    }
+    work.sliced(0, count).unwrap()
+}
+
+pub comptime fn shuffle(values: List<T>, lambda draw: %c comptime fn(Integer) -> Integer) -> !SampleErr List<T> where T, c: Type.vars.Closure {
+    sample(values, values.len(), draw)
+}
+
+-- Consume an unknown-length source in one pass. A zero-sized reservoir
+-- does not poll the producer or the random source.
+pub comptime fn reservoir_sample(
+    count: Integer,
+    next: %d comptime fn() -> ?T,
+    lambda draw: %c comptime fn(Integer) -> Integer,
+) -> !SampleErr List<T> where T, d: Type.vars.Closure, c: Type.vars.Closure {
+    return error SampleErr.InvalidCount while count < 0;
+    var output: List<T> = [];
+    return output while count == 0;
+    var seen: Integer = 0;
+    while true {
+        let item = next() match {
+            value? => value,
+            null => break,
+        }
+        if seen < count {
+            output.push(item);
+        } else {
+            let slot = draw(seen + 1);
+            return error SampleErr.InvalidDraw while slot < 0 or slot > seen;
+            if slot < count {
+                output.set(slot, item).unwrap();
+            }
+        }
+        seen = seen + 1;
+    }
+    output
+}

@@ -202,3 +202,14 @@ a·x + b·y = g ≥ 0 的 (g, x, y)。`is_prime` 对 usize 做试除判定。
 公共子序列与编辑距离用动态规划。仅需公共子序列长度时使用单行版本，
 重建下标时使用完整后缀表。递增子序列通过二分定位各长度的最小尾项。
 有多个最优解时只返回其中一个。
+
+## 抽样
+
+调用方提供 `draw(bound)`，应在 `0..bound` 中均匀抽取下标。越界返回
+`SampleErr.InvalidDraw`，此前的交换或替换仍然生效。`sample(values, k, draw)`
+按部分 Fisher–Yates 洗牌，把无放回样本放到前 k 个槽；k 超过长度时返回
+`InvalidCount` 且不写入。`shuffle(values, draw)` 打乱整个切片。
+
+`reservoir_sample(out.ref, next, draw)` 通过 `next() -> ?T` 单遍消费未知长度的
+数据流，用已初始化的切片作为蓄水池。返回实际填充的前缀长度，替换或未选中的
+值正常清理。容量为零时不调用两个回调。计数超过 usize 时返回 `CountOverflow`。

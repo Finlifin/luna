@@ -219,3 +219,11 @@ indices into the first input. Increasing means strictly increasing. The
 corresponding `_length` functions avoid reconstructing the indices.
 All workspace is local to the comptime invocation. List updates and
 comparisons consume the usual comptime budget.
+
+### Sampling
+
+Pass a comptime `draw(bound)` that returns a uniform index in `0..bound`.
+`sample(values, k, draw)` returns k items without replacement. `shuffle`
+returns a full permutation. `reservoir_sample(k, next, draw)` consumes
+`next() -> ?T` until exhaustion and returns at most k items. A zero capacity
+makes no calls. Invalid counts and out-of-range draws yield `SampleErr`.

@@ -1,0 +1,107 @@
+use builtin.math.algo as rt;
+use builtin.math.algo.SampleErr;
+use meta.math.algo as ct;
+
+test partial_and_full_shuffle {
+    var a = [1i32, 2i32, 3i32, 4i32];
+    rt.sample(a.as_slice(), 2usize, |bound| bound - 1usize).unwrap();
+    std.panic.assert(a[0usize].* == 4i32 and a[1usize].* == 1i32);
+    rt.shuffle(a.as_slice(), |bound| 0usize).unwrap();
+    std.panic.assert(a[2usize].* == 3i32 and a[3usize].* == 2i32);
+    rt.sample(a.as_slice(), 5usize, |bound| 0usize) match {
+        error SampleErr.InvalidCount => {},
+        _ => std.process.abort(),
+    }
+    rt.shuffle(a.as_slice(), |bound| bound) match {
+        error SampleErr.InvalidDraw => {},
+        _ => std.process.abort(),
+    }
+}
+
+test bounded_reservoir {
+    var out = [0usize, 0usize];
+    var counter = 0usize;
+    let p = counter.ref;
+    let used =
+        rt
+            .reservoir_sample(
+                out.as_slice().ref,
+                || -> ?usize {
+                    return null while p.* == 5usize;
+                    p.* += 1usize;
+                    p.*
+                },
+                |bound| 0usize,
+            )
+            .unwrap();
+    std.panic.assert(used == 2usize and counter == 5usize and out[0usize].* == 5usize and out[1usize].* == 2usize);
+}
+
+comptime fn sampling() -> bool {
+    let a: meta.List<Integer> = [1, 2, 3, 4];
+    let chosen = ct.sample(a, 2, |bound| bound - 1).unwrap();
+    let shuffled = ct.shuffle(a, |bound| bound - 1).unwrap();
+    var counter: Integer = 0;
+    let reservoir =
+        ct
+            .reservoir_sample(
+                2,
+                || -> ?Integer {
+                    return null while counter == 5;
+                    counter = counter + 1;
+                    counter
+                },
+                |bound| 0,
+            )
+            .unwrap();
+    chosen == [4, 1]
+        and shuffled == [4, 1, 2, 3]
+        and reservoir == [5, 2]
+        and ct.shuffle(a, |bound| -1).is_err()
+        and ct.sample(a, -1, |bound| 0).is_err()
+}
+
+test list_sampling {
+    const ok = sampling();
+    std.panic.assert(ok);
+}
+
+test reservoir_owns_each_value_once {
+    var drops = 0usize;
+    let seen = drops.ref;
+    var counter = 0usize;
+    let p = counter.ref;
+    do {
+        var out = [Ticket { drops: seen }];
+        let used =
+            rt
+                .reservoir_sample(
+                    out.as_slice().ref,
+                    || -> ?Ticket {
+                        return null while p.* == 3usize;
+                        p.* += 1usize;
+                        Ticket { drops: seen }
+                    },
+                    |bound| bound - 1usize,
+                )
+                .unwrap();
+        std.panic.assert(used == 1usize);
+    }
+    std.panic.assert(drops == 4usize);
+}
+
+struct Ticket {
+    drops: *usize,
+}
+
+impl Drop for Ticket {
+    fn drop(*self) {
+        self.drops.*.* += 1usize;
+    }
+}
+
+test zero_capacity_does_not_poll {
+    var empty = Slice<u8>.empty();
+    let used = rt.reservoir_sample(empty.ref, || -> ?u8 { std.process.abort() }, |bound| -> usize { std.process.abort() }).unwrap();
+    std.panic.assert(used == 0usize);
+}
