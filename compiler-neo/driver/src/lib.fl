@@ -105,5 +105,7 @@ use native_rt_compile;
 use native_tests;
 use negative_tests;
 use overlay_tests;
+use p19_tasks_lock_tests;
 use semantic;
+use task_dag;
 use timings;
