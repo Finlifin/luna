@@ -11258,10 +11258,42 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     computation,
                     "an optional or error-result callable value",
                 );
-                if conversion == body_ir::ErrorConversion::Failure {
-                    for d in &mut deps {
-                        d.from_error_payload = true;
+                match conversion {
+                    body_ir::ErrorConversion::Failure => {
+                        for d in &mut deps {
+                            d.from_error_payload = true;
+                        }
                     }
+                    body_ir::ErrorConversion::Embed => {
+                        let comp_ty = if computation.is_some()
+                            && computation.index() < self.body.node_count()
+                        {
+                            self.body.ty(computation).core
+                        } else {
+                            TermId::ANY_TYPE
+                        };
+                        let carries = match self.pt.fcu.pool.view(comp_ty) {
+                            semantic_pool::TermData::ErrorResult { .. } => {
+                                error_result_errors_may_carry_dep(
+                                    self.pt.fcu,
+                                    comp_ty,
+                                    &self.view_protocol_traits,
+                                )
+                            }
+                            _ => false,
+                        };
+                        if carries {
+                            for d in &mut deps {
+                                d.from_error_payload = true;
+                            }
+                        }
+                    }
+                    body_ir::ErrorConversion::Success => {
+                        for d in &mut deps {
+                            d.from_error_payload = false;
+                        }
+                    }
+                    body_ir::ErrorConversion::Product => {}
                 }
                 deps
             }
@@ -16172,6 +16204,51 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         {
             self.add_opaque_capture_deps(state, call_expr, call_ret_ty, &mut ret_deps);
         }
+        // Proposal 0017 §6 (`!` and `&`): when a call returns a concrete error-qualified
+        // result whose error row may carry a view/closure, and the callee does not restrict
+        // reachability solely to success (`!ρ (&r A)`), returned dependencies may live in
+        // the error payload and must propagate `from_error_payload = true`.
+        let mut unwrapped_ret = call_ret_ty;
+        for _ in 0..8 {
+            match self.pt.fcu.pool.view(unwrapped_ret) {
+                semantic_pool::TermData::Computation { result, .. } => unwrapped_ret = result,
+                _ => break,
+            }
+        }
+        if matches!(
+            self.pt.fcu.pool.view(unwrapped_ret),
+            semantic_pool::TermData::ErrorResult { .. }
+        ) && error_result_errors_may_carry_dep(
+            self.pt.fcu,
+            unwrapped_ret,
+            &self.view_protocol_traits,
+        ) {
+            let callee_all_success_only = if callee_decl == self.body.header.decl {
+                !self.body.contracts.result_reachability.is_empty()
+                    && self
+                        .body
+                        .contracts
+                        .reachability_targets(self.body.extra)
+                        .all(|e| e.success_only)
+            } else if let Ok(Some(callee_body_arc)) = self
+                .provider
+                .body_for(self.pt, VerifyKey::Decl(callee_decl))
+            {
+                let callee_body = callee_body_arc.as_ref().as_ref();
+                !callee_body.contracts.result_reachability.is_empty()
+                    && callee_body
+                        .contracts
+                        .reachability_targets(callee_body.extra)
+                        .all(|e| e.success_only)
+            } else {
+                false
+            };
+            if !callee_all_success_only {
+                for d in &mut ret_deps {
+                    d.from_error_payload = true;
+                }
+            }
+        }
         ret_deps
     }
 
@@ -19203,10 +19280,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     (ok_ty, carries)
                 };
                 if scrutinee_is_ptr || branch_may_carry_dep {
+                    let mut branch_deps: DepSet = scrutinee_deps.iter().cloned().collect();
+                    if label.get().is_none() {
+                        for d in &mut branch_deps {
+                            d.from_error_payload = false;
+                        }
+                    }
                     self.bind_pattern_deps(
                         state,
                         inner,
-                        scrutinee_deps,
+                        &branch_deps,
                         scrutinee_node,
                         scrutinee_is_ptr,
                         true,

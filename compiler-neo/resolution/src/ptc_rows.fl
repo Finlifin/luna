@@ -1126,25 +1126,32 @@ fn check_rows(
             return .budget_exhausted while not g.tick();
             let sb = eff_sums.get_ref(b).unwrap();
             continue while not sa.tail_closed.* and not g.same(sa.tail_root.*, sb.tail_root.*);
+            var used_b = Vec<bool>.with_capacity(sb.ops.len());
+            for _ in 0usize..sb.ops.len() {
+                used_b.push(false);
+            }
             var subset = true;
             for oa in 0usize..sa.ops.len() {
                 let ea = sa.ops.get(oa).unwrap();
                 var found = false;
                 for ob in 0usize..sb.ops.len() {
+                    continue while used_b.get(ob).unwrap();
                     let eb = sb.ops.get(ob).unwrap();
                     if
-                        effect_ops_equal(
-                            g,
-                            ea.op,
-                            sa.op_args.as_slice(),
-                            ea.args_start,
-                            ea.args_len,
-                            eb.op,
-                            sb.op_args.as_slice(),
-                            eb.args_start,
-                            eb.args_len,
-                        )
+                        ea.layer <= eb.layer
+                            and effect_ops_equal(
+                                g,
+                                ea.op,
+                                sa.op_args.as_slice(),
+                                ea.args_start,
+                                ea.args_len,
+                                eb.op,
+                                sb.op_args.as_slice(),
+                                eb.args_start,
+                                eb.args_len,
+                            )
                     {
+                        used_b.set(ob, true);
                         found = true;
                         break;
                     }
@@ -1183,7 +1190,26 @@ fn check_rows(
             if sb.tail_closed.* {
                 for oa in 0usize..sa.ops.len() {
                     let ea = sa.ops.get(oa).unwrap();
-                    var absent = true;
+                    var required_layers = 0usize;
+                    for oak in 0usize..sa.ops.len() {
+                        let eak = sa.ops.get(oak).unwrap();
+                        if
+                            effect_ops_equal(
+                                g,
+                                ea.op,
+                                sa.op_args.as_slice(),
+                                ea.args_start,
+                                ea.args_len,
+                                eak.op,
+                                sa.op_args.as_slice(),
+                                eak.args_start,
+                                eak.args_len,
+                            )
+                        {
+                            required_layers += 1usize;
+                        }
+                    }
+                    var compatible_in_b = 0usize;
                     for ob in 0usize..sb.ops.len() {
                         let eb = sb.ops.get(ob).unwrap();
                         if
@@ -1200,11 +1226,10 @@ fn check_rows(
                                 eb.args_len,
                             )
                         {
-                            absent = false;
-                            break;
+                            compatible_in_b += 1usize;
                         }
                     }
-                    return .conflict while absent;
+                    return .conflict while compatible_in_b == 0usize or required_layers > compatible_in_b;
                 }
             }
         } else {

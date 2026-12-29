@@ -55,7 +55,9 @@ fn scalar(pool: *SemanticPool, result: TermId) -> bool {
                 item = inner;
             },
             .primitive_bitvec => return true,
-            .primitive => return item != TermId.ty_str and item != TermId.ty_memory_view,
+            .primitive => return item != TermId.ty_str
+                and item != TermId.ty_memory_view
+                and item != TermId.ty_continuation,
             _ => return false,
         }
     }

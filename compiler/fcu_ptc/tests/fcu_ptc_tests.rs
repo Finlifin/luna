@@ -2275,5 +2275,56 @@ fn proposal_0017_effect_row_layering_and_inequality_retraction() {
         ),
         QueryOutcome::Refuted
     );
+    // Layered EffectRowSubset: under `T == U`, `#ask<T> #ask<U>` (2 layers) is NOT
+    // a subset of `#ask<T>` (1 layer), while `#ask<T>` IS a subset of `#ask<T> #ask<U>`!
+    assert_eq!(
+        stack.entails(
+            &mut world,
+            &Formula::effect_row_subset(stacked_tu, single_t),
+            budget
+        ),
+        QueryOutcome::Refuted
+    );
+    assert_eq!(
+        stack.entails(
+            &mut world,
+            &Formula::effect_row_subset(single_t, stacked_tu),
+            budget
+        ),
+        QueryOutcome::Valid
+    );
     stack.rollback(cp2);
+
+    // Without `T != U`, `#ask<T> #ask<U>` is NOT known to be a subset of `#[ask<T>, ask<U>]`;
+    // under `T != U` it becomes Valid and retracts back to Unknown on rollback.
+    assert_eq!(
+        stack.entails(
+            &mut world,
+            &Formula::effect_row_subset(stacked_tu, single_tu),
+            budget
+        ),
+        QueryOutcome::Unknown
+    );
+    let cp3 = stack.checkpoint();
+    stack.assume(Formula::type_neq(
+        TypeRef::from_closed(t),
+        TypeRef::from_closed(u),
+    ));
+    assert_eq!(
+        stack.entails(
+            &mut world,
+            &Formula::effect_row_subset(stacked_tu, single_tu),
+            budget
+        ),
+        QueryOutcome::Valid
+    );
+    stack.rollback(cp3);
+    assert_eq!(
+        stack.entails(
+            &mut world,
+            &Formula::effect_row_subset(stacked_tu, single_tu),
+            budget
+        ),
+        QueryOutcome::Unknown
+    );
 }

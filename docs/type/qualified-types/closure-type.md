@@ -185,11 +185,11 @@ Two additional boundaries frequently arise when working with `%c T`:
 ```flurry
 trait Marker {}
 
--- Rejected: closure-qualified types cannot be the subject of user impl blocks
+-- Rejected: closure modal types cannot be the subject of user impl blocks
 impl Marker for %{offset: u32} fn(u32) -> u32 {}
 ```
 
-Neither a concrete `impl` nor a blanket `impl Marker for T where T {}` grants user-defined `impl` eligibility to closure-qualified types; closure invocation and built-in capabilities are supplied solely by language rules.
+Neither a concrete `impl` nor a blanket `impl Marker for T where T {}` grants user-defined `impl` eligibility to closure modal types; closure invocation and built-in capabilities are supplied solely by language rules.
 
 ### Non-Function Environment Qualification
 

@@ -1558,6 +1558,28 @@ impl DependencyGraph {
         }
     }
 
+    fn transfer_buffer_owner(*self, from: LocalIdx, to: LocalIdx) {
+        return while from == to or self.edges.is_empty();
+        let from_ord = from.raw_u32();
+        let to_ord = to.raw_u32();
+        var changed = false;
+        for i in 0usize..self.edges.len() {
+            var link = self.edges[i].*;
+            if
+                link.place.root == .stack
+                    and link.place.ordinal == from_ord
+                    and (link.place.projection.is_some() or link.place.indirect != 0u32)
+            {
+                link.place.ordinal = to_ord;
+                self.edges.set(i, link);
+                changed = true;
+            }
+        }
+        if changed {
+            self.origins_index.heads.clear();
+        }
+    }
+
     fn depend(
         *self,
         slot: Slot,

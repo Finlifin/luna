@@ -1147,3 +1147,89 @@ fn bad(s: str) -> i32 {
         &["E7402"],
     );
 }
+
+#[test]
+fn p17_audit_soundness_boundaries() {
+    // 1. User `moved_x match { _ => ... }` on a moved affine local MUST be rejected (`E7402`).
+    assert_check_rejects(
+        "p17_audit_moved_affine_wild_match_rejected",
+        r#"
+struct Res { v: i32, }
+fn take(r: Res) -> i32 { r.v }
+fn bad() -> i32 {
+    let r = Res { v: 1i32 };
+    let a = take(r);
+    let b = r match {
+        _ => 2i32,
+    };
+    a + b
+}
+"#,
+        &["E7402"],
+    );
+
+    // 2. Omitting a required generic `quote ctx: lift *T` (no default value) MUST reject with `E2267`.
+    assert_check_rejects(
+        "p17_audit_missing_generic_required_quote_rejected",
+        r#"
+struct Boxed { n: u32, }
+fn read_ctx() -> u32 where T: Type, quote ctx: lift *T { 1u32 }
+fn bad() -> u32 {
+    read_ctx<Boxed>()
+}
+"#,
+        &["E2267"],
+    );
+
+    // 3. Forwarding a call returning `&s !ViewErr str` into `!ViewErr &s str` MUST be rejected (`E7304`),
+    //    both via `!` propagation and via direct tail return, while recovering the error or forwarding
+    //    a success-only callee is accepted.
+    assert_check_rejects(
+        "p17_audit_forwarded_call_prop_err_payload_rejected",
+        r#"
+enum ViewErr { Bad(str), }
+pub fn make_err(s: str) -> &s !ViewErr str { error ViewErr.Bad(s) }
+pub fn bad(s: str) -> !ViewErr &s str {
+    let v = make_err(s)!;
+    v
+}
+"#,
+        &["E7304"],
+    );
+
+    assert_check_rejects(
+        "p17_audit_forwarded_call_direct_err_payload_rejected",
+        r#"
+enum ViewErr { Bad(str), }
+pub fn make_err(s: str) -> &s !ViewErr str { error ViewErr.Bad(s) }
+pub fn bad(s: str) -> !ViewErr &s str {
+    make_err(s)
+}
+"#,
+        &["E7304"],
+    );
+
+    let ok_src = r#"
+enum ViewErr { Bad(str), }
+enum CodeErr { Failed, }
+pub fn make_err(s: str) -> &s !ViewErr str { error ViewErr.Bad(s) }
+pub fn ok_only(ok: bool, s: str) -> !ViewErr &s str {
+    if ok { s } else { error ViewErr.Bad("static") }
+}
+pub fn forward_ok_only(ok: bool, s: str) -> !ViewErr &s str {
+    ok_only(ok, s)
+}
+pub fn recover_err(s: str) -> !CodeErr &s str {
+    let v = make_err(s)! {
+        ViewErr.Bad(_) => return error CodeErr.Failed,
+    };
+    v
+}
+fn main() -> i32 {
+    let a = forward_ok_only(true, "hi")! { ViewErr.Bad(_) => "", };
+    let b = recover_err("yo")! { CodeErr.Failed => "ok", };
+    if a.len() == 2usize and b.len() == 2usize { 0i32 } else { 1i32 }
+}
+"#;
+    build_and_run_o0_and_o2("p17_audit_forwarded_err_positive", ok_src, 0);
+}

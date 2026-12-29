@@ -778,10 +778,18 @@ pub fn check_rows<W: PtcQueryWorld + ?Sized>(
             if !(sa.tail_closed || egraph.same_class(sa.tail_root, sb.tail_root)) {
                 continue;
             }
-            let subset = sa.ops.iter().all(|(op_a, args_a, _)| {
-                sb.ops
-                    .iter()
-                    .any(|(op_b, args_b, _)| effect_ops_equal(egraph, *op_a, args_a, *op_b, args_b))
+            let mut used: SmallVec<[bool; 8]> = smallvec::smallvec![false; sb.ops.len()];
+            let subset = sa.ops.iter().all(|(op_a, args_a, layer_a)| {
+                for (j, (op_b, args_b, layer_b)) in sb.ops.iter().enumerate() {
+                    if !used[j]
+                        && *layer_a <= *layer_b
+                        && effect_ops_equal(egraph, *op_a, args_a, *op_b, args_b)
+                    {
+                        used[j] = true;
+                        return true;
+                    }
+                }
+                false
             });
             if subset {
                 eff_sub_adj.entry(a).or_default().insert(b);
@@ -804,6 +812,27 @@ pub fn check_rows<W: PtcQueryWorld + ?Sized>(
                     effect_ops_provably_distinct(egraph, *op_a, args_a, *op_b, args_b)
                 });
                 if provably_absent {
+                    return Ok(RowStatus::Conflict);
+                }
+            }
+            // If `sa` stacks more EUF-equal layers of a single op class than closed `sb`
+            // can possibly supply (even after merging all non-distinct entries in `sb`),
+            // `sa ⊆ sb` is impossible. Note: do NOT conflict solely on `layer_a > layer_b`
+            // when `sa`'s lower layer may turn out distinct from `op_a` (allowing compression).
+            for (op_a, args_a, _) in &sa.ops {
+                let required_layers = sa
+                    .ops
+                    .iter()
+                    .filter(|(d, a_args, _)| effect_ops_equal(egraph, *op_a, args_a, *d, a_args))
+                    .count();
+                let compatible_in_b = sb
+                    .ops
+                    .iter()
+                    .filter(|(d, b_args, _)| {
+                        !effect_ops_provably_distinct(egraph, *op_a, args_a, *d, b_args)
+                    })
+                    .count();
+                if required_layers > compatible_in_b {
                     return Ok(RowStatus::Conflict);
                 }
             }

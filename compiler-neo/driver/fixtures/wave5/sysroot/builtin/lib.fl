@@ -7,6 +7,7 @@ pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin;
 pub mod prelude {
     pub spec fn read(...views: MemoryView) -> MemoryEffect;
     pub spec fn write(...views: MemoryView) -> MemoryEffect;
+    pub spec fn kill(...views: MemoryView) -> MemoryEffect;
     pub spec fn connect(holder: MemoryView, target: MemoryView) -> MemoryEffect;
     pub spec fn system() -> MemoryEffect;
 }

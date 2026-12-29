@@ -2194,7 +2194,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     ExprView::Local(l)
                         if !self.local_is_copy.get(l.index()).copied().unwrap_or(true) =>
                     {
-                        if !unconditional_wild_match {
+                        let synthetic_error_scrutinee =
+                            self.body.locals.get(l.index()).is_some_and(|slot| {
+                                slot.name.is_none()
+                                    && !slot.flags.contains(body_ir::LocalFlags::PARAM)
+                            });
+                        if !(unconditional_wild_match && synthetic_error_scrutinee) {
                             self.check_local_readable(state, l, None, value);
                         }
                         Some(l)

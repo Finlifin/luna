@@ -1398,6 +1398,12 @@ impl Analysis {
                 graph.invalidate(address, id, .layout_only = true);
                 graph.reset(.local(local));
                 graph.transfer(.register(value), .local(local), id, .preserve = true)!;
+                let src_view = BodyExprView<.body = body> { id: value }
+                if src_view is .local_read(src_local) do {
+                    if not self.copy_locals.get(src_local.index()).unwrap_or(false) {
+                        graph.transfer_buffer_owner(src_local, local);
+                    }
+                }
                 graph.set_isolated(local, iso);
                 self.bind_source(graph, cfg, id)!;
                 if self.root.* == id {
@@ -1479,6 +1485,12 @@ impl Analysis {
                 graph.invalidate(address, id, .layout_only = true);
                 graph.reset(.local(local));
                 graph.transfer(.register(value), .local(local), id, .preserve = true)!;
+                let src_view = BodyExprView<.body = body> { id: value }
+                if src_view is .local_read(src_local) do {
+                    if not self.copy_locals.get(src_local.index()).unwrap_or(false) {
+                        graph.transfer_buffer_owner(src_local, local);
+                    }
+                }
                 graph.set_isolated(local, iso);
             },
 
@@ -1778,6 +1790,7 @@ impl Analysis {
                 if not element_origins.dependency_free(self.fc.*, result, .transported = true) {
                     self.effects(graph, handlers, computation, id)!;
                 }
+                graph.invalidate(Place { root: .temporary, ordinal: id.raw_u32() }, id);
             },
 
             .call(.intrinsic { inputs, checked_op, ... }) => {

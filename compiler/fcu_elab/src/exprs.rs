@@ -18834,10 +18834,6 @@ fn finish_decl_call_with_carried_env(
                     let is_default_alloc_domain = inner == TermId::ANY_TYPE
                         || matches!(
                             elab.pool().view(inner),
-                            TermData::Bound { .. } | TermData::Rigid { .. }
-                        )
-                        || matches!(
-                            elab.pool().view(inner),
                             TermData::Nominal { decl: d, .. }
                                 if elab.pt.fcu.protocols.default_allocator_decl == Some(d)
                                     || elab.pt.fcu.decls.meta(d).is_some_and(|m| {
@@ -18965,10 +18961,6 @@ fn finish_decl_call_with_carried_env(
                     _ => carrier,
                 };
                 let is_default_alloc_domain = inner == TermId::ANY_TYPE
-                    || matches!(
-                        elab.pool().view(inner),
-                        TermData::Bound { .. } | TermData::Rigid { .. }
-                    )
                     || matches!(
                         elab.pool().view(inner),
                         TermData::Nominal { decl: d, .. }

@@ -270,6 +270,33 @@ fn collect_inline_guards(
 
 -- True iff `pat` consumes (moves) at least one non-Copy (affine) binding from
 -- its scrutinee. Wildcards, observations, and `Copy` bindings return false.
+fn pattern_reads_value(body: *BodyIr, pat: PatId, depth: usize) -> bool {
+    return true while depth >= 256usize;
+    let node = pattern_tree.Node.read(body, pat)! {
+        _ => return true,
+    }
+    node.op match {
+        .wild => false,
+        .error_result or .guard or .remap => {
+            return false while node.children == 0usize;
+            let child = node.child(body, 0usize)! {
+                _ => return true,
+            }
+            pattern_reads_value(body, child, depth + 1usize)
+        },
+        .or_op => {
+            for i in 0usize..node.children {
+                let child = node.child(body, i)! {
+                    _ => return true,
+                }
+                return true while pattern_reads_value(body, child, depth + 1usize);
+            }
+            false
+        },
+        _ => true,
+    }
+}
+
 fn pattern_consumes_affine(
     body: *BodyIr,
     pat: PatId,
@@ -1059,8 +1086,7 @@ impl Program {
                         for ai in row.arms.start_usize()..row.arms.end_usize() {
                             let arm = body.arms_slice()[ai].*;
                             continue while not arm.reachable;
-                            continue while not pattern_consumes_affine(body, arm.pattern, copy_locals, 0usize);
-                            if pre_consumes {
+                            if pre_consumes and pattern_reads_value(body, arm.pattern, 0usize) {
                                 return error VerifyErr
                                     .UseAfterMove(
                                         OwnershipIssue {
@@ -1070,7 +1096,11 @@ impl Program {
                                         },
                                     );
                             }
-                            if post_consumes and not graph.outgoing(arm.body).is_empty() {
+                            if
+                                post_consumes
+                                    and pattern_consumes_affine(body, arm.pattern, copy_locals, 0usize)
+                                    and not graph.outgoing(arm.body).is_empty()
+                            {
                                 return error VerifyErr
                                     .UseAfterMove(
                                         OwnershipIssue {
