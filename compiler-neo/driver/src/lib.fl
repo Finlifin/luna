@@ -1,10 +1,10 @@
 {-
     `luna_driver` — 统一编译驱动引擎显式导出入口。
 -}
-pub use diagnostics.{DiagnosticView, diagnostic_report, selected_report}
+pub use diagnostics.{DiagnosticView, diagnostic_report, emit_diag_json, selected_report}
 pub use engine.{DriverEngine, LockDriftKind}
 pub use frontend.FormatMode;
-pub use json_output.{diagnostic_details, json_quote}
+pub use json_output.{diagnostic_details, is_json_value, json_quote, write_envelope_header}
 pub use luna_iir.ArtifactKind;
 pub use native_attrs.feature_bit_for_name;
 pub use package_options.{InitKind, PackageOptions}
@@ -47,6 +47,7 @@ pub use target_backend.{
     mach_isa_mnemonic_fn,
     microarch_for_target,
     native_codegen_supported,
+    parse_target_spec,
     rt_arch_for_target,
     rt_os_for_target,
     select_track,

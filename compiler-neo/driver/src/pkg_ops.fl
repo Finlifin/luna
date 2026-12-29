@@ -5,11 +5,29 @@ use pkg_tests;
 use requests.{DriverErr, DriverResponse, PkgOpKind, SemanticRequest, SessionOptions}
 use std.prelude.*;
 
-fn response(text: String, ok: bool, json: bool) -> DriverResponse {
+fn kind_command_name(kind: PkgOpKind) -> str =
+    kind match {
+        .init_pkg => "init",
+        .new_pkg => "new",
+        .add_dep => "pkg add",
+        .tree_view => "pkg tree",
+        .lock_file => "pkg lock",
+        .metadata_view => "pkg info",
+        .clean_cache => "clean",
+    }
+
+fn response(command: str, text: String, ok: bool, json: bool, .raw_data: bool = false) -> DriverResponse {
     let payload = if json {
-        var out =
-            String.from_str(if ok { "{\"ok\":true,\"message\":" } else { "{\"ok\":false,\"error\":" });
-        json_output.json_quote(out.ref, text.as_str());
+        var out = String.new();
+        json_output.write_envelope_header(out.ref, command, ok);
+        out.push_str(",\"diagnostics\":[]");
+        if raw_data {
+            out.push_str(",\"data\":");
+            out.push_str(text.as_str().trim());
+        } else {
+            out.push_str(if ok { ",\"message\":" } else { ",\"error\":" });
+            json_output.json_quote(out.ref, text.as_str());
+        }
         out.push_str("}\n");
         out
     } else {
@@ -27,11 +45,12 @@ fn enforce(req: SemanticRequest, opts: SessionOptions) -> !DriverErr ?DriverResp
     let p = Project.load(req.path, true, "", true)!;
     let (ok, text) = lockfile.run(p.ref, true)!;
     return null while ok;
-    response(text, false, opts.format matches .json or .jsonl)
+    response("pkg lock", text, false, opts.format matches .json or .jsonl)
 }
 
 fn process(kind: PkgOpKind, req: SemanticRequest, opts: SessionOptions) -> !DriverErr DriverResponse {
     let json = opts.format matches .json or .jsonl;
+    let cmd_name = kind_command_name(kind);
     if opts.locked and (kind matches .tree_view or .metadata_view) {
         if (enforce(req, opts)!) is failure? do {
             return failure;
@@ -48,7 +67,7 @@ fn process(kind: PkgOpKind, req: SemanticRequest, opts: SessionOptions) -> !Driv
 
         .metadata_view => {
             let p = Project.load(req.path, true, "", true)!;
-            return response(metadata.json(p.ref), true, false) while json;
+            return response(cmd_name, metadata.json(p.ref), true, true, .raw_data = true) while json;
             metadata.text(p.ref)
         },
 
@@ -56,9 +75,9 @@ fn process(kind: PkgOpKind, req: SemanticRequest, opts: SessionOptions) -> !Driv
             let p = Project.load(req.path, true, "", true)!;
             let (ok, report) = lockfile.run(p.ref, req.package.check or opts.locked)!;
 
-            return response(report, ok, json);
+            return response(cmd_name, report, ok, json);
         },
         .clean_cache => pkg_clean.run(req.cache_dir)!,
     }
-    response(text, true, json)
+    response(cmd_name, text, true, json)
 }

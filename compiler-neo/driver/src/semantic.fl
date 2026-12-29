@@ -2480,7 +2480,7 @@ fn process_request(
 
         let shown = cmd match {
             .inspect_cmd(.verify_insp) => summary.render(fc.ref, id),
-            _ => presentation.present(fc.ref, cmd, req, id),
+            _ => presentation.present(fc.ref, cmd, req, id, .format = opts.format),
         }
 
         payload = shown! {
@@ -2743,6 +2743,16 @@ test evaluate_constant_expression {
             .unwrap();
     std.panic.assert_eq(value.exit_code, 0i32);
     std.panic.assert_eq(value.payload.as_str(), "42\n");
+
+    let layout =
+        process(
+            .eval_cmd(.layout_eval),
+            SemanticRequest { path: "", expression: "u64" },
+            SessionOptions.default_options(),
+        )
+            .unwrap();
+    std.panic.assert_eq(layout.exit_code, 0i32);
+    std.panic.assert(layout.payload.as_str().contains("size=8 align=8"));
 }
 
 test default_and_effective_flimg_cache_dir_resolution {

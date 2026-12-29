@@ -88,6 +88,8 @@ derive Clone, Copy, Eq, Debug for InspectKind;
 
 pub enum EvalMode {
     comptime_eval,
+    entry_eval,
+    layout_eval,
 }
 
 derive Clone, Copy, Eq, Debug for EvalMode;
@@ -346,6 +348,9 @@ pub struct SemanticRequest {
     pub output: str = "",
     pub emit_only: bool = false,
     pub filter: str = "",
+    pub no_expand: bool = false,
+    pub filter_line: ?usize = null,
+    pub why_not: str = "",
     pub list_tests: bool = false,
     pub timeout_ms: u64 = 0u64,
     pub test_threads: u16 = 1u16,

@@ -148,6 +148,14 @@ fn render(
             for j in 0usize..scope.tree.expansions.len() {
                 let r = scope.tree.expansions.get(j).unwrap();
                 continue while scope.tree.expanded_file(r.output.file) != output;
+                if req.filter_line is want_line? do {
+                    let call_line =
+                        map
+                            .byte_to_scalar_position(r.call.file, r.call.start.as(usize))
+                            .map(|p| p.line + 1usize)
+                            .unwrap_or(0usize);
+                    continue while call_line != want_line;
+                }
 
                 if not first {
                     out.push_str(",");

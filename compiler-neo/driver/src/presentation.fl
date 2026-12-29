@@ -5,8 +5,8 @@
 use luna_base.{DeclId, DiagCode, SymId, emit_diag}
 use luna_comptime.VmBudget;
 use luna_fcu.{Fcu, PerThread}
-use luna_pool.{RawTermTag, TermId, data_is_term}
-use requests.{DriverCommand, DriverErr, SemanticRequest}
+use luna_pool.{PoolLayoutWorld, RawTermTag, TermId, data_is_term}
+use requests.{DriverCommand, DriverErr, OutputFormat, SemanticRequest}
 use std.prelude.*;
 
 -- Keep this table indexed by the preinterned TermId values.
@@ -179,7 +179,60 @@ fn invoke(fc: *Fcu, id: DeclId, fuel: u64) -> !DriverErr TermId {
     }
 }
 
-fn present(fc: *Fcu, cmd: DriverCommand, req: SemanticRequest, id: DeclId) -> !DriverErr String {
+fn render_layout(fc: *Fcu, id: DeclId, req: SemanticRequest, format: OutputFormat) -> !DriverErr String {
+    var layout_opt = fc.layout(id)! {
+        _ => return error DriverErr.CacheCorrupted,
+    }
+    var target_term: ?TermId = null;
+    if layout_opt.is_none() {
+        let value = if
+            fc.const_value(id)! {
+                _ => return error DriverErr.CacheCorrupted,
+            } is cv? do
+        {
+            cv.term()
+        } else {
+            invoke(fc, id, req.fuel)!
+        }
+        target_term = value;
+        let tag = fc.pool.tag_of(value);
+        if tag matches .nominal_nullary or .nominal {
+            if DeclId.new(fc.pool.data_of(value)) is decl? do {
+                layout_opt = fc.layout(decl)! {
+                    _ => return error DriverErr.CacheCorrupted,
+                }
+            }
+        }
+        if layout_opt.is_none() {
+            var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = fc.target.pointer_bytes().as(u32));
+            layout_opt = world.ref.layout_of(value).ok();
+        }
+    }
+    let layout = layout_opt.ok_or(DriverErr.InvalidRequest)!;
+    var out = String.new();
+    if format matches .json or .jsonl {
+        out.push_str("{\"size\":");
+        std.fmt.format_into(out.ref, "{},\"align\":{},\"is_zst\":{}", layout.size, layout.align, layout.is_zst);
+        if target_term is ty? do {
+            out.push_str(",\"type\":");
+            var ty_str = String.new();
+            render(fc, ty, ty_str.ref, 0usize)!;
+            json_output.json_quote(out.ref, ty_str.as_str());
+        }
+        out.push_char('}');
+    } else {
+        std.fmt.format_into(out.ref, "size={} align={} zst={}", layout.size, layout.align, layout.is_zst);
+    }
+    out
+}
+
+fn present(
+    fc: *Fcu,
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    id: DeclId,
+    .format: OutputFormat = .text,
+) -> !DriverErr String {
     var out = String.new();
     cmd match {
         .inspect_cmd(.item_insp) => {
@@ -207,9 +260,13 @@ fn present(fc: *Fcu, cmd: DriverCommand, req: SemanticRequest, id: DeclId) -> !D
 
             out.push_str(")");
         },
-        .eval_cmd(.comptime_eval) or .comptime_cmd => {
+        .eval_cmd(.comptime_eval) or .eval_cmd(.entry_eval) or .comptime_cmd => {
             let value = invoke(fc, id, req.fuel)!;
             render(fc, value, out.ref, 0usize)!;
+        },
+        .eval_cmd(.layout_eval) => {
+            let rendered = render_layout(fc, id, req, format)!;
+            out.push_str(rendered.as_str());
         },
 
         _ => return error DriverErr.InvalidRequest,
