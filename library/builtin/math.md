@@ -213,3 +213,15 @@ a·x + b·y = g ≥ 0 的 (g, x, y)。`is_prime` 对 usize 做试除判定。
 `reservoir_sample(out.ref, next, draw)` 通过 `next() -> ?T` 单遍消费未知长度的
 数据流，用已初始化的切片作为蓄水池。返回实际填充的前缀长度，替换或未选中的
 值正常清理。容量为零时不调用两个回调。计数超过 usize 时返回 `CountOverflow`。
+
+## 傅里叶变换与卷积
+
+`fft(values)` 和 `ifft(values)` 原地变换 `Slice<Tuple<f64, f64>>`，每项按
+实部、虚部排列。正变换采用负指数且不缩放，逆变换采用正指数并按长度归一化。
+使用基 2 蝶形运算，时间 O(n log n)，额外空间 O(1)。空切片和单元素保持不变。
+其余长度必须是 2 的幂，否则返回 null 且不修改输入。
+
+`convolution(left, right, output)` 对两个实数 f64 切片直接计算线性卷积，
+写入输出前缀并返回长度。任一输入为空时返回 0。否则需要 m + n − 1 个槽，
+输出切片不得与任一输入重叠。写入前检查并返回 `ScratchErr.TooShort` 或
+`ScratchErr.Overlap`。时间 O(mn)，额外空间 O(1)。

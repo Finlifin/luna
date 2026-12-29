@@ -227,3 +227,13 @@ Pass a comptime `draw(bound)` that returns a uniform index in `0..bound`.
 returns a full permutation. `reservoir_sample(k, next, draw)` consumes
 `next() -> ?T` until exhaustion and returns at most k items. A zero capacity
 makes no calls. Invalid counts and out-of-range draws yield `SampleErr`.
+
+## 傅里叶变换与卷积
+
+`fft(values)` 和 `ifft(values)` 接受按实部、虚部排列的
+`List<Tuple<f64, f64>>`，返回变换后的新列表。正变换采用负指数且不缩放，
+逆变换采用正指数并按长度归一化。空列表和单元素保持不变。
+其余长度必须是 2 的幂，否则返回 null。
+
+`convolution(left, right)` 对两个 `List<f64>` 直接计算线性卷积。
+任一输入为空时返回空列表，否则结果长度为 m + n − 1。
