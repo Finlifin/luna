@@ -1,0 +1,23 @@
+use std.prelude.*;
+
+pub enum CatalogErr {
+    Header,
+    Bounds,
+    InvalidTag,
+    InvalidText,
+    InvalidInteger,
+    TypeMismatch,
+    MissingField,
+    WrongFamily,
+}
+
+derive Clone, Copy, Eq, Debug for CatalogErr;
+
+pub fn word(data: Slice<u8>, at: usize) -> !CatalogErr usize {
+    return error CatalogErr.Bounds while at > data.len() or data.len() - at < 4usize;
+    var number = 0usize;
+    for i in 0usize..4usize {
+        number = number * 256usize + data[at + 3usize - i].*.as(usize);
+    }
+    number
+}

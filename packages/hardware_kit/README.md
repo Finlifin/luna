@@ -1,10 +1,105 @@
 # hardware_kit
 
-Query selected compiler estimates for **39 x86-64 and 28 AArch64 instruction
-forms**. The package has eight tuning identities and seven LLVM schedules.
-Its only package dependency is `std`. Building and querying it require no
-host probing, data files, external generator, LLVM installation or GCC
-installation. The two external tools below are for checking the imports.
+The [public Flurry API](src/lib.fl) exposes a directory of LLVM and GCC
+targets and a borrowed reader for their complete local catalogs. The
+[typed model](#using-the-model) also provides checked estimates for 39
+x86-64 and 28 AArch64 forms, eight tuning identities and seven schedules.
+The package depends only on `std`. Normal builds, the directory and the
+typed model require no external files, host probing or generators.
+
+## Full catalogs
+
+The [inventory](src/catalog/inventory) pins 130 local shards with their
+upstream revisions, sizes, counts and SHA-256 digests. Feed a shard to
+`Catalog.parse` to access its contents. The package performs no implicit
+file I/O. The [catalog example](examples/catalog/src/main.fl) reads each
+shard, checks every primary LLVM instruction and R600 instruction against
+the corresponding MC opcode table, queries Zen 4 and looks up a GCC
+reservation.
+
+| Family | Shards | Records | Contents at the pinned revisions |
+| --- | ---: | ---: | --- |
+| `llvm` | 25 | 1,666,360 | All 30 CMake TableGen roots, including experimental backends, with every JSON v1 definition, field, class membership list and format version |
+| `schedule` | 25 | 451,884 | 26 MC table sets with 135,956 opcodes, 1,175 processor rows, 1,875 named feature switches, 154 models, 239,771 schedule classes, resources, timings and itineraries |
+| `descriptions` | 26 | 202,219 | LLVM target source indexes and original lines, including template definitions, the three unused Hexagon fragments and shared TargetParser inputs |
+| `gcc` | 54 | 136,845 | 53 config directory names and a common shard, covering 2,189 files, 473 MD files and two MD templates, 7,412 instruction reservations, options and native tables |
+
+Record counts include shared definitions repeated by different TableGen
+roots. A directory name can group multiple machines or ABIs. Counts do
+not represent distinct physical instructions or implemented luna backends.
+
+### Rebuild or verify
+
+Run from the repository root with Python 3.10+, Git and `llvm-tblgen-21`
+21.1.8. Use clean [LLVM](https://github.com/llvm/llvm-project/tree/2078da43e25a4623cab2d0d60decddf709aaea28)
+and [GCC](https://github.com/gcc-mirror/gcc/tree/5b20e84da8481892231706e9a002f3a1fd06e9d4)
+checkouts under `~/gitsrc/llvm-project` and `~/gitsrc/gcc`, or pass their
+parent with `--sources`. The adapters perform no downloads. Allow several
+GiB of temporary disk and at least 20 GiB of available memory for AMDGPU.
+
+```sh
+python3 -B packages/hardware_kit/tools/import_all.py
+python3 -B packages/hardware_kit/tools/inventory.py
+python3 -B -m unittest discover -s packages/hardware_kit/tools
+luna run packages/hardware_kit/examples/catalog
+```
+
+For one shard use `import_all.py --family schedule --target X86`.
+The offline tools keep 630,328,788 bytes of derived data under
+`snapshots/<family>/<target>.fhdb` outside Git. These files include
+upstream source material. Keep LLVM and GCC separate and consult
+[LICENSE-LLVM](LICENSE-LLVM) and the [GCC source notices](https://github.com/gcc-mirror/gcc/blob/5b20e84da8481892231706e9a002f3a1fd06e9d4/COPYING3).
+A fresh checkout needs the import step to query the full catalogs.
+When updating pins, regenerate all shards and review the changes from
+`inventory.py --write`. Without that option it verifies the full value
+graph, index ordering, source identity and digests against the checked-in
+Flurry directory. `Catalog.parse` checks the header and bounds on access.
+It assumes immutable, previously verified input for ordering and identity.
+
+### Finding entries
+
+- `Family.schedule.find("X86")` returns size, count and digest.
+  Enumerate every family with `len()` and `at(i)`.
+- The [index](src/catalog/index.fl) sorts records by kind then key.
+  Use `lookup(kind, key)` for exact matches or `lower_bound` and
+  `kind_at`, `key_at`, `value_at` for ranges. Preserve the original byte
+  buffer while borrowing a catalog or [value](src/catalog/value.fl).
+  A missing key returns `null`. A stored null has kind `.absent`.
+  `decimal()` preserves arbitrary signed integers. `number()` checks
+  conversion to `usize`.
+- In `llvm/X86`, look up `("class", "Instruction")` for the list of names
+  and `("def", "VADDPSZrr")` for the 512-bit packed float add definition,
+  including predicates. Secondary TableGen roots prefix the kind with
+  their file stem, e.g. `R600.def` and `RISCVGISel.class`.
+- In `schedule/X86`, `mc.cpu` holds the model, explicit feature and tune
+  bits and their separate implication closures. `mc.flag` maps names like
+  `avx512f` to a bit and its implications. The [MC adapter](src/providers/llvm/machine.fl)
+  joins CPU, opcode and class with `schedule_class("znver4", "VADDPSZrr")`.
+  `schedule_entry("znver4", "VADDPSZrr", .write_latency, 0usize)` returns
+  the first latency entry. Class status can be `static`, `invalid` or
+  `variant`. Only static ranges yield entries. Resolve variants with
+  operand and target context before using them. R600 uses `.table = .r600`
+  in AMDGPU. Availability of an estimate never authorizes an instruction.
+- GCC records use the directive as kind and a name plus source location
+  as key. Seek `("define_insn_reservation", "znver1_call@")` in `gcc/i386`
+  and check the kind and full `name` field. Keys normalize spaces and
+  truncate the label to 128 characters. Unnamed and repeated patterns
+  keep unique file, line and column locations. The AST keeps includes,
+  strings, conditions, iterators and unexpanded forms. Both source
+  families retain file contents as `source.lines`. Native tables and
+  TableGen source declarations use lexical indexes. They do not evaluate
+  preprocessor branches, GCC generators or executable target hooks.
+
+### Layout
+
+`src/model` owns the typed ISA, CPU and target contracts. Architecture
+tables live in `src/arch/<architecture>`, compiler-specific queries in
+`src/providers/<compiler>`, and the binary format and inventory in
+`src/catalog`. `tools/upstream` holds only the offline translation code.
+The [writer](tools/snapshot.py) interns identical values within one shard.
+All offsets are absolute little-endian u32 values. Children precede
+parents. A 32-byte header locates the sorted index of 12-byte triples
+pointing to kind, key and value. Object fields are also sorted.
 
 ## Using the model
 
@@ -62,7 +157,7 @@ Indices are local to that build. Only typed forms cross the package boundary.
 Each `cost(latency, micro_ops, cycles, instructions)` stores a reduced
 fraction for reciprocal throughput. The instruction count is the denominator.
 Latency can be zero. A missing estimate is `null`. Dispatch width does
-not cap the total number of micro-ops in one instruction. This initial
+not cap the total number of micro-ops in one instruction. The typed
 [Proposal 0018](../../docs/proposal/0018-hardware-database.md) implementation
 does not yet model execution ports, per-operand bypasses, measured costs
 or dynamic topology. It does not change luna's optimization decisions.

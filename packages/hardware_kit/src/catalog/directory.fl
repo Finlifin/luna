@@ -1,0 +1,58 @@
+use catalog.inventory.{descriptions, gcc, llvm, schedule}
+use catalog.shard.Shard;
+use std.prelude.*;
+
+pub enum Family {
+    llvm,
+    schedule,
+    descriptions,
+    gcc,
+}
+
+derive Clone, Copy, Eq, Debug for Family;
+
+impl Family {
+    pub fn name(self) -> str {
+        self match {
+            .llvm => "llvm",
+            .schedule => "schedule",
+            .descriptions => "descriptions",
+            .gcc => "gcc",
+        }
+    }
+
+    pub fn revision(self) -> str {
+        self match {
+            .llvm => llvm.REVISION,
+            .schedule => schedule.REVISION,
+            .descriptions => descriptions.REVISION,
+            .gcc => gcc.REVISION,
+        }
+    }
+
+    pub fn len(self) -> usize {
+        self match {
+            .llvm => llvm.COUNT,
+            .schedule => schedule.COUNT,
+            .descriptions => descriptions.COUNT,
+            .gcc => gcc.COUNT,
+        }
+    }
+
+    pub fn at(self, i: usize) -> ?Shard {
+        self match {
+            .llvm => llvm.at(i),
+            .schedule => schedule.at(i),
+            .descriptions => descriptions.at(i),
+            .gcc => gcc.at(i),
+        }
+    }
+
+    pub fn find(self, name: str) -> ?Shard {
+        for i in 0usize..self.len() {
+            let shard? = self.at(i) else { return null; }
+            return shard while shard.target == name;
+        }
+        null
+    }
+}

@@ -1,0 +1,28 @@
+use hardware_kit.{Catalog, CatalogErr}
+use std.prelude.*;
+
+fn compare(definitions: Catalog, schedule: Catalog, classes: str, opcodes: str) -> !CatalogErr void {
+    let names? = definitions.lookup(classes, "Instruction")! else { return error CatalogErr.MissingField; }
+    let count = names.len()!;
+    let first = schedule.lower_bound(opcodes, "")!;
+    for i in 0usize..count {
+        let name = names.element(i)!;
+        let row? = schedule.lookup(opcodes, name.text()!)! else { return error CatalogErr.MissingField; }
+        let _ = row.require("sched_class")!;
+    }
+    if first + count < schedule.len() {
+        std.panic.assert(schedule.kind_at(first + count)! != opcodes);
+    }
+}
+
+pub fn verify(definitions: Catalog, target: str) -> !CatalogErr void {
+    let path = std.fmt.format("packages/hardware_kit/snapshots/schedule/{}.fhdb", target);
+    let data = std.fs.read(path.as_str())! {
+        _ => return error CatalogErr.Header,
+    }
+    let schedule = Catalog.parse(data.as_slice())!;
+    compare(definitions, schedule, "class", "mc.opcode")!;
+    if target == "AMDGPU" {
+        compare(definitions, schedule, "R600.class", "R600.mc.opcode")!;
+    }
+}

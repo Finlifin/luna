@@ -1,0 +1,71 @@
+use hardware_kit.{Catalog, CatalogErr, Family}
+use instructions.verify;
+use std.prelude.*;
+
+fn inspect(db: Catalog, family: Family, target: str, bytes: usize) -> !CatalogErr void {
+    let shard? = family.find(target) else { return error CatalogErr.Header; }
+    return error CatalogErr.Header while db.revision()! != family.revision() or db.target()! != target or db.family()! != family.name();
+    return error CatalogErr.Header while db.len() != shard.records or bytes != shard.bytes;
+    if family == Family.schedule and target == "X86" {
+        for opcode in ["VADDPSZrr", "IMUL64rr"] {
+            let row? = db.schedule_class("znver4", opcode)! else { return error CatalogErr.MissingField; }
+            let latency? = db.schedule_entry("znver4", opcode, .write_latency, 0usize)! else { return error CatalogErr.MissingField; }
+            let cycles = latency.require("cycles")!;
+            let uops = row.require("micro_ops")!;
+            std.fmt.println("znver4 {}    {} cycles    {} micro-ops", opcode, cycles.decimal()!, uops.number()!)! {
+                _ => std.process.abort(),
+            }
+        }
+        let variant? = db.schedule_class("znver4", "XOR64rr")! else { return error CatalogErr.MissingField; }
+        let status = variant.require("status")!;
+        std.panic.assert_eq(status.text()!, "variant");
+        std.panic.assert(db.schedule_entry("znver4", "XOR64rr", .write_latency, 0usize)! matches null);
+        std.panic.assert(db.schedule_class("unknown", "VADDPSZrr")! matches null);
+    }
+    if family == Family.llvm {
+        verify(db, target)!;
+    }
+    if family == Family.llvm and target == "X86" {
+        let inst? = db.lookup("def", "VADDPSZrr")! else { return error CatalogErr.MissingField; }
+        let name = inst.require("!name")!;
+        std.panic.assert_eq(name.text()!, "VADDPSZrr");
+        let predicates = inst.require("Predicates")!;
+        std.panic.assert(predicates.len()! > 0usize);
+    }
+    if family == Family.gcc and target == "i386" {
+        let i = db.lower_bound("define_insn_reservation", "znver1_call@")!;
+        std.panic.assert_eq(db.kind_at(i)!, "define_insn_reservation");
+        let row = db.value_at(i)!;
+        let name = row.require("name")!;
+        std.panic.assert_eq(name.text()!, "znver1_call");
+        let args = row.require("args")!;
+        let cycles = args.element(1usize)!;
+        std.panic.assert_eq(cycles.text()!, "1");
+    }
+    let _ = db.value_at(0usize)!;
+    let _ = db.value_at(db.len() - 1usize)!;
+}
+
+pub fn main() -> i32 {
+    for family in [Family.llvm, Family.schedule, Family.gcc, Family.descriptions] {
+        var total = 0usize;
+        for i in 0usize..family.len() {
+            let shard? = family.at(i) else { return 1i32; }
+            let path = std.fmt.format("packages/hardware_kit/snapshots/{}/{}.fhdb", family.name(), shard.target);
+            let data = std.fs.read(path.as_str())! {
+                _ => return 2i32,
+            }
+            let db = Catalog.parse(data.as_slice())! {
+                _ => return 3i32,
+            }
+            inspect(db, family, shard.target, data.len())! {
+                _ => return 4i32,
+            }
+            total += db.len();
+        }
+        std.fmt.println("{}    {} shards    {} records", family.name(), family.len(), total)! {
+            _ => return 5i32,
+        }
+    }
+    0i32
+}
