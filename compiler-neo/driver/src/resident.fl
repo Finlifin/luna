@@ -43,6 +43,12 @@ pub struct CheckStats {
     pub reused_receivers: usize = 0usize,
     pub reused_indices: usize = 0usize,
     pub watermark_rebuilds: usize = 0usize,
+    pub config_evals: usize = 0usize,
+    pub config_cache_hits: usize = 0usize,
+    pub config_early_cutoffs: usize = 0usize,
+    pub candidate_hits: usize = 0usize,
+    pub build_obs_revalidated: usize = 0usize,
+    pub build_obs_invalidated: usize = 0usize,
 }
 
 derive Copy, Clone, Eq, Debug for CheckStats;
@@ -326,6 +332,8 @@ struct Epoch {
     path: String,
     dir: String,
     key: Digest256,
+    candidate_key: Digest256 = Digest256.ZERO,
+    build_observations: Vec<luna_elab.BuildObservation> = Vec<luna_elab.BuildObservation>.new(),
     configuration: Digest256,
     expanded: bool,
     root: AnalUnit,
@@ -440,12 +448,27 @@ struct Hit {
     text: String,
 }
 
+struct CandidateRecord {
+    path: String,
+    dir: String,
+    candidate_key: Digest256,
+    analysis: requests.AnalysisProgress,
+    code: i32,
+    diagnostics: Vec<CompilerDiag>,
+    sources: SourceMap,
+    expanded: bool,
+    observations: Vec<luna_elab.BuildObservation>,
+    payload: String,
+}
+
 struct Session {
     cancel: cancellation.Token = cancellation.Token {},
     editor: bool = false,
     payload_only: bool = false,
     generation: u64 = 0u64,
     epochs: Vec<Epoch>,
+    candidates: Vec<CandidateRecord> = Vec<CandidateRecord>.new(),
+    config_cache: config_eval.ConfigEvalCache = config_eval.ConfigEvalCache.new(),
     stats: CheckStats,
     watermarks: ResidentWatermarks = ResidentWatermarks.default_watermarks(),
 }
@@ -622,6 +645,7 @@ fn adopt(
     fc: *Fcu,
     rev: *Revision,
     .defer_check: bool = false,
+    .mount: ?*luna_elab.BuildMount = null,
 ) {
     if not compatible(epoch.ref, project, fc) {
         if timings.is_enabled() {
@@ -703,6 +727,7 @@ fn adopt(
     rev.previous_calls.* = calls.files;
     let members = lookup.members;
     rev.previous_receivers.* = members.receivers;
+    let build_obs = epoch.build_observations;
     let prior = Baseline {
         root: epoch.root,
         bytes: baseline_bytes,
@@ -726,7 +751,7 @@ fn adopt(
     if pending {
         rev.prior.* = Box<Baseline>.new(prior);
     } else {
-        apply_baseline(project, map, fc, rev, prior);
+        apply_baseline(project, map, fc, rev, prior, .build_obs = build_obs.as_slice(), .mount = mount);
     }
 }
 
@@ -740,7 +765,15 @@ where
     apply_baseline(project, map, world, rev, boxed.into_inner());
 }
 
-fn apply_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revision, epoch: Baseline) {
+fn apply_baseline(
+    project: *Project,
+    map: *SourceMap,
+    world: *Fcu,
+    rev: *Revision,
+    epoch: Baseline,
+    .build_obs: Slice<luna_elab.BuildObservation> = Slice<luna_elab.BuildObservation>.empty(),
+    .mount: ?*luna_elab.BuildMount = null,
+) {
     let inputs = dependencies(project.configuration.*, map, project.original_files.*);
     let _ = world.try_verify_batch(epoch.root, inputs.ref)! {
         _ => false,
@@ -765,6 +798,44 @@ fn apply_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revisio
     }
     rev.pending_bodies.* = epoch.incomplete;
     rev.collect(world, project.original_files.*, suffix);
+
+    -- Fine-grained BuildObservation invalidation (Proposal 0019 §6.1 & §6.3):
+    -- replay previous build observations against the current BuildMount and
+    -- dirty ONLY the files/units whose observed build inputs drifted.
+    if mount is active_mount? do {
+        if not build_obs.is_empty() {
+        let drifted = active_mount.invalidated_observations(build_obs);
+        for di in 0usize..drifted.len() {
+            let obs = drifted[di];
+            var marked = false;
+            if obs.owner_decl.* is decl? do {
+                if world.decls.source(decl) is src? do {
+                    let fidx = src.file.index();
+                    if fidx < rev.changed.len() {
+                        rev.changed[fidx].* = true;
+                        marked = true;
+                    }
+                }
+            }
+            if not marked {
+                for fi in 0usize..project.original_files.* {
+                    if fi < rev.changed.len() {
+                        let fid = FileId.from_raw(fi.as(u32)).unwrap();
+                        if epoch.tree.ref is tree? do {
+                            if tree.module_for_file(fid) is mid? do {
+                                if tree.get(mid) is mmeta? do {
+                                    if mmeta.pkg == obs.owner_pkg.* {
+                                        rev.changed[fi].* = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
 
     -- Keep the full inverse dependency closure of real source edits.
     -- No ordinary contract job consumes another job from the same
@@ -818,11 +889,105 @@ impl Session {
 
     fn summary_stats(*self) -> CheckStats {
         var stats = self.stats.*;
+        stats.config_evals = self.config_cache.evals.*;
+        stats.config_cache_hits = self.config_cache.cache_hits.*;
+        stats.config_early_cutoffs = self.config_cache.early_cutoffs.*;
         for i in 0usize..self.epochs.len() {
             stats.retained_bytes += self.epochs[i].bytes.*;
         }
         stats.retained_roots = self.epochs.len();
         stats
+    }
+
+    -- Multi-candidate observation-validated lookup (Proposal 0019 §6.1).
+    -- Matches candidates by structural `candidate_key` (decoupled from unconsumed
+    -- `extra` and per-package feature digests), then replays every recorded
+    -- `BuildObservation` against the current fresh `BuildMount`.
+    fn lookup_candidate(
+        *self,
+        req: SemanticRequest,
+        cmd: DriverCommand,
+        project: *Project,
+        mount: *luna_elab.BuildMount,
+    ) -> ?Hit {
+        return null while cmd != .check_cmd;
+        var i = self.candidates.len();
+        while i > 0usize {
+            i -= 1usize;
+            let cand = self.candidates[i];
+            continue while cand.path.as_str() != req.path
+                or cand.dir.as_str() != req.cache_dir
+                or cand.candidate_key.* != project.candidate_key.*
+                or cand.code.* != 0i32;
+            if mount.revalidate_all(cand.observations.as_slice()) {
+                self.stats.hits.* += 1usize;
+                self.stats.candidate_hits.* += 1usize;
+                self.stats.build_obs_revalidated.* += cand.observations.len();
+                var diagnostics = Vec<CompilerDiag>.new();
+                copy_diagnostics(cand.diagnostics, diagnostics.ref);
+                let restored: ?SourceMap = if cand.expanded.* { cand.sources.duplicate() } else { null }
+                return Hit {
+                    slot: i,
+                    analysis: cand.analysis.*,
+                    status: cand.code.*,
+                    text: String.from_str(cand.payload.as_str()),
+                    diagnostics: diagnostics,
+                    sources: restored,
+                }
+            }
+            self.stats.build_obs_invalidated.* += 1usize;
+        }
+        null
+    }
+
+    -- Atomic candidate publication: ONLY complete, successful checks publish.
+    -- Cancellation, validation failures, or diagnostics with errors never publish.
+    fn publish_candidate(
+        *self,
+        req: SemanticRequest,
+        project: *Project,
+        map: *SourceMap,
+        code: i32,
+        diags: *Vec<CompilerDiag>,
+        observations: Vec<luna_elab.BuildObservation>,
+    ) {
+        return while code != 0i32 or frontend.has_errors(diags);
+        var messages = Vec<CompilerDiag>.new();
+        copy_diagnostics(diags, messages.ref);
+        let expanded = map.len() != project.original_files.*;
+        let sources = if expanded or self.editor.* { map.duplicate() } else { SourceMap.new() }
+        -- Bound candidate retention per path to 8 records (FIFO eviction).
+        var count_for_path = 0usize;
+        var oldest_for_path: ?usize = null;
+        for i in 0usize..self.candidates.len() {
+            if self.candidates[i].path.as_str() == req.path {
+                count_for_path += 1usize;
+                if oldest_for_path.is_none() {
+                    oldest_for_path = i;
+                }
+            }
+        }
+        if count_for_path >= 8usize {
+            if oldest_for_path is evict? do {
+                let _ = self.candidates.remove(evict);
+            }
+        }
+        self
+            .candidates
+            .push(
+                CandidateRecord {
+                    path: String.from_str(req.path),
+                    dir: String.from_str(req.cache_dir),
+                    candidate_key: project.candidate_key.*,
+                    analysis: project.analysis.*,
+                    code: code,
+                    diagnostics: messages,
+                    sources: sources,
+                    expanded: expanded,
+                    observations: observations,
+                    payload: String.new(),
+                },
+            );
     }
 
     fn configure(*self, revision: *Revision) {
@@ -1063,9 +1228,23 @@ impl Session {
         .revision: Revision = Revision {},
         .navigation: outline.Builder = outline.Builder {},
         .watch: Watch = Watch {},
+        .build_observations: Vec<luna_elab.BuildObservation> = Vec<luna_elab.BuildObservation>.new(),
     ) -> !DriverErr void {
         let product: Product = if navigation.ready { .editor } else { .checked }
-        self.remember(req, project, map, fc, code, diags, product, navigation, revision, watch)
+        self
+            .remember(
+                req,
+                project,
+                map,
+                fc,
+                code,
+                diags,
+                product,
+                navigation,
+                revision,
+                watch,
+                .build_observations = build_observations,
+            )
     }
 
     fn remember(
@@ -1080,6 +1259,7 @@ impl Session {
         navigation: outline.Builder,
         revision: Revision,
         watch: Watch,
+        .build_observations: Vec<luna_elab.BuildObservation> = Vec<luna_elab.BuildObservation>.new(),
     ) -> !DriverErr void {
         -- Failed includes have no successful input record. Retry to
         -- observe creation, permission changes or corrected encoding.
@@ -1212,6 +1392,8 @@ impl Session {
                     path: String.from_str(req.path),
                     dir: String.from_str(req.cache_dir),
                     key: project.key.*,
+                    candidate_key: project.candidate_key.*,
+                    build_observations: build_observations,
                     configuration: project.configuration.*,
                     expanded: expanded,
                     root: root,

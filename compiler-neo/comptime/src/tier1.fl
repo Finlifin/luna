@@ -33,6 +33,7 @@ enum Boundary {
         closure: ?ComptimeVal,
         arguments: Vec<ComptimeVal>,
         destination: u32,
+        result_ty: TermId,
     },
 }
 
@@ -261,17 +262,27 @@ fn run_state(
                     state.current.* = gc_cur;
                 }
             },
-            .invoke { target, instance: bound, closure: captured, arguments, destination } => {
+            .invoke { target, instance: bound, closure: captured, arguments, destination, result_ty } => {
                 state.pending_args.* = arguments;
                 return error ComptimeErr.CallDepthExceeded while vm.depth.* >= vm.budget.max_call_depth.*;
 
                 let saved = state.current.*.unwrap();
                 let owner = state.active_bc(bc).owner.*;
                 let same_code = target == owner and (captured.is_some() or bound == saved.frame.instance);
-                let next_slot: ?usize = if same_code {
-                    saved.code_slot
+                let (next_slot, build_pkg): Tuple<?usize, ?u16> = if same_code {
+                    (saved.code_slot, null)
                 } else {
-                    vm.load_code_slot(target, .instance = bound)#!
+                    vm.try_load_code_or_build_callable(target, .instance = bound)#!
+                }
+                if build_pkg is owner_pkg? do {
+                    let meta_val = vm.invoke_build_metadata(owner_pkg, state.pending_args.as_slice(), result_ty)#!;
+                    while state.pending_args.pop() is arg? do {
+                        if arg.as_slot_ref().is_some() {
+                            vm.release_receiver(arg)!;
+                        }
+                    }
+                    vm.put(saved.frame, destination, meta_val)!;
+                    continue;
                 }
 
                 var call_args = Vec<ComptimeVal>.with_capacity(state.pending_args.len());
@@ -412,6 +423,7 @@ fn advance(
                 closure: closure,
                 arguments: argv,
                 destination: dst,
+                result_ty: vm.resolve_operand(f, ty, 0u32)#!,
             }
         }
         vm.apply(f, inst, tail.ref)#! {

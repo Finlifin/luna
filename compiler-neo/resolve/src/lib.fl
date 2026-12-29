@@ -28,19 +28,27 @@ pub use macros.{
     expand_macro,
 }
 pub use manifest.{
+    DepSourceKind,
     DepSpec,
+    FeatureParamSpec,
     ManifestErr,
+    ManifestGraphBuilder,
     ManifestIssue,
+    ManifestPackageKind,
     NamedTarget,
     PackageManifest,
     ResolvedPackage,
+    TypedFeatureEntry,
+    TypedFeatureKind,
     UmbrellaManifest,
     WorkspaceGraph,
+    digest_feature_entries,
     is_builtin_impl_exempt_pkg,
     is_implicit_prelude_sysroot_pkg,
     parse_package_manifest,
     parse_umbrella_manifest,
     resolve_workspace_graph,
+    validate_feature_contracts,
 }
 pub use origins.restore_expansion_diagnostics;
 pub use paths.editor_path;

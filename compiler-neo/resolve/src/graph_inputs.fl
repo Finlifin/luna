@@ -104,6 +104,53 @@ impl GraphInputs {
 
     -- Compare bytes directly on warm reads. Bound retained text per
     -- workspace and keep digest evidence when the budget is exhausted.
+    pub fn record_manifest(*self, path: str, text: str)
+    where
+        outcomes
+            modify(self)
+                and kill(self.probes.buffer(), self.contents.buffer())
+                and read(path, text)
+                and heap_effect(),
+    {
+        self.manifest(path, text);
+    }
+
+    pub fn fingerprint(*self) -> Digest256 {
+        var hash = Blake3Hasher.new();
+        hash.write_str("luna.graph-inputs.v1");
+        hash.write_u32(self.valid.*.select(1u32, 0u32));
+        hash.write_u64(self.probes.len().as(u64));
+        for i in 0usize..self.probes.len() {
+            let probe = self.probes[i];
+            let path = probe.path.as_str();
+            hash.write_u64(path.len().as(u64));
+            hash.write_str(path);
+            probe.observation.* match {
+                .path_present(found) => {
+                    hash.write_u32(1u32);
+                    hash.write_u32(found.select(1u32, 0u32));
+                },
+                .manifest(index) => {
+                    hash.write_u32(2u32);
+                    let text = self.contents[index].as_str();
+                    hash.write_u64(text.len().as(u64));
+                    hash.write_str(text);
+                },
+                .large_manifest(digest) => {
+                    hash.write_u32(3u32);
+                    var raw = digest.bytes;
+                    hash.write_bytes(raw.as_slice());
+                },
+                .children(digest) => {
+                    hash.write_u32(4u32);
+                    var raw = digest.bytes;
+                    hash.write_bytes(raw.as_slice());
+                },
+            }
+        }
+        hash.finish_256()
+    }
+
     fn manifest(*self, path: str, text: str) {
         return while not self.valid.*;
         if text.len() <= 524288usize - self.text_bytes.* {

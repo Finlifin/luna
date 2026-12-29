@@ -189,6 +189,8 @@ struct Vm {
     observed: Vec<luna_fcu.Observation> = Vec<luna_fcu.Observation>.new(),
     tier1_active: u32 = 0u32,
     tier0_active: u32 = 0u32,
+    build_origins: Vec<engine.BuildObjectOrigin> = Vec<engine.BuildObjectOrigin>.new(),
+    target_origins: Vec<Tuple<ComptimeVal, u16>> = Vec<Tuple<ComptimeVal, u16>>.new(),
 
     impl use errors.error_values;
     impl use reflection.reflection;
@@ -442,6 +444,10 @@ impl Vm {
             if self.regs[i].* is v? do {
                 self.regs[i].* = arena.remap_val(v, rslice);
             }
+        }
+        for i in 0usize..self.target_origins.len() {
+            let (h, pkg) = self.target_origins[i].*;
+            self.target_origins[i].* = (arena.remap_val(h, rslice), pkg);
         }
         for i in 0usize..self.projected.len() {
             self.projected[i].parent.* = arena.remap_val(self.projected[i].parent.*, rslice);
@@ -911,6 +917,219 @@ impl Vm {
         self.observed.push(edge);
     }
 
+    fn register_build_origin(*self, origin: engine.BuildObjectOrigin) -> u32 {
+        let idx = self.build_origins.len();
+        self.build_origins.push(origin);
+        idx.as(u32)
+    }
+
+    fn tag_object_origin(*self, obj_val: ComptimeVal, origin: engine.BuildObjectOrigin) -> !ComptimeErr ComptimeVal {
+        let materialized = self.object(obj_val)!;
+        let idx? = materialized.arena_index() else { return materialized; }
+        let slot = idx.as(usize) - 1usize;
+        if slot < self.arena.objects.* {
+            if self.arena.rows[slot].kind.* == ArenaObjKind.OBJECT {
+                let tag = self.register_build_origin(origin);
+                self.arena.rows[slot].aux.* = tag;
+            }
+        }
+        materialized
+    }
+
+    fn tag_features_struct(
+        *self,
+        features_val: ComptimeVal,
+        origin: engine.BuildObjectOrigin,
+    ) -> !ComptimeErr ComptimeVal {
+        let materialized = self.object(features_val)!;
+        let row = self.arena.row(materialized)!;
+        if row.kind == ArenaObjKind.STRUCT and row.count == 1usize {
+            let entries = self.arena.field(materialized, 0usize)!;
+            let tagged = self.tag_object_origin(entries, origin)!;
+            self.arena.replace(materialized, 0usize, tagged)!;
+        }
+        materialized
+    }
+
+    fn tag_target_struct(*self, target_val: ComptimeVal, owner_pkg: u16) -> !ComptimeErr ComptimeVal {
+        let materialized = self.object(target_val)!;
+        let row = self.arena.row(materialized)!;
+        if row.kind == ArenaObjKind.STRUCT and row.count == 4usize {
+            let features = self.arena.field(materialized, 3usize)!;
+            let origin = engine.BuildObjectOrigin {
+                kind: .target_features,
+                owner_pkg: owner_pkg,
+                alias: SymId.empty,
+                provider_pkg: owner_pkg,
+            }
+            let tagged_features = self.tag_features_struct(features, origin)!;
+            self.arena.replace(materialized, 3usize, tagged_features)!;
+            self.target_origins.push((materialized, owner_pkg));
+        }
+        materialized
+    }
+
+    fn lookup_target_origin(*self, val: ComptimeVal) -> ?u16 {
+        for i in 0usize..self.target_origins.len() {
+            let (h, pkg) = self.target_origins.get(i).unwrap();
+            return pkg while h == val;
+        }
+        null
+    }
+
+    fn emit_build_read(
+        *self,
+        origin: engine.BuildObjectOrigin,
+        op: engine.BuildReadOp,
+        key: SymId,
+        domain: TermId,
+        present: bool,
+        value_term: TermId,
+    ) -> #comptime_host_observe void {
+        self.replayable.* = false;
+        let owner_decl = DeclId.new(self.owner.*).unwrap_or(DeclId.new(0u32).unwrap());
+        let _ = comptime_host_observe(
+            .record_build_read {
+                owner_decl: owner_decl,
+                origin: origin,
+                op: op,
+                key: key,
+                domain: domain,
+                present: present,
+                value_term: value_term,
+            },
+        )#;
+    }
+
+    -- If a comptime evaluation returns an arena object carrying build provenance
+    -- (e.g., `const layout_features = build.package_metadata("layout").features`),
+    -- freezing it bakes its full contents into `SemanticPool`; record a whole-object
+    -- observation so downstream caches remain sound when those features change.
+    fn observe_escaping_build_origins(
+        *self,
+        v: ComptimeVal,
+        depth: usize,
+    ) -> #comptime_host_observe void {
+        return while depth >= 16usize or not v.is_arena_handle();
+        if self.build_origins.is_empty() and self.target_origins.is_empty() {
+            return;
+        }
+        if self.lookup_target_origin(v) is owner_pkg? do {
+            let origin = engine.BuildObjectOrigin {
+                kind: .target_features,
+                owner_pkg: owner_pkg,
+                alias: SymId.empty,
+                provider_pkg: owner_pkg,
+            }
+            self.emit_build_read(origin, .target_whole, SymId.empty, TermId.ty_object, true, TermId.val_unit)#;
+            return;
+        }
+        let row = self.arena.row(v)! {
+            _ => return,
+        }
+        if row.kind == ArenaObjKind.OBJECT {
+            if row.aux != u32.MAX {
+                if self.build_origins.get(row.aux.as(usize)) is origin? do {
+                    self
+                        .emit_build_read(
+                            origin,
+                            .feature_whole,
+                            SymId.empty,
+                            TermId.ty_object,
+                            true,
+                            TermId.val_unit,
+                        )#;
+                }
+            }
+            return;
+        }
+        if
+            row.kind == ArenaObjKind.STRUCT
+                or row.kind == ArenaObjKind.TUPLE
+                or row.kind == ArenaObjKind.OPTIONAL
+                or row.kind == ArenaObjKind.ERROR_RESULT
+                or row.kind == ArenaObjKind.LIST
+        {
+            for i in 0usize..row.count {
+                if self.arena.field(v, i) is child! do {
+                    self.observe_escaping_build_origins(child, depth + 1usize)#;
+                }
+            }
+        }
+    }
+
+    fn invoke_build_metadata(
+        *self,
+        owner_pkg: u16,
+        args: Slice<ComptimeVal>,
+        result_ty: TermId,
+    ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
+        return error ComptimeErr.InvalidValue while args.len() != 1usize;
+        self.replayable.* = false;
+        let alias = self.name_id(args[0usize].*, false)!;
+        let reply = comptime_host_observe(
+            .query_build_metadata { owner_pkg: owner_pkg, alias: alias, result_ty: result_ty },
+        )#;
+        let (pkg_meta_term, provider_pkg) = reply match {
+            .build_metadata_value { value, provider_pkg } => (value, provider_pkg),
+            .rejected(e) => return error e,
+            _ => return error ComptimeErr.HostFailed,
+        }
+        let unpacked = self.unpack(ComptimeVal.from_term_id(pkg_meta_term), result_ty)!;
+        let materialized = self.object(unpacked)!;
+        let row = self.arena.row(materialized)!;
+        if row.kind == ArenaObjKind.STRUCT and row.count == 1usize {
+            let features = self.arena.field(materialized, 0usize)!;
+            let origin = engine.BuildObjectOrigin {
+                kind: .dep_features,
+                owner_pkg: owner_pkg,
+                alias: alias,
+                provider_pkg: provider_pkg,
+            }
+            let tagged_features = self.tag_features_struct(features, origin)!;
+            self.arena.replace(materialized, 0usize, tagged_features)!;
+        }
+        materialized
+    }
+
+    fn try_load_code_or_build_callable(
+        *self,
+        id: DeclId,
+        .instance: ?TermId = null,
+    ) -> #comptime_host_observe !ComptimeErr Tuple<?usize, ?u16> {
+        if self.find_loaded_code(id, instance) is slot? do {
+            return (slot, null);
+        }
+        let request: HostObserveReq = if instance is term? do {
+            .ensure_instance { declaration: id, instance: term }
+        } else {
+            .ensure_body(id)
+        }
+        let reply = comptime_host_observe(request)#;
+        if reply is .build_metadata_callable(owner_pkg) do {
+            return (null, owner_pkg);
+        }
+        let bc = reply match {
+            .bytecode(code) => {
+                self.replayable.* = false;
+                code
+            },
+            .observed_body { code, header, body } => {
+                self.dependency(luna_fcu.Observation.new(.src_header_hash, id.raw_u32().as(u64), header));
+                self.dependency(luna_fcu.Observation.new(.src_body_hash, id.raw_u32().as(u64), body));
+                code
+            },
+            .rejected(e) => return error e,
+            _ => return error ComptimeErr.HostFailed,
+        }
+        return error ComptimeErr.InvalidBody while bc.owner != id;
+        let slot = self.loaded_codes.len();
+        self
+            .loaded_codes
+            .push(LoadedCode { decl: id, instance: instance, bc: std.mem.Box<ComptimeBc>.new(bc) });
+        (slot, null)
+    }
+
     fn load_code(
         *self,
         id: DeclId,
@@ -971,8 +1190,13 @@ impl Vm {
         id: DeclId,
         args: Slice<ComptimeVal>,
         .instance: ?TermId = null,
+        .result_ty: TermId = TermId.ty_any,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
-        let slot = self.load_code_slot(id, .instance = instance)#!;
+        let (slot_opt, build_pkg) = self.try_load_code_or_build_callable(id, .instance = instance)#!;
+        if build_pkg is owner_pkg? do {
+            return self.invoke_build_metadata(owner_pkg, args, result_ty)#;
+        }
+        let slot = slot_opt.ok_or(ComptimeErr.HostFailed)!;
         let bc = self.loaded_bc_ptr(slot);
         tier1.run(self, bc, args, .instance = instance, .code_slot = slot)#
     }
@@ -1325,7 +1549,7 @@ impl Vm {
 
                 self.unpack(value, i.ty)
             },
-            62u8 => self.build_metadata(f, i, tail.as_slice()),
+            62u8 => self.build_metadata(f, i, tail.as_slice())#,
             135u8 or 136u8 => self.construct(f, i),
             138u8 => self.field_entry(f, i, tail.as_slice()),
             164u8 => {
@@ -1371,7 +1595,7 @@ impl Vm {
             or 45u8..=48u8
             or 51u8..=55u8
             or 127u8..=129u8
-            or 158u8..=160u8 => self.collection(f, i, tail.as_slice()),
+            or 158u8..=160u8 => self.collection(f, i, tail.as_slice())#,
             107u8 => {
                 return error ComptimeErr.InvalidBody while i.ty != TermId.ty_type or x > 2u32;
                 let tag = x match {

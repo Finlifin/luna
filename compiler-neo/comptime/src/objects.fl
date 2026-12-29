@@ -4,8 +4,9 @@
     Values may still be immutable pool handles after crossing a VM boundary.
 -}
 use arena.ArenaObjKind;
-use engine.ComptimeErr;
+use engine.{BuildObjectOrigin, BuildReadOp, ComptimeErr, comptime_host_observe}
 use kernel.Vm;
+use luna_base.SymId;
 use luna_body_ir.IntrinsicOperation;
 use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
@@ -80,7 +81,7 @@ impl:object_ops Vm {
         op: IntrinsicOperation,
         out: TermId,
         args: *Vec<ComptimeVal>,
-    ) -> !ComptimeErr ComptimeVal {
+    ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         let pool = self.pool.*;
         let lookup = op == .object_get or op == .object_value;
         let typed = lookup or op == .object_append or op == .object_replace;
@@ -96,9 +97,17 @@ impl:object_ops Vm {
         let source = self.checked_object(args[first].*)!;
         let row = self.arena.row(source)!;
         let count = row.count;
+        let build_origin: ?BuildObjectOrigin = if row.aux != u32.MAX {
+            self.build_origins.get(row.aux.as(usize))
+        } else {
+            null
+        }
 
         if op == .object_length {
             return error ComptimeErr.InvalidBody while out != TermId.ty_integer;
+            if build_origin is origin? do {
+                self.emit_build_read(origin, .feature_keys, SymId.empty, TermId.ty_symbol, true, TermId.val_unit)#;
+            }
             return self.arena.unsigned(count.as(u64), out);
         }
 
@@ -117,8 +126,11 @@ impl:object_ops Vm {
                     and pool.tag_of(inner) != RawTermTag.bound;
             }
 
+            var lookup_sym = SymId.empty;
             let index = if op == .object_get {
-                let key = self.name_id(args[2usize].*, true)!.raw_u32();
+                let sym = self.name_id(args[2usize].*, true)!;
+                lookup_sym = sym;
+                let key = sym.raw_u32();
                 var found = count;
 
                 for k in 0usize..count {
@@ -131,13 +143,21 @@ impl:object_ops Vm {
                     }
                 }
 
-                return ComptimeVal.null_of(option) while found == count;
+                if found == count {
+                    if build_origin is origin? do {
+                        self.emit_build_read(origin, .feature_get, sym, domain, false, TermId.val_unit)#;
+                    }
+                    return ComptimeVal.null_of(option);
+                }
                 found
             } else {
                 self.object_index(args[first + 1usize].*, count)!
             }
 
             let value = if op == .object_key {
+                if build_origin is origin? do {
+                    self.emit_build_read(origin, .feature_keys, SymId.empty, TermId.ty_symbol, true, TermId.val_unit)#;
+                }
                 let key = self.arena.data.get(row.words + index).unwrap();
                 return ComptimeVal.null_of(option) while key == u32.MAX;
                 self.arena.allocate(ArenaObjKind.SYMBOL, TermId.ty_symbol, key, 0usize, 0usize)!
@@ -146,8 +166,21 @@ impl:object_ops Vm {
                     TermId
                         .from_raw(self.arena.data.get(row.words + count + index).unwrap())
                         .ok_or(ComptimeErr.InvalidValue)!;
-                return ComptimeVal.from_term_id(stored) while op == .object_entry_type;
+                if op == .object_entry_type {
+                    if build_origin is origin? do {
+                        self.emit_build_read(origin, .feature_whole, SymId.empty, TermId.ty_object, true, TermId.val_unit)#;
+                    }
+                    return ComptimeVal.from_term_id(stored);
+                }
                 if domain == TermId.ty_any {
+                    if build_origin is origin? do {
+                        let frozen = self
+                            .arena
+                            .freeze_to_term(pool, self.arena.field(source, index)!, stored, .local = self.pool_local.*)
+                            .unwrap_or(TermId.val_unit);
+                        let rop: BuildReadOp = if op == .object_get { .feature_get } else { .feature_whole }
+                        self.emit_build_read(origin, rop, lookup_sym, domain, true, frozen)#;
+                    }
                     let item = self.unpack(self.arena.field(source, index)!, stored)!;
                     if stored == TermId.ty_any {
                         item
@@ -155,14 +188,35 @@ impl:object_ops Vm {
                         self.arena.aggregate(ArenaObjKind.ERASED, stored, 0u32, [item].as_slice())!
                     }
                 } else {
-                    return ComptimeVal.null_of(option) while stored != domain;
-                    self.unpack(self.arena.field(source, index)!, stored)!
+                    if stored != domain {
+                        if build_origin is origin? do {
+                            if op == .object_get {
+                                self.emit_build_read(origin, .feature_get, lookup_sym, domain, false, TermId.val_unit)#;
+                            } else {
+                                self.emit_build_read(origin, .feature_whole, SymId.empty, TermId.ty_object, true, TermId.val_unit)#;
+                            }
+                        }
+                        return ComptimeVal.null_of(option);
+                    }
+                    let field_val = self.arena.field(source, index)!;
+                    if build_origin is origin? do {
+                        let frozen = self
+                            .arena
+                            .freeze_to_term(pool, field_val, stored, .local = self.pool_local.*)
+                            .unwrap_or(TermId.val_unit);
+                        let rop: BuildReadOp = if op == .object_get { .feature_get } else { .feature_whole }
+                        self.emit_build_read(origin, rop, lookup_sym, domain, true, frozen)#;
+                    }
+                    self.unpack(field_val, stored)!
                 }
             }
 
             return self.arena.aggregate(ArenaObjKind.OPTIONAL, option, u32.MAX, [value].as_slice());
         }
         return error ComptimeErr.InvalidBody while out != TermId.ty_object;
+        if build_origin is origin? do {
+            self.emit_build_read(origin, .feature_whole, SymId.empty, TermId.ty_object, true, TermId.val_unit)#;
+        }
         op match {
             .object_concat => {
                 let right = self.checked_object(args[1usize].*)!;

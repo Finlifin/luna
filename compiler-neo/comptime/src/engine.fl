@@ -129,6 +129,37 @@ impl ComptimeBc {
     }
 }
 
+pub enum BuildOriginKind {
+    self_features,
+    dep_features,
+    target_features,
+}
+
+derive Clone, Copy, Eq, Debug for BuildOriginKind;
+
+pub struct BuildObjectOrigin {
+    pub kind: BuildOriginKind,
+    pub owner_pkg: u16,
+    pub alias: SymId,
+    pub provider_pkg: u16,
+}
+
+derive Clone, Copy, Eq, Debug for BuildObjectOrigin;
+
+pub enum BuildReadOp {
+    mode,
+    target_arch,
+    target_os,
+    target_pointer_bits,
+    target_whole,
+    feature_get,
+    feature_has,
+    feature_keys,
+    feature_whole,
+}
+
+derive Clone, Copy, Eq, Debug for BuildReadOp;
+
 pub enum HostObserveReq {
     read_text(SymId),
     intern_text(str),
@@ -150,6 +181,16 @@ pub enum HostObserveReq {
     flat_encode(TermId),
     flat_decode { domain: TermId, bytes: TermId },
     flat_cache_key { target: SymId, bytes: TermId },
+    query_build_metadata { owner_pkg: u16, alias: SymId, result_ty: TermId },
+    record_build_read {
+        owner_decl: DeclId,
+        origin: BuildObjectOrigin,
+        op: BuildReadOp,
+        key: SymId,
+        domain: TermId,
+        present: bool,
+        value_term: TermId,
+    },
 }
 
 derive Clone, Copy, Eq, Debug for HostObserveReq;
@@ -164,6 +205,8 @@ pub enum HostObserveReply {
     groups(Vec<Vec<ComptimeVal>>),
     bytecode(ComptimeBc),
     observed_body { code: ComptimeBc, header: Digest128, body: Digest128 },
+    build_metadata_callable(u16),
+    build_metadata_value { value: TermId, provider_pkg: u16 },
     rejected(ComptimeErr),
     failed(DiagCode),
 }
@@ -317,6 +360,9 @@ where
                 .instance = instance,
             )#;
     budget.max_steps.* -= vm.spent;
+    if evaluated is val! do {
+        vm.ref.observe_escaping_build_origins(val, 0usize)#;
+    }
     let frozen = vm.finish(evaluated, result_type, active, .generated = generated);
     if not scoped_types.is_empty() and not scoped_scalar(pool, ty) {
         if frozen is value! do {
@@ -362,6 +408,9 @@ where
     let saved = vm.attach(session)!;
     let evaluated = tier1.run(vm.ref, bc, mut_args.as_slice(), .instance = instance)#;
     budget.max_steps.* -= vm.spent;
+    if evaluated is val! do {
+        vm.ref.observe_escaping_build_origins(val, 0usize)#;
+    }
     let frozen = vm.finish(evaluated, result_type, workspace, .generated = generated);
     complete(session, saved, frozen)
 }

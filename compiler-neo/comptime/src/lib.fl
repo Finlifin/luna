@@ -6,6 +6,9 @@ pub use bc_cache.{BcCacheKey, BcCacheStats, ComptimeBcCache, body_digest}
 pub use decimal.DecimalValue;
 pub use engine.{
     BcInst,
+    BuildObjectOrigin,
+    BuildOriginKind,
+    BuildReadOp,
     ComptimeBc,
     ComptimeErr,
     ComptimeSideEffect,

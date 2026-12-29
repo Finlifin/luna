@@ -388,7 +388,8 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
                                 error ComptimeErr.InvalidBody
                             }
                         } else {
-                            machine.external(target, argv.as_slice(), .instance = bound)#
+                            let res_ty = machine.resolve_operand(self.frame.*, inst.ty, 0u32)#!;
+                            machine.external(target, argv.as_slice(), .instance = bound, .result_ty = res_ty)#
                         }
                     } else if bound_res is error err do {
                         error err

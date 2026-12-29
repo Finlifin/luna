@@ -35,6 +35,17 @@ use std.path.{Path, join_paths}
 use std.prelude.*;
 use vfs_kit.Vfs;
 
+struct PackageBuildConfig {
+    pkg: PackageId,
+    identity: luna_base.Digest128,
+    mode_override: ?luna_base.BuildMode = null,
+    accepted_features: Vec<luna_resolve.TypedFeatureEntry> = Vec<luna_resolve.TypedFeatureEntry>.new(),
+    direct_dep_aliases: Vec<String> = Vec<String>.new(),
+    direct_dep_ids: Vec<PackageId> = Vec<PackageId>.new(),
+    direct_dep_identities: Vec<luna_base.Digest128> = Vec<luna_base.Digest128>.new(),
+    extra_digest: luna_base.Digest128 = luna_base.Digest128.ZERO,
+}
+
 struct Project {
     analysis: requests.AnalysisProgress = requests.AnalysisProgress {},
     build_mode: luna_base.BuildMode,
@@ -44,14 +55,205 @@ struct Project {
     roots: Vec<PackageId>,
     sysroot_count: usize,
     packages: Vec<PackageSources>,
+    package_configs: Vec<PackageBuildConfig> = Vec<PackageBuildConfig>.new(),
     asts: ParsedAstCache = ParsedAstCache.new(),
     lowering: ?LoweringFiles = null,
     key: Digest256,
+    candidate_key: Digest256 = Digest256.ZERO,
+    build_features_digest: Digest256 = Digest256.ZERO,
+    extra_digest: Digest256 = Digest256.ZERO,
     configuration: Digest256,
     sysroot_key: Digest256 = Digest256.ZERO,
     upstream_key: Digest256 = Digest256.ZERO,
     eval_name: String,
     original_files: usize,
+}
+
+fn intern_typed_value_to_term(
+    fc: *luna_fcu.Fcu,
+    entry: *luna_resolve.TypedFeatureEntry,
+    depth: usize,
+) -> !DriverErr Tuple<luna_pool.TermId, luna_pool.TermId>
+where
+    requires separated(fc, entry),
+{
+    return error DriverErr.ManifestError while depth >= 32usize;
+    let pool = fc.pool;
+    entry.kind.* match {
+        .bool_val =>
+            (
+                luna_pool.TermId.ty_bool,
+                if entry.bool_value.* { luna_pool.TermId.val_true } else { luna_pool.TermId.val_false },
+            ),
+        .u8_val => (luna_pool.TermId.ty_u8, intern_uint_term(pool, entry.uint_value.*)),
+        .u16_val => (luna_pool.TermId.ty_u16, intern_uint_term(pool, entry.uint_value.*)),
+        .u32_val => (luna_pool.TermId.ty_u32, intern_uint_term(pool, entry.uint_value.*)),
+        .u64_val => (luna_pool.TermId.ty_u64, intern_uint_term(pool, entry.uint_value.*)),
+        .usize_val => (luna_pool.TermId.ty_usize, intern_uint_term(pool, entry.uint_value.*)),
+        .i8_val => (luna_pool.TermId.ty_i8, intern_int_term(pool, entry.int_value.*)),
+        .i16_val => (luna_pool.TermId.ty_i16, intern_int_term(pool, entry.int_value.*)),
+        .i32_val => (luna_pool.TermId.ty_i32, intern_int_term(pool, entry.int_value.*)),
+        .i64_val => (luna_pool.TermId.ty_i64, intern_int_term(pool, entry.int_value.*)),
+        .isize_val => (luna_pool.TermId.ty_isize, intern_int_term(pool, entry.int_value.*)),
+        .integer_val => (luna_pool.TermId.ty_integer, intern_int_term(pool, entry.int_value.*)),
+        .str_val => {
+            let sym = fc.strings.intern(entry.text_value.as_str())! {
+                _ => return error DriverErr.CompilationFailed,
+            };
+            (luna_pool.TermId.ty_str, pool.alloc_term(luna_pool.RawTermTag.val_str, sym.raw_u32()))
+        },
+        .symbol_val => {
+            let sym = fc.strings.intern(entry.text_value.as_str())! {
+                _ => return error DriverErr.CompilationFailed,
+            };
+            (luna_pool.TermId.ty_symbol, pool.alloc_term(luna_pool.RawTermTag.val_symbol, sym.raw_u32()))
+        },
+        .object_val => {
+            let child_count = entry.children.len();
+            var cloned = Vec<luna_resolve.TypedFeatureEntry>.with_capacity(child_count);
+            for i in 0usize..child_count {
+                cloned.push(entry.children[i].clone_entry());
+            }
+            var sub = Vec<luna_elab.FeatureValueEntry>.with_capacity(child_count);
+            for i in 0usize..child_count {
+                let child = cloned[i].clone_entry();
+                let (cty, cval) = intern_typed_value_to_term(fc, child.ref, depth + 1usize)!;
+                let ksym = fc.strings.intern(child.ref.key.as_str())! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+                sub
+                    .push(
+                        luna_elab.FeatureValueEntry {
+                            key: ksym,
+                            key_name: String.from_str(child.ref.key.as_str()),
+                            value_type: cty,
+                            value_term: cval,
+                            type_digest: luna_elab.canonical_type_digest(fc, cty),
+                            value_digest: luna_elab.canonical_value_digest(fc, cval),
+                        },
+                    );
+            }
+            (luna_pool.TermId.ty_object, luna_elab.intern_feature_record(fc, sub.as_slice()))
+        },
+        _ => (luna_pool.TermId.ty_any, luna_pool.TermId.val_unit),
+    }
+}
+
+fn intern_uint_term(pool: *luna_pool.SemanticPool, v: u64) -> luna_pool.TermId {
+    if v <= i32.MAX.as(u64) {
+        return pool.alloc_term(luna_pool.RawTermTag.val_int, v.as(u32));
+    }
+    let lo = v'bitvec[0..32].as(u32);
+    let hi = v'bitvec[32..64].as(u32);
+    if hi == 0u32 {
+        let words = [1u32, lo];
+        return pool.intern(luna_pool.RawTermTag.val_int_big, 0u32, words.as_slice());
+    }
+    let words = [2u32, lo, hi];
+    pool.intern(luna_pool.RawTermTag.val_int_big, 0u32, words.as_slice())
+}
+
+fn intern_int_term(pool: *luna_pool.SemanticPool, v: i64) -> luna_pool.TermId {
+    if v >= i32.MIN.as(i64) and v <= i32.MAX.as(i64) {
+        return pool.alloc_term(luna_pool.RawTermTag.val_int, v'bitvec[0..32].as(u32));
+    }
+    let neg = v < 0i64;
+    let mag: u64 = if v == i64.MIN { 0x8000_0000_0000_0000u64 } else if neg { (-v).as(u64) } else { v.as(u64) }
+    let lo = mag'bitvec[0..32].as(u32);
+    let hi = mag'bitvec[32..64].as(u32);
+    let sign_bit: u32 = if neg { 0x8000_0000u32 } else { 0u32 }
+    if hi == 0u32 {
+        let words = [sign_bit + 1u32, lo];
+        return pool.intern(luna_pool.RawTermTag.val_int_big, 0u32, words.as_slice());
+    }
+    let words = [sign_bit + 2u32, lo, hi];
+    pool.intern(luna_pool.RawTermTag.val_int_big, 0u32, words.as_slice())
+}
+
+fn build_mount_for_project(
+    fc: *luna_fcu.Fcu,
+    project: *Project,
+    target: luna_base.TargetSpec,
+    .pkg_limit: ?usize = null,
+) -> !DriverErr luna_elab.BuildMount
+where
+    requires separated(fc, project),
+{
+    let features = native_attrs.effective_feature_names(project.isa_features.*, project.target_features.*);
+    let fallback = luna_elab.BuildInputs.capture(fc, project.build_mode.*, .enabled = features.as_slice())! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    var mount = luna_elab.BuildMount.new(fallback);
+    let limit = pkg_limit.unwrap_or(project.package_configs.len()).min(project.package_configs.len());
+    for i in 0usize..limit {
+        let pkg_id = project.package_configs[i].pkg.*;
+        let pkg_identity = project.package_configs[i].identity.*;
+        let mode = project.package_configs[i].mode_override.*.unwrap_or(project.build_mode.*);
+        let feat_len = project.package_configs[i].accepted_features.len();
+        var feat_copies = Vec<luna_resolve.TypedFeatureEntry>.with_capacity(feat_len);
+        for j in 0usize..feat_len {
+            feat_copies.push(project.package_configs[i].accepted_features[j].clone_entry());
+        }
+        let dep_len = project.package_configs[i].direct_dep_ids.len();
+        var dep_alias_copies = Vec<String>.with_capacity(dep_len);
+        var dep_id_copies = Vec<PackageId>.with_capacity(dep_len);
+        var dep_ident_copies = Vec<luna_base.Digest128>.with_capacity(dep_len);
+        for j in 0usize..dep_len {
+            dep_alias_copies.push(String.from_str(project.package_configs[i].direct_dep_aliases[j].as_str()));
+            dep_id_copies.push(project.package_configs[i].direct_dep_ids[j].*);
+            dep_ident_copies.push(project.package_configs[i].direct_dep_identities[j].*);
+        }
+
+        var feat_entries = Vec<luna_elab.FeatureValueEntry>.with_capacity(feat_len);
+        for j in 0usize..feat_len {
+            let src = feat_copies[j].clone_entry();
+            let (ty_term, val_term) = intern_typed_value_to_term(fc, src.ref, 0usize)!;
+            let ksym = fc.strings.intern(src.ref.key.as_str())! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            feat_entries
+                .push(
+                    luna_elab.FeatureValueEntry {
+                        key: ksym,
+                        key_name: String.from_str(src.ref.key.as_str()),
+                        value_type: ty_term,
+                        value_term: val_term,
+                        type_digest: luna_elab.canonical_type_digest(fc, ty_term),
+                        value_digest: luna_elab.canonical_value_digest(fc, val_term),
+                    },
+                );
+        }
+        var dep_bindings = Vec<luna_elab.DirectDepBinding>.with_capacity(dep_len);
+        for j in 0usize..dep_len {
+            let aname = dep_alias_copies[j].as_str();
+            let asym = fc.strings.intern(aname)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            dep_bindings
+                .push(
+                    luna_elab.DirectDepBinding {
+                        alias: asym,
+                        alias_name: String.from_str(aname),
+                        provider_pkg: dep_id_copies[j].*,
+                        provider_identity: dep_ident_copies[j].*,
+                    },
+                );
+        }
+        mount
+            .register_package(
+                fc,
+                pkg_id,
+                pkg_identity,
+                mode,
+                target,
+                features.as_slice(),
+                feat_entries,
+                dep_bindings,
+            )! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+    }
+    mount
 }
 
 pub struct FileStamp {
@@ -735,6 +937,10 @@ fn graph_reason(err: ManifestErr) -> str =
         .DuplicatePackageName => "two packages have the same name",
         .MissingSysroot => "the required system packages could not be loaded",
         .IoFailed => "a package manifest could not be read",
+        .InvalidFeatureValue => "a dependency feature parameter violated its provider contract",
+        .ConflictingFeatureArgs => "conflicting feature arguments were supplied for the same provider package",
+        .ConfigCycle => "configuration cannot observe unresolved package metadata or features during bootstrap",
+        .DuplicateObjectKey => "duplicate key in configuration object",
     }
 
 fn graph_error(
@@ -839,6 +1045,7 @@ fn read_graph(
     diagnostics: ?*Vec<CompilerDiag>,
     .vfs: ?*Vfs = null,
     .inputs: ?*luna_resolve.GraphInputs = null,
+    .config_cache: ?*config_eval.ConfigEvalCache = null,
 ) -> !DriverErr Tuple<luna_resolve.WorkspaceGraph, bool> {
     let target_override = resolve_named_target_path(req.path, req.bin_target, req.example_target);
     let effective_input = if target_override is ov? do { ov.as_str() } else { req.path }
@@ -866,12 +1073,67 @@ fn read_graph(
         req.sysroot
     } else if not env_sysroot.is_empty() {
         env_sysroot.as_str()
+    } else if std.fs.path_exists("library/builtin/lib.fl") {
+        "library"
     } else {
         null
     }
     let member: ?str = if req.member.is_empty() { null } else { req.member }
     var cycle = String.new();
+    var conflict = String.new();
     var issue = ManifestIssue {}
+
+    -- If this is a package root whose `package.fl` uses Flurry configuration syntax
+    -- (`build.package.Package`, `pure comptime fn`, `build.util`, etc.), evaluate
+    -- through the real 5-package bootstrap configuration evaluator in `config_eval`.
+    if not single and member.is_none() and not opts.workspace_all {
+        if sysroot is sys_dir? do {
+            let pkg_dir: str = if leaf == "package.fl" {
+                if Path.new(path).parent() is p? do { p.as_str() } else { "." }
+            } else {
+                path
+            }
+            let manifest_file = join_paths(pkg_dir, "package.fl");
+            var disk = Vfs.new();
+            let fs = vfs.unwrap_or(disk.ref);
+            if fs.path_exists(manifest_file.as_str()) {
+                if fs.read_text(manifest_file.as_str()) is text! do {
+                    if config_eval.needs_flurry_config_eval(text.as_str()) {
+                        let flurry_graph = config_eval.resolve_flurry_workspace_graph(
+                            pkg_dir,
+                            sys_dir,
+                            opts,
+                            req.cache_dir,
+                            .include_dev = tests,
+                            .vfs = vfs,
+                            .inputs = inputs,
+                            .config_cache = config_cache,
+                            .cycle_path = cycle.ref,
+                            .conflict_detail = conflict.ref,
+                        )! {
+                            reason => {
+                                let note = if not conflict.is_empty() {
+                                    conflict.as_str()
+                                } else {
+                                    cycle.as_str()
+                                }
+                                return error graph_error(
+                                    map,
+                                    diagnostics,
+                                    path,
+                                    reason,
+                                    note,
+                                    vfs,
+                                    .issue = issue.ref,
+                                );
+                            },
+                        }
+                        return (flurry_graph, false);
+                    }
+                }
+            }
+        }
+    }
 
     let graph = resolve_workspace_graph(
         path,
@@ -947,6 +1209,7 @@ fn read_project(
     .diagnostics: ?*Vec<CompilerDiag> = null,
     .watch: ?*resident.Watch = null,
     .cancel: ?*cancellation.Token = null,
+    .config_cache: ?*config_eval.ConfigEvalCache = null,
 ) -> !DriverErr Project
 where
     requires separated(vfs'reach, watch'reach),
@@ -956,7 +1219,17 @@ where
     } else {
         null
     }
-    let (graph, single) = read_graph(req, opts, map, tests, diagnostics, .vfs = vfs, .inputs = inputs)!;
+    let (graph, single) =
+        read_graph(
+            req,
+            opts,
+            map,
+            tests,
+            diagnostics,
+            .vfs = vfs,
+            .inputs = inputs,
+            .config_cache = config_cache,
+        )!;
     if watch is tracking? do {
         tracking.begin(opts, req);
     }
@@ -1194,6 +1467,94 @@ where
     let single_target =
         roots.is_empty()
             or (roots.len() == 1usize and roots.get(0usize) == graph.packages[graph.primary_index].id.*);
+
+    -- Build per-package configuration records and compute separate digests for
+    -- accepted features vs `extra`, keeping `candidate_key` independent of both.
+    var pkg_configs = Vec<PackageBuildConfig>.with_capacity(graph.packages.len());
+    var feat_hash = Blake3Hasher.new();
+    feat_hash.write_str("luna.build-features.v1");
+    var extra_hash = Blake3Hasher.new();
+    extra_hash.write_str("luna.build-extra.v1");
+    var up_feat_hash = Blake3Hasher.new();
+    up_feat_hash.write_str("luna.upstream-features.v1");
+    var has_any_features = false;
+    for i in 0usize..graph.packages.len() {
+        let pkg = graph.packages[i];
+        var accepted = Vec<luna_resolve.TypedFeatureEntry>.with_capacity(pkg.accepted_features.len());
+        for j in 0usize..pkg.accepted_features.len() {
+            accepted.push(pkg.accepted_features[j].clone_entry());
+            has_any_features = true;
+        }
+        var dep_aliases = Vec<String>.with_capacity(pkg.dep_aliases.len());
+        var dep_ids = Vec<PackageId>.with_capacity(pkg.dep_ids.len());
+        var dep_identities = Vec<luna_base.Digest128>.with_capacity(pkg.dep_ids.len());
+        for j in 0usize..pkg.dep_ids.len() {
+            dep_aliases.push(String.from_str(pkg.dep_aliases[j].as_str()));
+            let did = pkg.dep_ids[j].*;
+            dep_ids.push(did);
+            let did_id = if did.index() < graph.packages.len() {
+                graph.packages[did.index()].identity.*
+            } else {
+                luna_base.Digest128.ZERO
+            }
+            dep_identities.push(did_id);
+        }
+        var fdig = luna_resolve.digest_feature_entries(accepted.as_slice()).bytes;
+        feat_hash.write_u32(pkg.id.*.raw_u16().as(u32));
+        feat_hash.write_bytes(fdig.as_slice());
+        if pkg.build_mode.* is bm? do {
+            feat_hash.write_u32(1u32);
+            feat_hash.write_str(bm'tag_name);
+            has_any_features = true;
+        } else {
+            feat_hash.write_u32(0u32);
+        }
+        if i >= graph.sysroot_count and i != graph.primary_index {
+            up_feat_hash.write_u32(pkg.id.*.raw_u16().as(u32));
+            up_feat_hash.write_bytes(fdig.as_slice());
+        }
+        var edig = pkg.extra_digest.*.bytes;
+        extra_hash.write_u32(pkg.id.*.raw_u16().as(u32));
+        extra_hash.write_bytes(edig.as_slice());
+        pkg_configs
+            .push(
+                PackageBuildConfig {
+                    pkg: pkg.id.*,
+                    identity: pkg.identity.*,
+                    mode_override: pkg.build_mode.*,
+                    accepted_features: accepted,
+                    direct_dep_aliases: dep_aliases,
+                    direct_dep_ids: dep_ids,
+                    direct_dep_identities: dep_identities,
+                    extra_digest: pkg.extra_digest.*,
+                },
+            );
+    }
+    let candidate_key = hash.finish_256();
+    let build_features_digest = feat_hash.finish_256();
+    let extra_digest = extra_hash.finish_256();
+    let final_key = if has_any_features {
+        var kh = Blake3Hasher.new();
+        kh.write_str("luna.key-with-features.v1");
+        var cb = candidate_key.bytes;
+        kh.write_bytes(cb.as_slice());
+        var fb = build_features_digest.bytes;
+        kh.write_bytes(fb.as_slice());
+        kh.finish_256()
+    } else {
+        candidate_key
+    }
+    let final_upstream_key = if has_any_features {
+        var uh = Blake3Hasher.new();
+        uh.write_str("luna.up-with-features.v1");
+        var ub = upstream_key.bytes;
+        uh.write_bytes(ub.as_slice());
+        var ufb = up_feat_hash.finish_256().bytes;
+        uh.write_bytes(ufb.as_slice());
+        uh.finish_256()
+    } else {
+        upstream_key
+    }
     Project {
         analysis: requests.AnalysisProgress {
             entry: inputs[graph.primary_index].entry.*,
@@ -1205,12 +1566,16 @@ where
         isa_features: isa,
         configuration: configuration,
         sysroot_key: sysroot_key,
-        upstream_key: upstream_key,
+        upstream_key: final_upstream_key,
         primary: graph.packages[graph.primary_index].id.*,
         roots: roots,
         sysroot_count: graph.sysroot_count,
         packages: inputs,
-        key: hash.finish_256(),
+        package_configs: pkg_configs,
+        key: final_key,
+        candidate_key: candidate_key,
+        build_features_digest: build_features_digest,
+        extra_digest: extra_digest,
         eval_name: name,
         original_files: map.len(),
     }

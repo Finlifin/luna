@@ -400,6 +400,40 @@ fn project_value(
     failed()
 }
 
+fn is_build_package_metadata_decl(fc: *Fcu, input: ?UnitInput, decl: DeclId) -> bool {
+    if fc.metadata(decl) is meta! do {
+        if meta.builtin_callable is sym? do {
+            return true while fc.strings.get(sym) == "build_package_metadata";
+        }
+    }
+    if input is src? do {
+        if src.for_decl(decl) is file? do {
+            if ingest.compiler_symbol(file, decl) is sym? do {
+                return fc.strings.get(sym) == "build_package_metadata";
+            }
+        }
+    }
+    false
+}
+
+fn captured_build_pkg(fc: *Fcu, body: *BodyIr, instance: ?TermId) -> u16 {
+    if instance is term? do {
+        if fc.pool.tag_of(term) == luna_pool.RawTermTag.val_fn and fc.pool.extra_word(term, 1usize) == 1u32 {
+            if fc.pool.extra_word(term, 2usize) is raw? do {
+                if TermId.from_raw(raw) is pkg_term? do {
+                    if fc.pool.tag_of(pkg_term) == luna_pool.RawTermTag.val_int {
+                        return fc.pool.data_of(pkg_term).as(u16);
+                    }
+                }
+            }
+        }
+    }
+    if fc.decls.source(body.owner.*) is src? do {
+        return src.pkg.raw_u16();
+    }
+    0u16
+}
+
 fn observe(
     req: HostObserveReq,
     input: ?UnitInput,
@@ -471,7 +505,43 @@ where
 
             HostObserveReply.ready(ComptimeVal.from_bool(edge.digest == current))
         },
+        .query_build_metadata { owner_pkg, alias, result_ty } => {
+            let file? = input else { return .rejected(ComptimeErr.HostFailed); }
+            let mount? = file.build_mount else { return .rejected(ComptimeErr.HostFailed); }
+            let pkg? = luna_base.PackageId.from_index(owner_pkg.as(usize)) else {
+                return .rejected(ComptimeErr.InvalidValue);
+            }
+            let (meta_term, provider_pkg) = mount
+                .query_dep_metadata(fc, pkg, body.owner.*, alias, result_ty)! {
+                _ => return .rejected(ComptimeErr.IndexOutOfBounds),
+            }
+            HostObserveReply.build_metadata_value {
+                value: meta_term,
+                provider_pkg: provider_pkg.raw_u16(),
+            }
+        },
+        .record_build_read { owner_decl, origin, op, key, domain, present, value_term } => {
+            if input is file? do {
+                if file.build_mount is mount? do {
+                    mount
+                        .record_vm_read(
+                            fc,
+                            owner_decl,
+                            origin,
+                            op,
+                            key,
+                            domain,
+                            present,
+                            value_term,
+                        );
+                }
+            }
+            HostObserveReply.ready(ComptimeVal.UNIT)
+        },
         .ensure_instance { declaration, instance } => {
+            if is_build_package_metadata_decl(fc, input, declaration) {
+                return HostObserveReply.build_metadata_callable(captured_build_pkg(fc, body, instance));
+            }
             if fc.decls.source(declaration) is src? do {
                 return failed() while not src.owner.modifiers.is_comptime;
                 pt
@@ -498,6 +568,9 @@ where
         },
 
         .ensure_body(id) => {
+            if is_build_package_metadata_decl(fc, input, id) {
+                return HostObserveReply.build_metadata_callable(captured_build_pkg(fc, body, null));
+            }
             if id == body.owner.* {
                 if expression is root_expr? do {
                     let bc = compile_body_to_bc(body, .expression = root_expr)! {

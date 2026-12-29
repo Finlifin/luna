@@ -51,6 +51,9 @@ impl Schema {
                     or "implicit_prelude"
                     or "build_mode"
                     or "opt_level"
+                    or "extra"
+                    or "targets"
+                    or "feature_params"
                     or "members"
                     or "exclude"
                     or "default_members" => true,
@@ -59,7 +62,8 @@ impl Schema {
 
             .umbrella =>
                 key match {
-                    "name" or "members" or "exclude" or "default_members" or "dependencies" => true,
+                    "name" or "members" or "exclude" or "default_members" or "dependencies" or "extra" =>
+                        true,
                     _ => false,
                 },
 
@@ -76,6 +80,18 @@ impl Schema {
                     _ => false,
                 },
         }
+    }
+}
+
+fn parse_kind(text: ?str) -> !ManifestErr ?manifest.ManifestPackageKind {
+    let raw? = text else { return null; }
+    raw match {
+        "bin" or "binary" or "binary_app" => manifest.ManifestPackageKind.binary_app,
+        "lib" or "library" or "library_pkg" => manifest.ManifestPackageKind.library_pkg,
+        "macro" or "macro_pkg" => manifest.ManifestPackageKind.macro_pkg,
+        "backend" or "pipeline_backend_pkg" => manifest.ManifestPackageKind.pipeline_backend_pkg,
+        "builtin_sysroot_pkg" => manifest.ManifestPackageKind.builtin_sysroot_pkg,
+        _ => return error ManifestErr.ParseFailed,
     }
 }
 
@@ -255,6 +271,7 @@ impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let owned_name = String<.A = A, .allocator = alloc>.try_from_str(name)!;
         let owned_version = Self.copy(version)!;
         let owned_bin = Self.copy(doc.optional_string(obj, "bin")!)!;
+        let pkg_kind = parse_kind(doc.optional_string(obj, "kind", .symbol_allowed = true)!)!;
         let owned_entry = do {
             let bin = if owned_bin.ref is path? do { path.as_str() } else { null }
             if bin is rel? do {
@@ -263,7 +280,11 @@ impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
             -- Resolve the optional field before recording path probes.
             -- Preserve the probes even when the manifest supplies an entry.
             let declared = Self.copy(self.doc.*.optional_string(obj, "entry")!)!;
-            let automatic = default_entry(self.root.*, bin, .vfs = self.vfs.*, .inputs = self.inputs.*);
+            let automatic = if pkg_kind is k? do {
+                k.default_entry()
+            } else {
+                default_entry(self.root.*, bin, .vfs = self.vfs.*, .inputs = self.inputs.*)
+            }
             if declared is entry? do {
                 entry
             } else {
@@ -289,6 +310,7 @@ impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
             implicit_prelude: self.doc.*.optional_bool(obj, "implicit_prelude", true)!,
             build_mode: mode(self.doc.*.optional_string(obj, "build_mode", .symbol_allowed = true)!)!,
             opt_level: self.optimization()!,
+            kind: pkg_kind,
         }
     }
 

@@ -25,6 +25,7 @@ pub struct UnitInput {
     probing_projection: bool = false,
     probing_row: bool = false,
     pub build_inputs: ?build_inputs.BuildInputs = null,
+    pub build_mount: ?*build_inputs.BuildMount = null,
     pub attrs_root: ?ModuleId = null,
     pub builtin_root: ?ModuleId = null,
     pub sysroot_count: usize = 0usize,
