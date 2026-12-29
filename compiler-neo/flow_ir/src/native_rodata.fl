@@ -798,6 +798,18 @@ impl RodataTable {
         null
     }
 
+    pub fn rodata_byte(*self, sym: SymId, offset: usize) -> ?u8 {
+        for j in 0usize..self.entries.len() {
+            let entry = self.entries.get_ref(j)?;
+            continue while entry.sym.* != sym;
+            return null while entry.is_mutable.*
+                or not entry.relocs.is_empty()
+                or offset >= entry.bytes.len();
+            return entry.bytes.get(offset);
+        }
+        null
+    }
+
     fn lookup_tag_table(*self, repr: EnumRepr) -> ?SymId {
         for i in 0usize..self.tag_tables.len() {
             let (key, sym) = self.tag_tables.get(i).unwrap();

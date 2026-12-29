@@ -2797,6 +2797,117 @@ where
     true
 }
 
+-- Check whether dominating unsigned guard facts prove `x <= max_val`.
+fn dominating_guard_proves_unsigned_le(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    before: FlowNodeId,
+    x: FlowValId,
+    max_val: u64,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var dummy = IntegerTest { lhs: x, rhs: x, kind: .eq }
+    var facts = Array<IntegerTest, 16usize>.from_repeat(dummy);
+    let n_facts = collect_dominating_facts(graph, rid, .before = before, facts.ref);
+    for i in 0usize..n_facts {
+        let f = facts[i].*;
+        if same_guard_value_mem_aware(graph, f.lhs, x) {
+            if flow_const_int_of(graph, f.rhs) is c? do {
+                if f.kind == .ult and c > 0u64 and c - 1u64 <= max_val {
+                    return true;
+                }
+                if f.kind == .ule and c <= max_val {
+                    return true;
+                }
+            }
+        } else if same_guard_value_mem_aware(graph, f.rhs, x) {
+            if flow_const_int_of(graph, f.lhs) is c? do {
+                if f.kind == .ugt and c > 0u64 and c - 1u64 <= max_val {
+                    return true;
+                }
+                if f.kind == .uge and c <= max_val {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+-- Eliminate redundant low-bit masks `x & ((1 << k) - 1)` when dominating guards
+-- already prove `x <= mask` (e.g. `b & 0x7f` inside `if b < 0x80`).
+fn guarded_bit_and_identity(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+    hot: FlowNodeHotRow,
+) -> ?FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return null while hot.op != .int_binary or purity_rank(hot.flags.purity()) < 4u8;
+    let pkt = graph.decode_packet(nid)?;
+    return null while pkt.val_in.len_usize() != 2usize
+        or pkt.val_out_tys.len_usize() != 1usize
+        or graph.packet_aux(pkt, 0usize) != FlowIntBinOp.bit_and.code();
+    let lhs = graph.packet_val_in(pkt, 0usize)?;
+    let rhs = graph.packet_val_in(pkt, 1usize)?;
+    let (x, mask) = if flow_const_int_of(graph, rhs) is m? do {
+        (lhs, m)
+    } else if flow_const_int_of(graph, lhs) is m? do {
+        (rhs, m)
+    } else {
+        return null;
+    }
+    return null while mask == 0u64 or mask == u64.MAX or bit_and(mask, mask +% 1u64) != 0u64;
+    return null while val_type_of(graph, x) != hot.result_ty;
+    return x while dominating_guard_proves_unsigned_le(graph, hot.region, nid, x, mask);
+    null
+}
+
+-- Rewrite redundant `bit_slice(x, 0, k)` to zero-cost `scalar_conv(.identity, x)` when
+-- dominating unsigned guards prove `x < (1 << k)`.
+fn try_elide_guarded_bit_slice(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+    hot: FlowNodeHotRow,
+) -> ![AllocErr, FlowErr] bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return false while hot.op != .bit_slice or purity_rank(hot.flags.purity()) < 4u8;
+    let pkt? = graph.decode_packet(nid) else { return false; }
+    return false while pkt.val_in.len_usize() != 1usize
+        or pkt.val_out_tys.len_usize() != 1usize
+        or pkt.aux.len_usize() < 2usize;
+    let lo = graph.packet_aux(pkt, 0usize).unwrap_or(1u32);
+    let hi = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+    return false while lo != 0u32 or hi == 0u32 or hi >= 64u32;
+    let x? = graph.packet_val_in(pkt, 0usize) else { return false; }
+    let mask = 1u64.wrapping_shl(hi) - 1u64;
+    return false while not dominating_guard_proves_unsigned_le(graph, hot.region, nid, x, mask);
+    var row = hot;
+    row.op = .scalar_conv;
+    row.data =
+        graph
+            .try_encode_packet(
+                [x].as_slice(),
+                Slice<StateChainId>.empty(),
+                [hot.result_ty].as_slice(),
+                Slice<StateChainId>.empty(),
+                [0u32].as_slice(),
+            )!;
+    graph.try_update_hot_row(nid, row)!;
+    true
+}
+
 -- Elide `OverflowMode.checked_trap` on `int_add` / `int_sub` when dominating
 -- guards prove the operation cannot overflow or underflow.
 fn try_elide_dominated_checked_arith(
@@ -3177,6 +3288,19 @@ where
         if cfg.enable_path_refinement and hot.op == .bool_logic and (fact matches .overdefined) {
             if guarded_boolean_identity(graph, nid, hot) is target? do {
                 fact = LatVal.copy_of { target: target }
+            }
+        }
+        if cfg.enable_path_refinement and hot.op == .int_binary and (fact matches .overdefined) {
+            if guarded_bit_and_identity(graph, nid, hot) is target? do {
+                fact = LatVal.copy_of { target: target }
+            }
+        }
+        if cfg.enable_path_refinement and hot.op == .bit_slice and (fact matches .overdefined) {
+            let elided = try_elide_guarded_bit_slice(graph, nid, hot)!;
+            if elided {
+                report.copies_propagated.* += 1u32;
+                any_rewrote = true;
+                continue;
             }
         }
         fact match {
