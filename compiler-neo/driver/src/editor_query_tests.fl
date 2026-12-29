@@ -447,3 +447,258 @@ test editor_completion_follows_static_type_scopes_and_preserves_receiver_members
     std.panic.assert(local.contains("\"label\":\"Local\""));
     std.panic.assert(local.contains("\"label\":\"Leaf\""));
 }
+
+test editor_docs_attribution_and_comment_offset_rules {
+    let provider =
+        "pub fn previous() {} -- trailing\r\n"
+        "--- detached\r\n\r\n"
+        "--- Return **x**. 🙂\r\n"
+        "-- Second line.\r\n"
+        "pub pure fn identity(x: u32) -> u32 { x }\r\n"
+        "{- A pair. {- nested -} -}\r\n"
+        "pub struct Pair { a: u32, b: u32 }\r\n"
+        "pub fn prev_block() {} {- trailing block -}\n"
+        "pub fn after_trailing() {}\n"
+        "--% fmt-off\n"
+        "pub fn after_directive() {}\n"
+        "--- With attr.\n"
+        "^attrs.packed.byte\n"
+        "pub struct AttrStruct { x: u8 }\n"
+        "{-\n"
+        "    Multi line\n"
+        "    {- inner -}\n"
+        "    End.\n"
+        "-}\n"
+        "pub fn multi() {}\n";
+
+    std.panic.assert(editor_docs.doc_comment_at(provider, 0usize).is_none());
+    let id_doc = editor_docs.doc_comment_at(provider, provider.find("pub pure fn identity").unwrap().as(usize));
+    std.panic.assert_eq(id_doc.unwrap().as_str(), "Return **x**. 🙂\nSecond line.");
+
+    let pair_doc = editor_docs.doc_comment_at(provider, provider.find("pub struct Pair").unwrap().as(usize));
+    std.panic.assert_eq(pair_doc.unwrap().as_str(), "A pair. {- nested -}");
+
+    let after_trailing =
+        editor_docs.doc_comment_at(provider, provider.find("pub fn after_trailing").unwrap().as(usize));
+    std.panic.assert(after_trailing.is_none());
+
+    let after_dir =
+        editor_docs.doc_comment_at(provider, provider.find("pub fn after_directive").unwrap().as(usize));
+    std.panic.assert(after_dir.is_none());
+
+    let attr_doc =
+        editor_docs.doc_comment_at(provider, provider.find("pub struct AttrStruct").unwrap().as(usize));
+    std.panic.assert_eq(attr_doc.unwrap().as_str(), "With attr.");
+
+    let multi_doc = editor_docs.doc_comment_at(provider, provider.find("pub fn multi").unwrap().as(usize));
+    std.panic.assert_eq(multi_doc.unwrap().as_str(), "Multi line\n{- inner -}\nEnd.");
+
+    std.panic.assert(editor_docs.is_offset_in_comment(provider, provider.find("--- Return").unwrap().as(usize)));
+    std.panic.assert(editor_docs.is_offset_in_comment(provider, provider.find("Second line").unwrap().as(usize)));
+    std.panic.assert(editor_docs.is_offset_in_comment(provider, provider.find("A pair.").unwrap().as(usize)));
+    std.panic.assert(editor_docs.is_offset_in_comment(provider, provider.find("nested").unwrap().as(usize)));
+    std.panic.assert(not editor_docs.is_offset_in_comment(provider, provider.find("identity").unwrap().as(usize)));
+
+    -- String literals and Flurry apostrophe operators must not confuse comment detection.
+    let tricky = "fn f(x: u32) -> str { let _ = x'bitvec; \"-- not comment {- also not -}\" }";
+    std.panic.assert(not editor_docs.is_offset_in_comment(tricky, tricky.find("not comment").unwrap().as(usize)));
+    std.panic.assert(not editor_docs.is_offset_in_comment(tricky, tricky.find("also not").unwrap().as(usize)));
+}
+
+fn assert_has(label: str, actual: str, expected: str) {
+    if not actual.contains(expected) {
+        eprintln("[FAIL {}] missing [{}] in:\n{}", label, expected, actual);
+        std.panic.assert(false);
+    }
+}
+
+fn assert_lacks(label: str, actual: str, forbidden: str) {
+    if actual.contains(forbidden) {
+        eprintln("[FAIL {}] unexpected [{}] in:\n{}", label, forbidden, actual);
+        std.panic.assert(false);
+    }
+}
+
+test editor_hover_docs_range_and_live_alias_updates {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let root = project.absolute("compiler-neo/driver/fixtures/wave6_query").unwrap();
+    let caller_path = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let api_path = std.path.join_paths(root.as_str(), "src/api.fl");
+    let provider =
+        "pub fn previous() {} -- trailing\r\n"
+        "--- detached\r\n\r\n"
+        "--- Return **x**. 🙂\r\n"
+        "-- Second line.\r\n"
+        "pub pure fn identity(x: u32) -> u32 { x }\r\n"
+        "{- A pair. {- nested -} -}\r\n"
+        "pub struct Pair { a: u32, b: u32 }\r\n"
+        "pub struct Boxed where T { value: T }\r\n"
+        "pub trait Marker {}\r\n";
+    let caller =
+        "pub mod api; use api.identity as pick;\n"
+        "fn run() -> u32 { {- 🙂 -} pick(7u32) }\n"
+        "fn local() -> u32 { let v = pick(2u32); v }\n";
+    engine.set_overlay(api_path.as_str(), provider).unwrap();
+    engine.set_overlay(caller_path.as_str(), caller).unwrap();
+
+    -- Alias hover carries doc comment, declared/verified purity, and UTF-16 range.
+    let alias_hover = inspect(engine.ref, caller_path.as_str(), caller, "pick(7", 0usize, .hover);
+    assert_has("alias sig", alias_hover.as_str(), "pub pure fn identity(x: u32) -> u32");
+    assert_has("alias doc1", alias_hover.as_str(), "Return **x**. 🙂");
+    assert_has("alias doc2", alias_hover.as_str(), "Second line.");
+    assert_lacks("alias detached", alias_hover.as_str(), "detached");
+    assert_lacks("alias trailing", alias_hover.as_str(), "trailing");
+    assert_has("alias pure", alias_hover.as_str(), "Declared: `pure`");
+    assert_has("alias verified", alias_hover.as_str(), "Verified: `P");
+    assert_has(
+        "alias range",
+        alias_hover.as_str(),
+        "\"range\":{\"start\":{\"line\":1,\"character\":27},\"end\":{\"line\":1,\"character\":31}}",
+    );
+
+    -- Hover directly on comments returns null.
+    for marker in ["--- Return", "Second line", "A pair."] {
+        let on_comment = inspect(engine.ref, api_path.as_str(), provider, marker, 0usize, .hover);
+        std.panic.assert_eq(on_comment.as_str(), "null");
+    }
+
+    -- Concrete Pair reports doc, target layout, offsets, no Drop, and range.
+    let pair_hover = inspect(engine.ref, api_path.as_str(), provider, "Pair", 0usize, .hover);
+    assert_has("pair doc", pair_hover.as_str(), "A pair. {- nested -}");
+    assert_has("pair size", pair_hover.as_str(), "`size = 8`, `align = 4`");
+    assert_has("pair drop", pair_hover.as_str(), "`no Drop`");
+    assert_has("pair offsets", pair_hover.as_str(), "a@0, b@4");
+    assert_has("pair range", pair_hover.as_str(), "\"range\":{");
+
+    -- Generic Boxed<T> explicitly reports generic layout and never fabricates a size.
+    let boxed_hover = inspect(engine.ref, api_path.as_str(), provider, "Boxed", 0usize, .hover);
+    assert_has("boxed generic", boxed_hover.as_str(), "Layout: generic");
+    assert_lacks("boxed no size", boxed_hover.as_str(), "size =");
+
+    -- Completion and SignatureHelp attach the exact same doc comment.
+    let comp = complete(engine.ref, caller_path.as_str(), caller, "pick(7", 0usize);
+    assert_has("comp label", comp.as_str(), "\"label\":\"pick\"");
+    assert_has(
+        "comp doc",
+        comp.as_str(),
+        "\"documentation\":{\"kind\":\"markdown\",\"value\":\"Return **x**. 🙂\\nSecond line.\"}",
+    );
+
+    let sig = inspect(engine.ref, caller_path.as_str(), caller, "7u32", 0usize, .signature_help(false));
+    assert_has(
+        "sig doc",
+        sig.as_str(),
+        "\"documentation\":{\"kind\":\"markdown\",\"value\":\"Return **x**. 🙂\\nSecond line.\"}",
+    );
+
+    -- Live edit updates alias hover doc immediately.
+    let updated =
+        "pub fn previous() {} -- trailing\r\n"
+        "--- detached\r\n\r\n"
+        "--- Updated. 🙂\r\n"
+        "-- Second line.\r\n"
+        "pub pure fn identity(x: u32) -> u32 { x }\r\n"
+        "{- A pair. {- nested -} -}\r\n"
+        "pub struct Pair { a: u32, b: u32 }\r\n"
+        "pub struct Boxed where T { value: T }\r\n"
+        "pub trait Marker {}\r\n";
+    engine.set_overlay(api_path.as_str(), updated).unwrap();
+    let updated_hover = inspect(engine.ref, caller_path.as_str(), caller, "pick(7", 0usize, .hover);
+    assert_has("updated doc", updated_hover.as_str(), "Updated. 🙂");
+    assert_lacks("old doc gone", updated_hover.as_str(), "Return **x**.");
+}
+
+test editor_hover_summarizes_large_enums_concisely_with_range {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let path = "/tmp/neo-editor-large-enum-hover.fl";
+    var src = String.from_str("--- Huge ISA opcode table.\npub enum BigOpcode {\n");
+    for i in 0usize..500usize {
+        std.fmt.format_into(src.ref, "    op_{},\n", i);
+    }
+    src.push_str("}\npub fn use_op() -> BigOpcode { BigOpcode.op_0 }\n");
+    engine.set_overlay(path, src.as_str()).unwrap();
+
+    let hovered = inspect(engine.ref, path, src.as_str(), "BigOpcode {", 0usize, .hover);
+    std.panic.assert(hovered.len() < 4096usize);
+    std.panic.assert(hovered.contains("Huge ISA opcode table."));
+    std.panic.assert(hovered.contains("op_0,"));
+    std.panic.assert(hovered.contains("op_7,"));
+    std.panic.assert(hovered.contains("-- ... (492 more variants)"));
+    std.panic.assert(hovered.contains("500 variants"));
+    std.panic.assert(hovered.contains("Defined in `neo-editor-large-enum-hover.fl:2`"));
+    std.panic.assert(hovered.contains("\"range\":{\"start\":{\"line\":1,\"character\":9}"));
+}
+
+test editor_hover_semantics_const_value_errors_padding_narrowing_and_member_docs {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let path = "/tmp/neo-editor-rich-semantics.fl";
+    let src =
+        "--- Maximum retries.\n"
+        "pub const MAX_RETRIES: u32 = 42u32;\n"
+        "pub enum ParseErr { BadInput }\n"
+        "--- Parse a byte.\n"
+        "pub fn parse(x: u32) -> !ParseErr u32 {\n"
+        "    if x == 0u32 { return error ParseErr.BadInput; }\n"
+        "    x\n"
+        "}\n"
+        "pub struct Padded {\n"
+        "    --- Tag byte.\n"
+        "    pub tag: u8,\n"
+        "    --- Payload word.\n"
+        "    pub val: u32,\n"
+        "}\n"
+        "impl Padded {\n"
+        "    --- Read payload.\n"
+        "    pub fn get(self) -> u32 { self.val }\n"
+        "}\n"
+        "fn narrow(x: ?u32) -> u32 {\n"
+        "    if x != null { x } else { 0u32 }\n"
+        "}\n"
+        "fn use_all(p: Padded) -> u32 { let _ = MAX_RETRIES; p.val }\n";
+    engine.set_overlay(path, src).unwrap();
+
+    -- Const hover shows evaluated FrozenConstant value and doc.
+    let const_hover = inspect(engine.ref, path, src, "MAX_RETRIES;", 0usize, .hover);
+    assert_has("const doc", const_hover.as_str(), "Maximum retries.");
+    assert_has("const val", const_hover.as_str(), "Value: `42`");
+
+    -- Fallible fn hover shows concrete error row.
+    let fn_hover = inspect(engine.ref, path, src, "parse(x", 0usize, .hover);
+    assert_has("fn doc", fn_hover.as_str(), "Parse a byte.");
+    assert_has("fn err", fn_hover.as_str(), "Errors: `![ParseErr]`");
+
+    -- Padded struct shows size, align, padding, and field offsets.
+    let pad_hover = inspect(engine.ref, path, src, "Padded {", 0usize, .hover);
+    assert_has("pad layout", pad_hover.as_str(), "`size = 8`, `align = 4`, `padding = 3`");
+    assert_has("pad offsets", pad_hover.as_str(), "Field offsets: `tag@0, val@4`");
+
+    -- Narrowed use-site reports narrowed type and original declared type.
+    let narrow_hover = inspect(engine.ref, path, src, "{ x }", 2usize, .hover);
+    assert_has("narrow ty", narrow_hover.as_str(), "u32");
+    assert_has("narrow from", narrow_hover.as_str(), "Narrowed from `?u32`");
+
+    -- Member completions carry field and method doc comments.
+    let members = complete(engine.ref, path, src, "p.val", 2usize);
+    assert_has("mem tag", members.as_str(), "\"label\":\"tag\"");
+    assert_has("mem tag doc", members.as_str(), "Tag byte.");
+    assert_has("mem val", members.as_str(), "\"label\":\"val\"");
+    assert_has("mem val doc", members.as_str(), "Payload word.");
+    assert_has("mem get", members.as_str(), "\"label\":\"get\"");
+    assert_has("mem get doc", members.as_str(), "Read payload.");
+
+    -- Broken check reports layout unavailable instead of fabricating numbers.
+    let broken =
+        "pub struct BrokenPair { a: u32, b: u32 }\n"
+        "fn bad() -> u32 { true }\n";
+    let broken_path = "/tmp/neo-editor-broken-layout.fl";
+    engine.set_overlay(broken_path, broken).unwrap();
+    let broken_hover = inspect(engine.ref, broken_path, broken, "BrokenPair", 0usize, .hover);
+    assert_has("broken unavail", broken_hover.as_str(), "Layout: unavailable");
+    assert_lacks("broken no size", broken_hover.as_str(), "size =");
+}

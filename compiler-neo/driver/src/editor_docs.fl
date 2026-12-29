@@ -1,0 +1,409 @@
+{-
+    Flurry documentation comment attribution and comment-offset detection.
+
+    Attribution follows Flurry's lexical comment rules:
+    - Contiguous leading `--- ...` doc lines and `-- ...` explanation lines
+      immediately preceding a declaration (zero blank lines, optional `^...`
+      attribute lines between the comment and declaration).
+    - Leading nested block comments `{- ... {- ... -} ... -}` immediately
+      preceding a declaration.
+    - Trailing comments on a preceding code line, `--%` formatting directives,
+      and comments separated by any blank line are never attached.
+-}
+use luna_base.{DiagSpan, str_as_bytes}
+use outline.Hit;
+use source_map.SourceMap;
+use std.prelude.*;
+
+fn is_horiz_ws(b: u8) -> bool = b == 32u8 or b == 9u8;
+
+-- Decode one UTF-8 character byte length from its leading byte.
+fn utf8_char_len(b: u8) -> usize {
+    when {
+        b < 0x80u8 => 1usize,
+        b < 0xE0u8 => 2usize,
+        b < 0xF0u8 => 3usize,
+        else => 4usize,
+    }
+}
+
+-- Check whether `'` at `pos` opens a Flurry character literal (e.g. `'a'`,
+-- `'\n'`, `'🙂'`) rather than an apostrophe operator (`'bitvec`, `'cell`,
+-- `'builtin`). Returns the byte index immediately after the closing `'`.
+fn skip_char_literal(bytes: Slice<u8>, pos: usize) -> ?usize {
+    let n = bytes.len();
+    return null while pos + 2usize >= n;
+    let first = bytes[pos + 1usize].*;
+    return null while first == 39u8 or first == 10u8 or first == 13u8;
+    if first == 92u8 {
+        -- Escaped char literal: `'\\n'`, `'\\''`, `'\\u{1F642}'`, etc.
+        var j = pos + 2usize;
+        if j < n and (bytes[j].* == 39u8 or bytes[j].* == 92u8) {
+            j += 1usize;
+            return j + 1usize while j < n and bytes[j].* == 39u8;
+            return null;
+        }
+        let limit = n.min(pos + 16usize);
+        while j < limit {
+            let b = bytes[j].*;
+            return null while b == 10u8 or b == 13u8;
+            return j + 1usize while b == 39u8;
+            j += 1usize;
+        }
+        return null;
+    }
+    let step = utf8_char_len(first);
+    let close = pos + 1usize + step;
+    return close + 1usize while close < n and bytes[close].* == 39u8;
+    null
+}
+
+-- Single-pass lexical scan up to `offset` to determine whether `offset` falls
+-- inside a Flurry line comment (`--` / `---` / `--%`) or nested block comment
+-- (`{- ... -}`). Respects string literals, char literals, and apostrophe ops.
+fn is_offset_in_comment(text: str, offset: usize) -> bool {
+    let bytes = str_as_bytes(text);
+    let n = bytes.len();
+    return false while offset >= n;
+    var i = 0usize;
+    while i <= offset and i < n {
+        let b = bytes[i].*;
+        if b == 34u8 {
+            -- String literal.
+            i += 1usize;
+            while i < n {
+                let c = bytes[i].*;
+                if c == 92u8 and i + 1usize < n {
+                    i += 2usize;
+                    continue;
+                }
+                i += 1usize;
+                break while c == 34u8;
+            }
+            continue;
+        }
+        if b == 39u8 {
+            if skip_char_literal(bytes, i) is after? do {
+                i = after;
+                continue;
+            }
+            i += 1usize;
+            continue;
+        }
+        if b == 45u8 and i + 1usize < n and bytes[i + 1usize].* == 45u8 {
+            let start = i;
+            i += 2usize;
+            while i < n and bytes[i].* != 10u8 and bytes[i].* != 13u8 {
+                i += 1usize;
+            }
+            return true while offset >= start and offset < i;
+            continue;
+        }
+        if b == 123u8 and i + 1usize < n and bytes[i + 1usize].* == 45u8 {
+            let start = i;
+            var depth = 1usize;
+            i += 2usize;
+            while i < n and depth > 0usize {
+                if i + 1usize < n and bytes[i].* == 123u8 and bytes[i + 1usize].* == 45u8 {
+                    depth += 1usize;
+                    i += 2usize;
+                } else if i + 1usize < n and bytes[i].* == 45u8 and bytes[i + 1usize].* == 125u8 {
+                    depth -= 1usize;
+                    i += 2usize;
+                } else {
+                    i += 1usize;
+                }
+            }
+            return true while offset >= start and offset < i;
+            continue;
+        }
+        i += 1usize;
+    }
+    false
+}
+
+fn line_start_of(bytes: Slice<u8>, pos: usize) -> usize {
+    var i = pos;
+    while i > 0usize {
+        let prev = bytes[i - 1usize].*;
+        break while prev == 10u8 or prev == 13u8;
+        i -= 1usize;
+    }
+    i
+}
+
+-- Given `line_start` (the start of a line), return the `(prev_start, prev_end)`
+-- content range (excluding its line terminator) of the immediately preceding
+-- line, or `null` if `line_start == 0`.
+fn previous_line_bounds(bytes: Slice<u8>, line_start: usize) -> ?Tuple<usize, usize> {
+    return null while line_start == 0usize;
+    var end = line_start;
+    if end > 0usize and bytes[end - 1usize].* == 10u8 {
+        end -= 1usize;
+        if end > 0usize and bytes[end - 1usize].* == 13u8 {
+            end -= 1usize;
+        }
+    } else if end > 0usize and bytes[end - 1usize].* == 13u8 {
+        end -= 1usize;
+    } else {
+        return null;
+    }
+    let start = line_start_of(bytes, end);
+    (start, end)
+}
+
+fn trim_horiz_start(bytes: Slice<u8>, start: usize, end: usize) -> usize {
+    var i = start;
+    while i < end and is_horiz_ws(bytes[i].*) {
+        i += 1usize;
+    }
+    i
+}
+
+fn trim_horiz_end(bytes: Slice<u8>, start: usize, end: usize) -> usize {
+    var i = end;
+    while i > start and is_horiz_ws(bytes[i - 1usize].*) {
+        i -= 1usize;
+    }
+    i
+}
+
+-- Find the opening `{-` that matches the `-}` ending at `close_end` (exclusive).
+-- `close_end` must satisfy `bytes[close_end - 2] == '-'` and `bytes[close_end - 1] == '}'`.
+fn match_block_comment_open(bytes: Slice<u8>, close_end: usize) -> ?usize {
+    return null while close_end < 4usize;
+    return null while bytes[close_end - 2usize].* != 45u8 or bytes[close_end - 1usize].* != 125u8;
+    var depth = 1usize;
+    var i = close_end - 2usize;
+    while i >= 2usize {
+        if bytes[i - 2usize].* == 45u8 and bytes[i - 1usize].* == 125u8 {
+            depth += 1usize;
+            i -= 2usize;
+        } else if bytes[i - 2usize].* == 123u8 and bytes[i - 1usize].* == 45u8 {
+            depth -= 1usize;
+            i -= 2usize;
+            return i while depth == 0usize;
+        } else {
+            i -= 1usize;
+        }
+    }
+    null
+}
+
+-- Normalize a nested block comment's inner text (between outer `{-` and `-}`):
+-- convert CRLF/CR to LF, strip outer blank lines, and dedent common leading
+-- horizontal whitespace across non-empty lines while preserving Markdown.
+fn clean_block_comment(raw: str) -> String {
+    let bytes = str_as_bytes(raw);
+    let n = bytes.len();
+    var starts = Vec<usize>.new();
+    var ends = Vec<usize>.new();
+    var i = 0usize;
+    var cur = 0usize;
+    while i < n {
+        let b = bytes[i].*;
+        if b == 13u8 {
+            starts.push(cur);
+            ends.push(i);
+            i += 1usize;
+            if i < n and bytes[i].* == 10u8 {
+                i += 1usize;
+            }
+            cur = i;
+        } else if b == 10u8 {
+            starts.push(cur);
+            ends.push(i);
+            i += 1usize;
+            cur = i;
+        } else {
+            i += 1usize;
+        }
+    }
+    starts.push(cur);
+    ends.push(n);
+
+    -- Trim leading and trailing blank lines.
+    var first = 0usize;
+    while first < starts.len() {
+        let s = starts.get(first).unwrap();
+        let e = ends.get(first).unwrap();
+        break while trim_horiz_start(bytes, s, e) < e;
+        first += 1usize;
+    }
+    var last = starts.len();
+    while last > first {
+        let s = starts.get(last - 1usize).unwrap();
+        let e = ends.get(last - 1usize).unwrap();
+        break while trim_horiz_start(bytes, s, e) < e;
+        last -= 1usize;
+    }
+    return String.new() while first >= last;
+
+    -- Single-line block comment: trim leading and trailing horizontal whitespace.
+    if last - first == 1usize {
+        let s = trim_horiz_start(bytes, starts.get(first).unwrap(), ends.get(first).unwrap());
+        let e = trim_horiz_end(bytes, s, ends.get(first).unwrap());
+        return String.from_str(raw.slice(s.as(u64), e.as(u64)).unwrap_or(""));
+    }
+
+    -- Multi-line block comment: compute common horizontal indent across non-empty lines.
+    var min_indent = usize.MAX;
+    for k in first..last {
+        let s = starts.get(k).unwrap();
+        let e = ends.get(k).unwrap();
+        let non_ws = trim_horiz_start(bytes, s, e);
+        continue while non_ws >= e;
+        let indent = non_ws - s;
+        if indent < min_indent {
+            min_indent = indent;
+        }
+    }
+    if min_indent == usize.MAX {
+        min_indent = 0usize;
+    }
+
+    var out = String.new();
+    for k in first..last {
+        if k > first {
+            out.push_char('\n');
+        }
+        let s = starts.get(k).unwrap();
+        let e = ends.get(k).unwrap();
+        let non_ws = trim_horiz_start(bytes, s, e);
+        if non_ws < e {
+            let cut = (s + min_indent).min(e);
+            let trimmed_end = trim_horiz_end(bytes, cut, e);
+            out.push_str(raw.slice(cut.as(u64), trimmed_end.as(u64)).unwrap_or(""));
+        }
+    }
+    out
+}
+
+-- Strip `---` or `--` from a standalone comment line (excluding `--%` fmt
+-- directives), removing at most one following space to preserve Markdown
+-- indentation. Returns `null` if the trimmed slice is not a doc/line comment.
+fn strip_line_comment(text: str, start: usize, end: usize) -> ?String {
+    let bytes = str_as_bytes(text);
+    return null while end < start + 2usize;
+    return null while bytes[start].* != 45u8 or bytes[start + 1usize].* != 45u8;
+    -- Do not attach `--%` formatting directives as documentation.
+    if start + 2usize < end and bytes[start + 2usize].* == 37u8 {
+        return null;
+    }
+    var content_start = start + 2usize;
+    -- Treat `---` (when not `----`) as a doc comment marker.
+    if content_start < end and bytes[content_start].* == 45u8 {
+        if content_start + 1usize >= end or bytes[content_start + 1usize].* != 45u8 {
+            content_start += 1usize;
+        }
+    }
+    if content_start < end and bytes[content_start].* == 32u8 {
+        content_start += 1usize;
+    }
+    let content_end = trim_horiz_end(bytes, content_start, end);
+    String.from_str(text.slice(content_start.as(u64), content_end.as(u64)).unwrap_or(""))
+}
+
+-- Extract the Flurry doc comment attached to the declaration starting at
+-- `decl_start` in `text`.
+fn doc_comment_at(text: str, decl_start: usize) -> ?String {
+    let bytes = str_as_bytes(text);
+    let n = bytes.len();
+    return null while decl_start > n;
+
+    -- Check what precedes `decl_start` on its own line.
+    var cur_line_start = line_start_of(bytes, decl_start);
+    let prefix_end = trim_horiz_end(bytes, cur_line_start, decl_start);
+    let prefix_start = trim_horiz_start(bytes, cur_line_start, prefix_end);
+    if prefix_start < prefix_end {
+        -- Something precedes the declaration on the same line. Only a leading
+        -- block comment `{- ... -}` with nothing else before it on its opening
+        -- line attaches.
+        if prefix_end >= cur_line_start + 4usize and bytes[prefix_end - 2usize].* == 45u8 and bytes[prefix_end - 1usize].* == 125u8 {
+            let open? = match_block_comment_open(bytes, prefix_end) else { return null; }
+            let open_line = line_start_of(bytes, open);
+            return null while trim_horiz_start(bytes, open_line, open) != open;
+            let inner = text.slice((open + 2usize).as(u64), (prefix_end - 2usize).as(u64)).unwrap_or("");
+            let cleaned = clean_block_comment(inner);
+            return null while cleaned.is_empty();
+            return cleaned;
+        }
+        return null;
+    }
+
+    -- Collect attached comment chunks from bottom to top, then reverse.
+    var chunks = Vec<String>.new();
+    while previous_line_bounds(bytes, cur_line_start) is (prev_start, prev_end)? do {
+        let trimmed_start = trim_horiz_start(bytes, prev_start, prev_end);
+        let trimmed_end = trim_horiz_end(bytes, trimmed_start, prev_end);
+
+        -- Blank line immediately detaches any earlier comments.
+        break while trimmed_start >= trimmed_end;
+
+        -- Skip contiguous `^attrs.*` attribute lines sitting directly between
+        -- the declaration and its leading doc comment.
+        if chunks.is_empty() and bytes[trimmed_start].* == 94u8 {
+            cur_line_start = prev_start;
+            continue;
+        }
+
+        -- Standalone `---` or `--` comment line (no code before `--`).
+        if trimmed_end >= trimmed_start + 2usize and bytes[trimmed_start].* == 45u8 and bytes[trimmed_start + 1usize].* == 45u8 {
+            let line? = strip_line_comment(text, trimmed_start, trimmed_end) else { break; }
+            chunks.push(line);
+            cur_line_start = prev_start;
+            continue;
+        }
+
+        -- Leading nested block comment `{- ... -}` ending this line.
+        if trimmed_end >= trimmed_start + 2usize and bytes[trimmed_end - 2usize].* == 45u8 and bytes[trimmed_end - 1usize].* == 125u8 {
+            let open? = match_block_comment_open(bytes, trimmed_end) else { break; }
+            let open_line = line_start_of(bytes, open);
+            -- Reject trailing block comments that share their opening line with code.
+            break while trim_horiz_start(bytes, open_line, open) != open;
+            let inner = text.slice((open + 2usize).as(u64), (trimmed_end - 2usize).as(u64)).unwrap_or("");
+            let cleaned = clean_block_comment(inner);
+            if not cleaned.is_empty() {
+                chunks.push(cleaned);
+            }
+            cur_line_start = open_line;
+            continue;
+        }
+
+        -- Any code line (including lines with trailing comments) stops attachment.
+        break;
+    }
+
+    return null while chunks.is_empty();
+
+    -- Reverse bottom-up chunks into top-down order, trimming outer empty lines.
+    chunks.reverse();
+    var first = 0usize;
+    while first < chunks.len() and chunks[first].is_empty() {
+        first += 1usize;
+    }
+    var last = chunks.len();
+    while last > first and chunks[last - 1usize].is_empty() {
+        last -= 1usize;
+    }
+    return null while first >= last;
+
+    var out = String.new();
+    for k in first..last {
+        if k > first {
+            out.push_char('\n');
+        }
+        out.push_str(chunks[k].as_str());
+    }
+    return null while out.is_empty();
+    out
+}
+
+fn doc_for_span(map: *SourceMap, span: DiagSpan) -> ?String {
+    let text = map.text(span.file)?;
+    doc_comment_at(text, span.start.as(usize))
+}
+
+fn doc_for_hit(map: *SourceMap, def: Hit) -> ?String {
+    doc_for_span(map, def.body)
+}

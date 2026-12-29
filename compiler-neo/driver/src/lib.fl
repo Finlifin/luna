@@ -65,6 +65,7 @@ pub use target_backend.{
 
 use cancellation;
 use hardware_tuning;
+use editor_docs;
 use editor_members;
 use editor_queries;
 use editor_signatures;

@@ -21,7 +21,7 @@ struct Candidates {
 }
 
 impl Candidates {
-    fn push(*self, label: str, kind: u32, detail: str) {
+    fn push(*self, label: str, kind: u32, detail: str, .doc: ?str = null) {
         if not self.items.is_empty() {
             self.items.push_str(",");
         }
@@ -31,6 +31,13 @@ impl Candidates {
         if not detail.is_empty() {
             self.items.push_str(",\"detail\":");
             json_quote(self.items, detail);
+        }
+        if doc is text? do {
+            if not text.is_empty() {
+                self.items.push_str(",\"documentation\":{\"kind\":\"markdown\",\"value\":");
+                json_quote(self.items, text);
+                self.items.push_str("}");
+            }
         }
         self.items.push_str("}");
     }
@@ -161,8 +168,13 @@ where
             }
             let hit = hits.get(row).unwrap();
             let kind = pool.get(hit.kind.unwrap_or(SymId.empty)).unwrap_or("");
-            let detail = if hit.body.len <= 256u32 { query_output.text(map, hit.body) } else { kind }
-            choices.push(label, completion_kind(kind), detail.trim());
+            let detail = editor_signatures.compact_detail(map, hit, kind);
+            let doc = editor_docs.doc_for_hit(map, hit);
+            if doc is text? do {
+                choices.push(label, completion_kind(kind), detail.as_str(), .doc = text.as_str());
+            } else {
+                choices.push(label, completion_kind(kind), detail.as_str());
+            }
         },
     }
 }
@@ -259,7 +271,7 @@ where
                 if infer_types {
                     if query_type.infer_type(fc, file, receiver_end - 1usize, null, lookup) is ty? do {
                         if nominal(fc, ty) is decl? do {
-                            lookup.members.emit(fc, tree, caller, decl, true, prefix, choices);
+                            lookup.members.emit(fc, map, tree, caller, decl, true, prefix, choices);
                             return;
                         }
                     }
@@ -304,7 +316,7 @@ where
             if infer_types and (receiver.is_none() or not path.is_empty()) {
                 if query_type.infer_type(fc, file, receiver_end - 1usize, null, lookup) is ty? do {
                     if nominal(fc, ty) is decl? do {
-                        lookup.members.emit(fc, tree, caller, decl, true, prefix, choices);
+                        lookup.members.emit(fc, map, tree, caller, decl, true, prefix, choices);
                         return;
                     }
                 }
@@ -316,7 +328,7 @@ where
     if not instance and receiver.is_some() {
         let decl = receiver.unwrap();
         if path.is_empty() {
-            lookup.members.emit(fc, tree, caller, decl, false, prefix, choices);
+            lookup.members.emit(fc, map, tree, caller, decl, false, prefix, choices);
         }
         scope = tree.member_scope(decl);
         return while scope.is_none();
@@ -326,7 +338,7 @@ where
             let next? = lookup.members.field(tree, caller, decl, name) else { return; }
             decl = next;
         }
-        lookup.members.emit(fc, tree, caller, decl, instance, prefix, choices);
+        lookup.members.emit(fc, map, tree, caller, decl, instance, prefix, choices);
         return;
     }
     while path.pop() is name? do {
@@ -339,7 +351,7 @@ where
         }
         if target is .decl(decl) do {
             if path.is_empty() {
-                lookup.members.emit(fc, tree, caller, decl, false, prefix, choices);
+                lookup.members.emit(fc, map, tree, caller, decl, false, prefix, choices);
             }
         }
         scope = namespace(tree, target);
@@ -556,7 +568,7 @@ fn render(
 ) -> !DriverErr void {
     cancellation.checkpoint(cancel)!;
     editor match {
-        .hover => editor_signatures.hover(req, map, fc, hits, file, lookup, out, infer_types)!,
+        .hover => editor_signatures.hover(req, map, fc, hits, file, tree, lookup, out, infer_types)!,
         .signature_help(offsets) => {
             if editor_signatures.help(req, offsets, map, fc.strings, hits, file, lookup) is result? do {
                 out.* = result;

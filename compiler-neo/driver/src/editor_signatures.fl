@@ -4,9 +4,13 @@
     callee identity rather than searching declarations by spelling.
 -}
 use json_output.json_quote;
-use luna_base.{DeclId, StringPool, SymId}
+use luna_base.{DeclId, DiagSpan, StringPool, SymId, str_as_bytes}
+use luna_fcu.Fcu;
 use luna_hir.FileHir;
 use luna_lex.TokenId;
+use luna_pool.{NominalKind, PoolLayoutWorld, RawTermTag, TermId, TypeLayout, TypeRef}
+use luna_resolve.ModuleTree;
+use luna_resolution.{ImplOverlay, Protocol, PtcSolver, ResourceKind, ResourceTraits, classify_resource_traits}
 use luna_syntax.{AstId, AstTree}
 use outline.{Hit, Lookup}
 use requests.SemanticRequest;
@@ -205,6 +209,371 @@ fn width(text: str) -> usize {
     n
 }
 
+fn utf8_truncate(text: str, max_bytes: usize) -> &text str {
+    return text while text.len() <= max_bytes;
+    let bytes = str_as_bytes(text);
+    var end = max_bytes;
+    while end > 0usize and builtin.math.bit_and(bytes[end].*, 0xC0u8) == 0x80u8 {
+        end -= 1usize;
+    }
+    text.slice(0u64, end.as(u64)).unwrap_or("")
+}
+
+fn skip_trivia_or_string(bytes: Slice<u8>, pos: usize) -> usize {
+    let n = bytes.len();
+    return pos while pos >= n;
+    let b = bytes[pos].*;
+    if b == 34u8 {
+        var i = pos + 1usize;
+        while i < n {
+            let c = bytes[i].*;
+            if c == 92u8 and i + 1usize < n {
+                i += 2usize;
+                continue;
+            }
+            i += 1usize;
+            break while c == 34u8;
+        }
+        return i;
+    }
+    if b == 45u8 and pos + 1usize < n and bytes[pos + 1usize].* == 45u8 {
+        var i = pos + 2usize;
+        while i < n and bytes[i].* != 10u8 and bytes[i].* != 13u8 {
+            i += 1usize;
+        }
+        return i;
+    }
+    if b == 123u8 and pos + 1usize < n and bytes[pos + 1usize].* == 45u8 {
+        var i = pos + 2usize;
+        var depth = 1usize;
+        while i < n and depth > 0usize {
+            if i + 1usize < n and bytes[i].* == 123u8 and bytes[i + 1usize].* == 45u8 {
+                depth += 1usize;
+                i += 2usize;
+            } else if i + 1usize < n and bytes[i].* == 45u8 and bytes[i + 1usize].* == 125u8 {
+                depth -= 1usize;
+                i += 2usize;
+            } else {
+                i += 1usize;
+            }
+        }
+        return i;
+    }
+    pos
+}
+
+-- Find the first top-level `{` outside parentheses/brackets, strings, and comments.
+fn find_body_brace(text: str) -> ?usize {
+    let bytes = str_as_bytes(text);
+    let n = bytes.len();
+    var i = 0usize;
+    var paren = 0usize;
+    var bracket = 0usize;
+    while i < n {
+        let skipped = skip_trivia_or_string(bytes, i);
+        if skipped > i {
+            i = skipped;
+            continue;
+        }
+        let b = bytes[i].*;
+        if b == 40u8 {
+            paren += 1usize;
+        } else if b == 41u8 and paren > 0usize {
+            paren -= 1usize;
+        } else if b == 91u8 {
+            bracket += 1usize;
+        } else if b == 93u8 and bracket > 0usize {
+            bracket -= 1usize;
+        } else if b == 123u8 and paren == 0usize and bracket == 0usize {
+            return i;
+        }
+        i += 1usize;
+    }
+    null
+}
+
+-- Collapse internal whitespace/newlines in a single member preview line and cap its width.
+fn collapse_item_preview(text: str, max_bytes: usize) -> String {
+    let trimmed = text.trim();
+    var out = String.new();
+    var prev_space = false;
+    let bytes = str_as_bytes(trimmed);
+    var i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i].*;
+        if b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8 {
+            if not prev_space and not out.is_empty() {
+                out.push_char(' ');
+                prev_space = true;
+            }
+            i += 1usize;
+            continue;
+        }
+        prev_space = false;
+        let step = when {
+            b < 0x80u8 => 1usize,
+            b < 0xE0u8 => 2usize,
+            b < 0xF0u8 => 3usize,
+            else => 4usize,
+        }
+        let end = (i + step).min(bytes.len());
+        if out.len() + (end - i) > max_bytes {
+            out.push_str("...");
+            return out;
+        }
+        out.push_str(trimmed.slice(i.as(u64), end.as(u64)).unwrap_or(""));
+        i = end;
+    }
+    let clean = out.as_str().trim();
+    String.from_str(clean)
+}
+
+-- Return a compact single-line header suitable for completion details and
+-- member previews without dumping large bodies.
+fn compact_header(raw: str) -> String {
+    let trimmed = raw.trim();
+    let base = if find_body_brace(trimmed) is brace? do {
+        trimmed.slice(0u64, brace.as(u64)).unwrap_or(trimmed).trim()
+    } else {
+        trimmed.strip_suffix("=").unwrap_or(trimmed).trim()
+    }
+    collapse_item_preview(base, 220usize)
+}
+
+fn compact_detail(map: *SourceMap, def: Hit, kind: str) -> String {
+    if def.body.len <= 256u32 {
+        let s = source(map, def);
+        return String.from_str(s) while not s.is_empty();
+        return String.from_str(kind);
+    }
+    let slice_len = def.body.len.as(usize).min(1024usize);
+    let prefix = map
+        .slice_bytes(def.body.file, def.body.start.as(usize), def.body.start.as(usize) + slice_len)
+        .unwrap_or("");
+    let header = compact_header(prefix);
+    return header while not header.is_empty();
+    String.from_str(kind)
+}
+
+fn count_lines_capped(text: str, cap: usize) -> usize {
+    let bytes = str_as_bytes(text);
+    var lines = 1usize;
+    var i = 0usize;
+    while i < bytes.len() and lines <= cap {
+        let b = bytes[i].*;
+        if b == 13u8 {
+            lines += 1usize;
+            i += 1usize;
+            if i < bytes.len() and bytes[i].* == 10u8 {
+                i += 1usize;
+            }
+            continue;
+        }
+        if b == 10u8 {
+            lines += 1usize;
+        }
+        i += 1usize;
+    }
+    lines
+}
+
+fn is_aggregate_kind(kind: str) -> bool {
+    kind
+        matches "struct_def"
+        or "enum_def"
+        or "union_def"
+        or "trait_def"
+        or "impl_def"
+        or "impl_trait_def"
+        or "mod_def"
+}
+
+fn summarize_aggregate(raw: str, kind: str, known_count: ?usize) -> Tuple<String, bool> {
+    let brace? = find_body_brace(raw) else {
+        if raw.len() <= 1024usize {
+            return (String.from_str(raw), false);
+        }
+        var cut = String.from_str(utf8_truncate(raw, 512usize).trim());
+        cut.push_str(" ...");
+        return (cut, true);
+    }
+
+    let header = utf8_truncate(raw.slice(0u64, brace.as(u64)).unwrap_or("").trim(), 512usize).trim();
+    let bytes = str_as_bytes(raw);
+    let n = bytes.len();
+
+    let max_preview = 8usize;
+    let scan_cap = (brace + 1usize + 524_288usize).min(n);
+    var previews = Vec<String>.new();
+    var total_items = 0usize;
+    var truncated_scan = false;
+
+    var i = brace + 1usize;
+    var depth = 1usize;
+    var item_start: ?usize = null;
+
+    while i < n and depth > 0usize {
+        -- If we already have all 8 previews AND an O(1) FCU field count, stop immediately!
+        if previews.len() >= max_preview and known_count.is_some() {
+            break;
+        }
+        if i >= scan_cap and previews.len() >= max_preview {
+            truncated_scan = true;
+            break;
+        }
+
+        let b = bytes[i].*;
+        -- Skip whitespace and comments between top-level items.
+        if depth == 1usize and item_start.is_none() {
+            if b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8 or b == 44u8 or b == 59u8 {
+                i += 1usize;
+                continue;
+            }
+            let skipped = skip_trivia_or_string(bytes, i);
+            if skipped > i and b != 34u8 {
+                i = skipped;
+                continue;
+            }
+            if b == 125u8 {
+                depth = 0usize;
+                break;
+            }
+            item_start = i;
+        }
+
+        let skipped = skip_trivia_or_string(bytes, i);
+        if skipped > i {
+            i = skipped;
+            continue;
+        }
+
+        if b == 123u8 or b == 40u8 or b == 91u8 {
+            depth += 1usize;
+            i += 1usize;
+            continue;
+        }
+        if b == 125u8 or b == 41u8 or b == 93u8 {
+            depth -= 1usize;
+            if depth == 0usize {
+                if item_start is start? do {
+                    let seg = raw.slice(start.as(u64), i.as(u64)).unwrap_or("").trim();
+                    if not seg.is_empty() {
+                        total_items += 1usize;
+                        if previews.len() < max_preview {
+                            previews.push(collapse_item_preview(seg, 120usize));
+                        }
+                    }
+                    item_start = null;
+                }
+                break;
+            }
+            if depth == 1usize and b == 125u8 {
+                -- Top-level nested item ending with `}` (e.g. method or variant group).
+                if item_start is start? do {
+                    let seg = raw.slice(start.as(u64), (i + 1usize).as(u64)).unwrap_or("").trim();
+                    if not seg.is_empty() {
+                        total_items += 1usize;
+                        if previews.len() < max_preview {
+                            previews.push(collapse_item_preview(seg, 120usize));
+                        }
+                    }
+                    item_start = null;
+                }
+            }
+            i += 1usize;
+            continue;
+        }
+        if depth == 1usize and (b == 44u8 or b == 59u8) {
+            if item_start is start? do {
+                let seg = raw.slice(start.as(u64), i.as(u64)).unwrap_or("").trim();
+                if not seg.is_empty() {
+                    total_items += 1usize;
+                    if previews.len() < max_preview {
+                        previews.push(collapse_item_preview(seg, 120usize));
+                    }
+                }
+                item_start = null;
+            }
+            i += 1usize;
+            continue;
+        }
+        i += 1usize;
+    }
+
+    let noun = kind match {
+        "enum_def" => "variants",
+        "struct_def" or "union_def" => "fields",
+        _ => "items",
+    }
+
+    var out = String.from_str(header);
+    out.push_str(" {\n");
+    for k in 0usize..previews.len() {
+        out.push_str("    ");
+        out.push_str(previews[k].as_str());
+        if kind matches "enum_def" or "struct_def" or "union_def" {
+            out.push_str(",");
+        }
+        out.push_char('\n');
+    }
+
+    let total = if known_count is c? do { c.max(total_items) } else { total_items }
+    if total > previews.len() {
+        let more = total - previews.len();
+        if truncated_scan and known_count.is_none() {
+            std.fmt.format_into(out.ref, "    -- ... ({}+ more {})\n", more, noun);
+        } else {
+            std.fmt.format_into(out.ref, "    -- ... ({} more {})\n", more, noun);
+        }
+    } else if truncated_scan {
+        std.fmt.format_into(out.ref, "    -- ... (more {})\n", noun);
+    }
+    out.push_str("}");
+    (out, true)
+}
+
+-- Format a declaration concisely for Hover without dumping huge source blocks.
+-- Returns `(summary, was_summarized)`.
+fn summarize_declaration(map: *SourceMap, fc: *Fcu, def: Hit) -> Tuple<String, bool> {
+    let raw = source(map, def);
+    return (String.new(), false) while raw.is_empty();
+    let kind = fc.strings.get(def.kind.unwrap_or(SymId.empty)).unwrap_or("");
+
+    if is_aggregate_kind(kind) {
+        if raw.len() <= 1024usize and count_lines_capped(raw, 25usize) <= 24usize {
+            return (String.from_str(raw), false);
+        }
+        var known: ?usize = null;
+        if def.target is .declared(decl) do {
+            if kind matches "enum_def" or "struct_def" or "union_def" {
+                let count = fc.field_count(decl);
+                if count > 0usize {
+                    known = count;
+                }
+            }
+        }
+        return summarize_aggregate(raw, kind, known);
+    }
+
+    -- For fn/const/typealias/static: preserve signature header before `{` body,
+    -- capping pathological multi-KB headers cleanly.
+    let head = if raw.len() > 240usize {
+        if find_body_brace(raw) is brace? do {
+            raw.slice(0u64, brace.as(u64)).unwrap_or(raw).trim()
+        } else {
+            raw
+        }
+    } else {
+        raw
+    }
+    if head.len() > 2048usize {
+        var cut = String.from_str(utf8_truncate(head, 2048usize).trim());
+        cut.push_str(" ...");
+        return (cut, true);
+    }
+    (String.from_str(head), false)
+}
+
 fn help(
     req: SemanticRequest,
     offsets: bool,
@@ -247,6 +616,11 @@ fn help(
         var out = String.new();
         out.push_str("{\"signatures\":[{\"label\":");
         json_quote(out.ref, label);
+        if editor_docs.doc_for_hit(map, def) is doc? do {
+            out.push_str(",\"documentation\":{\"kind\":\"markdown\",\"value\":");
+            json_quote(out.ref, doc.as_str());
+            out.push_str("}");
+        }
         out.push_str(",\"parameters\":[");
         var count = 0usize;
         var previous = def.body.start.as(usize);
@@ -287,45 +661,694 @@ fn help(
     null
 }
 
+-- Register builtin/std resource traits on a fresh ImplOverlay from ModuleTree.
+-- When the builtin package is absent (standalone mode), enable standalone
+-- primitive resource classification without guessing user trait impls.
+fn build_resource_overlay(fc: *Fcu, tree: *ModuleTree) -> ImplOverlay {
+    var overlay = ImplOverlay.new();
+    var has_builtin = false;
+    for i in 0usize..tree.modules.len() {
+        let m = tree.modules[i].*;
+        continue while not m.is_pkg_root;
+        let name = fc.strings.get(m.name).unwrap_or("");
+        if name == "builtin" {
+            has_builtin = true;
+            let pairs = [
+                ("Copy", Protocol.resource(.copy)),
+                ("Clone", Protocol.resource(.clone)),
+                ("Once", Protocol.resource(.once)),
+                ("Linear", Protocol.resource(.linear)),
+                ("Drop", Protocol.resource(.drop)),
+                ("OptionCase", Protocol.option_case),
+            ];
+            for k in 0usize..pairs.len() {
+                let (spelling, proto) = pairs[k].*;
+                let sym? = fc.strings.lookup(spelling) else { continue; }
+                let slot? = tree.local(m.id, sym) else { continue; }
+                if slot.target is .decl(d) do {
+                    overlay.ref.register(proto, d);
+                }
+            }
+        } else if name == "std" {
+            let sync_mod = if fc.strings.lookup("sync") is sync_sym? do {
+                if tree.local(m.id, sync_sym) is entry? do {
+                    if entry.target is .module_ref(sm) do { sm } else { m.id }
+                } else {
+                    m.id
+                }
+            } else {
+                m.id
+            }
+            let sync_pairs = [("Send", Protocol.resource(.send)), ("Sync", Protocol.resource(.sync))];
+            for k in 0usize..sync_pairs.len() {
+                let (spelling, proto) = sync_pairs[k].*;
+                let sym? = fc.strings.lookup(spelling) else { continue; }
+                let slot? = tree.local(sync_mod, sym) else { continue; }
+                if slot.target is .decl(d) do {
+                    overlay.ref.register(proto, d);
+                }
+            }
+        }
+    }
+    if not has_builtin {
+        overlay.ref.use_standalone_primitives();
+    }
+    overlay
+}
+
+fn register_layout_decl(fc: *Fcu, world: *PoolLayoutWorld, decl: DeclId) -> bool {
+    let md = fc.metadata(decl)! {
+        _ => return false,
+    }
+    var fields = Vec<TermId>.with_capacity(md.fields.len_usize());
+    for j in 0usize..md.fields.len_usize() {
+        let f? = fc.field_type(decl, j) else { return false; }
+        fields.push(f);
+    }
+    var alignments = Vec<u32>.new();
+    if md.has_field_alignment {
+        for j in 0usize..md.fields.len_usize() {
+            let a? = fc.field_alignment(decl, j) else { return false; }
+            alignments.push(a);
+        }
+    }
+    world
+        .register(
+            decl,
+            md.kind,
+            fields.as_slice(),
+            .encoding = md.encoding,
+            .minimum_alignment = md.minimum_alignment,
+            .field_alignments = alignments.as_slice(),
+        );
+    true
+}
+
+fn compute_target_layout(fc: *Fcu, world: *PoolLayoutWorld, core: TermId) -> ?TypeLayout {
+    return null while not fc.pool.contains(core);
+    return null while not luna_pool.all_closed(fc.pool, [core].as_slice());
+    for _ in 0usize..256usize {
+        let attempt = world.layout_of(core);
+        if attempt is layout! do {
+            return layout;
+        }
+        let missing? = world.missing_definition() else { return null; }
+        return null while not register_layout_decl(fc, world, missing);
+    }
+    null
+}
+
+fn classify_type_resources(fc: *Fcu, tree: *ModuleTree, core: TermId) -> ?ResourceTraits {
+    return null while not fc.pool.contains(core);
+    return null while not luna_pool.all_closed(fc.pool, [core].as_slice());
+    var overlay = build_resource_overlay(fc, tree);
+    var pt = luna_fcu.PerThread<fc>.new(0u16);
+    var inf = luna_pool.InferenceArena.new();
+    var ptc = PtcSolver.new();
+    classify_resource_traits(pt.ref, TypeRef.pure_core(core), overlay.ref, inf.ref, ptc.ref)! {
+        _ => return null,
+    }
+}
+
+fn format_resource_traits(traits: ResourceTraits, out: *String) {
+    var wrote = false;
+    if traits.is_copy {
+        out.push_str("`Copy`");
+        wrote = true;
+    } else if traits.is_linear {
+        out.push_str("`Linear`");
+        wrote = true;
+    } else if traits.is_once {
+        out.push_str("`Once` (affine)");
+        wrote = true;
+    }
+    if wrote {
+        out.push_str(", ");
+    }
+    if traits.needs_drop {
+        if traits.has_custom_drop {
+            out.push_str("`Drop`");
+        } else {
+            out.push_str("`Drop` (fields)");
+        }
+    } else {
+        out.push_str("`no Drop`");
+    }
+}
+
+fn append_type_semantics(
+    fc: *Fcu,
+    tree: *ModuleTree,
+    core: TermId,
+    decl: ?DeclId,
+    infer_types: bool,
+    notes: *Vec<String>,
+) {
+    if not infer_types {
+        if decl.is_some() {
+            notes.push(String.from_str("Layout: unavailable (check incomplete)"));
+        }
+        return;
+    }
+    if not fc.pool.contains(core) {
+        return;
+    }
+    if not luna_pool.all_closed(fc.pool, [core].as_slice()) {
+        notes.push(String.from_str("Layout: generic (depends on type parameters)"));
+        return;
+    }
+
+    let ptr_bytes = fc.target.pointer_bytes().as(u32);
+    var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
+    let layout? = compute_target_layout(fc, world.ref, core) else {
+        if decl.is_some() {
+            notes.push(String.from_str("Layout: unavailable"));
+        }
+        return;
+    }
+
+    var line = String.new();
+    std.fmt.format_into(line.ref, "`size = {}`, `align = {}`", layout.size, layout.align);
+
+    if fc.pool.tag_of(core) == RawTermTag.primitive_bitvec {
+        std.fmt.format_into(line.ref, ", `width = {} bits`", fc.pool.data_of(core));
+    }
+
+    var field_summary = String.new();
+    if decl is d? do {
+        if fc.metadata(d) is md! do {
+            if md.kind == .enumeration {
+                let count = md.fields.len_usize();
+                if count > 0usize {
+                    std.fmt.format_into(line.ref, ", `{} variants`", count);
+                }
+                if md.encoding is repr? do {
+                    var base_str = String.new();
+                    query_type.describe(fc, repr.base, base_str.ref, 0usize)! {
+                        _ => {},
+                    }
+                    if not base_str.is_empty() {
+                        std.fmt.format_into(line.ref, ", `tag = {} ({} bits)`", base_str.as_str(), repr.width);
+                    } else {
+                        std.fmt.format_into(line.ref, ", `width = {} bits`", repr.width);
+                    }
+                }
+            } else if md.kind == .transparent {
+                line.push_str(", `transparent`");
+            } else if md.kind == .packed_bit {
+                line.push_str(", `bit-packed`");
+                if world.ref.try_bit_width(core) is bw! do {
+                    std.fmt.format_into(line.ref, " (`{} bits`)", bw);
+                }
+            } else if md.kind matches .structure or .packed_byte {
+                let count = md.fields.len_usize();
+                if count > 0usize and layout.fields.len_usize() == count {
+                    var sum_fields = 0u64;
+                    var all_sized = true;
+                    let show_count = count.min(8usize);
+                    for j in 0usize..count {
+                        let fty? = fc.field_type(d, j) else {
+                            all_sized = false;
+                            continue;
+                        }
+                        if compute_target_layout(fc, world.ref, fty) is fl? do {
+                            sum_fields = sum_fields.saturating_add(fl.size);
+                        } else {
+                            all_sized = false;
+                        }
+                        continue while j >= show_count;
+                        if world.ref.field_offset(layout, j) is off? do {
+                            if not field_summary.is_empty() {
+                                field_summary.push_str(", ");
+                            }
+                            let fname = if fc.field_name(d, j) is sym? do {
+                                fc.strings.get(sym).unwrap_or("_")
+                            } else {
+                                "_"
+                            }
+                            field_summary.push_str(fname);
+                            std.fmt.format_into(field_summary.ref, "@{}", off);
+                        }
+                    }
+                    if all_sized and layout.size > sum_fields {
+                        std.fmt.format_into(line.ref, ", `padding = {}`", layout.size - sum_fields);
+                    }
+                    if count > show_count and not field_summary.is_empty() {
+                        std.fmt.format_into(field_summary.ref, ", ... ({} more)", count - show_count);
+                    }
+                }
+            }
+        }
+    }
+
+    if classify_type_resources(fc, tree, core) is traits? do {
+        line.push_str(" · ");
+        format_resource_traits(traits, line.ref);
+    }
+
+    notes.push(line);
+    if not field_summary.is_empty() {
+        notes.push(std.fmt.format("Field offsets: `{}`", field_summary.as_str()));
+    }
+}
+
+fn purity_tier_name(tier: u8) -> str {
+    tier match {
+        5u8 => "P5",
+        4u8 => "P4",
+        3u8 => "P3",
+        2u8 => "P2",
+        1u8 => "P1",
+        _ => "P0",
+    }
+}
+
+fn memory_effect_name(kind: u8) -> str {
+    kind match {
+        0u8 => "none",
+        1u8 => "read params",
+        2u8 => "modify params",
+        3u8 => "read globals",
+        _ => "general",
+    }
+}
+
+fn append_declared_rows(fc: *Fcu, sig_term: TermId, errors_out: *String, effects_out: *String) {
+    let pool = fc.pool;
+    var cur = sig_term;
+    for _ in 0usize..16usize {
+        break while not pool.contains(cur);
+        let tag = pool.tag_of(cur);
+        if tag matches .pure_function or .unsafe_function or .comptime_function or .nf_function {
+            let next? = TermId.from_raw(pool.data_of(cur)) else { break; }
+            cur = next;
+            continue;
+        }
+        break;
+    }
+    return while not pool.contains(cur) or pool.tag_of(cur) != RawTermTag.function;
+    let ret_raw? = pool.extra_word(cur, 0usize) else { return; }
+    let ret0? = TermId.from_raw(ret_raw) else { return; }
+    var ret = ret0;
+
+    for _ in 0usize..16usize {
+        break while not pool.contains(ret);
+        let tag = pool.tag_of(ret);
+        if tag == RawTermTag.refinement {
+            let next_raw? = pool.extra_word(ret, 0usize) else { break; }
+            let next? = TermId.from_raw(next_raw) else { break; }
+            ret = next;
+            continue;
+        }
+        if tag == RawTermTag.error_qualified {
+            let count = pool.extra_word(ret, 1usize).unwrap_or(0u32).as(usize);
+            if count > 0usize and errors_out.is_empty() {
+                errors_out.push_str("[");
+                for i in 0usize..count {
+                    if i > 0usize {
+                        errors_out.push_str(", ");
+                    }
+                    if pool.extra_word(ret, 2usize + i) is rw? do {
+                        if TermId.from_raw(rw) is t? do {
+                            query_type.describe(fc, t, errors_out, 0usize)! {
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+                errors_out.push_str("]");
+            }
+            let next_raw? = pool.extra_word(ret, 0usize) else { break; }
+            let next? = TermId.from_raw(next_raw) else { break; }
+            ret = next;
+            continue;
+        }
+        if tag == RawTermTag.effect_qualified {
+            let count = pool.extra_word(ret, 1usize).unwrap_or(0u32).as(usize);
+            if count > 0usize and effects_out.is_empty() {
+                effects_out.push_str("[");
+                var pos = 2usize;
+                for i in 0usize..count {
+                    if i > 0usize {
+                        effects_out.push_str(", ");
+                    }
+                    let next_pos = query_type.describe_effect(fc, ret, pos, effects_out, 0usize)! {
+                        _ => break,
+                    }
+                    pos = next_pos;
+                }
+                effects_out.push_str("]");
+            }
+            let next_raw? = pool.extra_word(ret, 0usize) else { break; }
+            let next? = TermId.from_raw(next_raw) else { break; }
+            ret = next;
+            continue;
+        }
+        break;
+    }
+}
+
+fn append_fn_semantics(fc: *Fcu, decl: DeclId, notes: *Vec<String>) {
+    var declared = Vec<str>.new();
+    var sig_errors = String.new();
+    var sig_effects = String.new();
+
+    if fc.signature(decl) is sig_opt! do {
+        if sig_opt is sig? do {
+            var cur = sig.term();
+            for _ in 0usize..16usize {
+                break while not fc.pool.contains(cur);
+                let tag = fc.pool.tag_of(cur);
+                if tag == RawTermTag.pure_function {
+                    declared.push("pure");
+                } else if tag == RawTermTag.unsafe_function {
+                    declared.push("unsafe");
+                } else if tag == RawTermTag.comptime_function {
+                    declared.push("comptime");
+                } else {
+                    break;
+                }
+                let next? = TermId.from_raw(fc.pool.data_of(cur)) else { break; }
+                cur = next;
+            }
+            append_declared_rows(fc, sig.term(), sig_errors.ref, sig_effects.ref);
+        }
+    }
+
+    if fc.metadata(decl) is md! do {
+        if md.is_spec {
+            declared.push("spec");
+        }
+        if md.has_quote_params {
+            declared.push("quote params");
+        }
+    }
+
+    if not declared.is_empty() {
+        var line = String.from_str("Declared: ");
+        for i in 0usize..declared.len() {
+            if i > 0usize {
+                line.push_str(", ");
+            }
+            line.push_char('`');
+            line.push_str(declared[i].*);
+            line.push_char('`');
+        }
+        notes.push(line);
+    }
+
+    var verified_errors = String.new();
+    var verified_effects = String.new();
+
+    -- Only report a verified P0-P5 tier when the compiler actually produced a
+    -- FnVerificationSummary. Never guess a purity tier when summary is absent.
+    if fc.summary(decl) is sum_opt! do {
+        if sum_opt is s? do {
+            var line = String.new();
+            std.fmt.format_into(line.ref, "Verified: `{}`", purity_tier_name(s.purity));
+            var props = Vec<str>.new();
+            if s.flags.terminates {
+                props.push("terminates");
+            }
+            if s.flags.no_trap_or_unwind {
+                props.push("no-trap");
+            }
+            if s.flags.may_abort_oom {
+                props.push("may-abort-oom");
+            }
+            if s.flags.has_dynamic_call {
+                props.push("dynamic-call");
+            }
+            if s.flags.has_non_direct_effect {
+                props.push("non-direct-effect");
+            }
+            if not props.is_empty() {
+                line.push_str(" (");
+                for i in 0usize..props.len() {
+                    if i > 0usize {
+                        line.push_str(", ");
+                    }
+                    line.push_str(props[i].*);
+                }
+                line.push_str(")");
+            }
+            std.fmt.format_into(line.ref, " · memory: `{}`", memory_effect_name(s.memory_effect));
+            if s.stack_bound_kind == 1u8 {
+                std.fmt.format_into(line.ref, " · stack: `{} B`", s.stack_bytes);
+            } else if s.stack_bound_kind == 2u8 {
+                std.fmt.format_into(line.ref, " · stack: `<= {} B`", s.stack_bytes);
+            }
+            notes.push(line);
+
+            if s.error_row != luna_pool.ErrorRowId.EMPTY {
+                let _ = query_type.describe_row(fc, s.error_row.term(), verified_errors.ref, 0usize)! {
+                    _ => false,
+                }
+            }
+            if s.effect_row != luna_pool.EffectRowId.EMPTY {
+                let _ = query_type.describe_row(fc, s.effect_row.term(), verified_effects.ref, 0usize)! {
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    let err_row = if not verified_errors.is_empty() { verified_errors.as_str() } else { sig_errors.as_str() }
+    if not err_row.is_empty() {
+        notes.push(std.fmt.format("Errors: `!{}`", err_row));
+    }
+    let eff_row = if not verified_effects.is_empty() { verified_effects.as_str() } else { sig_effects.as_str() }
+    if not eff_row.is_empty() {
+        notes.push(std.fmt.format("Effects: `#{}`", eff_row));
+    }
+}
+
+fn append_const_semantics(fc: *Fcu, decl: DeclId, notes: *Vec<String>) {
+    if fc.const_value(decl) is val_opt! do {
+        if val_opt is cv? do {
+            var rendered = String.new();
+            var ok = true;
+            query_type.describe_value(fc, cv.term(), rendered.ref, 0usize)! {
+                _ => ok = false,
+            }
+            if ok and not rendered.is_empty() {
+                let preview = utf8_truncate(rendered.as_str(), 256usize);
+                notes.push(std.fmt.format("Value: `{}`", preview));
+            }
+        }
+    }
+}
+
+fn path_basename(path: str) -> &path str {
+    let bytes = str_as_bytes(path);
+    var i = bytes.len();
+    while i > 0usize {
+        i -= 1usize;
+        if bytes[i].* == 47u8 {
+            return path.slice((i + 1usize).as(u64), bytes.len().as(u64)).unwrap_or(path);
+        }
+    }
+    path
+}
+
+fn append_definition_location(map: *SourceMap, def: Hit, notes: *Vec<String>) {
+    let name? = map.name(def.span.file) else { return; }
+    let line = if map.byte_line_index(def.span.file, def.span.start.as(usize)) is idx? do {
+        idx + 1usize
+    } else {
+        return;
+    }
+    let base = path_basename(name);
+    notes.push(std.fmt.format("Defined in `{}:{}`", base, line));
+}
+
+fn is_type_decl_kind(kind: str) -> bool {
+    kind matches "struct_def" or "enum_def" or "union_def" or "newtype_def" or "typealias_def"
+}
+
+fn is_fn_decl_kind(kind: str) -> bool {
+    kind matches "fn_def" or "fn_decl" or "fn_template" or "nf_head" or "predicate_def"
+}
+
 fn hover(
     req: SemanticRequest,
     map: *SourceMap,
-    fc: *luna_fcu.Fcu,
+    fc: *Fcu,
     hits: *Vec<Hit>,
     file: FileId,
+    tree: *ModuleTree,
     lookup: *Lookup,
     out: *String,
     infer_types: bool,
 ) -> !requests.DriverErr void {
+    -- Hovering directly inside a comment always returns `null`.
+    if req.offset is pos? do {
+        if map.text(file) is text? do {
+            if editor_docs.is_offset_in_comment(text, pos) {
+                out.push_str("null");
+                return;
+            }
+        }
+    }
+
     let hit = query.locate(hits, lookup, fc.strings, req, file)!;
     var detail = String.new();
+    var doc: ?String = null;
+    var notes = Vec<String>.new();
     var binding: ?SymId = null;
     var callable = false;
+    var resolved_def: ?Hit = null;
+    var range_span: ?DiagSpan = null;
+    var was_summarized = false;
+
     if hit is row? do {
+        let orig = tree.original_span(row.span);
+        if orig.file == file and orig.expansion.is_none() {
+            range_span = orig;
+        }
         let def = query.declaration(hits, lookup, row.target).unwrap_or(row);
+        resolved_def = def;
         if def.target is .declared(decl) do {
             callable = lookup.calls.declarations.contains_key(decl);
         }
         if row.definition and (row.target matches .lexical(_, _)) {
             binding = row.spelling;
         }
-        detail.push_str(source(map, def));
+        let (summary, summarized) = summarize_declaration(map, fc, def);
+        detail = summary;
+        was_summarized = summarized;
+        doc = editor_docs.doc_for_hit(map, def);
     }
 
     -- A generic callable's source binds its type parameters and runtime
     -- origins. A bare function core would expose anonymous bound slots.
-    if infer_types and (not callable or detail.is_empty()) {
-        let pos = req.offset.ok_or(requests.DriverErr.InvalidRequest)!;
-        if query_type.infer(fc, file, pos, binding, lookup)! is ty? do {
-            detail = ty;
+    var site_ty: ?TypeRef = null;
+    var site_declared_ty: ?TypeRef = null;
+    var site_span_start = 0u32;
+    var site_span_len = 0u32;
+    var site_runtime_origins: ?String = null;
+    if infer_types {
+        if req.offset is pos? do {
+            if query_type.infer_site(fc, file, pos, binding, lookup) is site? do {
+                site_ty = site.ty;
+                site_declared_ty = site.declared_ty;
+                site_span_start = site.span_start;
+                site_span_len = site.span_len;
+                site_runtime_origins = site.runtime_origins;
+            }
         }
     }
+
+    var keep_decl_headline = false;
+    if resolved_def is d? do {
+        if d.target matches .declared(_) {
+            let dk = fc.strings.get(d.kind.unwrap_or(SymId.empty)).unwrap_or("");
+            if is_type_decl_kind(dk) or (dk matches "trait_def" or "const_def" or "static_def") {
+                keep_decl_headline = true;
+            }
+        }
+    }
+    let use_inferred_headline = infer_types and (not callable or detail.is_empty()) and not keep_decl_headline;
+
+    if use_inferred_headline {
+        if site_ty is ty? do {
+            var ty_str = String.new();
+            var ok = true;
+            query_type.describe(fc, ty.core, ty_str.ref, 0usize)! {
+                _ => ok = false,
+            }
+            if ok and not ty_str.is_empty() {
+                detail = ty_str;
+                if range_span.is_none() and site_span_len > 0u32 {
+                    range_span = DiagSpan.new(file, site_span_start, site_span_len);
+                }
+            }
+        }
+    }
+
     if detail.is_empty() {
         out.push_str("null");
         return;
     }
+
+    -- Attach rich semantic metadata for declarations and use sites.
+    if resolved_def is def? do {
+        let kind = fc.strings.get(def.kind.unwrap_or(SymId.empty)).unwrap_or("");
+        if def.target is .declared(decl) do {
+            if is_type_decl_kind(kind) {
+                if infer_types {
+                    if fc.signature(decl) is sig_opt! do {
+                        if sig_opt is sig? do {
+                            append_type_semantics(fc, tree, sig.term(), decl, true, notes.ref);
+                        } else {
+                            notes.push(String.from_str("Layout: unavailable"));
+                        }
+                    } else {
+                        notes.push(String.from_str("Layout: unavailable"));
+                    }
+                } else {
+                    notes.push(String.from_str("Layout: unavailable (check incomplete)"));
+                }
+            } else if is_fn_decl_kind(kind) or callable {
+                append_fn_semantics(fc, decl, notes.ref);
+            } else if kind matches "const_def" or "static_def" {
+                append_const_semantics(fc, decl, notes.ref);
+            }
+            if was_summarized or def.span.file != file {
+                append_definition_location(map, def, notes.ref);
+            }
+        }
+    }
+
+    -- Use-site occurrence typing narrowing and runtime-dependent quote/allocator context.
+    if site_declared_ty is orig? do {
+        var orig_str = String.new();
+        var ok = true;
+        query_type.describe(fc, orig.core, orig_str.ref, 0usize)! {
+            _ => ok = false,
+        }
+        if ok and not orig_str.is_empty() {
+            notes.push(std.fmt.format("Narrowed from `{}`", orig_str.as_str()));
+        }
+    }
+    if site_runtime_origins is origins? do {
+        notes.push(std.fmt.format("Runtime origins: `{}`", origins.as_str()));
+    }
+
+    var markdown = String.new();
+    markdown.push_str("```flurry\n");
+    markdown.push_str(detail.as_str());
+    markdown.push_str("\n```");
+
+    if doc is comment? do {
+        if not comment.is_empty() {
+            markdown.push_str("\n\n---\n\n");
+            markdown.push_str(comment.as_str());
+        }
+    }
+
+    if not notes.is_empty() {
+        markdown.push_str("\n\n---\n\n");
+        for i in 0usize..notes.len() {
+            if i > 0usize {
+                markdown.push_str("\n\n");
+            }
+            markdown.push_str(notes[i].as_str());
+        }
+    }
+
     out.push_str("{\"contents\":{\"kind\":\"markdown\",\"value\":");
-    let fenced = std.fmt.format("```flurry\n{}\n```", detail.as_str());
-    json_quote(out, fenced.as_str());
-    out.push_str("}}");
+    json_quote(out, markdown.as_str());
+    out.push_str("}");
+
+    -- Emit LSP range using SourceMap's indexed line table (zero full-file scan).
+    if range_span is span? do {
+        if rpc_text.byte_to_utf16(map, span.file, span.start.as(usize)) is start_pos? do {
+            if rpc_text.byte_to_utf16(map, span.file, span.end().as(usize)) is end_pos? do {
+                out.push_str(",\"range\":");
+                rpc_text.range(out, start_pos, end_pos);
+            }
+        }
+    }
+    out.push_str("}");
 }

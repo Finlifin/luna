@@ -1,11 +1,11 @@
 -- Compact completion data retained after dropping each HIR file.
 use editor_queries.Candidates;
-use luna_base.{DeclId, ModuleId, StringPool, SymId, Visibility}
+use luna_base.{DeclId, DiagSpan, ModuleId, StringPool, SymId, Visibility}
 use luna_fcu.Fcu;
 use luna_hir.{FileHir, HirNodeId, LocalUse}
 use luna_resolve.{ModuleTree, ResolvedPackageSet}
 use outline.Hit;
-use source_map.FileId;
+use source_map.{FileId, SourceMap}
 use std.collections.HashMap;
 use std.prelude.*;
 
@@ -16,6 +16,7 @@ struct Member {
     kind: u32,
     instance: bool,
     result: ?DeclId = null,
+    span: ?DiagSpan = null,
 }
 
 derive Clone, Copy for Member;
@@ -321,6 +322,7 @@ impl Index {
                     visibility: .public,
                     kind: 20u32,
                     instance: false,
+                    span: h.diag_span(id),
                 }
                 child.element match {
                     .clause(.field) => {
@@ -463,6 +465,7 @@ impl Index {
     fn emit(
         *self,
         fc: *Fcu,
+        map: *SourceMap,
         tree: *ModuleTree,
         caller: ModuleId,
         decl: DeclId,
@@ -471,7 +474,7 @@ impl Index {
         choices: *Candidates,
     )
     where
-        requires separated(choices, union_view(self, fc, tree)),
+        requires separated(choices, union_view(self, fc, map, tree)),
     {
         let entries? = self.members.get_ptr(decl.ref) else { return; }
         for i in 0usize..entries.len() {
@@ -491,7 +494,22 @@ impl Index {
             continue while instance != member.instance;
             continue while not Self.visible(tree, caller, member);
             continue while not choices.accept(fc.strings, member.name, prefix);
-            choices.push(fc.strings.get(member.name).unwrap(), member.kind, "");
+            var detail = String.new();
+            var doc: ?String = null;
+            if member.span is span? do {
+                doc = editor_docs.doc_for_span(map, span);
+                let text = query_output.text(map, span).trim();
+                if not text.is_empty() and text.len() <= 240usize {
+                    let head = editor_signatures.compact_header(text);
+                    detail.push_str(head.as_str());
+                }
+            }
+            let label = fc.strings.get(member.name).unwrap();
+            if doc is d? do {
+                choices.push(label, member.kind, detail.as_str(), .doc = d.as_str());
+            } else {
+                choices.push(label, member.kind, detail.as_str());
+            }
         }
     }
 
