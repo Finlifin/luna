@@ -1,12 +1,23 @@
 {-
-    `luna_target_aarch64.schedule` — AArch64 microarchitectural latency,
-    execution-pipe, and macro-fusion scheduling models wired directly to
-    `luna_mach_ir.sched` (`MicroArchProfile.{generic_aarch64, neoverse_n1,
-    neoverse_v2, apple_m1}`, `ARM64_PIPE_*`, and `arm64_macro_fuse_predicate`).
+    `luna_target_aarch64.schedule` — Real LLVM 21.1.8 AArch64 microarchitectural
+    scheduling tables (`hardware_llvm_tables.aarch64`), composite pseudo-op latency
+    and resource aggregation, 24-entry `luna_pipeline.CoreOpCosts` derivation,
+    tuning-driven macro-fusion predicates (`fuse_adrp_add`, `fuse_aes`), and
+    `Entry.requirements` ISA legality cross-checks.
 -}
+use hardware_llvm_tables.aarch64.{
+    Cpu,
+    Instruction,
+    Model,
+    Predicate,
+    ResourceKind,
+    Schedule,
+}
+use isa.IsaFeatureMask;
 use isel.Aarch64MachOp;
 use luna_mach_ir.{
     ARM64_PIPE_BRANCH,
+    ARM64_PIPE_CRYPTO,
     ARM64_PIPE_FP_SIMD,
     ARM64_PIPE_INT,
     ARM64_PIPE_INT_MUL,
@@ -17,158 +28,1056 @@ use luna_mach_ir.{
     SchedInstDesc,
     arm64_macro_fuse_predicate,
 }
+use luna_pipeline.{CoreModelInfo, CoreOpCosts, OpCostEntry, TuningFlags, TuningSnapshot}
 use std.prelude.*;
 
-pub fn aarch64_pre_ra_latency(key: u16) -> u16 = aarch64_post_ra_desc(key).latency.as(u16);
+-- Default complete OoO AArch64 LLVM scheduling model for backward-compatible
+-- `aarch64_post_ra_desc` / `aarch64_pre_ra_latency` entry points.
+pub const DEFAULT_AARCH64_MODEL: Model = Model.neoverse_v2;
 
-pub fn aarch64_post_ra_desc(raw_op: u16) -> SchedInstDesc {
-    let op? = Aarch64MachOp.from_code(raw_op) else { return SchedInstDesc.arm64_alu(); }
+pub struct Aarch64InstStep {
+    pub primary: Instruction,
+    pub fallback: ?Instruction = null,
+    pub default_pipe: BitVec<16> = ARM64_PIPE_INT,
+    pub fallback_latency: u8 = 1u8,
+    pub fallback_uops: u8 = 1u8,
+    pub is_load: bool = false,
+}
+
+derive Clone, Copy, Eq for Aarch64InstStep;
+
+pure fn step1(s0: Aarch64InstStep) -> Array<?Aarch64InstStep, 4usize> = [s0, null, null, null];
+
+pure fn step2(s0: Aarch64InstStep, s1: Aarch64InstStep) -> Array<?Aarch64InstStep, 4usize> =
+    [s0, s1, null, null];
+
+pure fn step3(
+    s0: Aarch64InstStep,
+    s1: Aarch64InstStep,
+    s2: Aarch64InstStep,
+) -> Array<?Aarch64InstStep, 4usize> = [s0, s1, s2, null];
+
+pure fn step4(
+    s0: Aarch64InstStep,
+    s1: Aarch64InstStep,
+    s2: Aarch64InstStep,
+    s3: Aarch64InstStep,
+) -> Array<?Aarch64InstStep, 4usize> = [s0, s1, s2, s3];
+
+-- Exhaustive mapping of every `Aarch64MachOp` (all 123 variants) to its LLVM 21.1.8
+-- `hardware_llvm_tables.aarch64.Instruction` execution sequence (1..4 serial steps).
+-- Handles `.variant` classes via explicit fallback instructions and multi-instruction
+-- pseudo-ops (`srem_rr64`, `urem_rr64`, `adrp_add_sym`, `ctz_r64`, `rol_rr64`,
+-- `popcnt_r64`, `blsr_r64`, `byte_scan`, `atomic_rmw`, `atomic_cas`, etc.).
+pub pure fn aarch64_mach_op_llvm_steps(op: Aarch64MachOp) -> Array<?Aarch64InstStep, 4usize> {
+    let alu_add = Aarch64InstStep { primary: .addx_ri };
+    let alu_sub = Aarch64InstStep { primary: .subx_ri };
+    let alu_add_s = Aarch64InstStep { primary: .addx_rs, fallback: .addx_ri };
+    let alu_sub_s = Aarch64InstStep { primary: .subx_rs, fallback: .subx_ri };
+    let alu_and_s = Aarch64InstStep { primary: .andx_rs, fallback: .orrx_ri };
+    let alu_orr_s = Aarch64InstStep { primary: .orrx_rs, fallback: .orrx_ri };
+    let alu_eor_s = Aarch64InstStep { primary: .eorx_rs, fallback: .eorx_ri };
+    let alu_bic_s = Aarch64InstStep { primary: .bicx_rs, fallback: .orrx_ri };
+    let alu_ubfm = Aarch64InstStep { primary: .ubfmx_ri };
+    let alu_sbfm = Aarch64InstStep { primary: .sbfmx_ri };
+    let alu_lslv = Aarch64InstStep { primary: .lslvx_r };
+    let alu_lsrv = Aarch64InstStep { primary: .lsrvx_r };
+    let alu_asrv = Aarch64InstStep { primary: .asrvx_r };
+    let alu_rorv = Aarch64InstStep { primary: .rorvx_r };
+    let mul_madd = Aarch64InstStep {
+        primary: .maddx_rrr,
+        fallback: .smulh_rr,
+        default_pipe: ARM64_PIPE_INT_MUL,
+        fallback_latency: 3u8,
+    };
+    let mul_msub = Aarch64InstStep {
+        primary: .msubx_rrr,
+        fallback: .smulh_rr,
+        default_pipe: ARM64_PIPE_INT_MUL,
+        fallback_latency: 3u8,
+    };
+    let div_s = Aarch64InstStep {
+        primary: .sdivx_r,
+        default_pipe: ARM64_PIPE_INT_MUL,
+        fallback_latency: 12u8,
+    };
+    let div_u = Aarch64InstStep {
+        primary: .udivx_r,
+        default_pipe: ARM64_PIPE_INT_MUL,
+        fallback_latency: 12u8,
+    };
+    let br_cond = Aarch64InstStep { primary: .b_cc, default_pipe: ARM64_PIPE_BRANCH };
+    let ldr_x = Aarch64InstStep {
+        primary: .ldrx_ui,
+        default_pipe: ARM64_PIPE_LOAD,
+        fallback_latency: 4u8,
+        is_load: true,
+    };
+    let str_x = Aarch64InstStep { primary: .strx_ui, default_pipe: ARM64_PIPE_STORE };
+    let fmov_gp2d = Aarch64InstStep {
+        primary: .fmovdx_r,
+        default_pipe: ARM64_PIPE_FP_SIMD,
+        fallback_latency: 2u8,
+    };
+    let fmov_d2gp = Aarch64InstStep {
+        primary: .fmovxd_r,
+        fallback: .fmovdx_r,
+        default_pipe: ARM64_PIPE_FP_SIMD,
+        fallback_latency: 3u8,
+    };
+    let neon_mov = Aarch64InstStep {
+        primary: .orr_v16i8,
+        fallback: .add_v4i32,
+        default_pipe: ARM64_PIPE_FP_SIMD,
+        fallback_latency: 2u8,
+    };
+
     op match {
-        -- Integer multiply / MADD / MSUB / high-mul (3-4 cycles on Neoverse/Apple M1)
-        .mul_rr64
-        or .madd_rrr64
-        or .msub_rrr64 =>
-            SchedInstDesc {
-                latency: 3u8,
-                uops: 1u8,
-                port_mask: ARM64_PIPE_INT_MUL,
-            },
-        .smulh_rr64
-        or .umulh_rr64 =>
-            SchedInstDesc {
-                latency: 4u8,
-                uops: 1u8,
-                port_mask: ARM64_PIPE_INT_MUL,
-            },
-        -- Integer division & remainder (12-16 cycles on Neoverse V2 / Apple M1)
-        .sdiv_rr64
-        or .udiv_rr64 =>
-            SchedInstDesc {
-                latency: 12u8,
-                uops: 1u8,
-                port_mask: ARM64_PIPE_INT_MUL,
-            },
-        .srem_rr64
-        or .urem_rr64 =>
-            SchedInstDesc {
-                latency: 15u8,
-                uops: 2u8,
-                port_mask: ARM64_PIPE_INT_MUL,
-            },
-        -- Loads (4 cycles L1 hit on ARM64; 5 cycles for 128-bit Q loads)
-        .ldr_m64
-        or .ldr_m32
-        or .ldrh_m16
-        or .ldrb_m8
-        or .ldr_idx
-        or .ldr_slot64
-        or .ldr_stack_param
-        or .ldr_stack_param_off
-        or .ldr_s
-        or .ldr_d =>
-            SchedInstDesc {
-                latency: 4u8,
-                uops: 1u8,
-                port_mask: ARM64_PIPE_LOAD,
-            },
+        .nop or .param_def => step1(Aarch64InstStep { primary: .hint, fallback: .addx_ri }),
+        .mov_rr64 or .copy_to_fixed or .copy_from_fixed => step1(alu_orr_s),
+        .mov_rr32 => step1(Aarch64InstStep { primary: .orrw_rs, fallback: .orrw_ri }),
+        .mov_imm64 => step1(Aarch64InstStep { primary: .movzx_i, fallback: .movnx_i }),
+        .addr_slot or .addr_stack_param => step1(alu_add),
+        .adrp_add_sym => step2(Aarch64InstStep { primary: .adrp }, alu_add),
+
+        -- Integer ALU & checked arithmetic
+        .add_rr64 or .add_r_shift or .ptr_elem => step1(alu_add_s),
+        .add_ri12 => step1(alu_add),
+        .sub_rr64 or .sub_r_shift or .neg_r64 => step1(alu_sub_s),
+        .sub_ri12 => step1(alu_sub),
+        .adds_checked => step2(Aarch64InstStep { primary: .addsx_rs, fallback: .addsx_ri }, br_cond),
+        .subs_checked => step2(Aarch64InstStep { primary: .subsx_rs, fallback: .subsx_ri }, br_cond),
+        .mul_rr64 or .madd_rrr64 => step1(mul_madd),
+        .msub_rrr64 => step1(mul_msub),
+        .smulh_rr64 =>
+            step1(
+                Aarch64InstStep {
+                    primary: .smulh_rr,
+                    default_pipe: ARM64_PIPE_INT_MUL,
+                    fallback_latency: 4u8,
+                },
+            ),
+        .umulh_rr64 =>
+            step1(
+                Aarch64InstStep {
+                    primary: .umulh_rr,
+                    default_pipe: ARM64_PIPE_INT_MUL,
+                    fallback_latency: 4u8,
+                },
+            ),
+        .smulh_rr32 => step3(alu_sbfm, mul_madd, alu_sbfm),
+        .umulh_rr32 =>
+            step3(Aarch64InstStep { primary: .orrw_rs, fallback: .orrw_ri }, mul_madd, alu_ubfm),
+        .sdiv_rr64 => step1(div_s),
+        .udiv_rr64 => step1(div_u),
+        .srem_rr64 => step2(div_s, mul_msub),
+        .urem_rr64 => step2(div_u, mul_msub),
+
+        -- Bitwise, shifts, bit-manipulation & composites
+        .and_rr64 => step1(alu_and_s),
+        .orr_rr64 => step1(alu_orr_s),
+        .eor_rr64 => step1(alu_eor_s),
+        .bic_rr64 => step1(alu_bic_s),
+        .lsl_rr64 => step1(alu_lslv),
+        .lsr_rr64 => step1(alu_lsrv),
+        .asr_rr64 => step1(alu_asrv),
+        .ror_rr64 => step1(alu_rorv),
+        .lsl_ri or .lsr_ri or .ubfx_ri => step1(alu_ubfm),
+        .asr_ri or .sxtw_r64 => step1(alu_sbfm),
+        .ror_ri => step1(Aarch64InstStep { primary: .extrx_rri, fallback: .ubfmx_ri }),
+        .rol_rr64 => step2(alu_sub_s, alu_rorv),
+        .mvn_r64 => step1(Aarch64InstStep { primary: .ornx_rs, fallback: .orrx_ri }),
+        .clz_r64 => step1(Aarch64InstStep { primary: .clzx_r }),
+        .ctz_r64 => step2(Aarch64InstStep { primary: .rbitx_r }, Aarch64InstStep { primary: .clzx_r }),
+        .rbit_r64 => step1(Aarch64InstStep { primary: .rbitx_r }),
+        .rev_r64 => step1(Aarch64InstStep { primary: .revx_r }),
+        .popcnt_r64 =>
+            step4(
+                fmov_gp2d,
+                Aarch64InstStep {
+                    primary: .cnt_v8i8,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 2u8,
+                },
+                Aarch64InstStep {
+                    primary: .addv_v8i8v,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 3u8,
+                },
+                fmov_d2gp,
+            ),
+        .bit_concat => step2(alu_ubfm, alu_orr_s),
+        .bit_update => step3(alu_ubfm, alu_bic_s, alu_orr_s),
+        .bit_window_dyn => step4(alu_sub_s, alu_lsrv, alu_lslv, alu_and_s),
+        .bit_bextr_rr64 => step4(alu_ubfm, alu_lsrv, alu_lslv, alu_lsrv),
+        .blsr_r64 => step2(alu_sub, alu_and_s),
+
+        -- Compare & conditional select
+        .cmp_rr64 => step1(Aarch64InstStep { primary: .subsx_rs, fallback: .subsx_ri }),
+        .cmp_rr32 => step1(Aarch64InstStep { primary: .subsw_rs, fallback: .subsw_ri }),
+        .cmp_ri12 => step1(Aarch64InstStep { primary: .subsx_ri }),
+        .tst_rr64 => step1(Aarch64InstStep { primary: .andsx_rs, fallback: .andsx_ri }),
+        .cset_cc or .csinc_cc => step1(Aarch64InstStep { primary: .csincx_r }),
+        .csel_cc => step1(Aarch64InstStep { primary: .cselx_r }),
+        .csinv_cc => step1(Aarch64InstStep { primary: .csinvx_r }),
+        .csneg_cc => step1(Aarch64InstStep { primary: .csnegx_r }),
+
+        -- Memory loads & stores
+        .ldr_m64 or .ldr_slot64 or .ldr_stack_param or .ldr_stack_param_off => step1(ldr_x),
+        .ldr_m32 =>
+            step1(
+                Aarch64InstStep {
+                    primary: .ldrw_ui,
+                    default_pipe: ARM64_PIPE_LOAD,
+                    fallback_latency: 4u8,
+                    is_load: true,
+                },
+            ),
+        .ldrh_m16 =>
+            step1(
+                Aarch64InstStep {
+                    primary: .ldrhh_ui,
+                    default_pipe: ARM64_PIPE_LOAD,
+                    fallback_latency: 4u8,
+                    is_load: true,
+                },
+            ),
+        .ldrb_m8 =>
+            step1(
+                Aarch64InstStep {
+                    primary: .ldrbb_ui,
+                    default_pipe: ARM64_PIPE_LOAD,
+                    fallback_latency: 4u8,
+                    is_load: true,
+                },
+            ),
+        .ldr_idx =>
+            step1(
+                Aarch64InstStep {
+                    primary: .ldrx_rox,
+                    fallback: .ldrx_ui,
+                    default_pipe: ARM64_PIPE_LOAD,
+                    fallback_latency: 4u8,
+                    is_load: true,
+                },
+            ),
+        .str_m64 or .str_slot64 => step1(str_x),
+        .str_m32 => step1(Aarch64InstStep { primary: .strw_ui, default_pipe: ARM64_PIPE_STORE }),
+        .strh_m16 => step1(Aarch64InstStep { primary: .strhh_ui, default_pipe: ARM64_PIPE_STORE }),
+        .strb_m8 => step1(Aarch64InstStep { primary: .strbb_ui, default_pipe: ARM64_PIPE_STORE }),
+        .str_idx =>
+            step1(
+                Aarch64InstStep {
+                    primary: .strx_rox,
+                    fallback: .strx_ui,
+                    default_pipe: ARM64_PIPE_STORE,
+                },
+            ),
+        .ldr_s =>
+            step1(
+                Aarch64InstStep {
+                    primary: .ldrs_ui,
+                    default_pipe: ARM64_PIPE_LOAD,
+                    fallback_latency: 4u8,
+                    is_load: true,
+                },
+            ),
+        .str_s => step1(Aarch64InstStep { primary: .strs_ui, default_pipe: ARM64_PIPE_STORE }),
+        .ldr_d =>
+            step1(
+                Aarch64InstStep {
+                    primary: .ldrd_ui,
+                    default_pipe: ARM64_PIPE_LOAD,
+                    fallback_latency: 4u8,
+                    is_load: true,
+                },
+            ),
+        .str_d => step1(Aarch64InstStep { primary: .strd_ui, default_pipe: ARM64_PIPE_STORE }),
         .ldr_q =>
-            SchedInstDesc {
-                latency: 5u8,
-                uops: 1u8,
-                port_mask: ARM64_PIPE_LOAD,
-            },
-        -- Stores (1 cycle issue latency on store pipes)
-        .str_m64
-        or .str_m32
-        or .strh_m16
-        or .strb_m8
-        or .str_idx
-        or .str_slot64
-        or .str_s
-        or .str_d
-        or .str_q =>
-            SchedInstDesc {
-                latency: 1u8,
-                uops: 1u8,
-                port_mask: ARM64_PIPE_STORE,
-            },
-        -- Atomics & memory barriers
-        .atomic_load
-        or .atomic_store
-        or .atomic_rmw
-        or .atomic_cas
-        or .dmb_ish =>
-            SchedInstDesc {
-                latency: 8u8,
-                uops: 2u8,
-                port_mask: ARM64_PIPE_LOAD,
-            },
-        -- Scalar FP & 128-bit NEON SIMD
-        .float_bin
-        or .float_un
-        or .scalar_conv
-        or .float_cmp =>
-            SchedInstDesc {
-                latency: 3u8,
-                uops: 1u8,
-                port_mask: ARM64_PIPE_FP_SIMD,
-            },
-        .fmov_vv128
-        or .fmov_gpr_to_s
-        or .fmov_gpr_to_d
-        or .fmov_s_to_gpr
-        or .fmov_d_to_gpr
-        or .neon_bin
-        or .neon_un
-        or .neon_splat
-        or .neon_select =>
-            SchedInstDesc {
-                latency: 2u8,
-                uops: 1u8,
-                port_mask: ARM64_PIPE_FP_SIMD,
-            },
-        .neon_extract
-        or .neon_reduce
-        or .byte_scan
-        or .popcnt_r64 =>
-            SchedInstDesc {
-                latency: 4u8,
-                uops: 2u8,
-                port_mask: ARM64_PIPE_FP_SIMD,
-            },
-        -- Branches & Calls
-        .b
-        or .b_cond
-        or .cbz
-        or .cbnz
-        or .tbz
-        or .tbnz
-        or .b_sym
-        or .br_tail
-        or .ret =>
-            SchedInstDesc {
-                latency: 1u8,
-                uops: 1u8,
-                port_mask: ARM64_PIPE_BRANCH,
-            },
-        .bl_sym
-        or .blr =>
-            SchedInstDesc {
-                latency: 4u8,
-                uops: 2u8,
-                port_mask: ARM64_PIPE_BRANCH,
-            },
-        -- Address generation & 1-cycle ALU
-        .adrp_add_sym =>
-            SchedInstDesc {
-                latency: 2u8,
-                uops: 2u8,
-                port_mask: ARM64_PIPE_INT,
-            },
-        _ => SchedInstDesc.arm64_alu(),
+            step1(
+                Aarch64InstStep {
+                    primary: .ldrq_ui,
+                    default_pipe: ARM64_PIPE_LOAD,
+                    fallback_latency: 5u8,
+                    is_load: true,
+                },
+            ),
+        .str_q => step1(Aarch64InstStep { primary: .strq_ui, default_pipe: ARM64_PIPE_STORE }),
+
+        -- Scalar FP & conversions
+        .float_bin =>
+            step1(
+                Aarch64InstStep {
+                    primary: .faddd_rr,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 3u8,
+                },
+            ),
+        .float_un =>
+            step1(
+                Aarch64InstStep {
+                    primary: .fnegd_r,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 2u8,
+                },
+            ),
+        .float_cmp =>
+            step1(
+                Aarch64InstStep {
+                    primary: .fcmpd_rr,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 3u8,
+                },
+            ),
+        .scalar_conv =>
+            step1(
+                Aarch64InstStep {
+                    primary: .fcvtds_r,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 3u8,
+                },
+            ),
+        .fmov_gpr_to_s =>
+            step1(
+                Aarch64InstStep {
+                    primary: .fmovsw_r,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 2u8,
+                },
+            ),
+        .fmov_gpr_to_d => step1(fmov_gp2d),
+        .fmov_s_to_gpr =>
+            step1(
+                Aarch64InstStep {
+                    primary: .fmovws_r,
+                    fallback: .fmovsw_r,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 3u8,
+                },
+            ),
+        .fmov_d_to_gpr => step1(fmov_d2gp),
+
+        -- 128-bit NEON SIMD
+        .fmov_vv128 => step1(neon_mov),
+        .neon_bin =>
+            step1(
+                Aarch64InstStep {
+                    primary: .add_v4i32,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 2u8,
+                },
+            ),
+        .neon_un =>
+            step1(
+                Aarch64InstStep {
+                    primary: .not_v16i8,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 2u8,
+                },
+            ),
+        .neon_splat =>
+            step1(
+                Aarch64InstStep {
+                    primary: .dup_v4i32gpr,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 3u8,
+                },
+            ),
+        .neon_extract =>
+            step1(
+                Aarch64InstStep {
+                    primary: .umov_vi64,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 3u8,
+                },
+            ),
+        .neon_reduce =>
+            step2(
+                Aarch64InstStep {
+                    primary: .addv_v4i32v,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 4u8,
+                },
+                Aarch64InstStep {
+                    primary: .umov_vi32,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 2u8,
+                },
+            ),
+        .neon_select =>
+            step3(
+                neon_mov,
+                Aarch64InstStep {
+                    primary: .bsl_v16i8,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 2u8,
+                },
+                neon_mov,
+            ),
+        .byte_scan =>
+            step4(
+                Aarch64InstStep {
+                    primary: .ldrq_ui,
+                    default_pipe: ARM64_PIPE_LOAD,
+                    fallback_latency: 5u8,
+                    is_load: true,
+                },
+                Aarch64InstStep {
+                    primary: .dup_v16i8gpr,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 3u8,
+                },
+                Aarch64InstStep {
+                    primary: .cmeq_v16i8,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 2u8,
+                },
+                Aarch64InstStep {
+                    primary: .umov_vi64,
+                    default_pipe: ARM64_PIPE_FP_SIMD,
+                    fallback_latency: 2u8,
+                },
+            ),
+
+        -- Atomics, barriers & system
+        .atomic_load =>
+            step1(
+                Aarch64InstStep {
+                    primary: .ldarx,
+                    default_pipe: ARM64_PIPE_LOAD,
+                    fallback_latency: 4u8,
+                    is_load: true,
+                },
+            ),
+        .atomic_store => step1(Aarch64InstStep { primary: .stlrx, default_pipe: ARM64_PIPE_STORE }),
+        .atomic_rmw =>
+            step3(
+                Aarch64InstStep {
+                    primary: .ldxrx,
+                    default_pipe: ARM64_PIPE_LOAD,
+                    fallback_latency: 4u8,
+                    is_load: true,
+                },
+                alu_add,
+                Aarch64InstStep {
+                    primary: .stxrx,
+                    default_pipe: ARM64_PIPE_STORE,
+                    fallback_latency: 4u8,
+                    fallback_uops: 2u8,
+                },
+            ),
+        .atomic_cas =>
+            step3(
+                Aarch64InstStep {
+                    primary: .ldxrx,
+                    default_pipe: ARM64_PIPE_LOAD,
+                    fallback_latency: 4u8,
+                    is_load: true,
+                },
+                Aarch64InstStep { primary: .subsx_ri },
+                Aarch64InstStep {
+                    primary: .stxrx,
+                    default_pipe: ARM64_PIPE_STORE,
+                    fallback_latency: 4u8,
+                    fallback_uops: 2u8,
+                },
+            ),
+        .dmb_ish => step1(Aarch64InstStep { primary: .dmb, default_pipe: ARM64_PIPE_LOAD }),
+        .yield_hint => step1(Aarch64InstStep { primary: .hint, fallback: .addx_ri }),
+        .prefetch_m =>
+            step1(
+                Aarch64InstStep {
+                    primary: .prfm_ui,
+                    default_pipe: ARM64_PIPE_LOAD,
+                    fallback_latency: 4u8,
+                    is_load: true,
+                },
+            ),
+        .mrs_cntvct => step1(Aarch64InstStep { primary: .mrs, fallback: .addx_ri }),
+        .aarch64_intr => step1(Aarch64InstStep { primary: .svc, fallback: .addx_ri }),
+
+        -- Control flow & calls
+        .b or .b_sym => step1(Aarch64InstStep { primary: .b, default_pipe: ARM64_PIPE_BRANCH }),
+        .b_cond => step1(br_cond),
+        .cbz => step1(Aarch64InstStep { primary: .cbzx, default_pipe: ARM64_PIPE_BRANCH }),
+        .cbnz => step1(Aarch64InstStep { primary: .cbnzx, default_pipe: ARM64_PIPE_BRANCH }),
+        .tbz => step1(Aarch64InstStep { primary: .tbzx, default_pipe: ARM64_PIPE_BRANCH }),
+        .tbnz => step1(Aarch64InstStep { primary: .tbnzx, default_pipe: ARM64_PIPE_BRANCH }),
+        .bl_sym =>
+            step1(
+                Aarch64InstStep {
+                    primary: .bl,
+                    default_pipe: ARM64_PIPE_BRANCH,
+                    fallback_latency: 2u8,
+                    fallback_uops: 2u8,
+                },
+            ),
+        .blr =>
+            step1(
+                Aarch64InstStep {
+                    primary: .blr,
+                    default_pipe: ARM64_PIPE_BRANCH,
+                    fallback_latency: 2u8,
+                    fallback_uops: 2u8,
+                },
+            ),
+        .br_tail => step1(Aarch64InstStep { primary: .br, default_pipe: ARM64_PIPE_BRANCH }),
+        .ret => step1(Aarch64InstStep { primary: .ret, default_pipe: ARM64_PIPE_BRANCH }),
+        .brk => step1(Aarch64InstStep { primary: .brk, fallback: .hint, default_pipe: ARM64_PIPE_BRANCH }),
     }
 }
 
+-- Primary representative LLVM 21.1.8 instruction for any `Aarch64MachOp`.
+pub fn aarch64_mach_op_llvm_inst(op: Aarch64MachOp) -> Instruction {
+    if aarch64_mach_op_llvm_steps(op)[0usize].* is st? do { st.primary } else { Instruction.hint }
+}
+
+-- Classify an LLVM `ResourceKind` into our 16-bit logical ARM64 pipe bitmask.
+-- Uses direct equality checks (avoiding exhaustiveness-matrix blowup over the
+-- 471-variant `ResourceKind` enum). Returns `0` when the resource belongs to an
+-- unenumerated model so callers fall back cleanly to the step's semantic pipe.
+pure fn pipe_for_resource_kind(kind: ResourceKind, is_store_hint: bool) -> BitVec<16> {
+    -- Neoverse V2
+    if
+        kind == ResourceKind.v2_unit_i
+            or kind == ResourceKind.v2_unit_f
+            or kind == ResourceKind.v2_unit_flg
+            or kind == ResourceKind.v2_unit_r
+    {
+        return ARM64_PIPE_INT;
+    }
+    if kind == ResourceKind.v2_unit_m or kind == ResourceKind.v2_unit_m0 or kind == ResourceKind.v2_unit_m1 {
+        return ARM64_PIPE_INT_MUL;
+    }
+    if kind == ResourceKind.v2_unit_b {
+        return ARM64_PIPE_BRANCH;
+    }
+    if kind == ResourceKind.v2_unit_l or kind == ResourceKind.v2_unit_l2 or kind == ResourceKind.v2_unit_l01 {
+        return ARM64_PIPE_LOAD;
+    }
+    if
+        kind == ResourceKind.v2_unit_d
+            or kind == ResourceKind.v2_unit_s
+            or kind == ResourceKind.v2_unit_s0
+            or kind == ResourceKind.v2_unit_s1
+            or kind == ResourceKind.v2_unit_s2
+            or kind == ResourceKind.v2_unit_s3
+    {
+        return ARM64_PIPE_STORE;
+    }
+    if kind == ResourceKind.v2_unit_v or kind == ResourceKind.v2_unit_v1 {
+        return ARM64_PIPE_FP_SIMD;
+    }
+    if kind == ResourceKind.v2_unit_v0 {
+        return ARM64_PIPE_CRYPTO;
+    }
+
+    -- Neoverse N1
+    if kind == ResourceKind.n1_unit_i {
+        return ARM64_PIPE_INT;
+    }
+    if kind == ResourceKind.n1_unit_m {
+        return ARM64_PIPE_INT_MUL;
+    }
+    if kind == ResourceKind.n1_unit_b {
+        return ARM64_PIPE_BRANCH;
+    }
+    if kind == ResourceKind.n1_unit_l {
+        return ARM64_PIPE_LOAD;
+    }
+    if kind == ResourceKind.n1_unit_s or kind == ResourceKind.n1_unit_d {
+        return ARM64_PIPE_STORE;
+    }
+    if kind == ResourceKind.n1_unit_v or kind == ResourceKind.n1_unit_v1 {
+        return ARM64_PIPE_FP_SIMD;
+    }
+    if kind == ResourceKind.n1_unit_v0 {
+        return ARM64_PIPE_CRYPTO;
+    }
+
+    -- Cortex-A510
+    if
+        kind == ResourceKind.cortex_a510_unit_alu
+            or kind == ResourceKind.cortex_a510_unit_alu0
+            or kind == ResourceKind.cortex_a510_unit_alu12
+            or kind == ResourceKind.cortex_a510_unit_pac
+    {
+        return ARM64_PIPE_INT;
+    }
+    if kind == ResourceKind.cortex_a510_unit_mac or kind == ResourceKind.cortex_a510_unit_div {
+        return ARM64_PIPE_INT_MUL;
+    }
+    if kind == ResourceKind.cortex_a510_unit_b {
+        return ARM64_PIPE_BRANCH;
+    }
+    if kind == ResourceKind.cortex_a510_unit_ld or kind == ResourceKind.cortex_a510_unit_ld1 {
+        return ARM64_PIPE_LOAD;
+    }
+    if kind == ResourceKind.cortex_a510_unit_ld_st {
+        return if is_store_hint { ARM64_PIPE_STORE } else { ARM64_PIPE_LOAD };
+    }
+    if
+        kind == ResourceKind.cortex_a510_unit_valu
+            or kind == ResourceKind.cortex_a510_unit_valu0
+            or kind == ResourceKind.cortex_a510_unit_valu1
+            or kind == ResourceKind.cortex_a510_unit_vmac
+            or kind == ResourceKind.cortex_a510_unit_vmc
+    {
+        return ARM64_PIPE_FP_SIMD;
+    }
+
+    -- Apple Cyclone / Firestorm (M-series)
+    if kind == ResourceKind.cy_unit_i or kind == ResourceKind.cy_unit_is {
+        return ARM64_PIPE_INT;
+    }
+    if
+        kind == ResourceKind.cy_unit_im
+            or kind == ResourceKind.cy_unit_id
+            or kind == ResourceKind.cy_unit_int_div
+    {
+        return ARM64_PIPE_INT_MUL;
+    }
+    if kind == ResourceKind.cy_unit_b or kind == ResourceKind.cy_unit_br {
+        return ARM64_PIPE_BRANCH;
+    }
+    if kind == ResourceKind.cy_unit_ls {
+        return if is_store_hint { ARM64_PIPE_STORE } else { ARM64_PIPE_LOAD };
+    }
+    if
+        kind == ResourceKind.cy_unit_v
+            or kind == ResourceKind.cy_unit_vc
+            or kind == ResourceKind.cy_unit_vd
+            or kind == ResourceKind.cy_unit_vm
+            or kind == ResourceKind.cy_unit_float_div
+    {
+        return ARM64_PIPE_FP_SIMD;
+    }
+
+    -- Neoverse N2
+    if kind == ResourceKind.n2_unit_i {
+        return ARM64_PIPE_INT;
+    }
+    if kind == ResourceKind.n2_unit_m or kind == ResourceKind.n2_unit_m0 or kind == ResourceKind.n2_unit_m1 {
+        return ARM64_PIPE_INT_MUL;
+    }
+    if kind == ResourceKind.n2_unit_b {
+        return ARM64_PIPE_BRANCH;
+    }
+    if kind == ResourceKind.n2_unit_l or kind == ResourceKind.n2_unit_l2 or kind == ResourceKind.n2_unit_l01 {
+        return ARM64_PIPE_LOAD;
+    }
+    if kind == ResourceKind.n2_unit_d or kind == ResourceKind.n2_unit_s {
+        return ARM64_PIPE_STORE;
+    }
+    if kind == ResourceKind.n2_unit_v or kind == ResourceKind.n2_unit_v1 {
+        return ARM64_PIPE_FP_SIMD;
+    }
+    if kind == ResourceKind.n2_unit_v0 {
+        return ARM64_PIPE_CRYPTO;
+    }
+
+    0u16'bitvec
+}
+
+pure fn pipe_specificity_rank(mask: BitVec<16>) -> u8 {
+    when {
+        mask == 0u16'bitvec => 0u8,
+        mask == ARM64_PIPE_INT => 1u8,
+        mask == ARM64_PIPE_INT_MUL => 2u8,
+        mask == ARM64_PIPE_BRANCH => 3u8,
+        mask == ARM64_PIPE_LOAD => 4u8,
+        mask == ARM64_PIPE_STORE => 5u8,
+        mask == ARM64_PIPE_FP_SIMD => 6u8,
+        mask == ARM64_PIPE_CRYPTO => 7u8,
+        else => 1u8,
+    }
+}
+
+fn pipe_mask_from_schedule(sched: Schedule, default_pipe: BitVec<16>) -> BitVec<16> {
+    let is_store_hint = default_pipe == ARM64_PIPE_STORE;
+    var best = 0u16'bitvec;
+    var best_rank = 0u8;
+    for i in 0usize..sched.resource_count() {
+        if sched.resource_use(i) is ru? do {
+            let p = pipe_for_resource_kind(ru.resource.kind, is_store_hint);
+            let r = pipe_specificity_rank(p);
+            if r > best_rank {
+                best = p;
+                best_rank = r;
+            }
+        }
+    }
+    if best == 0u16'bitvec { default_pipe } else { best }
+}
+
+fn resolve_llvm_schedule(model: Model, inst: Instruction) -> ?Schedule {
+    let sc? = inst.schedule() else { return null; }
+    model.resolve(sc) match {
+        .known(sched) => sched,
+        _ => null,
+    }
+}
+
+fn resolve_step_schedule(model: Model, step: Aarch64InstStep) -> ?Schedule {
+    if resolve_llvm_schedule(model, step.primary) is s? do {
+        return s;
+    }
+    if step.fallback is fb? do {
+        if resolve_llvm_schedule(model, fb) is s2? do {
+            return s2;
+        }
+    }
+    null
+}
+
+fn resolve_step_desc(model: Model, step: Aarch64InstStep) -> SchedInstDesc {
+    if resolve_step_schedule(model, step) is sched? do {
+        let raw_lat = sched.max_latency().unwrap_or(step.fallback_latency.as(u16));
+        let lat_u16 = if raw_lat == 0u16 { 1u16 } else { raw_lat.min(255u16) }
+        let uops_u8 = if sched.micro_ops == 0u8 { 1u8 } else { sched.micro_ops }
+        let pipe = pipe_mask_from_schedule(sched, step.default_pipe);
+        return SchedInstDesc {
+            latency: lat_u16.as(u8),
+            uops: uops_u8,
+            port_mask: pipe,
+        }
+    }
+    let fb_lat = if step.is_load {
+        let ml = model.info().load_latency;
+        if ml == 0u8 { step.fallback_latency } else { ml }
+    } else {
+        step.fallback_latency
+    }
+    SchedInstDesc {
+        latency: fb_lat.max(1u8),
+        uops: step.fallback_uops.max(1u8),
+        port_mask: step.default_pipe,
+    }
+}
+
+-- Model-parameterized LLVM 21.1.8 scheduling descriptor for any `Aarch64MachOp` wire code.
+-- Composite pseudo-ops sum serial latencies & micro-ops and OR their pipe masks.
+pub fn aarch64_post_ra_desc_for(model: Model, raw_op: u16) -> SchedInstDesc {
+    let op? = Aarch64MachOp.from_code(raw_op) else { return SchedInstDesc.arm64_alu(); }
+    let steps = aarch64_mach_op_llvm_steps(op);
+    var total_lat: u16 = 0u16;
+    var total_uops: u16 = 0u16;
+    var combined_pipes: BitVec<16> = 0u16'bitvec;
+    for i in 0usize..steps.len() {
+        let st? = steps[i].* else { break; }
+        let d = resolve_step_desc(model, st);
+        total_lat = total_lat.saturating_add(d.latency.as(u16));
+        total_uops = total_uops.saturating_add(d.uops.as(u16));
+        combined_pipes = combined_pipes or d.port_mask;
+    }
+    SchedInstDesc {
+        latency: total_lat.max(1u16).min(255u16).as(u8),
+        uops: total_uops.max(1u16).min(255u16).as(u8),
+        port_mask: if combined_pipes == 0u16'bitvec { ARM64_PIPE_INT } else { combined_pipes },
+    }
+}
+
+pub fn aarch64_pre_ra_latency_for(model: Model, key: u16) -> u16 =
+    aarch64_post_ra_desc_for(model, key).latency.as(u16);
+
+-- Backward-compatible default-model scheduling hooks (backed by LLVM 21.1.8 `DEFAULT_AARCH64_MODEL`).
+pub fn aarch64_post_ra_desc(raw_op: u16) -> SchedInstDesc =
+    aarch64_post_ra_desc_for(DEFAULT_AARCH64_MODEL, raw_op);
+
+pub fn aarch64_pre_ra_latency(key: u16) -> u16 = aarch64_post_ra_desc(key).latency.as(u16);
+
+-- Function-pointer dispatchers compatible with `luna_mach_ir.schedule_post_ra`.
+pub fn aarch64_post_ra_desc_cortex_a510(raw_op: u16) -> SchedInstDesc =
+    aarch64_post_ra_desc_for(Model.cortex_a510, raw_op);
+
+pub fn aarch64_post_ra_desc_neoverse_n1(raw_op: u16) -> SchedInstDesc =
+    aarch64_post_ra_desc_for(Model.neoverse_n1, raw_op);
+
+pub fn aarch64_post_ra_desc_neoverse_v2(raw_op: u16) -> SchedInstDesc =
+    aarch64_post_ra_desc_for(Model.neoverse_v2, raw_op);
+
+pub fn aarch64_post_ra_desc_cyclone(raw_op: u16) -> SchedInstDesc =
+    aarch64_post_ra_desc_for(Model.cyclone, raw_op);
+
+pub pure fn aarch64_post_ra_desc_fn(model: Model) -> fn(u16) -> SchedInstDesc {
+    model match {
+        .cortex_a510 => aarch64_post_ra_desc_cortex_a510,
+        .neoverse_n1 => aarch64_post_ra_desc_neoverse_n1,
+        .neoverse_v2 => aarch64_post_ra_desc_neoverse_v2,
+        .cyclone => aarch64_post_ra_desc_cyclone,
+        _ => aarch64_post_ra_desc,
+    }
+}
+
+-- =============================================================================
+-- LLVM 21.1.8 `CoreOpCosts` & `TuningSnapshot` Builders
+-- =============================================================================
+fn resolve_step_op_cost(model: Model, step: Aarch64InstStep) -> OpCostEntry {
+    if resolve_step_schedule(model, step) is sched? do {
+        let raw_lat = sched.max_latency().unwrap_or(step.fallback_latency.as(u16));
+        let lat = if raw_lat == 0u16 { 1u16 } else { raw_lat }
+        let uops = if sched.micro_ops == 0u8 { 1u16 } else { sched.micro_ops.as(u16) }
+        let rtp = sched.reciprocal_throughput();
+        let rtp_cyc = if rtp.cycles == 0u16 { 1u16 } else { rtp.cycles }
+        let rtp_ins = if rtp.instructions == 0u16 { 1u16 } else { rtp.instructions }
+        return OpCostEntry.from_cycles_ratio(lat, uops, rtp_cyc, rtp_ins);
+    }
+    let fb_lat = if step.is_load {
+        let ml = model.info().load_latency.as(u16);
+        if ml == 0u16 { step.fallback_latency.as(u16) } else { ml }
+    } else {
+        step.fallback_latency.as(u16)
+    }
+    OpCostEntry.from_cycles_ratio(fb_lat.max(1u16), step.fallback_uops.as(u16).max(1u16), 1u16, 1u16)
+}
+
+fn combine_op_costs(model: Model, steps: Array<?Aarch64InstStep, 4usize>) -> OpCostEntry {
+    var lat_x10: u16 = 0u16;
+    var rtp_x10: u16 = 0u16;
+    var uops_x10: u16 = 0u16;
+    for i in 0usize..steps.len() {
+        let st? = steps[i].* else { break; }
+        let c = resolve_step_op_cost(model, st);
+        lat_x10 = lat_x10.saturating_add(c.latency_x10);
+        rtp_x10 = rtp_x10.saturating_add(c.rthroughput_x10);
+        uops_x10 = uops_x10.saturating_add(c.uops_x10);
+    }
+    OpCostEntry {
+        latency_x10: lat_x10.max(1u16),
+        rthroughput_x10: rtp_x10.max(1u16),
+        uops_x10: uops_x10.max(1u16),
+    }
+}
+
+-- Populate all 24 `luna_pipeline.CoreOpCosts` entries from LLVM 21.1.8
+-- `Schedule.{max_latency, micro_ops, reciprocal_throughput}` for `model`.
+pub fn aarch64_core_op_costs(model: Model) -> CoreOpCosts {
+    let popcnt_steps = aarch64_mach_op_llvm_steps(.popcnt_r64);
+    let ctz_steps = aarch64_mach_op_llvm_steps(.ctz_r64);
+    let pext_steps = aarch64_mach_op_llvm_steps(.bit_bextr_rr64);
+    CoreOpCosts {
+        int_alu: resolve_step_op_cost(model, Aarch64InstStep { primary: .addx_ri, fallback: .subx_ri }),
+        int_mul: resolve_step_op_cost(
+            model,
+            Aarch64InstStep {
+                primary: .maddx_rrr,
+                fallback: .smulh_rr,
+                default_pipe: ARM64_PIPE_INT_MUL,
+                fallback_latency: 3u8,
+            },
+        ),
+        int_div: resolve_step_op_cost(
+            model,
+            Aarch64InstStep {
+                primary: .sdivx_r,
+                fallback: .udivx_r,
+                default_pipe: ARM64_PIPE_INT_MUL,
+                fallback_latency: 12u8,
+            },
+        ),
+        int_shift: resolve_step_op_cost(model, Aarch64InstStep { primary: .ubfmx_ri, fallback: .addx_ri }),
+        int_shift_var: resolve_step_op_cost(
+            model,
+            Aarch64InstStep { primary: .lslvx_r, fallback: .lsrvx_r },
+        ),
+        cmov: resolve_step_op_cost(model, Aarch64InstStep { primary: .cselx_r, fallback: .csincx_r }),
+        popcnt: combine_op_costs(model, popcnt_steps),
+        lzcnt: resolve_step_op_cost(model, Aarch64InstStep { primary: .clzx_r }),
+        tzcnt: combine_op_costs(model, ctz_steps),
+        pext: combine_op_costs(model, pext_steps),
+        lea_3op: resolve_step_op_cost(model, Aarch64InstStep { primary: .addx_rs, fallback: .addx_ri }),
+        fp_add: resolve_step_op_cost(
+            model,
+            Aarch64InstStep {
+                primary: .faddd_rr,
+                default_pipe: ARM64_PIPE_FP_SIMD,
+                fallback_latency: 3u8,
+            },
+        ),
+        fp_mul: resolve_step_op_cost(
+            model,
+            Aarch64InstStep {
+                primary: .fmuld_rr,
+                default_pipe: ARM64_PIPE_FP_SIMD,
+                fallback_latency: 3u8,
+            },
+        ),
+        fp_div: resolve_step_op_cost(
+            model,
+            Aarch64InstStep {
+                primary: .fdivd_rr,
+                default_pipe: ARM64_PIPE_FP_SIMD,
+                fallback_latency: 15u8,
+            },
+        ),
+        fp_fma: resolve_step_op_cost(
+            model,
+            Aarch64InstStep {
+                primary: .fmaddd_rrr,
+                default_pipe: ARM64_PIPE_FP_SIMD,
+                fallback_latency: 4u8,
+            },
+        ),
+        vec_alu: resolve_step_op_cost(
+            model,
+            Aarch64InstStep {
+                primary: .add_v4i32,
+                default_pipe: ARM64_PIPE_FP_SIMD,
+                fallback_latency: 2u8,
+            },
+        ),
+        vec_mul: resolve_step_op_cost(
+            model,
+            Aarch64InstStep {
+                primary: .mul_v4i32,
+                default_pipe: ARM64_PIPE_FP_SIMD,
+                fallback_latency: 4u8,
+            },
+        ),
+        vec_div: resolve_step_op_cost(
+            model,
+            Aarch64InstStep {
+                primary: .fdiv_v4f32,
+                default_pipe: ARM64_PIPE_FP_SIMD,
+                fallback_latency: 10u8,
+            },
+        ),
+        vec_shuffle: resolve_step_op_cost(
+            model,
+            Aarch64InstStep {
+                primary: .tbl_v16i8one,
+                default_pipe: ARM64_PIPE_FP_SIMD,
+                fallback_latency: 2u8,
+            },
+        ),
+        vec_load: resolve_step_op_cost(
+            model,
+            Aarch64InstStep {
+                primary: .ldrq_ui,
+                default_pipe: ARM64_PIPE_LOAD,
+                fallback_latency: 5u8,
+                is_load: true,
+            },
+        ),
+        vec_store: resolve_step_op_cost(
+            model,
+            Aarch64InstStep { primary: .strq_ui, default_pipe: ARM64_PIPE_STORE },
+        ),
+        scalar_load: resolve_step_op_cost(
+            model,
+            Aarch64InstStep {
+                primary: .ldrx_ui,
+                default_pipe: ARM64_PIPE_LOAD,
+                fallback_latency: 4u8,
+                is_load: true,
+            },
+        ),
+        scalar_store: resolve_step_op_cost(
+            model,
+            Aarch64InstStep { primary: .strx_ui, default_pipe: ARM64_PIPE_STORE },
+        ),
+        branch: resolve_step_op_cost(
+            model,
+            Aarch64InstStep { primary: .b_cc, default_pipe: ARM64_PIPE_BRANCH },
+        ),
+    }
+}
+
+pub pure fn aarch64_model_id(model: Model) -> u16 {
+    model match {
+        .cortex_a510 => 101u16,
+        .neoverse_n1 => 102u16,
+        .neoverse_v2 => 103u16,
+        .cyclone => 104u16,
+        .none => 100u16,
+        .a64_fx => 105u16,
+        .ampere1 => 106u16,
+        .ampere1_b => 107u16,
+        .cortex_a320 => 108u16,
+        .cortex_a53 => 109u16,
+        .cortex_a55 => 110u16,
+        .cortex_a57 => 111u16,
+        .neoverse_n2 => 112u16,
+        .neoverse_n3 => 113u16,
+        .neoverse_v1 => 114u16,
+        .exynos_m3 => 115u16,
+        .exynos_m4 => 116u16,
+        .exynos_m5 => 117u16,
+        .falkor => 118u16,
+        .kryo => 119u16,
+        .oryon => 120u16,
+        .thunder_xt8_x => 121u16,
+        .thunder_x2_t99 => 122u16,
+        .thunder_x3_t110 => 123u16,
+        .tsv110 => 124u16,
+    }
+}
+
+pub pure fn aarch64_model_for_tuning(tuning: TuningSnapshot) -> Model {
+    tuning.model_id match {
+        101u16 => Model.cortex_a510,
+        102u16 => Model.neoverse_n1,
+        103u16 => Model.neoverse_v2,
+        104u16 => Model.cyclone,
+        _ => DEFAULT_AARCH64_MODEL,
+    }
+}
+
+pub pure fn aarch64_profile_for_tuning(tuning: TuningSnapshot) -> MicroArchProfile {
+    tuning.model_id match {
+        101u16 => MicroArchProfile.generic_aarch64,
+        102u16 => MicroArchProfile.neoverse_n1,
+        103u16 => MicroArchProfile.neoverse_v2,
+        104u16 => MicroArchProfile.apple_m1,
+        _ => MicroArchProfile.generic_aarch64,
+    }
+}
+
+pub fn aarch64_core_model_info(model: Model) -> CoreModelInfo {
+    let info = model.info();
+    let loop_align: u8 = model match {
+        .neoverse_v2 or .neoverse_v1 or .neoverse_n2 or .neoverse_n3 or .cyclone or .oryon => 32u8,
+        _ => 16u8,
+    }
+    CoreModelInfo {
+        issue_width: info.issue_width.as(u16).max(1u16),
+        micro_op_buffer: info.micro_op_buffer,
+        loop_micro_op_buffer: info.loop_micro_op_buffer,
+        load_latency: info.load_latency.as(u16).max(1u16),
+        high_latency: info.high_latency.as(u16).max(1u16),
+        mispredict_penalty: info.mispredict_penalty.as(u16).max(1u16),
+        loop_align_bytes: loop_align,
+    }
+}
+
+pub fn aarch64_tuning_snapshot_for(
+    model: Model,
+    .flags: ?TuningFlags = null,
+) -> TuningSnapshot {
+    let info = model.info();
+    let default_flags = TuningFlags {
+        enable_select_opt: true,
+        fuse_adrp_add: true,
+        fuse_aes: true,
+        use_postra_scheduler: info.post_ra or (model matches .neoverse_n1 or .neoverse_v2 or .cyclone),
+    };
+    TuningSnapshot {
+        arch: .aarch64,
+        model_id: aarch64_model_id(model),
+        preferred_vec_bytes: 16u8,
+        is_fallback: model == .none,
+        core: aarch64_core_model_info(model),
+        flags: flags.unwrap_or(default_flags),
+        costs: aarch64_core_op_costs(model),
+    }.finalize()
+}
+
+pub fn aarch64_tuning_snapshot_for_cpu(cpu: Cpu) -> TuningSnapshot =
+    aarch64_tuning_snapshot_for(cpu.model());
+
+-- =============================================================================
+-- Macro-Fusion Classification & Tuning-Driven Fusion Predicates
+-- =============================================================================
 pub pure fn aarch64_macro_fuse_kind(first_op: u16, second_op: u16) -> Arm64MacroFuseKind {
     let f? = Aarch64MachOp.from_code(first_op) else { return Arm64MacroFuseKind.none; }
     let s? = Aarch64MachOp.from_code(second_op) else { return Arm64MacroFuseKind.none; }
@@ -177,12 +1086,152 @@ pub pure fn aarch64_macro_fuse_kind(first_op: u16, second_op: u16) -> Arm64Macro
             and (s matches .b_cond or .cset_cc or .csel_cc or .csinc_cc or .csinv_cc or .csneg_cc) =>
             Arm64MacroFuseKind.cmp_bcond,
         (f matches .adrp_add_sym)
-            and (s matches .ldr_m64 or .ldr_m32 or .ldrh_m16 or .ldrb_m8) =>
+            and (s matches .ldr_m64 or .ldr_m32 or .ldrh_m16 or .ldrb_m8 or .add_ri12 or .add_rr64) =>
             Arm64MacroFuseKind.adrp_add_ldr,
         (f matches .mov_imm64) and (s matches .mov_imm64) => Arm64MacroFuseKind.movz_movk,
+        (f matches .aarch64_intr) and (s matches .aarch64_intr) => Arm64MacroFuseKind.aese_aesmc,
         else => Arm64MacroFuseKind.none,
     }
 }
 
 pub fn aarch64_macro_fuse_hook(profile: MicroArchProfile, first_op: u16, second_op: u16) -> bool =
     arm64_macro_fuse_predicate(profile, first_op, second_op, aarch64_macro_fuse_kind);
+
+-- Tuning-driven AArch64 macro-fusion predicate governed directly by `flags.{fuse_adrp_add, fuse_aes}`.
+pub pure fn aarch64_macro_fuse_for_tuning(flags: TuningFlags, first_op: u16, second_op: u16) -> bool {
+    aarch64_macro_fuse_kind(first_op, second_op) match {
+        .none => false,
+        .cmp_bcond => true,
+        .adrp_add_ldr => flags.fuse_adrp_add,
+        .aese_aesmc => flags.fuse_aes,
+        .movz_movk => flags.fuse_adrp_add,
+    }
+}
+
+-- Direct LLVM `Instruction` pair fusion predicate for `adrp+add/ldr` and `aese+aesmc`/`aesd+aesimc`.
+pub pure fn aarch64_llvm_pair_fuse_for_tuning(
+    flags: TuningFlags,
+    first: Instruction,
+    second: Instruction,
+) -> bool {
+    if
+        first == Instruction.adrp
+            and (
+                second == Instruction.addx_ri
+                    or second == Instruction.ldrx_ui
+                    or second == Instruction.ldrw_ui
+                    or second == Instruction.ldrhh_ui
+                    or second == Instruction.ldrbb_ui
+            )
+    {
+        return flags.fuse_adrp_add;
+    }
+    if
+        (first == Instruction.aese_rr and second == Instruction.aesmc_rr)
+            or (first == Instruction.aesd_rr and second == Instruction.aesimc_rr)
+    {
+        return flags.fuse_aes;
+    }
+    false
+}
+
+fn macro_fuse_hook_both(_profile: MicroArchProfile, first_op: u16, second_op: u16) -> bool =
+    aarch64_macro_fuse_for_tuning(
+        TuningFlags { fuse_adrp_add: true, fuse_aes: true },
+        first_op,
+        second_op,
+    );
+
+fn macro_fuse_hook_adrp_only(_profile: MicroArchProfile, first_op: u16, second_op: u16) -> bool =
+    aarch64_macro_fuse_for_tuning(
+        TuningFlags { fuse_adrp_add: true, fuse_aes: false },
+        first_op,
+        second_op,
+    );
+
+fn macro_fuse_hook_aes_only(_profile: MicroArchProfile, first_op: u16, second_op: u16) -> bool =
+    aarch64_macro_fuse_for_tuning(
+        TuningFlags { fuse_adrp_add: false, fuse_aes: true },
+        first_op,
+        second_op,
+    );
+
+fn macro_fuse_hook_base_only(_profile: MicroArchProfile, first_op: u16, second_op: u16) -> bool =
+    aarch64_macro_fuse_for_tuning(TuningFlags.EMPTY, first_op, second_op);
+
+pub pure fn aarch64_macro_fuse_hook_for_tuning(
+    flags: TuningFlags,
+) -> fn(MicroArchProfile, u16, u16) -> bool {
+    when {
+        flags.fuse_adrp_add and flags.fuse_aes => macro_fuse_hook_both,
+        flags.fuse_adrp_add => macro_fuse_hook_adrp_only,
+        flags.fuse_aes => macro_fuse_hook_aes_only,
+        else => macro_fuse_hook_base_only,
+    }
+}
+
+-- =============================================================================
+-- LLVM `Entry.requirements` vs `IsaFeatureMask` Legality Cross-Check
+-- =============================================================================
+pub pure fn aarch64_predicate_satisfied_by(pred: Predicate, features: IsaFeatureMask) -> bool {
+    if pred == Predicate.invalid or pred == Predicate.has_fp_armv8 {
+        return true;
+    }
+    if pred == Predicate.has_neon or pred == Predicate.has_neon_and_is_streaming_safe {
+        return features.neon;
+    }
+    if pred == Predicate.has_lse {
+        return features.lse;
+    }
+    if pred == Predicate.has_crc {
+        return features.crc32;
+    }
+    if pred == Predicate.has_dot_prod {
+        return features.dotprod;
+    }
+    if pred == Predicate.has_aes {
+        return features.crypto_aes;
+    }
+    if pred == Predicate.has_rcpc or pred == Predicate.has_rcpc_immo {
+        return features.rcpc;
+    }
+    if pred == Predicate.has_sve or pred == Predicate.has_sve_or_sme {
+        return features.sve;
+    }
+    false
+}
+
+pub fn aarch64_llvm_inst_legal_for(inst: Instruction, features: IsaFeatureMask) -> bool {
+    let preds = inst.predicates();
+    for i in 0usize..preds.len() {
+        let p? = preds[i].* else { break; }
+        return false while not aarch64_predicate_satisfied_by(p, features);
+    }
+    true
+}
+
+-- True iff emitting `op` relies on AArch64 Advanced SIMD (`NEON`) instructions.
+pub pure fn aarch64_mach_op_requires_neon(op: Aarch64MachOp) -> bool {
+    op matches .popcnt_r64
+        or .fmov_vv128
+        or .neon_bin
+        or .neon_un
+        or .neon_splat
+        or .neon_extract
+        or .neon_reduce
+        or .neon_select
+        or .byte_scan
+}
+
+-- Verify that every LLVM step (primary & fallback) of `op` is legal under `features`.
+pub fn aarch64_mach_op_steps_legal_for(op: Aarch64MachOp, features: IsaFeatureMask) -> bool {
+    let steps = aarch64_mach_op_llvm_steps(op);
+    for i in 0usize..steps.len() {
+        let st? = steps[i].* else { break; }
+        return false while not aarch64_llvm_inst_legal_for(st.primary, features);
+        if st.fallback is fb? do {
+            return false while not aarch64_llvm_inst_legal_for(fb, features);
+        }
+    }
+    true
+}
