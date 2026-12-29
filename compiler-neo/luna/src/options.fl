@@ -660,10 +660,11 @@ fn install_overlays(entries: *Vec<OverlayEntry>, engine: *DriverEngine, err: *Cl
                     std.fmt.format("failed to read overlay source `{}`", src.trim()),
                 );
             }
-            engine.set_overlay(target.trim(), text.as_str())! {
+            let target_owned = String.from_str(target.trim());
+            engine.set_overlay(target_owned.as_str(), text.as_str())! {
                 _ => return error errors.fail_runtime(
                     err,
-                    std.fmt.format("failed to install overlay for `{}`", target.trim()),
+                    std.fmt.format("failed to install overlay for `{}`", target_owned.as_str()),
                 ),
             }
         } else {

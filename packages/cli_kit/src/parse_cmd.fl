@@ -36,14 +36,15 @@ where
     quote valloc: lift *VA,
 {
     var active = 0usize;
-    scan<A, alloc, VA, valloc>(cmd_spec, argv, active.ref)
+    var diag = ParseDiagnostic<.A = A, .allocator = alloc>.empty();
+    scan<A, alloc, VA, valloc>(cmd_spec, argv, active.ref, diag.ref)
 }
 
 fn scan(
     cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
     argv: *ArgvList<.A = VA, .allocator = valloc>,
     active: *usize,
-    .diag: ?*ParseDiagnostic<.A = A, .allocator = alloc> = null,
+    diag: *ParseDiagnostic<.A = A, .allocator = alloc>,
 ) -> ![CliErr, AllocErr] ParsedMatches<.A = A, .allocator = alloc>
 where
     A: Type,
@@ -78,14 +79,14 @@ where
                 continue while not args.string_eq_bytes(rule.token, tok);
                 let option = rule.option.as_bytes();
                 let meta? = cmd_spec.find_long_arg_bytes(cur_node, option) else {
-                    if diag is d? do { d.record_bytes(.UnknownFlag, cur_node, tok, "")!; }
+                    diag.record_bytes(.UnknownFlag, cur_node, tok, "")!;
                     return error CliErr.UnknownFlag;
                 }
                 if not meta.takes_value {
-                    if diag is d? do { d.record_bytes(.InvalidValue, cur_node, tok, "")!; }
+                    diag.record_bytes(.InvalidValue, cur_node, tok, "")!;
                     return error CliErr.InvalidValue;
                 }
-                cmd_spec.record_arg_occurrence_bytes(cur_node, meta, rule.value.as_bytes(), cur_match.ref, .spelling = tok, .diag = diag)!;
+                cmd_spec.record_arg_occurrence_bytes(cur_node, meta, rule.value.as_bytes(), cur_match.ref, diag, .spelling = tok)!;
                 expanded = true;
                 break;
             }
@@ -111,8 +112,8 @@ where
                 }
                 after_double_dash = true;
             },
-            .long_opt => cmd_spec.handle_long_option(cur_node, tok, spans, raw_buf, idx.ref, cur_match.ref, .diag = diag)!,
-            .short_opt => cmd_spec.handle_short_cluster(cur_node, tok, spans, raw_buf, idx.ref, cur_match.ref, .diag = diag)!,
+            .long_opt => cmd_spec.handle_long_option(cur_node, tok, spans, raw_buf, idx.ref, cur_match.ref, diag)!,
+            .short_opt => cmd_spec.handle_short_cluster(cur_node, tok, spans, raw_buf, idx.ref, cur_match.ref, diag)!,
             .word => {},
         }
 
@@ -123,10 +124,10 @@ where
         let child: ?usize = if after_double_dash { null } else { cmd_spec.find_subcommand_bytes(cur_node, tok) }
         if child is child_idx? do {
             if cmd_spec.strict.* and cur_pos_count != 0usize {
-                if diag is d? do { d.record_bytes(.InvalidValue, cur_node, tok, "unexpected subcommand after positional")!; }
+                diag.record_bytes(.InvalidValue, cur_node, tok, "unexpected subcommand after positional")!;
                 return error CliErr.InvalidValue;
             }
-            cmd_spec.finalize_level(cur_node, cur_match.ref, .diag = diag)!;
+            cmd_spec.finalize_level(cur_node, cur_match.ref, diag)!;
             levels.ref.try_push(cur_match)!;
             let name = string_from_bytes<.A = A, .allocator = alloc>(tok)!;
             cur_node = child_idx;
@@ -139,13 +140,11 @@ where
         let value = string_from_bytes<.A = A, .allocator = alloc>(tok)!;
         cur_match.ref.positionals.try_push(value)!;
         if cmd_spec.find_positional_arg(cur_node, cur_pos_count) is meta? do {
-            cmd_spec.record_arg_occurrence_bytes(cur_node, meta, tok, cur_match.ref, .diag = diag)!;
+            cmd_spec.record_arg_occurrence_bytes(cur_node, meta, tok, cur_match.ref, diag)!;
         } else if cmd_spec.strict.* {
-            if diag is d? do {
-                let kind_err = if node.subcommand_required.* { CliErr.MissingSubcommand } else { CliErr.InvalidValue }
-                let hint = if node.subcommand_required.* { "unknown subcommand" } else { "unexpected argument" }
-                d.record_bytes(kind_err, cur_node, tok, hint)!;
-            }
+            let kind_err = if node.subcommand_required.* { CliErr.MissingSubcommand } else { CliErr.InvalidValue }
+            let hint = if node.subcommand_required.* { "unknown subcommand" } else { "unexpected argument" }
+            diag.record_bytes(kind_err, cur_node, tok, hint)!;
             return error CliErr.InvalidValue;
         }
         cur_pos_count += 1usize;
@@ -153,10 +152,10 @@ where
 
     let node? = cmd_spec.nodes.get_ref(cur_node) else { return error CliErr.InvalidValue; }
     if node.subcommand_required.* {
-        if diag is d? do { d.record_str(.MissingSubcommand, cur_node, "", "<COMMAND>")!; }
+        diag.record_str(.MissingSubcommand, cur_node, "", "<COMMAND>")!;
         return error CliErr.MissingSubcommand;
     }
-    cmd_spec.finalize_level(cur_node, cur_match.ref, .diag = diag)!;
+    cmd_spec.finalize_level(cur_node, cur_match.ref, diag)!;
     levels.ref.try_push(cur_match)!;
     ParsedMatches<.A = A, .allocator = alloc> { levels: levels, tail: tail }
 }

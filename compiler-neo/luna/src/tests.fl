@@ -10,7 +10,7 @@ use luna_driver.{DiagnosticView, DriverCommand, DriverResponse, OutputFormat}
 use options.BuildPlan;
 use std.prelude.*;
 
-fn fail_msg(msg: str) -> noreturn {
+fn fail_msg(msg: str) -> NoReturn {
     eprintln("{}", msg);
     std.panic.panic("cli test assertion failed")
 }

@@ -210,8 +210,9 @@ impl CommandTree<Action> where Action :- Copy {
 
     pub fn parse(*self, argv: *ArgvList) -> !CliErr Dispatch<Action> {
         var active = 0usize;
+        var diag = ParseDiagnostic.empty();
         let parsed = parse_cmd.scan<DefaultAllocator, DefaultAllocator.default, DefaultAllocator, DefaultAllocator.default>(
-            self.schema, argv, active.ref,
+            self.schema, argv, active.ref, diag.ref,
         )! {
             CliErr.HelpRequested => return .help(active),
             CliErr.VersionRequested => return .version,
@@ -235,7 +236,7 @@ impl CommandTree<Action> where Action :- Copy {
         var active = 0usize;
         var diag = ParseDiagnostic.empty();
         let parsed = parse_cmd.scan<DefaultAllocator, DefaultAllocator.default, DefaultAllocator, DefaultAllocator.default>(
-            self.schema, argv, active.ref, .diag = diag.ref,
+            self.schema, argv, active.ref, diag.ref,
         )! {
             CliErr.HelpRequested => return .dispatch(.help(active)),
             CliErr.VersionRequested => return .dispatch(.version),

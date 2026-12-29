@@ -573,14 +573,11 @@ fn render(
                 out.push_str(",\"reason\":\"no matching impl found for trait\"}}");
                 out.push_str("\n");
             } else {
-                std
-                    .fmt
-                    .format_into(
-                        out,
-                        "no impl of `{}` found for `{}`\n",
-                        trait_name.as_str(),
-                        target_name.as_str(),
-                    );
+                out.push_str("no impl of `");
+                out.push_str(trait_name.as_str());
+                out.push_str("` found for `");
+                out.push_str(target_name.as_str());
+                out.push_str("`\n");
             }
             return;
         }
