@@ -1,0 +1,94 @@
+use arm.ArmForm;
+use cpu.Cpu;
+use isa.{Architecture, Feature, Isa}
+use llvm.Cost;
+use std.prelude.*;
+use x86.X86Form;
+
+pub enum Form {
+    x86(X86Form),
+    arm(ArmForm),
+}
+
+derive Clone, Copy, Eq, Debug for Form;
+
+impl Form {
+    pub pure fn architecture(self) -> Architecture {
+        self match {
+            .x86(_) => .x86_64,
+            .arm(_) => .aarch64,
+        }
+    }
+
+    pub fn feature(self) -> Feature {
+        self match {
+            .x86(form) => form.feature(),
+            .arm(form) => form.feature(),
+        }
+    }
+}
+
+pub enum HardwareErr {
+    UnknownIsa,
+    UnknownCpu,
+    ArchitectureMismatch,
+    MissingFeature,
+}
+
+derive Clone, Copy, Eq, Debug for HardwareErr;
+
+pub struct Target {
+    isa: Isa,
+    cpu: Cpu,
+}
+
+derive Clone, Copy, Eq, Debug for Target;
+
+impl Target {
+    pub fn resolve(isa: Isa, cpu: Cpu) -> !HardwareErr Self {
+        return error HardwareErr.ArchitectureMismatch while isa.architecture() != cpu.architecture();
+        Self { isa: isa, cpu: cpu }
+    }
+
+    pub fn parse(isa_name: str, .tune: str = "generic") -> !HardwareErr Self {
+        let isa? = Isa.parse(isa_name) else { return error HardwareErr.UnknownIsa; }
+        let cpu = if tune == "generic" { Cpu.generic(isa.architecture()) } else { Cpu.parse(tune).ok_or(HardwareErr.UnknownCpu)! }
+        Self.resolve(isa, cpu)
+    }
+
+    pub pure fn capabilities(self) -> Isa = self.isa;
+
+    pub pure fn tuning(self) -> Cpu = self.cpu;
+
+    -- Invalid forms are errors. A legal form without a model has no estimate.
+    pub fn lookup(self, form: Form) -> !HardwareErr ?Cost {
+        return error HardwareErr.ArchitectureMismatch while self.isa.architecture() != form.architecture();
+        return error HardwareErr.MissingFeature while not self.isa.supports(form.feature());
+        let schedule = self.cpu.schedule();
+        form match {
+            .x86(key) => key.estimate(schedule),
+            .arm(key) => key.estimate(schedule),
+        }
+    }
+}
+
+-- Keep evidence from distinct compilers separate even when their numbers coincide.
+pub struct Evidence {
+    pub cpu: Cpu,
+    pub form: Form,
+    pub llvm: ?Cost,
+    pub gcc_sched_cycles: ?u16,
+}
+
+derive Clone, Copy, Eq, Debug for Evidence;
+
+impl Target {
+    pub fn evidence(self, form: Form) -> !HardwareErr Evidence {
+        let estimate = self.lookup(form)!;
+        let gcc_cycles: ?u16 = form match {
+            .x86(key) => self.cpu.gcc_sched_cycles(key),
+            .arm(_) => null,
+        }
+        Evidence { cpu: self.cpu, form: form, llvm: estimate, gcc_sched_cycles: gcc_cycles }
+    }
+}

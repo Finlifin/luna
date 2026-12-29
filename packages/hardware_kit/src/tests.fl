@@ -1,0 +1,93 @@
+use cpu.Cpu;
+use isa.Isa;
+use llvm.{Cost, Schedule, cost}
+use std.prelude.*;
+use target.{Form, HardwareErr, Target}
+
+fn tuning(isa: Isa, cpu: Cpu) -> Target {
+    Target.resolve(isa, cpu)! {
+        _ => std.process.abort(),
+    }
+}
+
+fn estimate(target: Target, form: Form) -> Cost {
+    let record = target.lookup(form)! {
+        _ => std.process.abort(),
+    }
+    record.unwrap()
+}
+
+test explicit_tuning_preserves_isa {
+    let basic = Target.parse("x86-64-v3")! {
+        _ => std.process.abort(),
+    }
+    let zen = Target.parse("x86-64-v3", .tune = "znver4")! {
+        _ => std.process.abort(),
+    }
+    std.panic.assert_eq(basic.tuning(), Cpu.generic_x86_64);
+    std.panic.assert_eq(zen.tuning(), Cpu.zen4);
+    std.panic.assert_eq(basic.capabilities(), zen.capabilities());
+    std.panic.assert(zen.lookup(.x86(.vaddps_zzz)) matches error HardwareErr.MissingFeature);
+    std.panic.assert(tuning(.x86_64, .zen4).lookup(.x86(.pext_rrr64)) matches error HardwareErr.MissingFeature);
+    std.panic.assert_eq(estimate(zen, .x86(.pext_rrr64)).latency_cycles, 3u16);
+    std.panic.assert_eq(estimate(basic, .x86(.add_rr64)).instructions, 3u16);
+    std.panic.assert_eq(estimate(zen, .x86(.add_rr64)).instructions, 4u16);
+}
+
+test reject_incompatible_requests {
+    std.panic.assert(Target.parse("apple-m1") matches error HardwareErr.UnknownIsa);
+    std.panic.assert(Target.parse("x86-64", .tune = "zen44") matches error HardwareErr.UnknownCpu);
+    std.panic.assert(Target.resolve(.aarch64, .skylake) matches error HardwareErr.ArchitectureMismatch);
+    std.panic.assert(Target.resolve(.x86_64, .neoverse_n1) matches error HardwareErr.ArchitectureMismatch);
+    let arm = tuning(.aarch64, .apple_m1);
+    std.panic.assert(arm.lookup(.x86(.imul_rr64)) matches error HardwareErr.ArchitectureMismatch);
+    std.panic.assert(arm.evidence(.arm(.fadd_ddd)) matches error HardwareErr.MissingFeature);
+    std.panic.assert(arm.lookup(.arm(.tbl_16b)) matches error HardwareErr.MissingFeature);
+}
+
+test legal_form_without_estimate {
+    let v4 = tuning(.x86_64_v4, .skylake);
+    let missing = v4.lookup(.x86(.vaddps_zzz))! {
+        _ => std.process.abort(),
+    }
+    std.panic.assert(missing.is_none());
+    let zen = tuning(.x86_64_v4, .zen5);
+    std.panic.assert_eq(estimate(zen, .x86(.vaddps_zzz)).latency_cycles, 3u16);
+}
+
+test distinct_forms_and_independent_sources {
+    let target = tuning(.x86_64, .skylake);
+    let data = target.evidence(.x86(.divsd_rr))! {
+        _ => std.process.abort(),
+    }
+    std.panic.assert_eq(data.llvm.unwrap().latency_cycles, 14u16);
+    std.panic.assert_eq(data.gcc_sched_cycles.unwrap(), 28u16);
+    std.panic.assert_eq(estimate(target, .x86(.add_rr64)).micro_ops, 1u16);
+    std.panic.assert_eq(estimate(target, .x86(.add_rm64)).micro_ops, 2u16);
+    let division = estimate(target, .x86(.idiv_r64));
+    std.panic.assert_eq(division.cycles, 33u16);
+    std.panic.assert_eq(division.instructions, 2u16);
+    std.panic.assert(division.micro_ops > target.tuning().schedule().dispatch_width());
+}
+
+test shared_schedule_preserves_cpu_identity {
+    std.panic.assert_eq(Cpu.zen4.schedule(), Cpu.zen5.schedule());
+    std.panic.assert(Cpu.zen4 != Cpu.zen5);
+    std.panic.assert_eq(Cpu.apple_m1.schedule(), Schedule.cyclone);
+    let n1 = tuning(.aarch64_simd, .neoverse_n1);
+    let v2 = tuning(.aarch64_simd, .neoverse_v2);
+    std.panic.assert_eq(estimate(n1, .arm(.add_xxx)).instructions, 3u16);
+    std.panic.assert_eq(estimate(v2, .arm(.add_xxx)).instructions, 6u16);
+    let simd = v2.evidence(.arm(.tbl_16b))! {
+        _ => std.process.abort(),
+    }
+    std.panic.assert_eq(simd.llvm.unwrap().latency_cycles, 2u16);
+    std.panic.assert(simd.gcc_sched_cycles.is_none());
+}
+
+test reduced_throughput_preserves_zero_latency {
+    const REDUCED = cost(0, 1, 8, 12);
+    std.panic.assert_eq(REDUCED.cycles, 2u16);
+    std.panic.assert_eq(REDUCED.instructions, 3u16);
+    std.panic.assert_eq(REDUCED.latency_cycles, 0u16);
+}

@@ -467,6 +467,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hardware_kit"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "hardware_kit"
+entry = "src/lib.fl"
+checksum = "sha256:ab8dc4e465caeec95c8e750eeb34775da311b47982e9398f16e6f87d5a91f7df"
+dependencies = [
+  "std = std (sysroot)",
+]
+
+[[package]]
 name = "hash_kit"
 namespace = "lang.flurry.packages"
 version = "0.1.0"

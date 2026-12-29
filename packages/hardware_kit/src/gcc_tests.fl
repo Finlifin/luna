@@ -1,0 +1,26 @@
+use cpu.Cpu;
+use std.prelude.*;
+
+test gcc_tuning_parameters_keep_units_and_model_identity {
+    let generic = Cpu.generic_x86_64.gcc_cache_params().unwrap();
+    let skylake = Cpu.skylake.gcc_cache_params().unwrap();
+    let zen4 = Cpu.zen4.gcc_cache_params().unwrap();
+    let zen5 = Cpu.zen5.gcc_cache_params().unwrap();
+    std.panic.assert_eq(generic.l2_kib, 512u32);
+    std.panic.assert_eq(skylake.l1_kib, 64u32);
+    std.panic.assert_eq(zen4.l1_line_bytes, 64u32);
+    std.panic.assert_eq(zen4.l1_kib, 32u32);
+    std.panic.assert_eq(zen5.l1_kib, 48u32);
+    std.panic.assert_eq(zen5.l2_kib, 1024u32);
+    std.panic.assert_eq(zen5.simultaneous_prefetches, 100u32);
+    std.panic.assert(Cpu.generic_aarch64.gcc_cache_params().is_none());
+}
+
+test gcc_scheduling_cost_only_for_probed_forms {
+    std.panic.assert_eq(Cpu.generic_x86_64.gcc_sched_cycles(.imul_rr64).unwrap(), 3u16);
+    std.panic.assert_eq(Cpu.skylake.gcc_sched_cycles(.divsd_rr).unwrap(), 28u16);
+    std.panic.assert_eq(Cpu.zen4.gcc_sched_cycles(.divsd_rr).unwrap(), 13u16);
+    std.panic.assert_eq(Cpu.zen5.gcc_sched_cycles(.mulsd_rr).unwrap(), 3u16);
+    std.panic.assert(Cpu.zen4.gcc_sched_cycles(.vdivpd_yyy).is_none());
+    std.panic.assert(Cpu.apple_m1.gcc_sched_cycles(.imul_rr64).is_none());
+}

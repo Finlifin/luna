@@ -1,0 +1,32 @@
+use hardware_kit.{GCC_VERSION, LLVM_VERSION, Target}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    for name in ["skylake", "zen4", "zen5"] {
+        let target = Target.parse("x86-64-v3", .tune = name)! {
+            _ => return 1i32,
+        }
+        let data = target.evidence(.x86(.divsd_rr))! {
+            _ => return 2i32,
+        }
+        let cost? = data.llvm else { return 3i32; }
+        let gcc? = data.gcc_sched_cycles else { return 4i32; }
+        let cache? = data.cpu.gcc_cache_params() else { return 5i32; }
+        std
+            .fmt
+            .println(
+                "{} DIVSD   LLVM {} latency {} cycles, reciprocal throughput {}/{} cycles/instruction   GCC {} sched cost {}, L1 parameter {} KiB",
+                name,
+                LLVM_VERSION,
+                cost.latency_cycles,
+                cost.cycles,
+                cost.instructions,
+                GCC_VERSION,
+                gcc,
+                cache.l1_kib,
+            )! {
+            _ => return 6i32,
+        }
+    }
+    0i32
+}

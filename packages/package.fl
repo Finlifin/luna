@@ -38,6 +38,7 @@ pub const UMBRELLA = {
         "mml",
         "regalloc",
         "binary_kit",
+        "hardware_kit",
         "target_kit",
         "object_kit",
         "archive_kit",

@@ -1,0 +1,48 @@
+use isa.Architecture;
+use std.prelude.*;
+
+pub enum Cpu {
+    generic_x86_64,
+    skylake,
+    zen4,
+    zen5,
+    generic_aarch64,
+    neoverse_n1,
+    neoverse_v2,
+    apple_m1,
+}
+
+derive Clone, Copy, Eq, Debug for Cpu;
+
+impl Cpu {
+    pub pure fn generic(arch: Architecture) -> Self {
+        arch match {
+            .x86_64 => .generic_x86_64,
+            .aarch64 => .generic_aarch64,
+        }
+    }
+
+    pub fn parse(name: str) -> ?Self {
+        name match {
+            "generic-x86-64" => .generic_x86_64,
+            "skylake" => .skylake,
+            "zen4" or "znver4" => .zen4,
+            "zen5" or "znver5" => .zen5,
+            "generic-aarch64" => .generic_aarch64,
+            "neoverse-n1" => .neoverse_n1,
+            "neoverse-v2" => .neoverse_v2,
+            "apple-m1" => .apple_m1,
+            _ => null,
+        }
+    }
+
+    pub pure fn architecture(self) -> Architecture {
+        self match {
+            .generic_x86_64 or .skylake or .zen4 or .zen5 => .x86_64,
+            .generic_aarch64 or .neoverse_n1 or .neoverse_v2 or .apple_m1 => .aarch64,
+        }
+    }
+}
+
+impl use llvm.llvm_schedule;
+impl use gcc.gcc_tuning;
