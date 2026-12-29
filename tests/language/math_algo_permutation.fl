@@ -66,3 +66,28 @@ test lazy_lists {
     const ok = list_enumeration();
     std.panic.assert(ok);
 }
+
+comptime fn advance_indices() -> bool {
+    let initial: meta.List<Integer> = [0, 3];
+    let repeated: meta.List<Integer> = [1, 1];
+    let negative: meta.List<Integer> = [-1, 1];
+    let end: meta.List<Integer> = [2, 3];
+    ct.next_combination(initial, 4).unwrap() == [1, 2]
+        and initial == [0, 3]
+        and (ct.next_combination(repeated, 4) matches null)
+        and (ct.next_combination(negative, 4) matches null)
+        and (ct.next_combination(end, 4) matches null)
+        and (ct.next_combination(end, 3) matches null)
+}
+
+test advance_combination_across_suffix {
+    const ok = advance_indices();
+    std.panic.assert(ok);
+    var initial = [0usize, 3usize];
+    std.panic.assert(rt.next_combination(initial.as_slice(), 4usize));
+    std.panic.assert(initial[0usize].* == 1usize and initial[1usize].* == 2usize);
+    var end = [2usize, 3usize];
+    std.panic.assert(not rt.next_combination(end.as_slice(), 4usize));
+    std.panic.assert(not rt.next_combination(end.as_slice(), 3usize));
+    std.panic.assert(end[0usize].* == 2usize and end[1usize].* == 3usize);
+}
