@@ -7,11 +7,12 @@
 -}
 use dce.single_state_chain_exact;
 use errors.FlowErr;
-use graph.FlowGraph;
+use graph.{FlowGraph, FlowNodeHotRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use luna_pool.{RuntimeEnvId, TypeId}
 use mem2reg_promote.try_remap_packet_inputs;
-use mem2reg_scan.{Mem2RegReport, resolve_val}
-use ops.{FlowOpKind, FlowPacket, SimdMemMode, SimdSubOp}
+use mem2reg_scan.{Mem2RegReport, resolve_val, value_ty_of}
+use ops.{FlowNodeFlags, FlowOpKind, FlowPacket, SimdMemMode, SimdSubOp}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -35,8 +36,9 @@ struct Access {
 
 derive Clone, Copy for Access;
 
--- Accept actual vector producers only. An arbitrary GPR address as
--- store input would require a dereference at the original store.
+-- Accept actual vector producers only (peeling transparent single-field
+-- `record_make` / `field_get` wrappers such as `Simd<T, N>`). An arbitrary
+-- GPR address as store input would require a dereference at the original store.
 fn packet_width(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     value: FlowValId,
@@ -46,24 +48,57 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    return null while not value.is_node_out();
-    let nid = FlowNodeId.from_index(value.slot_index())?;
-    let hot = graph.hot_row(nid)?;
-    return null while hot.flags.is_dead or not hot.flags.is_packet;
-    let pkt = graph.decode_packet(nid)?;
-    if hot.op == .simd_mem {
-        let mode = SimdMemMode.decode(graph.packet_aux(pkt, 0usize)?)?;
-        return null while mode.is_store();
-        return graph.packet_aux(pkt, 1usize);
+    var cur = value;
+    var expected: ?u32 = null;
+    for _ in 0usize..5usize {
+        return null while not cur.is_node_out();
+        let nid = FlowNodeId.from_index(cur.slot_index())?;
+        let hot = graph.hot_row(nid)?;
+        return null while hot.flags.is_dead or not hot.flags.is_packet;
+        let pkt = graph.decode_packet(nid)?;
+        if hot.op == .record_make {
+            return null while pkt.val_in.len_usize() != 1usize or pkt.aux.len_usize() > 1usize;
+            cur = graph.packet_val_in(pkt, 0usize)?;
+            continue;
+        }
+        if hot.op == .field_get {
+            return null while pkt.val_in.len_usize() != 1usize
+                or pkt.aux.len_usize() != 4usize
+                or graph.packet_aux(pkt, 1usize) != 0u32
+                or graph.packet_aux(pkt, 3usize) != 0u32;
+            let fw = graph.packet_aux(pkt, 2usize)?;
+            return null while fw != 16u32 and fw != 32u32;
+            if expected is want? do {
+                return null while want != fw;
+            } else {
+                expected = fw;
+            }
+            cur = graph.packet_val_in(pkt, 0usize)?;
+            continue;
+        }
+        if hot.op == .simd_mem {
+            let mode = SimdMemMode.decode(graph.packet_aux(pkt, 0usize)?)?;
+            return null while mode.is_store();
+            let w = graph.packet_aux(pkt, 1usize)?;
+            if expected is want? do {
+                return null while want != w;
+            }
+            return w;
+        }
+        return null while hot.op != .simd_op;
+        let op = SimdSubOp.decode(graph.packet_aux(pkt, 0usize)?)?;
+        return null while op.result_is_gpr();
+        let bits = graph.packet_aux(pkt, 1usize)?;
+        let lanes = graph.packet_aux(pkt, 2usize)?;
+        return null while lanes > 32u32
+            or not (bits == 8u32 or bits == 16u32 or bits == 32u32 or bits == 64u32);
+        let w = lanes * (bits / 8u32);
+        if expected is want? do {
+            return null while want != w;
+        }
+        return w;
     }
-    return null while hot.op != .simd_op;
-    let op = SimdSubOp.decode(graph.packet_aux(pkt, 0usize)?)?;
-    return null while op.result_is_gpr();
-    let bits = graph.packet_aux(pkt, 1usize)?;
-    let lanes = graph.packet_aux(pkt, 2usize)?;
-    return null while lanes > 32u32
-        or not (bits == 8u32 or bits == 16u32 or bits == 32u32 or bits == 64u32);
-    lanes * (bits / 8u32)
+    null
 }
 
 fn same_address(
@@ -326,4 +361,635 @@ where
         }
     }
     report
+}
+
+struct SimdSlotPrep {
+    slot: FlowNodeId,
+    size: u32,
+    simd_ty: ?TypeId = null,
+    has_simd_proof: bool = false,
+    has_mem_ops: bool = false,
+    eligible: bool = true,
+    peel_aliases: bool = true,
+}
+
+derive Clone, Copy for SimdSlotPrep;
+
+fn is_simd_packet_value(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    value: FlowValId,
+    width: u32,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return true while packet_width(graph, value) == width;
+    var cur = value;
+    for _ in 0usize..5usize {
+        return true while cur.is_region_arg();
+        return false while not cur.is_node_out();
+        let nid? = FlowNodeId.from_index(cur.slot_index()) else { return false; }
+        let hot? = graph.hot_row(nid) else { return false; }
+        return false while hot.flags.is_dead;
+        return true while hot.op matches .gamma_branch or .gamma_switch or .theta_loop or .region_out;
+        return false while not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { return false; }
+        if hot.op == .record_make and pkt.val_in.len_usize() == 1usize and pkt.aux.len_usize() <= 1usize {
+            let inner? = graph.packet_val_in(pkt, 0usize) else { return false; }
+            cur = inner;
+            continue;
+        }
+        if
+            hot.op == .field_get
+                and pkt.val_in.len_usize() == 1usize
+                and pkt.aux.len_usize() == 4usize
+                and graph.packet_aux(pkt, 1usize) == 0u32
+                and graph.packet_aux(pkt, 2usize) == width
+                and graph.packet_aux(pkt, 3usize) == 0u32
+        {
+            let inner? = graph.packet_val_in(pkt, 0usize) else { return false; }
+            cur = inner;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+-- Normalize whole-slot 16B/32B SIMD accesses (`mem_load`/`mem_store` of `Simd<T, N>`
+-- packets and Form-1/Form-2 copies out of SIMD slots) into `simd_mem(.loadu/.storeu)`
+-- before scalar slot-copy splitting can shatter them, and peel transparent zero-offset
+-- `record_make`/`field_get` address wrappers so cross-region / loop-carried `mem2reg`
+-- promotes the vector slot cleanly into SSA vector registers.
+fn try_prepare_simd_slots(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    root: FlowRegionId,
+) -> ![AllocErr, FlowErr] u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = graph.node_count();
+    let ops = graph.ops_slice();
+    var cands = Vec<SimdSlotPrep, .A = A, .allocator = alloc>.new();
+    var owners = Vec<?usize, .A = A, .allocator = alloc>.new();
+
+    for i in 0usize..n {
+        continue while ops[i].* != .stack_slot;
+        let id = FlowNodeId.from_index(i).unwrap();
+        let hot = graph.hot_row(id).unwrap();
+        continue while hot.flags.is_dead
+            or hot.region != root
+            or hot.flags.is_packet
+            or hot.flags.is_volatile
+            or (hot.data != 16u64 and hot.data != 32u64)
+            or not graph.env_of(id).unwrap().is_empty();
+        if owners.is_empty() {
+            owners.try_reserve(n)!;
+            for _ in 0usize..n {
+                owners.try_push(null)!;
+            }
+        }
+        owners.set(i, cands.len());
+        cands.try_push(SimdSlotPrep { slot: id, size: hot.data.as(u32) })!;
+    }
+    return 0u32 while cands.is_empty();
+
+    -- Propagate transparent zero-offset address aliases (`record_make` / `field_get`).
+    for i in 0usize..n {
+        let op = ops[i].*;
+        continue while op != .record_make and op != .field_get;
+        let id = FlowNodeId.from_index(i).unwrap();
+        let hot = graph.hot_row(id).unwrap();
+        continue while hot.flags.is_dead
+            or not hot.flags.is_packet
+            or hot.flags.is_volatile
+            or hot.flags.has_state_edge
+            or not hot.flags.no_trap
+            or not graph.env_of(id).unwrap().is_empty();
+        let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+        let addr? = graph.packet_val_in(pkt, 0usize) else { continue; }
+        continue while not addr.is_node_out();
+        let owner? = owners[addr.slot_index()].* else { continue; }
+        if same_address(graph, hot.op, pkt, cands[owner].size.*) {
+            owners.set(i, owner);
+        }
+    }
+
+    -- Identify which candidate slots are exclusively whole-slot SIMD vector slots
+    -- (proven by either an existing `simd_mem` or a whole-slot `mem_store` whose value
+    -- has `packet_width == size`), and count node uses for Form-2 copy matching.
+    var use_cnt = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        use_cnt.try_push(0u8)!;
+    }
+    for ri in 0usize..graph.region_count() {
+        let row = graph.region_row(FlowRegionId.from_index(ri).unwrap()).unwrap();
+        for pos in row.results.start_usize()..row.results.end_usize() {
+            let v = FlowValId.new(graph.extra_word(pos).unwrap()).ok_or(FlowErr.MalformedPacket)!;
+            continue while not v.is_node_out() or v.slot_index() >= n;
+            use_cnt.set(v.slot_index(), u8.MAX);
+            if owners[v.slot_index()].* is owner? do {
+                cands[owner].eligible.* = false;
+                cands[owner].peel_aliases.* = false;
+            }
+        }
+        for pos in row.nodes.start_usize()..row.nodes.end_usize() {
+            let id = FlowNodeId.new(graph.extra_word(pos).unwrap()).unwrap();
+            let hot = graph.hot_row(id).unwrap();
+            continue while hot.flags.is_dead or not hot.flags.is_packet;
+            let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+            for k in 0usize..pkt.val_in.len_usize() {
+                let v = graph.packet_val_in(pkt, k).unwrap();
+                continue while not v.is_node_out() or v.slot_index() >= n;
+                use_cnt.set(v.slot_index(), use_cnt[v.slot_index()].*.saturating_add(1u8));
+                let owner? = owners[v.slot_index()].* else { continue; }
+                continue while owners[id.index()].* == owner;
+                let sz = cands[owner].size.*;
+                if
+                    k == 0usize
+                        and hot.op == .simd_mem
+                        and not hot.flags.is_volatile
+                        and graph.env_of(id).unwrap().is_empty()
+                {
+                    let mode = graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX);
+                    let width = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                    let off = graph.packet_aux(pkt, 2usize).unwrap_or(u32.MAX);
+                    if width == sz and off == 0u32 {
+                        if mode == SimdMemMode.loadu.code() and pkt.val_in.len_usize() == 1usize and pkt.val_out_tys.len_usize() == 1usize {
+                            cands[owner].has_simd_proof.* = true;
+                            if cands[owner].simd_ty.*.is_none() {
+                                cands[owner].simd_ty.* = hot.result_ty;
+                            }
+                        } else if mode == SimdMemMode.storeu.code() and pkt.val_in.len_usize() == 2usize and pkt.val_out_tys.is_empty() {
+                            let sval = graph.packet_val_in(pkt, 1usize).unwrap();
+                            if is_simd_packet_value(graph, sval, sz) {
+                                cands[owner].has_simd_proof.* = true;
+                                if cands[owner].simd_ty.*.is_none() {
+                                    cands[owner].simd_ty.* = value_ty_of(graph, sval, hot.result_ty);
+                                }
+                            } else {
+                                cands[owner].eligible.* = false;
+                                cands[owner].peel_aliases.* = false;
+                            }
+                        } else {
+                            cands[owner].eligible.* = false;
+                            cands[owner].peel_aliases.* = false;
+                        }
+                    } else {
+                        cands[owner].eligible.* = false;
+                        cands[owner].peel_aliases.* = false;
+                    }
+                } else if
+                    k == 0usize
+                        and hot.op == .mem_store
+                        and not hot.flags.is_volatile
+                        and graph.env_of(id).unwrap().is_empty()
+                        and pkt.val_in.len_usize() == 2usize
+                        and pkt.val_out_tys.is_empty()
+                        and graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX) == 0u32
+                        and graph.packet_aux(pkt, 1usize).unwrap_or(0u32) == sz
+                {
+                    let sval = graph.packet_val_in(pkt, 1usize).unwrap();
+                    let (st_simple, st_ch) = single_state_chain_exact(graph, id);
+                    if st_simple and st_ch.is_some() and packet_width(graph, sval) == sz {
+                        cands[owner].has_simd_proof.* = true;
+                        cands[owner].has_mem_ops.* = true;
+                        if cands[owner].simd_ty.*.is_none() {
+                            cands[owner].simd_ty.* = value_ty_of(graph, sval, hot.result_ty);
+                        }
+                    } else if st_simple and st_ch.is_some() and is_simd_packet_value(graph, sval, sz) {
+                        cands[owner].has_mem_ops.* = true;
+                    } else {
+                        cands[owner].eligible.* = false;
+                        cands[owner].peel_aliases.* = false;
+                    }
+                } else if
+                    k == 0usize
+                        and hot.op == .mem_load
+                        and not hot.flags.is_volatile
+                        and graph.env_of(id).unwrap().is_empty()
+                        and pkt.val_in.len_usize() == 1usize
+                        and pkt.val_out_tys.len_usize() == 1usize
+                        and graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX) == 0u32
+                        and graph.packet_aux(pkt, 1usize).unwrap_or(0u32) == sz
+                {
+                    let (ld_simple, _) = single_state_chain_exact(graph, id);
+                    if ld_simple {
+                        cands[owner].has_mem_ops.* = true;
+                        if cands[owner].simd_ty.*.is_none() {
+                            cands[owner].simd_ty.* = hot.result_ty;
+                        }
+                    } else {
+                        cands[owner].eligible.* = false;
+                        cands[owner].peel_aliases.* = false;
+                    }
+                } else if
+                    k == 1usize
+                        and hot.op == .mem_store
+                        and not hot.flags.is_volatile
+                        and graph.env_of(id).unwrap().is_empty()
+                        and pkt.val_in.len_usize() == 2usize
+                        and pkt.val_out_tys.is_empty()
+                        and graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX) == 0u32
+                        and graph.packet_aux(pkt, 1usize).unwrap_or(0u32) == sz
+                {
+                    cands[owner].has_mem_ops.* = true;
+                } else {
+                    cands[owner].eligible.* = false;
+                    cands[owner].peel_aliases.* = false;
+                }
+            }
+        }
+    }
+
+    var any_ready = false;
+    for ci in 0usize..cands.len() {
+        if cands[ci].eligible.* and cands[ci].has_simd_proof.* and cands[ci].simd_ty.*.is_some() {
+            any_ready = true;
+            break;
+        }
+    }
+    return 0u32 while not any_ready;
+
+    -- Rewrite whole-slot `mem_load`, `mem_store` into/from confirmed SIMD slots, and
+    -- Form-1/Form-2 whole-slot copies into `simd_mem(.loadu/.storeu)`.
+    var rewrites: u32 = 0u32;
+    let init_r = graph.region_count();
+    for ri in 0usize..init_r {
+        let rid = FlowRegionId.from_index(ri).unwrap();
+        var row = graph.region_row(rid).unwrap();
+        let start = row.nodes.start_usize();
+        let end = row.nodes.end_usize();
+        var next_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+        var r_changed = false;
+
+        for pos in start..end {
+            let raw = graph.extra_word(pos).unwrap();
+            let id = FlowNodeId.new(raw).unwrap();
+            let hot = graph.hot_row(id).unwrap();
+            if
+                hot.flags.is_dead
+                    or hot.flags.is_volatile
+                    or not hot.flags.is_packet
+                    or not graph.env_of(id).unwrap().is_empty()
+            {
+                next_nodes.try_push(raw)!;
+                continue;
+            }
+
+            -- Direct whole-slot `mem_load(simd_slot_or_alias, disp=0, width=sz)` -> `simd_mem(.loadu)`.
+            if hot.op == .mem_load {
+                let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+                let disp = graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX);
+                let width = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                let (ld_simple, ld_ch) = single_state_chain_exact(graph, id);
+                if
+                    pkt.val_in.len_usize() == 1usize
+                        and pkt.val_out_tys.len_usize() == 1usize
+                        and disp == 0u32
+                        and (width == 16u32 or width == 32u32)
+                        and ld_simple
+                {
+                    let ptr_v = graph.packet_val_in(pkt, 0usize).unwrap();
+                    if ptr_v.is_node_out() and ptr_v.slot_index() < n {
+                        if owners[ptr_v.slot_index()].* is owner? do {
+                            let info = cands[owner].*;
+                            if info.eligible and info.has_simd_proof and info.size == width {
+                                let src_ptr = FlowValId.out_at(info.slot.raw_u32()).unwrap();
+                                let ld_aux = [SimdMemMode.loadu.code(), width, 0u32];
+                                let ld_data = if ld_ch is ch? do {
+                                    let st_one = [ch];
+                                    graph
+                                        .try_encode_packet(
+                                            [src_ptr].as_slice(),
+                                            st_one.as_slice(),
+                                            [hot.result_ty].as_slice(),
+                                            st_one.as_slice(),
+                                            ld_aux.as_slice(),
+                                        )!
+                                } else {
+                                    graph
+                                        .try_encode_packet(
+                                            [src_ptr].as_slice(),
+                                            Slice<StateChainId>.empty(),
+                                            [hot.result_ty].as_slice(),
+                                            Slice<StateChainId>.empty(),
+                                            ld_aux.as_slice(),
+                                        )!
+                                }
+                                var new_hot = hot;
+                                new_hot.op = .simd_mem;
+                                new_hot.data = ld_data;
+                                graph.try_update_hot_row(id, new_hot)!;
+                                rewrites += 1u32;
+                                next_nodes.try_push(raw)!;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                next_nodes.try_push(raw)!;
+                continue;
+            }
+
+            if hot.op != .mem_store {
+                next_nodes.try_push(raw)!;
+                continue;
+            }
+            let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+            let disp = graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX);
+            let width = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+            let (st_simple, st_ch) = single_state_chain_exact(graph, id);
+            if
+                pkt.val_in.len_usize() != 2usize
+                    or not pkt.val_out_tys.is_empty()
+                    or disp != 0u32
+                    or (width != 16u32 and width != 32u32)
+                    or not st_simple
+                    or st_ch.is_none()
+            {
+                next_nodes.try_push(raw)!;
+                continue;
+            }
+            let dst_v = graph.packet_val_in(pkt, 0usize).unwrap();
+            let src_v = graph.packet_val_in(pkt, 1usize).unwrap();
+            let ch = st_ch.unwrap();
+            let st_arr = [ch];
+
+            -- Direct whole-slot store INTO a confirmed SIMD slot:
+            -- `mem_store(simd_slot_or_alias, simd_val, disp=0, width=sz)` -> `simd_mem(.storeu)`.
+            if dst_v.is_node_out() and dst_v.slot_index() < n {
+                if owners[dst_v.slot_index()].* is owner? do {
+                    let info = cands[owner].*;
+                    let src_is_slot = src_v.is_node_out()
+                        and src_v.slot_index() < n
+                        and owners[src_v.slot_index()].*.is_some();
+                    if
+                        info.eligible
+                            and info.has_simd_proof
+                            and info.size == width
+                            and not src_is_slot
+                            and is_simd_packet_value(graph, src_v, width)
+                    {
+                        let dst_ptr = FlowValId.out_at(info.slot.raw_u32()).unwrap();
+                        let st_aux = [SimdMemMode.storeu.code(), width, 0u32];
+                        let st_data =
+                            graph
+                                .try_encode_packet(
+                                    [dst_ptr, src_v].as_slice(),
+                                    st_arr.as_slice(),
+                                    Slice<TypeId>.empty(),
+                                    st_arr.as_slice(),
+                                    st_aux.as_slice(),
+                                )!;
+                        var new_hot = hot;
+                        new_hot.op = .simd_mem;
+                        new_hot.data = st_data;
+                        graph.try_update_hot_row(id, new_hot)!;
+                        rewrites += 1u32;
+                        next_nodes.try_push(raw)!;
+                        continue;
+                    }
+                }
+            }
+
+            -- Form-1: direct `mem_store(dst, src_slot_or_alias, disp=0, width=sz)`.
+            if src_v.is_node_out() and src_v.slot_index() < n {
+                if owners[src_v.slot_index()].* is owner? do {
+                    let info = cands[owner].*;
+                    if info.eligible and info.has_simd_proof and info.size == width {
+                        if info.simd_ty is simd_ty? do {
+                            let src_ptr = FlowValId.out_at(info.slot.raw_u32()).unwrap();
+                            let dst_same = dst_v.is_node_out()
+                                and dst_v.slot_index() < n
+                                and owners[dst_v.slot_index()].* == owner;
+                            if not dst_same {
+                                let scold = graph.cold_row(id).unwrap();
+                                let ld_aux = [SimdMemMode.loadu.code(), width, 0u32];
+                                let ld_data =
+                                    graph
+                                        .try_encode_packet(
+                                            [src_ptr].as_slice(),
+                                            st_arr.as_slice(),
+                                            [simd_ty].as_slice(),
+                                            st_arr.as_slice(),
+                                            ld_aux.as_slice(),
+                                        )!;
+                                var ld_hot = FlowNodeHotRow {
+                                    op: .simd_mem,
+                                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                                    region: rid,
+                                    result_ty: simd_ty,
+                                    data: ld_data,
+                                }
+                                ld_hot.flags.no_trap = hot.flags.no_trap;
+                                let ld_id = graph.try_append_node(ld_hot, scold, RuntimeEnvId.empty)!;
+                                let ld_val = FlowValId.out_at(ld_id.raw_u32()).unwrap();
+
+                                let st_aux = [SimdMemMode.storeu.code(), width, 0u32];
+                                let st_data =
+                                    graph
+                                        .try_encode_packet(
+                                            [dst_v, ld_val].as_slice(),
+                                            st_arr.as_slice(),
+                                            Slice<TypeId>.empty(),
+                                            st_arr.as_slice(),
+                                            st_aux.as_slice(),
+                                        )!;
+                                var st_hot = hot;
+                                st_hot.op = .simd_mem;
+                                st_hot.data = st_data;
+                                graph.try_update_hot_row(id, st_hot)!;
+                                next_nodes.try_push(ld_id.raw_u32())!;
+                                next_nodes.try_push(raw)!;
+                                r_changed = true;
+                                rewrites += 1u32;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            -- Form-2: single-use `tmp = mem_load(src_slot_or_alias, disp=0, width=sz); mem_store(dst, tmp)`.
+            if src_v.is_node_out() and src_v.slot_index() < n and use_cnt[src_v.slot_index()].* == 1u8 {
+                let load_nid = FlowNodeId.from_index(src_v.slot_index()).unwrap();
+                let lhot = graph.hot_row(load_nid).unwrap();
+                if
+                    not lhot.flags.is_dead
+                        and not lhot.flags.is_volatile
+                        and lhot.op == .mem_load
+                        and lhot.region == rid
+                        and lhot.flags.is_packet
+                        and graph.env_of(load_nid).unwrap().is_empty()
+                {
+                    let lpkt = graph.decode_packet(load_nid).ok_or(FlowErr.MalformedPacket)!;
+                    let ldisp = graph.packet_aux(lpkt, 0usize).unwrap_or(u32.MAX);
+                    let lwidth = graph.packet_aux(lpkt, 1usize).unwrap_or(0u32);
+                    let (ld_simple, ld_ch) = single_state_chain_exact(graph, load_nid);
+                    if
+                        lpkt.val_in.len_usize() == 1usize
+                            and ldisp == 0u32
+                            and lwidth == width
+                            and ld_simple
+                            and ld_ch.is_some()
+                    {
+                        let lptr = graph.packet_val_in(lpkt, 0usize).unwrap();
+                        if lptr.is_node_out() and lptr.slot_index() < n {
+                            if owners[lptr.slot_index()].* is owner? do {
+                                let info = cands[owner].*;
+                                if info.eligible and info.has_simd_proof and info.size == width {
+                                    if info.simd_ty is simd_ty? do {
+                                        var safe = false;
+                                        var back = pos;
+                                        while back > start and pos - back <= 16usize {
+                                            back -= 1usize;
+                                            let mid =
+                                                FlowNodeId.new(graph.extra_word(back).unwrap()).unwrap();
+                                            if mid == load_nid {
+                                                safe = true;
+                                                break;
+                                            }
+                                            let mhot = graph.hot_row(mid).unwrap();
+                                            continue while mhot.flags.is_dead;
+                                            break while mhot.flags.is_volatile
+                                                or mhot.flags.has_state_edge
+                                                or mhot.op.is_structural()
+                                                or not mhot.flags.no_trap;
+                                        }
+                                        if safe {
+                                            let src_ptr = FlowValId.out_at(info.slot.raw_u32()).unwrap();
+                                            let lch = [ld_ch.unwrap()];
+                                            let ld_aux = [SimdMemMode.loadu.code(), width, 0u32];
+                                            let ld_data =
+                                                graph
+                                                    .try_encode_packet(
+                                                        [src_ptr].as_slice(),
+                                                        lch.as_slice(),
+                                                        [simd_ty].as_slice(),
+                                                        lch.as_slice(),
+                                                        ld_aux.as_slice(),
+                                                    )!;
+                                            var new_lhot = lhot;
+                                            new_lhot.op = .simd_mem;
+                                            new_lhot.result_ty = simd_ty;
+                                            new_lhot.data = ld_data;
+                                            graph.try_update_hot_row(load_nid, new_lhot)!;
+
+                                            let st_aux = [SimdMemMode.storeu.code(), width, 0u32];
+                                            let st_data =
+                                                graph
+                                                    .try_encode_packet(
+                                                        [dst_v, src_v].as_slice(),
+                                                        st_arr.as_slice(),
+                                                        Slice<TypeId>.empty(),
+                                                        st_arr.as_slice(),
+                                                        st_aux.as_slice(),
+                                                    )!;
+                                            var new_shot = hot;
+                                            new_shot.op = .simd_mem;
+                                            new_shot.data = st_data;
+                                            graph.try_update_hot_row(id, new_shot)!;
+                                            rewrites += 1u32;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            next_nodes.try_push(raw)!;
+        }
+        if r_changed {
+            row.nodes = graph.try_push_extra_words(next_nodes.as_slice())!;
+            graph.try_update_region_row(rid, row)!;
+        }
+    }
+
+    -- Re-verify alias cleanliness after copy rewrites and peel transparent `record_make`/`field_get`
+    -- aliases onto the underlying `stack_slot` so `scan_promotable_slots` sees direct `simd_mem` uses.
+    var has_alias = false;
+    for i in 0usize..n {
+        if owners[i].* is owner? do {
+            if cands[owner].eligible.* and cands[owner].has_simd_proof.* and i != cands[owner].slot.*.index() {
+                has_alias = true;
+            }
+        }
+    }
+    return rewrites while not has_alias;
+
+    for ri in 0usize..graph.region_count() {
+        let row = graph.region_row(FlowRegionId.from_index(ri).unwrap()).unwrap();
+        for pos in row.nodes.start_usize()..row.nodes.end_usize() {
+            let id = FlowNodeId.new(graph.extra_word(pos).unwrap()).unwrap();
+            let hot = graph.hot_row(id).unwrap();
+            continue while hot.flags.is_dead or not hot.flags.is_packet;
+            let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+            for k in 0usize..pkt.val_in.len_usize() {
+                let v = graph.packet_val_in(pkt, k).unwrap();
+                continue while not v.is_node_out() or v.slot_index() >= n;
+                let owner? = owners[v.slot_index()].* else { continue; }
+                continue while not cands[owner].eligible.* or not cands[owner].has_simd_proof.* or not cands[owner].peel_aliases.*;
+                continue while v.slot_index() == cands[owner].slot.*.index();
+                continue while id.index() < n and owners[id.index()].* == owner;
+                let sz = cands[owner].size.*;
+                let ok_simd =
+                    k == 0usize
+                        and hot.op == .simd_mem
+                        and not hot.flags.is_volatile
+                        and graph.env_of(id).unwrap().is_empty()
+                        and graph.packet_aux(pkt, 1usize).unwrap_or(0u32) == sz
+                        and graph.packet_aux(pkt, 2usize).unwrap_or(u32.MAX) == 0u32;
+                if not ok_simd {
+                    cands[owner].peel_aliases.* = false;
+                }
+            }
+        }
+    }
+
+    var alias_remap = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        alias_remap.try_push(null)!;
+    }
+    var peeled_any = false;
+    for i in 0usize..n {
+        if owners[i].* is owner? do {
+            if cands[owner].eligible.* and cands[owner].has_simd_proof.* and cands[owner].peel_aliases.* and i != cands[owner].slot.*.index() {
+                alias_remap.set(i, FlowValId.out_at(cands[owner].slot.*.raw_u32()).unwrap());
+                peeled_any = true;
+            }
+        }
+    }
+    return rewrites while not peeled_any;
+
+    var kept = Vec<u32, .A = A, .allocator = alloc>.new();
+    for ri in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(ri).unwrap();
+        var row = graph.region_row(rid).unwrap();
+        kept.clear();
+        for pos in row.nodes.start_usize()..row.nodes.end_usize() {
+            let raw = graph.extra_word(pos).unwrap();
+            let id = FlowNodeId.new(raw).unwrap();
+            var hot = graph.hot_row(id).unwrap();
+            continue while hot.flags.is_dead;
+            if id.index() < n and alias_remap[id.index()].*.is_some() {
+                hot.flags.is_dead = true;
+                graph.try_update_hot_row(id, hot)!;
+                rewrites += 1u32;
+                continue;
+            }
+            try_remap_packet_inputs(graph, id, alias_remap.as_slice())!;
+            kept.try_push(raw)!;
+        }
+        if kept.len() != row.nodes.len_usize() {
+            row.nodes = graph.try_push_extra_words(kept.as_slice())!;
+            graph.try_update_region_row(rid, row)!;
+        }
+    }
+    rewrites
 }

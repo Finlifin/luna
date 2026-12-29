@@ -770,7 +770,17 @@ impl:aggregates FlowLowerer {
             let ptr = self.emit_int_binop(rid, .int_add, .wrapping, word, addr, offset, span, origin);
             -- raw is masked to repr.width, so the complete word is in bounds.
             return self
-                .emit_mem_load(rid, ptr, 0i32, self.ty_u32.*, false, span, origin, .proven_readable = true);
+                .emit_mem_load(
+                    rid,
+                    ptr,
+                    0i32,
+                    self.ty_u32.*,
+                    false,
+                    span,
+                    origin,
+                    .proven_readable = true,
+                    .immutable = true,
+                );
         }
         var tag_v = self.emit_const_int(rid, self.ty_u32.*, u32.MAX.as(u64), span);
         for i in 0usize..count.as(usize) {

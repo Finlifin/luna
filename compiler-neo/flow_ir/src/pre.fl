@@ -1784,7 +1784,242 @@ where
                 report.insertions_emitted.* += 1u32;
                 report.expressions_eliminated.* += elim_cnt;
             }
+
+            try_hoist_nested_theta_const_splats(
+                graph,
+                pressure,
+                cfg,
+                report,
+                parent_rid,
+                theta_nid,
+                body_rid,
+                body_bnd.v_s,
+            )!;
         }
+    }
+}
+
+struct ConstSplatOcc {
+    nid: FlowNodeId,
+    result_ty: TypeId,
+    const_ty: TypeId,
+    const_val: u64,
+    lane_bits: u32,
+    lanes: u32,
+    imm: u32,
+}
+
+derive Clone, Copy, Eq, Debug for ConstSplatOcc;
+
+fn collect_nested_const_splats(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    out: *Vec<ConstSplatOcc, .A = A, .allocator = alloc>,
+    depth: usize,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return while depth > 12usize;
+    let rrow? = graph.region_row(rid) else { return; }
+    for k in 0usize..rrow.nodes.len_usize() {
+        let nw? = graph.extra_word(rrow.nodes.start_usize() + k) else { continue; }
+        let nid? = FlowNodeId.new(nw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { continue; }
+        hot.op match {
+            .simd_op => {
+                continue while hot.flags.is_volatile
+                    or hot.flags.has_state_edge
+                    or not hot.flags.no_trap
+                    or pkt.val_in.len_usize() != 1usize
+                    or pkt.val_out_tys.len_usize() != 1usize
+                    or pkt.aux.len_usize() < 4usize;
+                continue while graph.packet_aux(pkt, 0usize) != SimdSubOp.splat.code();
+                let lane_bits = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                let lanes = graph.packet_aux(pkt, 2usize).unwrap_or(0u32);
+                let imm = graph.packet_aux(pkt, 3usize).unwrap_or(0u32);
+                let src_v? = graph.packet_val_in(pkt, 0usize) else { continue; }
+                continue while not src_v.is_node_out();
+                let src_nid? = FlowNodeId.from_index(src_v.slot_index()) else { continue; }
+                let shot? = graph.hot_row(src_nid) else { continue; }
+                continue while shot.flags.is_dead or shot.flags.is_packet or shot.op != .const_int;
+                out
+                    .try_push(
+                        ConstSplatOcc {
+                            nid: nid,
+                            result_ty: hot.result_ty,
+                            const_ty: shot.result_ty,
+                            const_val: shot.data,
+                            lane_bits: lane_bits,
+                            lanes: lanes,
+                            imm: imm,
+                        },
+                    )!;
+            },
+            .gamma_branch => {
+                if graph.packet_aux(pkt, 0usize).and_then(|r: u32| FlowRegionId.new(r)) is tr? do {
+                    collect_nested_const_splats(graph, tr, out, depth + 1usize)!;
+                }
+                if graph.packet_aux(pkt, 1usize).and_then(|r: u32| FlowRegionId.new(r)) is er? do {
+                    collect_nested_const_splats(graph, er, out, depth + 1usize)!;
+                }
+            },
+            .gamma_switch => {
+                let n_cases = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+                if pkt.aux.len_usize() == 2usize + 2usize * n_cases {
+                    for ci in 0usize..n_cases {
+                        if
+                            graph
+                                .packet_aux(pkt, 3usize + 2usize * ci)
+                                .and_then(|r: u32| FlowRegionId.new(r)) is ar?
+                        do {
+                            collect_nested_const_splats(graph, ar, out, depth + 1usize)!;
+                        }
+                    }
+                    let def_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                    if def_raw != 0u32 {
+                        if FlowRegionId.new(def_raw) is dr? do {
+                            collect_nested_const_splats(graph, dr, out, depth + 1usize)!;
+                        }
+                    }
+                }
+            },
+            .seq_node => {
+                if graph.packet_aux(pkt, 0usize).and_then(|r: u32| FlowRegionId.new(r)) is cr? do {
+                    collect_nested_const_splats(graph, cr, out, depth + 1usize)!;
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+-- Hoist pure, non-trapping constant `simd_op(.splat, const_int)` broadcasts out of a
+-- `theta_loop` (including nested branch arms inside the loop body) under vector
+-- register pressure control so hot SIMD loops avoid repeated `mov + vmovq + vpbroadcast`.
+fn try_hoist_nested_theta_const_splats(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    pressure: *Vec<PressurePoint, .A = A, .allocator = alloc>,
+    cfg: PreConfig,
+    report: *PreReport,
+    parent_rid: FlowRegionId,
+    theta_nid: FlowNodeId,
+    body_rid: FlowRegionId,
+    body_start_v: u32,
+) -> ![AllocErr, FlowErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var occs = Vec<ConstSplatOcc, .A = A, .allocator = alloc>.new();
+    collect_nested_const_splats(graph, body_rid, occs.ref, 0usize)!;
+    return while occs.is_empty();
+
+    let vec_budget = budget_of(cfg.lospre, RegClass.vec);
+    let vec_limit = if vec_budget > cfg.lospre.pressure_margin {
+        vec_budget - cfg.lospre.pressure_margin
+    } else {
+        0u16
+    }
+    let hdr_vec_p =
+        pressure_of(
+            pressure
+                .get(body_start_v.as(usize))
+                .unwrap_or(PressurePoint { gpr_live: 0u16, vec_live: 0u16 }),
+            RegClass.vec,
+        );
+    let max_hoists: u16 = if hdr_vec_p < vec_limit {
+        (vec_limit - hdr_vec_p).min(8u16)
+    } else {
+        0u16
+    }
+    return while max_hoists == 0u16;
+
+    var done = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(occs.len())!;
+    for _ in 0usize..occs.len() {
+        done.try_push(false)!;
+    }
+    var remaps = Vec<ValRemapPair, .A = A, .allocator = alloc>.new();
+    var hoisted_cnt: u16 = 0u16;
+    var elim_cnt: u32 = 0u32;
+
+    for i in 0usize..occs.len() {
+        break while hoisted_cnt >= max_hoists;
+        continue while done[i].*;
+        let occ = occs[i].*;
+        let c_nid =
+            graph
+                .try_append_node(
+                    FlowNodeHotRow {
+                        op: .const_int,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: parent_rid,
+                        result_ty: occ.const_ty,
+                        data: occ.const_val,
+                    },
+                    SYNTHETIC_COLD,
+                    RuntimeEnvId.empty,
+                )!;
+        let c_val = FlowValId.out_at(c_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+        let sp_aux = [SimdSubOp.splat.code(), occ.lane_bits, occ.lanes, occ.imm];
+        let sp_data =
+            graph
+                .try_encode_packet(
+                    [c_val].as_slice(),
+                    Slice<StateChainId>.empty(),
+                    [occ.result_ty].as_slice(),
+                    Slice<StateChainId>.empty(),
+                    sp_aux.as_slice(),
+                )!;
+        let sp_nid =
+            graph
+                .try_append_node(
+                    FlowNodeHotRow {
+                        op: .simd_op,
+                        flags: FlowNodeFlags.PURE_PACKET,
+                        region: parent_rid,
+                        result_ty: occ.result_ty,
+                        data: sp_data,
+                    },
+                    SYNTHETIC_COLD,
+                    RuntimeEnvId.empty,
+                )!;
+        try_insert_node_relative_to(graph, parent_rid, c_nid, theta_nid, false)!;
+        try_insert_node_relative_to(graph, parent_rid, sp_nid, theta_nid, false)!;
+        let sp_val = FlowValId.out_at(sp_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+
+        for j in i..occs.len() {
+            continue while done[j].*;
+            let other = occs[j].*;
+            if
+                other.result_ty == occ.result_ty
+                    and other.const_val == occ.const_val
+                    and other.lane_bits == occ.lane_bits
+                    and other.lanes == occ.lanes
+                    and other.imm == occ.imm
+            {
+                done.set(j, true);
+                let old_v = FlowValId.out_at(other.nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                remaps.try_push(ValRemapPair { old_val: old_v, new_val: sp_val })!;
+                let marked = try_mark_node_dead(graph, other.nid)!;
+                if marked {
+                    elim_cnt += 1u32;
+                }
+            }
+        }
+        hoisted_cnt += 1u16;
+        report.theta_hoists.* += 1u32;
+        report.insertions_emitted.* += 1u32;
+    }
+
+    if not remaps.is_empty() {
+        try_apply_val_remaps(graph, remaps.as_slice())!;
+        report.expressions_eliminated.* += elim_cnt;
     }
 }
 

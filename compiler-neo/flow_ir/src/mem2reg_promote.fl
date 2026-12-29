@@ -30,9 +30,9 @@ use mem2reg_scan.{
     value_ty_of,
     verify_dominating_defs_in_region,
 }
-use mem2reg_simd.try_promote_simd_slots;
+use mem2reg_simd.{try_prepare_simd_slots, try_promote_simd_slots}
 use mem2reg_snapshot.{try_split_private_fields, try_split_snapshots}
-use ops.{FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, RegionKind}
+use ops.{FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, RegionKind, SimdMemMode}
 use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.prelude.*;
 use verify.verify_flow_graph;
@@ -330,23 +330,32 @@ where
             }
         }
 
-        -- 2. 消除针对提升槽位的 mem_load，并在 node_remap 中建立 O(1) SSA 转发
-        if hot.op.code() == FlowOpKind.mem_load.code() {
+        -- 2. 消除针对提升槽位的 mem_load / simd_mem(.loadu)，并在 node_remap 中建立 O(1) SSA 转发
+        if
+            hot.op.code() == FlowOpKind.mem_load.code()
+                or hot.op.code() == FlowOpKind.simd_mem.code()
+        {
             if graph.decode_packet(nid) is pkt? do {
-                if graph.packet_val_in(pkt, 0usize) is ptr_v? do {
-                    if find_slot_index(ctx.slots.as_slice(), ptr_v) is sidx? do {
-                        if ctx.slots[sidx].*.promotable {
-                            if slot_env[sidx].* is cur_v? do {
-                                let resolved = resolve_val(ctx.node_remap.as_slice(), cur_v);
-                                if nid.index() < ctx.node_remap.len() {
-                                    ctx.node_remap.set(nid.index(), resolved);
+                let is_simd_op = hot.op.code() == FlowOpKind.simd_mem.code();
+                let is_load_kind = not is_simd_op
+                    or graph.packet_aux(pkt, 0usize) == SimdMemMode.loadu.code();
+                if is_load_kind {
+                    if graph.packet_val_in(pkt, 0usize) is ptr_v? do {
+                        if find_slot_index(ctx.slots.as_slice(), ptr_v) is sidx? do {
+                            let sinfo = ctx.slots[sidx].*;
+                            if sinfo.promotable and sinfo.is_simd == is_simd_op {
+                                if slot_env[sidx].* is cur_v? do {
+                                    let resolved = resolve_val(ctx.node_remap.as_slice(), cur_v);
+                                    if nid.index() < ctx.node_remap.len() {
+                                        ctx.node_remap.set(nid.index(), resolved);
+                                    }
+                                    var dead_hot = hot;
+                                    dead_hot.flags.is_dead = true;
+                                    graph.try_update_hot_row(nid, dead_hot)!;
+                                    ctx.report.loads_eliminated.* += 1u32;
+                                    region_changed = true;
+                                    continue;
                                 }
-                                var dead_hot = hot;
-                                dead_hot.flags.is_dead = true;
-                                graph.try_update_hot_row(nid, dead_hot)!;
-                                ctx.report.loads_eliminated.* += 1u32;
-                                region_changed = true;
-                                continue;
                             }
                         }
                     }
@@ -354,32 +363,44 @@ where
             }
         }
 
-        -- 3. 消除针对提升槽位的 mem_store（含只写死槽），并更新当前区域的 SSA 环境
-        if hot.op.code() == FlowOpKind.mem_store.code() {
+        -- 3. 消除针对提升槽位的 mem_store / simd_mem(.storeu)（含只写死槽），并更新当前区域的 SSA 环境
+        if
+            hot.op.code() == FlowOpKind.mem_store.code()
+                or hot.op.code() == FlowOpKind.simd_mem.code()
+        {
             if graph.decode_packet(nid) is pkt? do {
-                if graph.packet_val_in(pkt, 0usize) is ptr_v? do {
-                    if find_slot_index(ctx.slots.as_slice(), ptr_v) is sidx? do {
-                        let sinfo = ctx.slots[sidx].*;
-                        if sinfo.promotable {
-                            if graph.packet_val_in(pkt, 1usize) is val_v? do {
-                                let resolved = resolve_val(ctx.node_remap.as_slice(), val_v);
-                                if resolved.is_node_out() and graph.packet_aux(pkt, 1usize) == 8u32 {
-                                    let source = FlowNodeId.from_index(resolved.slot_index()).unwrap();
-                                    if graph.op_of(source) == FlowOpKind.stack_slot {
-                                        ctx.exposed_address.* = true;
+                let is_simd_op = hot.op.code() == FlowOpKind.simd_mem.code();
+                let is_store_kind = not is_simd_op
+                    or graph.packet_aux(pkt, 0usize) == SimdMemMode.storeu.code();
+                if is_store_kind {
+                    if graph.packet_val_in(pkt, 0usize) is ptr_v? do {
+                        if find_slot_index(ctx.slots.as_slice(), ptr_v) is sidx? do {
+                            let sinfo = ctx.slots[sidx].*;
+                            if sinfo.promotable and sinfo.is_simd == is_simd_op {
+                                if graph.packet_val_in(pkt, 1usize) is val_v? do {
+                                    let resolved = resolve_val(ctx.node_remap.as_slice(), val_v);
+                                    if
+                                        not is_simd_op
+                                            and resolved.is_node_out()
+                                            and graph.packet_aux(pkt, 1usize) == 8u32
+                                    {
+                                        let source = FlowNodeId.from_index(resolved.slot_index()).unwrap();
+                                        if graph.op_of(source) == FlowOpKind.stack_slot {
+                                            ctx.exposed_address.* = true;
+                                        }
+                                    }
+                                    if sinfo.has_any_load {
+                                        slot_env.set(sidx, resolved);
+                                        slot_tys.set(sidx, value_ty_of(graph, resolved, slot_tys[sidx].*));
                                     }
                                 }
-                                if sinfo.has_any_load {
-                                    slot_env.set(sidx, resolved);
-                                    slot_tys.set(sidx, value_ty_of(graph, resolved, slot_tys[sidx].*));
-                                }
+                                var dead_hot = hot;
+                                dead_hot.flags.is_dead = true;
+                                graph.try_update_hot_row(nid, dead_hot)!;
+                                ctx.report.stores_eliminated.* += 1u32;
+                                region_changed = true;
+                                continue;
                             }
-                            var dead_hot = hot;
-                            dead_hot.flags.is_dead = true;
-                            graph.try_update_hot_row(nid, dead_hot)!;
-                            ctx.report.stores_eliminated.* += 1u32;
-                            region_changed = true;
-                            continue;
                         }
                     }
                 }
@@ -1185,6 +1206,7 @@ where
     quote alloc: lift *A,
 {
     let gamma_promoted = try_promote_gamma_aggregates(graph, pointer_bytes)!;
+    let simd_prepped = try_prepare_simd_slots(graph, root_rid)!;
     var redirected = try_split_private_fields(graph, pointer_bytes)!;
     let split_copies = try_split_slot_copies(graph, pointer_bytes)!;
     let ext_splits = try_split_external_slot_inits(graph, pointer_bytes)!;
@@ -1203,6 +1225,7 @@ where
         return (
             report,
             gamma_promoted != 0u32
+                or simd_prepped != 0u32
                 or redirected != 0u32
                 or split_copies != 0u32
                 or ext_splits != 0u32
@@ -1251,6 +1274,7 @@ where
         return (
             report,
             gamma_promoted != 0u32
+                or simd_prepped != 0u32
                 or redirected != 0u32
                 or split_copies != 0u32
                 or ext_splits != 0u32
@@ -1287,6 +1311,7 @@ where
         ctx.report,
         ctx.exposed_address
             or gamma_promoted != 0u32
+            or simd_prepped != 0u32
             or redirected != 0u32
             or split_copies != 0u32
             or ext_splits != 0u32,
