@@ -210,7 +210,7 @@ impl:calls Writer {
         var plans = Vec<backend.CAbiParamPlan>.new();
         var storage: ?SlotRef = null;
         if indirect {
-            storage = self.ir.alloc_slot(k);
+            storage = self.ir.alloc_slot_exact(k, output.align);
             sig.push(.pointer);
             lowered.push(emit_fn.pointer(storage.unwrap().ptr));
             plans.push(output);
@@ -225,7 +225,7 @@ impl:calls Writer {
             var plan = reps[i].*;
             var value = val;
             if plan.class == .indirect_byval {
-                let ptr = self.ir.alloc_slot(kind_of(val));
+                let ptr = self.ir.alloc_slot_exact(kind_of(val), plan.align);
                 self.ir.store_slot(ptr, val);
                 value = emit_fn.pointer(ptr.ptr);
             } else {
@@ -308,7 +308,7 @@ impl:calls Writer {
             let ctx = self.rt.active.*.ok_or(LlvmBackendErr.VerificationFailed)!;
             self.check_transfer(ctx)!;
         }
-        if indirect { self.ir.load_slot(storage.unwrap()) } else { self.ir.transfer(saved, k) }
+        if indirect { self.ir.take_temp_slot(storage.unwrap()) } else { self.ir.transfer(saved, k) }
     }
 }
 
@@ -426,12 +426,14 @@ impl:references FnCtx {
                     .fast,
                     .role = .internal,
                 )!;
+        let _ = f.attribute(.nounwind);
         var thunk = Writer.new(self.unit.*, m, f, adapter_ret_wire);
         thunk.frame.returns = k;
 
         var param_off = 0u32;
         if adapter_sret {
-            thunk.frame.result_address = ir_helpers.addr_of(thunk.ir.param(.pointer, 0u32));
+            thunk.frame.result_address =
+                ir_helpers.addr_of(thunk.ir.param_aligned(.pointer, 0u32, adapter_ret_plan.align));
             abi.parameter(m.ctx.*, adapter_ret_plan, m.cfg.*.target.*, 0u32, f, null, .foreign = false)!;
             param_off = 1u32;
         }
@@ -439,7 +441,11 @@ impl:references FnCtx {
         for i in 0usize..inputs.len() {
             let fp = adapter_in_plans.get(i).unwrap();
             abi.parameter(m.ctx.*, fp, m.cfg.*.target.*, param_off + i.as(u32), f, null, .foreign = false)!;
-            let raw_p = thunk.ir.param(fp.wire_ty, param_off + i.as(u32));
+            let raw_p = if fp.class == .indirect_byval {
+                thunk.ir.param_aligned(fp.wire_ty, param_off + i.as(u32), fp.align)
+            } else {
+                thunk.ir.param(fp.wire_ty, param_off + i.as(u32))
+            }
             let val = if fp.class == .indirect_byval {
                 thunk.ir.load(inputs.get(i).unwrap(), ir_helpers.addr_of(raw_p))
             } else {

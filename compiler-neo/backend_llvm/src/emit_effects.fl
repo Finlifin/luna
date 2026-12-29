@@ -102,7 +102,588 @@ test effect_tags_share_structural_identity_between_cold_and_warm_objects {
         .assert(record_key(seen.ref, tag, 7u32, other) matches error LlvmBackendErr.VerificationFailed);
 }
 
+enum LocalCapture {
+    unused,
+    arm_local(usize),
+    by_ref(usize),
+    by_val(usize),
+}
+
+derive Clone, Copy, Eq for LocalCapture;
+
+struct HandlerCapturePlan {
+    modes: Vec<LocalCapture> = Vec<LocalCapture>.new(),
+    drop_slots: Vec<?usize> = Vec<?usize>.new(),
+    dest_start: usize = 0usize,
+    frame_slots: usize = 0usize,
+    has_return: bool = false,
+    break_locals: Vec<usize> = Vec<usize>.new(),
+    continue_locals: Vec<usize> = Vec<usize>.new(),
+}
+
+struct CaptureScan {
+    used: Vec<bool>,
+    mutated: Vec<bool>,
+    addr_taken: Vec<bool>,
+    visited: Vec<bool>,
+    has_return: bool = false,
+    break_locals: Vec<usize> = Vec<usize>.new(),
+    continue_locals: Vec<usize> = Vec<usize>.new(),
+    skip: ?IirInstId = null,
+    in_closure: bool = false,
+}
+
+impl CaptureScan {
+    fn new(u: *luna_iir.IirUnit, .skip: ?IirInstId = null) -> Self {
+        let n_loc = u.locals.len();
+        let n_inst = u.inst_count();
+        var used = Vec<bool>.with_capacity(n_loc);
+        var mutated = Vec<bool>.with_capacity(n_loc);
+        var addr_taken = Vec<bool>.with_capacity(n_loc);
+        for _ in 0usize..n_loc {
+            used.push(false);
+            mutated.push(false);
+            addr_taken.push(false);
+        }
+        var visited = Vec<bool>.with_capacity(n_inst);
+        for _ in 0usize..n_inst {
+            visited.push(false);
+        }
+        Self { used: used, mutated: mutated, addr_taken: addr_taken, visited: visited, skip: skip }
+    }
+
+    fn mark_used(*self, idx: usize) {
+        if idx < self.used.len() {
+            self.used.set(idx, true);
+        }
+    }
+
+    fn mark_mutated(*self, idx: usize) {
+        if idx < self.used.len() {
+            self.used.set(idx, true);
+            self.mutated.set(idx, true);
+        }
+    }
+
+    fn mark_addr_taken(*self, idx: usize) {
+        if idx < self.used.len() {
+            self.used.set(idx, true);
+            self.mutated.set(idx, true);
+            self.addr_taken.set(idx, true);
+        }
+    }
+
+    fn mark_place_addr_taken(*self, u: *luna_iir.IirUnit, root: IirInstId) {
+        var cur = root;
+        for _ in 0usize..64usize {
+            let v = luna_iir.IirInstView<.unit = u> { id: cur }
+            v match {
+                .local(slot) => {
+                    self.mark_addr_taken(slot.index());
+                    return;
+                },
+                .field(p) or .anon_field(p) => {
+                    cur = p.base;
+                },
+                .ptr_elem(b) => {
+                    cur = b.left;
+                },
+                .unsafe_scope(inner) => {
+                    cur = inner;
+                },
+                _ => return,
+            }
+        }
+    }
+
+    fn mark_deliveries(*self, u: *luna_iir.IirUnit, deliveries: luna_base.ExtraSlice) {
+        for i in 0usize..deliveries.len_usize() {
+            let item? = u.deliveries.get(deliveries.start_usize() + i) else { continue; }
+            item.source match {
+                .from_env_param(v) => {
+                    if u.env_params.get(v.as(usize)) is ep? do {
+                        self.mark_used(ep.local.index());
+                    }
+                },
+                .from_local_addr(v) => self.mark_addr_taken(v.as(usize)),
+                .from_local_value(v) or .from_local_field { local: v, ... } => self.mark_used(v.as(usize)),
+                _ => {},
+            }
+        }
+    }
+
+    fn walk_pat(*self, u: *luna_iir.IirUnit, id: PatId, depth: u32) {
+        return while depth > 256u32;
+        let op? = u.pattern_op(id) else { return; }
+        let data? = u.pattern_data(id) else { return; }
+        let lo = data'bitvec[0..32].as(u32);
+        let hi = data'bitvec[32..64].as(u32);
+        when {
+            op == RawPatOp.wild or op == RawPatOp.unit or op == RawPatOp.lit_inline or op == RawPatOp.lit_term
+            or op == RawPatOp.optional_absent or op == RawPatOp.variant_unit => {},
+            op == RawPatOp.binding or op == RawPatOp.observe => {
+                self.mark_mutated(lo.as(usize));
+                if PatId.new(hi) is child? do {
+                    if child.index() < id.index() {
+                        self.walk_pat(u, child, depth + 1u32);
+                    }
+                }
+            },
+            op == RawPatOp.error_result or op == RawPatOp.optional_present => {
+                if PatId.new(lo) is child? do {
+                    if child.index() < id.index() {
+                        self.walk_pat(u, child, depth + 1u32);
+                    }
+                }
+            },
+            op == RawPatOp.guard => {
+                if PatId.new(lo) is child? do {
+                    if child.index() < id.index() {
+                        self.walk_pat(u, child, depth + 1u32);
+                    }
+                }
+                if IirInstId.new(hi) is g? do {
+                    self.walk_inst(u, g);
+                }
+            },
+            op == RawPatOp.then_op => {
+                if PatId.new(lo) is child? do {
+                    if child.index() < id.index() {
+                        self.walk_pat(u, child, depth + 1u32);
+                    }
+                }
+                if u.pattern_word(hi.as(usize)) is raw_next? do {
+                    if IirInstId.new(raw_next) is next? do {
+                        self.walk_inst(u, next);
+                    }
+                }
+                if u.pattern_word(hi.as(usize) + 1usize) is raw_pat? do {
+                    if PatId.new(raw_pat) is second? do {
+                        if second.index() < id.index() {
+                            self.walk_pat(u, second, depth + 1u32);
+                        }
+                    }
+                }
+            },
+            op == RawPatOp.or_op => {
+                for i in 0usize..lo.as(usize) {
+                    let raw? = u.pattern_word(hi.as(usize) + i) else { break; }
+                    if PatId.new(raw) is child? do {
+                        if child.index() < id.index() {
+                            self.walk_pat(u, child, depth + 1u32);
+                        }
+                    }
+                }
+            },
+            op == RawPatOp.tuple or op == RawPatOp.record or op == RawPatOp.anon_record
+            or op == RawPatOp.variant_op => {
+                var count = lo.as(usize);
+                var cursor = hi.as(usize);
+                if op == RawPatOp.variant_op {
+                    cursor += 1usize;
+                }
+                if op == RawPatOp.record or op == RawPatOp.variant_op {
+                    let c? = u.pattern_word(cursor) else { return; }
+                    count = c.as(usize);
+                    cursor += 1usize;
+                }
+                for _ in 0usize..count {
+                    if op == RawPatOp.anon_record {
+                        cursor += 1usize;
+                    }
+                    let raw? = u.pattern_word(cursor) else { break; }
+                    cursor += 1usize;
+                    if PatId.new(raw) is child? do {
+                        if child.index() < id.index() {
+                            self.walk_pat(u, child, depth + 1u32);
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn walk_switch(*self, u: *luna_iir.IirUnit, s: luna_iir.Switch) {
+        for i in 0usize..(s.root.as(usize) + 1usize) {
+            let d? = u.decision(s, luna_body_ir.DecisionIdx.new(i).unwrap()) else { continue; }
+            d.action match {
+                .leaf(target) => {
+                    if u.find_match_leaf_drop(target) is leaf_drop? do {
+                        for bi in leaf_drop.bound_locals.start_usize()..leaf_drop.bound_locals.end_usize() {
+                            if u.match_leaf_words.get(bi) is lraw? do {
+                                self.mark_mutated(lraw.as(usize));
+                            }
+                        }
+                    }
+                    self.walk_inst(u, target);
+                },
+                .guard { condition, ... } => self.walk_inst(u, condition),
+                .new_subject { value, ... } => self.walk_inst(u, value),
+                .bind { local_pattern, ... } => self.walk_pat(u, local_pattern, 0u32),
+                _ => {},
+            }
+        }
+    }
+
+    fn walk_inst(*self, u: *luna_iir.IirUnit, id: IirInstId) {
+        return while self.skip.* == id;
+        let idx = id.index();
+        return while idx >= self.visited.len() or self.visited.get(idx).unwrap();
+        self.visited.set(idx, true);
+
+        let view = luna_iir.IirInstView<.unit = u> { id: id }
+        view match {
+            .local(slot) => self.mark_used(slot.index()),
+            .let_local(s) or .assign_local(s) or .assign_place(s) => self.mark_mutated(s.target.index()),
+            .bit_assign(x) or .bit_update(x) => self.mark_mutated(x.local.index()),
+            .address_of(x) => self.mark_place_addr_taken(u, x),
+            .call_direct(c) => {
+                if u.direct_call(c) is call? do {
+                    for i in 0usize..call.arguments.len() {
+                        if u.argument(call, i) is arg? do {
+                            if arg.passing != .value {
+                                self.mark_place_addr_taken(u, arg.value);
+                            }
+                        }
+                    }
+                }
+            },
+            .call_indirect(c) => {
+                self.mark_place_addr_taken(u, c.callee);
+                if u.indirect_call(c) is call? do {
+                    for i in 0usize..call.arguments.len() {
+                        if u.argument(call, i) is arg? do {
+                            if arg.passing != .value {
+                                self.mark_place_addr_taken(u, arg.value);
+                            }
+                        }
+                    }
+                }
+            },
+            .dyn_call(c) => {
+                let words = u.extra_slice();
+                let start = c.flags.start_usize();
+                for i in 1usize..c.arguments.len() {
+                    if u.input(c.arguments, i) is child? do {
+                        let meta_idx = start + (i - 1usize);
+                        if words.get(meta_idx) is flags? do {
+                            if flags % 4u32 != 0u32 {
+                                self.mark_place_addr_taken(u, child);
+                            }
+                        }
+                    }
+                }
+            },
+            .drop_call(d) or .drop_trait_object(d) => {
+                self.mark_addr_taken(d.local.index());
+                self.mark_deliveries(u, d.deliveries);
+            },
+            .drop_call_ptr(d) => {
+                self.mark_deliveries(u, d.deliveries);
+            },
+            .closure(c) => {
+                let base = c.parameters.start_usize();
+                let n = u.extra_slice().get(base).unwrap_or(0u32).as(usize);
+                let captures = u.extra_slice().get(base + 1usize + n).unwrap_or(0u32).as(usize);
+                for i in 0usize..n {
+                    if u.extra_slice().get(base + 1usize + i) is slot? do {
+                        self.mark_mutated(slot.as(usize));
+                    }
+                }
+                for j in 0usize..captures {
+                    if u.capture_slot(c, j) is cap? do {
+                        self.mark_addr_taken(cap.local.index());
+                        if cap.initial is init? do {
+                            self.walk_inst(u, init);
+                        }
+                    }
+                }
+                let saved_in_closure = self.in_closure.*;
+                self.in_closure.* = true;
+                self.walk_inst(u, c.body);
+                self.in_closure.* = saved_in_closure;
+                return;
+            },
+            .let_pattern(b) => self.walk_pat(u, b.pat, 0u32),
+            .match_op(s) => self.walk_switch(u, s),
+            .error_elim(e) => {
+                if not self.in_closure.* {
+                    self.has_return.* = true;
+                }
+                let base = e.patterns.start_usize();
+                if u.extra_slice().get(base + 1usize) is before? do {
+                    if before != u32.MAX {
+                        if PatId.new(before) is p? do {
+                            self.walk_pat(u, p, 0u32);
+                        }
+                    }
+                }
+                if u.extra_slice().get(base + 2usize) is after? do {
+                    if after != u32.MAX {
+                        if PatId.new(after) is p? do {
+                            self.walk_pat(u, p, 0u32);
+                        }
+                    }
+                }
+                if u.extra_slice().get(base + 3usize) is count? do {
+                    var cursor = base + 4usize;
+                    for _ in 0usize..count.as(usize) {
+                        let len? = u.extra_slice().get(cursor + 2usize) else { break; }
+                        cursor += 3usize;
+                        if len != 0u32 {
+                            if luna_base.ExtraSlice.new(cursor.as(u32), len) is range? do {
+                                if range.end_usize() <= e.patterns.end_usize() {
+                                    if u.operands(id) is pkt? do {
+                                        let tree = luna_iir.Switch {
+                                            scrutinee: e.source,
+                                            root: u.extra_slice()[cursor].*,
+                                            decisions: range,
+                                            branches: pkt.inputs,
+                                        }
+                                        self.walk_switch(u, tree);
+                                    }
+                                    cursor = range.end_usize();
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            .effect_handle(h) => {
+                self.walk_inst(u, h.computation);
+                if u.extra_slice().get(h.slots.start_usize()) is count? do {
+                    for s_idx in 0usize..count.as(usize) {
+                        if u.handler_slot(h, s_idx) is slot? do {
+                            for j in 0usize..(slot.arms.len_usize() / 3usize) {
+                                if u.handler_arm(h, slot, j) is row? do {
+                                    self.walk_pat(u, row.pattern, 0u32);
+                                    if row.guard is g? do {
+                                        self.walk_inst(u, g);
+                                    }
+                                    self.walk_inst(u, row.body);
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            .return_op(_) => {
+                if not self.in_closure.* {
+                    self.has_return.* = true;
+                }
+            },
+            .break_op(l) => {
+                if not self.in_closure.* {
+                    self.break_locals.push(l.label.index());
+                }
+            },
+            .continue_op(l) => {
+                if not self.in_closure.* {
+                    self.continue_locals.push(l.index());
+                }
+            },
+            _ => {},
+        }
+
+        if u.operands(id) is pkt? do {
+            for i in 0usize..pkt.inputs.len() {
+                if u.input(pkt.inputs, i) is child? do {
+                    self.walk_inst(u, child);
+                }
+            }
+        }
+    }
+}
+
+fn contains_usize(items: Slice<usize>, needle: usize) -> bool {
+    for i in 0usize..items.len() {
+        return true while items[i].* == needle;
+    }
+    false
+}
+
 impl:effects Writer {
+    fn plan_handler_captures(
+        *self,
+        id: IirInstId,
+        h: Handler,
+        slot_count: usize,
+        capturing: bool,
+    ) -> !LlvmBackendErr HandlerCapturePlan {
+        let u = self.frame.unit.*;
+        let m = self.frame.module.*;
+        let n_loc = u.locals.len();
+
+        -- 1. Scan instructions outside `id` (plus params, env_params, drop cells, carriers).
+        var outside = CaptureScan.new(u, .skip = id);
+        if u.root.* is root? do {
+            outside.walk_inst(u, root);
+        }
+        for i in 0usize..u.params.len() {
+            let p = u.params.get(i).unwrap();
+            let loc = if p.local is v? do { v.index() } else { i }
+            outside.mark_used(loc);
+        }
+        for i in 0usize..u.env_params.len() {
+            outside.mark_used(u.env_params.get(i).unwrap().local.index());
+        }
+        for i in 0usize..u.switch_tag_env_insts.len() {
+            let ci = u.switch_tag_env_insts.get(i).unwrap();
+            outside.walk_inst(u, ci);
+        }
+        if m.cfg.*.info.* is info? do {
+            for i in 0usize..info.option_cases.len() {
+                let row = info.option_cases.get(i).unwrap();
+                for j in 0usize..row.carriers.len_usize() {
+                    if row.carrier(u, j) is ci? do {
+                        outside.walk_inst(u, ci);
+                    }
+                }
+            }
+        }
+
+        var in_drops = Vec<bool>.with_capacity(n_loc);
+        for _ in 0usize..n_loc {
+            in_drops.push(false);
+        }
+        for i in 0usize..self.drops.cells.len() {
+            let cell = self.drops.cells.get(i).unwrap();
+            if not cell.temporary {
+                let idx = cell.subject.as(usize);
+                if idx < n_loc {
+                    in_drops.set(idx, true);
+                    outside.mark_addr_taken(idx);
+                }
+            }
+        }
+
+        -- 2. Scan `h.computation` and each handler slot's arms independently.
+        var comp_scan = CaptureScan.new(u);
+        comp_scan.walk_inst(u, h.computation);
+
+        var arm_used_count = Vec<u32>.with_capacity(n_loc);
+        var arm_owner = Vec<usize>.with_capacity(n_loc);
+        var arm_mutated = Vec<bool>.with_capacity(n_loc);
+        var arm_addr = Vec<bool>.with_capacity(n_loc);
+        for _ in 0usize..n_loc {
+            arm_used_count.push(0u32);
+            arm_owner.push(0usize);
+            arm_mutated.push(false);
+            arm_addr.push(false);
+        }
+
+        var plan = HandlerCapturePlan {}
+        if capturing {
+            plan.has_return = comp_scan.has_return;
+            plan.break_locals.extend_from_slice(comp_scan.break_locals.as_slice());
+            plan.continue_locals.extend_from_slice(comp_scan.continue_locals.as_slice());
+        }
+
+        for s_idx in 0usize..slot_count {
+            let slot = u.handler_slot(h, s_idx).ok_or(LlvmBackendErr.VerificationFailed)!;
+            var arm_scan = CaptureScan.new(u);
+            for j in 0usize..(slot.arms.len_usize() / 3usize) {
+                let row = u.handler_arm(h, slot, j).ok_or(LlvmBackendErr.VerificationFailed)!;
+                arm_scan.walk_pat(u, row.pattern, 0u32);
+                if row.guard is g? do {
+                    arm_scan.walk_inst(u, g);
+                }
+                arm_scan.walk_inst(u, row.body);
+            }
+            if arm_scan.has_return {
+                plan.has_return = true;
+            }
+            plan.break_locals.extend_from_slice(arm_scan.break_locals.as_slice());
+            plan.continue_locals.extend_from_slice(arm_scan.continue_locals.as_slice());
+            for li in 0usize..n_loc {
+                if arm_scan.used.get(li).unwrap() {
+                    let prev = arm_used_count.get(li).unwrap();
+                    if prev == 0u32 {
+                        arm_owner.set(li, s_idx);
+                    }
+                    arm_used_count.set(li, prev + 1u32);
+                }
+                if arm_scan.mutated.get(li).unwrap() {
+                    arm_mutated.set(li, true);
+                }
+                if arm_scan.addr_taken.get(li).unwrap() {
+                    arm_addr.set(li, true);
+                }
+            }
+        }
+
+        -- 3. Classify each local: unused / arm_local / by_val / by_ref.
+        --    If this handler is nested inside an outer handler or arm, disallow
+        --    by_val on any local that is mutated outside `id` (e.g. by a re-entrant
+        --    enclosing arm).
+        let nested_in_handler = not self.rt.handlers.is_empty() or self.rt.inherited.* > 0usize;
+        let bits = m.bits();
+        var next_slot = 0usize;
+        for li in 0usize..n_loc {
+            let used_arms = arm_used_count.get(li).unwrap();
+            let used_comp = comp_scan.used.get(li).unwrap();
+            let needed = used_arms > 0u32 or (capturing and used_comp);
+            if not needed {
+                plan.modes.push(.unused);
+                continue;
+            }
+            let used_out = outside.used.get(li).unwrap();
+            let has_drop = in_drops.get(li).unwrap();
+            if used_arms == 1u32 and not used_comp and not used_out and not has_drop {
+                plan.modes.push(.arm_local(arm_owner.get(li).unwrap()));
+                continue;
+            }
+
+            let origin = self.frame.locals.get(li).unwrap();
+            let mutated_here = arm_mutated.get(li).unwrap() or comp_scan.mutated.get(li).unwrap();
+            let addr_anywhere =
+                outside.addr_taken.get(li).unwrap()
+                    or comp_scan.addr_taken.get(li).unwrap()
+                    or arm_addr.get(li).unwrap();
+            let mutated_outer_arm = nested_in_handler and outside.mutated.get(li).unwrap();
+            let byte_size = origin.ty.byte_size(bits);
+            let can_by_val =
+                origin.ty != .unit_type
+                    and byte_size > 0u64
+                    and byte_size <= 16u64
+                    and not has_drop
+                    and not mutated_here
+                    and not addr_anywhere
+                    and not mutated_outer_arm;
+
+            if can_by_val {
+                if origin.ptr.alignment() >= 16u32 and (next_slot % 2usize) == 1usize {
+                    next_slot += 1usize;
+                }
+                plan.modes.push(.by_val(next_slot));
+                next_slot += if byte_size > 8u64 { 2usize } else { 1usize };
+            } else {
+                plan.modes.push(.by_ref(next_slot));
+                next_slot += 1usize;
+            }
+        }
+
+        -- 4. Select only drop cells whose local is active in `h` (or any temporary cell).
+        for di in 0usize..self.drops.cells.len() {
+            let cell = self.drops.cells.get(di).unwrap();
+            let needed = if cell.temporary {
+                true
+            } else {
+                let li = cell.subject.as(usize);
+                li < n_loc and not (plan.modes.get(li).unwrap() matches .unused)
+            }
+            if needed {
+                plan.drop_slots.push(next_slot);
+                next_slot += 2usize;
+            } else {
+                plan.drop_slots.push(null);
+            }
+        }
+        plan.dest_start = next_slot;
+        plan
+    }
+
     fn effect_array(*self, n: usize) -> PtrRef {
         let ty =
             self.frame.module.*.ctx.*.array(self.ir.ty(.integer(64u32)), n.max(1usize).as(u64)).unwrap();
@@ -117,8 +698,37 @@ impl:effects Writer {
             }
             m.lookup_ready.* = true;
         }
+        -- Inline top-of-stack fast path matching `rt_evidence.build_flurry_find_operation`:
+        -- 99%+ of direct effect requests (e.g. `for` loops / `Yield`) hit `ctx->evidence_head`
+        -- immediately without a function call.
+        let null_ptr = self.ir.number(.pointer, 0u64);
+        let head = self.ir.read_pointer(self.rt.context(self.ir, ctx).evidence_head().unwrap());
+        let slot = self.ir.alloc_slot_exact(.pointer, 8u32);
+        let check_owner = self.fresh();
+        let check_key = self.fresh();
+        let slow = self.fresh();
+        let done = self.fresh();
+        self.branch(self.ir.cmp(.ne, head, null_ptr), check_owner, slow);
+
+        self.mark(check_owner);
+        let rec = self.rt.evidence(self.ir, addr_of(head));
+        let owner = self.ir.read_pointer(rec.owner().unwrap());
+        self.branch(self.ir.cmp(.ne, owner, null_ptr), check_key, slow);
+
+        self.mark(check_key);
+        let rec2 = self.rt.evidence(self.ir, addr_of(head));
+        let candidate = self.ir.load(.integer(64u32), self.ir.struct_field_ptr(rec2.key().unwrap()));
+        self.ir.store_slot(slot, head);
+        self.branch(self.ir.cmp(.eq, candidate, op), done, slow);
+
+        self.mark(slow);
         let args = [pointer(ctx), op];
-        self.simple(.pointer, "flurry_find_operation", args.as_slice(), .c)
+        let found = self.simple(.pointer, "flurry_find_operation", args.as_slice(), .c)!;
+        self.ir.store_slot(slot, found);
+        self.jump(done);
+
+        self.mark(done);
+        self.ir.load_slot(slot)
     }
 
     {-
@@ -141,14 +751,18 @@ impl:effects Writer {
         self.rt.destinations.push(Destination { local: local, again: again, slot: slot });
     }
 
-    fn install_destinations(*self) {
-        if self.rt.destinations.is_empty() {
+    fn install_destinations(*self, plan: *HandlerCapturePlan) {
+        if plan.has_return.* {
             self.add_destination(null, false, self.frame.returns.*);
         }
         for i in 0usize..self.loops.len() {
             let target = self.loops.get(i).unwrap();
-            self.add_destination(target.local, false, target.slot.ty);
-            self.add_destination(target.local, true, .unit_type);
+            if contains_usize(plan.break_locals.as_slice(), target.local) {
+                self.add_destination(target.local, false, target.slot.ty);
+            }
+            if contains_usize(plan.continue_locals.as_slice(), target.local) {
+                self.add_destination(target.local, true, .unit_type);
+            }
         }
     }
 
@@ -239,40 +853,99 @@ impl:effects Writer {
         self.mark(next);
     }
 
-    fn capture_frame(*self) -> PtrRef {
-        let start = self.frame.locals.len() + 2usize * self.drops.cells.len();
-        let frame = self.effect_array(start + self.rt.destinations.len());
+    fn capture_frame(*self, plan: *HandlerCapturePlan) -> PtrRef {
+        let total = plan.dest_start.* + self.rt.destinations.len();
+        plan.frame_slots.* = total;
+        let frame = self.effect_array(total);
+        let bits = self.frame.module.*.bits();
         for i in 0usize..self.rt.destinations.len() {
-            let offset = (start + i).as(u32) * 8u32;
+            let offset = (plan.dest_start.* + i).as(u32) * 8u32;
             let slot = self.rt.destinations.get(i).unwrap().slot;
             self.ir.store(self.ir.at_offset(frame, offset), pointer(slot.ptr));
         }
         for i in 0usize..self.frame.locals.len() {
-            let ptr = self.ir.at_offset(frame, i.as(u32) * 8u32);
-            self.ir.store(ptr, emit_fn.pointer(self.frame.locals.get(i).unwrap().ptr));
+            plan.modes.get(i).unwrap() match {
+                .by_ref(fslot) => {
+                    let ptr = self.ir.at_offset(frame, fslot.as(u32) * 8u32);
+                    self.ir.store(ptr, emit_fn.pointer(self.frame.locals.get(i).unwrap().ptr));
+                },
+                .by_val(fslot) => {
+                    let origin = self.frame.locals.get(i).unwrap();
+                    let dst = self.ir.at_offset(frame, fslot.as(u32) * 8u32);
+                    if origin.ty.is_bytes() {
+                        self.ir.copy_mem(dst, origin.ptr, origin.ty.byte_size(bits));
+                    } else {
+                        let val = self.ir.load_slot(origin);
+                        self.ir.store(dst, val);
+                    }
+                },
+                _ => {},
+            }
         }
         for i in 0usize..self.drops.cells.len() {
-            let cell = self.drops.cells.get(i).unwrap();
-            let offset = (self.frame.locals.len() + i * 2usize).as(u32) * 8u32;
-            self.ir.store(self.ir.at_offset(frame, offset), pointer(cell.address));
-            self.ir.store(self.ir.at_offset(frame, offset + 8u32), pointer(cell.alive));
+            if plan.drop_slots.get(i).unwrap() is fslot? do {
+                let cell = self.drops.cells.get(i).unwrap();
+                let offset = fslot.as(u32) * 8u32;
+                self.ir.store(self.ir.at_offset(frame, offset), pointer(cell.address));
+                self.ir.store(self.ir.at_offset(frame, offset + 8u32), pointer(cell.alive));
+            }
         }
         frame
     }
 
-    fn recover_frame(*self, frame: PtrRef, parent: *Writer) {
-        for i in 0usize..self.frame.unit.*.locals.len() {
-            let slot = self.ir.at_offset(frame, i.as(u32) * 8u32);
-            let ptr = self.ir.load(.pointer, slot);
+    fn recover_frame(
+        *self,
+        frame: PtrRef,
+        parent: *Writer,
+        plan: *HandlerCapturePlan,
+        arm_slot: ?usize,
+    ) {
+        let n_locals = self.frame.unit.*.locals.len();
+        let bits = self.frame.module.*.bits();
+        for i in 0usize..n_locals {
             let origin = parent.frame.locals.get(i).unwrap();
-            self.frame.locals.push(SlotRef { ptr: addr_of(ptr), ty: origin.ty });
+            plan.modes.get(i).unwrap() match {
+                .unused => {
+                    self.frame.locals.push(SlotRef { ptr: frame, ty: .unit_type });
+                },
+                .arm_local(owner) => {
+                    if arm_slot == owner {
+                        self.frame.locals.push(self.ir.alloc_slot_exact(origin.ty, origin.ptr.alignment()));
+                    } else {
+                        self.frame.locals.push(SlotRef { ptr: frame, ty: .unit_type });
+                    }
+                },
+                .by_val(fslot) => {
+                    let src = self.ir.at_offset(frame, fslot.as(u32) * 8u32);
+                    let local_slot = self.ir.alloc_slot_exact(origin.ty, origin.ptr.alignment());
+                    if origin.ty.is_bytes() {
+                        self.ir.copy_mem(local_slot.ptr, src, origin.ty.byte_size(bits));
+                    } else {
+                        let val = self.ir.load(origin.ty, src);
+                        self.ir.store_slot(local_slot, val);
+                    }
+                    self.frame.locals.push(local_slot);
+                },
+                .by_ref(fslot) => {
+                    let slot = self.ir.at_offset(frame, fslot.as(u32) * 8u32);
+                    let ptr = self.ir.load(.pointer, slot);
+                    self
+                        .frame
+                        .locals
+                        .push(SlotRef { ptr: addr_of(ptr).with_alignment(origin.ptr.alignment()), ty: origin.ty });
+                },
+            }
         }
         for i in 0usize..parent.drops.cells.len() {
-            var cell = parent.drops.cells.get(i).unwrap();
-            let offset = (self.frame.locals.len() + i * 2usize).as(u32) * 8u32;
-            cell.address = addr_of(self.ir.load(.pointer, self.ir.at_offset(frame, offset)));
-            cell.alive = addr_of(self.ir.load(.pointer, self.ir.at_offset(frame, offset + 8u32)));
-            self.drops.cells.push(cell);
+            if plan.drop_slots.get(i).unwrap() is fslot? do {
+                var cell = parent.drops.cells.get(i).unwrap();
+                let offset = fslot.as(u32) * 8u32;
+                let addr_ptr = self.ir.load(.pointer, self.ir.at_offset(frame, offset));
+                let alive_ptr = self.ir.load(.pointer, self.ir.at_offset(frame, offset + 8u32));
+                cell.address = addr_of(addr_ptr).with_alignment(cell.address.alignment());
+                cell.alive = addr_of(alive_ptr);
+                self.drops.cells.push(cell);
+            }
         }
     }
 
@@ -361,13 +1034,13 @@ impl:effects Writer {
             var full = Vec<Operand>.new();
             full.extend_from_slice(args);
             full.push(pointer(out.ptr));
-            let _ = self.call_ptr(.unit_type, entry, full.as_slice(), .c)!;
+            let _ = self.call_ptr(.unit_type, entry, full.as_slice(), .fast)!;
             self.ir.store(head, saved);
             self.ir.store(caller, prior);
             self.check_transfer(ctx, .suspended = suspended)!;
             return self.ir.slot_value(out);
         }
-        let v = self.call_ptr(result, entry, args, .c)!;
+        let v = self.call_ptr(result, entry, args, .fast)!;
         self.ir.store(head, saved);
         self.ir.store(caller, prior);
         self.check_transfer(ctx, .suspended = suspended)!;
@@ -418,7 +1091,14 @@ impl:effects Writer {
         }
     }
 
-    fn emit_arm(*self, h: Handler, slot: EffectSlot, ret: LlvmTypeKind) -> !LlvmBackendErr PtrRef {
+    fn emit_arm(
+        *self,
+        h: Handler,
+        slot: EffectSlot,
+        slot_index: usize,
+        ret: LlvmTypeKind,
+        plan: *HandlerCapturePlan,
+    ) -> !LlvmBackendErr PtrRef {
         let m = self.frame.module.*;
         let label = std.fmt.format("flurry_arm_{}", m.serial());
         let indirect_ret = ret.is_bytes();
@@ -431,31 +1111,53 @@ impl:effects Writer {
             params.push(.pointer);
         }
         let wire_ret = if indirect_ret { LlvmTypeKind.unit_type } else { ret }
-        let f = m.declare(label.as_str(), wire_ret, params.as_slice(), .c, .role = .internal)!;
+        let f = m.declare(label.as_str(), wire_ret, params.as_slice(), .fast, .role = .internal)!;
+        let _ = f.attribute(.nounwind);
+        let _ = f.parameter_attribute(0u32, .nonnull);
+        let _ = f.parameter_attribute(0u32, .readonly);
+        let _ = f.parameter_attribute(0u32, .nocapture);
+        let _ = f.parameter_attribute(0u32, .align(16u32));
+        let _ = f.parameter_attribute(1u32, .nonnull);
+        let _ = f.parameter_attribute(1u32, .align(8u32));
+        let _ = f.parameter_attribute(2u32, .readonly);
+        let _ = f.parameter_attribute(2u32, .nocapture);
+        let _ = f.parameter_attribute(2u32, .align(16u32));
+        if indirect_ret {
+            let _ = f.parameter_attribute(4u32, .noalias);
+            let _ = f.parameter_attribute(4u32, .nonnull);
+            let _ = f.parameter_attribute(4u32, .nocapture);
+            let _ = f.parameter_attribute(4u32, .writeonly);
+            let ret_bytes = ret.byte_size(m.bits());
+            if ret_bytes > 0u64 {
+                let _ = f.parameter_attribute(4u32, .dereferenceable(ret_bytes));
+            }
+        }
 
         var arm = Writer.new(self.frame.unit.*, m, f, wire_ret);
-        let frame = arm.ir.param(.pointer, 0u32);
-        arm.rt.active = addr_of(arm.ir.param(.pointer, 1u32));
-        let args = arm.ir.param(.pointer, 2u32);
+        let frame = arm.ir.param_aligned(.pointer, 0u32, 16u32);
+        arm.rt.active = addr_of(arm.ir.param_aligned(.pointer, 1u32, 8u32));
+        let args = arm.ir.param_aligned(.pointer, 2u32, 16u32);
         arm.frame.returns = ret;
 
         if indirect_ret {
             arm.frame.result_address = addr_of(arm.ir.param(.pointer, 4u32));
         }
         if slot.abi.captures_continuation() {
-            arm.rt.continuation = addr_of(arm.ir.param(.pointer, 3u32));
+            arm.rt.continuation = addr_of(arm.ir.param_aligned(.pointer, 3u32, 8u32));
         }
 
-        arm.recover_frame(addr_of(frame), self);
+        arm.recover_frame(addr_of(frame), self, plan, slot_index);
         -- Both kinds of arm retain the same lexical owner. A resumed
         -- answer uses its own channel and never enters these destinations.
         arm.frame.error_return = self.frame.error_return.*;
-        let start = self.frame.locals.len() + 2usize * self.drops.cells.len();
+        let start = plan.dest_start.*;
         arm.rt.inherited = self.rt.destinations.len();
         for i in 0usize..arm.rt.inherited {
             var row = self.rt.destinations.get(i).unwrap();
             let offset = (start + i).as(u32) * 8u32;
-            row.slot.ptr = addr_of(arm.ir.load(.pointer, arm.ir.at_offset(addr_of(frame), offset)));
+            row.slot.ptr =
+                addr_of(arm.ir.load(.pointer, arm.ir.at_offset(addr_of(frame), offset)))
+                    .with_alignment(row.slot.ptr.alignment());
             arm.rt.destinations.push(row);
         }
         for j in 0usize..slot.arms.len_usize() / 3usize {
@@ -534,16 +1236,28 @@ impl:effects Writer {
         if ty == .unit_type { self.effect_array(1usize) } else { self.ir.result_slot(ty) }
     }
 
-    fn emit_computation(*self, h: Handler, result: LlvmTypeKind) -> !LlvmBackendErr PtrRef {
+    fn emit_computation(
+        *self,
+        h: Handler,
+        result: LlvmTypeKind,
+        plan: *HandlerCapturePlan,
+    ) -> !LlvmBackendErr PtrRef {
         let m = self.frame.module.*;
         let label = std.fmt.format("flurry_body_{}", m.serial());
         let params = [LlvmTypeKind.pointer, LlvmTypeKind.pointer, LlvmTypeKind.pointer];
         let f = m.declare(label.as_str(), .unit_type, params.as_slice(), .c, .role = .internal)!;
+        let _ = f.attribute(.nounwind);
+        let _ = f.parameter_attribute(0u32, .nonnull);
+        let _ = f.parameter_attribute(0u32, .readonly);
+        let _ = f.parameter_attribute(0u32, .nocapture);
+        let _ = f.parameter_attribute(0u32, .align(16u32));
+        let _ = f.parameter_attribute(2u32, .nonnull);
+        let _ = f.parameter_attribute(2u32, .align(8u32));
         var child = Writer.new(self.frame.unit.*, m, f, .unit_type);
-        let frame = child.ir.param(.pointer, 0u32);
+        let frame = child.ir.param_aligned(.pointer, 0u32, 16u32);
         let out = child.ir.param(.pointer, 1u32);
-        child.rt.active = addr_of(child.ir.param(.pointer, 2u32));
-        child.recover_frame(addr_of(frame), self);
+        child.rt.active = addr_of(child.ir.param_aligned(.pointer, 2u32, 8u32));
+        child.recover_frame(addr_of(frame), self, plan, null);
         let value = child.visit(h.computation)!;
         return error LlvmBackendErr.VerificationFailed while not child.ir.terminated
             and kind_of(value) != result;
@@ -561,11 +1275,12 @@ impl:effects Writer {
         result: LlvmTypeKind,
         ctx: PtrRef,
         frame: PtrRef,
+        plan: *HandlerCapturePlan,
     ) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
         return error LlvmBackendErr.UnsupportedTarget while m.bits() != 64u32;
 
-        let body = self.emit_computation(h, result)!;
+        let body = self.emit_computation(h, result, plan)!;
         let slot = self.effect_slot(result);
         -- Keep the resume channel independent from ownership. A parked
         -- continuation still has a non-null pointer, but after moving it
@@ -659,9 +1374,13 @@ impl:effects Writer {
         return while self.ir.terminated.*;
         self.ir.store(scope.head, scope.outer);
         if scope.installation is .handler { flags, busy } do {
-            let word = self.ir.storage(flags, kind_of(busy));
-            let _ =
-                self.ir.builder.atomic_rmw(.bit_or, word, self.ir.resolve_value(busy), .monotonic).unwrap();
+            if flags is flag_ptr? do {
+                let word = kind_of(busy);
+                let access = llvm_kit.Access { alignment: 4u32, order: .monotonic }
+                let cur = self.ir.load_scalar(flag_ptr, word, access).unwrap();
+                let restored = self.ir.math(.bit_or, cur, busy);
+                self.ir.store_scalar(flag_ptr, restored, access, false).unwrap();
+            }
         }
     }
 
@@ -700,7 +1419,7 @@ impl:effects Writer {
         return error LlvmBackendErr.VerificationFailed while kind_of(owner) != .pointer;
         let acquire = self.stack_callback(s.acquire, true)!;
         let release = self.stack_callback(s.release, false)!;
-        let table = self.ir.allocate_record(self.rt.types.pool.*);
+        let table = self.ir.allocate_record_uninit(self.rt.types.pool.*);
         let fields = self.rt.types.*.stack_pool(self.ir.builder, self.ir.get(table)).unwrap();
         self.ir.write_field(fields.acquire().unwrap(), acquire);
         self.ir.write_field(fields.release().unwrap(), release);
@@ -749,10 +1468,10 @@ impl:effects Writer {
             }
             if result.is_bytes() {
                 let args = [pointer(frame), pointer(parent), empty, empty, pointer(addr)];
-                let _ = self.call_ptr(.unit_type, pointer(name), args.as_slice(), .c)!;
+                let _ = self.call_ptr(.unit_type, pointer(name), args.as_slice(), .fast)!;
             } else {
                 let args = [pointer(frame), pointer(parent), empty, empty];
-                let val = self.call_ptr(result, pointer(name), args.as_slice(), .c)!;
+                let val = self.call_ptr(result, pointer(name), args.as_slice(), .fast)!;
                 self.ir.store(addr, val);
             }
             self.check_transfer(parent)!;
@@ -765,54 +1484,54 @@ impl:effects Writer {
     fn handle(*self, id: IirInstId, h: Handler) -> !LlvmBackendErr Operand {
         let payload = self.frame.unit.*.extra_slice();
         let size = payload.get(h.slots.start_usize()).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+        var capturing = false;
+        for i in 0usize..size {
+            let slot = self.frame.unit.*.handler_slot(h, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            if slot.abi.captures_continuation() {
+                capturing = true;
+            }
+        }
         let saved = self.rt.active.*;
         let parent = if saved is current? do { current } else { self.root_context() }
         let ctx = parent;
         let saved_destinations = self.rt.destinations.len();
-        self.install_destinations();
+        var plan = self.plan_handler_captures(id, h, size, capturing)!;
+        self.install_destinations(plan.ref);
         self.rt.active.* = ctx;
-        let frame = self.capture_frame();
+        let frame = self.capture_frame(plan.ref);
         let head = self.ir.struct_field_ptr(self.rt.context(self.ir, ctx).evidence_head().unwrap());
 
         let outer = self.ir.load(.pointer, head);
-        let flags = self.ir.struct_field_ptr(self.rt.context(self.ir, ctx).state_flags().unwrap());
 
-        -- Only the cancellation bit is scoped. The active continuation,
-        -- unwind chain, C barriers and other runtime flags stay live.
-        let word = LlvmTypeKind.integer(32u32);
-        let clear = self.ir.number(word, runtime_abi.KEEP_NON_CANCEL);
-        let state =
-            self
-                .ir
-                .keep(
-                    word,
-                    self
-                        .ir
-                        .builder
-                        .atomic_rmw(
-                            .bit_and,
-                            self.ir.storage(flags, word),
-                            self.ir.resolve_value(clear),
-                            .monotonic,
-                        )
-                        .unwrap(),
-                );
+        -- Only the cancellation bit is scoped. A newly created zeroed
+        -- `root_context` already has `CANCEL_MASK == 0`, so skip the
+        -- clear/restore completely. On an inherited `ExecCtx`, use relaxed
+        -- atomic load/store (thread-affine stack context, zero `lock` prefix).
+        var flags_opt: ?PtrRef = null;
+        var busy: Operand = null;
+        if saved.is_some() {
+            let flags = self.ir.struct_field_ptr(self.rt.context(self.ir, ctx).state_flags().unwrap());
+            let word = LlvmTypeKind.integer(32u32);
+            let access = llvm_kit.Access { alignment: 4u32, order: .monotonic }
+            let state = self.ir.load_scalar(flags, word, access)!;
+            busy = self.ir.math(.bit_and, state, self.ir.number(word, runtime_abi.CANCEL_MASK));
+            let cleared = self.ir.math(.bit_and, state, self.ir.number(word, runtime_abi.KEEP_NON_CANCEL));
+            self.ir.store_scalar(flags, cleared, access, false)!;
+            flags_opt = flags;
+        }
 
-        let busy = self.ir.math(.bit_and, state, self.ir.number(word, runtime_abi.CANCEL_MASK));
         var installed = outer;
-        var capturing = false;
         let output = self.frame.kind(id)!;
         for i in 0usize..size {
             let slot = self.frame.unit.*.handler_slot(h, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let result = if slot.abi.captures_continuation() {
-                capturing = true;
                 output
             } else {
                 self.frame.module.*.kind(self.frame.module.*.child(slot.signature.core, 0usize)!)!
             }
-            let name = self.emit_arm(h, slot, result)!;
+            let name = self.emit_arm(h, slot, i, result, plan.ref)!;
             let code = self.arm_entry(slot, name, result, frame, parent)!;
-            let binding = self.ir.allocate_record(self.rt.types.binding.*);
+            let binding = self.ir.allocate_record_uninit(self.rt.types.binding.*);
             let record = self.rt.evidence(self.ir, binding);
             self.ir.write_field(record.next().unwrap(), installed);
             let tag = key(self.frame.module.*.pool.*, slot.operation.raw_u32(), slot.operation_arguments)!;
@@ -833,11 +1552,11 @@ impl:effects Writer {
                     depth: self.drops.frames.len(),
                     head: head,
                     outer: outer,
-                    installation: .handler { flags: flags, busy: busy },
+                    installation: .handler { flags: flags_opt, busy: busy },
                 },
             );
         let value = if capturing {
-            self.capture(h, output, ctx, frame)!
+            self.capture(h, output, ctx, frame, plan.ref)!
         } else {
             self.visit(h.computation)!
         }

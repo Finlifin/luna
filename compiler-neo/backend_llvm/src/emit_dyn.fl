@@ -85,12 +85,13 @@ impl:dynamic Writer {
         }
 
         let f = m.declare(adapter.as_str(), wire_ret, params.as_slice(), .fast, .role = .internal)!;
+        let _ = f.attribute(.nounwind);
         var thunk = Writer.new(self.frame.unit.*, m, f, wire_ret);
         thunk.frame.returns = out;
 
         var param_idx = 0u32;
         if indirect_ret {
-            thunk.frame.result_address = addr_of(thunk.ir.param(.pointer, 0u32));
+            thunk.frame.result_address = addr_of(thunk.ir.param_aligned(.pointer, 0u32, ret_plan.align));
             abi.parameter(m.ctx.*, ret_plan, m.cfg.*.target.*, 0u32, f, null, .foreign = false)!;
             param_idx = 1u32;
         }

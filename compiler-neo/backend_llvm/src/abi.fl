@@ -184,28 +184,52 @@ fn parameter(
     return while plan.class != .indirect_sret and plan.class != .indirect_byval;
 
     let storage = ctx.array(ctx.integer(8u32).unwrap(), plan.byte_size).unwrap();
-    let attrs = [
-        if plan.class == .indirect_sret {
-            llvm_kit.ParameterAttribute.sret(storage)
-        } else {
-            llvm_kit.ParameterAttribute.byval(storage)
-        },
-        llvm_kit.ParameterAttribute.align(plan.align),
-    ];
+    let is_sret = plan.class == .indirect_sret;
+    let emit_type_attr = is_sret
+        or (foreign
+            and target.arch != .aarch64
+            and not (target.arch == .x86_64 and target.os == .windows));
 
-    for i in 0usize..2usize {
-        continue while i == 0usize
-            and plan.class == .indirect_byval
-            and (not foreign
-                or target.arch == .aarch64
-                or (target.arch == .x86_64 and target.os == .windows));
+    var attrs = Vec<llvm_kit.ParameterAttribute>.with_capacity(8usize);
+    if emit_type_attr {
+        attrs.push(if is_sret { .sret(storage) } else { .byval(storage) });
+    }
+    attrs.push(.align(plan.align));
+    if is_sret {
+        attrs.push(.noalias);
+        attrs.push(.nonnull);
+        attrs.push(.nocapture);
+        if plan.byte_size > 0u64 {
+            attrs.push(.dereferenceable(plan.byte_size));
+        }
+    } else if not foreign {
+        -- Non-foreign `flurry_fast` indirect aggregate parameters are materialized
+        -- into a caller-owned stack copy and only read by the callee at entry.
+        attrs.push(.noalias);
+        attrs.push(.readonly);
+        attrs.push(.nocapture);
+        attrs.push(.nonnull);
+        if plan.byte_size > 0u64 {
+            attrs.push(.dereferenceable(plan.byte_size));
+        }
+    }
+
+    for i in 0usize..attrs.len() {
+        let attr = attrs.get(i).unwrap();
         if def is f? do {
-            f.parameter_attribute(index, attrs[i].*)! {
+            f.parameter_attribute(index, attr)! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
         }
         if site is c? do {
-            c.parameter_attribute(index, attrs[i].*)! {
+            c.parameter_attribute(index, attr)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        }
+    }
+    if is_sret and not foreign {
+        if def is f? do {
+            f.parameter_attribute(index, .writeonly)! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
         }

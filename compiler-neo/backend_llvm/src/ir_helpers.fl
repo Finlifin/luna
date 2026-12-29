@@ -224,14 +224,25 @@ impl IrEmit {
         let bytes = repr.byte_size(self.bits.*);
         var alignment = 1u32;
 
-        -- A vector can also be nested in an aggregate's byte image.
-        let limit = if repr matches .vector(_) or .aggregate(_) or .byte_array(_) { 64u32 } else { 16u32 }
+        -- Cap implicit aggregate alignment at 16B so ordinary structs (>= 24B, align 8)
+        -- do not force dynamic stack realignment (`and $-32/-64, %rsp`). Callers with
+        -- a known `TypeLayout` pass the exact alignment via `alloc_slot_exact` or
+        -- `minimum_alignment` (preserving 32/64B alignment for vector-bearing structs).
+        let limit = if repr matches .vector(_) { 64u32 } else { 16u32 }
         while alignment < limit and alignment.as(u64) < bytes {
             alignment *= 2u32;
         }
         alignment = alignment.max(minimum_alignment);
         let slot = self.f.*.aligned_slot(self.ty(repr), alignment).unwrap();
         let address = self.retain(.pointer, slot.address(), alignment);
+        SlotRef { ptr: addr_of(address), ty: ty }
+    }
+
+    fn alloc_slot_exact(*self, ty: LlvmTypeKind, alignment: u32) -> SlotRef {
+        let repr = if ty == .unit_type { LlvmTypeKind.integer(8u32) } else { ty }
+        let align = alignment.max(1u32);
+        let slot = self.f.*.aligned_slot(self.ty(repr), align).unwrap();
+        let address = self.retain(.pointer, slot.address(), align);
         SlotRef { ptr: addr_of(address), ty: ty }
     }
 
@@ -325,10 +336,19 @@ impl IrEmit {
     fn load_slot(*self, slot: SlotRef) -> Operand {
         return null while self.terminated.* or slot.ty == .unit_type;
         if slot.ty.is_bytes() {
-            let copy = self.alloc_slot(slot.ty);
+            let copy = self.alloc_slot_exact(slot.ty, slot.ptr.alignment);
             self.copy_mem(copy.ptr, slot.ptr, slot.ty.byte_size(self.bits.*));
             return self.slot_value(copy);
         }
+        let access = llvm_kit.Access { alignment: slot.ptr.alignment }
+        self.load_scalar(slot.ptr, slot.ty, access).unwrap()
+    }
+
+    -- Consume a freshly allocated temporary join or sret slot without
+    -- cloning its byte image into another stack allocation.
+    fn take_temp_slot(*self, slot: SlotRef) -> Operand {
+        return null while self.terminated.* or slot.ty == .unit_type;
+        return self.slot_value(slot) while slot.ty.is_bytes();
         let access = llvm_kit.Access { alignment: slot.ptr.alignment }
         self.load_scalar(slot.ptr, slot.ty, access).unwrap()
     }
@@ -356,6 +376,8 @@ impl IrEmit {
 impl IrEmit {
     fn ty(*self, k: LlvmTypeKind) -> &self llvm_kit.Type = k.lower(self.context.*);
     fn param(*self, k: LlvmTypeKind, i: u32) -> Operand = self.keep(k, self.f.*.parameter(i).unwrap());
+    fn param_aligned(*self, k: LlvmTypeKind, i: u32, alignment: u32) -> Operand =
+        self.retain(k, self.f.*.parameter(i).unwrap(), alignment.max(1u32));
     fn function_ptr(*self, f: llvm_kit.Function) -> Operand =
         self.keep(.pointer, self.f.*.function_address(f).unwrap());
 
@@ -602,7 +624,7 @@ impl IrEmit {
         let bits = self.bits.*;
         if kind_of(base).is_bytes() {
             let base_k = kind_of(base);
-            let slot = self.alloc_slot(base_k);
+            let slot = self.alloc_slot_exact(base_k, base.unwrap().alignment);
             self.copy_mem(slot.ptr, self.byte_ptr(base), base_k.byte_size(bits));
             self.put_at_ptr(slot.ptr, base_k, v, offset)!;
             return self.slot_value(slot);
@@ -634,6 +656,11 @@ impl IrEmit {
     fn allocate_record(*self, ty: llvm_kit.Type) -> PtrRef {
         let slot = self.f.*.aligned_slot(ty, 16u32).unwrap();
         self.builder.store(slot, self.f.*.zero(ty).unwrap()).unwrap();
+        addr_of(self.retain(.pointer, slot.address(), 16u32))
+    }
+
+    fn allocate_record_uninit(*self, ty: llvm_kit.Type) -> PtrRef {
+        let slot = self.f.*.aligned_slot(ty, 16u32).unwrap();
         addr_of(self.retain(.pointer, slot.address(), 16u32))
     }
 

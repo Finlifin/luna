@@ -51,10 +51,11 @@ derive Clone, Copy for DropCell;
 struct CleanupFrame {
     callback: PtrRef,
     data: PtrRef,
-    ctx: PtrRef,
+    ctx: ?PtrRef,
     node: ?PtrRef,
     replace: ?usize,
     unwind: bool,
+    is_unwind_node: bool,
 }
 
 derive Clone, Copy for CleanupFrame;
@@ -414,16 +415,14 @@ impl:drops Writer {
 
     fn invoke_drop(*self, frame: CleanupFrame) {
         return while self.ir.terminated.*;
-        let args = [pointer(frame.data), self.ir.number(.integer(32u32), 1u64), pointer(frame.ctx)];
-        let _ =
-            self
-                .call_ptr(
-                    .unit_type,
-                    pointer(frame.callback),
-                    args.as_slice(),
-                    self.frame.module.*.call_cc(.cold_cc),
-                )
-                .unwrap();
+        let ctx_val = if frame.ctx is c? do { pointer(c) } else { self.ir.number(.pointer, 0u64) }
+        let args = [pointer(frame.data), self.ir.number(.integer(32u32), 1u64), ctx_val];
+        let cc = if frame.is_unwind_node {
+            self.frame.module.*.call_cc(.cold_cc)
+        } else {
+            llvm_kit.CallingConvention.fast
+        }
+        let _ = self.call_ptr(.unit_type, pointer(frame.callback), args.as_slice(), cc).unwrap();
     }
 
     fn finish_drops(*self, depth: usize, leaving: bool, .top: ?usize = null) {
@@ -433,7 +432,7 @@ impl:drops Writer {
             n -= 1usize;
             let frame = self.drops.frames.get(n).unwrap();
             if frame.node is node? do {
-                self.unlink_node(frame.ctx, node);
+                self.unlink_node(frame.ctx.unwrap(), node);
             }
             if frame.replace.is_none() and (not frame.unwind or leaving) {
                 self.invoke_drop(frame);
@@ -505,18 +504,31 @@ impl:drops Writer {
         witness: ?DeclId,
         deliveries: ExtraSlice,
         dynamic: bool,
+        is_unwind_node: bool,
     ) -> !LlvmBackendErr Tuple<PtrRef, PtrRef> {
         let m = self.frame.module.*;
         let u = self.frame.unit.*;
-        let cc = m.call_cc(.cold_cc);
+        -- Only OSDCU unwind callbacks registered in `CleanupNode` are invoked
+        -- through `rt_unwind` with `coldcc`; direct normal-path drops use
+        -- `fastcc` without `.cold` so LLVM can inline and fold dead drop checks.
+        let cc = if is_unwind_node { m.call_cc(.cold_cc) } else { llvm_kit.CallingConvention.fast }
         let number = m.serial();
         let label = std.fmt.format("flurry_drop_{}", number);
         let sig = [LlvmTypeKind.pointer, LlvmTypeKind.integer(32u32), LlvmTypeKind.pointer];
         let callback = m.declare(label.as_str(), .unit_type, sig.as_slice(), cc, .role = .internal)!;
-        callback.attribute(.cold).unwrap();
+        let _ = callback.attribute(.nounwind);
+        let _ = callback.parameter_attribute(0u32, .nonnull);
+        let _ = callback.parameter_attribute(0u32, .readonly);
+        let _ = callback.parameter_attribute(0u32, .nocapture);
+        let _ = callback.parameter_attribute(0u32, .align(16u32));
+        if is_unwind_node {
+            callback.attribute(.cold).unwrap();
+        }
         var thunk = Writer.new(u, m, callback, .unit_type);
-        let record = thunk.ir.param(.pointer, 0u32);
-        thunk.rt.active = addr_of(thunk.ir.param(.pointer, 2u32));
+        let record = thunk.ir.param_aligned(.pointer, 0u32, 16u32);
+        if self.rt.active.*.is_some() {
+            thunk.rt.active = addr_of(thunk.ir.param_aligned(.pointer, 2u32, 8u32));
+        }
         let bit = thunk.ir.load(.pointer, thunk.ir.at_offset(addr_of(record), LIVE_WORD * WORD_BYTES));
         let run = thunk.fresh();
         let done = thunk.fresh();
@@ -830,12 +842,14 @@ impl:drops Writer {
         deliveries: ExtraSlice,
         dynamic: bool,
     ) -> !LlvmBackendErr Operand {
-        let (callback, frame) = self.build_drop_thunk(id, cell, witness, deliveries, dynamic)!;
+        let is_unwind_node = unwind and self.rt.active.*.is_some();
+        let (callback, frame) =
+            self.build_drop_thunk(id, cell, witness, deliveries, dynamic, is_unwind_node)!;
 
-        let ctx = if self.rt.active.*.is_some() { self.rt.active.*.unwrap() } else { self.root_context() }
+        let ctx = self.rt.active.*;
         var node: ?PtrRef = null;
-        if unwind and self.rt.active.*.is_some() {
-            node = self.link_node(ctx, runtime_abi.CLEANUP_DROP, (callback, frame));
+        if is_unwind_node {
+            node = self.link_node(ctx.unwrap(), runtime_abi.CLEANUP_DROP, (callback, frame));
         }
         self
             .drops
@@ -848,6 +862,7 @@ impl:drops Writer {
                     node: node,
                     replace: null,
                     unwind: unwind,
+                    is_unwind_node: is_unwind_node,
                 },
             );
         null

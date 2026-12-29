@@ -47,11 +47,13 @@ impl:errors Writer {
         let m = self.frame.module.*;
         let k = m.kind(row)!;
         if k.is_bytes() {
-            let slot = self.ir.zero_bytes_slot(k);
+            let align = m.layout(row)!.align;
+            let slot = self.ir.alloc_slot_exact(k, align);
             let total = k.byte_size(m.bits());
+            self.ir.zero_mem(slot.ptr, total);
             let tw = self.frame.tag_width(row);
             self.ir.put_at_byte(slot.ptr, total, self.ir.number(.integer(tw), tag.as(u64)), 0u64)!;
-            self.ir.put_at_byte(slot.ptr, total, payload, m.layout(row)!.align.as(u64))!;
+            self.ir.put_at_byte(slot.ptr, total, payload, align.as(u64))!;
             return self.ir.slot_value(slot);
         }
         let offset = m.layout(row)!.align * 8u32;
@@ -126,8 +128,10 @@ impl:errors Writer {
         let source = self.visit(e.source)!;
         return null while self.ir.terminated.*;
         let row = self.frame.core(e.source)!;
+        let out_core = self.frame.core(id)!;
         let k = self.frame.kind(id)!;
-        let slot = self.ir.alloc_slot(k);
+        let align = if k == .unit_type { 1u32 } else { self.frame.module.*.layout(out_core)!.align }
+        let slot = self.ir.alloc_slot_exact(k, align);
 
         let tag = self.ir.take(source, 0u32, .integer(self.frame.tag_width(row)))!;
         let end = self.fresh();
@@ -153,7 +157,7 @@ impl:errors Writer {
             self.catch_handlers(id, e, state)!;
         }
         self.mark(end);
-        self.ir.load_slot(slot)
+        self.ir.take_temp_slot(slot)
     }
 
     fn catch_handlers(*self, id: IirInstId, e: Catch, state: CatchDispatch) -> !LlvmBackendErr void {

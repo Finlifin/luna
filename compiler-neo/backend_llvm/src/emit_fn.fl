@@ -7,7 +7,7 @@ use std.prelude.*;
 use types.LlvmTypeKind;
 
 enum Installation {
-    handler { flags: PtrRef, busy: Operand },
+    handler { flags: ?PtrRef, busy: Operand },
     stack_pool,
 }
 
@@ -152,7 +152,8 @@ impl Writer {
         for i in 0usize..self.frame.unit.*.locals.len() {
             let t = self.frame.unit.*.locals.get(i).unwrap().core;
             let kind = self.frame.module.*.kind(t)!;
-            self.frame.locals.push(self.ir.alloc_slot(kind));
+            let align = if kind == .unit_type { 1u32 } else { self.frame.module.*.layout(t)!.align }
+            self.frame.locals.push(self.ir.alloc_slot_exact(kind, align));
         }
     }
 
@@ -172,18 +173,30 @@ impl Writer {
 struct PointerParameter {
     index: u32,
     attrs: luna_iir.PointerParamAttrs,
+    deref_bytes: u64 = 0u64,
 }
 
 derive Clone, Copy for PointerParameter;
 
 struct ParameterLayout {
     pointers: Vec<PointerParameter> = Vec<PointerParameter>.new(),
+    env_pointers: Vec<u32> = Vec<u32>.new(),
     params: Vec<LlvmTypeKind> = Vec<LlvmTypeKind>.new(),
     plans: Vec<backend.CAbiParamPlan> = Vec<backend.CAbiParamPlan>.new(),
     slots: Vec<usize> = Vec<usize>.new(),
     types: Vec<LlvmTypeKind> = Vec<LlvmTypeKind>.new(),
     needs_ctx: bool = false,
     byval: bool = false,
+}
+
+fn pointee_size(module: *Program, ptr_core: TermId) -> u64 {
+    let p = module.pool.*;
+    return 0u64 while p.tag_of(ptr_core) != luna_pool.RawTermTag.pointer;
+    let inner? = TermId.from_raw(p.data_of(ptr_core)) else { return 0u64; }
+    module.layout(inner) match {
+        l! => l.size,
+        error _ => 0u64,
+    }
 }
 
 fn parameters(index: usize, module: *Program, indirect: bool) -> !LlvmBackendErr ParameterLayout {
@@ -199,9 +212,20 @@ fn parameters(index: usize, module: *Program, indirect: bool) -> !LlvmBackendErr
         continue while k == .unit_type;
         let plan = module.abi(p.ty.term(), k, link.call_conv, false)!;
         if k == .pointer {
+            let deref_bytes = if p.ptr_attrs.dereferenceable {
+                pointee_size(module, p.ty.term())
+            } else {
+                0u64
+            }
             layout
                 .pointers
-                .push(PointerParameter { index: layout.params.len().as(u32), attrs: p.ptr_attrs });
+                .push(
+                    PointerParameter {
+                        index: layout.params.len().as(u32),
+                        attrs: p.ptr_attrs,
+                        deref_bytes: deref_bytes,
+                    },
+                );
         }
         layout.byval = layout.byval or plan.class == .indirect_byval;
         layout.plans.push(plan);
@@ -215,6 +239,9 @@ fn parameters(index: usize, module: *Program, indirect: bool) -> !LlvmBackendErr
         let k = module.kind(p.ty)!;
         continue while k == .unit_type;
         let plan = module.abi(p.ty, k, link.call_conv, false)!;
+        if k == .pointer and module.pool.*.tag_of(p.ty) == luna_pool.RawTermTag.pointer {
+            layout.env_pointers.push(layout.params.len().as(u32));
+        }
         layout.byval = layout.byval or plan.class == .indirect_byval;
         layout.plans.push(plan);
         layout.params.push(plan.wire_ty);
@@ -283,17 +310,23 @@ where
     }
     let foreign = abi.is_foreign(link.call_conv);
     if indirect {
-        w.frame.result_address = addr_of(w.ir.param(.pointer, 0u32));
+        w.frame.result_address = addr_of(w.ir.param_aligned(.pointer, 0u32, result_plan.align));
         abi.parameter(module.ctx.*, result_plan, target, 0u32, f, null, .foreign = foreign)!;
     } else {
         abi.result_attr(result_plan, target, f, null, .foreign = foreign)!;
     }
 
     if layout.needs_ctx {
-        w.rt.active = addr_of(w.ir.param(.pointer, layout.params.len().as(u32) - 1u32));
+        let ctx_idx = layout.params.len().as(u32) - 1u32;
+        w.rt.active = addr_of(w.ir.param_aligned(.pointer, ctx_idx, 8u32));
+        let _ = f.parameter_attribute(ctx_idx, .nonnull);
+        let _ = f.parameter_attribute(ctx_idx, .align(8u32));
     }
 
     pointer_attributes(f, layout.pointers.as_slice());
+    for i in 0usize..layout.env_pointers.len() {
+        let _ = f.parameter_attribute(layout.env_pointers.get(i).unwrap(), .nonnull);
+    }
     function_attributes(body, module, f, layout.needs_ctx, indirect, layout.byval, scan);
     if debug is session? do {
         w.frame.begin_debug(w.ir.ref, session, name.as_str())!;
@@ -308,14 +341,21 @@ where
         let plan = layout.plans.get(i).unwrap();
         let index = i.as(u32) + indirect.select(1u32, 0u32);
         abi.parameter(module.ctx.*, plan, target, index, f, null, .foreign = foreign)!;
-        let arg = w.ir.param(plan.wire_ty, index);
         let ty = layout.types.get(i).unwrap();
-        let value = if plan.class == .indirect_byval {
-            w.ir.load(ty, addr_of(arg))
+        let dst_slot = w.frame.slot(layout.slots.get(i).unwrap())!;
+        if plan.class == .indirect_byval {
+            let arg = w.ir.param_aligned(plan.wire_ty, index, plan.align);
+            if ty.is_bytes() {
+                w.ir.copy_mem(dst_slot.ptr, addr_of(arg), ty.byte_size(module.bits()));
+            } else {
+                let value = w.ir.load(ty, addr_of(arg));
+                w.ir.store_slot(dst_slot, value);
+            }
         } else {
-            w.ir.transfer(arg, ty)
+            let arg = w.ir.param(plan.wire_ty, index);
+            let value = w.ir.transfer(arg, ty);
+            w.ir.store_slot(dst_slot, value);
         }
-        w.ir.store_slot(w.frame.slot(layout.slots.get(i).unwrap())!, value);
     }
 
     let result = w.visit(root)!;
@@ -354,6 +394,9 @@ fn pointer_attributes(f: llvm_kit.Function, pointers: Slice<PointerParameter>) {
         }
         if a.nonnull {
             f.parameter_attribute(at, .nonnull).unwrap();
+        }
+        if a.dereferenceable and p.deref_bytes > 0u64 {
+            f.parameter_attribute(at, .dereferenceable(p.deref_bytes)).unwrap();
         }
     }
 }
@@ -474,7 +517,13 @@ fn scan_intrinsic_safety(op: luna_iir.IntrinsicOperation, out: *EmitSafety) {
         or .fill_memory
         or .simd_store_aligned
         or .simd_store_unaligned
-        or .simd_masked_store => {
+        or .simd_masked_store
+        or .x86_sse2_storeu_128
+        or .x86_sse2_storea_128
+        or .x86_avx2_storeu_256
+        or .x86_avx2_storea_256
+        or .x86_avx512_storeu_512
+        or .x86_avx512_storea_512 => {
             out.may_write_mem.* = true;
             out.may_read_mem.* = true;
         },
@@ -486,7 +535,13 @@ fn scan_intrinsic_safety(op: luna_iir.IntrinsicOperation, out: *EmitSafety) {
         or .str_slice
         or .simd_load_aligned
         or .simd_load_unaligned
-        or .simd_masked_load => {
+        or .simd_masked_load
+        or .x86_sse2_loadu_128
+        or .x86_sse2_loada_128
+        or .x86_avx2_loadu_256
+        or .x86_avx2_loada_256
+        or .x86_avx512_loadu_512
+        or .x86_avx512_loada_512 => {
             out.may_read_mem.* = true;
         },
         .scalar_tan
@@ -634,12 +689,25 @@ fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
                 .runtime_check(_)
                 or .match_op(_)
                 or .let_pattern(_)
-                or .error_elim(_)
                 or .bit_index(_)
                 or .bit_window(_)
-                or .ptr_elem(_)
                 or .int_neg(_) => {
                     out.may_trap = true;
+                },
+                .error_elim(e) => {
+                    if not e.propagates {
+                        out.may_trap = true;
+                    }
+                },
+                .ptr_elem(b) => {
+                    let is_tuple = if u.ty_of(b.left) is lt? do {
+                        if module.nominal(lt.term()) is d? do { d.kind == .product } else { false }
+                    } else {
+                        false
+                    }
+                    if not is_tuple {
+                        out.may_trap = true;
+                    }
                 },
                 .bit_update(_) => {
                     out.may_trap = true;
@@ -867,9 +935,9 @@ fn function_attributes(
             or not attrs.no_trap_or_unwind
             or scan.has_opaque_call;
 
-    if attrs.no_trap_or_unwind and not scan.has_opaque_call {
-        try_attribute(f, .nounwind);
-    }
+    -- Under OSDCU, Flurry never uses Itanium/DWARF `invoke`/`landingpad`;
+    -- every Flurry function is LLVM `nounwind` while capturing functions still omit `willreturn`.
+    try_attribute(f, .nounwind);
     if returns_never and not attrs.has_capturing_effect {
         try_attribute(f, .noreturn);
     }

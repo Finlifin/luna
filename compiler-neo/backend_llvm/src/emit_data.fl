@@ -75,8 +75,36 @@ impl:data Writer {
         let k = self.frame.kind(id)!;
 
         if k.is_bytes() {
-            let slot = self.ir.zero_bytes_slot(k);
-            let total = k.byte_size(self.frame.module.*.bits());
+            let m = self.frame.module.*;
+            let layout = m.layout(core)!;
+            let total = k.byte_size(m.bits());
+            let is_union = if m.nominal(core) is d? do { d.kind == .shared_storage } else { false }
+            var covered = 0u64;
+            var dense = not is_union;
+            if dense {
+                for i in 0usize..fields.len() {
+                    let child = self.frame.unit.*.input(fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let ck = self.frame.kind(child)!;
+                    if ck.is_bytes() or ck == .pointer or ck.floating() or (ck matches .vector(_)) {
+                        covered += ck.byte_size(m.bits());
+                    } else if ck is .integer(bits) do {
+                        if bits % 8u32 == 0u32 or bits == 1u32 {
+                            covered += ck.byte_size(m.bits());
+                        } else {
+                            dense = false;
+                            break;
+                        }
+                    } else if ck != .unit_type {
+                        dense = false;
+                        break;
+                    }
+                }
+                dense = dense and covered == total;
+            }
+            let slot = self.ir.alloc_slot_exact(k, layout.align);
+            if not dense {
+                self.ir.zero_mem(slot.ptr, total);
+            }
             for i in 0usize..fields.len() {
                 let child = self.frame.unit.*.input(fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let val = self.visit(child)!;
@@ -145,8 +173,9 @@ impl:data Writer {
             }
         }
         if k.is_bytes() {
-            let slot = self.ir.zero_bytes_slot(k);
+            let slot = self.ir.alloc_slot_exact(k, layout.align);
             let total = k.byte_size(self.frame.module.*.bits());
+            self.ir.zero_mem(slot.ptr, total);
             let tag_bytes = layout.tagged_payload_offset().as(u64).min(4u64).min(total);
             let tag_ty = LlvmTypeKind.integer(tag_bytes.as(u32) * 8u32);
             self.ir.put_at_byte(slot.ptr, total, self.ir.number(tag_ty, code.as(u64)), 0u64)!;
@@ -176,10 +205,40 @@ impl:data Writer {
         result
     }
 
+    fn has_temp_drop_cell(*self, id: IirInstId) -> bool {
+        for i in 0usize..self.drops.cells.len() {
+            let c = self.drops.cells.get(i).unwrap();
+            return true while c.temporary and c.subject == id.raw_u32();
+        }
+        false
+    }
+
+    fn direct_place_ptr(*self, id: IirInstId) -> !LlvmBackendErr ?PtrRef {
+        return null while self.has_temp_drop_cell(id);
+        let k = self.frame.kind(id)!;
+        return null while not k.is_bytes();
+        let u = self.frame.unit.*;
+        let view = IirInstView<.unit = u> { id: id }
+        view match {
+            .local(slot) => self.frame.slot(slot.index())!.ptr,
+            .read_ptr(ptr) => addr_of(self.visit(ptr)!),
+            .field(inner) or .anon_field(inner) => {
+                let base? = self.direct_place_ptr(inner.base)! else { return null; }
+                let byte_off? =
+                    self.frame.field_byte_offset(self.frame.core(inner.base)!, inner.index.as(usize))!
+                else {
+                    return null;
+                }
+                self.ir.at_offset_u64(base, byte_off)
+            },
+            _ => null,
+        }
+    }
+
     fn project(*self, id: IirInstId, p: Project, pointer: bool) -> !LlvmBackendErr Operand {
-        let value = self.visit(p.base)!;
         let core = self.frame.core(p.base)!;
         if pointer {
+            let value = self.visit(p.base)!;
             let stored =
                 TermId
                     .from_raw(self.frame.module.*.pool.*.data_of(core))
@@ -213,6 +272,16 @@ impl:data Writer {
             return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
             return emit_fn.pointer(self.ir.at_offset(addr_of(value), offset / 8u32));
         }
+        -- Fast path: read the projected field directly from an addressable
+        -- aggregate place without cloning the enclosing aggregate onto the stack.
+        if self.direct_place_ptr(p.base)! is base_ptr? do {
+            if self.frame.field_byte_offset(core, p.index.as(usize))! is byte_off? do {
+                let result = self.frame.kind(id)!;
+                return null while result == .unit_type;
+                return self.ir.load(result, self.ir.at_offset_u64(base_ptr, byte_off));
+            }
+        }
+        let value = self.visit(p.base)!;
         self.project_value(value, core, p.index.as(usize), self.frame.kind(id)!)
     }
 
@@ -317,10 +386,11 @@ impl:data Writer {
         let bytes = luna_base.str_as_bytes(text);
         let addr = self.ir.keep(.pointer, self.ir.f.*.global_bytes(text));
         let len = self.ir.number(.integer(m.bits()), bytes.len().as(u64));
-        let slot = self.ir.zero_bytes_slot(ty);
+        let ptr_align = m.bits() / 8u32;
+        let slot = self.ir.alloc_slot_exact(ty, ptr_align);
         let total = ty.byte_size(m.bits());
         self.ir.put_at_byte(slot.ptr, total, addr, 0u64)!;
-        self.ir.put_at_byte(slot.ptr, total, len, (m.bits() / 8u32).as(u64))!;
+        self.ir.put_at_byte(slot.ptr, total, len, ptr_align.as(u64))!;
         self.ir.slot_value(slot)
     }
 }

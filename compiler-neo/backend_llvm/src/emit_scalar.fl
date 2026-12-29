@@ -75,6 +75,38 @@ impl:scalar IntrinsicCall {
         w.ir.math(.bit_xor, raw, flip)
     }
 
+    fn native_float_extrema(
+        *self,
+        op: IntrinsicOperation,
+        first: Operand,
+        second: Operand,
+    ) -> !LlvmBackendErr ?Operand {
+        let k = kind_of(first);
+        let suffix: str = k match {
+            .half => "f16",
+            .bfloat => "bf16",
+            .single => "f32",
+            .double => "f64",
+            _ => return null,
+        }
+        let stem: str = op match {
+            .float_min => "llvm.minimumnum",
+            .float_max => "llvm.maximumnum",
+            .scalar_minimum => "llvm.minimum",
+            .scalar_maximum => "llvm.maximum",
+            _ => return null,
+        }
+        let w = self.writer.*;
+        let name = std.fmt.format("{}.{}", stem, suffix);
+        let sig = [k, k];
+        let f = w.frame.module.*.declare(name.as_str(), k, sig.as_slice(), .c)!;
+        let args = [w.ir.resolve_value(first), w.ir.resolve_value(second)];
+        let call = w.ir.builder.call(f, args.as_slice())! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        w.ir.keep(k, call)
+    }
+
     fn compare_float(
         *self,
         op: IntrinsicOperation,
@@ -83,6 +115,11 @@ impl:scalar IntrinsicCall {
     ) -> !LlvmBackendErr Operand {
         let w = self.writer.*;
         return error LlvmBackendErr.VerificationFailed while kind_of(first) != kind_of(second);
+        if op != .scalar_nextafter {
+            if self.native_float_extrema(op, first, second)! is hw? do {
+                return hw;
+            }
+        }
         let masks = FloatMasks.for_kind(kind_of(first))!;
         let a = w.ir.raw(first)!;
         let b = w.ir.raw(second)!;
