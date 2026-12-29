@@ -2,7 +2,7 @@
 
 **Languages** · English · [简体中文](../../i18n/zh-CN/docs/proposal/0017-modal-types.md)
 
-**Adopted · Stage-0 conforming · 2026-12-29**　Retire *qualified type* as an umbrella category. Define the error, effect, closure and reachability modalities through four families of judgments and inference rules. This specification brings their semantics together while preserving source syntax, evaluation order and ABI. The Stage-0 Rust compiler (`compiler/`) conforms to §§1–8, and the trailing `catch` discrepancy in [error-handling.md](../algebraic-effect-and-delimited-continuation/error-handling.md) has been resolved in favor of §2.
+**Adopted · Stage-0 & `compiler-neo` conforming · 2026-12-29**　Retire *qualified type* as an umbrella category. Define the error, effect, closure and reachability modalities through four families of judgments and inference rules. This specification brings their semantics together while preserving source syntax, evaluation order and ABI. Both the Stage-0 Rust compiler (`compiler/`) and the self-hosting compiler (`compiler-neo/`) conform to §§1–8, `docs/grammar/syntax` uses the `*_modal_type` production names, and the trailing `catch` discrepancy in [error-handling.md](../algebraic-effect-and-delimited-continuation/error-handling.md) has been resolved in favor of §2.
 
 Consider a callback that captures a flag, may request a check and returns its input view on success. Here `check` is an effect operation with signature `() -> bool` and `ReadErr` is an error enum carrying no views.
 
@@ -273,4 +273,4 @@ An implementation should expose the following evidence in its derivations.
 4. Consistently renaming local environment bindings preserves type equality. Replacing a pinned object with another of the same type, losing the acquisition path and reusing a moved field must fail at the identity, delivery and resource judgments respectively.
 5. Contrast moving the owner with freeing the old buffer. A view of a surviving buffer remains usable across the move. Reject use after deallocation and reject returning a view after cleanup destroys its local owner.
 
-These obligations are verified end-to-end by the Stage-0 Rust compiler (`compiler/luna/tests/fcu_modal_types_e2e.rs`, plus `semantic_pool` and `fcu_ptc` unit tests). This document specifies the normative calculus and implementation obligations rather than a mechanized preservation proof for all of Flurry.
+These obligations are verified end-to-end by both the Stage-0 Rust compiler (`compiler/luna/tests/fcu_modal_types_e2e.rs`, plus `semantic_pool` and `fcu_ptc` unit tests) and the self-hosting compiler (`compiler-neo/driver/src/modal_types_tests.fl`, plus `compiler-neo/{pool,resolution,elab,verify}` unit tests). This document specifies the normative calculus and implementation obligations rather than a mechanized preservation proof for all of Flurry.

@@ -2,7 +2,7 @@
 
 **语言**　[English](../../../../docs/proposal/0017-modal-types.md) · 简体中文
 
-**已采纳 · Stage-0 已合标 · 2026-12-29**　废弃 *qualified type*（限定类型）这一总类，用四组判断和推理规则定义错误、效应、闭包与可达性模态。沿用现有源码、求值顺序和 ABI。Stage-0 Rust 编译器（`compiler/`）已按 §§1–8 合标，[错误处理章](../algebraic-effect-and-delimited-continuation/error-handling.md)中的后置 `catch` 分歧也已按第 2 节统一。
+**已采纳 · Stage-0 与 `compiler-neo` 均已合标 · 2026-12-29**　废弃 *qualified type*（限定类型）这一总类，用四组判断和推理规则定义错误、效应、闭包与可达性模态。沿用现有源码、求值顺序和 ABI。Stage-0 Rust 编译器（`compiler/`）与自举编译器（`compiler-neo/`）均已按 §§1–8 合标，`docs/grammar/syntax` 已同步采用 `*_modal_type` 产生式命名，[错误处理章](../algebraic-effect-and-delimited-continuation/error-handling.md)中的后置 `catch` 分歧也已按第 2 节统一。
 
 考虑一个读取输入视图的回调。它捕获一个布尔值，可能请求一次检查，成功时交还输入视图。以下是它的类型，其中 `check` 是签名为 `() -> bool` 的效应操作，`ReadErr` 是不携带视图的错误枚举。
 
@@ -273,4 +273,4 @@ at(mark(r,t), u.read(u)) ↦ read(t)                       (Valid(Dᵣ))
 4. 对局部环境一致改名应保持类型相等。换成同类型的另一固定外部对象、缺少取得路径、移动后重用字段，应分别在身份、交付、资源判断处失败。
 5. 对比移动所有者和释放旧缓冲区。前者保留仍存活的缓冲区视图，后者拒绝使用旧视图。清理局部所有者后返回其视图也必须失败。
 
-上述五项核验义务已由 Stage-0 Rust 编译器通过端到端测试套（`compiler/luna/tests/fcu_modal_types_e2e.rs` 及 `semantic_pool` / `fcu_ptc` 单元测试）验证。本文给出规范演算与实现义务，而非完整 Flurry 的机械化保型证明。
+上述五项核验义务已由 Stage-0 Rust 编译器（`compiler/luna/tests/fcu_modal_types_e2e.rs` 及 `semantic_pool` / `fcu_ptc` 单元测试）与自举编译器 `compiler-neo`（`compiler-neo/driver/src/modal_types_tests.fl` 及 `compiler-neo/{pool,resolution,elab,verify}` 单元测试）共同验证。本文给出规范演算与实现义务，而非完整 Flurry 的机械化保型证明。
