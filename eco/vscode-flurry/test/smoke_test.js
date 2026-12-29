@@ -88,23 +88,6 @@ async function testChunkedMockJsonRpcAndCancellation() {
     path.join(EXT_ROOT, "src", "lsp_client.js")
   );
 
-  const decoder = new LspClient({});
-  const received = [];
-  decoder.on("notification:example", (params) => received.push(params));
-  function wire(params) {
-    const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", method: "example", params }));
-    return Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`), body]);
-  }
-  const large = { text: "表🙂".repeat(400000) };
-  const stream = Buffer.concat([wire(large), wire({ index: 2 }), wire({ index: 3 })]);
-  // The first header and UTF-8 code points straddle reads. The last
-  // read contains the rest of the frame and two complete messages.
-  decoder._onStdoutData(stream.subarray(0, 12));
-  for (let offset = 12; offset < stream.length; offset += 8192) {
-    decoder._onStdoutData(stream.subarray(offset, offset + 8192));
-  }
-  assert.deepStrictEqual(received, [large, { index: 2 }, { index: 3 }]);
-
   const mockServerScript = `
     let buf = Buffer.alloc(0);
     function send(obj) {
@@ -383,10 +366,6 @@ async function testExtensionModuleLoadsWithStubVscode() {
       ext.serverArguments("/tmp/library", [], true),
       ["lsp", "--stdio", "--sysroot", "/tmp/library", "--ignore-resolve-errors"]
     );
-    assert.deepStrictEqual(
-      ext.serverArguments("/tmp/library", [], true, true),
-      ["serve", "lsp", "--stdio", "--sysroot", "/tmp/library", "-Z", "lsp-ignore-resolve-errors"]
-    );
     const sysroot = ext.resolveSysroot(EXT_ROOT, "");
     assert.strictEqual(sysroot, path.join(REPO_ROOT, "library"));
 
@@ -479,7 +458,7 @@ async function testLiveLunaRoundtripIfAvailable() {
 
   console.log(`[smoke_test] testing live luna lsp: ${lunaBin}`);
   const { LspClient } = require(path.join(EXT_ROOT, "src", "lsp_client.js"));
-  const { launchArguments } = require(path.join(EXT_ROOT, "src", "extension.js"));
+  const { serverArguments } = require(path.join(EXT_ROOT, "src", "extension.js"));
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vscode-flurry-smoke-"));
   const filePath = path.join(tmpDir, "main.fl");
   const unformatted = "--- Compute square.\npub fn   square(x: i32) -> i32 {\n    x * x\n}\n";
@@ -488,7 +467,7 @@ async function testLiveLunaRoundtripIfAvailable() {
 
   const client = new LspClient({
     command: lunaBin,
-    args: await launchArguments(lunaBin, tmpDir, path.join(REPO_ROOT, "library"), []),
+    args: serverArguments(path.join(REPO_ROOT, "library"), []),
     cwd: tmpDir,
     logger: (line) => console.error(line),
   });

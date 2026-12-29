@@ -18,7 +18,7 @@ function loadExtension(vscode, LspClient, spawn) {
     if (parent?.filename === file) {
       if (name === "vscode") return vscode;
       if (name === "./lsp_client") return { ...rpc, LspClient };
-      if (name === "child_process") return { spawn, execFile: (_, args, opts, done) => done(null, "Usage: luna serve lsp") };
+      if (name === "child_process") return { spawn };
     }
     return load.call(this, name, parent, main);
   };
@@ -52,20 +52,10 @@ module.exports = async function testEditSnapshots() {
     commands: { registerCommand: (key, fn) => { commands[key] = fn; return disposable(); } },
     languages: new Proxy({
       createDiagnosticCollection: () => ({ delete() {}, clear() {} }),
-      registerTypeDefinitionProvider: (_, provider) => { callbacks.types = provider; return disposable(); },
-      registerImplementationProvider: (_, provider) => { callbacks.impl = provider; return disposable(); },
-      registerInlayHintsProvider: (_, provider) => { callbacks.hints = provider; return disposable(); },
-      registerSelectionRangeProvider: (_, provider) => { callbacks.selection = provider; return disposable(); },
-      registerCodeActionsProvider: (_, provider) => { callbacks.actions = provider; return disposable(); },
       registerRenameProvider: (_, provider) => { callbacks.rename = provider; return disposable(); },
       registerDocumentFormattingEditProvider: (_, provider) => { callbacks.format = provider; return disposable(); },
     }, { get: (target, name) => target[name] || disposable }),
     SemanticTokensLegend: class {},
-    Location: class { constructor(uri, range) { Object.assign(this, { uri, range }); } },
-    SelectionRange: class { constructor(range, parent) { Object.assign(this, { range, parent }); } },
-    InlayHint: class { constructor(position, label, kind) { Object.assign(this, { position, label, kind }); } },
-    CodeActionKind: { QuickFix: { value: "quickfix" } },
-    CodeAction: class { constructor(title, kind) { Object.assign(this, { title, kind }); } },
     workspace: {
       textDocuments: docs,
       onDidOpenTextDocument: listen("open"),
@@ -100,18 +90,12 @@ module.exports = async function testEditSnapshots() {
   const pending = [];
   const sent = [];
   class Client extends rpc.LspClient {
-    async initialize({ capabilities }) {
-      assert.ok(capabilities.workspace.workspaceEdit.documentChanges);
-      client = this;
-      this.running = true;
-      return { capabilities: { typeDefinitionProvider: true, implementationProvider: true,
-        inlayHintProvider: true, selectionRangeProvider: true, codeActionProvider: true } };
-    }
+    async initialize() { client = this; this.running = true; return {}; }
     isRunning() { return this.running; }
     async stop() { this.running = false; this.emit("exit", { intentional: true }); }
     sendNotification(method) { sent.push(method); }
-    sendRequest(method, params) {
-      return new Promise((resolve, reject) => pending.push({ method, params, resolve, reject }));
+    sendRequest(method) {
+      return new Promise((resolve, reject) => pending.push({ method, resolve, reject }));
     }
   }
 
@@ -166,35 +150,8 @@ module.exports = async function testEditSnapshots() {
   const extension = loadExtension(vscode, Client, spawn);
   try {
     await extension.activate({ extensionPath: __dirname, subscriptions: [] });
-    assert.deepStrictEqual(client.args.slice(0, 3), ["serve", "lsp", "--stdio"]);
     let owner = open("api.fl");
     let peer = open("caller.fl");
-    const uri = owner.uri.toString();
-    const types = callbacks.types.provideTypeDefinition(owner, position);
-    request("typeDefinition").resolve({ uri, range });
-    assert.strictEqual((await types)[0].uri, uri);
-    const impl = callbacks.impl.provideImplementation(owner, position);
-    request("implementation").resolve([{ uri, range }]);
-    assert.strictEqual((await impl)[0].range.end.character, 8);
-    const selected = callbacks.selection.provideSelectionRanges(owner, [position]);
-    request("selectionRange").resolve([{ range, parent: { range } }]);
-    assert.strictEqual((await selected)[0].parent.range.start.character, 4);
-    const hints = callbacks.hints.provideInlayHints(owner, range);
-    request("inlayHint").resolve([{ position, label: ": u32", kind: 1 }]);
-    assert.strictEqual((await hints)[0].label, ": u32");
-    const fix = (version) => ({ title: "Replace", kind: "quickfix", edit: {
-      documentChanges: [{ textDocument: { uri, version }, edits: textEdits }],
-    } });
-    const actions = () => callbacks.actions.provideCodeActions(owner, range, {});
-    const first = actions();
-    const req = request("codeAction");
-    assert.strictEqual(req.params.textDocument.version, owner.version);
-    req.resolve([fix(owner.version), fix(owner.version + 1)]);
-    assert.deepStrictEqual((await first).map((a) => a.edit.changes[0][2]), ["load"]);
-    const staleFix = actions();
-    change(peer);
-    request("codeAction").resolve([fix(owner.version)]);
-    assert.deepStrictEqual(await staleFix, []);
     const plan = { changes: { [owner.uri]: textEdits, [peer.uri]: textEdits } };
     const rename = (token) => callbacks.rename.provideRenameEdits(owner, position, "load", token);
     const prepare = () => callbacks.rename.prepareRename(owner, position);

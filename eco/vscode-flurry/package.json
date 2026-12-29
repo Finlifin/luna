@@ -80,7 +80,7 @@
         "flurry.anar.path": {
           "type": "string",
           "default": "",
-          "description": "Explicit path to the `luna` executable, invoked as `luna serve lsp` or `luna lsp`. When empty, searches workspace build outputs (`target/cargo/*` and `target/*`) and PATH."
+          "description": "Explicit path to the `luna` executable, invoked as `luna lsp`. When empty, searches workspace build outputs (`target/cargo/*` and `target/*`) and PATH."
         },
         "flurry.anar.sysroot": {
           "type": "string",

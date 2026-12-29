@@ -1,6 +1,6 @@
 # Flurry for Visual Studio Code (`vscode-flurry`)
 
-Official Visual Studio Code language extension for the **Flurry** programming language (`.fl`), powered by [Neo](../../compiler-neo) through `luna serve lsp --stdio`. The extension probes the selected executable at startup and also supports `luna lsp --stdio` on [Stage-0](../../compiler/anar) and older Neo builds.
+Official Visual Studio Code language extension for the **Flurry** programming language (`.fl`), powered by `luna lsp` from either [Stage-0](../../compiler/anar) or [Neo](../../compiler-neo).
 
 ## Features
 
@@ -10,15 +10,13 @@ Official Visual Studio Code language extension for the **Flurry** programming la
 - **Diagnostics**: Live lexical, syntax, early-resolution, and HIR lowering diagnostics across multi-file packages, standalone `.fl` files, and the 6 Flurry sysroot packages (`builtin`, `meta`, `build`, `attrs`, `verification`, `std`), with an optional setting (`flurry.diagnostics.ignoreNameResolutionErrors`) to suppress name-resolution (`E4xxx`) diagnostics while keeping syntax and HIR diagnostics.
 - **Navigation & Refactoring**:
   - Go to Definition / Go to Declaration (including cross-file modules, `use` paths, `impl use`, struct fields, enum variants, `case` views, `impl` methods, and sysroot declarations)
-  - Go to Type Definition and Go to Implementations when advertised by the server
   - Find All References & Document Highlights (read/write classification)
   - Document Outline (`Ctrl+Shift+O`) & Workspace Symbol Search (`Ctrl+T`)
   - Safe Rename (`F2` with `prepareRename` validation)
 - **Authoring Assistance**:
   - Hover signatures & extracted `---` / `{- ... -}` documentation comments
   - Context-aware Completion (`.` member/module projection, `'` take views, `--%` directives, and lexical/prelude scope bindings)
-  - Signature Help (`(`, `<`, `,`) with UTF-16 parameter labels
-  - Inferred local type hints, selection ranges and single-document quick fixes on supporting servers. Fixes require a matching open document version and unchanged workspace while the request is pending.
+  - Signature Help (`(`, `,`)
   - Non-blocking Folding Ranges & Idiomatic Flurry Snippets
 - **Non-Blocking Code Formatting**: Built-in `Format Document` (`Shift+Alt+F`) and `Format on Save` backed by the selected `luna` formatter (`flurryfmt.fl` discovery and `--%` directives). Formatting runs on a dedicated fast path in `luna lsp` independent of HIR analysis, settles immediately on VS Code cancellation/timeout (`flurry.format.timeoutMs`), and falls back cleanly to `luna fmt` when LSP is disabled.
 
@@ -67,7 +65,7 @@ document changes or reopens before the reply arrives.
 | Setting | Default | Description |
 |---|---|---|
 | `flurry.anar.enable` | `true` | Enable the `luna lsp` language server. |
-| `flurry.anar.path` | `""` | Explicit path to `luna`, launched with the detected LSP command (auto-discovers `target/cargo/{release,debug}`, `target/{release,debug}`, dev cache, and `PATH` when empty). |
+| `flurry.anar.path` | `""` | Explicit path to `luna`, launched as `luna lsp --stdio` (auto-discovers `target/cargo/{release,debug}`, `target/{release,debug}`, dev cache, and `PATH` when empty). |
 | `flurry.anar.sysroot` | `""` | Explicit path to Flurry's `library/` directory (auto-discovered when empty). |
 | `flurry.anar.extraArgs` | `[]` | Additional CLI flags passed to `luna lsp`. |
 | `flurry.diagnostics.ignoreNameResolutionErrors` | `false` | Suppress name-resolution diagnostics (`E4xxx`, e.g. unresolved identifiers/imports) while keeping lexical, syntax, and HIR diagnostics. |
