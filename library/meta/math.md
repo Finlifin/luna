@@ -191,3 +191,16 @@ increasing indices in 0..n. Invalid or exhausted indices give null.
 `combinations(n, k)` lazily yields index lists. `cartesian_product(a, b)`
 yields pairs with the right index varying fastest. Both support
 `ComptimeIterator.next` with value-reference state.
+
+### Numerical methods and ranks
+
+`lerp`, descending-coefficient `horner` and compensated `kahan_sum` operate
+on f32 or f64. For continuous functions `bisect` requires a bracket and
+bounds the absolute position error. `newton` tests the absolute residual.
+Both return null on invalid input, nonfinite samples, stagnation or an
+exhausted iteration budget. An unusable derivative also fails Newton's method.
+
+`quantile(sorted, numerator, denominator)` selects the element at the floor
+of (length−1) times the given fraction. The denominator must be positive and
+the fraction in [0,1]. Invalid fractions and empty lists give null.
+`median` selects the lower middle element.

@@ -165,3 +165,19 @@ a·x + b·y = g ≥ 0 的 (g, x, y)。`is_prime` 对 usize 做试除判定。
 `combinations<K>(n)` 逐项生成 `Array<usize, K>`，K 为 0 时生成一次空组合。
 `cartesian_product(left, right)` 按左侧优先顺序逐项交付两个元素的借用。
 两种迭代均无需物化全部结果。
+
+## 数值计算和有序统计
+
+`lerp(a, b, t)` 对有限端点做线性插值。`horner(coefficients, x)` 接受从最高次
+到常数项的系数。`kahan_sum(values)` 顺序累加并补偿舍入误差。空多项式与
+空和为零。三者以及以下求根方法使用 f32 或 f64。
+
+- `bisect(start, end, tolerance, steps, f)` 要求连续函数、递增区间和异号端点，
+  端点恰好为零可直接返回。中点到两端的距离均不超过容差时收敛。
+- `newton(initial, tolerance, steps, f, derivative)` 以函数值的绝对值为收敛标准。
+  两种方法都检查精确零点，拒绝非有限输入或采样值、负容差、停滞和预算耗尽，
+  失败返回 null。牛顿法在未收敛时遇到零导数也返回 null。
+
+`quantile(sorted, numerator, denominator)` 在升序切片上借用下标为
+⌊(len−1)·numerator/denominator⌋ 的元素。分子、分母为 u32。空输入、零分母
+或分数超过 1 时返回 null。`median` 对应 1/2，偶数长度取较小的中间项。

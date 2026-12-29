@@ -787,6 +787,7 @@ pub mod math {
         pub use numeric.algo.discrete.{binomial, ceil_div, extended_gcd, factorial, floor_div, gcd, ilog, is_prime, isqrt, lcm, midpoint}
         pub use numeric.algo.heap.{is_heap, make_heap, partial_sort, pop_heap, push_heap, sort_heap}
         pub use numeric.algo.merge.{merge, set_difference, set_intersection, set_union}
+        pub use numeric.algo.numerical.{bisect, horner, kahan_sum, lerp, median, newton, quantile}
         pub use numeric.algo.permutation.{
             CartesianProduct,
             Combinations,
