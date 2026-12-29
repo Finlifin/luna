@@ -1031,8 +1031,15 @@ where
             let width_bits = if ops.len() > 3usize { ops[3usize].*.payload } else { 64u32 }
             let keep = ops[0usize].*.reg_class == RegClass.vec128;
             let vector = ops[1usize].*.reg_class == RegClass.vec128;
-            if vector or keep {
-                return error X86CodegenErr.InvalidMachOperand while un_op != .sqrt;
+            let round_imm: ?u8 = un_op match {
+                .floor => 0x09u8,
+                .ceil => 0x0Au8,
+                .trunc => 0x0Bu8,
+                _ => null,
+            }
+            if vector or keep or (use_vex and round_imm.is_some()) {
+                return error X86CodegenErr.InvalidMachOperand while un_op != .sqrt
+                    and (not use_vex or round_imm.is_none());
                 let single = width_bits == 32u32;
                 let scratch = XmmReg.from_u8(14u8).unwrap();
                 let src = if vector {
@@ -1042,7 +1049,9 @@ where
                     scratch
                 }
                 let dst = if keep { resolve_operand_ymm(func, ops[0usize].*)!.as_xmm() } else { scratch }
-                if use_vex {
+                if round_imm is imm8? do {
+                    code.try_vround_scalar(single, dst, src, imm8)!;
+                } else if use_vex {
                     code.try_scalar_vex(0x51u8, single, dst, src, src)!;
                 } else if single {
                     code.try_sqrtss(dst, src)!;
@@ -2258,8 +2267,12 @@ where
                 .sub => 0x5Cu8,
                 .mul => 0x59u8,
                 .div => 0x5Eu8,
+                .min => 0x5Du8,
+                .max => 0x5Fu8,
                 _ => return error X86CodegenErr.InvalidMachOperand,
             }
+            let is_minmax = bin_op matches .min or .max;
+            let single = width == 32u32;
             let lhs = resolve_operand_ymm(func, ops[1usize].*)!.as_xmm();
             let keep = ops[0usize].*.reg_class == RegClass.vec128;
             let dst = if keep {
@@ -2270,27 +2283,78 @@ where
             let rhs = ops[2usize].*;
             if rhs.role matches .imm32 or .imm64_idx {
                 let bits = when {
-                    rhs.role == .imm32 and width == 32u32 => rhs.payload.as(u64),
-                    rhs.role == .imm64_idx and width == 64u32 => {
+                    rhs.role == .imm32 and single => rhs.payload.as(u64),
+                    rhs.role == .imm32 and not single and rhs.payload == 0u32 => 0u64,
+                    rhs.role == .imm64_idx and not single => {
                         func.imm64_pool.get(rhs.payload.as(usize)).ok_or(X86CodegenErr.InvalidMachOperand)!
                     },
                     else => return error X86CodegenErr.InvalidMachOperand,
                 }
-                map_enc(
-                    code.try_scalar_vex_literal(opcode, width == 32u32, dst, lhs, bits, pending_tables),
-                )!;
-            } else {
-                if use_vex {
-                    code
-                        .try_scalar_vex(
-                            opcode,
-                            width == 32u32,
-                            dst,
-                            lhs,
-                            resolve_operand_ymm(func, rhs)!.as_xmm(),
-                        )!;
+                let rhs_is_nan = if single {
+                    builtin.math.bit_and(bits, 0x7F80_0000u64) == 0x7F80_0000u64
+                        and builtin.math.bit_and(bits, 0x007F_FFFFu64) != 0u64
                 } else {
-                    let xr = resolve_operand_ymm(func, rhs)!.as_xmm();
+                    builtin.math.bit_and(bits, 0x7FF0_0000_0000_0000u64) == 0x7FF0_0000_0000_0000u64
+                        and builtin.math.bit_and(bits, 0x000F_FFFF_FFFF_FFFFu64) != 0u64
+                }
+                if is_minmax and rhs_is_nan {
+                    if dst != lhs {
+                        if use_vex {
+                            code.try_vmovdqu_xx(dst, lhs)!;
+                        } else {
+                            code.try_movdqu_xx(dst, lhs)!;
+                        }
+                    }
+                } else if bits == 0u64 and use_vex {
+                    let x15 = XmmReg.from_u8(15u8).unwrap();
+                    code.try_vpxor_xxx(x15, x15, x15)!;
+                    code.try_scalar_vex(opcode, single, dst, lhs, x15)!;
+                } else {
+                    map_enc(
+                        code.try_scalar_vex_literal(opcode, single, dst, lhs, bits, pending_tables),
+                    )!;
+                }
+            } else {
+                let xr = resolve_operand_ymm(func, rhs)!.as_xmm();
+                if is_minmax {
+                    -- IEEE `minnum`/`maxnum`: if `rhs` is NaN (`PF=1`), keep `lhs`;
+                    -- otherwise `vminss`/`vmaxss`/`vminsd`/`vmaxsd` returns the non-NaN operand.
+                    let x15 = XmmReg.from_u8(15u8).unwrap();
+                    let eff_r = if dst == xr and dst != lhs {
+                        if use_vex {
+                            code.try_vmovdqu_xx(x15, xr)!;
+                        } else {
+                            code.try_movdqu_xx(x15, xr)!;
+                        }
+                        x15
+                    } else {
+                        xr
+                    }
+                    if dst != lhs {
+                        if use_vex {
+                            code.try_vmovdqu_xx(dst, lhs)!;
+                        } else {
+                            code.try_movdqu_xx(dst, lhs)!;
+                        }
+                    }
+                    let done_lbl = map_enc(code.try_alloc_label())!;
+                    if single {
+                        code.try_ucomiss(eff_r, eff_r)!;
+                    } else {
+                        code.try_ucomisd(eff_r, eff_r)!;
+                    }
+                    map_enc(code.try_jcc_label(CondCode.p, done_lbl))!;
+                    if use_vex {
+                        code.try_scalar_vex(opcode, single, dst, dst, eff_r)!;
+                    } else if bin_op == .min {
+                        if single { code.try_minss(dst, eff_r)!; } else { code.try_minsd(dst, eff_r)!; }
+                    } else {
+                        if single { code.try_maxss(dst, eff_r)!; } else { code.try_maxsd(dst, eff_r)!; }
+                    }
+                    map_enc(code.bind_label(done_lbl))!;
+                } else if use_vex {
+                    code.try_scalar_vex(opcode, single, dst, lhs, xr)!;
+                } else {
                     let x15 = XmmReg.from_u8(15u8).unwrap();
                     let eff_r = if dst == xr and dst != lhs {
                         code.try_movdqu_xx(x15, xr)!;
@@ -2301,7 +2365,6 @@ where
                     if dst != lhs {
                         code.try_movdqu_xx(dst, lhs)!;
                     }
-                    let single = width == 32u32;
                     bin_op match {
                         .add => if single { code.try_addss(dst, eff_r)!; } else { code.try_addsd(dst, eff_r)!; },
                         .sub => if single { code.try_subss(dst, eff_r)!; } else { code.try_subsd(dst, eff_r)!; },

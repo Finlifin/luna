@@ -710,6 +710,29 @@ where
             )
     }
 
+    -- Intel SDM: `VEX.LIG.66.0F3A.WIG 0A /r ib` (`VROUNDSS`) / `0B /r ib` (`VROUNDSD`).
+    fn try_vround_scalar(
+        *self,
+        single: bool,
+        dst: XmmReg,
+        src: XmmReg,
+        imm8: u8,
+    ) -> !AllocErr void {
+        self
+            .try_emit_vex_unchecked(
+                VexInst {
+                    map: VexMap.map_0f3a,
+                    pp: VexPp.p66,
+                    len: VexLen.l128,
+                    r_ext: dst.bit3(),
+                    vvvv: src.low4(),
+                    opcode: if single { 0x0Au8 } else { 0x0Bu8 },
+                    payload: EncodedMem.reg_reg(dst.low3(), src.low3(), src.bit3()),
+                    imm: InstImm.imm8(imm8),
+                },
+            )
+    }
+
     pub fn try_vpcmpeqd_xxx(*self, dst: XmmReg, src1: XmmReg, src2: XmmReg) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),

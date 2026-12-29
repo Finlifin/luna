@@ -28,14 +28,17 @@ use isel_state.{
     Propagation,
     RegisterWords,
     block_has_terminator,
+    scalar_float_bit_width,
     try_add_block_pred,
     try_patch_block_tail,
+    xmm_binary,
 }
 use luna_flow_ir.{
     FLOW_RET_ABI_GPRS,
     FLOW_RET_ABI_PAIR16,
     FLOW_RET_ABI_SCALAR,
     FLOW_RET_ABI_SRET,
+    FlowFloatUnOp,
     FlowGraph,
     FlowIntBinOp,
     FlowNodeHotRow,
@@ -44,6 +47,7 @@ use luna_flow_ir.{
     FlowPacket,
     FlowRegionId,
     FlowRegionRow,
+    FlowScalarConvKind,
     FlowValId,
 }
 use luna_mach_ir.{
@@ -175,7 +179,20 @@ where
         let hot? = graph.hot_row(nid) else { continue; }
         continue while hot.flags.is_dead;
         if hot.op == .err_wrap {
-            saw_err_wrap = true;
+            -- `err_wrap` carries `aux[0] == 0` for OK wraps and `aux[0] != 0` for error wraps.
+            -- Only error wraps (`tag != 0`) mark an asymmetric cold error-return path.
+            let is_err_tag = if hot.flags.is_packet {
+                if graph.decode_packet(nid) is pkt? do {
+                    graph.packet_aux(pkt, 0usize).unwrap_or(1u32) != 0u32
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
+            if is_err_tag {
+                saw_err_wrap = true;
+            }
         } else if hot.op == .early_exit {
             saw_exit = true;
         } else if hot.op == .gamma_branch and hot.flags.is_packet {
@@ -1141,15 +1158,24 @@ where
         }
         self.try_ensure_node(out_slot)!;
         if self.node_to_vreg.get(out_slot).unwrap() is existing? do {
+            let dst_rc = self.func.vreg_class(existing).unwrap_or(RegClass.gpr64);
+            let src_rc = self.func.vreg_class(src_v).unwrap_or(RegClass.gpr64);
+            let copy_op = if dst_rc == RegClass.gpr64 and src_rc == RegClass.vec128 {
+                X86MachOp.vmovq_ry.code()
+            } else if dst_rc == RegClass.vec128 and src_rc == RegClass.gpr64 {
+                X86MachOp.vmovq_yr.code()
+            } else {
+                X86MachOp.mov_rr64.code()
+            }
             var cf = MachInstFlags.empty();
-            cf.is_copy = true;
+            cf.is_copy = dst_rc == src_rc;
             let cid = self
                 .func
                 .try_push_inst(
-                    X86MachOp.mov_rr64.code(),
+                    copy_op,
                     [
-                        MachOperand.def_reg(existing, RegClass.gpr64),
-                        MachOperand.use_reg(src_v, RegClass.gpr64),
+                        MachOperand.def_reg(existing, dst_rc),
+                        MachOperand.use_reg(src_v, src_rc),
                     ].as_slice(),
                     .flags = cf,
                 )! {
@@ -1160,6 +1186,69 @@ where
             -- Zero-copy SSA alias directly to `join_bb`/`exit_bb` block parameter `out_idx`.
             self.node_to_vreg.set(out_slot, src_v);
         }
+    }
+
+    fn try_mark_region_arg_scalar_fp(*self, slot: usize) -> !AllocErr void {
+        while self.region_arg_scalar_fp.len() <= slot {
+            self.region_arg_scalar_fp.try_push(false)!;
+        }
+        self.region_arg_scalar_fp.set(slot, true);
+    }
+
+    -- Check whether a `FlowValId` denotes a scalar `f32`/`f64` value (not a 16B SIMD vector).
+    fn val_is_scalar_fp(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        fv: FlowValId,
+    ) -> bool
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        if not fv.is_region_arg() {
+            if FlowNodeId.from_index(fv.slot_index()) is nid? do {
+                if graph.result_ty_of(nid) is ty? do {
+                    return scalar_float_bit_width(ty).is_some();
+                }
+            }
+            return false;
+        }
+        let s = fv.slot_index();
+        s < self.region_arg_scalar_fp.len() and self.region_arg_scalar_fp.get(s).unwrap()
+    }
+
+    -- Check whether output `ri` of structured node `owner_nid` (`out_slot`) has
+    -- exclusively scalar-FP consumers (`scalar_xmm_only`).
+    fn exit_val_wants_scalar_xmm(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        owner_nid: FlowNodeId,
+        out_slot: usize,
+        ri: usize,
+    ) -> bool
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return self.scalar_xmm_only(out_slot) while ri == 0usize;
+        let owner_hot? = graph.hot_row(owner_nid) else { return false; }
+        let owner_row? = graph.region_row(owner_hot.region) else { return false; }
+        let owner_fv = FlowValId.out_at(owner_nid.raw_u32()).unwrap();
+        var saw = false;
+        for k in 0usize..owner_row.nodes.len_usize() {
+            let raw? = graph.extra_word(owner_row.nodes.start_usize() + k) else { continue; }
+            let nid? = FlowNodeId.new(raw) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead or hot.op != .region_out;
+            let pkt? = graph.decode_packet(nid) else { continue; }
+            continue while graph.packet_val_in(pkt, 0usize) != owner_fv
+                or graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize) != ri;
+            saw = true;
+            return false while not self.scalar_xmm_only(nid.index());
+        }
+        saw
     }
 
     fn can_lower_sibling_tail_call(
@@ -2949,8 +3038,18 @@ where
                                                                 .unwrap(),
                                                         )
                                                         .unwrap();
-                                                let t_r = self.try_get_val_vreg(tfv, RegClass.gpr64)!;
-                                                let e_r = self.try_get_val_vreg(efv, RegClass.gpr64)!;
+                                                let t_r_raw = self.try_get_val_vreg(tfv, RegClass.gpr64)!;
+                                                let e_r_raw = self.try_get_val_vreg(efv, RegClass.gpr64)!;
+                                                let t_r = if self.func.vreg_class(t_r_raw) == RegClass.vec128 {
+                                                    self.try_scalar_gpr(bb.insts, t_r_raw)!
+                                                } else {
+                                                    t_r_raw
+                                                }
+                                                let e_r = if self.func.vreg_class(e_r_raw) == RegClass.vec128 {
+                                                    self.try_scalar_gpr(bb.insts, e_r_raw)!
+                                                } else {
+                                                    e_r_raw
+                                                }
                                                 let dst = if ri == 0usize {
                                                     self.try_get_node_vreg(out_slot, RegClass.gpr64)!
                                                 } else {
@@ -2988,17 +3087,27 @@ where
             let then_rid? = then_rid_opt else { return error X86CodegenErr.MalformedFlowGraph; }
             let else_rid? = else_rid_opt else { return error X86CodegenErr.MalformedFlowGraph; }
 
-            -- Pre-bind `vec256`/`vec128` branch region args so vector values stay in YMM/XMM registers across `gamma_branch`!
+            -- Pre-bind `vec256`/`vec128` branch region args so vector and scalar-FP values stay in YMM/XMM registers across `gamma_branch`!
             for arm_rid in [then_rid, else_rid] {
                 if graph.region_row(arm_rid) is arow? do {
                     for ai in 0usize..arow.args.len_usize() {
                         if graph.packet_val_in(pkt, 1usize + ai) is av? do {
+                            let av_sfp = self.val_is_scalar_fp(graph, av);
                             if self.lookup_existing_val_vreg(av) is avr? do {
                                 if self.func.vreg_class(avr) is arc? do {
                                     if arc == RegClass.vec256 or arc == RegClass.vec128 {
                                         if graph.extra_word(arow.args.start_usize() + ai) is raw_a? do {
                                             if FlowValId.new(raw_a) is afv? do {
-                                                let _ = self.try_get_val_vreg(afv, arc)!;
+                                                if
+                                                    not av_sfp
+                                                        or arc != RegClass.vec128
+                                                        or self.arg_uses_accept_scalar_xmm(graph, arm_rid, afv, 0usize)
+                                                {
+                                                    let _ = self.try_get_val_vreg(afv, arc)!;
+                                                    if av_sfp and arc == RegClass.vec128 {
+                                                        self.try_mark_region_arg_scalar_fp(afv.slot_index())!;
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -3110,9 +3219,44 @@ where
 
             -- Terminate header `bb.cur_bb.*` via fused `cmp + jcc_cc` (or `test + jcc_z`),
             -- placing the hot arm as the immediate fallthrough when the sibling is cold/exiting.
+            -- Emit any scalar-FP edge coercions BEFORE the branch/jump terminators!
             var br_flags = MachInstFlags.empty();
             br_flags.is_terminator = true;
             if prefer_else_first {
+                let t_params = self.func.block_param_slice(t_entry);
+                let t_nparams = t_params.len();
+                var t_want_rcs = Vec<RegClass, .A = A, .allocator = alloc>.try_with_capacity(t_nparams)!;
+                for ai in 0usize..t_nparams {
+                    t_want_rcs.try_push(self.func.vreg_class(t_params[ai].*).unwrap_or(RegClass.gpr64))!;
+                }
+                for ai in 0usize..t_nparams {
+                    if graph.packet_val_in(pkt, 1usize + ai) is av? do {
+                        let v = self.try_get_val_vreg(av, RegClass.gpr64)!;
+                        let wrc = t_want_rcs.get(ai).unwrap();
+                        if wrc == RegClass.gpr64 and self.func.vreg_class(v) == RegClass.vec128 and self.val_is_scalar_fp(graph, av) {
+                            bb.edge_args.try_push(self.try_scalar_gpr(bb.insts, v)!)!;
+                        } else {
+                            bb.edge_args.try_push(v)!;
+                        }
+                    }
+                }
+                let e_params = self.func.block_param_slice(e_entry);
+                let e_nparams = e_params.len();
+                var e_want_rcs = Vec<RegClass, .A = A, .allocator = alloc>.try_with_capacity(e_nparams)!;
+                for ai in 0usize..e_nparams {
+                    e_want_rcs.try_push(self.func.vreg_class(e_params[ai].*).unwrap_or(RegClass.gpr64))!;
+                }
+                for ai in 0usize..e_nparams {
+                    if graph.packet_val_in(pkt, 1usize + ai) is av? do {
+                        let v = self.try_get_val_vreg(av, RegClass.gpr64)!;
+                        let wrc = e_want_rcs.get(ai).unwrap();
+                        if wrc == RegClass.gpr64 and self.func.vreg_class(v) == RegClass.vec128 and self.val_is_scalar_fp(graph, av) {
+                            bb.edge_args.try_push(self.try_scalar_gpr(bb.insts, v)!)!;
+                        } else {
+                            bb.edge_args.try_push(v)!;
+                        }
+                    }
+                }
                 self.try_emit_cond_branch(bb.insts, cond_v, t_entry, true)!;
                 let jmp_id = self
                     .func
@@ -3126,20 +3270,42 @@ where
                 bb.insts.try_push(jmp_id)!;
                 bb.succs.try_push(t_entry)!;
                 bb.succs.try_push(e_entry)!;
-
-                let t_nparams = self.func.block_param_slice(t_entry).len();
-                for ai in 0usize..t_nparams {
-                    if graph.packet_val_in(pkt, 1usize + ai) is av? do {
-                        bb.edge_args.try_push(self.try_get_val_vreg(av, RegClass.gpr64)!)!;
-                    }
+            } else {
+                -- Forward `pkt.val_in[1..]` as bb.edge_args for any `bb.params` on `e_entry` / `t_entry`.
+                let e_params = self.func.block_param_slice(e_entry);
+                let e_nparams = e_params.len();
+                var e_want_rcs = Vec<RegClass, .A = A, .allocator = alloc>.try_with_capacity(e_nparams)!;
+                for ai in 0usize..e_nparams {
+                    e_want_rcs.try_push(self.func.vreg_class(e_params[ai].*).unwrap_or(RegClass.gpr64))!;
                 }
-                let e_nparams = self.func.block_param_slice(e_entry).len();
                 for ai in 0usize..e_nparams {
                     if graph.packet_val_in(pkt, 1usize + ai) is av? do {
-                        bb.edge_args.try_push(self.try_get_val_vreg(av, RegClass.gpr64)!)!;
+                        let v = self.try_get_val_vreg(av, RegClass.gpr64)!;
+                        let wrc = e_want_rcs.get(ai).unwrap();
+                        if wrc == RegClass.gpr64 and self.func.vreg_class(v) == RegClass.vec128 and self.val_is_scalar_fp(graph, av) {
+                            bb.edge_args.try_push(self.try_scalar_gpr(bb.insts, v)!)!;
+                        } else {
+                            bb.edge_args.try_push(v)!;
+                        }
                     }
                 }
-            } else {
+                let t_params = self.func.block_param_slice(t_entry);
+                let t_nparams = t_params.len();
+                var t_want_rcs = Vec<RegClass, .A = A, .allocator = alloc>.try_with_capacity(t_nparams)!;
+                for ai in 0usize..t_nparams {
+                    t_want_rcs.try_push(self.func.vreg_class(t_params[ai].*).unwrap_or(RegClass.gpr64))!;
+                }
+                for ai in 0usize..t_nparams {
+                    if graph.packet_val_in(pkt, 1usize + ai) is av? do {
+                        let v = self.try_get_val_vreg(av, RegClass.gpr64)!;
+                        let wrc = t_want_rcs.get(ai).unwrap();
+                        if wrc == RegClass.gpr64 and self.func.vreg_class(v) == RegClass.vec128 and self.val_is_scalar_fp(graph, av) {
+                            bb.edge_args.try_push(self.try_scalar_gpr(bb.insts, v)!)!;
+                        } else {
+                            bb.edge_args.try_push(v)!;
+                        }
+                    }
+                }
                 self.try_emit_cond_branch(bb.insts, cond_v, e_entry, false)!;
                 let jmp_id = self
                     .func
@@ -3153,20 +3319,6 @@ where
                 bb.insts.try_push(jmp_id)!;
                 bb.succs.try_push(e_entry)!;
                 bb.succs.try_push(t_entry)!;
-
-                -- Forward `pkt.val_in[1..]` as bb.edge_args for any `bb.params` on `e_entry` / `t_entry`.
-                let e_nparams = self.func.block_param_slice(e_entry).len();
-                for ai in 0usize..e_nparams {
-                    if graph.packet_val_in(pkt, 1usize + ai) is av? do {
-                        bb.edge_args.try_push(self.try_get_val_vreg(av, RegClass.gpr64)!)!;
-                    }
-                }
-                let t_nparams = self.func.block_param_slice(t_entry).len();
-                for ai in 0usize..t_nparams {
-                    if graph.packet_val_in(pkt, 1usize + ai) is av? do {
-                        bb.edge_args.try_push(self.try_get_val_vreg(av, RegClass.gpr64)!)!;
-                    }
-                }
             }
             self
                 .func
@@ -3254,10 +3406,28 @@ where
                             let e_rc =
                                 efv_opt.and_then(|fv| self.lookup_existing_val_vreg(fv)).and_then(|v|
                                     self.func.vreg_class(v));
+                            let t_scalar_fp = tfv_opt.map(|fv| self.val_is_scalar_fp(graph, fv)).unwrap_or(false);
+                            let e_scalar_fp = efv_opt.map(|fv| self.val_is_scalar_fp(graph, fv)).unwrap_or(false);
+                            let is_scalar_fp =
+                                t_scalar_fp
+                                    or e_scalar_fp
+                                    or (ri == 0usize
+                                        and graph
+                                            .result_ty_of(nid)
+                                            .and_then(|t| scalar_float_bit_width(t))
+                                            .is_some());
                             let rc = if t_rc == RegClass.vec256 or e_rc == RegClass.vec256 {
                                 RegClass.vec256
                             } else if t_rc == RegClass.vec128 or e_rc == RegClass.vec128 {
-                                RegClass.vec128
+                                if is_scalar_fp {
+                                    if self.exit_val_wants_scalar_xmm(graph, nid, out_slot, ri) {
+                                        RegClass.vec128
+                                    } else {
+                                        RegClass.gpr64
+                                    }
+                                } else {
+                                    RegClass.vec128
+                                }
                             } else {
                                 RegClass.gpr64
                             }
@@ -3272,15 +3442,27 @@ where
                             }
                             join_params.try_push(pv)!;
                             if tfv_opt is tfv? do {
-                                if rc == RegClass.vec256 or rc == RegClass.vec128 {
+                                if rc == RegClass.vec256 or (rc == RegClass.vec128 and not is_scalar_fp) {
                                     t_edge.try_push(self.try_get_val_as_vec256(t_tail_insts.ref, tfv)!)!;
+                                } else if rc == RegClass.vec128 {
+                                    let tv = self.try_get_val_vreg(tfv, RegClass.gpr64)!;
+                                    t_edge.try_push(self.try_scalar_xmm(t_tail_insts.ref, tv)!)!;
+                                } else if is_scalar_fp {
+                                    let tv = self.try_get_val_vreg(tfv, RegClass.gpr64)!;
+                                    t_edge.try_push(self.try_scalar_gpr(t_tail_insts.ref, tv)!)!;
                                 } else {
                                     t_edge.try_push(self.try_get_val_vreg(tfv, rc)!)!;
                                 }
                             }
                             if efv_opt is efv? do {
-                                if rc == RegClass.vec256 or rc == RegClass.vec128 {
+                                if rc == RegClass.vec256 or (rc == RegClass.vec128 and not is_scalar_fp) {
                                     e_edge.try_push(self.try_get_val_as_vec256(e_tail_insts.ref, efv)!)!;
+                                } else if rc == RegClass.vec128 {
+                                    let ev = self.try_get_val_vreg(efv, RegClass.gpr64)!;
+                                    e_edge.try_push(self.try_scalar_xmm(e_tail_insts.ref, ev)!)!;
+                                } else if is_scalar_fp {
+                                    let ev = self.try_get_val_vreg(efv, RegClass.gpr64)!;
+                                    e_edge.try_push(self.try_scalar_gpr(e_tail_insts.ref, ev)!)!;
                                 } else {
                                     e_edge.try_push(self.try_get_val_vreg(efv, rc)!)!;
                                 }
@@ -5035,13 +5217,27 @@ where
         }
 
         -- Pre-bind loop-carried `RegClass.vec256` / `RegClass.vec128` accumulator params before
-        -- lowering `body_rid` so vector accumulators stay in coalesced YMM/XMM registers with ZERO stack traffic!
+        -- lowering `body_rid` so vector and scalar-FP accumulators stay in coalesced YMM/XMM registers!
         var loop_param_rc = Vec<RegClass, .A = A, .allocator = alloc>.new();
+        var loop_param_scalar_fp = Vec<bool, .A = A, .allocator = alloc>.new();
         for ai in 0usize..n_body_args {
             var p_rc = RegClass.gpr64;
+            var is_sfp = false;
             if agg_sizes.get(ai).unwrap() == 0u32 {
                 if graph.packet_val_in(pkt, ai) is init_fv? do {
-                    if self.lookup_existing_val_vreg(init_fv) is init_vr? do {
+                    let sfp = self.features.avx2.* and self.val_is_scalar_fp(graph, init_fv);
+                    if sfp {
+                        if graph.extra_word(body_row.args.start_usize() + ai) is raw_a? do {
+                            if FlowValId.new(raw_a) is afv? do {
+                                if self.arg_uses_accept_scalar_xmm(graph, body_rid, afv, 0usize) {
+                                    p_rc = RegClass.vec128;
+                                    is_sfp = true;
+                                    let _ = self.try_get_val_vreg(afv, RegClass.vec128)!;
+                                    self.try_mark_region_arg_scalar_fp(afv.slot_index())!;
+                                }
+                            }
+                        }
+                    } else if self.lookup_existing_val_vreg(init_fv) is init_vr? do {
                         if self.func.vreg_class(init_vr) is init_rc? do {
                             if init_rc == RegClass.vec256 or init_rc == RegClass.vec128 {
                                 p_rc = init_rc;
@@ -5056,6 +5252,7 @@ where
                 }
             }
             loop_param_rc.try_push(p_rc)!;
+            loop_param_scalar_fp.try_push(is_sfp)!;
         }
 
         -- Disable `latch_guard` threading whenever carried aggregates exist so backedge copies always run.
@@ -5116,8 +5313,17 @@ where
                     } else {
                         RegClass.gpr64
                     }
-                    if want_rc == RegClass.vec256 or want_rc == RegClass.vec128 {
+                    let is_sfp =
+                        (ai < loop_param_scalar_fp.len() and loop_param_scalar_fp.get(ai).unwrap())
+                            or self.val_is_scalar_fp(graph, init_fv);
+                    if want_rc == RegClass.vec128 and is_sfp {
+                        let iv = self.try_get_val_vreg(init_fv, RegClass.gpr64)!;
+                        bb.edge_args.try_push(self.try_scalar_xmm(bb.insts, iv)!)!;
+                    } else if want_rc == RegClass.vec256 or want_rc == RegClass.vec128 {
                         bb.edge_args.try_push(self.try_get_val_as_vec256(bb.insts, init_fv)!)!;
+                    } else if is_sfp {
+                        let iv = self.try_get_val_vreg(init_fv, RegClass.gpr64)!;
+                        bb.edge_args.try_push(self.try_scalar_gpr(bb.insts, iv)!)!;
                     } else {
                         bb.edge_args.try_push(self.try_get_val_vreg(init_fv, want_rc)!)!;
                     }
@@ -5152,10 +5358,12 @@ where
         try_add_block_pred(self.func, b_entry, bb.cur_bb.*)!;
 
         -- Wire single or multi-output (`region_out`) loop outputs (`body_row.results[1 + ci]`) into `exit_bb`
-        -- preserving `RegClass.vec256` for vector loop accumulators!
+        -- preserving `RegClass.vec256`/`RegClass.vec128` for vector and scalar-FP loop accumulators!
         var exit_params = Vec<VReg, .A = A, .allocator = alloc>.new();
         var exit_preds = Vec<MachBlockId, .A = A, .allocator = alloc>.new();
-        var exit_edge_vals = Vec<VReg, .A = A, .allocator = alloc>.new();
+        var exit_out_fvs = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+        var exit_out_rcs = Vec<RegClass, .A = A, .allocator = alloc>.new();
+        var exit_out_sfp = Vec<bool, .A = A, .allocator = alloc>.new();
         let res_base = body_row.results.start_usize();
         let res_len = body_row.results.len_usize();
         let avail_exit = if res_len > 1usize { res_len - 1usize } else { 0usize }
@@ -5163,11 +5371,23 @@ where
         for ri in 0usize..th_want {
             if graph.extra_word(res_base + 1usize + ri) is out_raw? do {
                 if FlowValId.new(out_raw) is out_fv? do {
-                    let out_rc =
+                    let raw_rc =
                         self
                             .lookup_existing_val_vreg(out_fv)
                             .and_then(|v| self.func.vreg_class(v))
                             .unwrap_or(RegClass.gpr64);
+                    let is_sfp =
+                        (ri < loop_param_scalar_fp.len() and loop_param_scalar_fp.get(ri).unwrap())
+                            or self.val_is_scalar_fp(graph, out_fv);
+                    let out_rc = if raw_rc == RegClass.vec128 and is_sfp {
+                        if self.exit_val_wants_scalar_xmm(graph, nid, out_slot, ri) {
+                            RegClass.vec128
+                        } else {
+                            RegClass.gpr64
+                        }
+                    } else {
+                        raw_rc
+                    }
                     let pv = if ri == 0usize {
                         self.try_get_node_vreg(out_slot, out_rc)!
                     } else {
@@ -5178,7 +5398,9 @@ where
                         ev
                     }
                     exit_params.try_push(pv)!;
-                    exit_edge_vals.try_push(self.try_get_val_vreg(out_fv, out_rc)!)!;
+                    exit_out_fvs.try_push(out_fv)!;
+                    exit_out_rcs.try_push(out_rc)!;
+                    exit_out_sfp.try_push(is_sfp)!;
                 }
             }
         }
@@ -5287,11 +5509,21 @@ where
                             } else {
                                 RegClass.gpr64
                             }
+                            let is_sfp =
+                                (ai < loop_param_scalar_fp.len() and loop_param_scalar_fp.get(ai).unwrap())
+                                    or self.val_is_scalar_fp(graph, next_fv);
                             if want_rc == RegClass.vec256 {
                                 back_edge_args
                                     .try_push(self.try_get_val_as_vec256(back_insts.ref, next_fv)!)!;
+                            } else if want_rc == RegClass.vec128 and is_sfp {
+                                let nv = self.try_get_val_vreg(next_fv, RegClass.gpr64)!;
+                                back_edge_args.try_push(self.try_scalar_xmm(back_insts.ref, nv)!)!;
                             } else if want_rc == RegClass.vec128 {
-                                back_edge_args.try_push(self.try_get_val_vreg(next_fv, RegClass.vec128)!)!;
+                                back_edge_args
+                                    .try_push(self.try_get_val_as_vec256(back_insts.ref, next_fv)!)!;
+                            } else if is_sfp {
+                                let nv = self.try_get_val_vreg(next_fv, RegClass.gpr64)!;
+                                back_edge_args.try_push(self.try_scalar_gpr(back_insts.ref, nv)!)!;
                             } else {
                                 back_edge_args
                                     .try_push(
@@ -5302,14 +5534,25 @@ where
                     }
                 }
             }
-            for ei in 0usize..exit_edge_vals.len() {
+            for ei in 0usize..exit_out_fvs.len() {
                 if ei < latch_carrier_ptrs.len() {
                     if latch_carrier_ptrs.get(ei).unwrap() is c_ptr? do {
                         back_edge_args.try_push(c_ptr)!;
                         continue;
                     }
                 }
-                back_edge_args.try_push(exit_edge_vals.get(ei).unwrap())!;
+                let out_fv = exit_out_fvs.get(ei).unwrap();
+                let out_rc = exit_out_rcs.get(ei).unwrap();
+                let is_sfp = exit_out_sfp.get(ei).unwrap();
+                if out_rc == RegClass.gpr64 and is_sfp {
+                    let ov = self.try_get_val_vreg(out_fv, RegClass.gpr64)!;
+                    back_edge_args.try_push(self.try_scalar_gpr(back_insts.ref, ov)!)!;
+                } else if out_rc == RegClass.vec128 and is_sfp {
+                    let ov = self.try_get_val_vreg(out_fv, RegClass.gpr64)!;
+                    back_edge_args.try_push(self.try_scalar_xmm(back_insts.ref, ov)!)!;
+                } else {
+                    back_edge_args.try_push(self.try_get_val_vreg(out_fv, out_rc)!)!;
+                }
             }
             var emitted_back_br = threaded;
             if not threaded and res_len > 0usize {

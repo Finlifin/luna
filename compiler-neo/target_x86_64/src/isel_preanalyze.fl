@@ -621,6 +621,218 @@ where
         }
     }
 
+    -- Verify every use of `target_arg` inside `rid` (and nested structured regions)
+    -- accepts a scalar float in `RegClass.vec128`.
+    fn arg_uses_accept_scalar_xmm(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        rid: FlowRegionId,
+        target_arg: FlowValId,
+        depth: usize,
+    ) -> bool
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return false while depth >= 8usize;
+        let row? = graph.region_row(rid) else { return false; }
+        for k in 0usize..row.nodes.len_usize() {
+            let raw? = graph.extra_word(row.nodes.start_usize() + k) else { continue; }
+            let nid? = FlowNodeId.new(raw) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            let pkt? = graph.decode_packet(nid) else { continue; }
+            for vi in 0usize..pkt.val_in.len_usize() {
+                continue while graph.packet_val_in(pkt, vi) != target_arg;
+                let ok = hot.op match {
+                    .int_binary => {
+                        if
+                            vi >= 1usize
+                                and pkt.val_in.len_usize() == 3usize
+                                and graph.packet_aux(pkt, 0usize) == FlowIntBinOp.cmov_select.code()
+                        {
+                            if scalar_float_bit_width(hot.result_ty) is bits? do {
+                                if graph.packet_val_in(pkt, 0usize) is cond? do {
+                                    if cond.is_node_out() and self.node_use_count.get(cond.slot_index()) == 1u32 {
+                                        if FlowNodeId.from_index(cond.slot_index()) is origin? do {
+                                            if graph.hot_row(origin) is cmp? do {
+                                                if cmp.op == .scalar_cmp and not cmp.flags.is_dead and cmp.region == hot.region {
+                                                    if graph.decode_packet(origin) is tpkt? do {
+                                                        if graph.packet_aux(tpkt, 1usize) == bits {
+                                                            if graph.packet_aux(tpkt, 0usize).and_then(|c| FlowCmpKind.from_code(c)) is cc? do {
+                                                                cc matches .slt or .ult or .sle or .ule or .sgt or .ugt or .sge or .uge
+                                                            } else {
+                                                                false
+                                                            }
+                                                        } else {
+                                                            false
+                                                        }
+                                                    } else {
+                                                        false
+                                                    }
+                                                } else {
+                                                    false
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    },
+                    .float_binary => vi < 2usize and xmm_binary(graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX)),
+                    .float_unary => {
+                        let u = graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX);
+                        vi == 0usize
+                            and (u == FlowFloatUnOp.sqrt.code()
+                                or u == FlowFloatUnOp.floor.code()
+                                or u == FlowFloatUnOp.ceil.code()
+                                or u == FlowFloatUnOp.trunc.code())
+                    },
+                    .scalar_cmp => {
+                        let w = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                        vi < 2usize and (w == 32u32 or w == 64u32)
+                    },
+                    .scalar_conv => vi == 0usize
+                        and graph
+                            .packet_aux(pkt, 0usize)
+                            .and_then(|c| FlowScalarConvKind.from_code(c))
+                            .and_then(|k| k.float_to_int_source_bits())
+                            .is_some(),
+                    .mem_store => {
+                        let w = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                        if vi != 1usize or (w != 4u32 and w != 8u32) {
+                            false
+                        } else if w == 8u32 {
+                            if graph.packet_val_in(pkt, 0usize) is ptr? do {
+                                if ptr.is_node_out() {
+                                    if FlowNodeId.from_index(ptr.slot_index()).and_then(|n| graph.hot_row(n)) is oh? do {
+                                        not (oh.op == .stack_slot and oh.data == 16u64)
+                                    } else {
+                                        true
+                                    }
+                                } else {
+                                    true
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            true
+                        }
+                    },
+                    .gamma_branch => {
+                        if vi < 1usize {
+                            false
+                        } else {
+                            let arg_i = vi - 1usize;
+                            var sub_ok = true;
+                            for arm in 0usize..2usize {
+                                if graph.packet_aux(pkt, arm).and_then(|w| FlowRegionId.new(w)) is arid? do {
+                                    if graph.region_row(arid) is arow? do {
+                                        if arg_i < arow.args.len_usize() {
+                                            if
+                                                graph
+                                                    .extra_word(arow.args.start_usize() + arg_i)
+                                                    .and_then(|w| FlowValId.new(w)) is afv?
+                                            do {
+                                                if not self.arg_uses_accept_scalar_xmm(graph, arid, afv, depth + 1usize) {
+                                                    sub_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            sub_ok
+                        }
+                    },
+                    .theta_loop => {
+                        if graph.packet_aux(pkt, 0usize).and_then(|w| FlowRegionId.new(w)) is brid? do {
+                            if graph.region_row(brid) is brow? do {
+                                if vi < brow.args.len_usize() {
+                                    if
+                                        graph
+                                            .extra_word(brow.args.start_usize() + vi)
+                                            .and_then(|w| FlowValId.new(w)) is bfv?
+                                    do {
+                                        self.arg_uses_accept_scalar_xmm(graph, brid, bfv, depth + 1usize)
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    },
+                    _ => false,
+                }
+                return false while not ok;
+            }
+            if hot.op == .gamma_branch {
+                for arm in 0usize..2usize {
+                    if graph.packet_aux(pkt, arm).and_then(|w| FlowRegionId.new(w)) is arid? do {
+                        return false while not self.arg_uses_accept_scalar_xmm(graph, arid, target_arg, depth + 1usize);
+                    }
+                }
+            } else if hot.op == .theta_loop {
+                if graph.packet_aux(pkt, 0usize).and_then(|w| FlowRegionId.new(w)) is brid? do {
+                    return false while not self.arg_uses_accept_scalar_xmm(graph, brid, target_arg, depth + 1usize);
+                }
+            } else if hot.op == .gamma_switch {
+                let n_cases = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+                for ci in 0usize..(n_cases + 1usize) {
+                    let idx = 1usize + 2usize * ci;
+                    if graph.packet_aux(pkt, idx).and_then(|w| FlowRegionId.new(w)) is arid? do {
+                        return false while not self.arg_uses_accept_scalar_xmm(graph, arid, target_arg, depth + 1usize);
+                    }
+                }
+            }
+        }
+        if row.kind == .theta and row.results.len_usize() > 0usize {
+            if graph.extra_word(row.results.start_usize()).and_then(|w| FlowValId.new(w)) == target_arg {
+                return false;
+            }
+        }
+        if row.kind == .gamma {
+            let owner? = row.owner_node else { return false; }
+            let owner_op = graph.op_of(owner);
+            if owner_op != FlowOpKind.gamma_branch {
+                for rk in 0usize..row.results.len_usize() {
+                    if graph.extra_word(row.results.start_usize() + rk).and_then(|w| FlowValId.new(w)) == target_arg {
+                        return false;
+                    }
+                }
+            } else if row.results.len_usize() > 0usize {
+                if graph.extra_word(row.results.start_usize()).and_then(|w| FlowValId.new(w)) == target_arg {
+                    if graph.result_ty_of(owner).and_then(|t| scalar_float_bit_width(t)).is_none() {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn try_preanalyze_isel_flow(*self, graph: *FlowGraph<.A = FA, .allocator = fa>) -> !AllocErr void
     where
         FA: Type,
@@ -660,7 +872,10 @@ where
                     and ((hot.op == .float_binary
                         and xmm_binary(graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX)))
                         or (hot.op == .float_unary
-                            and graph.packet_aux(pkt, 0usize) == FlowFloatUnOp.sqrt.code())
+                            and (graph.packet_aux(pkt, 0usize) == FlowFloatUnOp.sqrt.code()
+                                or graph.packet_aux(pkt, 0usize) == FlowFloatUnOp.floor.code()
+                                or graph.packet_aux(pkt, 0usize) == FlowFloatUnOp.ceil.code()
+                                or graph.packet_aux(pkt, 0usize) == FlowFloatUnOp.trunc.code()))
                         or (hot.op == .scalar_conv and graph.packet_aux(pkt, 0usize).and_then(|c|
                     FlowScalarConvKind.from_code(c)).and_then(|k| k.float_to_int_source_bits()).is_some())
                     or (hot.op == .scalar_cmp
@@ -720,14 +935,69 @@ where
                                     }
                                 }
                             }
+                            let src_nid = FlowNodeId.from_index(s).unwrap();
+                            let src_is_scalar_fp =
+                                self.features.avx2.*
+                                    and graph
+                                        .result_ty_of(src_nid)
+                                        .and_then(|t| scalar_float_bit_width(t))
+                                        .is_some();
+                            let structured_fp_arg = if src_is_scalar_fp and hot.op == .theta_loop {
+                                if graph.packet_aux(pkt, 0usize).and_then(|w| FlowRegionId.new(w)) is brid? do {
+                                    if graph.region_row(brid) is brow? do {
+                                        if vi < brow.args.len_usize() {
+                                            if
+                                                graph
+                                                    .extra_word(brow.args.start_usize() + vi)
+                                                    .and_then(|w| FlowValId.new(w)) is bfv?
+                                            do {
+                                                self.arg_uses_accept_scalar_xmm(graph, brid, bfv, 0usize)
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else if src_is_scalar_fp and hot.op == .gamma_branch and vi >= 1usize {
+                                let arg_i = vi - 1usize;
+                                var both_ok = true;
+                                for arm in 0usize..2usize {
+                                    if graph.packet_aux(pkt, arm).and_then(|w| FlowRegionId.new(w)) is arid? do {
+                                        if graph.region_row(arid) is arow? do {
+                                            if arg_i < arow.args.len_usize() {
+                                                if
+                                                    graph
+                                                        .extra_word(arow.args.start_usize() + arg_i)
+                                                        .and_then(|w| FlowValId.new(w)) is afv?
+                                                do {
+                                                    if not self.arg_uses_accept_scalar_xmm(graph, arid, afv, 0usize) {
+                                                        both_ok = false;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                both_ok
+                            } else {
+                                false
+                            }
                             if
                                 (scalar_fp and vi < 2usize)
                                     or (vi == 1usize and hot.op == .mem_store and self.features.avx2.*
                                         and accepts_float_store(
                                             graph,
                                             pkt,
-                                            FlowNodeId.from_index(s).unwrap(),
+                                            src_nid,
                                         ))
+                                    or structured_fp_arg
                             {
                                 self
                                     .node_fp_use_count
@@ -760,6 +1030,33 @@ where
                                     self
                                         .node_branch_use_count
                                         .set(s, self.node_branch_use_count.get(s).unwrap() + 1u32);
+                                } else if self.features.avx2.* {
+                                    if rrow.owner_node is owner? do {
+                                        let is_gb_res =
+                                            rrow.kind == .gamma
+                                                and graph.op_of(owner) == FlowOpKind.gamma_branch
+                                                and (k > 0usize
+                                                    or graph
+                                                        .result_ty_of(owner)
+                                                        .and_then(|t| scalar_float_bit_width(t))
+                                                        .is_some());
+                                        let is_th_res =
+                                            rrow.kind == .theta
+                                                and k >= 1usize
+                                                and graph.op_of(owner) == FlowOpKind.theta_loop;
+                                        if is_gb_res or is_th_res {
+                                            if
+                                                graph
+                                                    .result_ty_of(FlowNodeId.from_index(s).unwrap())
+                                                    .and_then(|t| scalar_float_bit_width(t))
+                                                    .is_some()
+                                            {
+                                                self
+                                                    .node_fp_use_count
+                                                    .set(s, self.node_fp_use_count.get(s).unwrap() + 1u32);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

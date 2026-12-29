@@ -1174,7 +1174,7 @@ where
 {
     let root_rid? = graph.root_region.* else { return Mem2RegReport.EMPTY; }
     try_split_copy_fields(graph, pointer_bytes)!;
-    try_split_snapshots(graph, root_rid)!;
+    try_split_snapshots(graph, root_rid, pointer_bytes)!;
     let (first, exposed) = try_promote_slots(graph, root_rid, pointer_bytes, null)!;
     var acc = first;
     var retry = exposed;
