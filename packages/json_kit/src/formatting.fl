@@ -1,0 +1,273 @@
+use builtin.fmt.ByteWriter;
+use std.prelude.*;
+
+{-
+    JSON output formatting configuration (`JsonFormat`) and zero-allocation
+    streaming formatter (`JsonPrettyWriter<W>`).
+
+    Enum constructors (`JsonFormat.compact`, `JsonFormat.pretty(spaces)`,
+    `JsonFormat.pretty_tabs`, `JsonFormat.custom { indent: ..., colon_space: ...,
+    trailing_newline: ... }`) work uniformly both as compile-time `derive fn`
+    clause parameters and as runtime optional arguments to `JsonDoc` /
+    `JsonBorrowedDoc`.
+-}
+pub enum JsonFormat {
+    compact,
+    pretty(usize),
+    pretty_tabs,
+    custom(str, bool, bool),
+}
+
+derive Clone, Copy, Eq for JsonFormat;
+
+impl AsCell for JsonFormat {
+    spec fn as_cell(self) -> MemoryView {
+        self match {
+            .custom(indent, _, _) => indent,
+            _ => empty_view(),
+        }
+    }
+}
+
+pub pure comptime fn json_format_is_compact(format: JsonFormat) -> bool {
+    format match {
+        .compact => true,
+        _ => false,
+    }
+}
+
+pub pure comptime fn json_format_indent(format: JsonFormat) -> str {
+    format match {
+        .pretty_tabs => "\t",
+        .custom(indent, _, _) => indent,
+        _ => "",
+    }
+}
+
+pub pure comptime fn json_format_spaces(format: JsonFormat) -> usize {
+    format match {
+        .pretty(spaces) => spaces,
+        _ => 0usize,
+    }
+}
+
+pub pure comptime fn json_format_colon_space(format: JsonFormat) -> bool {
+    format match {
+        .compact => false,
+        .pretty(_) => true,
+        .pretty_tabs => true,
+        .custom(_, colon_space, _) => colon_space,
+    }
+}
+
+pub pure comptime fn json_format_trailing_newline(format: JsonFormat) -> bool {
+    format match {
+        .custom(_, _, trailing_newline) => trailing_newline,
+        _ => false,
+    }
+}
+
+impl JsonFormat {
+    pub pure fn is_compact(self) -> bool {
+        self matches .compact
+    }
+
+    pub pure fn colon_space(self) -> bool {
+        self match {
+            .compact => false,
+            .pretty(_) => true,
+            .pretty_tabs => true,
+            .custom(_, colon_space, _) => colon_space,
+        }
+    }
+
+    pub pure fn trailing_newline(self) -> bool {
+        self match {
+            .custom(_, _, trailing_newline) => trailing_newline,
+            _ => false,
+        }
+    }
+
+    pub fn write_indent(self, out: *W, depth: usize) -> !W.Err void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(out) and W.as(ByteWriter).sink_effect(out),
+    {
+        return while depth == 0usize;
+        self match {
+            .compact => {},
+            .pretty(spaces) => {
+                var rem = depth.saturating_mul(spaces);
+                while rem > 0usize {
+                    out.write_byte(32u8)!;
+                    rem = rem.wrapping_sub(1usize);
+                }
+            },
+            .pretty_tabs => {
+                var rem = depth;
+                while rem > 0usize {
+                    out.write_byte(9u8)!;
+                    rem = rem.wrapping_sub(1usize);
+                }
+            },
+            .custom(indent, _, _) => {
+                let n = indent.byte_length();
+                if n > 0u64 {
+                    var i: usize = 0usize;
+                    while i < depth {
+                        var j: u64 = 0u64;
+                        while j < n {
+                            if indent.byte(j) is b? do {
+                                out.write_byte(b)!;
+                            }
+                            j = j.wrapping_add(1u64);
+                        }
+                        i = i.wrapping_add(1usize);
+                    }
+                }
+            },
+        }
+    }
+}
+
+pub struct JsonPrettyWriter
+where
+    W: Type,
+    requires W :- ByteWriter,
+{
+    inner: *W,
+    format: JsonFormat,
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+    pending_open: u8,
+}
+
+impl AsCell for JsonPrettyWriter<W>
+where
+    W: Type,
+    requires W :- ByteWriter,
+{
+    spec fn as_cell(self) -> MemoryView = union_view(self.inner, self.format);
+}
+
+impl JsonPrettyWriter<W>
+where
+    W: Type,
+    requires W :- ByteWriter,
+{
+    pub fn from_parts(
+        inner: *W,
+        indent: str,
+        indent_spaces: usize,
+        colon_space: bool,
+        trailing_newline: bool,
+    ) -> &(inner, indent) Self {
+        let fmt = if indent_spaces > 0usize {
+            JsonFormat.pretty(indent_spaces)
+        } else {
+            JsonFormat.custom(indent, colon_space, trailing_newline)
+        }
+        JsonPrettyWriter<W> {
+            inner: inner,
+            format: fmt,
+            depth: 0usize,
+            in_string: false,
+            escaped: false,
+            pending_open: 0u8,
+        }
+    }
+
+    pub fn new(inner: *W, format: JsonFormat) -> &(inner, format) Self {
+        JsonPrettyWriter<W> {
+            inner: inner,
+            format: format,
+            depth: 0usize,
+            in_string: false,
+            escaped: false,
+            pending_open: 0u8,
+        }
+    }
+
+    pub fn finish(*self) -> !W.Err void
+    where
+        outcomes modify(self) and read(self.*'reach) and system() and W.as(ByteWriter).sink_effect(self.inner.*),
+    {
+        if self.pending_open.* != 0u8 {
+            self.inner.*.write_byte(self.pending_open.*)!;
+            self.pending_open.* = 0u8;
+        }
+        if self.format.*.trailing_newline() {
+            self.inner.*.write_byte(10u8)!;
+        }
+    }
+}
+
+impl ByteWriter for JsonPrettyWriter<W>
+where
+    W: Type,
+    requires W :- ByteWriter,
+{
+    assoc Err: Type = W.Err;
+
+    spec fn sink_effect(*self) -> MemoryEffect {
+        modify(self) and read(self.*'reach) and system() and W.as(ByteWriter).sink_effect(self.inner.*)
+    }
+
+    fn write_byte(*self, byte: u8) -> !W.Err void {
+        if self.in_string.* {
+            self.inner.*.write_byte(byte)!;
+            if self.escaped.* {
+                self.escaped.* = false;
+            } else if byte == 92u8 {
+                self.escaped.* = true;
+            } else if byte == 34u8 {
+                self.in_string.* = false;
+            }
+            return;
+        }
+
+        -- Normalize any incoming structural whitespace outside strings.
+        return while byte == 32u8 or byte == 9u8 or byte == 10u8 or byte == 13u8;
+
+        let pending = self.pending_open.*;
+        if pending != 0u8 {
+            if (pending == 123u8 and byte == 125u8) or (pending == 91u8 and byte == 93u8) {
+                self.inner.*.write_byte(pending)!;
+                self.inner.*.write_byte(byte)!;
+                self.pending_open.* = 0u8;
+                return;
+            }
+            self.inner.*.write_byte(pending)!;
+            self.pending_open.* = 0u8;
+            self.depth.* = self.depth.*.wrapping_add(1usize);
+            self.inner.*.write_byte(10u8)!;
+            self.format.*.write_indent(self.inner.*, self.depth.*)!;
+        }
+
+        if byte == 123u8 or byte == 91u8 {
+            self.pending_open.* = byte;
+        } else if byte == 125u8 or byte == 93u8 {
+            if self.depth.* > 0usize {
+                self.depth.* = self.depth.*.wrapping_sub(1usize);
+            }
+            self.inner.*.write_byte(10u8)!;
+            self.format.*.write_indent(self.inner.*, self.depth.*)!;
+            self.inner.*.write_byte(byte)!;
+        } else if byte == 44u8 {
+            self.inner.*.write_byte(44u8)!;
+            self.inner.*.write_byte(10u8)!;
+            self.format.*.write_indent(self.inner.*, self.depth.*)!;
+        } else if byte == 58u8 {
+            self.inner.*.write_byte(58u8)!;
+            if self.format.*.colon_space() {
+                self.inner.*.write_byte(32u8)!;
+            }
+        } else if byte == 34u8 {
+            self.in_string.* = true;
+            self.inner.*.write_byte(34u8)!;
+        } else {
+            self.inner.*.write_byte(byte)!;
+        }
+    }
+}

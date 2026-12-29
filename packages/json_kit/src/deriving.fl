@@ -4,6 +4,15 @@ use builtin.mem.{MaybeUninit, NonNull}
 use codec.{JsonDecode, JsonEncode}
 use dom.write_escaped_json_str;
 use fast_num.parse_i64_fast_inline;
+use formatting.{
+    JsonFormat,
+    JsonPrettyWriter,
+    json_format_colon_space,
+    json_format_indent,
+    json_format_is_compact,
+    json_format_spaces,
+    json_format_trailing_newline,
+}
 use meta;
 use meta.math.{bit_u64, low_bits_u64}
 use reader.{JsonRawReader, RawKeySpan, skip_ws_ptr}
@@ -2783,37 +2792,71 @@ pub derive fn without_allocation for Serialize<.json> {
 }
 
 {-
-    Parameterized `Serialize<.json>` deriver for structs. Optional `.wrap_key`
-    wraps the serialized JSON object in `{"<wrap_key>": ...}` with zero runtime
-    parameter overhead.
+    Parameterized `Serialize<.json>` deriver for structs.
+    - Optional `.wrap_key` wraps the serialized JSON object in `{"<wrap_key>": ...}`.
+    - Optional `.format` selects the output formatting (`JsonFormat.compact` by
+      default, with zero runtime overhead on the compact fast path; `.pretty(n)`,
+      `.pretty_tabs`, or `.custom(spec)` stream through `JsonPrettyWriter<W>`).
 -}
-pub derive fn serialize_json(.wrap_key: ?str = null) for Serialize<.json> {
+pub derive fn serialize_json(.wrap_key: ?str = null, .format: JsonFormat = JsonFormat.compact) for Serialize<.json> {
     fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         inline if not Type.predicates.is_struct(Self) {
             meta.compilation.err("json_kit.serialize_json only supports structs")
         } else {
-            inline if wrap_key is key? do {
+            inline if json_format_is_compact(format) {
+                inline if wrap_key is key? do {
+                    sink_write_byte(writer, 123u8)!;
+                    write_json_field_key(writer, key, false)!;
+                }
+                const fields = Self.fields(.include_private = true);
                 sink_write_byte(writer, 123u8)!;
-                write_json_field_key(writer, key, false)!;
-            }
-            const fields = Self.fields(.include_private = true);
-            sink_write_byte(writer, 123u8)!;
-            var wrote_any = false;
-            inline for i in 0..fields.len() {
-                const f = field_at(fields, i);
-                inline if not field_is_skipped(f) {
-                    const wire_key: str = field_wire_name(f);
-                    let should_emit = inline if field_skip_if_null(f) { not f.ptr(self).is_json_null() } else { true }
-                    if should_emit {
-                        write_json_field_key(writer, wire_key, wrote_any)!;
-                        f.ptr(self).encode_json(writer)!;
-                        wrote_any = true;
+                var wrote_any = false;
+                inline for i in 0..fields.len() {
+                    const f = field_at(fields, i);
+                    inline if not field_is_skipped(f) {
+                        const wire_key: str = field_wire_name(f);
+                        let should_emit = inline if field_skip_if_null(f) { not f.ptr(self).is_json_null() } else { true }
+                        if should_emit {
+                            write_json_field_key(writer, wire_key, wrote_any)!;
+                            f.ptr(self).encode_json(writer)!;
+                            wrote_any = true;
+                        }
                     }
                 }
-            }
-            sink_write_byte(writer, 125u8)!;
-            inline if wrap_key is _? do {
                 sink_write_byte(writer, 125u8)!;
+                inline if wrap_key is _? do {
+                    sink_write_byte(writer, 125u8)!;
+                }
+            } else {
+                const indent_str: str = json_format_indent(format);
+                const indent_spaces: usize = json_format_spaces(format);
+                const colon_sp: bool = json_format_colon_space(format);
+                const trail_nl: bool = json_format_trailing_newline(format);
+                var pretty = JsonPrettyWriter<W>.from_parts(writer, indent_str, indent_spaces, colon_sp, trail_nl);
+                inline if wrap_key is key? do {
+                    sink_write_byte(pretty.ref, 123u8)!;
+                    write_json_field_key(pretty.ref, key, false)!;
+                }
+                const fields = Self.fields(.include_private = true);
+                sink_write_byte(pretty.ref, 123u8)!;
+                var wrote_any = false;
+                inline for i in 0..fields.len() {
+                    const f = field_at(fields, i);
+                    inline if not field_is_skipped(f) {
+                        const wire_key: str = field_wire_name(f);
+                        let should_emit = inline if field_skip_if_null(f) { not f.ptr(self).is_json_null() } else { true }
+                        if should_emit {
+                            write_json_field_key(pretty.ref, wire_key, wrote_any)!;
+                            f.ptr(self).encode_json(pretty.ref)!;
+                            wrote_any = true;
+                        }
+                    }
+                }
+                sink_write_byte(pretty.ref, 125u8)!;
+                inline if wrap_key is _? do {
+                    sink_write_byte(pretty.ref, 125u8)!;
+                }
+                pretty.finish()!;
             }
         }
     }
