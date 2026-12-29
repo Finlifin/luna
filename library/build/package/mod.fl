@@ -1,27 +1,54 @@
-use builtin.{Integer, Symbol, bool, str, void}
-use meta.{ComptimeEq, ComptimeTextBytes, List}
+use builtin.{Integer, Symbol, Type, bool, i32, i64, str, u32, u64, u8, void}
+use meta.{ComptimeEq, ComptimeTextBytes, List, Object, str_to_symbol, symbol_to_str}
+use tasks.BuildDag;
 
 {- Errors produced while validating or topologically ordering declarative package graphs. -}
 pub enum PackageErr {
     EmptyPackageId,
+    EmptyPackageName,
     EmptyDependencyAlias,
     DuplicatePackageId,
     DuplicateDependencyAlias,
     UnknownPackageId,
     SelfDependency,
     CyclicPackageDependency,
+    ForbiddenTierField,
+    ForbiddenImplicitBuiltin,
+    UnknownManifestField,
+    InvalidManifestFieldType,
+    DuplicateTargetName,
+    ConflictingTargetRoot,
+    InvalidRelativePath,
+    DuplicateObjectKey,
+    ConflictingFeatureParam,
+    InvalidFeatureValue,
+    LossyLegacyConversion,
+    ConflictingLegacyAndNewField,
 }
 
 comptime impl ComptimeEq for PackageErr {
     comptime fn eq(self, other: Self) -> bool {
         self match {
             PackageErr.EmptyPackageId => other matches PackageErr.EmptyPackageId,
+            PackageErr.EmptyPackageName => other matches PackageErr.EmptyPackageName,
             PackageErr.EmptyDependencyAlias => other matches PackageErr.EmptyDependencyAlias,
             PackageErr.DuplicatePackageId => other matches PackageErr.DuplicatePackageId,
             PackageErr.DuplicateDependencyAlias => other matches PackageErr.DuplicateDependencyAlias,
             PackageErr.UnknownPackageId => other matches PackageErr.UnknownPackageId,
             PackageErr.SelfDependency => other matches PackageErr.SelfDependency,
             PackageErr.CyclicPackageDependency => other matches PackageErr.CyclicPackageDependency,
+            PackageErr.ForbiddenTierField => other matches PackageErr.ForbiddenTierField,
+            PackageErr.ForbiddenImplicitBuiltin => other matches PackageErr.ForbiddenImplicitBuiltin,
+            PackageErr.UnknownManifestField => other matches PackageErr.UnknownManifestField,
+            PackageErr.InvalidManifestFieldType => other matches PackageErr.InvalidManifestFieldType,
+            PackageErr.DuplicateTargetName => other matches PackageErr.DuplicateTargetName,
+            PackageErr.ConflictingTargetRoot => other matches PackageErr.ConflictingTargetRoot,
+            PackageErr.InvalidRelativePath => other matches PackageErr.InvalidRelativePath,
+            PackageErr.DuplicateObjectKey => other matches PackageErr.DuplicateObjectKey,
+            PackageErr.ConflictingFeatureParam => other matches PackageErr.ConflictingFeatureParam,
+            PackageErr.InvalidFeatureValue => other matches PackageErr.InvalidFeatureValue,
+            PackageErr.LossyLegacyConversion => other matches PackageErr.LossyLegacyConversion,
+            PackageErr.ConflictingLegacyAndNewField => other matches PackageErr.ConflictingLegacyAndNewField,
         }
     }
 }
@@ -326,4 +353,780 @@ impl PackageGraph {
         }
         order
     }
+}
+
+-- ── Author-facing project configuration declarations (Proposal 0019 §2) ────
+
+pure comptime fn is_implicit_builtin_name(name: str) -> bool {
+    name == "builtin"
+        or name == "meta"
+        or name == "build"
+        or name == "attrs"
+        or name == "verification"
+}
+
+pure comptime fn is_safe_package_relative_path(path: str) -> bool {
+    let len = path.as(ComptimeTextBytes).byte_length();
+    if len == 0u64 {
+        return false;
+    }
+    let b0? = path.as(ComptimeTextBytes).byte(0u64) else { return false; }
+    if b0 == 47u8 or b0 == 92u8 {
+        return false;
+    }
+    if len >= 2u64 {
+        let b1? = path.as(ComptimeTextBytes).byte(1u64) else { return false; }
+        if b1 == 58u8 {
+            return false;
+        }
+    }
+    var seg_start: u64 = 0u64;
+    var i: u64 = 0u64;
+    while i <= len {
+        let is_sep = if i == len {
+            true
+        } else {
+            let b? = path.as(ComptimeTextBytes).byte(i) else { return false; }
+            if b == 0u8 {
+                return false;
+            }
+            b == 47u8 or b == 92u8
+        }
+        if is_sep {
+            if i - seg_start == 2u64 {
+                let s0? = path.as(ComptimeTextBytes).byte(seg_start) else { return false; }
+                let s1? = path.as(ComptimeTextBytes).byte(seg_start + 1u64) else { return false; }
+                if s0 == 46u8 and s1 == 46u8 {
+                    return false;
+                }
+            }
+            seg_start = i + 1u64;
+        }
+        i += 1u64;
+    }
+    true
+}
+
+{- Verify that an `Object` has no unnamed positional entries and no duplicate keys. -}
+pub pure comptime fn check_unique_object_keys(obj: Object) -> !PackageErr void {
+    let count = obj.len();
+    var seen: List<Symbol> = [];
+    var i: Integer = 0;
+    while i < count {
+        let k? = obj.key(i) else { return error PackageErr.InvalidManifestFieldType; }
+        if seen.contains(k) {
+            return error PackageErr.DuplicateObjectKey;
+        }
+        seen.push(k);
+        i += 1;
+    }
+}
+
+comptime impl ComptimeEq for PackageKind {
+    comptime fn eq(self, other: Self) -> bool {
+        self match {
+            PackageKind.binary_app => other matches PackageKind.binary_app,
+            PackageKind.library_pkg => other matches PackageKind.library_pkg,
+            PackageKind.macro_pkg => other matches PackageKind.macro_pkg,
+            PackageKind.pipeline_backend_pkg => other matches PackageKind.pipeline_backend_pkg,
+            PackageKind.builtin_sysroot_pkg => other matches PackageKind.builtin_sysroot_pkg,
+        }
+    }
+}
+
+{- Author-facing dependency source selector (`build.package.Source`). -}
+pub enum Source {
+    path(str),
+    member(str),
+    sysroot(Symbol),
+    locked { locator: str, digest: str },
+}
+
+comptime impl ComptimeEq for Source {
+    comptime fn eq(self, other: Self) -> bool {
+        self match {
+            Source.path(
+                a,
+            ) =>
+                other match {
+                    Source.path(b) => a == b,
+                    _ => false,
+                },
+            Source.member(
+                a,
+            ) =>
+                other match {
+                    Source.member(b) => a == b,
+                    _ => false,
+                },
+            Source.sysroot(
+                a,
+            ) =>
+                other match {
+                    Source.sysroot(b) => a == b,
+                    _ => false,
+                },
+            Source.locked {
+                locator: la,
+                digest: da,
+            } =>
+                other match {
+                    Source.locked { locator: lb, digest: db } => la == lb and da == db,
+                    _ => false,
+                },
+        }
+    }
+}
+
+{- Named binary, library, or example target declared inside `Package`. -}
+pub struct NamedTarget {
+    pub name: str,
+    pub entry: str,
+    pub kind: PackageKind = PackageKind.binary_app,
+}
+
+{- Typed provider parameter contract declared by a package for its consumers. -}
+pub struct FeatureParam {
+    pub name: Symbol,
+    pub value_type: Type,
+    pub required: bool = false,
+    pub min_i64: ?i64 = null,
+    pub max_i64: ?i64 = null,
+    pub allowed_symbols: List<Symbol> = [],
+}
+
+impl FeatureParam {
+    pub pure comptime fn typed(
+        name: Symbol,
+        comptime T: Type,
+        .required: bool = false,
+        .min_i64: ?i64 = null,
+        .max_i64: ?i64 = null,
+        .allowed_symbols: List<Symbol> = [],
+    ) -> FeatureParam {
+        FeatureParam {
+            name: name,
+            value_type: T,
+            required: required,
+            min_i64: min_i64,
+            max_i64: max_i64,
+            allowed_symbols: allowed_symbols,
+        }
+    }
+
+    pub pure comptime fn validate_features(self, features: Object) -> !PackageErr void {
+        var found_idx: ?Integer = null;
+        let count = features.len();
+        var i: Integer = 0;
+        while i < count {
+            if features.key(i) is k? do {
+                if k == self.name {
+                    found_idx = i;
+                }
+            }
+            i += 1;
+        }
+        let idx? = found_idx else {
+            if self.required {
+                return error PackageErr.InvalidFeatureValue;
+            }
+            return;
+        }
+        if features.EntryType(idx) != self.value_type {
+            return error PackageErr.InvalidFeatureValue;
+        }
+        if self.min_i64.is_some() or self.max_i64.is_some() {
+            var numeric: ?i64 = null;
+            if self.value_type == u32 {
+                if features.value(idx, u32) is v? do {
+                    numeric = v.as(i64);
+                }
+            } else if self.value_type == i32 {
+                if features.value(idx, i32) is v? do {
+                    numeric = v.as(i64);
+                }
+            } else if self.value_type == i64 {
+                if features.value(idx, i64) is v? do {
+                    numeric = v;
+                }
+            } else if self.value_type == Integer {
+                if features.value(idx, Integer) is v? do {
+                    numeric = v.as(i64);
+                }
+            }
+            if numeric is n? do {
+                if self.min_i64 is lo? do {
+                    if n < lo {
+                        return error PackageErr.InvalidFeatureValue;
+                    }
+                }
+                if self.max_i64 is hi? do {
+                    if n > hi {
+                        return error PackageErr.InvalidFeatureValue;
+                    }
+                }
+            }
+        }
+        if self.allowed_symbols.len() > 0 and self.value_type == Symbol {
+            let sym? = features.value(idx, Symbol) else {
+                return error PackageErr.InvalidFeatureValue;
+            }
+            if not self.allowed_symbols.contains(sym) {
+                return error PackageErr.InvalidFeatureValue;
+            }
+        }
+    }
+}
+
+{- Validate incoming dependency parameters against a provider's declared `FeatureParam` contracts. -}
+pub pure comptime fn validate_feature_contracts(
+    params: List<FeatureParam>,
+    features: Object,
+) -> !PackageErr void {
+    check_unique_object_keys(features)!;
+    var i: Integer = 0;
+    while i < params.len() {
+        params[i].validate_features(features)!;
+        i += 1;
+    }
+}
+
+{- Author-facing dependency request declared in `Package.dependencies` or `Umbrella.dependencies`. -}
+pub struct Dependency {
+    pub alias: str,
+    pub source: Source,
+    pub package: ?str = null,
+    pub namespace: ?str = null,
+    pub version: ?str = null,
+    pub optional: bool = false,
+    pub features: Object = Object.empty(),
+    pub default_features: ?bool = null,
+    pub legacy_features: List<str> = [],
+}
+
+impl Dependency {
+    pub pure comptime fn target_package_name(self) -> str {
+        self.package match {
+            p? => p,
+            null => self.alias,
+        }
+    }
+
+    pub pure comptime fn validate(self) -> !PackageErr void {
+        if self.alias.as(ComptimeTextBytes).is_empty() {
+            return error PackageErr.EmptyDependencyAlias;
+        }
+        let target_name = self.target_package_name();
+        if is_implicit_builtin_name(self.alias) or is_implicit_builtin_name(target_name) {
+            return error PackageErr.ForbiddenImplicitBuiltin;
+        }
+        self.source match {
+            Source.path(p) => {
+                if p.as(ComptimeTextBytes).is_empty() {
+                    return error PackageErr.InvalidRelativePath;
+                }
+            },
+            Source.member(m) => {
+                if m.as(ComptimeTextBytes).is_empty() {
+                    return error PackageErr.EmptyPackageName;
+                }
+            },
+            Source.sysroot(sym) => {
+                let s = symbol_to_str(sym);
+                if is_implicit_builtin_name(s) {
+                    return error PackageErr.ForbiddenImplicitBuiltin;
+                }
+            },
+            Source.locked { locator, digest } => {
+                if locator.as(ComptimeTextBytes).is_empty() or digest.as(ComptimeTextBytes).is_empty() {
+                    return error PackageErr.InvalidManifestFieldType;
+                }
+            },
+        }
+        check_unique_object_keys(self.features)!;
+    }
+}
+
+{- Author-facing package declaration (`pub const PACKAGE = Package { ... }`). -}
+pub struct Package {
+    pub name: str,
+    pub version: ?str = null,
+    pub namespace: ?str = null,
+    pub kind: PackageKind = PackageKind.library_pkg,
+    pub entry: ?str = null,
+    pub targets: List<NamedTarget> = [],
+    pub examples: List<NamedTarget> = [],
+    pub dependencies: List<Dependency> = [],
+    pub dev_dependencies: List<Dependency> = [],
+    pub feature_params: List<FeatureParam> = [],
+    pub feature_groups: Object = Object.empty(),
+    pub default_features: List<str> = [],
+    pub description: ?str = null,
+    pub license: ?str = null,
+    pub authors: List<str> = [],
+    pub implicit_prelude: ?bool = null,
+    pub build_mode: ?Symbol = null,
+    pub opt_level: ?u8 = null,
+    pub tasks: BuildDag = BuildDag.empty(),
+    pub extra: Object = Object.empty(),
+}
+
+impl Package {
+    {- Resolve default entry root strictly from `Package.kind` when `entry` is omitted. -}
+    pub pure comptime fn resolved_entry(self) -> str {
+        self.entry match {
+            e? => e,
+            null =>
+                self.kind match {
+                    PackageKind.binary_app => "src/main.fl",
+                    _ => "src/lib.fl",
+                },
+        }
+    }
+
+    pub pure comptime fn validate(self) -> !PackageErr void {
+        if self.name.as(ComptimeTextBytes).is_empty() {
+            return error PackageErr.EmptyPackageName;
+        }
+        if self.entry is e? do {
+            if not is_safe_package_relative_path(e) {
+                return error PackageErr.InvalidRelativePath;
+            }
+        }
+        var seen_targets: List<str> = [];
+        var i: Integer = 0;
+        while i < self.targets.len() {
+            let t = self.targets[i];
+            if t.name.as(ComptimeTextBytes).is_empty() {
+                return error PackageErr.EmptyPackageName;
+            }
+            if not is_safe_package_relative_path(t.entry) {
+                return error PackageErr.InvalidRelativePath;
+            }
+            if seen_targets.contains(t.name) {
+                return error PackageErr.DuplicateTargetName;
+            }
+            seen_targets.push(t.name);
+            i += 1;
+        }
+        var seen_examples: List<str> = [];
+        var e_idx: Integer = 0;
+        while e_idx < self.examples.len() {
+            let ex = self.examples[e_idx];
+            if ex.name.as(ComptimeTextBytes).is_empty() {
+                return error PackageErr.EmptyPackageName;
+            }
+            if not is_safe_package_relative_path(ex.entry) {
+                return error PackageErr.InvalidRelativePath;
+            }
+            if seen_examples.contains(ex.name) {
+                return error PackageErr.DuplicateTargetName;
+            }
+            seen_examples.push(ex.name);
+            e_idx += 1;
+        }
+        var seen_deps: List<str> = [];
+        var d_idx: Integer = 0;
+        while d_idx < self.dependencies.len() {
+            let dep = self.dependencies[d_idx];
+            dep.validate()!;
+            if seen_deps.contains(dep.alias) {
+                return error PackageErr.DuplicateDependencyAlias;
+            }
+            seen_deps.push(dep.alias);
+            d_idx += 1;
+        }
+        var seen_dev: List<str> = [];
+        var dv_idx: Integer = 0;
+        while dv_idx < self.dev_dependencies.len() {
+            let dep = self.dev_dependencies[dv_idx];
+            dep.validate()!;
+            if seen_dev.contains(dep.alias) {
+                return error PackageErr.DuplicateDependencyAlias;
+            }
+            seen_dev.push(dep.alias);
+            dv_idx += 1;
+        }
+        var seen_params: List<Symbol> = [];
+        var p_idx: Integer = 0;
+        while p_idx < self.feature_params.len() {
+            let p = self.feature_params[p_idx];
+            if seen_params.contains(p.name) {
+                return error PackageErr.ConflictingFeatureParam;
+            }
+            seen_params.push(p.name);
+            p_idx += 1;
+        }
+    }
+}
+
+{- Author-facing umbrella/workspace declaration (`pub const UMBRELLA = Umbrella { ... }`). -}
+pub struct Umbrella {
+    pub name: ?str = null,
+    pub members: List<str> = [],
+    pub exclude: List<str> = [],
+    pub default_members: List<str> = [],
+    pub dependencies: List<Dependency> = [],
+    pub extra: Object = Object.empty(),
+}
+
+impl Umbrella {
+    pub pure comptime fn validate(self) -> !PackageErr void {
+        var seen_deps: List<str> = [];
+        var i: Integer = 0;
+        while i < self.dependencies.len() {
+            let dep = self.dependencies[i];
+            dep.validate()!;
+            if seen_deps.contains(dep.alias) {
+                return error PackageErr.DuplicateDependencyAlias;
+            }
+            seen_deps.push(dep.alias);
+            i += 1;
+        }
+    }
+}
+
+pure comptime fn parse_legacy_kind(raw: str) -> !PackageErr PackageKind {
+    if raw == "bin" or raw == "binary" or raw == "binary_app" {
+        return PackageKind.binary_app;
+    }
+    if raw == "lib" or raw == "library" or raw == "library_pkg" {
+        return PackageKind.library_pkg;
+    }
+    if raw == "macro" or raw == "macro_pkg" {
+        return PackageKind.macro_pkg;
+    }
+    if raw == "backend" or raw == "pipeline_backend_pkg" {
+        return PackageKind.pipeline_backend_pkg;
+    }
+    error PackageErr.InvalidManifestFieldType
+}
+
+pure comptime fn read_legacy_dep(alias: str, obj: Object) -> !PackageErr Dependency {
+    check_unique_object_keys(obj)!;
+    var pkg_override: ?str = null;
+    var ns: ?str = null;
+    var ver: ?str = null;
+    var path_val: ?str = null;
+    var is_ws = false;
+    var opt = false;
+    var def_feats: ?bool = null;
+    var legacy_feats: List<str> = [];
+    var typed_feats: Object = Object.empty();
+    var has_legacy_feats = false;
+    var has_typed_feats = false;
+
+    var i: Integer = 0;
+    while i < obj.len() {
+        let k? = obj.key(i) else { return error PackageErr.InvalidManifestFieldType; }
+        let ks = symbol_to_str(k);
+        if ks == "tier" {
+            return error PackageErr.ForbiddenTierField;
+        } else if ks == "package" {
+            let v? = obj.value(i, str) else { return error PackageErr.InvalidManifestFieldType; }
+            pkg_override = v;
+        } else if ks == "namespace" {
+            let v? = obj.value(i, str) else { return error PackageErr.InvalidManifestFieldType; }
+            ns = v;
+        } else if ks == "version" {
+            let v? = obj.value(i, str) else { return error PackageErr.InvalidManifestFieldType; }
+            ver = v;
+        } else if ks == "path" {
+            let v? = obj.value(i, str) else { return error PackageErr.InvalidManifestFieldType; }
+            path_val = v;
+        } else if ks == "workspace" {
+            let v? = obj.value(i, bool) else { return error PackageErr.InvalidManifestFieldType; }
+            is_ws = v;
+        } else if ks == "optional" {
+            let v? = obj.value(i, bool) else { return error PackageErr.InvalidManifestFieldType; }
+            opt = v;
+        } else if ks == "default_features" {
+            let v? = obj.value(i, bool) else { return error PackageErr.InvalidManifestFieldType; }
+            def_feats = v;
+        } else if ks == "features" {
+            if obj.value(i, List<str>) is fl? do {
+                legacy_feats = fl;
+                has_legacy_feats = true;
+            } else if obj.value(i, Object) is fo? do {
+                typed_feats = fo;
+                has_typed_feats = true;
+            } else {
+                return error PackageErr.InvalidManifestFieldType;
+            }
+        } else {
+            return error PackageErr.UnknownManifestField;
+        }
+        i += 1;
+    }
+
+    if has_legacy_feats and has_typed_feats {
+        return error PackageErr.ConflictingLegacyAndNewField;
+    }
+    if path_val.is_some() and is_ws {
+        return error PackageErr.ConflictingLegacyAndNewField;
+    }
+
+    let target_name = pkg_override match {
+        p? => p,
+        null => alias,
+    }
+    let src = if path_val is p? do {
+        Source.path(p)
+    } else if is_ws {
+        Source.member(target_name)
+    } else if target_name == "std" {
+        Source.sysroot(.std)
+    } else {
+        return error PackageErr.LossyLegacyConversion;
+    }
+
+    let dep = Dependency {
+        alias: alias,
+        source: src,
+        package: pkg_override,
+        namespace: ns,
+        version: ver,
+        optional: opt,
+        features: typed_feats,
+        default_features: def_feats,
+        legacy_features: legacy_feats,
+    }
+    dep.validate()!;
+    dep
+}
+
+pure comptime fn read_legacy_dep_table(table: Object) -> !PackageErr List<Dependency> {
+    check_unique_object_keys(table)!;
+    var out: List<Dependency> = [];
+    var i: Integer = 0;
+    while i < table.len() {
+        let k? = table.key(i) else { return error PackageErr.InvalidManifestFieldType; }
+        let alias = symbol_to_str(k);
+        let entry? = table.value(i, Object) else { return error PackageErr.InvalidManifestFieldType; }
+        out.push(read_legacy_dep(alias, entry)!);
+        i += 1;
+    }
+    out
+}
+
+{-
+    Versioned v1 adapter converting a legacy `pub const PACKAGE = { ... }`
+    `Object` into a typed `Package`. Preserves legacy feature lists, optional
+    edges, targets, and rejects `tier`, duplicate keys, unknown fields, and
+    conflicting spellings.
+-}
+pub pure comptime fn from_legacy_package_v1(obj: Object) -> !PackageErr Package {
+    check_unique_object_keys(obj)!;
+    var name_opt: ?str = null;
+    var version: ?str = null;
+    var namespace: ?str = null;
+    var kind = PackageKind.library_pkg;
+    var entry: ?str = null;
+    var bin_single: ?str = null;
+    var targets: List<NamedTarget> = [];
+    var examples: List<NamedTarget> = [];
+    var deps: List<Dependency> = [];
+    var dev_deps: List<Dependency> = [];
+    var feat_groups: Object = Object.empty();
+    var def_feats: List<str> = [];
+    var description: ?str = null;
+    var license: ?str = null;
+    var authors: List<str> = [];
+    var implicit_prelude: ?bool = null;
+    var build_mode: ?Symbol = null;
+    var opt_level: ?u8 = null;
+    var extra: Object = Object.empty();
+
+    var i: Integer = 0;
+    while i < obj.len() {
+        let k? = obj.key(i) else { return error PackageErr.InvalidManifestFieldType; }
+        let ks = symbol_to_str(k);
+        if ks == "tier" {
+            return error PackageErr.ForbiddenTierField;
+        } else if ks == "name" {
+            let v? = obj.value(i, str) else { return error PackageErr.InvalidManifestFieldType; }
+            name_opt = v;
+        } else if ks == "version" {
+            let v? = obj.value(i, str) else { return error PackageErr.InvalidManifestFieldType; }
+            version = v;
+        } else if ks == "namespace" {
+            let v? = obj.value(i, str) else { return error PackageErr.InvalidManifestFieldType; }
+            namespace = v;
+        } else if ks == "description" {
+            let v? = obj.value(i, str) else { return error PackageErr.InvalidManifestFieldType; }
+            description = v;
+        } else if ks == "license" {
+            let v? = obj.value(i, str) else { return error PackageErr.InvalidManifestFieldType; }
+            license = v;
+        } else if ks == "authors" {
+            let v? = obj.value(i, List<str>) else { return error PackageErr.InvalidManifestFieldType; }
+            authors = v;
+        } else if ks == "kind" {
+            if obj.value(i, PackageKind) is pk? do {
+                kind = pk;
+            } else if obj.value(i, str) is s? do {
+                kind = parse_legacy_kind(s)!;
+            } else if obj.value(i, Symbol) is sym? do {
+                kind = parse_legacy_kind(symbol_to_str(sym))!;
+            } else {
+                return error PackageErr.InvalidManifestFieldType;
+            }
+        } else if ks == "entry" {
+            let v? = obj.value(i, str) else { return error PackageErr.InvalidManifestFieldType; }
+            entry = v;
+        } else if ks == "bin" {
+            let v? = obj.value(i, str) else { return error PackageErr.InvalidManifestFieldType; }
+            bin_single = v;
+        } else if ks == "bins" {
+            let bins_obj? = obj.value(i, Object) else { return error PackageErr.InvalidManifestFieldType; }
+            check_unique_object_keys(bins_obj)!;
+            var bi: Integer = 0;
+            while bi < bins_obj.len() {
+                let bk? = bins_obj.key(bi) else { return error PackageErr.InvalidManifestFieldType; }
+                let bp? = bins_obj.value(bi, str) else { return error PackageErr.InvalidManifestFieldType; }
+                targets.push(NamedTarget { name: symbol_to_str(bk), entry: bp, kind: PackageKind.binary_app });
+                bi += 1;
+            }
+        } else if ks == "examples" {
+            let ex_obj? = obj.value(i, Object) else { return error PackageErr.InvalidManifestFieldType; }
+            check_unique_object_keys(ex_obj)!;
+            var ei: Integer = 0;
+            while ei < ex_obj.len() {
+                let ek? = ex_obj.key(ei) else { return error PackageErr.InvalidManifestFieldType; }
+                let ep? = ex_obj.value(ei, str) else { return error PackageErr.InvalidManifestFieldType; }
+                examples.push(NamedTarget { name: symbol_to_str(ek), entry: ep, kind: PackageKind.binary_app });
+                ei += 1;
+            }
+        } else if ks == "dependencies" {
+            let table? = obj.value(i, Object) else { return error PackageErr.InvalidManifestFieldType; }
+            deps = read_legacy_dep_table(table)!;
+        } else if ks == "dev_dependencies" {
+            let table? = obj.value(i, Object) else { return error PackageErr.InvalidManifestFieldType; }
+            dev_deps = read_legacy_dep_table(table)!;
+        } else if ks == "features" {
+            let fobj? = obj.value(i, Object) else { return error PackageErr.InvalidManifestFieldType; }
+            check_unique_object_keys(fobj)!;
+            feat_groups = fobj;
+        } else if ks == "default_features" {
+            let v? = obj.value(i, List<str>) else { return error PackageErr.InvalidManifestFieldType; }
+            def_feats = v;
+        } else if ks == "implicit_prelude" {
+            let v? = obj.value(i, bool) else { return error PackageErr.InvalidManifestFieldType; }
+            implicit_prelude = v;
+        } else if ks == "build_mode" {
+            if obj.value(i, Symbol) is sym? do {
+                build_mode = sym;
+            } else if obj.value(i, str) is s? do {
+                build_mode = str_to_symbol(s);
+            } else {
+                return error PackageErr.InvalidManifestFieldType;
+            }
+        } else if ks == "opt_level" {
+            if obj.value(i, u8) is lv? do {
+                opt_level = lv;
+            } else if obj.value(i, Integer) is lv? do {
+                if lv < 0 or lv > 3 {
+                    return error PackageErr.InvalidManifestFieldType;
+                }
+                opt_level = lv.as(u8);
+            } else {
+                return error PackageErr.InvalidManifestFieldType;
+            }
+        } else if ks == "extra" {
+            let v? = obj.value(i, Object) else { return error PackageErr.InvalidManifestFieldType; }
+            extra = v;
+        } else if ks == "members" or ks == "exclude" or ks == "default_members" {
+            -- Umbrella section fields coexist on a root `package.fl` manifest.
+        } else {
+            return error PackageErr.UnknownManifestField;
+        }
+        i += 1;
+    }
+
+    let pkg_name? = name_opt else { return error PackageErr.EmptyPackageName; }
+    if bin_single is bp? do {
+        var ti: Integer = 0;
+        while ti < targets.len() {
+            if targets[ti].name == pkg_name {
+                return error PackageErr.ConflictingTargetRoot;
+            }
+            ti += 1;
+        }
+        targets.push(NamedTarget { name: pkg_name, entry: bp, kind: PackageKind.binary_app });
+    }
+
+    let pkg = Package {
+        name: pkg_name,
+        version: version,
+        namespace: namespace,
+        kind: kind,
+        entry: entry,
+        targets: targets,
+        examples: examples,
+        dependencies: deps,
+        dev_dependencies: dev_deps,
+        feature_groups: feat_groups,
+        default_features: def_feats,
+        description: description,
+        license: license,
+        authors: authors,
+        implicit_prelude: implicit_prelude,
+        build_mode: build_mode,
+        opt_level: opt_level,
+        extra: extra,
+    }
+    pkg.validate()!;
+    pkg
+}
+
+{- Versioned v1 adapter converting a legacy `pub const UMBRELLA = { ... }` `Object` into `Umbrella`. -}
+pub pure comptime fn from_legacy_umbrella_v1(obj: Object) -> !PackageErr Umbrella {
+    check_unique_object_keys(obj)!;
+    var name: ?str = null;
+    var members: List<str> = [];
+    var exclude: List<str> = [];
+    var default_members: List<str> = [];
+    var deps: List<Dependency> = [];
+    var extra: Object = Object.empty();
+
+    var i: Integer = 0;
+    while i < obj.len() {
+        let k? = obj.key(i) else { return error PackageErr.InvalidManifestFieldType; }
+        let ks = symbol_to_str(k);
+        if ks == "tier" {
+            return error PackageErr.ForbiddenTierField;
+        } else if ks == "name" {
+            let v? = obj.value(i, str) else { return error PackageErr.InvalidManifestFieldType; }
+            name = v;
+        } else if ks == "members" {
+            let v? = obj.value(i, List<str>) else { return error PackageErr.InvalidManifestFieldType; }
+            members = v;
+        } else if ks == "exclude" {
+            let v? = obj.value(i, List<str>) else { return error PackageErr.InvalidManifestFieldType; }
+            exclude = v;
+        } else if ks == "default_members" {
+            let v? = obj.value(i, List<str>) else { return error PackageErr.InvalidManifestFieldType; }
+            default_members = v;
+        } else if ks == "dependencies" {
+            let table? = obj.value(i, Object) else { return error PackageErr.InvalidManifestFieldType; }
+            deps = read_legacy_dep_table(table)!;
+        } else if ks == "extra" {
+            let v? = obj.value(i, Object) else { return error PackageErr.InvalidManifestFieldType; }
+            extra = v;
+        } else {
+            return error PackageErr.UnknownManifestField;
+        }
+        i += 1;
+    }
+
+    let umb = Umbrella {
+        name: name,
+        members: members,
+        exclude: exclude,
+        default_members: default_members,
+        dependencies: deps,
+        extra: extra,
+    }
+    umb.validate()!;
+    umb
 }

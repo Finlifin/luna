@@ -1,6 +1,6 @@
 use builtin.{Symbol, str}
 pub use meta.Object;
-use info.package.PackageMetadata;
+use info.package.{MetadataFeatures, PackageMetadata}
 use info.target.Target;
 
 {-
@@ -10,4 +10,5 @@ use info.target.Target;
 -}
 pub const mode: Symbol = .build_mode'builtin;
 pub const target: Target = .build_target'builtin;
+pub const features: MetadataFeatures = .build_features'builtin;
 pub const package_metadata: comptime fn(str) -> PackageMetadata = .build_package_metadata'builtin;

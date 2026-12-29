@@ -23,7 +23,17 @@ impl MetadataFeatures {
     pub pure comptime fn keys(self) -> List<Symbol> {
         self.entries.keys()
     }
+
+    pub pure comptime fn raw_entries(self) -> Object {
+        self.entries
+    }
 }
+
+{-
+    The current package's own accepted parameters, bound to the defining
+    package's build instance.
+-}
+pub use bindings.features;
 
 {-
     The callable captures its source definition's direct dependency mapping.

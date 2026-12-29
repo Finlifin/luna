@@ -1,4 +1,4 @@
-use builtin.{Integer, Symbol, bool, str, void}
+use builtin.{Integer, Symbol, bool, str, u64, u8, void}
 use meta.{ComptimeEq, ComptimeTextBytes, List}
 use package.PackageId;
 use targets.{ArtifactKind, TargetSpec}
@@ -133,6 +133,16 @@ impl Artifact {
     }
 }
 
+{- Executable or declarative action carried by a build task node. -}
+pub enum TaskAction {
+    none,
+    shell_command { program: str, args: List<str>, cwd: ?str },
+    copy_artifact { src: str, dst: str },
+    generate_source { module_path: List<Symbol>, out_path: str, content: str },
+    prepare_macro { entry_path: str },
+    compile_target,
+}
+
 {- Declarative build task node describing inputs, upstream dependencies, and outputs. -}
 pub struct TaskSpec {
     id: TaskId,
@@ -142,6 +152,8 @@ pub struct TaskSpec {
     depends_on: List<TaskId>,
     declared_inputs: List<str>,
     expected_outputs: List<ArtifactKind>,
+    declared_outputs: List<str> = [],
+    action: TaskAction = TaskAction.none,
 }
 
 impl TaskSpec {
@@ -153,6 +165,8 @@ impl TaskSpec {
         .depends_on: List<TaskId> = [],
         .declared_inputs: List<str> = [],
         .expected_outputs: List<ArtifactKind> = [],
+        .declared_outputs: List<str> = [],
+        .action: TaskAction = TaskAction.none,
     ) -> TaskSpec {
         TaskSpec {
             id: id,
@@ -162,6 +176,8 @@ impl TaskSpec {
             depends_on: depends_on,
             declared_inputs: declared_inputs,
             expected_outputs: expected_outputs,
+            declared_outputs: declared_outputs,
+            action: action,
         }
     }
 
@@ -177,12 +193,24 @@ impl TaskSpec {
         self.depends_on
     }
 
+    pub pure comptime fn output_paths(self) -> List<str> {
+        self.declared_outputs
+    }
+
+    pub pure comptime fn task_action(self) -> TaskAction {
+        self.action
+    }
+
     pub comptime fn add_input(self, path: str) {
         self.declared_inputs.push(path);
     }
 
     pub comptime fn add_expected_output(self, kind: ArtifactKind) {
         self.expected_outputs.push(kind);
+    }
+
+    pub comptime fn add_output_path(self, path: str) {
+        self.declared_outputs.push(path);
     }
 }
 
@@ -351,6 +379,78 @@ impl BuildDag {
 
     pub pure comptime fn validate(self) -> !BuildTaskErr void {
         let _ = self.topological_order()!;
+    }
+
+    {-
+        Validate DAG acyclicity, missing upstream task producers, sandbox-safe
+        relative declared output paths, and uniqueness of declared outputs
+        across all tasks before scheduling.
+    -}
+    pub pure comptime fn validate_artifacts(self) -> !BuildTaskErr void {
+        let _ = self.topological_order()!;
+        var seen_outputs: List<str> = [];
+        var i: Integer = 0;
+        while i < self.tasks.len() {
+            let outs = self.tasks[i].declared_outputs;
+            var j: Integer = 0;
+            while j < outs.len() {
+                let p = outs[j];
+                let len = p.as(ComptimeTextBytes).byte_length();
+                if len == 0u64 {
+                    return error BuildTaskErr.InvalidArtifactPath;
+                }
+                let b0? = p.as(ComptimeTextBytes).byte(0u64) else {
+                    return error BuildTaskErr.InvalidArtifactPath;
+                }
+                if b0 == 47u8 or b0 == 92u8 {
+                    return error BuildTaskErr.SandboxViolation;
+                }
+                if len >= 2u64 {
+                    let b1? = p.as(ComptimeTextBytes).byte(1u64) else {
+                        return error BuildTaskErr.InvalidArtifactPath;
+                    }
+                    if b1 == 58u8 {
+                        return error BuildTaskErr.SandboxViolation;
+                    }
+                }
+                var seg_start: u64 = 0u64;
+                var pos: u64 = 0u64;
+                while pos <= len {
+                    let is_sep = if pos == len {
+                        true
+                    } else {
+                        let b? = p.as(ComptimeTextBytes).byte(pos) else {
+                            return error BuildTaskErr.InvalidArtifactPath;
+                        }
+                        if b == 0u8 {
+                            return error BuildTaskErr.InvalidArtifactPath;
+                        }
+                        b == 47u8 or b == 92u8
+                    }
+                    if is_sep {
+                        if pos - seg_start == 2u64 {
+                            let s0? = p.as(ComptimeTextBytes).byte(seg_start) else {
+                                return error BuildTaskErr.InvalidArtifactPath;
+                            }
+                            let s1? = p.as(ComptimeTextBytes).byte(seg_start + 1u64) else {
+                                return error BuildTaskErr.InvalidArtifactPath;
+                            }
+                            if s0 == 46u8 and s1 == 46u8 {
+                                return error BuildTaskErr.SandboxViolation;
+                            }
+                        }
+                        seg_start = pos + 1u64;
+                    }
+                    pos += 1u64;
+                }
+                if seen_outputs.contains(p) {
+                    return error BuildTaskErr.DuplicateGeneratedPath;
+                }
+                seen_outputs.push(p);
+                j += 1;
+            }
+            i += 1;
+        }
     }
 
     {-
