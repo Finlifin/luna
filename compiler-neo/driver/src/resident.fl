@@ -153,7 +153,9 @@ impl Watch {
             return while not req.expression.is_empty() or req.path.is_empty();
             let now? = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).ok() else { return; }
             self.before_sec.* = now.as_secs().as(i64);
-            self.before_nsec.* = inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+            self
+                .before_nsec
+                .* = inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
                 now.subsec_nanos().as(i64)
             } else {
                 0i64
@@ -173,12 +175,7 @@ impl Watch {
         }
         self.enabled.* =
             native_hotpatch
-                .stamp_older_than(
-                    meta.ctime_sec,
-                    meta.ctime_nsec,
-                    self.before_sec.*,
-                    self.before_nsec.*,
-                );
+                .stamp_older_than(meta.ctime_sec, meta.ctime_nsec, self.before_sec.*, self.before_nsec.*);
         self.directories.push(WatchedDirectory { path: String.from_str(path), stamp: meta });
     }
 
@@ -274,6 +271,7 @@ struct Baseline {
     incomplete: Vec<DeclId>,
     failures: Vec<jobs.FailedProof>,
     hirs: Vec<luna_hir.FileHir>,
+    pre_wt: std.collections.HashMap<u32, Vec<u32>>,
     derived: Vec<derivations.Saved>,
     hits: Vec<outline.Hit>,
     sources: SourceMap,
@@ -318,6 +316,7 @@ struct Epoch {
     failures: Vec<jobs.FailedProof> = Vec<jobs.FailedProof>.new(),
     syntax: luna_resolve.SyntaxCache,
     hirs: Vec<luna_hir.FileHir>,
+    pre_wt: std.collections.HashMap<u32, Vec<u32>>,
     derived: Vec<derivations.Saved>,
     bytes: usize,
     product: Product,
@@ -350,10 +349,11 @@ fn failed_proof_bytes(groups: *Vec<jobs.FailedProof>) -> usize {
         bytes += group.messages.capacity() * Type.size_of(CompilerDiag);
         for j in 0usize..group.messages.len() {
             let item = group.messages[j];
-            bytes += item.message.capacity()
-                + item.labels.capacity() * Type.size_of(luna_base.DiagLabel)
-                + item.suggestions.capacity() * Type.size_of(luna_base.DiagSuggestion)
-                + (item.notes.capacity() + item.helps.capacity()) * Type.size_of(String);
+            bytes +=
+                item.message.capacity()
+                    + item.labels.capacity() * Type.size_of(luna_base.DiagLabel)
+                    + item.suggestions.capacity() * Type.size_of(luna_base.DiagSuggestion)
+                    + (item.notes.capacity() + item.helps.capacity()) * Type.size_of(String);
             for k in 0usize..item.labels.len() {
                 bytes += item.labels[k].message.capacity();
             }
@@ -365,9 +365,10 @@ fn failed_proof_bytes(groups: *Vec<jobs.FailedProof>) -> usize {
             }
             for k in 0usize..item.suggestions.len() {
                 let action = item.suggestions[k];
-                bytes += action.replacement.capacity()
-                    + action.message.capacity()
-                    + action.applicability.capacity();
+                bytes +=
+                    action.replacement.capacity()
+                        + action.message.capacity()
+                        + action.applicability.capacity();
             }
         }
     }
@@ -383,9 +384,8 @@ fn baseline_bytes(fc: *Fcu, map: *SourceMap, nav: *outline.Builder, revision: *R
             + usage.decl_count * Type.size_of(luna_fcu.DeclSource)
             + usage.summary_extra_words * Type.size_of(u32)
             + nav.hits.capacity() * Type.size_of(outline.Hit)
-            + (if
-            usage.decl_count == 0usize
-        { 0usize } else { nav.lookup.body_bytes.* }) + revision.hir_bytes.*;
+            + (if usage.decl_count == 0usize { 0usize } else { nav.lookup.body_bytes.* })
+            + revision.hir_bytes.*;
     for i in 0usize..map.len() {
         let file = FileId.from_raw(i.as(u32)).unwrap();
         bytes += map.text(file).unwrap().len();
@@ -425,6 +425,7 @@ impl Epoch {
         return false while product == .checked;
         return false while need == .typed and product == .indexed;
         return true while self.code.* == 0i32 or req.recover_index;
+
         -- A strict navigation query only depends on a clean front end.
         need == .indexed and not frontend.has_errors(self.navigation.front_messages)
     }
@@ -664,6 +665,7 @@ fn adopt(
                 epoch.messages.len(),
             );
         }
+
         -- Without complete verification evidence, only a clean
         -- front end can still supply HIR under the same binding guard.
         if rev.syntax_budget.* != 0usize {
@@ -681,6 +683,7 @@ fn adopt(
                 rev.previous_tree.* = nav.tree;
                 rev.previous.* = nav.hits;
                 rev.previous_hirs.* = epoch.hirs;
+                rev.previous_pre_wt.* = epoch.pre_wt;
             }
         }
         return;
@@ -692,6 +695,7 @@ fn adopt(
             and nav.ready
             and nav.clean_lowering
             and not has_external_inputs(nav.ref.tree.expansions.as_slice());
+
     -- Never pair calls from a recovered tree with a suspended baseline.
     -- Only uninterrupted checked epochs can transfer these file tables.
     let lookup = nav.lookup;
@@ -708,6 +712,11 @@ fn adopt(
         incomplete: epoch.incomplete,
         failures: epoch.failures,
         hirs: if nav.ready and nav.clean_lowering { epoch.hirs } else { Vec<luna_hir.FileHir>.new() },
+        pre_wt: if nav.ready and nav.clean_lowering {
+            epoch.pre_wt
+        } else {
+            std.collections.HashMap<u32, Vec<u32>>.new()
+        },
         derived: epoch.derived,
         hits: nav.hits,
         sources: epoch.sources,
@@ -744,6 +753,7 @@ fn apply_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revisio
     } else {
         usize.MAX
     }
+
     -- A failed proof group can contain thousands of successful
     -- bodies. Only a previously missing body can gain new edges in
     -- a file that has not otherwise been invalidated.
@@ -755,6 +765,7 @@ fn apply_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revisio
     }
     rev.pending_bodies.* = epoch.incomplete;
     rev.collect(world, project.original_files.*, suffix);
+
     -- Keep the full inverse dependency closure of real source edits.
     -- No ordinary contract job consumes another job from the same
     -- wave. A failed job alone need not invalidate a successful peer.
@@ -772,6 +783,7 @@ fn apply_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revisio
         rev.previous_tree.* = tree;
         rev.previous_derived.* = epoch.derived;
         rev.previous_hirs.* = epoch.hirs;
+        rev.previous_pre_wt.* = epoch.pre_wt;
     }
 }
 
@@ -897,6 +909,7 @@ impl Session {
             continue while not prev.accepts(req, need)
                 or prev.key.* != project.key.*
                 or not prev.inputs_current(fs);
+
             -- The content key already commits to every ordered file and
             -- configuration input. Re-hash individual files only on edits.
             return self.promote(next);
@@ -943,6 +956,7 @@ impl Session {
             let same = prev.key.* == project.key.*;
             continue while same and not self.editor.* and prev.inputs_current(fs);
             self.stats.invalidations.* += 1usize;
+
             -- An external include can change in the same transaction as
             -- a source edit without changing any package source digest.
             if not picked and not same and prev.dir.as_str() == req.cache_dir and prev.inputs_current(fs) {
@@ -1087,6 +1101,7 @@ impl Session {
             suspended = saved;
             paused = true;
         }
+
         -- Failed editor queries expose diagnostics and navigation only.
         -- Only a diagnostic check can retain completed phases. Every
         -- unfinished unit must be scheduled again on the next edit.
@@ -1131,9 +1146,11 @@ impl Session {
         let retained = if self.editor.* {
             baseline_bytes(fc.ref, sources.ref, navigation.ref, revision.ref)
                 + revision.incomplete.capacity() * Type.size_of(DeclId)
-                + (if
-                revision.retry_from.is_some()
-            { failed_proof_bytes(revision.ref.failures) } else { 0usize })
+                + (if revision.retry_from.is_some() {
+                    failed_proof_bytes(revision.ref.failures)
+                } else {
+                    0usize
+                })
         } else {
             0usize
         }
@@ -1149,6 +1166,7 @@ impl Session {
         } else {
             0usize
         }
+
         -- A more complete snapshot supersedes an earlier name-only index.
         if product == .editor or product == .typed {
             var next = self.epochs.len();
@@ -1184,6 +1202,7 @@ impl Session {
                     baseline_bytes: retained,
                     syntax: revision.syntax,
                     hirs: revision.hirs,
+                    pre_wt: revision.pre_wt,
                     derived: revision.derived,
                     bytes: bytes,
                     product: product,

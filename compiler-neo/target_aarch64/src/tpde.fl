@@ -5,12 +5,11 @@
 -}
 use abi.{
     Aarch64AssignedLoc,
-    Aarch64CallAssigner,
     Aarch64ParamAbi,
     Aarch64ValAbiKind,
     AbiRegSpec,
     CallingConv,
-    infer_c_abi_param_kind,
+    try_plan_entry_params,
 }
 use encode.{CodeBuffer, ResolvedCode}
 use encode_mem.PairAddrMode;
@@ -328,74 +327,53 @@ where
     var pending_fp_first = Vec<u8, .A = A, .allocator = alloc>.new();
     var pending_fp_count = Vec<u8, .A = A, .allocator = alloc>.new();
 
-    if graph.region_row(root_rid) is root_row? do {
-        var assigner = Aarch64CallAssigner.new(abi);
-        let n_params = root_row.args.len_usize();
-        var user_pi = 0usize;
-        for pi in 0usize..n_params {
-            if graph.extra_word(root_row.args.start_usize() + pi) is raw_v? do {
-                if FlowValId.new(raw_v) is fv? do {
-                    continue while graph.sret_param_val() == fv;
-                    let s = ctx.val_slot_of(fv);
-                    ctx.try_ensure_slot(s)!;
-                    var p_abi = if user_pi < config.param_abis.len() {
-                        config.param_abis[user_pi].*
-                    } else if abi.is_c_abi() {
-                        let k = infer_c_abi_param_kind(graph, fv);
-                        Aarch64ParamAbi {
-                            kind: k,
-                            count: 1u8,
-                            align_bytes: k.elem_bytes().min(16u32).as(u8),
-                            is_variadic_anon: false,
-                        }
-                    } else {
-                        Aarch64ParamAbi.gpr()
-                    }
-                    if config.fixed_param_count is fc? do {
-                        if user_pi >= fc {
-                            p_abi.is_variadic_anon = true;
-                        }
-                    }
-                    ctx.try_set_slot_abi_kind(s, p_abi.kind)!;
-                    let loc = assigner.assign(p_abi);
-                    loc match {
-                        .gpr { first_reg, count: _ } => {
-                            ctx.bind_slot_gpr(s, abi.gp_args[first_reg.as(usize)].*, true, false);
-                        },
-                        .fpr { kind, first_reg, count } => {
-                            if count == 1u8 and kind == .vec128 {
-                                ctx.bind_slot_vec(s, abi.fp_args[first_reg.as(usize)].*, true, false);
-                            } else {
-                                pending_fp_slots.try_push(s)!;
-                                pending_fp_kinds.try_push(kind)!;
-                                pending_fp_first.try_push(first_reg)!;
-                                pending_fp_count.try_push(count)!;
-                            }
-                        },
-                        .stack { byte_offset, size_bytes, kind, count } => {
-                            let is_vec = kind == .vec128 and count == 1u8;
-                            let is_addr = count > 1u8;
-                            let home = if is_vec {
-                                ctx.try_ensure_vec_home_slot(s)!
-                            } else {
-                                ctx.try_ensure_home_slot(s)!
-                            }
-                            ctx
-                                .incoming_stack_params
-                                .try_push(
-                                    IncomingStackParam {
-                                        byte_offset: byte_offset,
-                                        size_bytes: size_bytes,
-                                        home_off: home,
-                                        is_vec: is_vec,
-                                        is_addr: is_addr,
-                                    },
-                                )!;
-                        },
-                    }
-                    user_pi += 1usize;
+    let entry_plan =
+        try_plan_entry_params<.A = A, .alloc = alloc>(
+            abi,
+            graph,
+            root_rid,
+            config.param_abis,
+            config.fixed_param_count,
+        )!;
+    for pi in 0usize..entry_plan.params.len() {
+        let item = entry_plan.params.get(pi).unwrap();
+        let s = ctx.val_slot_of(item.val);
+        ctx.try_ensure_slot(s)!;
+        ctx.try_set_slot_abi_kind(s, item.abi_kind)!;
+        item.loc match {
+            .gpr { first_reg, count: _ } => {
+                ctx.bind_slot_gpr(s, abi.gp_args[first_reg.as(usize)].*, true, false);
+            },
+            .fpr { kind, first_reg, count } => {
+                if count == 1u8 and kind == .vec128 {
+                    ctx.bind_slot_vec(s, abi.fp_args[first_reg.as(usize)].*, true, false);
+                } else {
+                    pending_fp_slots.try_push(s)!;
+                    pending_fp_kinds.try_push(kind)!;
+                    pending_fp_first.try_push(first_reg)!;
+                    pending_fp_count.try_push(count)!;
                 }
-            }
+            },
+            .stack { byte_offset, size_bytes, kind, count } => {
+                let is_vec = kind == .vec128 and count == 1u8;
+                let is_addr = count > 1u8;
+                let home = if is_vec {
+                    ctx.try_ensure_vec_home_slot(s)!
+                } else {
+                    ctx.try_ensure_home_slot(s)!
+                }
+                ctx
+                    .incoming_stack_params
+                    .try_push(
+                        IncomingStackParam {
+                            byte_offset: byte_offset,
+                            size_bytes: size_bytes,
+                            home_off: home,
+                            is_vec: is_vec,
+                            is_addr: is_addr,
+                        },
+                    )!;
+            },
         }
     }
 

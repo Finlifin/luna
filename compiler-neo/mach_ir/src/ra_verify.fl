@@ -53,6 +53,34 @@ impl SymVal {
     }
 }
 
+-- Meet two abstract symbolic values, recognizing that a rematerializable
+-- `holds(v)` carries the identical constant value as `remat_const(cid)` when
+-- `vreg_remat_const[v] == cid` (e.g. joining a call-free path with a post-call remat restore).
+fn symval_meet(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    a: SymVal,
+    b: SymVal,
+) -> SymVal where A :- Allocator, quote alloc: lift *A {
+    a match {
+        .holds(v) => {
+            if b is .remat_const(cid) do {
+                if func.vreg_remat_const.get(v.index()).unwrap_or(null) == cid {
+                    return .remat_const(cid);
+                }
+            }
+        },
+        .remat_const(cid) => {
+            if b is .holds(v) do {
+                if func.vreg_remat_const.get(v.index()).unwrap_or(null) == cid {
+                    return .remat_const(cid);
+                }
+            }
+        },
+        _ => {},
+    }
+    a.meet(b)
+}
+
 fn loc_index(loc: PhysLoc, slot_count: usize) -> ?usize {
     loc match {
         .reg { preg, pad: _ } => {
@@ -573,7 +601,7 @@ where
                 var changed = false;
                 for li in 0usize..total_locs {
                     let old = entry_states.get(succ_base + li).unwrap();
-                    let next = old.meet(cur_state.get(li).unwrap());
+                    let next = symval_meet(func, old, cur_state.get(li).unwrap());
                     if next != old {
                         entry_states.set(succ_base + li, next);
                         changed = true;
@@ -650,14 +678,13 @@ where
                     let obs = edge_state.get(li).unwrap();
 
                     -- Check the final symbolic value, including a possible
-                    -- scratch transfer and any subsequent overwrites.
-                    let satisfied_by_remat = if arg_loc.remat_token() is token? do {
-                        obs == .remat_const(token)
-                            and func.vreg_remat_const.get(arg_v.index()).unwrap_or(null).unwrap_or(u32.MAX)
-                                == token
-                    } else {
-                        false
-                    }
+                    -- scratch transfer, post-call remat restore, and any subsequent overwrites.
+                    let satisfied_by_remat =
+                        if func.vreg_remat_const.get(arg_v.index()).unwrap_or(null) is token? do {
+                            obs == .remat_const(token)
+                        } else {
+                            false
+                        }
                     if not satisfied_by_remat and obs != .holds(canon_arg) {
                         return error VerifyAllocErr.PhiEdgeMismatch {
                             from_block: bi.as(u32),
@@ -678,7 +705,7 @@ where
             var changed = false;
             for li in 0usize..total_locs {
                 let old = entry_states.get(succ_base + li).unwrap();
-                let next = old.meet(edge_state.get(li).unwrap());
+                let next = symval_meet(func, old, edge_state.get(li).unwrap());
                 if next != old {
                     entry_states.set(succ_base + li, next);
                     changed = true;

@@ -27,6 +27,7 @@ use luna_mach_ir.{
     MachInstId,
     MachOperand,
     PhysLoc,
+    RegClass,
     SpillSlotId,
     VReg,
 }
@@ -1048,6 +1049,42 @@ enum RematRecipe {
     imm32(u32),
     imm64(u64),
     frame { base: MachOperand, disp: i32 },
+    vec_zero(RegClass),
+    vec_ones_z,
+    vec_splat_z { value: u64, elem_bytes: u8 },
+}
+
+fn scalar_const_recipe_u64(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    id: MachInstId,
+) -> ?u64
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    let row = func.inst_row(id)?;
+    let flags = row.flags;
+    return null while row.mem_chain != 0u16
+        or not flags.is_remat
+        or flags.is_call
+        or flags.is_terminator
+        or flags.has_mem_read
+        or flags.has_mem_write
+        or flags.has_side_effect
+        or flags.defs_flags
+        or flags.uses_flags;
+    let ops = func.inst_operands(id);
+    return null while ops.len() != 2usize
+        or ops[0usize].*.role != .def_vreg
+        or ops[0usize].*.reg_class != .gpr64;
+    let source = ops[1usize].*;
+    if row.opcode == X86MachOp.mov_ri32.code() and source.role == .imm32 {
+        return source.payload.as(u64);
+    }
+    if row.opcode == X86MachOp.mov_ri64.code() and source.role == .imm64_idx {
+        return func.imm64_pool.get(source.payload.as(usize));
+    }
+    null
 }
 
 fn remat_recipe(func: *MachFunc<.A = A, .allocator = alloc>, id: MachInstId) -> ?RematRecipe
@@ -1066,9 +1103,44 @@ where
         or flags.defs_flags
         or flags.uses_flags;
     let ops = func.inst_operands(id);
-    return null while ops.len() < 2usize
-        or ops[0usize].*.role != .def_vreg
-        or ops[0usize].*.reg_class != .gpr64;
+    return null while ops.is_empty() or ops[0usize].*.role != .def_vreg;
+    let dst_cls = ops[0usize].*.reg_class;
+    if dst_cls == .vec512 or dst_cls == .vec256 or dst_cls == .vec128 {
+        if ops.len() == 1usize and flags.is_remat {
+            if row.opcode == X86MachOp.vpxor_zero_z.code() and dst_cls == .vec512 {
+                return .vec_zero(.vec512);
+            }
+            if row.opcode == X86MachOp.vpternlogd_ones_z.code() and dst_cls == .vec512 {
+                return .vec_ones_z;
+            }
+            if
+                row.opcode == X86MachOp.vpxor_zero_x.code()
+                    and (dst_cls == .vec128 or dst_cls == .vec256)
+            {
+                return .vec_zero(dst_cls);
+            }
+        }
+        if
+            ops.len() == 2usize
+                and dst_cls == .vec512
+                and ops[1usize].*.role == .use_vreg
+                and ops[1usize].*.reg_class == .gpr64
+        {
+            let elem_bytes = when {
+                row.opcode == X86MachOp.vpbroadcastb_zr.code() => 1u8,
+                row.opcode == X86MachOp.vpbroadcastw_zr.code() => 2u8,
+                row.opcode == X86MachOp.vpbroadcastd_zr.code() => 4u8,
+                row.opcode == X86MachOp.vpbroadcastq_zr.code() => 8u8,
+                else => return null,
+            }
+            let src_v = ops[1usize].*.as_vreg()?;
+            let def_id = func.vreg_def_inst.get(src_v.index()).unwrap_or(null)?;
+            let val = scalar_const_recipe_u64(func, def_id)?;
+            return .vec_splat_z { value: val, elem_bytes: elem_bytes };
+        }
+        return null;
+    }
+    return null while ops.len() < 2usize or dst_cls != .gpr64;
     let source = ops[1usize].*;
     if row.opcode == X86MachOp.lea_disp.code() {
         return null while source.role != .mem_slot or source.payload.as(usize) >= func.spill_slot_count();
@@ -1088,8 +1160,8 @@ where
 }
 
 -- Assign tokens after SSA propagation. Keep complete small literals
--- inline. Larger constants and frame references need their defining
--- instruction, so only mark them when the consumer accepts recipes.
+-- inline. Larger constants, frame references, and constant vector splats
+-- need their defining instruction, so only mark them when the consumer accepts recipes.
 pub fn mark_immediate_remats(func: *MachFunc<.A = A, .allocator = alloc>, .recipes: bool = false)
 where
     A :- Allocator,
@@ -1101,8 +1173,15 @@ where
         for i in 0usize..func.block_inst_slice(block).len() {
             let id = func.block_inst_slice(block)[i].*;
             let row = func.inst_row(id).unwrap();
+            let is_vec_broadcast =
+                recipes
+                    and (row.opcode == X86MachOp.vpbroadcastb_zr.code()
+                        or row.opcode == X86MachOp.vpbroadcastw_zr.code()
+                        or row.opcode == X86MachOp.vpbroadcastd_zr.code()
+                        or row.opcode == X86MachOp.vpbroadcastq_zr.code());
             continue while not row.flags.is_remat
-                and not (recipes and row.opcode == X86MachOp.lea_disp.code());
+                and not (recipes and row.opcode == X86MachOp.lea_disp.code())
+                and not is_vec_broadcast;
             let recipe? = remat_recipe(func, id) else { continue; }
             let v? = func.inst_operands(id)[0usize].*.as_vreg() else { continue; }
             if recipe is .imm32(value) do {

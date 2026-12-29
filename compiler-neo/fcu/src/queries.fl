@@ -510,11 +510,13 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
     }
 
     fn cached_body(*self, id: DeclId) -> &self.decls.storage ?BodyRead {
-        let guard = self.decls.storage.read();
-        let cols = unsafe { guard.as_ptr() }
-        let slot = cols.cached_body_slot(id)?;
-        let body = cols.body_arc(slot)?;
-        BodyRead { body: body }
+        let entry = do {
+            let guard = self.decls.storage.read();
+            let cols = unsafe { guard.as_ptr() }
+            let slot = cols.cached_body_slot(id)?;
+            cols.body_snapshot(slot)?
+        }
+        BodyRead { body: entry.acquire_reader() }
     }
 
     pub fn evict_upstream_bodies(*self) -> !AllocErr usize

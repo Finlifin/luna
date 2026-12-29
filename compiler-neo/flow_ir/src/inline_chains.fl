@@ -34,6 +34,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(g, g.all_views()) and std.mem.alloc_effect(alloc),
 {
     var table = Vec<Origin, .A = A, .allocator = alloc>.try_with_capacity(g.state_chain_count())!;
     var has_private = false;

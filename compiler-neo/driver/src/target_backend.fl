@@ -65,11 +65,7 @@ use native_pipeline_codegen.{
     emit_user_x86,
 }
 use native_pipeline_lower.{LoweredFlowUnit, LoweredSession}
-use native_rt.{
-    PulledRtSummary,
-    pull_required_rt_cgus_aarch64,
-    pull_required_rt_cgus_x86_64,
-}
+use native_rt.{PulledRtSummary, pull_required_rt_cgus_aarch64, pull_required_rt_cgus_x86_64}
 use requests.{BackendKind, CpuName, DriverErr, SessionOptions, TargetCpuProfile}
 use std.prelude.*;
 
@@ -206,7 +202,8 @@ pub pure fn features_for_target(
     backend: BackendKind,
     target: TargetSpec,
     cpu: TargetCpuProfile,
-) -> PipelineIsaMask = pipeline_features_for_target(backend, target, cpu);
+) -> PipelineIsaMask =
+    pipeline_features_for_target(backend, target, cpu);
 
 -- Build and pin a content-addressed `TuningSnapshot` once per session from
 -- `hardware_kit` + `hardware_llvm_tables`, strictly decoupled from ISA legality.
@@ -223,7 +220,11 @@ pub fn microarch_for_options(opts: SessionOptions) -> MicroArchProfile {
 
 -- Keep the atom context aligned with the actual emitter and hydration
 -- defaults. Native Mach-O executables are PIE, ELF defaults to ET_EXEC.
-fn atom_build(opts: SessionOptions, backend: BackendKind) -> luna_base.Digest128 {
+fn atom_build_with_scale(
+    opts: SessionOptions,
+    backend: BackendKind,
+    inline_scale: u32,
+) -> luna_base.Digest128 {
     let resolved = native_attrs.resolve_cpu(opts);
     let isa = effective_isa_features_for(backend, resolved);
     let tuning = hardware_tuning.build_tuning_snapshot(resolved, isa);
@@ -243,8 +244,18 @@ fn atom_build(opts: SessionOptions, backend: BackendKind) -> luna_base.Digest128
         separate_debug: resolved.separate_debug,
         tuning_digest: tuning.tuning_digest,
     }
-    input.digest()
+    let base = input.digest();
+    return base while inline_scale <= 1u32;
+    var h = luna_base.FastHasher128.new();
+    h.write_str("luna.atom_build.inline_scale.v1");
+    let raw = base.bytes;
+    h.write_bytes(raw.as_slice());
+    h.write_u32(inline_scale);
+    h.finish_128()
 }
+
+fn atom_build(opts: SessionOptions, backend: BackendKind) -> luna_base.Digest128 =
+    atom_build_with_scale(opts, backend, native_inline.inline_budget_scale());
 
 pub pure fn data_abs64_reloc_kind(target: TargetSpec) -> u32 {
     target.arch match {
@@ -559,30 +570,12 @@ test target_backend_features_mnemonics_and_reloc_specs {
         pointer_bits: 32u8,
     }
 
+    std.panic.assert_eq(features_for_target(.max_opt, arm, .baseline), PipelineIsaMask.AARCH64_BASELINE);
     std
         .panic
-        .assert_eq(
-            features_for_target(.max_opt, arm, .baseline),
-            PipelineIsaMask.AARCH64_BASELINE,
-        );
-    std
-        .panic
-        .assert_eq(
-            features_for_target(.max_opt, arm, .neoverse_v2),
-            PipelineIsaMask.AARCH64_NEOVERSE_V2,
-        );
-    std
-        .panic
-        .assert_eq(
-            features_for_target(.max_opt, x86, .baseline),
-            PipelineIsaMask.X86_64_BASELINE,
-        );
-    std
-        .panic
-        .assert_eq(
-            features_for_target(.wasm, wasm, .baseline),
-            PipelineIsaMask.WASM32_MAX_PHASE1,
-        );
+        .assert_eq(features_for_target(.max_opt, arm, .neoverse_v2), PipelineIsaMask.AARCH64_NEOVERSE_V2);
+    std.panic.assert_eq(features_for_target(.max_opt, x86, .baseline), PipelineIsaMask.X86_64_BASELINE);
+    std.panic.assert_eq(features_for_target(.wasm, wasm, .baseline), PipelineIsaMask.WASM32_MAX_PHASE1);
 
     std.panic.assert_eq(isa_mnemonic_for_target(x86, 0u16), x86_opcode_mnemonic(0u16));
     std.panic.assert_eq(isa_mnemonic_for_target(arm, 0u16), aarch64_opcode_mnemonic(0u16));
@@ -679,4 +672,12 @@ test atom_build_tracks_active_target_features_build_mode_and_backend {
     let snap_skl = resolve_tuning_snapshot(tune_skylake);
     std.panic.assert(snap_z4.tuning_digest != snap_skl.tuning_digest);
     std.panic.assert(atom_build(tune_zen4, .max_opt) != atom_build(tune_skylake, .max_opt));
+
+    -- Changing `LUNA_INLINE_SCALE` must invalidate `atom_build` cache keys.
+    let s1 = atom_build_with_scale(tune_zen4, .max_opt, 1u32);
+    let s2 = atom_build_with_scale(tune_zen4, .max_opt, 2u32);
+    let s4 = atom_build_with_scale(tune_zen4, .max_opt, 4u32);
+    std.panic.assert(s1 != s2);
+    std.panic.assert(s2 != s4);
+    std.panic.assert(s1 != s4);
 }

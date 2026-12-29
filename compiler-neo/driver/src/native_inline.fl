@@ -1,4 +1,14 @@
 -- Schedule cross-unit inlining and target-aware optimization passes.
+use luna_base.{DeclId, Digest128, SymId, TargetSpec}
+use luna_egraph.{
+    CertifiedRuleMask,
+    SaturationBudget,
+    StatewalkExtractorConfig,
+    apply_aegraph_to_flow,
+    apply_statewalk_extraction_to_flow,
+    build_phase1_certified_rule_pool,
+}
+use luna_fcu.Fcu;
 use luna_flow_ir.native_inline.{
     CALLER_GROWTH_LIMIT,
     EarlyBody,
@@ -10,21 +20,6 @@ use luna_flow_ir.native_inline.{
     try_splice_callee_graph,
     try_splice_single_call,
 }
-use luna_base.{
-    DeclId,
-    Digest128,
-    SymId,
-    TargetSpec,
-}
-use luna_egraph.{
-    CertifiedRuleMask,
-    SaturationBudget,
-    StatewalkExtractorConfig,
-    apply_aegraph_to_flow,
-    apply_statewalk_extraction_to_flow,
-    build_phase1_certified_rule_pool,
-}
-use luna_fcu.Fcu;
 use luna_flow_ir.{
     DEFAULT_INLINE_COST_BUDGET,
     DceConfig,
@@ -51,6 +46,7 @@ use luna_flow_ir.{
     eliminate_partial_redundancies_with_lospre,
     hoist_loop_invariants_with_lospre,
     if_convert_pure_gammas,
+    is_hot_inline_profitable,
     optimize_tail_calls_and_tre,
     promote_stack_slots_to_ssa,
     reduce_loop_strides,
@@ -62,18 +58,27 @@ use luna_flow_ir.{
     verify_flow_graph,
 }
 use luna_iir.IirUnit;
-use luna_pipeline.{
-    AugmentPlan,
-    IsaFeatureMask as PipelineIsaMask,
-    OptProfile,
-}
-use luna_pool.{
-    SemanticPool,
-}
+use luna_pipeline.{AugmentPlan, IsaFeatureMask as PipelineIsaMask, OptProfile}
+use luna_pool.{SemanticPool}
 use requests.DriverErr;
 use std.prelude.*;
 
-fn fail_midend(fc: ?*Fcu, decl: DeclId, stage: str, detail: str) -> DriverErr {
+struct MidendErrInfo {
+    stage: str,
+    detail: String,
+}
+
+fn fail_midend(
+    fc: ?*Fcu,
+    decl: DeclId,
+    stage: str,
+    detail: str,
+    .err_out: ?*MidendErrInfo = null,
+) -> DriverErr {
+    if err_out is slot? do {
+        slot.* = MidendErrInfo { stage: stage, detail: String.from_str(detail) }
+        return DriverErr.CompilationFailed;
+    }
     if fc is unit? do {
         return codegen.failure(unit, decl, stage, detail);
     }
@@ -125,34 +130,43 @@ fn pre_inline_clean_flow(
     ptr_bytes: u32,
     .fc: ?*Fcu = null,
     .tuning: ?luna_pipeline.TuningSnapshot = null,
+    .inline_scale: u32 = inline_budget_scale(),
+    .err_out: ?*MidendErrInfo = null,
 ) -> !DriverErr void {
     return while profile == .debug;
     let decl = graph.physical_key.*.decl;
     let _m2r = promote_stack_slots_to_ssa(graph, .pointer_bytes = ptr_bytes)! {
         e => {
             let dmsg = std.fmt.format("pre-inline mem2reg failed: {}", e'tag_name);
-            return error fail_midend(fc, decl, "max-opt pre-inline", dmsg.as_str());
+            return error fail_midend(fc, decl, "max-opt pre-inline", dmsg.as_str(), .err_out = err_out);
         },
     }
     let _ifc = if_convert_pure_gammas(graph, .fold_identity = true, .tuning = tuning)! {
         e => {
             let dmsg = std.fmt.format("pre-inline if_convert failed: {}", e'tag_name);
-            return error fail_midend(fc, decl, "max-opt pre-inline", dmsg.as_str());
+            return error fail_midend(fc, decl, "max-opt pre-inline", dmsg.as_str(), .err_out = err_out);
         },
     }
 
     -- Discard unreachable exits and constant-folded branches before
     -- testing the single-return invariant of the structured graph splicer
     -- and re-pricing callers in the next Inline -> Simplify -> Re-inline round.
-    if profile == .max_opt and graph.node_count() <= 2048usize.wrapping_mul(inline_budget_scale().as(usize)) {
+    if profile == .max_opt and graph.node_count() <= 2048usize.wrapping_mul(inline_scale.as(usize)) {
         let _ = run_flow_sccp_and_copy_prop(graph, SccpConfig.DEFAULT)! {
-            e => return error fail_midend(fc, decl, "max-opt pre-inline sccp", e'tag_name),
+            e =>
+                return error fail_midend(
+                    fc,
+                    decl,
+                    "max-opt pre-inline sccp",
+                    e'tag_name,
+                    .err_out = err_out,
+                ),
         }
     }
     let _dce = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
         e => {
             let dmsg = std.fmt.format("pre-inline dce failed: {}", e'tag_name);
-            return error fail_midend(fc, decl, "max-opt pre-inline", dmsg.as_str());
+            return error fail_midend(fc, decl, "max-opt pre-inline", dmsg.as_str(), .err_out = err_out);
         },
     }
     if timings.opt_enabled() {
@@ -191,16 +205,19 @@ fn run_cross_cgu_inlining_round(
     .caller_component: ?u32 = null,
     .previous_end: usize = 0usize,
     .allow_wrapper: bool = true,
+    .inline_scale: u32 = inline_budget_scale(),
+    .inlined_callees: ?*Vec<usize> = null,
 ) -> !DriverErr InlineRoundResult
 where
-    requires separated(union_view(caller, pool, changed_at), early)
-        and separated(changed_at, callee_graphs)
-        and inline_graphs_separated(pool, caller, callee_graphs),
+    requires
+        separated(union_view(caller, pool, changed_at), early)
+            and separated(changed_at, callee_graphs)
+            and inline_graphs_separated(pool, caller, callee_graphs),
 {
     let profile = caller_plan.profile.*.unwrap_or(.debug);
     return InlineRoundResult { inlined: 0u32, frame_est: caller_frame_est } while profile == .debug;
 
-    let scale = inline_budget_scale();
+    let scale = inline_scale;
     var round_inlined: u32 = 0u32;
     var frame_est = caller_frame_est;
     let scan_nodes = caller.node_count();
@@ -228,8 +245,8 @@ where
         continue while i < previous_end and changed_at.get(si).unwrap() < round;
         let in_loop = region_is_inside_loop(caller, hot.region);
         let callee_sum = summaries.get_ref(si).unwrap();
-        dep_hashes.push(callee_sum.summary_hash.*);
         continue while callee_sum.callee_key.* == caller.physical_key.*;
+        dep_hashes.push(callee_sum.summary_hash.*);
         let before = caller.node_count();
         let tiny_hot = callee_sum.is_tiny_hot_accessor();
         let discounted =
@@ -302,7 +319,8 @@ where
                                 3usize
                             } else {
                                 1usize
-                            }).wrapping_mul(scale.as(usize)),
+                            })
+                                .wrapping_mul(scale.as(usize)),
                         );
                     if allow_wrapper and profile == .max_opt {
                         splice_res match {
@@ -373,6 +391,248 @@ where
             }
         }
         if did_splice {
+            if inlined_callees is spliced? do {
+                spliced.push(si);
+            }
+            live = live.saturating_add(caller.node_count() - before).saturating_sub(1usize);
+            round_inlined += 1u32;
+            frame_est = frame_est.saturating_add(delta);
+        }
+    }
+    InlineRoundResult { inlined: round_inlined, frame_est: frame_est }
+}
+
+-- Thread-safe variant for bottom-up SCC wave parallelism: never mutates shared
+-- `callee_graphs` or `early` vectors. Snapshots a callee graph privately ONLY
+-- after it passes the profitability/specialization preflight gate.
+fn run_cross_cgu_inlining_round_frozen(
+    pool: *SemanticPool,
+    caller: *FlowGraph,
+    caller_imports: *Vec<SymId>,
+    metas: Slice<native_pipeline_lower.LoweredFlowMeta>,
+    pending: *Vec<SymId>,
+    caller_plan: *AugmentPlan,
+    caller_features: FlowIsaMask,
+    caller_is_cold: bool,
+    caller_frame_est: u32,
+    positions: *std.collections.HashMap<SymId, usize>,
+    callee_graphs: Slice<?FlowGraph>,
+    summaries: Slice<InlineSummary>,
+    dep_hashes: *Vec<Digest128>,
+    early: Slice<EarlyBody>,
+    round: u32,
+    .caller_component: ?u32 = null,
+    .previous_end: usize = 0usize,
+    .allow_wrapper: bool = true,
+    .inline_scale: u32 = inline_budget_scale(),
+    .inlined_callees: ?*Vec<usize> = null,
+) -> !DriverErr InlineRoundResult
+where
+    requires
+        separated(
+            union_view(caller, pending, dep_hashes, inlined_callees'reach),
+            union_view(
+                pool,
+                caller_imports,
+                metas,
+                caller_plan,
+                positions,
+                callee_graphs,
+                summaries,
+                early,
+            ),
+        )
+            and separated(caller, pending)
+            and separated(caller, dep_hashes)
+            and separated(caller, inlined_callees'reach)
+            and separated(pending, dep_hashes)
+            and separated(pending, inlined_callees'reach)
+            and separated(dep_hashes, inlined_callees'reach),
+{
+    let profile = caller_plan.profile.*.unwrap_or(.debug);
+    return InlineRoundResult { inlined: 0u32, frame_est: caller_frame_est } while profile == .debug;
+
+    let scale = inline_scale;
+    var round_inlined: u32 = 0u32;
+    var frame_est = caller_frame_est;
+    let scan_nodes = caller.node_count();
+    var live = 0usize;
+    if profile == .max_opt {
+        for n in 0usize..scan_nodes {
+            let id = FlowNodeId.from_index(n).unwrap();
+            if not caller.flags_of(id).unwrap().is_dead {
+                live += 1usize;
+            }
+        }
+    }
+    for i in 0usize..scan_nodes {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot? = caller.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead or hot.op != .apply_direct;
+        let pkt? = caller.decode_packet(nid) else { continue; }
+        let imp_idx = caller.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+        continue while imp_idx >= caller_imports.len();
+        let callee_sym = caller_imports[imp_idx].*;
+        let si? = positions.get(callee_sym) else { continue; }
+        continue while caller_component.is_some() and caller_component == metas[si].component.*;
+
+        continue while i < previous_end and metas[si].changed_at.* < round;
+        let in_loop = region_is_inside_loop(caller, hot.region);
+        let callee_sum = summaries[si];
+        continue while callee_sum.callee_key.* == caller.physical_key.*;
+        dep_hashes.push(callee_sum.summary_hash.*);
+        let before = caller.node_count();
+        let tiny_hot = callee_sum.is_tiny_hot_accessor();
+        let discounted =
+            profile == .max_opt
+                and not caller_is_cold
+                and not callee_sum.is_recursive.*
+                and (metas[si].direct_calls.* == 1u32 or has_specializable_argument(caller, nid));
+        var available = if profile == .max_opt {
+            scaled_site_budget(live, in_loop, discounted, scale)
+        } else {
+            DEFAULT_INLINE_COST_BUDGET.wrapping_mul(scale)
+        }
+
+        if
+            profile == .max_opt
+                and not in_loop
+                and not tiny_hot
+                and metas[si].direct_calls.* > 1u32
+                and callee_sum.hint.* != .always
+        {
+            let cold_cap = (if discounted { 64u32 } else { 48u32 }).wrapping_mul(scale);
+            if available > cold_cap {
+                available = cold_cap;
+            }
+        }
+        let tiny_priority =
+            profile == .max_opt
+                and tiny_hot
+                and not caller_is_cold
+                and live < 2usize.wrapping_mul(CALLER_GROWTH_LIMIT).wrapping_mul(scale.as(usize))
+                and (in_loop or callee_sum.is_tiny_nonloop_leaf());
+        continue while available == 0u32 and callee_sum.hint.* != .always and not tiny_priority;
+        let cfg = InlineGateConfig {
+            caller_features: caller_features,
+            caller_budget: FrameBudget {
+                current_est_bytes: frame_est,
+                certified_max_bytes: caller_plan.max_frame_bytes.*,
+            },
+            caller_is_cold: caller_is_cold,
+            current_depth: round,
+            cost_budget: available,
+        }
+        var did_splice = false;
+        if si < callee_graphs.len() {
+            if callee_graphs[si] is cg_ref? do {
+                let want_splice = is_hot_inline_profitable(callee_sum, cfg, in_loop);
+                var want_spec = false;
+                if not want_splice and allow_wrapper and profile == .max_opt {
+                    if
+                        cg_ref.region_count() > 1usize
+                            and not callee_sum.is_recursive.*
+                            and cg_ref.node_count() <= 2usize * DEFAULT_INLINE_COST_BUDGET.as(usize)
+                    {
+                        var preflight = cfg;
+                        preflight.cost_budget = u32.MAX;
+                        want_spec = is_hot_inline_profitable(callee_sum, preflight, in_loop);
+                    }
+                }
+                if want_splice or want_spec {
+                    var callee_flow = cg_ref.try_snapshot()! {
+                        _ => return error DriverErr.CompilationFailed,
+                    }
+                    let is_always = callee_sum.hint.* == .always;
+                    var splice_res =
+                        try_splice_callee_graph(
+                            pool,
+                            caller,
+                            nid,
+                            callee_flow.ref,
+                            callee_sum,
+                            cfg,
+                            in_loop,
+                            metas[si].import_syms.as_slice(),
+                            caller_imports.as_slice(),
+                            pending,
+                            .allow_wrapper = allow_wrapper or is_always,
+                            .call_limit = (if is_always {
+                                4usize
+                            } else if in_loop {
+                                3usize
+                            } else {
+                                1usize
+                            })
+                                .wrapping_mul(scale.as(usize)),
+                        );
+                    if allow_wrapper and profile == .max_opt {
+                        splice_res match {
+                            ok! => {
+                                if not ok {
+                                    splice_res =
+                                        try_specialized_call(
+                                            pool,
+                                            caller,
+                                            nid,
+                                            callee_flow.ref,
+                                            callee_sum,
+                                            cfg,
+                                            in_loop,
+                                            metas[si].import_syms.as_slice(),
+                                            caller_imports.as_slice(),
+                                            pending,
+                                        );
+                                }
+                            },
+                            error _ => {},
+                        }
+                    }
+                    did_splice = splice_res! {
+                        _ => return error DriverErr.CompilationFailed,
+                    }
+                }
+            }
+        }
+        if not did_splice {
+            did_splice = try_splice_single_call(pool, caller, nid, callee_sum, cfg, in_loop)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+        }
+        var delta = callee_sum.est_frame_delta_bytes.*;
+        if not did_splice and allow_wrapper and profile == .max_opt {
+            if metas[si].early_idx.* is ei? do {
+                let old_ref = early[ei];
+                dep_hashes.push(old_ref.summary.summary_hash.*);
+                if is_hot_inline_profitable(old_ref.summary, cfg, in_loop) {
+                    var old_graph = old_ref.graph.try_snapshot()! {
+                        _ => return error DriverErr.CompilationFailed,
+                    }
+                    let attempt =
+                        try_splice_callee_graph(
+                            pool,
+                            caller,
+                            nid,
+                            old_graph.ref,
+                            old_ref.summary,
+                            cfg,
+                            in_loop,
+                            metas[si].import_syms.as_slice(),
+                            caller_imports.as_slice(),
+                            pending,
+                            .call_limit = if in_loop { 3usize } else { 1usize },
+                        );
+                    delta = old_ref.summary.est_frame_delta_bytes.*;
+                    did_splice = attempt! {
+                        _ => return error DriverErr.CompilationFailed,
+                    }
+                }
+            }
+        }
+        if did_splice {
+            if inlined_callees is spliced? do {
+                spliced.push(si);
+            }
             live = live.saturating_add(caller.node_count() - before).saturating_sub(1usize);
             round_inlined += 1u32;
             frame_est = frame_est.saturating_add(delta);
@@ -387,6 +647,8 @@ struct MidendRules {
     target: PipelineIsaMask,
     cached: ?CertifiedRuleMask,
 }
+
+derive Clone, Copy for MidendRules;
 
 impl MidendRules {
     fn new(target: PipelineIsaMask) -> Self = Self { target: target, cached: null }
@@ -448,6 +710,7 @@ fn optimize_flow_midend(
     .fc: ?*Fcu = null,
     .target: TargetSpec = TargetSpec.host_x86_64_linux(),
     .tuning: ?luna_pipeline.TuningSnapshot = null,
+    .err_out: ?*MidendErrInfo = null,
 ) -> !DriverErr void {
     return while profile == .debug;
     let eff_tuning = tuning.unwrap_or(luna_pipeline.TuningSnapshot.for_target(target));
@@ -459,41 +722,41 @@ fn optimize_flow_midend(
     let _m2r = promote_stack_slots_to_ssa(graph, .pointer_bytes = ptr_bytes)! {
         e => {
             let dmsg = std.fmt.format("promote_stack_slots_to_ssa failed: {}", e'tag_name);
-            return error fail_midend(fc, decl, "max-opt mem2reg", dmsg.as_str());
+            return error fail_midend(fc, decl, "max-opt mem2reg", dmsg.as_str(), .err_out = err_out);
         },
     }
 
     let _ho_dosl = refine_ho_dosl_chains(graph)! {
         e => {
             let dmsg = std.fmt.format("refine_ho_dosl_chains failed: {}", e'tag_name);
-            return error fail_midend(fc, decl, "max-opt ho_dosl", dmsg.as_str());
+            return error fail_midend(fc, decl, "max-opt ho_dosl", dmsg.as_str(), .err_out = err_out);
         },
     }
 
     let _ifc = if_convert_pure_gammas(graph, .fold_identity = true, .tuning = eff_tuning)! {
         e => {
             let dmsg = std.fmt.format("if_convert_pure_gammas failed: {}", e'tag_name);
-            return error fail_midend(fc, decl, "max-opt if_convert", dmsg.as_str());
+            return error fail_midend(fc, decl, "max-opt if_convert", dmsg.as_str(), .err_out = err_out);
         },
     }
 
     let _sccp_pre = run_flow_sccp_and_copy_prop(graph, SccpConfig.DEFAULT)! {
         e => {
             let dmsg = std.fmt.format("run_flow_sccp_and_copy_prop pre failed: {}", e'tag_name);
-            return error fail_midend(fc, decl, "max-opt sccp_pre", dmsg.as_str());
+            return error fail_midend(fc, decl, "max-opt sccp_pre", dmsg.as_str(), .err_out = err_out);
         },
     }
 
     let _dce_pre = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
         e => {
             let dmsg = std.fmt.format("eliminate_dead_flow_nodes pre failed: {}", e'tag_name);
-            return error fail_midend(fc, decl, "max-opt dce_pre", dmsg.as_str());
+            return error fail_midend(fc, decl, "max-opt dce_pre", dmsg.as_str(), .err_out = err_out);
         },
     }
 
     let pool: ?*SemanticPool = if fc is unit? do { unit.pool } else { null }
     let snapshot = luna_egraph.IntegerSnapshot.try_capture(graph, pool)! {
-        e => return error fail_midend(fc, decl, "integer domains", e'tag_name),
+        e => return error fail_midend(fc, decl, "integer domains", e'tag_name, .err_out = err_out),
     }
     let integers = luna_egraph.IntegerContext { snapshot: snapshot.ref, pointer_bits: ptr_bytes * 8u32 }
     if profile == .o1 {
@@ -505,7 +768,7 @@ fn optimize_flow_midend(
         )! {
             e => {
                 let dmsg = std.fmt.format("apply_aegraph_to_flow failed: {}", e'tag_name);
-                return error fail_midend(fc, decl, "max-opt aegraph", dmsg.as_str());
+                return error fail_midend(fc, decl, "max-opt aegraph", dmsg.as_str(), .err_out = err_out);
             },
         }
     } else {
@@ -523,7 +786,7 @@ fn optimize_flow_midend(
         )! {
             e => {
                 let dmsg = std.fmt.format("apply_statewalk_extraction_to_flow failed: {}", e'tag_name);
-                return error fail_midend(fc, decl, "max-opt statewalk", dmsg.as_str());
+                return error fail_midend(fc, decl, "max-opt statewalk", dmsg.as_str(), .err_out = err_out);
             },
         }
     }
@@ -531,7 +794,7 @@ fn optimize_flow_midend(
     let _dce_post = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
         e => {
             let dmsg = std.fmt.format("eliminate_dead_flow_nodes post failed: {}", e'tag_name);
-            return error fail_midend(fc, decl, "max-opt dce_post", dmsg.as_str());
+            return error fail_midend(fc, decl, "max-opt dce_post", dmsg.as_str(), .err_out = err_out);
         },
     }
 
@@ -540,7 +803,7 @@ fn optimize_flow_midend(
     let _tco = optimize_tail_calls_and_tre(graph, tco_cfg)! {
         e => {
             let dmsg = std.fmt.format("optimize_tail_calls_and_tre failed: {}", e'tag_name);
-            return error fail_midend(fc, decl, "max-opt tco", dmsg.as_str());
+            return error fail_midend(fc, decl, "max-opt tco", dmsg.as_str(), .err_out = err_out);
         },
     }
 
@@ -551,10 +814,11 @@ fn optimize_flow_midend(
     -- the second path-sensitive pass consumes equivalent predicates.
     if profile == .max_opt or profile == .release_safe {
         rotated = rotate_pretested_loops(graph)! {
-            e => return error fail_midend(fc, decl, "max-opt loop rotation", e'tag_name),
+            e =>
+                return error fail_midend(fc, decl, "max-opt loop rotation", e'tag_name, .err_out = err_out),
         }
         let _ = eliminate_local_redundancies(graph)! {
-            e => return error fail_midend(fc, decl, "max-opt local cse", e'tag_name),
+            e => return error fail_midend(fc, decl, "max-opt local cse", e'tag_name, .err_out = err_out),
         }
     }
 
@@ -562,19 +826,26 @@ fn optimize_flow_midend(
         let _sccp_post = run_flow_sccp_and_copy_prop(graph, SccpConfig.DEFAULT)! {
             e => {
                 let dmsg = std.fmt.format("run_flow_sccp_and_copy_prop post failed: {}", e'tag_name);
-                return error fail_midend(fc, decl, "max-opt sccp_post", dmsg.as_str());
+                return error fail_midend(fc, decl, "max-opt sccp_post", dmsg.as_str(), .err_out = err_out);
             },
         }
         if rotated != 0usize {
             let simplified = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
-                e => return error fail_midend(fc, decl, "max-opt rotated guards", e'tag_name),
+                e =>
+                    return error fail_midend(
+                        fc,
+                        decl,
+                        "max-opt rotated guards",
+                        e'tag_name,
+                        .err_out = err_out,
+                    ),
             }
             rotated_guards = simplified.loop_guards_eliminated;
         }
         let post_live = analyze_flow_liveness(graph)! {
             e => {
                 let dmsg = std.fmt.format("analyze_flow_liveness failed: {}", e'tag_name);
-                return error fail_midend(fc, decl, "max-opt liveness", dmsg.as_str());
+                return error fail_midend(fc, decl, "max-opt liveness", dmsg.as_str(), .err_out = err_out);
             },
         }
         let _hoist = hoist_loop_invariants_with_lospre(
@@ -585,14 +856,14 @@ fn optimize_flow_midend(
         )! {
             e => {
                 let dmsg = std.fmt.format("hoist_loop_invariants_with_lospre failed: {}", e'tag_name);
-                return error fail_midend(fc, decl, "max-opt licm", dmsg.as_str());
+                return error fail_midend(fc, decl, "max-opt licm", dmsg.as_str(), .err_out = err_out);
             },
         }
         let _pre = eliminate_partial_redundancies_with_lospre(graph, PreConfig.for_target(target))! {
             e => {
                 let dmsg =
                     std.fmt.format("eliminate_partial_redundancies_with_lospre failed: {}", e'tag_name);
-                return error fail_midend(fc, decl, "max-opt pre", dmsg.as_str());
+                return error fail_midend(fc, decl, "max-opt pre", dmsg.as_str(), .err_out = err_out);
             },
         }
         var counters = timings.OptStats {
@@ -614,10 +885,21 @@ fn optimize_flow_midend(
                     _ => false,
                 });
         if simd_enabled {
-            let _vloop = auto_vectorize_loops(graph, .config = vec_cfg, .tuning = eff_tuning, .isa = active_features)! {
+            let _vloop = auto_vectorize_loops(
+                graph,
+                .config = vec_cfg,
+                .tuning = eff_tuning,
+                .isa = active_features,
+            )! {
                 e => {
                     let dmsg = std.fmt.format("auto_vectorize_loops failed: {}", e'tag_name);
-                    return error fail_midend(fc, decl, "max-opt loop_vec", dmsg.as_str());
+                    return error fail_midend(
+                        fc,
+                        decl,
+                        "max-opt loop_vec",
+                        dmsg.as_str(),
+                        .err_out = err_out,
+                    );
                 },
             }
             counters.loops = _vloop.loops_vectorized;
@@ -629,33 +911,60 @@ fn optimize_flow_midend(
             counters.blocked_by_alias = _vloop.skipped_aliasing;
             counters.blocked_by_trap_or_purity = _vloop.skipped_purity_or_trap;
         }
-        let unroll_cfg = UnrollConfig.from_tuning(
-            eff_tuning,
-            .budget = FrameBudget {
-                current_est_bytes: frame_est_bytes,
-                certified_max_bytes: plan.max_frame_bytes.*,
-            },
-        );
+        let unroll_cfg =
+            UnrollConfig
+                .from_tuning(
+                    eff_tuning,
+                    .budget = FrameBudget {
+                        current_est_bytes: frame_est_bytes,
+                        certified_max_bytes: plan.max_frame_bytes.*,
+                    },
+                );
         let _unroll = unroll_counted_loops(graph, .config = unroll_cfg, .tuning = eff_tuning)! {
             e => {
                 let dmsg = std.fmt.format("unroll_counted_loops failed: {}", e'tag_name);
-                return error fail_midend(fc, decl, "max-opt unroll", dmsg.as_str());
+                return error fail_midend(fc, decl, "max-opt unroll", dmsg.as_str(), .err_out = err_out);
             },
         }
         if _unroll.fully_expanded != 0u32 or _unroll.loops_unrolled != 0u32 {
             let _ = run_flow_sccp_and_copy_prop(graph, SccpConfig.DEFAULT)! {
-                e => return error fail_midend(fc, decl, "max-opt expansion folding", e'tag_name),
+                e =>
+                    return error fail_midend(
+                        fc,
+                        decl,
+                        "max-opt expansion folding",
+                        e'tag_name,
+                        .err_out = err_out,
+                    ),
             }
             let _ = eliminate_local_redundancies(graph)! {
-                e => return error fail_midend(fc, decl, "max-opt expansion cse", e'tag_name),
+                e =>
+                    return error fail_midend(
+                        fc,
+                        decl,
+                        "max-opt expansion cse",
+                        e'tag_name,
+                        .err_out = err_out,
+                    ),
             }
         }
         if simd_enabled {
             let slp_cfg = SlpConfig.from_tuning(eff_tuning, active_features);
-            let _slp = slp_vectorize_graph(graph, .config = slp_cfg, .tuning = eff_tuning, .isa = active_features)! {
+            let _slp = slp_vectorize_graph(
+                graph,
+                .config = slp_cfg,
+                .tuning = eff_tuning,
+                .isa = active_features,
+            )! {
                 e => {
                     let dmsg = std.fmt.format("slp_vectorize_graph failed: {}", e'tag_name);
-                    return error fail_midend(fc, decl, "max-opt slp_vec", dmsg.as_str());
+                    return error fail_midend(
+                        fc,
+                        decl,
+                        "max-opt slp_vec",
+                        dmsg.as_str(),
+                        .err_out = err_out,
+                    );
                 },
             }
             counters.slp = _slp.bundles_emitted;
@@ -663,14 +972,21 @@ fn optimize_flow_midend(
         if graph.region_count() > 1usize {
             counters.reduced =
                 reduce_loop_strides(graph, .arch = TargetArch.from_target_spec(target))! {
-                    e => return error fail_midend(fc, decl, "max-opt stride", e'tag_name),
+                    e =>
+                        return error fail_midend(
+                            fc,
+                            decl,
+                            "max-opt stride",
+                            e'tag_name,
+                            .err_out = err_out,
+                        ),
                 }
-                .as(u32);
+                    .as(u32);
         }
         let _dce_final = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
             e => {
                 let dmsg = std.fmt.format("eliminate_dead_flow_nodes final failed: {}", e'tag_name);
-                return error fail_midend(fc, decl, "max-opt dce_final", dmsg.as_str());
+                return error fail_midend(fc, decl, "max-opt dce_final", dmsg.as_str(), .err_out = err_out);
             },
         }
         if timings.opt_enabled() {
@@ -683,7 +999,7 @@ fn optimize_flow_midend(
     verify_flow_graph(graph)! {
         e => {
             let dmsg = std.fmt.format("verify_flow_graph failed: {}", e'tag_name);
-            return error fail_midend(fc, decl, "max-opt verify_flow", dmsg.as_str());
+            return error fail_midend(fc, decl, "max-opt verify_flow", dmsg.as_str(), .err_out = err_out);
         },
     }
 }
@@ -1010,11 +1326,7 @@ test native_nested_match_early_exit_and_multisite_effect_arm_inlining {
         "    42i32\n"
         "}\n";
     native_pipeline_tests
-        .assert_native_tpde_and_max_opt_exit(
-            "nested-match-and-multisite-arm",
-            source,
-            42i32,
-        );
+        .assert_native_tpde_and_max_opt_exit("nested-match-and-multisite-arm", source, 42i32);
 
     var opts = requests.SessionOptions.default_options();
     opts.no_cache = true;

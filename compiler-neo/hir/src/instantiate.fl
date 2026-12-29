@@ -281,8 +281,9 @@ fn collect_strategy_params(strategy_source: *FileHir, root: HirNodeId) -> !Deriv
         let pnode = strategy_source.node(child).unwrap();
         continue while not (pnode.element matches .clause(.parameter));
 
-        -- Reject variadic strategy parameters (bit 8 in ParameterFlags).
-        return error DeriveErr.InvalidTemplate while builtin.math.bit_and(pnode.flags, 256u16) != 0u16;
+        -- Reject variadic strategy parameters.
+        let pflags = pnode.parameter_flags();
+        return error DeriveErr.InvalidTemplate while pflags.is_variadic;
         let name = pnode.name.ok_or(DeriveErr.InvalidTemplate)!;
         var type_expr: ?HirNodeId = null;
         var default_expr: ?HirNodeId = null;
@@ -298,7 +299,7 @@ fn collect_strategy_params(strategy_source: *FileHir, root: HirNodeId) -> !Deriv
             }
         }
         let ty = type_expr.ok_or(DeriveErr.InvalidTemplate)!;
-        let is_optional = builtin.math.bit_and(pnode.flags, 128u16) != 0u16;
+        let is_optional = pflags.is_optional;
         params
             .push(
                 StrategyParam {

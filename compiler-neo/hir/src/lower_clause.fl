@@ -57,6 +57,50 @@ pub struct ParameterFlags {
     reserved: u5,
 }
 
+impl Clone for ParameterFlags {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for ParameterFlags {}
+
+impl Eq for ParameterFlags {
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self, other),
+    {
+        self.*.to_u16() == other.*.to_u16()
+    }
+}
+
+unsafe impl std.sync.Send for ParameterFlags {}
+
+unsafe impl std.sync.Sync for ParameterFlags {}
+
+impl ParameterFlags {
+    pub const NONE: Self = Self {
+        is_quote: false,
+        is_comptime: false,
+        is_implicit: false,
+        is_catch: false,
+        is_lambda: false,
+        is_assoc: false,
+        is_error: false,
+        is_optional: false,
+        is_variadic: false,
+        by_pointer: false,
+        trait_bound: false,
+        reserved: 0u5,
+    }
+
+    pub pure fn from_u16(bits: u16) -> Self = bits'bitvec.as(Self);
+
+    pub pure fn to_u16(self) -> u16 = self'bitvec.as(u16);
+
+    pub pure fn binds_static_formal(self) -> bool = self.is_quote or self.is_comptime;
+
+    pub pure fn is_optional_or_quote(self) -> bool = self.is_quote or self.is_optional;
+}
+
 impl:parameter_modes Builder<A, alloc, map, file, AA, aalloc, RA, ralloc, SA, salloc>
 where
     A :- Allocator,
@@ -91,7 +135,7 @@ where
             .expr_range or .pat_range => self.range_flags(frame.node),
             .param_node or .clause_param => {
                 let mode = self.parameter_mode(frame.node);
-                mode'bitvec.as(u16)
+                mode.to_u16()
             },
             .clause_where_use => {
                 let head? = ast.child(frame.node, 0usize) else { return 0u16; }
@@ -152,20 +196,7 @@ where
 
     fn parameter_mode(*self, id: AstId) -> ParameterFlags {
         let ast = self.ast.*;
-        var mode = ParameterFlags {
-            is_quote: false,
-            is_comptime: false,
-            is_implicit: false,
-            is_catch: false,
-            is_lambda: false,
-            is_assoc: false,
-            is_error: false,
-            is_optional: false,
-            is_variadic: false,
-            by_pointer: false,
-            trait_bound: false,
-            reserved: 0u5,
-        }
+        var mode = ParameterFlags.NONE;
 
         let focus? = ast.focus_token(id) else { return mode; }
         let after? = TokenId.new(focus.raw_u32() + 1u32) else { return mode; }

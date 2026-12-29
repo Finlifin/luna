@@ -27,17 +27,17 @@ use tpde_ctx.{TpdeCtx, map_enc, map_enc_only, preg_to_gpr}
 pure fn reg_width_of_bits(bits: u32) -> RegWidth =
     if bits <= 32u32 and bits > 0u32 { RegWidth.w32 } else { RegWidth.w64 }
 
-fn infer_int_width_and_signed(ty_opt: ?TypeId) -> Tuple<u32, bool> {
+pub pure fn infer_int_width_and_signed(ty_opt: ?TypeId) -> Tuple<u32, bool> {
     let ty? = ty_opt else { return (64u32, true); }
     let t = ty.term();
     when {
+        t == TermId.ty_u8 => (8u32, false),
+        t == TermId.ty_i8 => (8u32, true),
+        t == TermId.ty_u16 => (16u32, false),
+        t == TermId.ty_i16 => (16u32, true),
         t == TermId.ty_u32 => (32u32, false),
         t == TermId.ty_i32 => (32u32, true),
-        t == TermId.ty_u8
-            or t == TermId.ty_u16
-            or t == TermId.ty_u64
-            or t == TermId.ty_usize
-            or t == TermId.ty_bool => (64u32, false),
+        t == TermId.ty_u64 or t == TermId.ty_usize or t == TermId.ty_bool => (64u32, false),
         else => (64u32, true),
     }
 }
@@ -91,6 +91,7 @@ where
         *self,
         bin_op: FlowIntBinOp,
         ovf: OverflowMode,
+        width_bits: u32,
         rw: RegWidth,
         is_signed: bool,
         dst: Gpr64,
@@ -113,7 +114,12 @@ where
                 } else {
                     self.code.try_sub_reg(rw, dst.as_zr(), lr.as_zr(), rr.as_zr())!;
                 },
-            .int_mul => self.code.try_mul(rw, dst.as_zr(), lr.as_zr(), rr.as_zr())!,
+            .int_mul =>
+                if ovf == .checked_trap {
+                    map_enc(self.code.try_emit_checked_mul(width_bits, is_signed, dst, lr, rr))!;
+                } else {
+                    self.code.try_mul(rw, dst.as_zr(), lr.as_zr(), rr.as_zr())!;
+                },
             .int_mulhi_u => self.code.try_umulh(dst.as_zr(), lr.as_zr(), rr.as_zr())!,
             .int_mulhi_u32 => {
                 self.code.try_mov_reg(RegWidth.w32, Gpr64.x16.as_zr(), lr.as_zr())!;
@@ -302,7 +308,7 @@ where
         let d_g = self.lock_gpr(dst, out_slot);
         let lr = preg_to_gpr(l_g.preg).unwrap();
         let rr = preg_to_gpr(r_g.preg).unwrap();
-        let res = self.try_emit_int_bin_body(bin_op, ovf, rw, is_signed, dst, lr, rr);
+        let res = self.try_emit_int_bin_body(bin_op, ovf, width_bits, rw, is_signed, dst, lr, rr);
         self.unlock(d_g);
         self.release_use(r_g);
         self.release_use(l_g);

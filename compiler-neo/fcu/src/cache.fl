@@ -28,14 +28,20 @@ fn checksum(inputs: Digest256, target: Digest256) -> Digest256 {
     hash.finish_256()
 }
 
-pub fn publish_cache_entry(fc: *Fcu, pkg: PackageId, dir: str, inputs: Digest256) -> !FlimgErr Digest256
+pub fn publish_cache_entry(
+    fc: *Fcu,
+    pkg: PackageId,
+    dir: str,
+    inputs: Digest256,
+    .jobs: usize = 0usize,
+) -> !FlimgErr Digest256
 where
     outcomes modify(fc) and read(dir) and kill(fc.deps.state_view()) and io_effect(),
 {
     std.fs.create_dir_all(dir)! {
         _ => return error FlimgErr.IoFailed,
     }
-    let target = fc.export_flimg(pkg, dir)!;
+    let target = fc.export_flimg(pkg, dir, .jobs = jobs)!;
     let path = reference(dir, inputs);
     let key = target.bytes;
     let check = checksum(inputs, target).bytes;

@@ -64,7 +64,7 @@ pure fn step4(
     s3: Aarch64InstStep,
 ) -> Array<?Aarch64InstStep, 4usize> = [s0, s1, s2, s3];
 
--- Exhaustive mapping of every `Aarch64MachOp` (all 123 variants) to its LLVM 21.1.8
+-- Exhaustive mapping of every `Aarch64MachOp` (all 124 variants) to its LLVM 21.1.8
 -- `hardware_llvm_tables.aarch64.Instruction` execution sequence (1..4 serial steps).
 -- Handles `.variant` classes via explicit fallback instructions and multi-instruction
 -- pseudo-ops (`srem_rr64`, `urem_rr64`, `adrp_add_sym`, `ctz_r64`, `rol_rr64`,
@@ -147,6 +147,17 @@ pub pure fn aarch64_mach_op_llvm_steps(op: Aarch64MachOp) -> Array<?Aarch64InstS
         .sub_ri12 => step1(alu_sub),
         .adds_checked => step2(Aarch64InstStep { primary: .addsx_rs, fallback: .addsx_ri }, br_cond),
         .subs_checked => step2(Aarch64InstStep { primary: .subsx_rs, fallback: .subsx_ri }, br_cond),
+        .muls_checked =>
+            step4(
+                Aarch64InstStep {
+                    primary: .smulh_rr,
+                    default_pipe: ARM64_PIPE_INT_MUL,
+                    fallback_latency: 4u8,
+                },
+                mul_madd,
+                Aarch64InstStep { primary: .subsx_rs, fallback: .subsx_ri },
+                br_cond,
+            ),
         .mul_rr64 or .madd_rrr64 => step1(mul_madd),
         .msub_rrr64 => step1(mul_msub),
         .smulh_rr64 =>

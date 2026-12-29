@@ -230,7 +230,10 @@ where
     pub spec fn mutate_view_outcomes(*self, allocator: *A, killed: MemoryView) -> MemoryEffect =
         realloc_effect(self, killed, allocator);
 
-    pub fn try_new(physical_key: PhysicalCodegenKey, symbol: SymId) -> !AllocErr Self {
+    pub fn try_new(physical_key: PhysicalCodegenKey, symbol: SymId) -> !AllocErr Self
+    where
+        outcomes std.mem.alloc_effect(alloc),
+    {
         var chains = Vec<StateChainKind, .A = A, .allocator = alloc>.try_with_capacity(4usize)!;
         chains.try_push(StateChainKind.system_io)!;
         Self {
@@ -260,14 +263,17 @@ where
     -- Keep node IDs, local value numbering and import indices stable.
     -- The copy has its own transaction history, including when the
     -- source is itself being optimized.
-    pub fn try_snapshot(*self) -> !AllocErr Self {
+    pub fn try_snapshot(*self) -> &empty_view() !AllocErr Self
+    where
+        outcomes read(self, self.all_views()) and std.mem.alloc_effect(alloc) and system(),
+    {
         var body = Self.try_new(self.physical_key.*, self.symbol.*)!;
         body.root_region = self.root_region.*;
         body.sret_param = self.sret_param.*;
         body.sret_bytes = self.sret_bytes.*;
         body.next_val_slot = self.next_val_slot.*;
         body.arg_types.try_extend_from_slice(self.arg_types.as_slice())!;
-        let _ = body.try_push_extra_words(self.extra_slice())!;
+        let _ = body.try_push_extra_words(self.extra.as_slice())!;
         for i in 1usize..self.state_chain_count() {
             let id = StateChainId.from_index(i).unwrap();
             let _ = body.try_push_state_chain(self.state_chain_kind(id).unwrap())!;
@@ -390,7 +396,10 @@ where
 
     pub fn ops_slice(*self) -> &self.hot_view() Slice<FlowOpKind> = self.hot.col(.op);
 
-    pub fn extra_slice(*self) -> &self.extra.buffer() Slice<u32> = self.extra.as_slice();
+    pub fn extra_slice(*self) -> &self.extra.buffer() Slice<u32>
+    where
+        outcomes read(self) and system(),
+    = self.extra.as_slice();
 
     -- 精确按列步长求和统计活字节数（绝不乘以带对齐填充的行结构体 size_of）
     pub fn live_bytes(*self) -> usize {
@@ -587,7 +596,10 @@ where
         }
     }
 
-    pub fn cold_row(*self, id: FlowNodeId) -> ?FlowNodeColdRow {
+    pub fn cold_row(*self, id: FlowNodeId) -> ?FlowNodeColdRow
+    where
+        outcomes read(self, self.cold_view()),
+    {
         let idx = id.index();
         return null while idx >= self.cold.len();
         FlowNodeColdRow {
@@ -598,7 +610,10 @@ where
         }
     }
 
-    pub fn env_of(*self, id: FlowNodeId) -> ?RuntimeEnvId {
+    pub fn env_of(*self, id: FlowNodeId) -> ?RuntimeEnvId
+    where
+        outcomes read(self, self.env_view()),
+    {
         return null while id.index() >= self.hot.len();
         self.envs.get(id.index()).unwrap_or(RuntimeEnvId.empty)
     }

@@ -1342,10 +1342,61 @@ impl:synth_products DenseDeclTable {
     where
         outcomes self.body_outcomes(body'cell) and read(keys),
     {
-        let guard = self.storage.write();
-        let cols = guard.as_ptr();
-        freeze(cols, id, body, keys, transparent)!;
-        self.published.publish(cols, id);
+        let size = body_store.footprint(body.ref);
+        let owner = body.owner;
+        let expected_rev = do {
+            let guard = self.storage.write();
+            let cols = guard.as_ptr();
+            let pending? = stage_definitions(cols, id, keys) else {
+                return error BodyPublicationErr.SynthConflict;
+            }
+            return error BodyPublicationErr.InvalidOwner while owner != id or cols.local_index(id).is_none();
+            return error BodyPublicationErr.AlreadyPublished while cols.cached_body_slot(id).is_some();
+            let plan = cols.prepare_body_install(id, owner, size, false)! {
+                _ => return error BodyPublicationErr.OutOfMemory,
+            }
+            plan match {
+                .reject => return error BodyPublicationErr.InvalidOwner,
+                .resident => {
+                    let shared = std.sync.FrozenArc<BodyIr>.try_new(body)! {
+                        _ => return error BodyPublicationErr.OutOfMemory,
+                    }
+                    let entry = body_store.StoredBody.resident(shared);
+                    let (stored, _) = cols.commit_prepared_body(id, entry, size, transparent, false, null)! {
+                        _ => return error BodyPublicationErr.OutOfMemory,
+                    }
+                    return error BodyPublicationErr.ArchiveFailed while not stored;
+                    commit_definitions(cols, pending);
+                    self.published.publish(cols, id);
+                    return;
+                },
+                .archive(rev) => rev,
+            }
+        }
+        let nonce = self.archive_seq.fetch_add(1u64, .relaxed);
+        let archived? = body_store.StoredBody.archive(body.ref, .nonce = nonce) else {
+            return error BodyPublicationErr.ArchiveFailed;
+        }
+        let (stored_ok, drop_outside) = do {
+            let guard = self.storage.write();
+            let cols = guard.as_ptr();
+            let pending? = stage_definitions(cols, id, keys) else {
+                return error BodyPublicationErr.SynthConflict;
+            }
+            return error BodyPublicationErr.InvalidOwner while owner != id or cols.local_index(id).is_none();
+            return error BodyPublicationErr.AlreadyPublished while cols.cached_body_slot(id).is_some();
+            let (stored, deferred) =
+                cols.commit_prepared_body(id, archived, 0usize, transparent, false, expected_rev)! {
+                    _ => return error BodyPublicationErr.OutOfMemory,
+                }
+            if stored {
+                commit_definitions(cols, pending);
+                self.published.publish(cols, id);
+            }
+            (stored, deferred)
+        }
+        let _ = drop_outside;
+        return error BodyPublicationErr.ArchiveFailed while not stored_ok;
     }
 }
 

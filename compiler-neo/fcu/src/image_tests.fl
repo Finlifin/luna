@@ -258,3 +258,48 @@ test compact_export_swiss_and_cached_decl_tail_offsets {
     std.panic.assert_eq(consumer.ref.pool.env_atom(root_env, 0usize).unwrap().payload_a, 3u32);
     std.fs.remove_file(path.as_str()).unwrap();
 }
+
+test flimg_writer_jobs_budget_and_bit_identical_output {
+    std.panic.assert_eq(flimg_writer.resolve_chunk_workers(4usize, 0usize), 1usize);
+    std.panic.assert_eq(flimg_writer.resolve_chunk_workers(4usize, 8usize), 1usize);
+    std.panic.assert_eq(flimg_writer.resolve_chunk_workers(12usize, 1usize), 1usize);
+    std.panic.assert_eq(flimg_writer.resolve_chunk_workers(128usize, 1usize), 1usize);
+    std.panic.assert_eq(flimg_writer.resolve_chunk_workers(12usize, 2usize), 2usize);
+    std.panic.assert_eq(flimg_writer.resolve_chunk_workers(12usize, 0usize), 6usize);
+    std.panic.assert_eq(flimg_writer.resolve_chunk_workers(128usize, 4usize), 4usize);
+    std.panic.assert_eq(flimg_writer.resolve_chunk_workers(128usize, 0usize), 32usize);
+
+    let abi = Digest128.hash_str("jobs-determinism-test");
+    var archive = Archive.new();
+    archive.add(Section.new(.import_table, 0usize)).unwrap();
+    var strings = StringPool.new();
+    let _ = strings.intern("jobs_sym").unwrap();
+    archive.add(encode_strings(strings.ref).unwrap()).unwrap();
+    var terms = Section.new(.term_section, 1usize);
+    terms.word(11u32);
+    archive.add(terms).unwrap();
+    archive.add(Section.new(.decl_table, 0usize)).unwrap();
+    var exp = Swiss.new(0usize).unwrap();
+    archive.add(exp.encode(.export_swiss_table)).unwrap();
+    var imp = Swiss.new(0usize).unwrap();
+    archive.add(imp.encode(.impl_swiss_table)).unwrap();
+    archive.add(Section.new(.fn_summary_section, 0usize)).unwrap();
+    archive.add(Section.new(.dep_graph_csr, 0usize)).unwrap();
+    var body = Section.with_capacity(.body_index_and_ir, 1usize, 170000usize * 4usize);
+    for i in 0u32..170000u32 {
+        body.word(i.wrapping_mul(1103515245u32));
+    }
+    archive.add(body).unwrap();
+    archive.add(Section.new(.cold_meta, 0usize)).unwrap();
+
+    let single = archive.finish(abi, .jobs = 1usize).unwrap();
+    let capped = archive.finish(abi, .jobs = 2usize).unwrap();
+    let auto = archive.finish(abi).unwrap();
+    std.panic.assert_eq(single.len(), capped.len());
+    std.panic.assert_eq(single.len(), auto.len());
+    for i in 0usize..single.len() {
+        let b = single.get(i).unwrap();
+        std.panic.assert_eq(b, capped.get(i).unwrap());
+        std.panic.assert_eq(b, auto.get(i).unwrap());
+    }
+}

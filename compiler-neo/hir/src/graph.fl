@@ -96,6 +96,11 @@ pub struct HirNode {
 
 derive Clone, Copy, Eq, Debug for HirNode;
 
+impl HirNode {
+    pub pure fn parameter_flags(self) -> lower_clause.ParameterFlags =
+        lower_clause.ParameterFlags.from_u16(self.flags);
+}
+
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag

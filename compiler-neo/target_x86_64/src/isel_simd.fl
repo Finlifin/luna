@@ -2272,7 +2272,16 @@ where
                             _ => return error X86CodegenErr.MachIrFailure,
                         }
                         self.try_emit_kmovq_rk(insts, raw_m, k)!;
-                        let mask_bits = ((1u64.wrapping_shl(eff_lanes)) - 1u64).as(i32);
+                        let mask_bits = if eff_lanes >= 32u32 {
+                            -1i32
+                        } else {
+                            ((1u64.wrapping_shl(eff_lanes)) - 1u64).as(i32)
+                        }
+                        let xor_op = if eff_lanes >= 64u32 {
+                            X86MachOp.xor_ri32
+                        } else {
+                            X86MachOp.xor_ri32_w32
+                        }
                         let x_in = self.try_copy_gpr(insts, raw_m)!;
                         var xf = MachInstFlags.empty();
                         xf.is_two_addr = true;
@@ -2280,7 +2289,7 @@ where
                         let xid = self
                             .func
                             .try_push_inst(
-                                X86MachOp.xor_ri32_w32.code(),
+                                xor_op.code(),
                                 [
                                     MachOperand.def_reg(dst, RegClass.gpr64),
                                     MachOperand.tied_use(x_in, RegClass.gpr64, 0u8),

@@ -722,3 +722,548 @@ test unpublished_callee_fails_closed_for_pointer_argument {
     let proven_nocap = pipeline.params(body.ref, facts, false, .fc = fc.ref).unwrap();
     std.panic.assert_eq(proven_nocap.get(0usize).unwrap(), 0u32);
 }
+
+fn build_sub_view_body(
+    owner: DeclId,
+    subject: TermId,
+    ptr: TypeRef,
+    iface: DeclId,
+    left_member: ?DeclId,
+    right_member: ?DeclId,
+    .with_sep_third: bool = false,
+    .callee: ?DeclId = null,
+) -> BodyIr {
+    var b = BodyIrBuilder.new(owner);
+    let witness = luna_body_ir.BodyWitnessRecord {
+        kind: .caller_assumption(0u32),
+        trait_decl: iface,
+        phase: .runtime_phase,
+        subject: TypeRef.pure_core(subject),
+        impl_subst: luna_base.ExtraSlice.EMPTY,
+        env_deliveries: luna_base.ExtraSlice.EMPTY,
+    }
+    let slot =
+        b
+            .install_witness(
+                witness,
+                Slice<TypeRef>.empty(),
+                Slice<luna_body_ir.RuntimeDelivery>.empty(),
+            )
+            .unwrap();
+    let p_a = b.push_local(param(ptr)).unwrap();
+    let p_b = b.push_local(param(ptr)).unwrap();
+    let p_c = if with_sep_third { b.push_local(param(ptr)).unwrap() } else { p_b }
+    let ra_req = b.local_read(p_a).unwrap();
+    let rb_req = b.local_read(p_b).unwrap();
+    let view = TypeRef.pure_core(TermId.ty_memory_view);
+    let unit = TypeRef.pure_core(TermId.ty_unit);
+    let bit = TypeRef.pure_core(TermId.ty_bool);
+    let args = [
+        luna_body_ir.BodyOperand.decl(iface),
+        .word(0u32),
+        .word(0u32),
+        .ty(TypeRef.pure_core(subject)),
+    ];
+    let va = if left_member is m? do {
+        let head = b.packet_expr(RawOp.trait_method, .decl(m), args.as_slice(), unit).unwrap();
+        b.call_witness(slot, [head, ra_req].as_slice(), view).unwrap()
+    } else {
+        b.push_expr(RawOp.mem_ref_cell_view, pack2(ra_req.raw_u32(), u32.MAX), view)
+    }
+    let vb = if right_member is m? do {
+        let head = b.packet_expr(RawOp.trait_method, .decl(m), args.as_slice(), unit).unwrap();
+        b.call_witness(slot, [head, rb_req].as_slice(), view).unwrap()
+    } else {
+        b.push_expr(RawOp.mem_ref_cell_view, pack2(rb_req.raw_u32(), u32.MAX), view)
+    }
+    let sub = b.push_expr(RawOp.mem_sub_view, pack2(va.raw_u32(), vb.raw_u32()), bit);
+    var reqs = Vec<ExprId>.new();
+    reqs.push(sub);
+    if with_sep_third {
+        let rb_sep = b.local_read(p_b).unwrap();
+        let rc_sep = b.local_read(p_c).unwrap();
+        let vb_plain = b.push_expr(RawOp.mem_ref_cell_view, pack2(rb_sep.raw_u32(), u32.MAX), view);
+        let vc_plain = b.push_expr(RawOp.mem_ref_cell_view, pack2(rc_sep.raw_u32(), u32.MAX), view);
+        reqs.push(b.push_expr(RawOp.mem_separated, pack2(vb_plain.raw_u32(), vc_plain.raw_u32()), bit));
+    }
+    var contract = BodyContracts.EMPTY;
+    contract.requires_exprs = b.push_exprs(reqs.as_slice()).unwrap();
+    b.set_contracts(contract).unwrap();
+    let root = if callee is target? do {
+        let ra = b.local_read(p_a).unwrap();
+        let rb = b.local_read(p_b).unwrap();
+        let fn_expr = b.push_expr(RawOp.function, target.raw_u32().as(u64), u32_ty());
+        if with_sep_third {
+            let rc = b.local_read(p_c).unwrap();
+            b.call(fn_expr, [ra, rb, rc].as_slice(), u32_ty()).unwrap()
+        } else {
+            b.call(fn_expr, [ra, rb].as_slice(), u32_ty()).unwrap()
+        }
+    } else {
+        b.push_expr(RawOp.lit_u64, 1u64, u32_ty())
+    }
+    b.finish(root).unwrap()
+}
+
+test sub_view_projections_survive_contract_certificate_and_flimg_without_widening_siblings {
+    -- 1. Unified fact + projection codec roundtrips left-only, right-only, and
+    --    dual-projected asymmetric facts (`sub_view`, `connect`) plus `capability`,
+    --    and fails closed if side-table evidence is omitted or truncated.
+    let v1 = DeclId.new(20u32).unwrap();
+    let v2 = DeclId.new(21u32).unwrap();
+    let a = places.Place { root: .param, ordinal: 0u32 }
+    let b = places.Place { root: .param, ordinal: 1u32 }
+    let c = places.Place { root: .param, ordinal: 2u32 }
+    let a_v1 = places.Place { root: .param, ordinal: 0u32, projection: v1, view_application: TermId.ty_u8 }
+    let a_v2 = places.Place { root: .param, ordinal: 0u32, projection: v2, view_application: TermId.ty_u8 }
+    let b_v2 = places.Place { root: .param, ordinal: 1u32, projection: v2, view_application: TermId.ty_u32 }
+    let writable = places.Place {
+        root: .external,
+        ordinal: luna_body_ir.AccessRequirement.writable.code().unwrap(),
+    }
+    let mixed = [
+        places.Fact { action: .sub_view, place: a_v1, target: b },
+        places.Fact { action: .sub_view, place: a, target: b_v2 },
+        places.Fact { action: .sub_view, place: a_v1, target: b_v2 },
+        places.Fact { action: .connect, place: a, target: b_v2 },
+        places.Fact { action: .capability, place: a_v1, target: writable },
+        places.Fact { action: .separated, place: b, target: c },
+    ];
+    var enc_words = Vec<u32>.new();
+    var enc_members = Vec<u32>.new();
+    let _ = pipeline.encoded_facts(enc_words.ref, mixed.as_slice(), false, .members = enc_members.ref).unwrap();
+
+    var decoded = oracle.Draft.seed();
+    decoded.decode(enc_words.as_slice(), .views = enc_members.ref).unwrap();
+    std.panic.assert_eq(decoded.facts.len(), mixed.len());
+    for i in 0usize..mixed.len() {
+        std.panic.assert_eq(decoded.facts.get(i).unwrap(), mixed[i].*);
+    }
+
+    -- Omitting or truncating side-table projections MUST fail closed, never widen.
+    var missing = oracle.Draft.seed();
+    std.panic.assert(missing.decode(enc_words.as_slice()) matches error VerifyErr.CfgMalformed);
+    let _ = enc_members.pop();
+    var truncated = oracle.Draft.seed();
+    std
+        .panic
+        .assert(
+            truncated.decode(enc_words.as_slice(), .views = enc_members.ref)
+                matches error VerifyErr.CfgMalformed,
+        );
+
+    -- Narrow-only relation: `a.v1 ⊆ b`, `writable(a.v1)`, `separated(b, c)`.
+    -- Narrow view derives containment, separation, and writability; sibling & whole root do NOT.
+    let narrow_only = [
+        places.Fact { action: .sub_view, place: a_v1, target: b },
+        places.Fact { action: .capability, place: a_v1, target: writable },
+        places.Fact { action: .separated, place: b, target: c },
+    ];
+    var nw_words = Vec<u32>.new();
+    var nw_members = Vec<u32>.new();
+    let _ =
+        pipeline.encoded_facts(nw_words.ref, narrow_only.as_slice(), false, .members = nw_members.ref).unwrap();
+    var nw_decoded = oracle.Draft.seed();
+    nw_decoded.decode(nw_words.as_slice(), .views = nw_members.ref).unwrap();
+    let df = nw_decoded.facts.as_slice();
+    std.panic.assert(view_relations.contains(df, a_v1, b));
+    std.panic.assert(view_relations.separated(df, a_v1, c));
+    std.panic.assert(view_relations.entails(df, a_v1, .writable));
+    std.panic.assert(not view_relations.contains(df, a_v2, b));
+    std.panic.assert(not view_relations.separated(df, a_v2, c));
+    std.panic.assert(not view_relations.entails(df, a_v2, .writable));
+    std.panic.assert(not view_relations.contains(df, a, b));
+    std.panic.assert(not view_relations.separated(df, a, c));
+    std.panic.assert(not view_relations.entails(df, a, .writable));
+
+    -- 2. Contract encoding preserves left-only, right-only, and dual `sub_view` projections.
+    var pool = luna_pool.SemanticPool.new();
+    let subj = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let ptr_subj = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, subj.raw_u32()));
+    let iface_c = DeclId.new(2u32).unwrap();
+    let m1 = DeclId.new(3u32).unwrap();
+    let m2 = DeclId.new(4u32).unwrap();
+    for mode in 0usize..3usize {
+        let l_m: ?DeclId = if mode != 1usize { m1 } else { null }
+        let r_m: ?DeclId = if mode != 0usize { m2 } else { null }
+        let body_c = build_sub_view_body(DeclId.new(1u32).unwrap(), subj, ptr_subj, iface_c, l_m, r_m);
+        let (cw, cv) = contracts.contract_data(body_c.ref, pool.ref).unwrap();
+        var cd = oracle.Draft.seed();
+        cd.decode(cw.as_slice(), .spec_projection = true, .views = cv.ref).unwrap();
+        std.panic.assert_eq(cd.facts.len(), 1usize);
+        let f = cd.facts.get(0usize).unwrap();
+        std.panic.assert_eq(f.action, places.Action.sub_view);
+        std.panic.assert_eq(f.place.projection, l_m);
+        std.panic.assert_eq(f.target.projection, r_m);
+    }
+
+    -- 3. End-to-end private helper with `requires sub_view(a.narrow(), b) and separated(b, c)`:
+    --    compare SCC draft, post-publish local certificate reload, and mounted `.flimg` reload,
+    --    and verify caller passing narrow view succeeds while sibling view is strictly rejected.
+    let path = std.fmt.format("/tmp/luna-verify-subview-proj-{}.flimg", std.process.id());
+    let target = TargetSpec.host_x86_64_linux();
+    let (key, helper_raw, narrow_raw, sibling_raw, iface_raw) = do {
+        var up = Fcu.new(target);
+        let fc = up.ref;
+        let iface = fc.decls.add();
+        let narrow = fc.decls.add();
+        let sibling = fc.decls.add();
+        let helper = fc.decls.add();
+        let good_caller = fc.decls.add();
+        let bad_caller = fc.decls.add();
+        let s = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+        let p_ty = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, s.raw_u32()));
+
+        let helper_body =
+            build_sub_view_body(helper, s, p_ty, iface, narrow, null, .with_sep_third = true);
+        let good_body =
+            build_sub_view_body(
+                good_caller,
+                s,
+                p_ty,
+                iface,
+                narrow,
+                null,
+                .with_sep_third = true,
+                .callee = helper,
+            );
+        let bad_body =
+            build_sub_view_body(
+                bad_caller,
+                s,
+                p_ty,
+                iface,
+                sibling,
+                null,
+                .with_sep_third = true,
+                .callee = helper,
+            );
+
+        var pt = PerThread<fc>.new(0u16);
+        var overlay = ImplOverlay.new();
+
+        -- 3a. SCC draft path: good caller succeeds, sibling caller is rejected.
+        let scc_good = verify_group(pt.ref, [helper_body.ref, good_body.ref].as_slice(), overlay.ref)# {
+            emit_diag(_) => std.panic.panic("unexpected SCC diagnostic"),
+        }! {
+            _ => std.panic.panic("3a scc_good failed"),
+        };
+        let scc_bad = verify_group(pt.ref, [helper_body.ref, bad_body.ref].as_slice(), overlay.ref)# {
+            emit_diag(_) => {},
+        };
+        if not (scc_bad matches error VerifyErr.SeparationUnproven(_)) {
+            std.panic.panic("3a scc_bad unexpected result");
+        }
+
+        -- 3b. Publish helper certificate with `effect_members` and reload locally via `Oracle.resolve`.
+        let h_out = scc_good[0usize];
+        let rec = luna_fcu.VerificationRecord {
+            decl: helper,
+            summary: h_out.summary.*,
+            words: h_out.extra_words.as_slice(),
+            effect_members: h_out.effect_members.as_slice(),
+        }
+        if not fc.decls.publish_verified(fc.pool, [rec].as_slice()) {
+            std.panic.panic("3b publish_verified failed");
+        }
+
+        var local_oracle = oracle.Oracle {}
+        let reloaded = local_oracle.ref.resolve(fc, good_caller, helper)! {
+            _ => std.panic.panic("3b reload failed"),
+        };
+        let rf = reloaded.facts.as_slice();
+        let pa = places.Place { root: .param, ordinal: 0u32 }
+        let pb = places.Place { root: .param, ordinal: 1u32 }
+        let pc = places.Place { root: .param, ordinal: 2u32 }
+        let pa_narrow = places.Place { root: .param, ordinal: 0u32, projection: narrow }
+        let pa_sibling = places.Place { root: .param, ordinal: 0u32, projection: sibling }
+        if not view_relations.contains(rf, pa_narrow, pb) {
+            std.panic.panic("3b narrow contains failed");
+        }
+        if not view_relations.separated(rf, pa_narrow, pc) {
+            std.panic.panic("3b narrow separated failed");
+        }
+        if view_relations.contains(rf, pa_sibling, pb) or view_relations.separated(rf, pa_sibling, pc) {
+            std.panic.panic("3b sibling leaked");
+        }
+        if view_relations.contains(rf, pa, pb) or view_relations.separated(rf, pa, pc) {
+            std.panic.panic("3b whole root leaked");
+        }
+
+        -- 3c. Post-publish caller checks against reloaded certificate:
+        --     narrow caller succeeds; sibling caller is strictly rejected!
+        let _ = verify_fn_unit(pt.ref, good_caller, good_body.ref, overlay.ref)# {
+            emit_diag(_) => std.panic.panic("unexpected post-publish diagnostic"),
+        }! {
+            _ => std.panic.panic("3c post_good failed"),
+        };
+        let post_bad = verify_fn_unit(pt.ref, bad_caller, bad_body.ref, overlay.ref)# {
+            emit_diag(_) => {},
+        };
+        if not (post_bad matches error VerifyErr.SeparationUnproven(_)) {
+            std.panic.panic("3c post_bad unexpected result");
+        }
+
+        let img_key = up.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str())! {
+            _ => std.panic.panic("3c export_flimg failed"),
+        };
+        (img_key, helper.raw_u32(), narrow.raw_u32(), sibling.raw_u32(), iface.raw_u32())
+    }
+
+    -- 3d. Mounted `.flimg` reload preserves the relocated `.sub_view` projection
+    --     and still rejects both the sibling view and the whole root!
+    var mounted = Fcu.new(target);
+    mounted.mount_upstream_flimg(path.as_str(), key)! {
+        _ => std.panic.panic("3d mount_upstream_flimg failed"),
+    };
+    let mfc = mounted.ref;
+    let m_iface = DeclId.new(iface_raw).unwrap();
+    let m_narrow = DeclId.new(narrow_raw).unwrap();
+    let m_sibling = DeclId.new(sibling_raw).unwrap();
+    let m_helper = DeclId.new(helper_raw).unwrap();
+    let downstream = mfc.decls.add(.exported = true);
+    var m_oracle = oracle.Oracle {}
+    let m_draft = m_oracle.ref.resolve(mfc, downstream, m_helper)! {
+        _ => std.panic.panic("3d mounted resolve failed"),
+    };
+    let mf = m_draft.facts.as_slice();
+    let ma = places.Place { root: .param, ordinal: 0u32 }
+    let mb = places.Place { root: .param, ordinal: 1u32 }
+    let mc = places.Place { root: .param, ordinal: 2u32 }
+    let ma_narrow = places.Place { root: .param, ordinal: 0u32, projection: m_narrow }
+    let ma_sibling = places.Place { root: .param, ordinal: 0u32, projection: m_sibling }
+    if not view_relations.contains(mf, ma_narrow, mb) {
+        std.panic.panic("3d mounted narrow contains failed");
+    }
+    if not view_relations.separated(mf, ma_narrow, mc) {
+        std.panic.panic("3d mounted narrow separated failed");
+    }
+    if view_relations.contains(mf, ma_sibling, mb) or view_relations.separated(mf, ma_sibling, mc) {
+        std.panic.panic("3d mounted sibling leaked");
+    }
+    if view_relations.contains(mf, ma, mb) or view_relations.separated(mf, ma, mc) {
+        std.panic.panic("3d mounted whole root leaked");
+    }
+
+    -- Also verify actual downstream callers against the mounted `.flimg` certificate.
+    let ms = mfc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let mp_ty = TypeRef.pure_core(mfc.pool.alloc_term(RawTermTag.pointer, ms.raw_u32()));
+    let m_good = build_sub_view_body(
+        downstream,
+        ms,
+        mp_ty,
+        m_iface,
+        m_narrow,
+        null,
+        .with_sep_third = true,
+        .callee = m_helper,
+    );
+    let m_bad = build_sub_view_body(
+        downstream,
+        ms,
+        mp_ty,
+        m_iface,
+        m_sibling,
+        null,
+        .with_sep_third = true,
+        .callee = m_helper,
+    );
+    var mpt = PerThread<mfc>.new(0u16);
+    var mov = ImplOverlay.new();
+    let _ = verify_fn_unit(mpt.ref, downstream, m_good.ref, mov.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected mounted narrow diagnostic"),
+    }! {
+        _ => std.panic.panic("3d mounted m_good failed"),
+    };
+    let m_bad_res = verify_fn_unit(mpt.ref, downstream, m_bad.ref, mov.ref)# {
+        emit_diag(_) => {},
+    };
+    if not (m_bad_res matches error VerifyErr.SeparationUnproven(_)) {
+        std.panic.panic("3d mounted m_bad unexpected result");
+    }
+
+    std.fs.remove_file(path.as_str())! {
+        _ => {},
+    }
+}
+
+test public_call_capture_bits_ignore_sibling_certificate_publication_order {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let ptr_u32 = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()));
+    let pub_a_name = fc.strings.intern("pub_a").unwrap();
+    let pub_b_name = fc.strings.intern("pub_b").unwrap();
+    let priv_b_name = fc.strings.intern("priv_b").unwrap();
+    let pub_a_priv_name = fc.strings.intern("pub_a_priv").unwrap();
+    let pub_a = fc.decls.add(.name = pub_a_name, .exported = true);
+    let pub_b = fc.decls.add(.name = pub_b_name, .exported = true);
+    let priv_b = fc.decls.add(.name = priv_b_name, .exported = false);
+    let pub_a_priv = fc.decls.add(.name = pub_a_priv_name, .exported = true);
+
+    -- Register explicit `outcomes read(p)` on `pub_b` so `pub_a` verifies with
+    -- `unknown_escape == false` (the exact path where `callee_captures_params` runs).
+    let read_fn_term =
+        fc
+            .pool
+            .intern(
+                RawTermTag.function,
+                0u32,
+                [TermId.ty_u32.raw_u32(), 1u32, ptr_u32.core.raw_u32(), 2u32].as_slice(),
+            );
+    let read_sig = TypeId.from_term(fc.pool, read_fn_term).unwrap();
+    std.panic.assert(fc.decls.set_signature(pub_b, read_sig));
+    std.panic.assert(fc.decls.set_signature(priv_b, read_sig));
+    std.panic.assert(fc.decls.set_signature(pub_a_priv, read_sig));
+    let pub_a_term =
+        fc
+            .pool
+            .intern(
+                RawTermTag.function,
+                0u32,
+                [
+                    TermId.ty_u32.raw_u32(),
+                    2u32,
+                    ptr_u32.core.raw_u32(),
+                    TermId.ty_u32.raw_u32(),
+                    2u32,
+                ].as_slice(),
+            );
+    std.panic.assert(fc.decls.set_signature(pub_a, TypeId.from_term(fc.pool, pub_a_term).unwrap()));
+    var pub_b_contract = Vec<u32>.new();
+    places.Fact { action: .read, place: places.Place { root: .param, ordinal: 0u32 } }.encode(
+        pub_b_contract.ref,
+    );
+    std.panic.assert(fc.decls.set_contract(pub_b, pub_b_contract.as_slice()));
+
+    -- Helper bodies: clean read-only `*p` (whose own body certificate proves `1u32`,
+    -- i.e. readonly + nocapture).
+    var bb = BodyIrBuilder.new(pub_b);
+    let bp = bb.push_local(param(ptr_u32)).unwrap();
+    let br = bb.local_read(bp).unwrap();
+    let bload = bb.push_expr(RawOp.read_ptr, br.raw_u32().as(u64), u32_ty());
+    let br_out = bb.local_read(bp).unwrap();
+    let b_cell = bb.push_expr(RawOp.mem_ref_cell_view, pack2(br_out.raw_u32(), u32.MAX), TypeRef.pure_core(TermId.ty_memory_view));
+    let b_read =
+        bb
+            .packet_expr(
+                RawOp.mem_effect_atomic,
+                .word(0u32),
+                [luna_body_ir.BodyOperand.expr(b_cell), .word(u32.MAX)].as_slice(),
+                TypeRef.pure_core(TermId.ty_memory_effect),
+            )
+            .unwrap();
+    var b_contracts = BodyContracts.EMPTY;
+    b_contracts.outcomes_exprs = bb.push_exprs([b_read].as_slice()).unwrap();
+    bb.set_contracts(b_contracts).unwrap();
+    let body_pub_b = bb.finish(bload).unwrap();
+
+    var pbb = BodyIrBuilder.new(priv_b);
+    let pbp = pbb.push_local(param(ptr_u32)).unwrap();
+    let pbr = pbb.local_read(pbp).unwrap();
+    let pbload = pbb.push_expr(RawOp.read_ptr, pbr.raw_u32().as(u64), u32_ty());
+    let body_priv_b = pbb.finish(pbload).unwrap();
+
+    -- `pub fn A(p: *u32, x: u32) -> u32 { pub_b(p) }`
+    var ba = BodyIrBuilder.new(pub_a);
+    let ap = ba.push_local(param(ptr_u32)).unwrap();
+    let _ax = ba.push_local(param(u32_ty())).unwrap();
+    let ar = ba.local_read(ap).unwrap();
+    let f_pub_b = ba.push_expr(RawOp.function, pub_b.raw_u32().as(u64), u32_ty());
+    let call_pub_b = ba.call(f_pub_b, [ar].as_slice(), u32_ty()).unwrap();
+    let body_pub_a = ba.finish(call_pub_b).unwrap();
+
+    var pt = PerThread<fc>.new(0u16);
+    var overlay = ImplOverlay.new();
+
+    -- Order 1: verify `pub_a` BEFORE `pub_b` has any certificate published.
+    let out_before = verify_fn_unit(pt.ref, pub_a, body_pub_a.ref, overlay.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected diagnostic before pub_b publish"),
+    }.unwrap();
+    std.panic.assert(not out_before.summary.flags.conservative_fallback);
+    let params_before = out_before.summary.words(out_before.extra_words.as_slice(), 2usize).unwrap();
+    std.panic.assert_eq(params_before.len(), 2usize);
+    std.panic.assert_eq(params_before[0usize].*, 13u32);
+    std.panic.assert_eq(params_before[1usize].*, 0u32);
+
+    -- Verify and publish `pub_b` (confirming `pub_b`'s own certificate proves `1u32` nocapture).
+    let out_b = verify_fn_unit(pt.ref, pub_b, body_pub_b.ref, overlay.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected diagnostic verifying pub_b"),
+    }.unwrap();
+    let b_params = out_b.summary.words(out_b.extra_words.as_slice(), 2usize).unwrap();
+    std.panic.assert_eq(b_params[0usize].*, 1u32);
+    let rec_b = luna_fcu.VerificationRecord {
+        decl: pub_b,
+        summary: out_b.summary,
+        words: out_b.extra_words.as_slice(),
+        effect_members: out_b.effect_members.as_slice(),
+    }
+    std.panic.assert(fc.decls.publish_verified(fc.pool, [rec_b].as_slice()));
+
+    -- Order 2: verify `pub_a` AFTER `pub_b`'s certificate is published.
+    -- Capture bits and full `summary_hash` MUST be identical to Order 1!
+    let out_after = verify_fn_unit(pt.ref, pub_a, body_pub_a.ref, overlay.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected diagnostic after pub_b publish"),
+    }.unwrap();
+    let params_after = out_after.summary.words(out_after.extra_words.as_slice(), 2usize).unwrap();
+    std.panic.assert_eq(params_after[0usize].*, params_before[0usize].*);
+    std.panic.assert_eq(params_after[1usize].*, params_before[1usize].*);
+    std.panic.assert_eq(out_after.summary.summary_hash, out_before.summary.summary_hash);
+
+    -- Control: local private callee published before the barrier retains full nocapture precision.
+    let out_priv = verify_fn_unit(pt.ref, priv_b, body_priv_b.ref, overlay.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected diagnostic verifying priv_b"),
+    }.unwrap();
+    let rec_priv = luna_fcu.VerificationRecord {
+        decl: priv_b,
+        summary: out_priv.summary,
+        words: out_priv.extra_words.as_slice(),
+        effect_members: out_priv.effect_members.as_slice(),
+    }
+    std.panic.assert(fc.decls.publish_verified(fc.pool, [rec_priv].as_slice()));
+
+    var bap = BodyIrBuilder.new(pub_a_priv);
+    let app = bap.push_local(param(ptr_u32)).unwrap();
+    let apr = bap.local_read(app).unwrap();
+    let f_priv_b = bap.push_expr(RawOp.function, priv_b.raw_u32().as(u64), u32_ty());
+    let call_priv_b = bap.call(f_priv_b, [apr].as_slice(), u32_ty()).unwrap();
+    let body_pub_a_priv = bap.finish(call_priv_b).unwrap();
+    let out_a_priv = verify_fn_unit(pt.ref, pub_a_priv, body_pub_a_priv.ref, overlay.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected diagnostic calling priv_b"),
+    }.unwrap();
+    let a_priv_params = out_a_priv.summary.words(out_a_priv.extra_words.as_slice(), 2usize).unwrap();
+    std.panic.assert_eq(a_priv_params[0usize].*, 1u32);
+
+    -- Mounted `.flimg` boundary: mounted public (`contract_boundary == 1`) stays deterministic
+    -- at the public contract boundary, while mounted private (`contract_boundary == 0`) keeps precision.
+    let path = std.fmt.format("/tmp/luna-verify-pub-cap-{}.flimg", std.process.id());
+    let key = unit.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap();
+    var mounted = Fcu.new(TargetSpec.host_x86_64_linux());
+    mounted.mount_upstream_flimg(path.as_str(), key).unwrap();
+    let mfc = mounted.ref;
+    let m_ptr = TypeRef.pure_core(mfc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()));
+    let caller_pub = mfc.decls.add(.exported = true);
+    let caller_priv = mfc.decls.add(.exported = true);
+    var mb1 = BodyIrBuilder.new(caller_pub);
+    let mp1 = mb1.push_local(param(m_ptr)).unwrap();
+    let mr1 = mb1.local_read(mp1).unwrap();
+    let mf1 = mb1.push_expr(RawOp.function, pub_b.raw_u32().as(u64), u32_ty());
+    let mc1 = mb1.call(mf1, [mr1].as_slice(), u32_ty()).unwrap();
+    let mbody1 = mb1.finish(mc1).unwrap();
+    let m_pub_words =
+        pipeline.params(mbody1.ref, Slice<places.Fact>.empty(), false, .fc = mfc).unwrap();
+    std.panic.assert_eq(builtin.math.bit_and(m_pub_words.get(0usize).unwrap(), 12u32), 12u32);
+
+    var mb2 = BodyIrBuilder.new(caller_priv);
+    let mp2 = mb2.push_local(param(m_ptr)).unwrap();
+    let mr2 = mb2.local_read(mp2).unwrap();
+    let mf2 = mb2.push_expr(RawOp.function, priv_b.raw_u32().as(u64), u32_ty());
+    let mc2 = mb2.call(mf2, [mr2].as_slice(), u32_ty()).unwrap();
+    let mbody2 = mb2.finish(mc2).unwrap();
+    let m_priv_words =
+        pipeline.params(mbody2.ref, Slice<places.Fact>.empty(), false, .fc = mfc).unwrap();
+    std.panic.assert_eq(m_priv_words.get(0usize).unwrap(), 0u32);
+
+    std.fs.remove_file(path.as_str())! {
+        _ => {},
+    }
+}

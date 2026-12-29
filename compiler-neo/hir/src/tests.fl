@@ -58,3 +58,52 @@ test frontend_ids_reserve_only_the_last_word {
     std.panic.assert(HirNodeId.new(u32.MAX.as(usize)).is_none());
     std.panic.assert(HirNodeId.new(usize.MAX).is_none());
 }
+
+test parameter_flags_named_decode_roundtrips_every_bit {
+    let empty = lower_clause.ParameterFlags.NONE;
+    std.panic.assert_eq(empty.to_u16(), 0u16);
+    std.panic.assert_eq(lower_clause.ParameterFlags.from_u16(0u16), empty);
+    std.panic.assert(not empty.binds_static_formal());
+    std.panic.assert(not empty.is_optional_or_quote());
+
+    std.panic.assert(lower_clause.ParameterFlags.from_u16(1u16).is_quote);
+    std.panic.assert(lower_clause.ParameterFlags.from_u16(1u16).binds_static_formal());
+    std.panic.assert(lower_clause.ParameterFlags.from_u16(1u16).is_optional_or_quote());
+    std.panic.assert(lower_clause.ParameterFlags.from_u16(2u16).is_comptime);
+    std.panic.assert(lower_clause.ParameterFlags.from_u16(2u16).binds_static_formal());
+    std.panic.assert(not lower_clause.ParameterFlags.from_u16(2u16).is_optional_or_quote());
+    std.panic.assert(lower_clause.ParameterFlags.from_u16(4u16).is_implicit);
+    std.panic.assert(lower_clause.ParameterFlags.from_u16(8u16).is_catch);
+    std.panic.assert(lower_clause.ParameterFlags.from_u16(16u16).is_lambda);
+    std.panic.assert(lower_clause.ParameterFlags.from_u16(32u16).is_assoc);
+    std.panic.assert(lower_clause.ParameterFlags.from_u16(64u16).is_error);
+    std.panic.assert(lower_clause.ParameterFlags.from_u16(128u16).is_optional);
+    std.panic.assert(lower_clause.ParameterFlags.from_u16(128u16).is_optional_or_quote());
+    std.panic.assert(lower_clause.ParameterFlags.from_u16(256u16).is_variadic);
+    std.panic.assert(lower_clause.ParameterFlags.from_u16(512u16).by_pointer);
+    std.panic.assert(lower_clause.ParameterFlags.from_u16(1024u16).trait_bound);
+
+    for bit in 0u32..11u32 {
+        let raw = 1u16.wrapping_shl(bit);
+        let decoded = lower_clause.ParameterFlags.from_u16(raw);
+        std.panic.assert_eq(decoded.to_u16(), raw);
+    }
+
+    var combined = lower_clause.ParameterFlags.NONE;
+    combined.is_quote = true;
+    combined.is_optional = true;
+    combined.by_pointer = true;
+    let node = graph.HirNode {
+        element: .clause(.clause_parameter),
+        children: luna_base.ExtraSlice.EMPTY,
+        name: null,
+        token: null,
+        flags: combined.to_u16(),
+        view: null,
+        span: ItemRelSpan.SYNTHETIC,
+    }
+    let decoded = node.parameter_flags();
+    std.panic.assert_eq(decoded, combined);
+    std.panic.assert(decoded.is_quote and decoded.is_optional and decoded.by_pointer);
+    std.panic.assert(not decoded.is_variadic and not decoded.trait_bound);
+}

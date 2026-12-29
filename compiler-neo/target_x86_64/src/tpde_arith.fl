@@ -541,12 +541,22 @@ where
                 self.release_use(l_guard);
                 return error e;
             }
-            bin_op match {
-                .int_add => self.code.try_add_ri32(dst_reg, imm),
-                .int_sub => self.code.try_sub_ri32(dst_reg, imm),
-                .bit_and => self.code.try_and_ri32(dst_reg, imm),
-                .bit_or => self.code.try_or_ri32(dst_reg, imm),
-                _ => self.code.try_xor_ri32(dst_reg, imm),
+            let is_identity =
+                (bin_op == .bit_and and imm == -1i32)
+                    or ((bin_op == .bit_or
+                        or bin_op == .bit_xor
+                        or bin_op == .int_add
+                        or bin_op == .int_sub) and imm == 0i32);
+            if is_identity {
+                r0
+            } else {
+                bin_op match {
+                    .int_add => self.code.try_add_ri32(dst_reg, imm),
+                    .int_sub => self.code.try_sub_ri32(dst_reg, imm),
+                    .bit_and => self.code.try_and_ri32(dst_reg, imm),
+                    .bit_or => self.code.try_or_ri32(dst_reg, imm),
+                    _ => self.code.try_xor_ri32(dst_reg, imm),
+                }
             }
         }
         self.regs.unlock_reg(d_guard);

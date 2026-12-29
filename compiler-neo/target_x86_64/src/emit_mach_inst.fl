@@ -314,17 +314,132 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    var unused_tables = Vec<PendingInlineTable, .A = A, .allocator = alloc>.new();
+    try_emit_phys_move_impl(
+        func,
+        code,
+        src,
+        dst,
+        reg_class,
+        unused_tables.ref,
+        false,
+        .use_vex = use_vex,
+    )
+}
+
+fn try_emit_phys_move_with_tables(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+    src: PhysLoc,
+    dst: PhysLoc,
+    reg_class: RegClass,
+    tables: *Vec<PendingInlineTable, .A = A, .allocator = alloc>,
+    .use_vex: bool = true,
+) -> ![AllocErr, X86CodegenErr] void
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    try_emit_phys_move_impl(func, code, src, dst, reg_class, tables, true, .use_vex = use_vex)
+}
+
+fn try_emit_phys_move_impl(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+    src: PhysLoc,
+    dst: PhysLoc,
+    reg_class: RegClass,
+    tbls: *Vec<PendingInlineTable, .A = A, .allocator = alloc>,
+    allow_tables: bool,
+    .use_vex: bool = true,
+) -> ![AllocErr, X86CodegenErr] void
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
     return while src == dst;
     if src.as_recipe() is id? do {
-        return error X86CodegenErr.InvalidMachOperand while reg_class != .gpr64;
         let recipe? = remat_recipe(func, id) else { return error X86CodegenErr.InvalidMachOperand; }
         let reg? = dst.as_reg() else { return error X86CodegenErr.InvalidMachOperand; }
-        let gpr? = preg_to_gpr(reg) else { return error X86CodegenErr.InvalidMachOperand; }
         recipe match {
-            .imm32(value) => code.try_mov_ri32(gpr, value)!,
-            .imm64(value) => code.try_mov_ri64(gpr, value)!,
-            .frame { base, disp } =>
-                code.try_lea(gpr, resolve_disp_addr(func, base, disp, .depth = code.fixed_frame_depth.*)!)!,
+            .imm32(value) => {
+                return error X86CodegenErr.InvalidMachOperand while reg_class != .gpr64;
+                let gpr? = preg_to_gpr(reg) else { return error X86CodegenErr.InvalidMachOperand; }
+                code.try_mov_ri32(gpr, value)!;
+            },
+            .imm64(value) => {
+                return error X86CodegenErr.InvalidMachOperand while reg_class != .gpr64;
+                let gpr? = preg_to_gpr(reg) else { return error X86CodegenErr.InvalidMachOperand; }
+                code.try_mov_ri64(gpr, value)!;
+            },
+            .frame { base, disp } => {
+                return error X86CodegenErr.InvalidMachOperand while reg_class != .gpr64;
+                let gpr? = preg_to_gpr(reg) else { return error X86CodegenErr.InvalidMachOperand; }
+                code.try_lea(gpr, resolve_disp_addr(func, base, disp, .depth = code.fixed_frame_depth.*)!)!;
+            },
+            .vec_zero(cls) => {
+                return error X86CodegenErr.InvalidMachOperand while reg_class.bank_index() != 1usize;
+                if cls == .vec512 or reg_class == .vec512 {
+                    let dz? = preg_to_zmm(reg) else { return error X86CodegenErr.InvalidMachOperand; }
+                    code.try_vpxorq_zzz(dz, dz, dz, WriteMask.none)!;
+                } else {
+                    let dy? = preg_to_ymm(reg) else { return error X86CodegenErr.InvalidMachOperand; }
+                    let dx = dy.as_xmm();
+                    if use_vex {
+                        code.try_vpxor_xxx(dx, dx, dx)!;
+                    } else {
+                        code.try_sse_p66_xx(0xEFu8, dx, dx)!;
+                    }
+                }
+            },
+            .vec_ones_z => {
+                return error X86CodegenErr.InvalidMachOperand while reg_class != .vec512;
+                let dz? = preg_to_zmm(reg) else { return error X86CodegenErr.InvalidMachOperand; }
+                code.try_vpternlogd_zzzi(dz, dz, dz, 0xFFu8, WriteMask.none)!;
+            },
+            .vec_splat_z { value, elem_bytes } => {
+                return error X86CodegenErr.InvalidMachOperand while reg_class != .vec512 or not allow_tables;
+                let dz? = preg_to_zmm(reg) else { return error X86CodegenErr.InvalidMachOperand; }
+                let narrow = elem_bytes < 8u8;
+                let masked = elem_bytes match {
+                    1u8 => builtin.math.bit_and(value, 0xFFu64),
+                    2u8 => builtin.math.bit_and(value, 0xFFFFu64),
+                    4u8 => builtin.math.bit_and(value, 0xFFFF_FFFFu64),
+                    _ => value,
+                }
+                var found: ?LabelId = null;
+                for back in 0usize..tbls.len().min(32usize) {
+                    let entry = tbls[tbls.len() - 1usize - back].*;
+                    if entry.kind is .scalar_literal { value: ev, narrow: en } do {
+                        if en == narrow and ev == masked {
+                            found = entry.label;
+                            break;
+                        }
+                    }
+                }
+                let lbl = if found is prior? do {
+                    prior
+                } else {
+                    let fresh = map_enc(code.try_alloc_label())!;
+                    tbls
+                        .try_push(
+                            PendingInlineTable {
+                                label: fresh,
+                                kind: .scalar_literal { value: masked, narrow: narrow },
+                            },
+                        )!;
+                    fresh
+                }
+                map_enc(code.try_vpbroadcast_z_rip_rel32(elem_bytes, dz, lbl))!;
+            },
         }
         return;
     }

@@ -66,6 +66,7 @@ pub struct SccpConfig {
     pub enable_path_refinement: bool,
     pub enable_trivial_phi_elim: bool,
     pub enable_theta_invariant_elim: bool,
+    pub pointer_bits: u32 = 64u32,
 }
 
 derive Clone, Copy, Eq, Debug for SccpConfig;
@@ -81,6 +82,23 @@ impl SccpConfig {
         enable_path_refinement: true,
         enable_trivial_phi_elim: true,
         enable_theta_invariant_elim: true,
+        pointer_bits: 64u32,
+    }
+
+    pub pure fn for_pointer_bytes(ptr_bytes: u32) -> Self {
+        let bits = if ptr_bytes == 4u32 { 32u32 } else { 64u32 }
+        Self {
+            max_rounds: DEFAULT_SCCP_MAX_ROUNDS,
+            enable_gamma_switch_fold: true,
+            enable_path_refinement: true,
+            enable_trivial_phi_elim: true,
+            enable_theta_invariant_elim: true,
+            pointer_bits: bits,
+        }
+    }
+
+    pub pure fn effective_pointer_bits(self) -> u32 {
+        if self.pointer_bits == 32u32 { 32u32 } else { 64u32 }
     }
 }
 
@@ -210,8 +228,9 @@ pure fn is_float_ty(ty: TypeId) -> bool {
         or raw == TermId.ty_f64.raw_u32()
 }
 
--- 返回 `(width_bits, is_signed)`；仅覆盖标量整型与 bool
-pure fn scalar_int_info(ty: TypeId) -> ?Tuple<u32, bool> {
+-- 返回 `(width_bits, is_signed)`；仅覆盖标量整型与 bool（`usize`/`isize` 严格跟随目标指针位宽 `pointer_bits`）
+pure fn scalar_int_info(ty: TypeId, .pointer_bits: u32 = 64u32) -> ?Tuple<u32, bool> {
+    let ptr_w = if pointer_bits == 32u32 { 32u32 } else { 64u32 }
     let raw = ty.term().raw_u32();
     when {
         raw == TermId.ty_bool.raw_u32() or raw == TermId.ty_bv1.raw_u32() => (1u32, false),
@@ -221,10 +240,10 @@ pure fn scalar_int_info(ty: TypeId) -> ?Tuple<u32, bool> {
         raw == TermId.ty_u16.raw_u32() or raw == TermId.ty_bv16.raw_u32() => (16u32, false),
         raw == TermId.ty_i32.raw_u32() => (32u32, true),
         raw == TermId.ty_u32.raw_u32() or raw == TermId.ty_bv32.raw_u32() => (32u32, false),
-        raw == TermId.ty_i64.raw_u32() or raw == TermId.ty_isize.raw_u32() => (64u32, true),
-        raw == TermId.ty_u64.raw_u32()
-            or raw == TermId.ty_usize.raw_u32()
-            or raw == TermId.ty_bv64.raw_u32() => (64u32, false),
+        raw == TermId.ty_isize.raw_u32() => (ptr_w, true),
+        raw == TermId.ty_usize.raw_u32() => (ptr_w, false),
+        raw == TermId.ty_i64.raw_u32() => (64u32, true),
+        raw == TermId.ty_u64.raw_u32() or raw == TermId.ty_bv64.raw_u32() => (64u32, false),
         else => null,
     }
 }
@@ -232,6 +251,7 @@ pure fn scalar_int_info(ty: TypeId) -> ?Tuple<u32, bool> {
 fn val_unsigned_upper_bound(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     v: FlowValId,
+    .pointer_bits: u32 = 64u32,
 ) -> ?u64
 where
     A: Type,
@@ -246,7 +266,7 @@ where
         return 1u64;
     }
     if hot.op == .mem_load and hot.flags.is_packet {
-        let info? = scalar_int_info(hot.result_ty) else { return null; }
+        let info? = scalar_int_info(hot.result_ty, .pointer_bits = pointer_bits) else { return null; }
         let (bits, is_signed) = info;
         return null while is_signed or bits >= 64u32;
         let pkt? = graph.decode_packet(nid) else { return null; }
@@ -575,6 +595,7 @@ fn eval_node_lattice(
     node_lat: Slice<LatVal>,
     arg_lat: Slice<LatVal>,
     refinements: Slice<PathRefine>,
+    ptr_bits: u32,
 ) -> LatVal
 where
     A: Type,
@@ -633,7 +654,7 @@ where
                         let el = if
                             ev == cv
                                 and val_type_of(graph, cv) == hot.result_ty
-                                and scalar_int_info(hot.result_ty).is_some()
+                                and scalar_int_info(hot.result_ty, .pointer_bits = ptr_bits).is_some()
                         {
                             LatVal.const_int { value: 0u64, ty: hot.result_ty }
                         } else {
@@ -657,7 +678,7 @@ where
                 }
             }
 
-            let (width, is_signed) = if scalar_int_info(hot.result_ty) is info? do {
+            let (width, is_signed) = if scalar_int_info(hot.result_ty, .pointer_bits = ptr_bits) is info? do {
                 info
             } else {
                 return .overdefined;
@@ -690,10 +711,11 @@ where
                     for side in 0usize..2usize {
                         let known = if side == 0usize { ll } else { rl }
                         if known is .const_int { value: k, ty: _ } do {
-                            if k == 0u64 or (unsigned_high and k == 1u64) {
+                            let km = mask_to_width(k, width);
+                            if km == 0u64 or (unsigned_high and km == 1u64) {
                                 return LatVal.const_int { value: 0u64, ty: hot.result_ty }
                             }
-                            if bin_op == .int_mul and k == 1u64 {
+                            if bin_op == .int_mul and km == 1u64 {
                                 let other = if side == 0usize { rv_id } else { lv_id }
                                 if val_type_of(graph, other) == hot.result_ty {
                                     return phi_operand_lat(node_lat, arg_lat, refinements, other);
@@ -716,7 +738,7 @@ where
         },
         .int_unary => {
             return .overdefined while pkt.val_in.len_usize() < 1usize;
-            let (width, is_signed) = if scalar_int_info(hot.result_ty) is info? do {
+            let (width, is_signed) = if scalar_int_info(hot.result_ty, .pointer_bits = ptr_bits) is info? do {
                 info
             } else {
                 return .overdefined;
@@ -780,8 +802,8 @@ where
             (ll, rl) match {
                 (.const_int { value: a, ty: aty }, .const_int { value: b, ty: bty }) => {
                     return .overdefined while is_float_ty(aty) or is_float_ty(bty);
-                    let info_a = scalar_int_info(aty);
-                    let info_b = scalar_int_info(bty);
+                    let info_a = scalar_int_info(aty, .pointer_bits = ptr_bits);
+                    let info_b = scalar_int_info(bty, .pointer_bits = ptr_bits);
                     let w = if info_a is (wa, _)? do {
                         if info_b is (wb, _)? do {
                             return .overdefined while wa != wb;
@@ -802,16 +824,26 @@ where
                     .overdefined
                 },
                 (.unknown, _) or (_, .unknown) => .unknown,
-                (_, .const_int { value: b, ty: _ }) => {
-                    if val_unsigned_upper_bound(graph, lv) is umax? do {
-                        if eval_unsigned_bound_cmp(cmp_k, umax, b) is out? do {
+                (_, .const_int { value: b, ty: bty }) => {
+                    if val_unsigned_upper_bound(graph, lv, .pointer_bits = ptr_bits) is umax? do {
+                        let bm = if scalar_int_info(bty, .pointer_bits = ptr_bits) is (wb, false)? do {
+                            mask_to_width(b, wb)
+                        } else {
+                            b
+                        }
+                        if eval_unsigned_bound_cmp(cmp_k, umax, bm) is out? do {
                             return LatVal.const_int { value: out, ty: hot.result_ty }
                         }
                     }
                     .overdefined
                 },
-                (.const_int { value: a, ty: _ }, _) => {
-                    if val_unsigned_upper_bound(graph, rv) is umax? do {
+                (.const_int { value: a, ty: aty }, _) => {
+                    if val_unsigned_upper_bound(graph, rv, .pointer_bits = ptr_bits) is umax? do {
+                        let am = if scalar_int_info(aty, .pointer_bits = ptr_bits) is (wa, false)? do {
+                            mask_to_width(a, wa)
+                        } else {
+                            a
+                        }
                         let swapped = cmp_k match {
                             .ult => FlowCmpKind.ugt,
                             .ule => FlowCmpKind.uge,
@@ -821,7 +853,7 @@ where
                             .ne => FlowCmpKind.ne,
                             _ => return .overdefined,
                         }
-                        if eval_unsigned_bound_cmp(swapped, umax, a) is out? do {
+                        if eval_unsigned_bound_cmp(swapped, umax, am) is out? do {
                             return LatVal.const_int { value: out, ty: hot.result_ty }
                         }
                     }
@@ -1096,7 +1128,7 @@ where
                 .const_int { value: v, ty: sty } => {
                     return .overdefined while is_float_ty(sty);
                     let raw = mask_to_width(v.wrapping_shr(byte_off * 8u32), field_w * 8u32);
-                    let out = if scalar_int_info(hot.result_ty) is (w, true)? do {
+                    let out = if scalar_int_info(hot.result_ty, .pointer_bits = ptr_bits) is (w, true)? do {
                         canonicalize_int(raw, w, true)
                     } else {
                         raw
@@ -1120,6 +1152,7 @@ fn detect_branch_eq_refinement(
     node_lat: Slice<LatVal>,
     arg_lat: Slice<LatVal>,
     refinements: Slice<PathRefine>,
+    ptr_bits: u32,
 ) -> ?Tuple<bool, FlowValId, u64, TypeId>
 where
     A: Type,
@@ -1165,7 +1198,7 @@ where
                     if val_type_of(graph, rv) is rty? do {
                         return null while rty.term().raw_u32() != cty.term().raw_u32();
                     }
-                    let canon_c = if scalar_int_info(cty) is (w, s)? do {
+                    let canon_c = if scalar_int_info(cty, .pointer_bits = ptr_bits) is (w, s)? do {
                         canonicalize_int(c, w, s)
                     } else {
                         c
@@ -1176,7 +1209,7 @@ where
                     if val_type_of(graph, lv) is lty? do {
                         return null while lty.term().raw_u32() != cty.term().raw_u32();
                     }
-                    let canon_c = if scalar_int_info(cty) is (w, s)? do {
+                    let canon_c = if scalar_int_info(cty, .pointer_bits = ptr_bits) is (w, s)? do {
                         canonicalize_int(c, w, s)
                     } else {
                         c
@@ -1202,6 +1235,7 @@ fn sccp_eval_region(
     region_exec: *Vec<bool, .A = A, .allocator = alloc>,
     refinements: *Vec<PathRefine, .A = A, .allocator = alloc>,
     enable_path_refinement: bool,
+    ptr_bits: u32,
     depth: usize,
 ) -> !AllocErr bool
 where
@@ -1270,6 +1304,7 @@ where
                         node_lat.as_slice(),
                         arg_lat.as_slice(),
                         refinements.as_slice(),
+                        ptr_bits,
                     )
                 } else {
                     null
@@ -1313,6 +1348,7 @@ where
                             region_exec,
                             refinements,
                             enable_path_refinement,
+                            ptr_bits,
                             depth + 1usize,
                         )!;
                     if sub_ch {
@@ -1361,6 +1397,7 @@ where
                             region_exec,
                             refinements,
                             enable_path_refinement,
+                            ptr_bits,
                             depth + 1usize,
                         )!;
                     if sub_ch {
@@ -1541,6 +1578,7 @@ where
                             region_exec,
                             refinements,
                             enable_path_refinement,
+                            ptr_bits,
                             depth + 1usize,
                         )!;
                     if sub_ch {
@@ -1615,6 +1653,7 @@ where
                         region_exec,
                         refinements,
                         enable_path_refinement,
+                        ptr_bits,
                         depth + 1usize,
                     )!;
                 if sub_ch {
@@ -1681,6 +1720,7 @@ where
                                 region_exec,
                                 refinements,
                                 enable_path_refinement,
+                                ptr_bits,
                                 depth + 1usize,
                             )!;
                         if sub_ch {
@@ -1707,6 +1747,7 @@ where
                                     region_exec,
                                     refinements,
                                     enable_path_refinement,
+                                    ptr_bits,
                                     depth + 1usize,
                                 )!;
                             if sub_ch {
@@ -1919,6 +1960,7 @@ where
                         node_lat.as_slice(),
                         arg_lat.as_slice(),
                         refinements.as_slice(),
+                        ptr_bits,
                     );
                 if set_raw_lat(node_lat, arg_lat, out_fv, lv) {
                     changed = true;
@@ -2548,6 +2590,7 @@ fn guard_in_region(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     region: FlowRegionId,
     cond: FlowValId,
+    ptr_bits: u32,
 ) -> ?bool
 where
     A: Type,
@@ -2568,7 +2611,7 @@ where
             let second = graph.packet_aux(pkt, 1usize)? == current.raw_u32();
             return null while first == second;
             return first while outer == cond;
-            if comparison_agrees(graph, outer, cond) is agrees? do {
+            if comparison_agrees(graph, outer, cond, ptr_bits) is agrees? do {
                 return first == agrees;
             }
         }
@@ -2580,13 +2623,13 @@ where
 -- An unsigned comparison may be repeated after ABI canonicalization.
 -- Strip a mask only when it preserves every bit of its source and
 -- the destination can represent the full source domain.
-fn unsigned_source(graph: *FlowGraph<.A = A, .allocator = alloc>, v: FlowValId) -> ?FlowValId
+fn unsigned_source(graph: *FlowGraph<.A = A, .allocator = alloc>, v: FlowValId, ptr_bits: u32) -> ?FlowValId
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    let (width, signed) = scalar_int_info(val_type_of(graph, v)?)?;
+    let (width, signed) = scalar_int_info(val_type_of(graph, v)?, .pointer_bits = ptr_bits)?;
     return null while signed or width < 8u32;
     let id = FlowNodeId.from_index(v.slot_index())?;
     let hot = graph.hot_row(id)?;
@@ -2603,7 +2646,9 @@ where
         or graph.packet_aux(p, 1usize) != OverflowMode.wrapping.code();
     for i in 0usize..2usize {
         let input = graph.packet_val_in(p, i)?;
-        let (bits, negative)? = scalar_int_info(val_type_of(graph, input)?) else { continue; }
+        let (bits, negative)? = scalar_int_info(val_type_of(graph, input)?, .pointer_bits = ptr_bits) else {
+            continue;
+        }
         continue while negative or bits < 8u32 or bits > width;
         let mask = graph.packet_val_in(p, 1usize - i)?;
         return input while flow_const_int_of(graph, mask) == mask_to_width(u64.MAX, bits);
@@ -2615,19 +2660,20 @@ fn equal_unsigned_values(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     lhs: FlowValId,
     rhs: FlowValId,
+    ptr_bits: u32,
 ) -> bool
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    let a? = unsigned_source(graph, lhs) else { return false; }
-    let b? = unsigned_source(graph, rhs) else { return false; }
+    let a? = unsigned_source(graph, lhs, ptr_bits) else { return false; }
+    let b? = unsigned_source(graph, rhs, ptr_bits) else { return false; }
     return true while a == b;
     let x? = flow_const_int_of(graph, a) else { return false; }
     let y? = flow_const_int_of(graph, b) else { return false; }
-    let (wa, _) = scalar_int_info(val_type_of(graph, a).unwrap()).unwrap();
-    let (wb, _) = scalar_int_info(val_type_of(graph, b).unwrap()).unwrap();
+    let (wa, _) = scalar_int_info(val_type_of(graph, a).unwrap(), .pointer_bits = ptr_bits).unwrap();
+    let (wb, _) = scalar_int_info(val_type_of(graph, b).unwrap(), .pointer_bits = ptr_bits).unwrap();
     x == y and mask_to_width(x, wa.min(wb)) == x
 }
 
@@ -2637,6 +2683,7 @@ fn guarded_boolean_identity(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     id: FlowNodeId,
     hot: FlowNodeHotRow,
+    ptr_bits: u32,
 ) -> ?FlowValId
 where
     A: Type,
@@ -2655,7 +2702,7 @@ where
             or val_type_of(graph, other) != hot.result_ty;
         let def = FlowNodeId.from_index(input.slot_index())?;
         continue while graph.op_of(def) != FlowOpKind.scalar_cmp;
-        if guard_in_region(graph, hot.region, input) is known? do {
+        if guard_in_region(graph, hot.region, input, ptr_bits) is known? do {
             return other while known == (op == 1u32);
         }
     }
@@ -2669,6 +2716,7 @@ fn unsigned_decrement_agrees(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     outer: IntegerTest,
     inner: IntegerTest,
+    ptr_bits: u32,
 ) -> ?bool
 where
     A: Type,
@@ -2689,7 +2737,7 @@ where
     }
     return null while not (relation matches .eq or .ne or .ugt or .ule);
     let ty = val_type_of(graph, base)?;
-    let (bits, signed) = scalar_int_info(ty)?;
+    let (bits, signed) = scalar_int_info(ty, .pointer_bits = ptr_bits)?;
     return null while signed or bits < 8u32;
     let id = FlowNodeId.from_index(prev.slot_index())?;
     let hot = graph.hot_row(id)?;
@@ -2716,7 +2764,12 @@ where
 
 -- Distinct inlined tests can still compare the same values. Keep exact
 -- comparison matching for floating point: NaNs preclude integer inversion.
-fn comparison_agrees(graph: *FlowGraph<.A = A, .allocator = alloc>, lhs: FlowValId, rhs: FlowValId) -> ?bool
+fn comparison_agrees(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    lhs: FlowValId,
+    rhs: FlowValId,
+    ptr_bits: u32,
+) -> ?bool
 where
     A: Type,
     requires A :- Allocator,
@@ -2747,12 +2800,12 @@ where
     } else if
         (x.kind matches .ule or .ult or .uge or .ugt)
             and (x.kind == y.kind or x.kind == y.kind.invert())
-            and equal_unsigned_values(graph, x.lhs, y.lhs)
-            and equal_unsigned_values(graph, x.rhs, y.rhs)
+            and equal_unsigned_values(graph, x.lhs, y.lhs, ptr_bits)
+            and equal_unsigned_values(graph, x.rhs, y.rhs, ptr_bits)
     {
         x.kind
     } else {
-        return unsigned_decrement_agrees(graph, x, y);
+        return unsigned_decrement_agrees(graph, x, y, ptr_bits);
     }
     return true while kind == y.kind;
     return false while kind == y.kind.invert();
@@ -2928,6 +2981,7 @@ fn try_elide_dominated_checked_arith(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     nid: FlowNodeId,
     hot: FlowNodeHotRow,
+    ptr_bits: u32,
 ) -> ![AllocErr, FlowErr] bool
 where
     A: Type,
@@ -2941,7 +2995,7 @@ where
         or hot.flags.has_state_edge
         or hot.flags.has_dialect_ext
         or hot.flags.no_trap;
-    let (bits, signed)? = scalar_int_info(hot.result_ty) else { return false; }
+    let (bits, signed)? = scalar_int_info(hot.result_ty, .pointer_bits = ptr_bits) else { return false; }
     return false while bits < 8u32;
     let pkt? = graph.decode_packet(nid) else { return false; }
     return false while pkt.val_in.len_usize() != 2usize
@@ -3250,6 +3304,7 @@ where
     }
 
     -- 1. 内部格不动点求值（必须严格收敛后方允许改写，防止未收敛乐观格误折）
+    let ptr_bits = cfg.effective_pointer_bits();
     var refinements = Vec<PathRefine, .A = A, .allocator = alloc>.new();
     let inner_limit = if cfg.max_rounds == 0u32 { 4u32 } else { cfg.max_rounds }
     var converged = false;
@@ -3264,6 +3319,7 @@ where
                 region_exec.ref,
                 refinements.ref,
                 cfg.enable_path_refinement,
+                ptr_bits,
                 0usize,
             )!;
         if not ch {
@@ -3300,7 +3356,7 @@ where
             }
         }
         if cfg.enable_path_refinement and hot.op == .bool_logic and (fact matches .overdefined) {
-            if guarded_boolean_identity(graph, nid, hot) is target? do {
+            if guarded_boolean_identity(graph, nid, hot, ptr_bits) is target? do {
                 fact = LatVal.copy_of { target: target }
             }
         }
@@ -3363,7 +3419,7 @@ where
             let hot? = graph.hot_row(nid) else { continue; }
             continue while hot.flags.is_dead or hot.flags.no_trap or hot.op != .int_binary;
             continue while hot.region.index() >= region_exec.len() or not region_exec[hot.region.index()].*;
-            let elided = try_elide_dominated_checked_arith(graph, nid, hot)!;
+            let elided = try_elide_dominated_checked_arith(graph, nid, hot, ptr_bits)!;
             if elided {
                 any_rewrote = true;
             }
@@ -3422,6 +3478,7 @@ where
                     node_lat.as_slice(),
                     arg_lat.as_slice(),
                     empty_ref,
+                    ptr_bits,
                 ) is (is_then, var_v, cval, cty)? do
             {
                 let arm_idx = if is_then { 0usize } else { 1usize }
@@ -3495,7 +3552,7 @@ where
             let decision: ?bool = if cl is .const_int { value: c, ty: _ } do {
                 c != 0u64
             } else if cfg.enable_path_refinement {
-                if guard_in_region(graph, hot.region, cond_v) is gdec? do {
+                if guard_in_region(graph, hot.region, cond_v, ptr_bits) is gdec? do {
                     gdec
                 } else if dominated_guard_constant(graph, hot.region, cond_v, .before = nid) is dval? do {
                     dval != 0u64
@@ -3771,7 +3828,12 @@ where
             continue while not value_has_any_live_use(graph, own_v);
             node_lat[i].* match {
                 .const_int { value: c, ty: cty } => {
-                    let emit_ty = if scalar_int_info(hot.result_ty) is _? do { hot.result_ty } else { cty }
+                    let emit_ty =
+                        if scalar_int_info(hot.result_ty, .pointer_bits = ptr_bits) is _? do {
+                            hot.result_ty
+                        } else {
+                            cty
+                        }
                     let c_nid =
                         graph
                             .try_append_node(
@@ -3920,13 +3982,14 @@ fn stored_integer(
     pos: usize,
     nid: FlowNodeId,
     hot: FlowNodeHotRow,
+    ptr_bits: u32,
 ) -> ?u64
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    let (bits, signed) = scalar_int_info(hot.result_ty)?;
+    let (bits, signed) = scalar_int_info(hot.result_ty, .pointer_bits = ptr_bits)?;
     let read = graph.decode_packet(nid)?;
     let address = graph.packet_val_in(read, 0usize)?;
     return null while not address.is_node_out() or read.val_in.len_usize() != 1usize;
@@ -3967,6 +4030,7 @@ where
 
 fn try_fold_stack_constants(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
+    cfg: SccpConfig,
     report: *SccpReport,
 ) -> ![AllocErr, FlowErr] bool
 where
@@ -3974,6 +4038,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    let ptr_bits = cfg.effective_pointer_bits();
     var has_dispatch = false;
     for i in 0usize..graph.region_count() {
         let rid = FlowRegionId.from_index(i).unwrap();
@@ -3993,7 +4058,7 @@ where
                 or hot.flags.is_volatile
                 or not hot.flags.is_packet
                 or not (hot.op matches .mem_load or .field_get or .enum_tag_get);
-            let value? = stored_integer(graph, start, pos, nid, hot) else { continue; }
+            let value? = stored_integer(graph, start, pos, nid, hot, ptr_bits) else { continue; }
             var next = hot;
             next.op = .const_int;
             next.data = value;
@@ -4015,7 +4080,7 @@ where
     quote alloc: lift *A,
 {
     var report = SccpReport.EMPTY;
-    let has_dispatch = try_fold_stack_constants(graph, report.ref)!;
+    let has_dispatch = try_fold_stack_constants(graph, cfg, report.ref)!;
     var retry_dispatch = has_dispatch and (cfg.enable_gamma_switch_fold or cfg.enable_path_refinement);
     if retry_dispatch {
         try_thread_tag_dispatch(graph, cfg, report.ref)!;
@@ -4206,4 +4271,319 @@ where
         }
     }
     FlowConstSummary { is_pure: true, is_const_return: false, const_value: 0u64, return_ty: null }
+}
+
+fn sccp_test_build_usize_wrap_eq(
+    pool: *luna_pool.SemanticPool,
+    id_seed: u32,
+) -> FlowGraph {
+    let ty_usize = TypeId.from_term(pool, TermId.ty_usize).unwrap();
+    let ty_bool = TypeId.from_term(pool, TermId.ty_bool).unwrap();
+    var g = FlowGraph.new(tests.test_phys_key(id_seed), luna_base.SymId.empty);
+    let r0 =
+        g
+            .append_region(
+                graph.FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = r0;
+    let c_max =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r0,
+                    result_ty: ty_usize,
+                    data: 0xFFFF_FFFFu64,
+                },
+                SYNTHETIC_COLD,
+                RuntimeEnvId.empty,
+            );
+    let c_one =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r0,
+                    result_ty: ty_usize,
+                    data: 1u64,
+                },
+                SYNTHETIC_COLD,
+                RuntimeEnvId.empty,
+            );
+    let c_zero =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r0,
+                    result_ty: ty_usize,
+                    data: 0u64,
+                },
+                SYNTHETIC_COLD,
+                RuntimeEnvId.empty,
+            );
+    let add_data =
+        g
+            .encode_packet(
+                [
+                    FlowValId.out_at(c_max.raw_u32()).unwrap(),
+                    FlowValId.out_at(c_one.raw_u32()).unwrap(),
+                ].as_slice(),
+                Slice<StateChainId>.empty(),
+                [ty_usize].as_slice(),
+                Slice<StateChainId>.empty(),
+                [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+    let n_add =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r0,
+                    result_ty: ty_usize,
+                    data: add_data,
+                },
+                SYNTHETIC_COLD,
+                RuntimeEnvId.empty,
+            );
+    let cmp_data =
+        g
+            .encode_packet(
+                [
+                    FlowValId.out_at(n_add.raw_u32()).unwrap(),
+                    FlowValId.out_at(c_zero.raw_u32()).unwrap(),
+                ].as_slice(),
+                Slice<StateChainId>.empty(),
+                [ty_bool].as_slice(),
+                Slice<StateChainId>.empty(),
+                [FlowCmpKind.eq.code()].as_slice(),
+            );
+    let n_cmp =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .scalar_cmp,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r0,
+                    result_ty: ty_bool,
+                    data: cmp_data,
+                },
+                SYNTHETIC_COLD,
+                RuntimeEnvId.empty,
+            );
+    var rrow = g.region_row(r0).unwrap();
+    rrow.nodes =
+        g
+            .push_extra_words(
+                [c_max.raw_u32(), c_one.raw_u32(), c_zero.raw_u32(), n_add.raw_u32(), n_cmp.raw_u32()]
+                    .as_slice(),
+            );
+    rrow.results = g.push_extra_words([FlowValId.out_at(n_cmp.raw_u32()).unwrap().raw_u32()].as_slice());
+    g.try_update_region_row(r0, rrow)! {
+        _ => std.panic.panic("update region row failed"),
+    };
+    g
+}
+
+test sccp_respects_target_pointer_width_for_usize_and_isize {
+    var pool = luna_pool.SemanticPool.new();
+    let ty_isize = TypeId.from_term(pool.ref, TermId.ty_isize).unwrap();
+    let ty_bool = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+
+    -- 1. `(0xffffffffusize +% 1usize) == 0usize` folds to `true` on 32-bit targets and `false` on 64-bit targets.
+    var g32 = sccp_test_build_usize_wrap_eq(pool.ref, 5051u32);
+    let rep32 = run_flow_sccp_and_copy_prop(g32.ref, SccpConfig.for_pointer_bytes(4u32)).unwrap();
+    std.panic.assert(rep32.constants_folded >= 2u32);
+    let sum32 = summarize_flow_const_return(g32.ref);
+    std.panic.assert(sum32.is_const_return);
+    std.panic.assert_eq(sum32.const_value, 1u64);
+
+    var g64 = sccp_test_build_usize_wrap_eq(pool.ref, 5052u32);
+    let rep64 = run_flow_sccp_and_copy_prop(g64.ref, SccpConfig.for_pointer_bytes(8u32)).unwrap();
+    std.panic.assert(rep64.constants_folded >= 2u32);
+    let sum64 = summarize_flow_const_return(g64.ref);
+    std.panic.assert(sum64.is_const_return);
+    std.panic.assert_eq(sum64.const_value, 0u64);
+
+    -- 2. `isize` sign-extension, `bit_shl`, `bit_sar`, and signed `slt` comparison on 32-bit vs 64-bit:
+    --    `((1isize << 31) >>s 1) <s 0isize` -> on 32-bit: `1 << 31 = -2147483648` (`0xffffffff80000000`),
+    --    `>>s 1 = -1073741824` (`0xffffffffc0000000`), `<s 0` is `true` (1u64).
+    --    On 64-bit: `1 << 31 = +2147483648`, `>>s 1 = +1073741824`, `<s 0` is `false` (0u64).
+    for mode in 0u32..2u32 {
+        var gi = FlowGraph.new(tests.test_phys_key(5053u32 + mode), luna_base.SymId.empty);
+        let r0 =
+            gi
+                .append_region(
+                    graph.FlowRegionRow {
+                        kind: .fn_region,
+                        purity_bound: .p5,
+                        owner_node: null,
+                        parent: null,
+                        args: ExtraSlice.EMPTY,
+                        results: ExtraSlice.EMPTY,
+                        state_in: ExtraSlice.EMPTY,
+                        state_out: ExtraSlice.EMPTY,
+                        nodes: ExtraSlice.EMPTY,
+                    },
+                );
+        gi.root_region = r0;
+        let c1 =
+            gi
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .const_int,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: r0,
+                        result_ty: ty_isize,
+                        data: 1u64,
+                    },
+                    SYNTHETIC_COLD,
+                    RuntimeEnvId.empty,
+                );
+        let c31 =
+            gi
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .const_int,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: r0,
+                        result_ty: ty_isize,
+                        data: 31u64,
+                    },
+                    SYNTHETIC_COLD,
+                    RuntimeEnvId.empty,
+                );
+        let c0 =
+            gi
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .const_int,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: r0,
+                        result_ty: ty_isize,
+                        data: 0u64,
+                    },
+                    SYNTHETIC_COLD,
+                    RuntimeEnvId.empty,
+                );
+        let shl_data =
+            gi
+                .encode_packet(
+                    [FlowValId.out_at(c1.raw_u32()).unwrap(), FlowValId.out_at(c31.raw_u32()).unwrap()]
+                        .as_slice(),
+                    Slice<StateChainId>.empty(),
+                    [ty_isize].as_slice(),
+                    Slice<StateChainId>.empty(),
+                    [FlowIntBinOp.bit_shl.code(), OverflowMode.wrapping.code()].as_slice(),
+                );
+        let n_shl =
+            gi
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .int_binary,
+                        flags: FlowNodeFlags.PURE_PACKET,
+                        region: r0,
+                        result_ty: ty_isize,
+                        data: shl_data,
+                    },
+                    SYNTHETIC_COLD,
+                    RuntimeEnvId.empty,
+                );
+        let sar_data =
+            gi
+                .encode_packet(
+                    [FlowValId.out_at(n_shl.raw_u32()).unwrap(), FlowValId.out_at(c1.raw_u32()).unwrap()]
+                        .as_slice(),
+                    Slice<StateChainId>.empty(),
+                    [ty_isize].as_slice(),
+                    Slice<StateChainId>.empty(),
+                    [FlowIntBinOp.bit_sar.code(), OverflowMode.wrapping.code()].as_slice(),
+                );
+        let n_sar =
+            gi
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .int_binary,
+                        flags: FlowNodeFlags.PURE_PACKET,
+                        region: r0,
+                        result_ty: ty_isize,
+                        data: sar_data,
+                    },
+                    SYNTHETIC_COLD,
+                    RuntimeEnvId.empty,
+                );
+        let slt_data =
+            gi
+                .encode_packet(
+                    [FlowValId.out_at(n_sar.raw_u32()).unwrap(), FlowValId.out_at(c0.raw_u32()).unwrap()]
+                        .as_slice(),
+                    Slice<StateChainId>.empty(),
+                    [ty_bool].as_slice(),
+                    Slice<StateChainId>.empty(),
+                    [FlowCmpKind.slt.code()].as_slice(),
+                );
+        let n_slt =
+            gi
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .scalar_cmp,
+                        flags: FlowNodeFlags.PURE_PACKET,
+                        region: r0,
+                        result_ty: ty_bool,
+                        data: slt_data,
+                    },
+                    SYNTHETIC_COLD,
+                    RuntimeEnvId.empty,
+                );
+        var rrow = gi.region_row(r0).unwrap();
+        rrow.nodes =
+            gi
+                .push_extra_words(
+                    [
+                        c1.raw_u32(),
+                        c31.raw_u32(),
+                        c0.raw_u32(),
+                        n_shl.raw_u32(),
+                        n_sar.raw_u32(),
+                        n_slt.raw_u32(),
+                    ].as_slice(),
+                );
+        rrow.results = gi.push_extra_words([FlowValId.out_at(n_slt.raw_u32()).unwrap().raw_u32()].as_slice());
+        gi.try_update_region_row(r0, rrow)! {
+            _ => std.panic.panic("update region row failed"),
+        };
+
+        let cfg = if mode == 0u32 { SccpConfig.for_pointer_bytes(4u32) } else { SccpConfig.for_pointer_bytes(8u32) }
+        let _ = run_flow_sccp_and_copy_prop(gi.ref, cfg).unwrap();
+
+        let shl_row = gi.hot_row(n_shl).unwrap();
+        let sar_row = gi.hot_row(n_sar).unwrap();
+        let slt_row = gi.hot_row(n_slt).unwrap();
+        std.panic.assert_eq(shl_row.op, FlowOpKind.const_int);
+        std.panic.assert_eq(sar_row.op, FlowOpKind.const_int);
+        std.panic.assert_eq(slt_row.op, FlowOpKind.const_int);
+        if mode == 0u32 {
+            std.panic.assert_eq(shl_row.data, 0xFFFF_FFFF_8000_0000u64);
+            std.panic.assert_eq(sar_row.data, 0xFFFF_FFFF_C000_0000u64);
+            std.panic.assert_eq(slt_row.data, 1u64);
+        } else {
+            std.panic.assert_eq(shl_row.data, 0x0000_0000_8000_0000u64);
+            std.panic.assert_eq(sar_row.data, 0x0000_0000_4000_0000u64);
+            std.panic.assert_eq(slt_row.data, 0u64);
+        }
+    }
 }
