@@ -430,6 +430,39 @@ pub fn x86_pre_ra_latency_for(model: Model, key: u16) -> u16 =
 
 pub fn x86_pre_ra_latency(key: u16) -> u16 = x86_pre_ra_latency_for(Model.zen4, key);
 
+fn x86_pre_ra_latency_sandy_bridge(key: u16) -> u16 = x86_pre_ra_latency_for(Model.sandy_bridge, key);
+fn x86_pre_ra_latency_haswell(key: u16) -> u16 = x86_pre_ra_latency_for(Model.haswell, key);
+fn x86_pre_ra_latency_broadwell(key: u16) -> u16 = x86_pre_ra_latency_for(Model.broadwell, key);
+fn x86_pre_ra_latency_skylake_client(key: u16) -> u16 = x86_pre_ra_latency_for(Model.skylake_client, key);
+fn x86_pre_ra_latency_skylake_server(key: u16) -> u16 = x86_pre_ra_latency_for(Model.skylake_server, key);
+fn x86_pre_ra_latency_ice_lake(key: u16) -> u16 = x86_pre_ra_latency_for(Model.ice_lake, key);
+fn x86_pre_ra_latency_alderlake_p(key: u16) -> u16 = x86_pre_ra_latency_for(Model.alderlake_p, key);
+fn x86_pre_ra_latency_sapphire_rapids(key: u16) -> u16 = x86_pre_ra_latency_for(Model.sapphire_rapids, key);
+fn x86_pre_ra_latency_lunarlake_p(key: u16) -> u16 = x86_pre_ra_latency_for(Model.lunarlake_p, key);
+fn x86_pre_ra_latency_zen1(key: u16) -> u16 = x86_pre_ra_latency_for(Model.zen1, key);
+fn x86_pre_ra_latency_zen2(key: u16) -> u16 = x86_pre_ra_latency_for(Model.zen2, key);
+fn x86_pre_ra_latency_zen3(key: u16) -> u16 = x86_pre_ra_latency_for(Model.zen3, key);
+fn x86_pre_ra_latency_zen4(key: u16) -> u16 = x86_pre_ra_latency_for(Model.zen4, key);
+
+pub pure fn x86_pre_ra_latency_fn(model: Model) -> fn(u16) -> u16 {
+    model match {
+        .sandy_bridge => x86_pre_ra_latency_sandy_bridge,
+        .haswell => x86_pre_ra_latency_haswell,
+        .broadwell => x86_pre_ra_latency_broadwell,
+        .skylake_client => x86_pre_ra_latency_skylake_client,
+        .skylake_server => x86_pre_ra_latency_skylake_server,
+        .ice_lake => x86_pre_ra_latency_ice_lake,
+        .alderlake_p => x86_pre_ra_latency_alderlake_p,
+        .sapphire_rapids => x86_pre_ra_latency_sapphire_rapids,
+        .lunarlake_p => x86_pre_ra_latency_lunarlake_p,
+        .zen1 => x86_pre_ra_latency_zen1,
+        .zen2 => x86_pre_ra_latency_zen2,
+        .zen3 => x86_pre_ra_latency_zen3,
+        .zen4 => x86_pre_ra_latency_zen4,
+        _ => x86_pre_ra_latency,
+    }
+}
+
 {-
     Query post-RA scheduling descriptor (`latency`, `uops`, `port_mask`) for any
     `X86MachOp` (or `ScalarClass`) against a concrete LLVM 21.1.8 `Model`.
@@ -515,6 +548,39 @@ pub fn x86_post_ra_desc_for(model: Model, raw_op: u16) -> SchedInstDesc {
 }
 
 pub fn x86_post_ra_desc(raw_op: u16) -> SchedInstDesc = x86_post_ra_desc_for(Model.zen4, raw_op);
+
+fn x86_post_ra_desc_sandy_bridge(raw_op: u16) -> SchedInstDesc = x86_post_ra_desc_for(Model.sandy_bridge, raw_op);
+fn x86_post_ra_desc_haswell(raw_op: u16) -> SchedInstDesc = x86_post_ra_desc_for(Model.haswell, raw_op);
+fn x86_post_ra_desc_broadwell(raw_op: u16) -> SchedInstDesc = x86_post_ra_desc_for(Model.broadwell, raw_op);
+fn x86_post_ra_desc_skylake_client(raw_op: u16) -> SchedInstDesc = x86_post_ra_desc_for(Model.skylake_client, raw_op);
+fn x86_post_ra_desc_skylake_server(raw_op: u16) -> SchedInstDesc = x86_post_ra_desc_for(Model.skylake_server, raw_op);
+fn x86_post_ra_desc_ice_lake(raw_op: u16) -> SchedInstDesc = x86_post_ra_desc_for(Model.ice_lake, raw_op);
+fn x86_post_ra_desc_alderlake_p(raw_op: u16) -> SchedInstDesc = x86_post_ra_desc_for(Model.alderlake_p, raw_op);
+fn x86_post_ra_desc_sapphire_rapids(raw_op: u16) -> SchedInstDesc = x86_post_ra_desc_for(Model.sapphire_rapids, raw_op);
+fn x86_post_ra_desc_lunarlake_p(raw_op: u16) -> SchedInstDesc = x86_post_ra_desc_for(Model.lunarlake_p, raw_op);
+fn x86_post_ra_desc_zen1(raw_op: u16) -> SchedInstDesc = x86_post_ra_desc_for(Model.zen1, raw_op);
+fn x86_post_ra_desc_zen2(raw_op: u16) -> SchedInstDesc = x86_post_ra_desc_for(Model.zen2, raw_op);
+fn x86_post_ra_desc_zen3(raw_op: u16) -> SchedInstDesc = x86_post_ra_desc_for(Model.zen3, raw_op);
+fn x86_post_ra_desc_zen4(raw_op: u16) -> SchedInstDesc = x86_post_ra_desc_for(Model.zen4, raw_op);
+
+pub pure fn x86_post_ra_desc_fn(model: Model) -> fn(u16) -> SchedInstDesc {
+    model match {
+        .sandy_bridge => x86_post_ra_desc_sandy_bridge,
+        .haswell => x86_post_ra_desc_haswell,
+        .broadwell => x86_post_ra_desc_broadwell,
+        .skylake_client => x86_post_ra_desc_skylake_client,
+        .skylake_server => x86_post_ra_desc_skylake_server,
+        .ice_lake => x86_post_ra_desc_ice_lake,
+        .alderlake_p => x86_post_ra_desc_alderlake_p,
+        .sapphire_rapids => x86_post_ra_desc_sapphire_rapids,
+        .lunarlake_p => x86_post_ra_desc_lunarlake_p,
+        .zen1 => x86_post_ra_desc_zen1,
+        .zen2 => x86_post_ra_desc_zen2,
+        .zen3 => x86_post_ra_desc_zen3,
+        .zen4 => x86_post_ra_desc_zen4,
+        _ => x86_post_ra_desc,
+    }
+}
 
 fn op_cost_from_llvm(model: Model, inst: Instruction, fallback: OpCostEntry) -> OpCostEntry {
     let id? = inst.schedule() else { return fallback; }

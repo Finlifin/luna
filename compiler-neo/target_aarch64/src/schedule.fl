@@ -809,6 +809,21 @@ pub pure fn aarch64_post_ra_desc_fn(model: Model) -> fn(u16) -> SchedInstDesc {
     }
 }
 
+fn aarch64_pre_ra_latency_cortex_a510(key: u16) -> u16 = aarch64_pre_ra_latency_for(Model.cortex_a510, key);
+fn aarch64_pre_ra_latency_neoverse_n1(key: u16) -> u16 = aarch64_pre_ra_latency_for(Model.neoverse_n1, key);
+fn aarch64_pre_ra_latency_neoverse_v2(key: u16) -> u16 = aarch64_pre_ra_latency_for(Model.neoverse_v2, key);
+fn aarch64_pre_ra_latency_cyclone(key: u16) -> u16 = aarch64_pre_ra_latency_for(Model.cyclone, key);
+
+pub pure fn aarch64_pre_ra_latency_fn(model: Model) -> fn(u16) -> u16 {
+    model match {
+        .cortex_a510 => aarch64_pre_ra_latency_cortex_a510,
+        .neoverse_n1 => aarch64_pre_ra_latency_neoverse_n1,
+        .neoverse_v2 => aarch64_pre_ra_latency_neoverse_v2,
+        .cyclone => aarch64_pre_ra_latency_cyclone,
+        _ => aarch64_pre_ra_latency,
+    }
+}
+
 -- =============================================================================
 -- LLVM 21.1.8 `CoreOpCosts` & `TuningSnapshot` Builders
 -- =============================================================================

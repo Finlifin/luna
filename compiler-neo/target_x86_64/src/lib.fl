@@ -8,8 +8,10 @@ pub use schedule.{
     x86_mach_op_llvm_inst,
     x86_mach_op_required_features,
     x86_post_ra_desc,
+    x86_post_ra_desc_fn,
     x86_post_ra_desc_for,
     x86_pre_ra_latency,
+    x86_pre_ra_latency_fn,
     x86_pre_ra_latency_for,
 }
 pub use abi.{

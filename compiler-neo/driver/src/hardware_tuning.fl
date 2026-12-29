@@ -801,34 +801,35 @@ pure fn x86_model_for_name(model_name: str) -> Tuple<x86_tbl.Model, u16> {
 }
 
 pure fn aarch64_model_for_name(model_name: str) -> Tuple<aarch64_tbl.Model, u16> {
-    model_name match {
-        "CortexA510Model" => (.cortex_a510, 101u16),
-        "A64FXModel" => (.a64_fx, 102u16),
-        "Ampere1Model" => (.ampere1, 103u16),
-        "Ampere1BModel" => (.ampere1_b, 104u16),
-        "CycloneModel" => (.cyclone, 105u16),
-        "CortexA320Model" => (.cortex_a320, 106u16),
-        "CortexA53Model" => (.cortex_a53, 107u16),
-        "CortexA55Model" => (.cortex_a55, 108u16),
-        "CortexA57Model" => (.cortex_a57, 109u16),
-        "NeoverseN1Model" => (.neoverse_n1, 110u16),
-        "NeoverseN2Model" => (.neoverse_n2, 111u16),
-        "NeoverseN3Model" => (.neoverse_n3, 112u16),
-        "NeoverseV1Model" => (.neoverse_v1, 113u16),
-        "NeoverseV2Model" => (.neoverse_v2, 114u16),
-        "ExynosM3Model" => (.exynos_m3, 115u16),
-        "ExynosM4Model" => (.exynos_m4, 116u16),
-        "ExynosM5Model" => (.exynos_m5, 117u16),
-        "FalkorModel" => (.falkor, 118u16),
-        "KryoModel" => (.kryo, 119u16),
-        "OryonModel" => (.oryon, 120u16),
-        "ThunderXT8XModel" => (.thunder_xt8_x, 121u16),
-        "ThunderX2T99Model" => (.thunder_x2_t99, 122u16),
-        "ThunderX3T110Model" => (.thunder_x3_t110, 123u16),
-        "TSV110Model" => (.tsv110, 124u16),
-        "NoSchedModel" => (.none, 125u16),
-        _ => (.cortex_a510, 101u16),
-    }
+    let model = model_name match {
+        "CortexA510Model" => aarch64_tbl.Model.cortex_a510,
+        "A64FXModel" => aarch64_tbl.Model.a64_fx,
+        "Ampere1Model" => aarch64_tbl.Model.ampere1,
+        "Ampere1BModel" => aarch64_tbl.Model.ampere1_b,
+        "CycloneModel" => aarch64_tbl.Model.cyclone,
+        "CortexA320Model" => aarch64_tbl.Model.cortex_a320,
+        "CortexA53Model" => aarch64_tbl.Model.cortex_a53,
+        "CortexA55Model" => aarch64_tbl.Model.cortex_a55,
+        "CortexA57Model" => aarch64_tbl.Model.cortex_a57,
+        "NeoverseN1Model" => aarch64_tbl.Model.neoverse_n1,
+        "NeoverseN2Model" => aarch64_tbl.Model.neoverse_n2,
+        "NeoverseN3Model" => aarch64_tbl.Model.neoverse_n3,
+        "NeoverseV1Model" => aarch64_tbl.Model.neoverse_v1,
+        "NeoverseV2Model" => aarch64_tbl.Model.neoverse_v2,
+        "ExynosM3Model" => aarch64_tbl.Model.exynos_m3,
+        "ExynosM4Model" => aarch64_tbl.Model.exynos_m4,
+        "ExynosM5Model" => aarch64_tbl.Model.exynos_m5,
+        "FalkorModel" => aarch64_tbl.Model.falkor,
+        "KryoModel" => aarch64_tbl.Model.kryo,
+        "OryonModel" => aarch64_tbl.Model.oryon,
+        "ThunderXT8XModel" => aarch64_tbl.Model.thunder_xt8_x,
+        "ThunderX2T99Model" => aarch64_tbl.Model.thunder_x2_t99,
+        "ThunderX3T110Model" => aarch64_tbl.Model.thunder_x3_t110,
+        "TSV110Model" => aarch64_tbl.Model.tsv110,
+        "NoSchedModel" => aarch64_tbl.Model.none,
+        _ => aarch64_tbl.Model.cortex_a510,
+    };
+    (model, luna_target_aarch64.aarch64_model_id(model))
 }
 
 fn x86_op_cost(model: x86_tbl.Model, op: x86_tbl.Instruction, fallback: OpCostEntry) -> OpCostEntry {
@@ -1131,6 +1132,28 @@ pub fn build_tuning_snapshot(opts: SessionOptions, effective_isa: PipelineIsaMas
         },
         _ => TuningSnapshot.for_target(opts.target),
     }
+}
+
+pub fn x86_model_for_options(opts: SessionOptions) -> x86_tbl.Model {
+    let (tune_raw, _) = effective_tune_name(opts);
+    let norm = normalize_x86_alias(tune_raw);
+    let proc = LlvmProcessor.lookup("X86", norm)
+        .unwrap_or(LlvmProcessor.lookup("X86", "generic").unwrap());
+    let (model, _) = x86_model_for_name(proc.model());
+    model
+}
+
+pub fn aarch64_model_for_options(opts: SessionOptions) -> aarch64_tbl.Model {
+    let (tune_raw, _) = effective_tune_name(opts);
+    let norm = normalize_aarch64_alias(tune_raw);
+    let lookup_name = norm match {
+        "armv8-a" or "armv8.2-a" or "armv8.4-a" => "generic",
+        _ => norm,
+    }
+    let proc = LlvmProcessor.lookup("AArch64", lookup_name)
+        .unwrap_or(LlvmProcessor.lookup("AArch64", "generic").unwrap());
+    let (model, _) = aarch64_model_for_name(proc.model());
+    model
 }
 
 pub fn microarch_for_options(opts: SessionOptions) -> MicroArchProfile {

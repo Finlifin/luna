@@ -116,6 +116,7 @@ pub use schedule.{
     aarch64_post_ra_desc_neoverse_n1,
     aarch64_post_ra_desc_neoverse_v2,
     aarch64_pre_ra_latency,
+    aarch64_pre_ra_latency_fn,
     aarch64_pre_ra_latency_for,
     aarch64_predicate_satisfied_by,
     aarch64_profile_for_tuning,

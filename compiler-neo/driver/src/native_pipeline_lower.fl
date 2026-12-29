@@ -108,6 +108,8 @@ struct FlowBatch {
     rodata: *RodataTable,
     worlds: Vec<PoolLayoutWorld>,
     results: *Vec<?LowerResult>,
+    tuning: luna_pipeline.TuningSnapshot,
+    isa: luna_pipeline.IsaFeatureMask,
 }
 
 struct FlowJob {
@@ -136,6 +138,8 @@ fn lower_ready(
     world: *PoolLayoutWorld,
     rodata: *RodataTable,
     synth: *EffectSynthContext,
+    tuning: luna_pipeline.TuningSnapshot,
+    isa: luna_pipeline.IsaFeatureMask,
 ) -> !luna_flow_ir.LoweringErr luna_flow_ir.native_lower.StructuredLowerOutput {
     var summary: ?FnVerificationSummary = null;
     var words = Vec<u32>.new();
@@ -157,6 +161,8 @@ fn lower_ready(
         rodata,
         ready.entry.*,
         .effect_synth = synth,
+        .tuning = tuning,
+        .isa = isa,
     )
 }
 
@@ -175,6 +181,8 @@ impl Task for FlowJob {
             batch.worlds[worker],
             batch.rodata.*,
             synth.ref,
+            batch.tuning.*,
+            batch.isa.*,
         )! {
             _ => return Control.proceed,
         }
@@ -220,6 +228,8 @@ fn lower_batch(
     ptr_bytes: u32,
     workers: usize,
     results: *Vec<?LowerResult>,
+    tuning: luna_pipeline.TuningSnapshot,
+    isa: luna_pipeline.IsaFeatureMask,
 ) -> !DriverErr void {
     if workers > 1usize {
         var batch = FlowBatch {
@@ -232,6 +242,8 @@ fn lower_batch(
             rodata: rodata,
             worlds: Vec<PoolLayoutWorld>.new(),
             results: results,
+            tuning: tuning,
+            isa: isa,
         }
         for _ in 0usize..workers {
             var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
@@ -930,6 +942,7 @@ where
     let layout_spec =
         target_backend.layout_spec_for_target(opts.target, .domain = domain, .domain_sym = domain_sym);
     let req_features = effective_isa_features_for(backend, opts);
+    let tuning = target_backend.resolve_tuning_snapshot(opts);
     var midend_rules = MidendRules.new(req_features);
     let flow_features = FlowIsaMask { bits: req_features.bits() }
     var groups = HydrateGroupTable.new();
@@ -1178,6 +1191,8 @@ where
         ptr_bytes,
         workers,
         results.ref,
+        tuning,
+        req_features,
     )!;
 
     -- Consume in original order. Rerun symbol misses, synthesized helpers
@@ -1228,6 +1243,8 @@ where
                 layout_world.ref,
                 rodata.ref,
                 effect_synth.ref,
+                tuning,
+                req_features,
             )! {
                 e => {
                     let dmsg = e match {
@@ -1344,6 +1361,8 @@ where
                     false,
                     .effect_synth = effect_synth.ref,
                     .bound_call = bound,
+                    .tuning = tuning,
+                    .isa = req_features,
                 )! {
                     _ => return error DriverErr.CompilationFailed,
                 }
@@ -1666,6 +1685,7 @@ where
             .frame_est_bytes = frame,
             .fc = fc,
             .target = opts.target,
+            .tuning = tuning,
         )!;
         lowered
             .push(
@@ -1722,6 +1742,7 @@ where
             ptr_bytes,
             .fc = fc,
             .target = opts.target,
+            .tuning = tuning,
         )!;
     }
 
@@ -1848,6 +1869,7 @@ where
         target_backend
             .layout_spec_for_target(opts.target, .domain = DomainId.HOST_NATIVE, .domain_sym = domain_sym);
     let req_features = effective_isa_features_for(.tpde, opts);
+    let tuning = target_backend.resolve_tuning_snapshot(opts);
     var midend_rules = MidendRules.new(req_features);
     var groups = HydrateGroupTable.new();
 
@@ -1906,13 +1928,15 @@ where
         layout_world.ref,
         rodata.ref,
         false,
+        .tuning = tuning,
+        .isa = req_features,
     )! {
         _ => return error DriverErr.CompilationFailed,
     }
     return null while not preserve_calls and not low.import_syms.is_empty();
 
     let profile = plan.profile.unwrap_or(.debug);
-    pre_inline_clean_flow(low.graph.ref, profile, ptr_bytes)!;
+    pre_inline_clean_flow(low.graph.ref, profile, ptr_bytes, .tuning = tuning)!;
     optimize_flow_midend(
         low.graph.ref,
         plan.ref,
@@ -1921,6 +1945,7 @@ where
         ptr_bytes,
         .fc = fc,
         .target = opts.target,
+        .tuning = tuning,
     )!;
 
     var prod? = target_backend
@@ -2281,6 +2306,7 @@ where
         target_backend
             .layout_spec_for_target(opts.target, .domain = DomainId.HOST_NATIVE, .domain_sym = domain_sym);
     let req_features = effective_isa_features_for(backend, opts);
+    let tuning = target_backend.resolve_tuning_snapshot(opts);
     var midend_rules = MidendRules.new(req_features);
     let feat_superset = req_features.bits();
     var groups = HydrateGroupTable.new();
@@ -2353,6 +2379,8 @@ where
             layout_world.ref,
             rodata.ref,
             effect_synth.ref,
+            tuning,
+            req_features,
         )! {
             _ => return null,
         }
@@ -2385,6 +2413,7 @@ where
             .frame_est_bytes = low.call_facts.local_frame_est_bytes,
             .fc = fc,
             .target = opts.target,
+            .tuning = tuning,
         )!;
         let tctx = luna_flow_ir.native_lower.unit_takes_exec_ctx(fc.pool, u);
         dirty_syms.push(sym);
