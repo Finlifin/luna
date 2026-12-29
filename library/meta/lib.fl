@@ -275,6 +275,17 @@ pub mod math {
     pub mod algo {
         pub use numeric.algo.discrete.{binomial, ceil_div, extended_gcd, factorial, floor_div, gcd, ilog, is_prime, isqrt, lcm, midpoint}
         pub use numeric.algo.heap.{is_heap, make_heap, partial_sort, pop_heap, push_heap, sort_heap, sort_unstable}
+        pub use numeric.algo.matching.{
+            edit_distance,
+            find_subsequence,
+            longest_common_subsequence,
+            longest_common_subsequence_length,
+            longest_increasing_subsequence,
+            longest_increasing_subsequence_length,
+            mismatch,
+            prefix_function,
+            z_function,
+        }
         pub use numeric.algo.merge.{merge, set_difference, set_intersection, set_union}
         pub use numeric.algo.numerical.{bisect, horner, kahan_sum, lerp, median, newton, quantile}
         pub use numeric.algo.permutation.{

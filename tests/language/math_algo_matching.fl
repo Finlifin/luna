@@ -1,0 +1,103 @@
+use builtin.math.algo as rt;
+use builtin.math.algo.ScratchErr;
+use meta.math.algo as ct;
+
+test prefix_and_matches {
+    let a = [1u8, 2u8, 1u8, 2u8, 1u8, 3u8];
+    let p = [1u8, 2u8, 1u8, 3u8];
+    let text = a.as_slice();
+    let pattern = p.as_slice();
+    var work = Array<usize, 7usize>.from_repeat(99usize);
+    let row = work.as_slice();
+    rt.prefix_function(text, row).unwrap();
+    let pi = [0usize, 0usize, 1usize, 2usize, 3usize, 0usize];
+    for i in 0usize..6usize {
+        std.panic.assert(work[i].* == pi[i].*);
+    }
+    rt.z_function(text, row).unwrap();
+    let z = [0usize, 0usize, 3usize, 0usize, 1usize, 0usize];
+    for i in 0usize..6usize {
+        std.panic.assert(work[i].* == z[i].*);
+    }
+    std.panic.assert(work[6usize].* == 99usize);
+    std.panic.assert(rt.find_subsequence(text, pattern, row).unwrap().unwrap() == 2usize);
+    std.panic.assert(rt.find_subsequence(pattern, text, row).unwrap() matches null);
+    std.panic.assert(rt.find_subsequence(text, Slice<u8>.empty(), row).unwrap().unwrap() == 0usize);
+    std.panic.assert(rt.mismatch(text, pattern).unwrap() == 3usize);
+    std.panic.assert(rt.mismatch(text, text) matches null);
+}
+
+test scratch_checks_precede_writes {
+    var a = [9usize, 8usize, 7usize];
+    var tiny = [99usize];
+    rt.prefix_function(a.as_slice(), tiny.as_slice()) match {
+        error ScratchErr.TooShort => {},
+        _ => std.process.abort(),
+    }
+    rt.z_function(a.as_slice(), a.as_slice()) match {
+        error ScratchErr.Overlap => {},
+        _ => std.process.abort(),
+    }
+    std.panic.assert(tiny[0usize].* == 99usize and a[0usize].* == 9usize);
+}
+
+test dynamic_programming {
+    let a = [3i32, 1i32, 2i32, 2i32, 5i32];
+    let b = [1i32, 2i32, 4i32];
+    var work = Array<usize, 5usize>.from_repeat(0usize);
+    let row = work.as_slice();
+    std.panic.assert(rt.edit_distance(a.as_slice(), b.as_slice(), row).unwrap() == 3usize);
+    std.panic.assert(rt.edit_distance(b.as_slice(), Slice<i32>.empty(), row).unwrap() == 3usize);
+    std.panic.assert(rt.longest_common_subsequence_length(a.as_slice(), b.as_slice(), row).unwrap() == 2usize);
+    std.panic.assert(rt.longest_increasing_subsequence_length(a.as_slice(), row).unwrap() == 3usize);
+}
+
+comptime fn list_matches() -> bool {
+    let a: meta.List<Integer> = [1, 2, 1, 2, 1, 3];
+    let b: meta.List<Integer> = [1, 2, 1, 3];
+    let empty: meta.List<Integer> = [];
+    ct.prefix_function(a) == [0, 0, 1, 2, 3, 0]
+        and ct.z_function(a) == [0, 0, 3, 0, 1, 0]
+        and ct.find_subsequence(a, b).unwrap() == 2
+        and (ct.find_subsequence(b, a) matches null)
+        and ct.find_subsequence(b, empty).unwrap() == 0
+        and ct.mismatch(a, b).unwrap() == 3
+        and ct.mismatch(empty, b).unwrap() == 0
+        and ct.edit_distance(a, b) == 2
+        and ct.edit_distance(empty, b) == 4
+        and ct.longest_common_subsequence_length(a, b) == 4
+        and ct.longest_increasing_subsequence_length(a) == 3
+}
+
+test sequence_lists {
+    const ok = list_matches();
+    std.panic.assert(ok);
+}
+
+comptime fn witnesses() -> bool {
+    let a: meta.List<Integer> = [3, 1, 2, 2, 5];
+    let b: meta.List<Integer> = [1, 2, 5];
+    let inc = ct.longest_increasing_subsequence(a);
+    let common = ct.longest_common_subsequence(a, b);
+    inc.len() == 3
+        and inc[0] == 1
+        and a[inc[1]] == 2
+        and inc[2] == 4
+        and common.len() == 3
+        and common[0] == 1
+        and a[common[1]] == 2
+        and common[2] == 4
+}
+
+test reconstructed_indices {
+    const ok = witnesses();
+    std.panic.assert(ok);
+    let a = [3i32, 1i32, 2i32, 2i32, 5i32];
+    let b = [1i32, 2i32, 5i32];
+    var work = Array<usize, 15usize>.from_repeat(99usize);
+    let row = work.as_slice();
+    std.panic.assert(rt.longest_increasing_subsequence(a.as_slice(), row).unwrap() == 3usize);
+    std.panic.assert(work[0usize].* == 1usize and a[work[1usize].*].* == 2i32 and work[2usize].* == 4usize);
+    std.panic.assert(rt.longest_common_subsequence(a.as_slice(), b.as_slice(), row).unwrap() == 3usize);
+    std.panic.assert(work[0usize].* == 1usize and a[work[1usize].*].* == 2i32 and work[2usize].* == 4usize);
+}

@@ -181,3 +181,24 @@ a·x + b·y = g ≥ 0 的 (g, x, y)。`is_prime` 对 usize 做试除判定。
 `quantile(sorted, numerator, denominator)` 在升序切片上借用下标为
 ⌊(len−1)·numerator/denominator⌋ 的元素。分子、分母为 u32。空输入、零分母
 或分数超过 1 时返回 null。`median` 对应 1/2，偶数长度取较小的中间项。
+
+## 匹配与子序列
+
+`mismatch(left, right)` 返回首个不同位置。若一侧为严格前缀，返回较短长度，
+完全相等时返回 null。以下函数的最后一个参数是调用方提供的 `Slice<usize>`。
+在使用工作区前检查容量及其与输入的直接存储重叠，不满足时返回
+`ScratchErr.TooShort` 或 `ScratchErr.Overlap`。比较期间元素的相等关系和顺序须稳定。
+
+| 操作 | 所需槽数 | 结果 |
+| --- | --- | --- |
+| `prefix_function`、`z_function` | 输入长度 n | 写入最长真前后缀长度表、从每个位置起与前缀的最长匹配长度表，首项均为 0 |
+| `find_subsequence` | 模式长度 | KMP 首次连续匹配的位置，空模式为 0，无匹配为 null |
+| `edit_distance` | 右侧长度 | 单次插入、删除、替换代价均为 1 的编辑距离 |
+| `longest_common_subsequence_length` | 右侧长度 | 最长公共子序列长度 |
+| `longest_common_subsequence` | 左右长度之积 | 返回长度，工作区前缀写入左侧下标 |
+| `longest_increasing_subsequence_length` | n | 最长严格递增子序列长度 |
+| `longest_increasing_subsequence` | 2n | 返回长度，工作区前缀写入原序列下标 |
+
+公共子序列与编辑距离用动态规划。仅需公共子序列长度时使用单行版本，
+重建下标时使用完整后缀表。递增子序列通过二分定位各长度的最小尾项。
+有多个最优解时只返回其中一个。

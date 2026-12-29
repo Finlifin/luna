@@ -1,0 +1,257 @@
+use mem.raw.MemoryView as RawMemoryView;
+use mem.slice.Slice;
+use numeric.comparison.{Eq, Ord}
+use primitives.{bool, usize, void}
+
+pub enum ScratchErr {
+    TooShort,
+    Overlap,
+}
+
+fn check_disjoint(values: Slice<T>, scratch: Slice<usize>) -> !ScratchErr void where T {
+    if not values.as(RawMemoryView).is_disjoint_from(scratch.ref) {
+        return error ScratchErr.Overlap;
+    }
+}
+
+fn check_scratch(values: Slice<T>, scratch: Slice<usize>) -> !ScratchErr void where T {
+    return error ScratchErr.TooShort while scratch.len() < values.len();
+    check_disjoint(values, scratch)
+}
+
+pub fn mismatch(left: Slice<T>, right: Slice<T>) -> ?usize where T :- Eq {
+    let count = left.len().min(right.len());
+    for i in 0usize..count {
+        return i while not T.as(Eq).eq(left[i], right[i]);
+    }
+    if left.len() == right.len() { null } else { count }
+}
+
+-- The prefix table stores the longest proper border ending at each index.
+pub fn prefix_function(values: Slice<T>, scratch: Slice<usize>) -> !ScratchErr void
+where
+    T :- Eq,
+    outcomes modify(values, scratch) and system(),
+{
+    check_scratch(values, scratch)!;
+    var border: usize = 0;
+    for i in 0usize..values.len() {
+        if i > 0 {
+            while true {
+                if T.as(Eq).eq(values[i], values[border]) {
+                    border = border + 1;
+                    break;
+                }
+                break while border == 0;
+                border = scratch[border - 1].*;
+            }
+        }
+        scratch[i].* = border;
+    }
+}
+
+-- Keep [lo, hi) as the rightmost known match against the prefix.
+pub fn z_function(values: Slice<T>, scratch: Slice<usize>) -> !ScratchErr void
+where
+    T :- Eq,
+    outcomes modify(values, scratch) and system(),
+{
+    check_scratch(values, scratch)!;
+    var lo: usize = 0;
+    var hi: usize = 0;
+    for i in 0usize..values.len() {
+        var size: usize = 0;
+        if i > 0 {
+            if i < hi {
+                size = scratch[i - lo].*.min(hi - i);
+            }
+            while size < values.len() - i and T.as(Eq).eq(values[size], values[i + size]) {
+                size = size + 1;
+            }
+            if i + size > hi {
+                lo = i;
+                hi = i + size;
+            }
+        }
+        scratch[i].* = size;
+    }
+}
+
+pub fn find_subsequence(values: Slice<T>, pattern: Slice<T>, scratch: Slice<usize>) -> !ScratchErr ?usize
+where
+    T :- Eq,
+    outcomes modify(values, pattern, scratch) and system(),
+{
+    return 0usize while pattern.is_empty();
+    check_disjoint(values, scratch)!;
+    prefix_function(pattern, scratch)!;
+    var matched: usize = 0;
+    for i in 0usize..values.len() {
+        while true {
+            if T.as(Eq).eq(values[i], pattern[matched]) {
+                matched = matched + 1;
+                return i + 1 - matched while matched == pattern.len();
+                break;
+            }
+            break while matched == 0;
+            matched = scratch[matched - 1].*;
+        }
+    }
+    null
+}
+
+-- Store one row, excluding the implicit first column.
+fn alignment(left: Slice<T>, right: Slice<T>, scratch: Slice<usize>, distance: bool) -> !ScratchErr usize
+where
+    T :- Eq,
+    outcomes modify(left, right, scratch) and system(),
+{
+    check_scratch(right, scratch)!;
+    check_disjoint(left, scratch)!;
+    for j in 0usize..right.len() {
+        let initial: usize = if distance { j + 1 } else { 0 }
+        scratch[j].* = initial;
+    }
+    for i in 0usize..left.len() {
+        var diagonal: usize = if distance { i } else { 0 }
+        var current: usize = if distance { i + 1 } else { 0 }
+        for j in 0usize..right.len() {
+            let above = scratch[j].*;
+            if T.as(Eq).eq(left[i], right[j]) {
+                current = if distance { diagonal } else { diagonal + 1 }
+            } else if distance {
+                current = diagonal.min(above).min(current) + 1;
+            } else {
+                current = above.max(current);
+            }
+            diagonal = above;
+            scratch[j].* = current;
+        }
+    }
+    if right.is_empty() {
+        if distance { left.len() } else { 0usize }
+    } else {
+        scratch[right.len() - 1].*
+    }
+}
+
+pub fn edit_distance(left: Slice<T>, right: Slice<T>, scratch: Slice<usize>) -> !ScratchErr usize
+where
+    T :- Eq,
+    outcomes modify(left, right, scratch) and system(),
+{
+    alignment(left, right, scratch, true)
+}
+
+pub fn longest_common_subsequence_length(left: Slice<T>, right: Slice<T>, scratch: Slice<usize>) -> !ScratchErr usize
+where
+    T :- Eq,
+    outcomes modify(left, right, scratch) and system(),
+{
+    alignment(left, right, scratch, false)
+}
+
+-- Tail indices for strictly increasing subsequences of each attainable length.
+fn increasing(values: Slice<T>, scratch: Slice<usize>, record: bool) -> !ScratchErr usize
+where
+    T :- Ord,
+    outcomes modify(values, scratch) and system(),
+{
+    check_scratch(values, scratch)!;
+    return error ScratchErr.TooShort while record and values.len() > scratch.len() / 2usize;
+    var length: usize = 0;
+    for i in 0usize..values.len() {
+        var lo: usize = 0;
+        var hi = length;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            let tail = scratch[mid].*;
+            if T.as(Ord).lt(values[tail], values[i]) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if record {
+            let previous = if lo == 0 { i } else { scratch[lo - 1].* }
+            scratch[values.len() + i].* = previous;
+        }
+        scratch[lo].* = i;
+        if lo == length {
+            length = length + 1;
+        }
+    }
+    if record and length > 0 {
+        var pos = length;
+        var last = scratch[pos - 1].*;
+        while pos > 0 {
+            pos = pos - 1;
+            scratch[pos].* = last;
+            last = scratch[values.len() + last].*;
+        }
+    }
+    length
+}
+
+pub fn longest_increasing_subsequence_length(values: Slice<T>, scratch: Slice<usize>) -> !ScratchErr usize
+where
+    T :- Ord,
+    outcomes modify(values, scratch) and system(),
+{
+    increasing(values, scratch, false)
+}
+
+pub fn longest_increasing_subsequence(values: Slice<T>, scratch: Slice<usize>) -> !ScratchErr usize
+where
+    T :- Ord,
+    outcomes modify(values, scratch) and system(),
+{
+    increasing(values, scratch, true)
+}
+
+-- Suffix lengths permit forward reconstruction. Once we take a match,
+-- its row is dead and the output prefix may reuse it.
+pub fn longest_common_subsequence(left: Slice<T>, right: Slice<T>, scratch: Slice<usize>) -> !ScratchErr usize
+where
+    T :- Eq,
+    outcomes modify(left, right, scratch) and system(),
+{
+    let rows = left.len();
+    let cols = right.len();
+    return 0usize while rows == 0 or cols == 0;
+    return error ScratchErr.TooShort while rows > scratch.len() / cols;
+    check_disjoint(left, scratch)!;
+    check_disjoint(right, scratch)!;
+    var i = rows;
+    while i > 0 {
+        i = i - 1;
+        var j = cols;
+        var diagonal: usize = 0;
+        var across: usize = 0;
+        while j > 0 {
+            j = j - 1;
+            let slot = i * cols + j;
+            let below: usize = if i + 1 < rows { scratch[slot + cols].* } else { 0 }
+            across = if T.as(Eq).eq(left[i], right[j]) { diagonal + 1 } else { across.max(below) }
+            scratch[slot].* = across;
+            diagonal = below;
+        }
+    }
+    var column: usize = 0;
+    var count: usize = 0;
+    while i < rows and column < cols {
+        let slot = i * cols + column;
+        break while scratch[slot].* == 0;
+        if T.as(Eq).eq(left[i], right[column]) {
+            scratch[count].* = i;
+            count = count + 1;
+            i = i + 1;
+            column = column + 1;
+        } else if i + 1 < rows and scratch[slot + cols].* == scratch[slot].* {
+            i = i + 1;
+        } else {
+            column = column + 1;
+        }
+    }
+    count
+}

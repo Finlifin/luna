@@ -204,3 +204,18 @@ exhausted iteration budget. An unusable derivative also fails Newton's method.
 of (length−1) times the given fraction. The denominator must be positive and
 the fraction in [0,1]. Invalid fractions and empty lists give null.
 `median` selects the lower middle element.
+
+### Matching and subsequences
+
+`mismatch` returns the first differing index, including a length mismatch,
+or null on equality. `prefix_function` and `z_function` return integer tables
+with zero at the first position. `find_subsequence` uses the prefix table
+to find the first contiguous match, returning zero for an empty pattern
+and null on a miss.
+
+`edit_distance` counts unit insertions, deletions and substitutions.
+`longest_common_subsequence` and `longest_increasing_subsequence` return
+indices into the first input. Increasing means strictly increasing. The
+corresponding `_length` functions avoid reconstructing the indices.
+All workspace is local to the comptime invocation. List updates and
+comparisons consume the usual comptime budget.
