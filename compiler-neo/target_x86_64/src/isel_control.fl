@@ -291,7 +291,7 @@ where
                     let cc_raw = self.node_cmp_cc.get(cs).unwrap();
                     let cmp_rr_op = self.node_cmp_rr_op.get(cs).unwrap();
                     var cmp_flags = MachInstFlags.empty();
-                    cmp_flags.is_macro_fusible = cmp_rr_op.is_integer_cmp();
+                    cmp_flags.is_macro_fusible = self.tuning.macrofusion.* and cmp_rr_op.is_integer_cmp();
                     cmp_flags.defs_flags = true;
                     if self.node_cmp_imm.get(cs).unwrap() is cimm? do {
                         let cc_opt = CondCode.from_u8(cc_raw);
@@ -372,7 +372,7 @@ where
         if not fused {
             let cond_r = self.try_get_val_vreg(cond_v, RegClass.gpr64)!;
             var tf = MachInstFlags.empty();
-            tf.is_macro_fusible = true;
+            tf.is_macro_fusible = self.tuning.macrofusion.*;
             tf.defs_flags = true;
             let test_op = if self.is_zext32_val(cond_v) { X86MachOp.test_rr32 } else { X86MachOp.test_rr64 }
             let tid = self
@@ -461,7 +461,7 @@ where
                     let cc_raw = self.node_cmp_cc.get(cs).unwrap();
                     let cmp_rr_op = self.node_cmp_rr_op.get(cs).unwrap();
                     var cmp_flags = MachInstFlags.empty();
-                    cmp_flags.is_macro_fusible = cmp_rr_op.is_integer_cmp();
+                    cmp_flags.is_macro_fusible = self.tuning.macrofusion.* and cmp_rr_op.is_integer_cmp();
                     cmp_flags.defs_flags = true;
                     if self.node_cmp_imm.get(cs).unwrap() is cimm? do {
                         let cc_opt = CondCode.from_u8(cc_raw);
@@ -528,7 +528,7 @@ where
         if not fused {
             let cond_r = self.try_get_val_vreg(cond_v, RegClass.gpr64)!;
             var tf = MachInstFlags.empty();
-            tf.is_macro_fusible = true;
+            tf.is_macro_fusible = self.tuning.macrofusion.*;
             tf.defs_flags = true;
             let test_op = if self.is_zext32_val(cond_v) { X86MachOp.test_rr32 } else { X86MachOp.test_rr64 }
             let tid = self
@@ -798,7 +798,7 @@ where
                     let br_cc = if branch_on_true { cc } else { cc.invert() }
                     let cmp_rr_op = self.node_cmp_rr_op.get(cslot).unwrap();
                     var cmp_flags = MachInstFlags.empty();
-                    cmp_flags.is_macro_fusible = cmp_rr_op.is_integer_cmp();
+                    cmp_flags.is_macro_fusible = self.tuning.macrofusion.* and cmp_rr_op.is_integer_cmp();
                     cmp_flags.defs_flags = true;
                     if self.node_cmp_imm.get(cslot).unwrap() is imm? do {
                         if
@@ -893,7 +893,7 @@ where
         if not fused {
             let cond_r = self.try_get_val_vreg(cond_v, RegClass.gpr64)!;
             var tflags = MachInstFlags.empty();
-            tflags.is_macro_fusible = true;
+            tflags.is_macro_fusible = self.tuning.macrofusion.*;
             tflags.defs_flags = true;
             let test_op = if self.is_zext32_val(cond_v) { X86MachOp.test_rr32 } else { X86MachOp.test_rr64 }
             let tid = self
@@ -952,7 +952,7 @@ where
         }
         var cmp_insts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
         var cflags = MachInstFlags.empty();
-        cflags.is_macro_fusible = true;
+        cflags.is_macro_fusible = self.tuning.macrofusion.*;
         cflags.defs_flags = true;
         if tag_val <= 0x7FFF_FFFFu32 {
             let cid = self
@@ -2430,7 +2430,7 @@ where
                 loaded
             }
             var tf = MachInstFlags.empty();
-            tf.is_macro_fusible = true;
+            tf.is_macro_fusible = self.tuning.macrofusion.*;
             tf.defs_flags = true;
             let tst = self
                 .func
@@ -3087,7 +3087,7 @@ where
             let then_rid? = then_rid_opt else { return error X86CodegenErr.MalformedFlowGraph; }
             let else_rid? = else_rid_opt else { return error X86CodegenErr.MalformedFlowGraph; }
 
-            -- Pre-bind `vec256`/`vec128` branch region args so vector and scalar-FP values stay in YMM/XMM registers across `gamma_branch`!
+            -- Pre-bind `vec512`/`vec256`/`vec128` branch region args so vector and scalar-FP values stay in ZMM/YMM/XMM registers across `gamma_branch`!
             for arm_rid in [then_rid, else_rid] {
                 if graph.region_row(arm_rid) is arow? do {
                     for ai in 0usize..arow.args.len_usize() {
@@ -3095,7 +3095,7 @@ where
                             let av_sfp = self.val_is_scalar_fp(graph, av);
                             if self.lookup_existing_val_vreg(av) is avr? do {
                                 if self.func.vreg_class(avr) is arc? do {
-                                    if arc == RegClass.vec256 or arc == RegClass.vec128 {
+                                    if arc == RegClass.vec512 or arc == RegClass.vec256 or arc == RegClass.vec128 {
                                         if graph.extra_word(arow.args.start_usize() + ai) is raw_a? do {
                                             if FlowValId.new(raw_a) is afv? do {
                                                 if
@@ -3416,7 +3416,9 @@ where
                                             .result_ty_of(nid)
                                             .and_then(|t| scalar_float_bit_width(t))
                                             .is_some());
-                            let rc = if t_rc == RegClass.vec256 or e_rc == RegClass.vec256 {
+                            let rc = if t_rc == RegClass.vec512 or e_rc == RegClass.vec512 {
+                                RegClass.vec512
+                            } else if t_rc == RegClass.vec256 or e_rc == RegClass.vec256 {
                                 RegClass.vec256
                             } else if t_rc == RegClass.vec128 or e_rc == RegClass.vec128 {
                                 if is_scalar_fp {
@@ -3442,7 +3444,9 @@ where
                             }
                             join_params.try_push(pv)!;
                             if tfv_opt is tfv? do {
-                                if rc == RegClass.vec256 or (rc == RegClass.vec128 and not is_scalar_fp) {
+                                if rc == RegClass.vec512 {
+                                    t_edge.try_push(self.try_get_val_as_vec512(t_tail_insts.ref, tfv)!)!;
+                                } else if rc == RegClass.vec256 or (rc == RegClass.vec128 and not is_scalar_fp) {
                                     t_edge.try_push(self.try_get_val_as_vec256(t_tail_insts.ref, tfv)!)!;
                                 } else if rc == RegClass.vec128 {
                                     let tv = self.try_get_val_vreg(tfv, RegClass.gpr64)!;
@@ -3455,7 +3459,9 @@ where
                                 }
                             }
                             if efv_opt is efv? do {
-                                if rc == RegClass.vec256 or (rc == RegClass.vec128 and not is_scalar_fp) {
+                                if rc == RegClass.vec512 {
+                                    e_edge.try_push(self.try_get_val_as_vec512(e_tail_insts.ref, efv)!)!;
+                                } else if rc == RegClass.vec256 or (rc == RegClass.vec128 and not is_scalar_fp) {
                                     e_edge.try_push(self.try_get_val_as_vec256(e_tail_insts.ref, efv)!)!;
                                 } else if rc == RegClass.vec128 {
                                     let ev = self.try_get_val_vreg(efv, RegClass.gpr64)!;
@@ -3892,7 +3898,7 @@ where
         jcc_flags.is_terminator = true;
         jcc_flags.uses_flags = true;
         var cmp_flags = MachInstFlags.empty();
-        cmp_flags.is_macro_fusible = true;
+        cmp_flags.is_macro_fusible = self.tuning.macrofusion.*;
         cmp_flags.defs_flags = true;
         var rf = MachInstFlags.empty();
         rf.has_mem_read = true;
@@ -4527,7 +4533,11 @@ where
                             .and_then(|fv| self.lookup_existing_val_vreg(fv))
                             .and_then(|v| self.func.vreg_class(v)) is arc?
                     do {
-                        if arc == RegClass.vec256 or (arc == RegClass.vec128 and jrc == RegClass.gpr64) {
+                        if
+                            arc == RegClass.vec512
+                                or (arc == RegClass.vec256 and jrc != RegClass.vec512)
+                                or (arc == RegClass.vec128 and jrc == RegClass.gpr64)
+                        {
                             jrc = arc;
                         }
                     }
@@ -4544,7 +4554,11 @@ where
                                     .and_then(|fv| self.lookup_existing_val_vreg(fv))
                                     .and_then(|v| self.func.vreg_class(v)) is drc?
                             do {
-                                if drc == RegClass.vec256 or (drc == RegClass.vec128 and jrc == RegClass.gpr64) {
+                                if
+                                    drc == RegClass.vec512
+                                        or (drc == RegClass.vec256 and jrc != RegClass.vec512)
+                                        or (drc == RegClass.vec128 and jrc == RegClass.gpr64)
+                                {
                                     jrc = drc;
                                 }
                             }
@@ -5239,7 +5253,7 @@ where
                         }
                     } else if self.lookup_existing_val_vreg(init_fv) is init_vr? do {
                         if self.func.vreg_class(init_vr) is init_rc? do {
-                            if init_rc == RegClass.vec256 or init_rc == RegClass.vec128 {
+                            if init_rc == RegClass.vec512 or init_rc == RegClass.vec256 or init_rc == RegClass.vec128 {
                                 p_rc = init_rc;
                                 if graph.extra_word(body_row.args.start_usize() + ai) is raw_a? do {
                                     if FlowValId.new(raw_a) is afv? do {
@@ -5316,7 +5330,9 @@ where
                     let is_sfp =
                         (ai < loop_param_scalar_fp.len() and loop_param_scalar_fp.get(ai).unwrap())
                             or self.val_is_scalar_fp(graph, init_fv);
-                    if want_rc == RegClass.vec128 and is_sfp {
+                    if want_rc == RegClass.vec512 {
+                        bb.edge_args.try_push(self.try_get_val_as_vec512(bb.insts, init_fv)!)!;
+                    } else if want_rc == RegClass.vec128 and is_sfp {
                         let iv = self.try_get_val_vreg(init_fv, RegClass.gpr64)!;
                         bb.edge_args.try_push(self.try_scalar_xmm(bb.insts, iv)!)!;
                     } else if want_rc == RegClass.vec256 or want_rc == RegClass.vec128 {
@@ -5512,7 +5528,10 @@ where
                             let is_sfp =
                                 (ai < loop_param_scalar_fp.len() and loop_param_scalar_fp.get(ai).unwrap())
                                     or self.val_is_scalar_fp(graph, next_fv);
-                            if want_rc == RegClass.vec256 {
+                            if want_rc == RegClass.vec512 {
+                                back_edge_args
+                                    .try_push(self.try_get_val_as_vec512(back_insts.ref, next_fv)!)!;
+                            } else if want_rc == RegClass.vec256 {
                                 back_edge_args
                                     .try_push(self.try_get_val_as_vec256(back_insts.ref, next_fv)!)!;
                             } else if want_rc == RegClass.vec128 and is_sfp {

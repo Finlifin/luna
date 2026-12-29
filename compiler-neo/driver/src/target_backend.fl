@@ -38,6 +38,7 @@ use luna_pipeline.{
     IsaFeatureMask as PipelineIsaMask,
     SectionKind,
     TargetLayoutSpec,
+    TuningSnapshot,
 }
 use luna_target_aarch64.{
     aarch64_opcode_mnemonic,
@@ -69,7 +70,7 @@ use native_rt.{
     pull_required_rt_cgus_aarch64,
     pull_required_rt_cgus_x86_64,
 }
-use requests.{BackendKind, DriverErr, SessionOptions, TargetCpuProfile}
+use requests.{BackendKind, CpuName, DriverErr, SessionOptions, TargetCpuProfile}
 use std.prelude.*;
 
 pub enum TargetBackendTrack {
@@ -207,22 +208,40 @@ pub pure fn features_for_target(
     cpu: TargetCpuProfile,
 ) -> PipelineIsaMask = pipeline_features_for_target(backend, target, cpu);
 
+-- Build and pin a content-addressed `TuningSnapshot` once per session from
+-- `hardware_kit` + `hardware_llvm_tables`, strictly decoupled from ISA legality.
+pub fn resolve_tuning_snapshot(opts: SessionOptions) -> TuningSnapshot {
+    let resolved = native_attrs.resolve_cpu(opts);
+    let isa = effective_isa_features_for(resolved.backend, resolved);
+    hardware_tuning.build_tuning_snapshot(resolved, isa)
+}
+
+pub fn microarch_for_options(opts: SessionOptions) -> MicroArchProfile {
+    let resolved = native_attrs.resolve_cpu(opts);
+    hardware_tuning.microarch_for_options(resolved)
+}
+
 -- Keep the atom context aligned with the actual emitter and hydration
 -- defaults. Native Mach-O executables are PIE, ELF defaults to ET_EXEC.
 fn atom_build(opts: SessionOptions, backend: BackendKind) -> luna_base.Digest128 {
+    let resolved = native_attrs.resolve_cpu(opts);
+    let isa = effective_isa_features_for(backend, resolved);
+    let tuning = hardware_tuning.build_tuning_snapshot(resolved, isa);
+    let cpu_label = hardware_tuning.effective_cpu_name(resolved.ref);
     let input = luna_pipeline.AtomBuild {
-        target: opts.target,
-        mode: opts.build_mode,
-        features: effective_isa_features_for(backend, opts),
-        relocation: if opts.target.is_macos() { .pie } else { .fixed },
+        target: resolved.target,
+        mode: resolved.build_mode,
+        features: isa,
+        relocation: if resolved.target.is_macos() { .pie } else { .fixed },
         code_model: .small,
         backend: backend'tag_name,
-        cpu: opts.target_cpu'tag_name,
-        opt_level: opts.opt_level,
-        opt_size: opts.opt_size,
-        thin_lto: opts.thin_lto,
-        debug: opts.debug,
-        separate_debug: opts.separate_debug,
+        cpu: cpu_label,
+        opt_level: resolved.opt_level,
+        opt_size: resolved.opt_size,
+        thin_lto: resolved.thin_lto,
+        debug: resolved.debug,
+        separate_debug: resolved.separate_debug,
+        tuning_digest: tuning.tuning_digest,
     }
     input.digest()
 }
@@ -241,13 +260,12 @@ pub pure fn start_call_reloc_spec(target: TargetSpec) -> Tuple<u32, i32> {
     }
 }
 
+-- Retire the hardcoded `x86_64_v3 -> .zen4_5` inference: abstract x86-64 ISA levels
+-- default to `.generic_x86_64`; named processors and explicit `--tune` route through
+-- `microarch_for_options` / `resolve_tuning_snapshot`.
 pub pure fn microarch_for_target(target: TargetSpec, cpu: TargetCpuProfile) -> MicroArchProfile {
     target.arch match {
-        .x86_64 =>
-            cpu match {
-                .x86_64_v3 or .native_cpu or .x86_64_v3_avx512f => .zen4_5,
-                _ => .generic_x86_64,
-            },
+        .x86_64 => .generic_x86_64,
         .aarch64 =>
             cpu match {
                 .neoverse_n1 => .neoverse_n1,
@@ -641,4 +659,24 @@ test atom_build_tracks_active_target_features_build_mode_and_backend {
     let v3_digest = atom_build(feat_opts, .max_opt);
     feat_opts.feature_disable_mask = native_attrs.feature_bit_for_name("avx2").unwrap();
     std.panic.assert(v3_digest != atom_build(feat_opts, .max_opt));
+
+    -- Fixed `x86-64-v3` with `--tune zen4` vs `--tune skylake` keeps identical ISA legality
+    -- while invalidating `atom_build` via distinct `tuning_digest`!
+    var tune_zen4 = SessionOptions.default_options();
+    tune_zen4.target = TargetSpec.host_x86_64_linux();
+    tune_zen4.target_cpu = .x86_64_v3;
+    tune_zen4.cpu_name = CpuName.from_str("x86-64-v3");
+    tune_zen4.tune_cpu = CpuName.from_str("zen4");
+    var tune_skylake = tune_zen4;
+    tune_skylake.tune_cpu = CpuName.from_str("skylake");
+    std
+        .panic
+        .assert_eq(
+            effective_isa_features_for(.max_opt, tune_zen4),
+            effective_isa_features_for(.max_opt, tune_skylake),
+        );
+    let snap_z4 = resolve_tuning_snapshot(tune_zen4);
+    let snap_skl = resolve_tuning_snapshot(tune_skylake);
+    std.panic.assert(snap_z4.tuning_digest != snap_skl.tuning_digest);
+    std.panic.assert(atom_build(tune_zen4, .max_opt) != atom_build(tune_skylake, .max_opt));
 }

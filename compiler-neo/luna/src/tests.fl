@@ -253,6 +253,64 @@ test target_short_names_triples_and_features {
     std.panic.assert(full.opts.target.arch == .aarch64 and full.opts.target.is_macos());
 }
 
+test cpu_and_tune_canonical_llvm_names_and_validation {
+    -- Generalized `--cpu` and `--tune` accept canonical LLVM CPU names & aliases.
+    let i_v3_zen4 = parse_inv("build app --target x86_64-linux --cpu x86-64-v3 --tune zen4");
+    let v3_zen4 = plan_of(i_v3_zen4.ref);
+    std.panic.assert_eq(v3_zen4.ref.opts.cpu_name_str(), "x86-64-v3");
+    std.panic.assert_eq(v3_zen4.ref.opts.tune_cpu_str(), "znver4");
+    std.panic.assert(v3_zen4.opts.target_cpu == .x86_64_v3);
+
+    let i_zen5 = parse_inv("build app --target x86_64-linux --cpu znver5");
+    let zen5 = plan_of(i_zen5.ref);
+    std.panic.assert_eq(zen5.ref.opts.cpu_name_str(), "znver5");
+    std.panic.assert_eq(zen5.ref.opts.tune_cpu_str(), "");
+    std.panic.assert(zen5.opts.target_cpu == .x86_64_v3_avx512f);
+
+    let i_spr = parse_inv("build app --target x86_64-linux --cpu sapphirerapids --tune alderlake");
+    let spr = plan_of(i_spr.ref);
+    std.panic.assert_eq(spr.ref.opts.cpu_name_str(), "sapphirerapids");
+    std.panic.assert_eq(spr.ref.opts.tune_cpu_str(), "alderlake");
+
+    let i_m4 = parse_inv("build app --target aarch64-macos --cpu apple-m4 --tune neoverse-v2");
+    let m4 = plan_of(i_m4.ref);
+    std.panic.assert_eq(m4.ref.opts.cpu_name_str(), "apple-m4");
+    std.panic.assert_eq(m4.ref.opts.tune_cpu_str(), "neoverse-v2");
+
+    -- Unknown `--cpu` / `--tune` rejected with usage exit code.
+    let e_unk_cpu = plan_err("build app --target x86_64-linux --cpu totally-unknown");
+    std.panic.assert_eq(e_unk_cpu.exit_code, EXIT_USAGE);
+    std.panic.assert(e_unk_cpu.message.as_str().contains("--cpu"));
+
+    let e_unk_tune = plan_err("build app --target x86_64-linux --cpu x86-64-v3 --tune bogus-tune");
+    std.panic.assert_eq(e_unk_tune.exit_code, EXIT_USAGE);
+    std.panic.assert(e_unk_tune.message.as_str().contains("--tune"));
+
+    -- Cross-architecture `--cpu` / `--tune` rejected.
+    let e_xarch_cpu = plan_err("build app --target x86_64-linux --cpu neoverse-v2");
+    std.panic.assert_eq(e_xarch_cpu.exit_code, EXIT_USAGE);
+    std.panic.assert(e_xarch_cpu.message.as_str().contains("aarch64"));
+
+    let e_xarch_tune = plan_err("build app --target aarch64-linux --cpu neoverse-v2 --tune skylake");
+    std.panic.assert_eq(e_xarch_tune.exit_code, EXIT_USAGE);
+    std.panic.assert(e_xarch_tune.message.as_str().contains("x86_64"));
+
+    -- Cross-architecture `native` rejected per Proposal 0018 §3.
+    let e_nat_wasm = plan_err("build app --target wasm32 --cpu native");
+    std.panic.assert_eq(e_nat_wasm.exit_code, EXIT_USAGE);
+    std.panic.assert(e_nat_wasm.message.as_str().contains("native"));
+
+    if luna_base.TargetSpec.host().arch == .x86_64 {
+        let e_nat_arm = plan_err("build app --target aarch64-linux --cpu native");
+        std.panic.assert_eq(e_nat_arm.exit_code, EXIT_USAGE);
+        std.panic.assert(e_nat_arm.message.as_str().contains("native"));
+
+        let e_tune_nat_arm = plan_err("build app --target aarch64-linux --tune native");
+        std.panic.assert_eq(e_tune_nat_arm.exit_code, EXIT_USAGE);
+        std.panic.assert(e_tune_nat_arm.message.as_str().contains("native"));
+    }
+}
+
 test zflags_parsing_and_help_z {
     let i_p = parse_inv("build app -Z backend=max-opt -Zhydrate=streaming -Z hydrate-mem-budget=512MiB -Z fuel=50000 -Z no-sysroot");
     let p = plan_of(i_p.ref);

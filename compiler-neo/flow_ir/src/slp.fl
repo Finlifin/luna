@@ -19,6 +19,7 @@ use ho_dosl.mem_accesses_separated;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use lower_iir.verify_flow_graph;
 use luna_base.deliver_domain_alloc;
+use luna_pipeline.{IsaFeatureMask as PipelineIsaMask, TuningSnapshot}
 use luna_pool.TypeId;
 use ops.{
     FlowFloatBinOp,
@@ -47,6 +48,8 @@ const SIMD_SUB_ROTR_IMM: u32 = 39u32;
 pub struct SlpConfig {
     pub max_tree_depth: u32,
     pub prefer_width_bytes: u32,
+    pub fast_gather: bool = false,
+    pub fast_variable_crosslane_shuffle: bool = false,
 }
 
 derive Clone, Copy, Eq, Debug for SlpConfig;
@@ -59,6 +62,22 @@ impl SlpConfig {
     pub const DEFAULT: Self = Self {
         max_tree_depth: DEFAULT_SLP_MAX_TREE_DEPTH,
         prefer_width_bytes: DEFAULT_SLP_WIDTH_BYTES,
+    }
+
+    pub pure fn from_tuning(tuning: TuningSnapshot, isa: PipelineIsaMask) -> Self {
+        let width = tuning.preferred_vector_bytes_for(isa).max(16u32);
+        let uop_buf = tuning.core.loop_micro_op_buffer.as(u32);
+        let depth = when {
+            uop_buf >= 96u32 => 10u32,
+            uop_buf >= 48u32 => DEFAULT_SLP_MAX_TREE_DEPTH,
+            else => 6u32,
+        }
+        Self {
+            max_tree_depth: depth,
+            prefer_width_bytes: width,
+            fast_gather: tuning.flags.fast_gather,
+            fast_variable_crosslane_shuffle: tuning.flags.fast_variable_crosslane_shuffle,
+        }
     }
 }
 
@@ -1333,16 +1352,20 @@ where
     }
     return false while stores.len() < 2usize;
 
-    -- 2. 按优先级尝试 32B / 16B 连续 store 种子窗口
-    let widths = if cfg.prefer_width_bytes <= 16u32 { [16u32, 32u32] } else { [32u32, 16u32] }
+    -- 2. 按优先级尝试 64B / 32B / 16B 连续 store 种子窗口
+    let (widths, width_count) = when {
+        cfg.prefer_width_bytes >= 64u32 => ([64u32, 32u32, 16u32], 3usize),
+        cfg.prefer_width_bytes <= 16u32 => ([16u32, 32u32, 0u32], 2usize),
+        else => ([32u32, 16u32, 0u32], 2usize),
+    }
 
-    for wi in 0usize..2usize {
+    for wi in 0usize..width_count {
         let target_w = widths[wi].*;
         for si in 0usize..stores.len() {
             let s0 = stores[si].*;
             let eb = s0.addr.elem_bytes;
             let lanes = (target_w / eb).as(usize);
-            continue while lanes < 2usize or lanes > 32usize;
+            continue while lanes < 2usize or lanes > 64usize;
 
             -- 查找以 `s0` 为起始偏移 `off0` 的连续 `lanes` 条 store（按偏移 `off0 + j * eb` 精确匹配）
             var seed_stores = Vec<StoreCand, .A = A, .allocator = alloc>.try_with_capacity(lanes)!;
@@ -1656,6 +1679,8 @@ pub fn try_slp_vectorize_region(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     region: FlowRegionId,
     .config: SlpConfig = SlpConfig.DEFAULT,
+    .tuning: ?TuningSnapshot = null,
+    .isa: ?PipelineIsaMask = null,
 ) -> ![AllocErr, FlowErr] SlpReport
 where
     A: Type,
@@ -1663,6 +1688,12 @@ where
     quote alloc: lift *A,
     outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
+    let eff_cfg = if tuning is snap? do {
+        let mask = isa.unwrap_or(PipelineIsaMask.X86_64_BASELINE);
+        SlpConfig.from_tuning(snap, mask)
+    } else {
+        config
+    }
     var report = SlpReport.EMPTY;
     report.regions_scanned = 1u32;
 
@@ -1670,7 +1701,7 @@ where
     while rounds < 32u32 {
         rounds += 1u32;
         let tx = graph.begin_tx();
-        let res = try_slp_region_body(graph, region, config, report.ref);
+        let res = try_slp_region_body(graph, region, eff_cfg, report.ref);
         let did_any = res match {
             changed! => {
                 if not changed {
@@ -1705,6 +1736,8 @@ pub fn slp_vectorize_region(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     region: FlowRegionId,
     .config: SlpConfig = SlpConfig.DEFAULT,
+    .tuning: ?TuningSnapshot = null,
+    .isa: ?PipelineIsaMask = null,
 ) -> !DecideAllocErr(alloc) !FlowErr SlpReport
 where
     A: Type,
@@ -1712,13 +1745,18 @@ where
     quote alloc: lift *A,
     outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
-    deliver_domain_alloc<alloc>(FlowErr, try_slp_vectorize_region(graph, region, .config = config))
+    deliver_domain_alloc<alloc>(
+        FlowErr,
+        try_slp_vectorize_region(graph, region, .config = config, .tuning = tuning, .isa = isa),
+    )
 }
 
 -- 整图扫描：对 `FlowGraph` 中所有区域执行自底向上 SLP 直线向量化
 pub fn try_slp_vectorize_graph(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     .config: SlpConfig = SlpConfig.DEFAULT,
+    .tuning: ?TuningSnapshot = null,
+    .isa: ?PipelineIsaMask = null,
 ) -> ![AllocErr, FlowErr] SlpReport
 where
     A: Type,
@@ -1730,7 +1768,7 @@ where
     let init_regs = graph.region_count();
     for r in 0usize..init_regs {
         let rid = FlowRegionId.from_index(r).ok_or(FlowErr.InvalidRegionId)!;
-        let sub = try_slp_vectorize_region(graph, rid, .config = config)!;
+        let sub = try_slp_vectorize_region(graph, rid, .config = config, .tuning = tuning, .isa = isa)!;
         total.regions_scanned += sub.regions_scanned;
         total.bundles_emitted += sub.bundles_emitted;
         total.scalar_stores_bundled += sub.scalar_stores_bundled;
@@ -1745,6 +1783,8 @@ where
 pub fn slp_vectorize_graph(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     .config: SlpConfig = SlpConfig.DEFAULT,
+    .tuning: ?TuningSnapshot = null,
+    .isa: ?PipelineIsaMask = null,
 ) -> !DecideAllocErr(alloc) !FlowErr SlpReport
 where
     A: Type,
@@ -1752,5 +1792,8 @@ where
     quote alloc: lift *A,
     outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
-    deliver_domain_alloc<alloc>(FlowErr, try_slp_vectorize_graph(graph, .config = config))
+    deliver_domain_alloc<alloc>(
+        FlowErr,
+        try_slp_vectorize_graph(graph, .config = config, .tuning = tuning, .isa = isa),
+    )
 }

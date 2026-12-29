@@ -78,6 +78,8 @@ use luna_pipeline.{
     SectionKind,
     SectionToc,
     SymbolVisibility,
+    TuningFlags,
+    TuningSnapshot,
 }
 use regs.{CondCode, Gpr64, MemAddr, XmmReg}
 use relax.{LayoutEdit, try_record_branches}
@@ -94,6 +96,7 @@ pub struct EmitMachConfig {
     pub features: IsaFeatureMask = IsaFeatureMask.x86_64_v3(),
     pub interface_hash: Digest128 = Digest128.ZERO,
     pub is_address_taken: bool = false,
+    pub tuning: ?TuningSnapshot = null,
 }
 
 derive Clone, Copy, Eq, Debug for EmitMachConfig;
@@ -1136,7 +1139,7 @@ where
             and (ed.reg_class == .gpr64 or ed.reg_class == .gpr32)
     } else {
         builtin.math.bit_and(target.vec_caller_saved_mask, bit) != 0u32
-            and (ed.reg_class == .vec128 or ed.reg_class == .vec256)
+            and (ed.reg_class == .vec128 or ed.reg_class == .vec256 or ed.reg_class == .vec512)
     }
     return null while not is_caller_saved;
 
@@ -1631,6 +1634,7 @@ fn try_emit_block_body(
     cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
     trap_label: *?LabelId,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
+    .tuning: TuningFlags = TuningFlags.EMPTY,
 ) -> ![AllocErr, X86CodegenErr] void
 where
     FA: Type,
@@ -1933,6 +1937,7 @@ where
                         cross_fixups,
                         trap_label,
                         code,
+                        .tuning = tuning,
                     )!;
                 }
             }
@@ -2686,7 +2691,11 @@ where
                         break;
                     }
                     if
-                        emit_vzeroupper and op.reg_class == .vec256 and op.is_def() and mop != .vpxor_zero_x
+                        emit_vzeroupper
+                            and (op.reg_class == .vec256 or op.reg_class == .vec512)
+                            and op.is_def()
+                            and mop != .vpxor_zero_x
+                            and mop != .vpxor_zero_z
                     {
                         need = true;
                         break;
@@ -3073,12 +3082,21 @@ where
     var own_gpr = own_gpr_init;
     var own_vec = own_vec_init;
 
-    -- A wide AVX write can leave dirty upper lanes across an entire chain
+    let tuning_flags = if config.tuning is snap? do {
+        snap.flags
+    } else {
+        TuningFlags { vzeroupper: true, macrofusion: true, fast_15bytenop: config.features.avx2 }
+    }
+
+    -- A wide AVX/AVX-512 write can leave dirty upper lanes across an entire chain
     -- of scalar callees. RA spills live vector values at calls on SysV and
-    -- FlurryFast. Only clear when all lanes are volatile and the ABI has
-    -- no explicit wide argument or return at a boundary.
+    -- FlurryFast. Only clear when all lanes are volatile, `tuning_flags.vzeroupper`
+    -- is enabled, and the ABI has no explicit wide argument or return at a boundary.
     var uses_wide = false;
-    var can_clear = config.features.avx2 and config.target.vec_caller_saved_mask == 0xFFFFu32;
+    var can_clear =
+        config.features.avx2
+            and tuning_flags.vzeroupper
+            and config.target.vec_caller_saved_mask == 0xFFFFu32;
 
     -- IPRA includes assigned registers, fixed definitions, explicit
     -- clobbers, edit destinations and edge copies. Stack adjustments
@@ -3099,7 +3117,7 @@ where
                 let ops = func.inst_operands(iid);
                 for j in 0usize..ops.len() {
                     let operand = ops[j].*;
-                    continue while operand.reg_class != .vec256;
+                    continue while operand.reg_class != .vec256 and operand.reg_class != .vec512;
                     if boundary {
                         can_clear = false;
                         break;
@@ -3107,7 +3125,7 @@ where
 
                     -- Zero-filled stores use a 128-bit zero idiom. Neither
                     -- that nor the following store dirties an upper lane.
-                    if operand.is_def() and mop != .vpxor_zero_x {
+                    if operand.is_def() and mop != .vpxor_zero_x and mop != .vpxor_zero_z {
                         uses_wide = true;
                         break;
                     }
@@ -3168,12 +3186,14 @@ where
 
     var code = CodeBuffer<.A = A, .allocator = alloc>.try_with_capacity(128usize)!;
 
-    -- Use the modern target profile for padding policy. Long prefix
-    -- sequences can be expensive to decode on older baseline CPUs.
-    code.long_nops = config.features.avx2;
+    -- Honor LLVM tuning NOP length cap (`fast_15bytenop` -> 15B, `fast_11bytenop` -> 11B, else 8B).
+    let nop_cap = tuning_flags.max_nop_bytes();
+    code.long_nops = nop_cap >= 10u8;
+    code.max_nop_bytes = nop_cap;
     code.avx512f = config.features.avx512f;
     var cold_code = CodeBuffer<.A = A, .allocator = alloc>.new();
-    cold_code.long_nops = config.features.avx2;
+    cold_code.long_nops = nop_cap >= 10u8;
+    cold_code.max_nop_bytes = nop_cap;
     cold_code.avx512f = config.features.avx512f;
 
     var patch_points = Vec<PatchPointEntry, .A = A, .allocator = alloc>.new();
@@ -3583,6 +3603,7 @@ where
                     cross_fixups.ref,
                     cold_trap_label.ref,
                     cold_code.ref,
+                    .tuning = tuning_flags,
                 )!;
                 try_record_branches(cold_edits.ref, cold_code.fixup_table().fixups_slice(), first_fixup)!;
                 let bb_end = cold_code.cur_offset_u32()! {
@@ -3650,6 +3671,7 @@ where
                     cross_fixups.ref,
                     hot_trap_label.ref,
                     code.ref,
+                    .tuning = tuning_flags,
                 )!;
                 try_record_branches(edits.ref, code.fixup_table().fixups_slice(), first_fixup)!;
                 let bb_end = code.cur_offset_u32()! {

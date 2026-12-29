@@ -45,6 +45,7 @@ use luna_mach_ir.{
     SplNodeId,
     VReg,
 }
+use luna_pipeline.TuningFlags;
 use luna_pool.{TermId, TypeId}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
@@ -324,6 +325,7 @@ where
     func: MachFunc<.A = A, .allocator = alloc>,
     abi: AbiRegSpec,
     features: IsaFeatureMask,
+    tuning: TuningFlags,
     sysv_param_abi: SysVParamAbiMap,
     sysv_ret_pair: ?SysVPairLayout,
 
@@ -634,8 +636,117 @@ where
         tmp
     }
 
+    fn has_avx512bw(*self) -> bool = self.features.avx512f.* and self.features.avx512bw.*;
+
     fn simd_vec_class(*self) -> RegClass =
         if self.features.avx2.* { RegClass.vec256 } else { RegClass.vec128 };
+
+    fn simd_vec_class_for(*self, width_bytes: u32) -> RegClass {
+        when {
+            width_bytes > 32u32 and self.has_avx512bw() => RegClass.vec512,
+            self.features.avx2.* => RegClass.vec256,
+            else => RegClass.vec128,
+        }
+    }
+
+    {- Coerce a `FlowValId` to `RegClass.vec512` (when AVX-512BW is active), reloading a 64B vector from a GPR64 slot pointer if needed. -}
+    fn try_get_val_as_vec512(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        fv: FlowValId,
+    ) -> ![AllocErr, X86CodegenErr] VReg {
+        let v = self.try_get_val_vreg(fv, RegClass.vec512)!;
+        let cur_cls = self.func.vreg_class(v);
+        if cur_cls == RegClass.vec512 {
+            return v;
+        }
+        let vec_v = self.func.try_new_vreg(RegClass.vec512)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        var rf = MachInstFlags.empty();
+        rf.has_mem_read = true;
+        let id = self
+            .func
+            .try_push_inst(
+                X86MachOp.vmovdqu8_zm.code(),
+                [
+                    MachOperand.def_reg(vec_v, RegClass.vec512),
+                    MachOperand.use_reg(v, RegClass.gpr64),
+                    MachOperand.imm_i32(0i32),
+                ].as_slice(),
+                .flags = rf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+        vec_v
+    }
+
+    -- Resolve a 512-bit SIMD value on AVX2 without AVX-512BW into two `vec256` halves `(lo, hi)`.
+    fn try_get_val_as_vec256_pair(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        fv: FlowValId,
+    ) -> ![AllocErr, X86CodegenErr] Tuple<VReg, VReg> {
+        let v = self.try_get_val_vreg(fv, RegClass.vec256)!;
+        let cls = self.func.vreg_class(v);
+        if cls == RegClass.vec256 {
+            if self.lookup_vec128_hi(fv) is hi? do {
+                return (v, hi);
+            }
+            let z = self.func.try_new_vreg(RegClass.vec256)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let zid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.vpxor_zero_x.code(),
+                    [MachOperand.def_reg(z, RegClass.vec256)].as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(zid)!;
+            return (v, z);
+        }
+        -- Pointer-backed 64B vector in memory: emit two 32B AVX2 loads at +0 and +32.
+        let lo = self.func.try_new_vreg(RegClass.vec256)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let hi = self.func.try_new_vreg(RegClass.vec256)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        var rf = MachInstFlags.empty();
+        rf.has_mem_read = true;
+        let id0 = self
+            .func
+            .try_push_inst(
+                X86MachOp.vmovdqu_ym.code(),
+                [
+                    MachOperand.def_reg(lo, RegClass.vec256),
+                    MachOperand.use_reg(v, RegClass.gpr64),
+                    MachOperand.imm_i32(0i32),
+                ].as_slice(),
+                .flags = rf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let id1 = self
+            .func
+            .try_push_inst(
+                X86MachOp.vmovdqu_ym.code(),
+                [
+                    MachOperand.def_reg(hi, RegClass.vec256),
+                    MachOperand.use_reg(v, RegClass.gpr64),
+                    MachOperand.imm_i32(32i32),
+                ].as_slice(),
+                .flags = rf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id0)!;
+        insts.try_push(id1)!;
+        (lo, hi)
+    }
 
     {- Coerce a `FlowValId` to the active SIMD vector class (`vec256` on AVX2, `vec128` on baseline SSE2), reloading from a GPR64 16B/32B slot pointer if needed. -}
     fn try_get_val_as_vec256(
@@ -644,10 +755,13 @@ where
         fv: FlowValId,
         .width_bytes: u32 = 32u32,
     ) -> ![AllocErr, X86CodegenErr] VReg {
+        if width_bytes > 32u32 and self.has_avx512bw() {
+            return self.try_get_val_as_vec512(insts, fv);
+        }
         let vcls = self.simd_vec_class();
         let v = self.try_get_val_vreg(fv, vcls)!;
         let cur_cls = self.func.vreg_class(v);
-        if cur_cls == RegClass.vec256 or cur_cls == RegClass.vec128 {
+        if cur_cls == RegClass.vec512 or cur_cls == RegClass.vec256 or cur_cls == RegClass.vec128 {
             return v;
         }
         let vec_v = self.func.try_new_vreg(vcls)! {
@@ -772,15 +886,22 @@ where
         if cls == RegClass.gpr64 or (scalar_xmm and cls == RegClass.vec128) {
             return v;
         }
+        let is_512 = cls == RegClass.vec512;
         let is_128 = cls == RegClass.vec128;
-        let hi_opt = if is_128 { self.lookup_vec128_hi(fv) } else { null }
-        let is_split_256 = hi_opt.is_some();
+        let hi_opt = if is_128 or cls == RegClass.vec256 { self.lookup_vec128_hi(fv) } else { null }
+        let is_split = hi_opt.is_some();
+        let slot_bytes = when {
+            is_512 or (cls == RegClass.vec256 and is_split) => 64u32,
+            is_128 and not is_split => 16u32,
+            else => 32u32,
+        }
+        let slot_align = if slot_bytes == 64u32 { 64u32 } else { 16u32 }
         let slot_id = self
             .func
             .try_add_spill_slot(
                 SpillSlotDesc {
-                    size_bytes: if is_128 and not is_split_256 { 16u32 } else { 32u32 },
-                    align_bytes: 16u32,
+                    size_bytes: slot_bytes,
+                    align_bytes: slot_align,
                     kind: SpillSlotKind.local_var,
                 },
             )! {
@@ -801,8 +922,11 @@ where
         insts.try_push(lid)!;
         var wf = MachInstFlags.empty();
         wf.has_mem_write = true;
-        let st_op = if is_128 { X86MachOp.vmovdqu_mx } else { X86MachOp.vmovdqu_my }
-        let st_cls = if is_128 { RegClass.vec128 } else { RegClass.vec256 }
+        let (st_op, st_cls) = when {
+            is_512 => (X86MachOp.vmovdqu8_mz, RegClass.vec512),
+            is_128 => (X86MachOp.vmovdqu_mx, RegClass.vec128),
+            else => (X86MachOp.vmovdqu_my, RegClass.vec256),
+        }
         let sid = self
             .func
             .try_push_inst(
@@ -818,14 +942,19 @@ where
         }
         insts.try_push(sid)!;
         if hi_opt is hi_v? do {
+            let (hi_op, hi_cls, hi_off) = if is_128 {
+                (X86MachOp.vmovdqu_mx, RegClass.vec128, 16i32)
+            } else {
+                (X86MachOp.vmovdqu_my, RegClass.vec256, 32i32)
+            }
             let sid_hi = self
                 .func
                 .try_push_inst(
-                    X86MachOp.vmovdqu_mx.code(),
+                    hi_op.code(),
                     [
                         MachOperand.use_reg(ptr_v, RegClass.gpr64),
-                        MachOperand.use_reg(hi_v, RegClass.vec128),
-                        MachOperand.imm_i32(16i32),
+                        MachOperand.use_reg(hi_v, hi_cls),
+                        MachOperand.imm_i32(hi_off),
                     ].as_slice(),
                     .flags = wf,
                 )! {
@@ -911,6 +1040,44 @@ where
         is_w32: bool,
     ) -> ![AllocErr, X86CodegenErr] void {
         let op = if is_w32 { X86MachOp.lea_sib32 } else { X86MachOp.lea_sib }
+        if self.tuning.slow_3ops_lea.* and disp != 0i32 {
+            -- On Intel Skylake/SKX/Cannonlake (`slow_3ops_lea`), split 3-operand LEA
+            -- (`[base + index*scale + disp]`, 3-cycle Port 1) into two fast 1-cycle 2-op LEAs
+            -- while preserving EFLAGS.
+            let tmp = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let id0 = self
+                .func
+                .try_push_inst(
+                    op.code(),
+                    [
+                        MachOperand.def_reg(tmp, RegClass.gpr64),
+                        MachOperand.use_reg(base, RegClass.gpr64),
+                        MachOperand.use_reg(idx, RegClass.gpr64),
+                        MachOperand.imm_i32(scale),
+                        MachOperand.imm_i32(0i32),
+                    ].as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let disp_op = if is_w32 { X86MachOp.lea_disp32 } else { X86MachOp.lea_disp }
+            let id1 = self
+                .func
+                .try_push_inst(
+                    disp_op.code(),
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.use_reg(tmp, RegClass.gpr64),
+                        MachOperand.imm_i32(disp),
+                    ].as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id0)!;
+            insts.try_push(id1)!;
+            return;
+        }
         let ops = [
             MachOperand.def_reg(dst, RegClass.gpr64),
             MachOperand.use_reg(base, RegClass.gpr64),

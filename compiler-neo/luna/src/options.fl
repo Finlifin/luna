@@ -9,6 +9,8 @@ use errors.{CliErr, CliError, conflict, fail_usage, invalid_value}
 use luna_base.{BuildMode, TargetSpec}
 use luna_driver.{
     ArtifactKind,
+    CpuName,
+    CpuValidation,
     DriverCommand,
     DriverEngine,
     FormatMode,
@@ -62,6 +64,8 @@ derive Clone, Copy for OverlayEntry;
 pub struct TargetOpts {
     pub target: ?TargetSpec = null,
     pub cpu: ?TargetCpuProfile = null,
+    pub cpu_name: str = "",
+    pub tune_cpu: str = "",
     pub feature_enable_mask: u32 = 0u32,
     pub feature_disable_mask: u32 = 0u32,
 }
@@ -121,7 +125,8 @@ fn register_overlay(tree: *Tree, node: usize) -> !AllocErr void {
 
 fn register_target(tree: *Tree, node: usize) -> !AllocErr void {
     tree.option(node, "target", "SPEC", "Target triple or short name (e.g. native, x86_64-linux, aarch64-macos, wasm32)")!;
-    tree.option(node, "cpu", "PROFILE", "CPU profile (baseline, x86-64-v3, x86-64-v4, native, armv8-a, neoverse-n1, apple-m1)")!;
+    tree.option(node, "cpu", "CPU", "Target CPU or ISA level (e.g. x86-64-v3, x86-64-v4, znver5, skylake, neoverse-v2, apple-m1, native)")!;
+    tree.option(node, "tune", "CPU", "Microarchitectural tuning model without altering ISA legality (e.g. zen4, skylake, alderlake, generic, native)")!;
     tree.option(node, "feature", "+FEAT,-FEAT", "Enable/disable target features (comma-separated +name/-name)", .many = true)
 }
 
@@ -203,24 +208,55 @@ fn parse_build_mode(value: str, err: *CliError) -> !CliErr BuildMode {
     }
 }
 
-fn parse_cpu(value: str, err: *CliError) -> !CliErr TargetCpuProfile {
-    value match {
-        "baseline" or "generic" or "x86-64" or "x86_64" => .baseline,
-        "x86-64-v3" or "x86_64_v3" or "v3" => .x86_64_v3,
-        "x86-64-v4" or "x86_64_v4" or "v4" or "x86-64-v3-avx512f" => .x86_64_v3_avx512f,
-        "native" => .native_cpu,
-        "armv8-a" or "armv8_a" or "armv8" => .armv8_a,
-        "armv8.2-a" or "armv8-2-a" or "armv8_2_a" => .armv8_2_a,
-        "armv8.4-a" or "armv8-4-a" or "armv8_4_a" => .armv8_4_a,
-        "neoverse-n1" or "neoverse_n1" => .neoverse_n1,
-        "neoverse-v2" or "neoverse_v2" => .neoverse_v2,
-        "apple-m1" or "apple_m1" => .apple_m1,
-        _ => error invalid_value(
-            err,
-            "--cpu",
-            value,
-            "baseline, x86-64-v3, x86-64-v4, native, armv8-a, armv8.2-a, armv8.4-a, neoverse-n1, neoverse-v2, or apple-m1",
-        ),
+fn validate_cpu_flag(
+    flag: str,
+    target: TargetSpec,
+    value: str,
+    err: *CliError,
+) -> !CliErr Tuple<str, TargetCpuProfile> {
+    let res = if flag == "--tune" {
+        luna_driver.validate_tune_for_target(target, value)
+    } else {
+        luna_driver.validate_cpu_for_target(target, value)
+    }
+    res match {
+        .valid(canonical, profile) => (canonical, profile),
+        .native_cross_target => {
+            let suggestion = target.arch match {
+                .x86_64 => "use an explicit x86-64 CPU such as `x86-64-v3`, `znver5`, or `skylake`",
+                .aarch64 => "use an explicit AArch64 CPU such as `armv8-a`, `neoverse-v2`, or `apple-m1`",
+                _ => "use `generic` or `baseline` for this target",
+            }
+            error fail_usage(
+                err,
+                std.fmt.format(
+                    "`{} native` cannot be used when cross-compiling for `{}` (host is `{}`)",
+                    flag,
+                    target.arch'tag_name,
+                    TargetSpec.host().arch'tag_name,
+                ),
+                .hint = String.from_str(suggestion),
+            )
+        },
+        .wrong_arch(other_arch) =>
+            error fail_usage(
+                err,
+                std.fmt.format(
+                    "invalid value `{}` for `{}`: CPU belongs to `{}` but target architecture is `{}`",
+                    value,
+                    flag,
+                    other_arch,
+                    target.arch'tag_name,
+                ),
+            ),
+        .unknown => {
+            let expected = target.arch match {
+                .x86_64 => "a valid x86-64 LLVM CPU name or level (e.g. x86-64-v3, x86-64-v4, znver4, znver5, skylake, alderlake, generic, native)",
+                .aarch64 => "a valid AArch64 LLVM CPU name or level (e.g. armv8-a, neoverse-n1, neoverse-v2, apple-m1, apple-m4, generic, native)",
+                _ => "generic or baseline",
+            }
+            error invalid_value(err, flag, value, expected)
+        },
     }
 }
 
@@ -402,8 +438,15 @@ fn parse_target(parsed: *cli_kit.ParsedMatches, err: *CliError) -> !CliErr Targe
         }
         out.target = resolved;
     }
+    let active_target = out.target.unwrap_or(TargetSpec.host());
     if parsed.value("cpu") is cpu? do {
-        out.cpu = parse_cpu(cpu, err)!;
+        let (canonical, profile) = validate_cpu_flag("--cpu", active_target, cpu, err)!;
+        out.cpu = profile;
+        out.cpu_name = canonical;
+    }
+    if parsed.value("tune") is tune? do {
+        let (canonical, _) = validate_cpu_flag("--tune", active_target, tune, err)!;
+        out.tune_cpu = canonical;
     }
     let fcount = parsed.count_all("feature");
     for i in 0usize..fcount {
@@ -611,6 +654,8 @@ fn build_session_options(
     if target.cpu is c? do {
         opts.target_cpu = c;
     }
+    opts.cpu_name = CpuName.from_str(target.cpu_name);
+    opts.tune_cpu = CpuName.from_str(target.tune_cpu);
     opts.feature_enable_mask = target.feature_enable_mask;
     opts.feature_disable_mask = target.feature_disable_mask;
     opts.workspace_all = session.workspace;

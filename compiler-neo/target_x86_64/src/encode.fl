@@ -67,6 +67,7 @@ where
     -- Keep the tuning choice unchanged when branch relaxation rebuilds
     -- the byte stream and recomputes each alignment gap.
     long_nops: bool = false,
+    max_nop_bytes: u8 = 0u8,
     avx512f: bool = false,
 
     -- Set by post-RA emission only for a body with invariant RBP - RSP.

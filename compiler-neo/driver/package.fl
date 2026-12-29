@@ -47,5 +47,7 @@ pub const PACKAGE = {
         binary_kit: { path: "../../packages/binary_kit" },
         dwarf_kit: { path: "../../packages/dwarf_kit" },
         semver_kit: { path: "../../packages/semver_kit" },
+        hardware_kit: { path: "../../packages/hardware_kit" },
+        hardware_llvm_tables: { path: "../../packages/hardware_kit/generated" },
     },
 }

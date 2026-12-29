@@ -1,9 +1,26 @@
--- Shared scheduling data for the DDG, register allocator and final
--- reservation scheduler. The scalar register latencies follow the
--- LLVM 21 znver5 model. Port masks are the local issue model.
+{-
+    `luna_target_x86_64.schedule` — LLVM 21.1.8 table-driven x86-64 scheduling,
+    `CoreOpCosts` synthesis, and ISA predicate legality verification backed by
+    `hardware_llvm_tables.x86`.
+
+    Architecture:
+    - Every `X86MachOp` is explicitly mapped to its primary LLVM `Instruction`
+      (via `x86_mach_op_llvm_inst`) with explicit `.variant` resolution (e.g.
+      zeroing idioms, 2-op vs 3-op `lea`) and multi-instruction synthesis for
+      composite pseudo-ops (`add_checked`, `int128_*`, `simd_swizzle_mem`,
+      `pclmul_prefix_xor`, etc.).
+    - `x86_post_ra_desc_for(model, raw_op)` and `x86_core_op_costs(model)` query
+      any LLVM `hardware_llvm_tables.x86.Model` (`zen4`, `skylake_client`,
+      `skylake_server`, `sandy_bridge`, `haswell`, `alderlake_p`, etc.).
+    - `verify_x86_mach_op_legality(op)` cross-checks `Entry.requirements`
+      (`Instruction.predicates()`) against `x86_mach_op_required_features(op)`.
+-}
+use hardware_llvm_tables.x86.{Instruction, Model, Predicate, Resolution, Schedule}
+use isa.IsaFeatureMask;
 use isel.X86MachOp;
 use luna_flow_ir.FlowFloatBinOp;
 use luna_mach_ir.SchedInstDesc;
+use luna_pipeline.{CoreOpCosts, OpCostEntry}
 use std.prelude.*;
 
 -- Keep the high range disjoint from encoding opcodes.
@@ -16,7 +33,7 @@ enum ScalarClass {
     divide_f64 = 32770,
 }
 
-derive Clone, Copy for ScalarClass;
+derive Clone, Copy, Eq for ScalarClass;
 
 pure fn scalar_fp_class(op: FlowFloatBinOp, bits: u32) -> u16 {
     let cls = op match {
@@ -27,145 +44,817 @@ pure fn scalar_fp_class(op: FlowFloatBinOp, bits: u32) -> u16 {
     cls'bitvec.as(u16)
 }
 
-pub fn x86_pre_ra_latency(key: u16) -> u16 = x86_post_ra_desc(key).latency.as(u16);
+{- Primary LLVM 21.1.8 `Instruction` backing every `X86MachOp`. -}
+pub pure fn x86_mach_op_llvm_inst(op: X86MachOp) -> ?Instruction {
+    op match {
+        .nop => Instruction.noop,
+        .mov_rr64 => Instruction.mov64_rr,
+        .mov_rr32 => Instruction.mov32_rr,
+        .mov_ri32 => Instruction.mov32_ri,
+        .mov_ri64 => Instruction.mov64_ri,
+        .mov_rm64 or .mov_rm64_sib or .load_stack_arg => Instruction.mov64_rm,
+        .mov_mr64 or .mov_mr64_sib or .store_stack_arg => Instruction.mov64_mr,
+        .mov_rm32 or .mov_rm32_sib => Instruction.mov32_rm,
+        .mov_mr32 or .mov_mr32_sib => Instruction.mov32_mr,
+        .mov_mr16 or .mov_mr16_sib => Instruction.mov16_mr,
+        .mov_mr8 or .mov_mr8_sib => Instruction.mov8_mr,
+        .movzx_r64_m8 or .movzx_r64_m8_sib => Instruction.movzx64_rm8,
+        .movzx_r64_m16 or .movzx_r64_m16_sib => Instruction.movzx64_rm16,
+        .movzx_r64_r8 => Instruction.movzx64_rr8,
+        .movzx_r64_r16 => Instruction.movzx64_rr16,
+        .movsxd_rr => Instruction.movsx64_rr32,
+        .mov_mi64 or .mov_mi64_sib => Instruction.mov64_mi32,
+        .mov_mi32 or .mov_mi32_sib => Instruction.mov32_mi,
+        .mov_mi16 or .mov_mi16_sib => Instruction.mov16_mi,
+        .mov_mi8 or .mov_mi8_sib => Instruction.mov8_mi,
+        .lea_disp or .lea_sib or .lea_rip_sym or .osdc_drop_anchor => Instruction.lea64_r,
+        .lea_disp32 or .lea_sib32 => Instruction.lea64_32r,
+        .add_rr64 or .add_checked => Instruction.add64_rr,
+        .add_ri32 or .add_rsp_imm32 => Instruction.add64_ri32,
+        .add_rr32 => Instruction.add32_rr,
+        .add_ri32_w32 => Instruction.add32_ri,
+        .sub_rr64 or .sub_checked => Instruction.sub64_rr,
+        .sub_ri32 or .sub_rsp_imm32 => Instruction.sub64_ri32,
+        .sub_rr32 => Instruction.sub32_rr,
+        .sub_ri32_w32 => Instruction.sub32_ri,
+        .imul_rr64 or .imul_checked => Instruction.imul64_rr,
+        .imul_rri32 => Instruction.imul64_rri32,
+        .imul_rr32 => Instruction.imul32_rr,
+        .imul_rri32_w32 => Instruction.imul32_rri,
+        .mulhi_u64 or .mul_fixed_checked => Instruction.mul64_r,
+        .mulhi_s64 => Instruction.imul64_r,
+        .and_rr64 => Instruction.and64_rr,
+        .and_ri32 => Instruction.and64_ri32,
+        .and_rr32 => Instruction.and32_rr,
+        .and_ri32_w32 => Instruction.and32_ri,
+        .or_rr64 => Instruction.or64_rr,
+        .or_ri32 => Instruction.or64_ri32,
+        .or_rr32 => Instruction.or32_rr,
+        .or_ri32_w32 => Instruction.or32_ri,
+        .xor_rr64 => Instruction.xor64_rr,
+        .xor_ri32 => Instruction.xor64_ri32,
+        .xor_rr32 => Instruction.xor32_rr,
+        .xor_ri32_w32 => Instruction.xor32_ri,
+        .shl_ri8 => Instruction.shl64_ri,
+        .shr_ri8 => Instruction.shr64_ri,
+        .sar_ri8 => Instruction.sar64_ri,
+        .rol_ri8 => Instruction.rol64_ri,
+        .ror_ri8 => Instruction.ror64_ri,
+        .shl_ri8_w32 => Instruction.shl32_ri,
+        .shr_ri8_w32 => Instruction.shr32_ri,
+        .shl_cl64 => Instruction.shl64_rcl,
+        .shr_cl64 => Instruction.shr64_rcl,
+        .sar_cl64 => Instruction.sar64_rcl,
+        .rol_cl64 => Instruction.rol64_rcl,
+        .ror_cl64 => Instruction.ror64_rcl,
+        .shlx_rrr64 => Instruction.shlx64_rr,
+        .shrx_rrr64 => Instruction.shrx64_rr,
+        .sarx_rrr64 => Instruction.sarx64_rr,
+        .neg_r64 or .neg_checked => Instruction.neg64_r,
+        .not_r64 => Instruction.not64_r,
+        .bswap_r64 => Instruction.bswap64_r,
+        .bswap_r32 => Instruction.bswap32_r,
+        .bt_rr64 => Instruction.bt64_rr,
+        .cmp_rr64 => Instruction.cmp64_rr,
+        .cmp_ri32 => Instruction.cmp64_ri32,
+        .cmp_rr32 => Instruction.cmp32_rr,
+        .cmp_ri32_w32 => Instruction.cmp32_ri,
+        .cmp_rr16 => Instruction.cmp16_rr,
+        .cmp_ri16 => Instruction.cmp16_ri,
+        .cmp_rr8 => Instruction.cmp8_rr,
+        .cmp_ri8 => Instruction.cmp8_ri,
+        .test_rr64 => Instruction.test64_rr,
+        .test_rr32 => Instruction.test32_rr,
+        .setcc_r8 => Instruction.setcc_r,
+        .cmovcc_rr64 => Instruction.cmov64_rr,
+        .popcnt_rr64 => Instruction.popcnt64_rr,
+        .popcnt_rr32 => Instruction.popcnt32_rr,
+        .lzcnt_rr64 => Instruction.lzcnt64_rr,
+        .lzcnt_rr32 => Instruction.lzcnt32_rr,
+        .tzcnt_rr64 => Instruction.tzcnt64_rr,
+        .tzcnt_rr32 => Instruction.tzcnt32_rr,
+        .pext_rrr64 => Instruction.pext64_rr,
+        .pdep_rrr64 => Instruction.pdep64_rr,
+        .blsr_rr64 => Instruction.blsr64_rr,
+        .blsi_rr64 => Instruction.blsi64_rr,
+        .andn_rrr64 => Instruction.andn64_rr,
+        .bextr_rrr64 => Instruction.bextr64_rr,
+        .sdiv_rr64 or .srem_rr64 => Instruction.idiv64_r,
+        .udiv_rr64 or .urem_rr64 => Instruction.div64_r,
+        .jmp or .jmp_sym => Instruction.jmp_1,
+        .jcc_nz or .jcc_z or .jcc_cc => Instruction.jcc_1,
+        .jmp_r or .jmp_tbl => Instruction.jmp64_r,
+        .call_sym => Instruction.call64_pcrel32,
+        .call_r => Instruction.call64_r_nt,
+        .ret => Instruction.ret64,
+        .ud2 => Instruction.trap,
+        .pause_hint => Instruction.pause,
+        .mfence => Instruction.mfence,
+        .lfence => Instruction.lfence,
+        .sfence => Instruction.sfence,
+        .rdtsc => Instruction.rdtsc,
+        .prefetch_m => Instruction.prefetcht0,
+        .xchg_mr64 => Instruction.xchg64_rm,
+        .xchg_mr32 => Instruction.xchg32_rm,
+        .xchg_mr16 => Instruction.xchg16_rm,
+        .xchg_mr8 => Instruction.xchg8_rm,
+        .lock_xadd_mr64 => Instruction.lxadd64,
+        .lock_xadd_mr32 => Instruction.lxadd32,
+        .lock_xadd_mr16 => Instruction.lxadd16,
+        .lock_xadd_mr8 => Instruction.lxadd8,
+        .lock_cmpxchg_mr64 => Instruction.lcmpxchg64,
+        .lock_cmpxchg_mr32 => Instruction.lcmpxchg32,
+        .lock_cmpxchg_mr16 => Instruction.lcmpxchg16,
+        .lock_cmpxchg_mr8 => Instruction.lcmpxchg8,
+        .ucomiss_rr => Instruction.ucomiss_rr,
+        .ucomisd_rr => Instruction.ucomisd_rr,
+        .float_binary or .float_unary or .float_cmp or .float_conv => Instruction.addsd_rr,
+        .scalar_ordered_mask or .scalar_blend => Instruction.ucomisd_rr,
+        .vaddps_yyy => Instruction.vaddps_yrr,
+        .vaddpd_yyy => Instruction.vaddpd_yrr,
+        .vsubps_yyy => Instruction.vsubps_yrr,
+        .vsubpd_yyy => Instruction.vsubpd_yrr,
+        .vmulps_yyy => Instruction.vmulps_yrr,
+        .vmulpd_yyy => Instruction.vmulpd_yrr,
+        .vdivps_yyy => Instruction.vdivps_yrr,
+        .vdivpd_yyy => Instruction.vdivpd_yrr,
+        .vaddps_xxx => Instruction.vaddps_rr,
+        .vaddpd_xxx => Instruction.vaddpd_rr,
+        .vsubps_xxx => Instruction.vsubps_rr,
+        .vsubpd_xxx => Instruction.vsubpd_rr,
+        .vmulps_xxx => Instruction.vmulps_rr,
+        .vmulpd_xxx => Instruction.vmulpd_rr,
+        .vdivps_xxx => Instruction.vdivps_rr,
+        .vdivpd_xxx => Instruction.vdivpd_rr,
+        .vmovdqu_ym or .vmovdqu_ym_sib => Instruction.vmovdqu_yrm,
+        .vmovdqu_my or .vmovdqu_my_sib => Instruction.vmovdqu_ymr,
+        .vmovdqa_ym or .vmovdqa_ym_sib => Instruction.vmovdqa_yrm,
+        .vmovdqa_my or .vmovdqa_my_sib => Instruction.vmovdqa_ymr,
+        .vmovdqu_xm or .vmovdqu_xm_sib => Instruction.vmovdqu_rm,
+        .vmovdqu_mx or .vmovdqu_mx_sib => Instruction.vmovdqu_mr,
+        .vmovdqa_xm or .vmovdqa_xm_sib => Instruction.vmovdqa_rm,
+        .vmovdqa_mx or .vmovdqa_mx_sib => Instruction.vmovdqa_mr,
+        .vzeroupper => Instruction.vzeroupper,
+        .pclmul_prefix_xor => Instruction.vpclmulqdq_rri,
+        .vpbroadcastb_yr => Instruction.vpbroadcastb_yrr,
+        .vpbroadcastw_yr => Instruction.vpbroadcastw_yrr,
+        .vpbroadcastd_yr => Instruction.vpbroadcastd_yrr,
+        .vpbroadcastq_yr => Instruction.vpbroadcastq_yrr,
+        .vpcmpeqb_yyy => Instruction.vpcmpeqb_yrr,
+        .vpcmpeqw_yyy => Instruction.vpcmpeqw_yrr,
+        .vpcmpeqd_yyy or .vpcmpeqd_ones_y => Instruction.vpcmpeqd_yrr,
+        .vpcmpeqq_yyy => Instruction.vpcmpeqq_yrr,
+        .vpcmpgtb_yyy => Instruction.vpcmpgtb_yrr,
+        .vpcmpgtw_yyy => Instruction.vpcmpgtw_yrr,
+        .vpcmpgtd_yyy => Instruction.vpcmpgtd_yrr,
+        .vpcmpgtq_yyy => Instruction.vpcmpgtq_yrr,
+        .vpmaxub_yyy => Instruction.vpmaxub_yrr,
+        .vpminub_yyy => Instruction.vpminub_yrr,
+        .vpminsb_yyy => Instruction.vpminsb_yrr,
+        .vpmaxsb_yyy => Instruction.vpmaxsb_yrr,
+        .vpminsw_yyy => Instruction.vpminsw_yrr,
+        .vpmaxsw_yyy => Instruction.vpmaxsw_yrr,
+        .vpminuw_yyy => Instruction.vpminuw_yrr,
+        .vpmaxuw_yyy => Instruction.vpmaxuw_yrr,
+        .vpminsd_yyy => Instruction.vpminsd_yrr,
+        .vpmaxsd_yyy => Instruction.vpmaxsd_yrr,
+        .vpminud_yyy => Instruction.vpminud_yrr,
+        .vpmaxud_yyy => Instruction.vpmaxud_yrr,
+        .vpshufb_yyy => Instruction.vpshufb_yrr,
+        .vpmovmskb_ry => Instruction.vpmovmskb_yrr,
+        .vpblendvb_yyyy => Instruction.vpblendvb_yrrr,
+        .vpand_yyy => Instruction.vpand_yrr,
+        .vpandn_yyy => Instruction.vpandn_yrr,
+        .vpor_yyy => Instruction.vpor_yrr,
+        .vpxor_yyy => Instruction.vpxor_yrr,
+        .vpxor_zero_x => Instruction.vpxor_rr,
+        .vpaddb_yyy => Instruction.vpaddb_yrr,
+        .vpaddw_yyy => Instruction.vpaddw_yrr,
+        .vpaddd_yyy => Instruction.vpaddd_yrr,
+        .vpaddq_yyy => Instruction.vpaddq_yrr,
+        .vpsubb_yyy => Instruction.vpsubb_yrr,
+        .vpsubw_yyy => Instruction.vpsubw_yrr,
+        .vpsubd_yyy => Instruction.vpsubd_yrr,
+        .vpsubq_yyy => Instruction.vpsubq_yrr,
+        .vpmulld_yyy => Instruction.vpmulld_yrr,
+        .vpmuludq_yyy => Instruction.vpmuludq_yrr,
+        .vpsrld_yyi => Instruction.vpsrld_yri,
+        .vpslld_yyi => Instruction.vpslld_yri,
+        .vpsrad_yyi => Instruction.vpsrad_yri,
+        .vpsllq_yyi => Instruction.vpsllq_yri,
+        .vpsrlq_yyi => Instruction.vpsrlq_yri,
+        .vpsrld_yyx => Instruction.vpsrld_yrr,
+        .vpslld_yyx => Instruction.vpslld_yrr,
+        .vpsrad_yyx => Instruction.vpsrad_yrr,
+        .vpsllq_yyx => Instruction.vpsllq_yrr,
+        .vpsrlq_yyx => Instruction.vpsrlq_yrr,
+        .vpsllvd_yyy => Instruction.vpsllvd_yrr,
+        .vpsllvq_yyy => Instruction.vpsllvq_yrr,
+        .vpsrlvd_yyy => Instruction.vpsrlvd_yrr,
+        .vpsrlvq_yyy => Instruction.vpsrlvq_yrr,
+        .vpsravd_yyy => Instruction.vpsravd_yrr,
+        .vpunpcklbw_yyy => Instruction.vpunpcklbw_yrr,
+        .vpunpckhbw_yyy => Instruction.vpunpckhbw_yrr,
+        .vpunpcklwd_yyy => Instruction.vpunpcklwd_yrr,
+        .vpunpckhwd_yyy => Instruction.vpunpckhwd_yrr,
+        .vpunpckldq_yyy => Instruction.vpunpckldq_yrr,
+        .vpunpckhdq_yyy => Instruction.vpunpckhdq_yrr,
+        .vpunpcklqdq_yyy => Instruction.vpunpcklqdq_yrr,
+        .vpunpckhqdq_yyy => Instruction.vpunpckhqdq_yrr,
+        .vperm2i128_yyyi => Instruction.vperm2i128_rri,
+        .vpshufd_yyi => Instruction.vpshufd_yri,
+        .vmovq_yr or .vmov_imm128_dup_yrr => Instruction.vmov64_topqirr,
+        .vmovq_ry => Instruction.vmovpqi_to64rr,
+        .vmovd_ry => Instruction.vmovpdi2di_rr,
+        .vextract_byte_ryi => Instruction.vpextrb_rri,
+        .lut_load64 => Instruction.mov64_rm,
+        .phf_tag_load32 => Instruction.mov32_rm,
+        .bit_tzcnt_fallback or .bit_lzcnt_fallback or .bit_popcnt_fallback or .bit_bextr_fallback =>
+            Instruction.shr64_ri,
+        .copy_bytes or .simd_reduce_mem or .simd_masked_copy or .simd_swizzle_mem => Instruction.mov64_rm,
+        .int128_binop or .int128_neg or .int128_cmp => Instruction.adc64_rr,
+        -- AVX-512F/BW 512-bit ZMM & Opmask instructions:
+        .vmovdqu8_zm or .vmovdqu8_zm_sib => Instruction.vmovdqu8_zrm,
+        .vmovdqu8_mz or .vmovdqu8_mz_sib => Instruction.vmovdqu8_zmr,
+        .vmovdqu8_zm_masked => Instruction.vmovdqu8_zrmk,
+        .vmovdqu8_mz_masked => Instruction.vmovdqu8_zmrk,
+        .vmovdqa64_zm or .vmovdqa64_zm_sib => Instruction.vmovdqa64_zrm,
+        .vmovdqa64_mz or .vmovdqa64_mz_sib => Instruction.vmovdqa64_zmr,
+        .vpxor_zero_z => Instruction.vpxorq_zrr,
+        .vpternlogd_ones_z or .vpternlogd_not_zz => Instruction.vpternlogd_zrri,
+        .vpbroadcastb_zr => Instruction.vpbroadcastb_rzrr,
+        .vpbroadcastw_zr => Instruction.vpbroadcastw_rzrr,
+        .vpbroadcastd_zr => Instruction.vpbroadcastd_rzrr,
+        .vpbroadcastq_zr => Instruction.vpbroadcastq_rzrr,
+        .vpcmpeqb_kzz => Instruction.vpcmpeqb_zrr,
+        .vpcmpgtb_kzz => Instruction.vpcmpgtb_zrr,
+        .vpcmpub_kzzi => Instruction.vpcmpub_zrri,
+        .vpcmpb_kzzi => Instruction.vpcmpb_zrri,
+        .vpcmpeqw_kzz => Instruction.vpcmpeqw_zrr,
+        .vpcmpgtw_kzz => Instruction.vpcmpgtw_zrr,
+        .vpcmpeqd_kzz => Instruction.vpcmpeqd_zrr,
+        .vpcmpgtd_kzz => Instruction.vpcmpgtd_zrr,
+        .vpcmpeqq_kzz => Instruction.vpcmpeqq_zrr,
+        .vpcmpgtq_kzz => Instruction.vpcmpgtq_zrr,
+        .vpmovb2m_kz => Instruction.vpmovb2m_zkr,
+        .vpmovm2b_zk => Instruction.vpmovm2b_zrk,
+        .vpmovm2w_zk => Instruction.vpmovm2w_zrk,
+        .kmovq_rk => Instruction.kmovq_rk,
+        .kmovq_kr => Instruction.kmovq_kr,
+        .korq_kkk => Instruction.korq_kk,
+        .kandq_kkk => Instruction.kandq_kk,
+        .kxorq_kkk => Instruction.kxorq_kk,
+        .kandnq_kkk => Instruction.kandnq_kk,
+        .knotq_kk => Instruction.knotq_kk,
+        .vpandq_zzz => Instruction.vpandq_zrr,
+        .vporq_zzz => Instruction.vporq_zrr,
+        .vpxorq_zzz => Instruction.vpxorq_zrr,
+        .vpandnq_zzz => Instruction.vpandnq_zrr,
+        .vpaddb_zzz => Instruction.vpaddb_zrr,
+        .vpaddw_zzz => Instruction.vpaddw_zrr,
+        .vpaddd_zzz => Instruction.vpaddd_zrr,
+        .vpaddq_zzz => Instruction.vpaddq_zrr,
+        .vpsubb_zzz => Instruction.vpsubb_zrr,
+        .vpsubw_zzz => Instruction.vpsubw_zrr,
+        .vpsubd_zzz => Instruction.vpsubd_zrr,
+        .vpsubq_zzz => Instruction.vpsubq_zrr,
+        .vpminub_zzz => Instruction.vpminub_zrr,
+        .vpmaxub_zzz => Instruction.vpmaxub_zrr,
+        .vpminsb_zzz => Instruction.vpminsb_zrr,
+        .vpmaxsb_zzz => Instruction.vpmaxsb_zrr,
+        .vpminuw_zzz => Instruction.vpminuw_zrr,
+        .vpmaxuw_zzz => Instruction.vpmaxuw_zrr,
+        .vpminsw_zzz => Instruction.vpminsw_zrr,
+        .vpmaxsw_zzz => Instruction.vpmaxsw_zrr,
+        .vpminud_zzz => Instruction.vpminud_zrr,
+        .vpmaxud_zzz => Instruction.vpmaxud_zrr,
+        .vpminsd_zzz => Instruction.vpminsd_zrr,
+        .vpmaxsd_zzz => Instruction.vpmaxsd_zrr,
+        .vpmulld_zzz => Instruction.vpmulld_zrr,
+        .vpmuludq_zzz => Instruction.vpmuludq_zrr,
+        .vpshufb_zzz => Instruction.vpshufb_zrr,
+        .vpblendmb_zzzk => Instruction.vpblendmb_zrrk,
+        .vpblendmw_zzzk => Instruction.vpblendmw_zrrk,
+        .vpblendmd_zzzk => Instruction.vpblendmd_zrrk,
+        .vpblendmq_zzzk => Instruction.vpblendmq_zrrk,
+        .vpsrld_zzi => Instruction.vpsrld_zri,
+        .vpslld_zzi => Instruction.vpslld_zri,
+        .vpsrad_zzi => Instruction.vpsrad_zri,
+        .vpsrlq_zzi => Instruction.vpsrlq_zri,
+        .vpsllq_zzi => Instruction.vpsllq_zri,
+        .vaddps_zzz => Instruction.vaddps_zrr,
+        .vaddpd_zzz => Instruction.vaddpd_zrr,
+        .vsubps_zzz => Instruction.vsubps_zrr,
+        .vsubpd_zzz => Instruction.vsubpd_zrr,
+        .vmulps_zzz => Instruction.vmulps_zrr,
+        .vmulpd_zzz => Instruction.vmulpd_zrr,
+        .vdivps_zzz => Instruction.vdivps_zrr,
+        .vdivpd_zzz => Instruction.vdivpd_zrr,
+        .vshufi64x2_zzzi => Instruction.vshufi64x2_zrri,
+        .vextract_byte_rzi => Instruction.vextracti64x4_zrri,
+    }
+}
 
-pub fn x86_post_ra_desc(raw_op: u16) -> SchedInstDesc {
-    if ScalarClass.try_from(raw_op) is fp? do {
-        let latency = fp match {
-            .arithmetic => 3u8,
-            .divide_f32 => 11u8,
-            .divide_f64 => 13u8,
+-- Derive a 16-bit logical port mask from an LLVM `Schedule`'s `ResourceUse` list.
+fn port_mask_from_schedule(sched: Schedule) -> BitVec<16> {
+    var mask: u16 = 0u16;
+    let count = sched.resource_count();
+    for i in 0usize..count {
+        let ru? = sched.resource_use(i) else { continue; }
+        let base_bit = meta.enums.enum_variant_index(ru.resource.kind.ref) % 16usize;
+        let units = ru.resource.units.as(usize).max(1usize).min(4usize);
+        for u in 0usize..units {
+            let bit = (base_bit + u) % 16usize;
+            mask = builtin.math.bit_or(mask, 1u16.wrapping_shl(bit.as(u32)));
         }
-        return SchedInstDesc {
-            latency: latency,
-            uops: 1u8,
-            port_mask: 0x0003u16'bitvec,
-        };
+    }
+    if mask == 0u16 { 0x0043u16'bitvec } else { mask'bitvec }
+}
+
+fn sched_to_desc(sched: Schedule, .min_latency: u8 = 1u8) -> SchedInstDesc {
+    let raw_lat = sched.max_latency().unwrap_or(min_latency.as(u16));
+    let lat_u8 = raw_lat.max(min_latency.as(u16)).min(255u16).as(u8);
+    let uops_u8 = sched.micro_ops.max(1u8);
+    SchedInstDesc { latency: lat_u8, uops: uops_u8, port_mask: port_mask_from_schedule(sched) }
+}
+
+fn resolve_inst_desc(model: Model, inst: Instruction, fallback: SchedInstDesc) -> SchedInstDesc {
+    let id? = inst.schedule() else { return fallback; }
+    model.resolve(id) match {
+        .known(sched) => sched_to_desc(sched),
+        .variant => fallback,
+        _ => fallback,
+    }
+}
+
+fn combine_serial_desc(a: SchedInstDesc, b: SchedInstDesc) -> SchedInstDesc {
+    SchedInstDesc {
+        latency: a.latency.saturating_add(b.latency),
+        uops: a.uops.saturating_add(b.uops),
+        port_mask: a.port_mask or b.port_mask,
+    }
+}
+
+-- Explicit `.variant` resolver for x86 instructions whose LLVM scheduling class
+-- depends on operand shape (e.g. 2-op vs 3-op LEA, zeroing idioms, SIB addressing).
+fn resolve_variant_fallback(model: Model, op: X86MachOp) -> SchedInstDesc {
+    let is_slow_3op_lea =
+        model
+            matches .sandy_bridge
+            or .haswell
+            or .broadwell
+            or .skylake_client
+            or .skylake_server
+            or .ice_lake;
+    op match {
+        .lea_sib or .lea_sib32 =>
+            SchedInstDesc {
+                latency: if is_slow_3op_lea { 3u8 } else { 1u8 },
+                uops: 1u8,
+                port_mask: 0x0002u16'bitvec,
+            },
+        .lea_disp or .lea_disp32 or .lea_rip_sym or .osdc_drop_anchor =>
+            SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0022u16'bitvec },
+        .vpxor_zero_x or .vpxor_zero_z or .vpcmpeqd_ones_y =>
+            SchedInstDesc { latency: 0u8, uops: 1u8, port_mask: 0x0023u16'bitvec },
+        .sdiv_rr64 or .udiv_rr64 or .srem_rr64 or .urem_rr64 =>
+            SchedInstDesc { latency: 24u8, uops: 10u8, port_mask: 0x0001u16'bitvec },
+        .cmovcc_rr64 => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0041u16'bitvec },
+        .xor_rr64 or .xor_rr32 => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0043u16'bitvec },
+        _ => SchedInstDesc.default_alu(),
+    }
+}
+
+pub fn x86_pre_ra_latency_for(model: Model, key: u16) -> u16 =
+    x86_post_ra_desc_for(model, key).latency.as(u16);
+
+pub fn x86_pre_ra_latency(key: u16) -> u16 = x86_pre_ra_latency_for(Model.zen4, key);
+
+{-
+    Query post-RA scheduling descriptor (`latency`, `uops`, `port_mask`) for any
+    `X86MachOp` (or `ScalarClass`) against a concrete LLVM 21.1.8 `Model`.
+-}
+pub fn x86_post_ra_desc_for(model: Model, raw_op: u16) -> SchedInstDesc {
+    if ScalarClass.try_from(raw_op) is fp? do {
+        let (inst, fb) = fp match {
+            .arithmetic => (Instruction.addss_rr, SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0003u16'bitvec }),
+            .divide_f32 => (Instruction.divss_rr, SchedInstDesc { latency: 11u8, uops: 1u8, port_mask: 0x0003u16'bitvec }),
+            .divide_f64 => (Instruction.divsd_rr, SchedInstDesc { latency: 13u8, uops: 1u8, port_mask: 0x0003u16'bitvec }),
+        }
+        return resolve_inst_desc(model, inst, fb);
     }
     let op? = X86MachOp.from_code(raw_op) else { return SchedInstDesc.default_alu(); }
+
+    -- Composite multi-instruction pseudo-ops: synthesize cost from LLVM component instructions.
     op match {
-        .vaddps_yyy
+        .add_checked or .sub_checked => {
+            let alu = resolve_inst_desc(model, Instruction.add64_rr, SchedInstDesc.default_alu());
+            let br = resolve_inst_desc(model, Instruction.jcc_1, SchedInstDesc.default_alu());
+            return combine_serial_desc(alu, br);
+        },
+        .neg_checked => {
+            let alu = resolve_inst_desc(model, Instruction.neg64_r, SchedInstDesc.default_alu());
+            let br = resolve_inst_desc(model, Instruction.jcc_1, SchedInstDesc.default_alu());
+            return combine_serial_desc(alu, br);
+        },
+        .imul_checked => {
+            let mul = resolve_inst_desc(model, Instruction.imul64_rr, SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0002u16'bitvec });
+            let br = resolve_inst_desc(model, Instruction.jcc_1, SchedInstDesc.default_alu());
+            return combine_serial_desc(mul, br);
+        },
+        .mul_fixed_checked => {
+            let mul = resolve_inst_desc(model, Instruction.mul64_r, SchedInstDesc { latency: 4u8, uops: 2u8, port_mask: 0x0002u16'bitvec });
+            let br = resolve_inst_desc(model, Instruction.jcc_1, SchedInstDesc.default_alu());
+            return combine_serial_desc(mul, br);
+        },
+        .int128_binop or .int128_neg or .int128_cmp => {
+            let lo = resolve_inst_desc(model, Instruction.add64_rr, SchedInstDesc.default_alu());
+            let hi = resolve_inst_desc(model, Instruction.adc64_rr, SchedInstDesc { latency: 2u8, uops: 2u8, port_mask: 0x000Fu16'bitvec });
+            return SchedInstDesc {
+                latency: lo.latency.saturating_add(hi.latency).saturating_add(3u8),
+                uops: lo.uops.saturating_add(hi.uops).saturating_add(3u8),
+                port_mask: lo.port_mask or hi.port_mask,
+            };
+        },
+        .pclmul_prefix_xor => {
+            -- `vmovq` + `vpclmulqdq` + `vmovq`
+            let mv_in = resolve_inst_desc(model, Instruction.vmov64_topqirr, SchedInstDesc { latency: 2u8, uops: 1u8, port_mask: 0x0020u16'bitvec });
+            let clm = resolve_inst_desc(model, Instruction.vpclmulqdq_rri, SchedInstDesc { latency: 4u8, uops: 1u8, port_mask: 0x0020u16'bitvec });
+            return combine_serial_desc(mv_in, clm);
+        },
+        .vpbroadcastb_yr or .vpbroadcastw_yr or .vpbroadcastd_yr or .vpbroadcastq_yr => {
+            let mv = resolve_inst_desc(model, Instruction.vmov64_topqirr, SchedInstDesc { latency: 2u8, uops: 1u8, port_mask: 0x0020u16'bitvec });
+            let bc = resolve_inst_desc(model, x86_mach_op_llvm_inst(op).unwrap(), SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0020u16'bitvec });
+            return combine_serial_desc(mv, bc);
+        },
+        .simd_swizzle_mem or .simd_reduce_mem or .simd_masked_copy => {
+            let ld = resolve_inst_desc(model, Instruction.movzx64_rm8, SchedInstDesc { latency: 4u8, uops: 1u8, port_mask: 0x000Cu16'bitvec });
+            return SchedInstDesc {
+                latency: ld.latency.saturating_add(4u8),
+                uops: 6u8,
+                port_mask: 0x000Fu16'bitvec,
+            };
+        },
+        .vpxor_zero_x or .vpxor_zero_z =>
+            return SchedInstDesc { latency: 0u8, uops: 1u8, port_mask: 0x0023u16'bitvec },
+        .lea_sib or .lea_sib32 => return resolve_variant_fallback(model, op),
+        .mov_rm64_sib or .mov_rm32_sib or .movzx_r64_m8_sib or .movzx_r64_m16_sib => {
+            let base_ld = resolve_inst_desc(model, x86_mach_op_llvm_inst(op).unwrap(), SchedInstDesc { latency: 4u8, uops: 1u8, port_mask: 0x000Cu16'bitvec });
+            return SchedInstDesc {
+                latency: base_ld.latency.saturating_add(1u8),
+                uops: base_ld.uops,
+                port_mask: base_ld.port_mask,
+            };
+        },
+        _ => {},
+    }
+
+    let inst? = x86_mach_op_llvm_inst(op) else { return SchedInstDesc.default_alu(); }
+    let fb = resolve_variant_fallback(model, op);
+    resolve_inst_desc(model, inst, fb)
+}
+
+pub fn x86_post_ra_desc(raw_op: u16) -> SchedInstDesc = x86_post_ra_desc_for(Model.zen4, raw_op);
+
+fn op_cost_from_llvm(model: Model, inst: Instruction, fallback: OpCostEntry) -> OpCostEntry {
+    let id? = inst.schedule() else { return fallback; }
+    model.resolve(id) match {
+        .known(sched) => {
+            let lat = sched.max_latency().unwrap_or(1u16).max(1u16);
+            let uops = sched.micro_ops.max(1u8).as(u16);
+            let rtp = sched.reciprocal_throughput();
+            OpCostEntry.from_cycles_ratio(lat, uops, rtp.cycles, rtp.instructions)
+        },
+        _ => fallback,
+    }
+}
+
+{- Synthesize `luna_pipeline.CoreOpCosts` directly from a concrete LLVM 21.1.8 `Model`. -}
+pub fn x86_core_op_costs(model: Model) -> CoreOpCosts {
+    let defaults = CoreOpCosts {}
+    let lea3_desc = resolve_variant_fallback(model, X86MachOp.lea_sib);
+    let lea_3op = OpCostEntry.from_cycles_ratio(lea3_desc.latency.as(u16), lea3_desc.uops.as(u16), 1u16, 1u16);
+    CoreOpCosts {
+        int_alu: op_cost_from_llvm(model, Instruction.add64_rr, defaults.int_alu),
+        int_mul: op_cost_from_llvm(model, Instruction.imul64_rr, defaults.int_mul),
+        int_div: op_cost_from_llvm(model, Instruction.idiv64_r, defaults.int_div),
+        int_shift: op_cost_from_llvm(model, Instruction.shl64_ri, defaults.int_shift),
+        int_shift_var: op_cost_from_llvm(model, Instruction.shl64_rcl, defaults.int_shift_var),
+        cmov: op_cost_from_llvm(model, Instruction.cmov64_rr, defaults.cmov),
+        popcnt: op_cost_from_llvm(model, Instruction.popcnt64_rr, defaults.popcnt),
+        lzcnt: op_cost_from_llvm(model, Instruction.lzcnt64_rr, defaults.lzcnt),
+        tzcnt: op_cost_from_llvm(model, Instruction.tzcnt64_rr, defaults.tzcnt),
+        pext: op_cost_from_llvm(model, Instruction.pext64_rr, defaults.pext),
+        lea_3op: lea_3op,
+        fp_add: op_cost_from_llvm(model, Instruction.addsd_rr, defaults.fp_add),
+        fp_mul: op_cost_from_llvm(model, Instruction.mulsd_rr, defaults.fp_mul),
+        fp_div: op_cost_from_llvm(model, Instruction.divsd_rr, defaults.fp_div),
+        fp_fma: op_cost_from_llvm(model, Instruction.vfmadd213sd_r, defaults.fp_fma),
+        vec_alu: op_cost_from_llvm(model, Instruction.vpaddb_yrr, defaults.vec_alu),
+        vec_mul: op_cost_from_llvm(model, Instruction.vpmulld_yrr, defaults.vec_mul),
+        vec_div: op_cost_from_llvm(model, Instruction.vdivpd_yrr, defaults.vec_div),
+        vec_shuffle: op_cost_from_llvm(model, Instruction.vpshufb_yrr, defaults.vec_shuffle),
+        vec_load: op_cost_from_llvm(model, Instruction.vmovdqu_yrm, defaults.vec_load),
+        vec_store: op_cost_from_llvm(model, Instruction.vmovdqu_ymr, defaults.vec_store),
+        scalar_load: op_cost_from_llvm(model, Instruction.mov64_rm, defaults.scalar_load),
+        scalar_store: op_cost_from_llvm(model, Instruction.mov64_mr, defaults.scalar_store),
+        branch: op_cost_from_llvm(model, Instruction.jcc_1, defaults.branch),
+    }
+}
+
+-- =============================================================================
+-- Automated LLVM `Entry.requirements` vs `IsaFeatureMask` Legality Cross-Check
+-- =============================================================================
+
+{- Minimum `IsaFeatureMask` under which `target_x86_64` emits the mapped LLVM instruction for `op`. -}
+pub pure fn x86_mach_op_required_features(op: X86MachOp) -> IsaFeatureMask {
+    var f = IsaFeatureMask.baseline_x86_64();
+    op match {
+        -- AVX-512F + AVX-512BW 512-bit byte/word & 64-bit opmask instructions:
+        .vmovdqu8_zm
+        or .vmovdqu8_mz
+        or .vmovdqu8_zm_sib
+        or .vmovdqu8_mz_sib
+        or .vmovdqu8_zm_masked
+        or .vmovdqu8_mz_masked
+        or .vpbroadcastb_zr
+        or .vpbroadcastw_zr
+        or .vpcmpeqb_kzz
+        or .vpcmpgtb_kzz
+        or .vpcmpub_kzzi
+        or .vpcmpb_kzzi
+        or .vpcmpeqw_kzz
+        or .vpcmpgtw_kzz
+        or .vpmovb2m_kz
+        or .vpmovm2b_zk
+        or .vpmovm2w_zk
+        or .kmovq_rk
+        or .kmovq_kr
+        or .korq_kkk
+        or .kandq_kkk
+        or .kxorq_kkk
+        or .kandnq_kkk
+        or .knotq_kk
+        or .vpaddb_zzz
+        or .vpaddw_zzz
+        or .vpsubb_zzz
+        or .vpsubw_zzz
+        or .vpminub_zzz
+        or .vpmaxub_zzz
+        or .vpminsb_zzz
+        or .vpmaxsb_zzz
+        or .vpminuw_zzz
+        or .vpmaxuw_zzz
+        or .vpminsw_zzz
+        or .vpmaxsw_zzz
+        or .vpshufb_zzz
+        or .vpblendmb_zzzk
+        or .vpblendmw_zzzk => {
+            f.avx = true;
+            f.avx2 = true;
+            f.avx512f = true;
+            f.avx512bw = true;
+        },
+        -- AVX-512F 512-bit dword/qword/float instructions:
+        .vmovdqa64_zm
+        or .vmovdqa64_mz
+        or .vmovdqa64_zm_sib
+        or .vmovdqa64_mz_sib
+        or .vpxor_zero_z
+        or .vpternlogd_ones_z
+        or .vpternlogd_not_zz
+        or .vpbroadcastd_zr
+        or .vpbroadcastq_zr
+        or .vpcmpeqd_kzz
+        or .vpcmpgtd_kzz
+        or .vpcmpeqq_kzz
+        or .vpcmpgtq_kzz
+        or .vpandq_zzz
+        or .vporq_zzz
+        or .vpxorq_zzz
+        or .vpandnq_zzz
+        or .vpaddd_zzz
+        or .vpaddq_zzz
+        or .vpsubd_zzz
+        or .vpsubq_zzz
+        or .vpminud_zzz
+        or .vpmaxud_zzz
+        or .vpminsd_zzz
+        or .vpmaxsd_zzz
+        or .vpmulld_zzz
+        or .vpmuludq_zzz
+        or .vpblendmd_zzzk
+        or .vpblendmq_zzzk
+        or .vpsrld_zzi
+        or .vpslld_zzi
+        or .vpsrad_zzi
+        or .vpsrlq_zzi
+        or .vpsllq_zzi
+        or .vaddps_zzz
+        or .vaddpd_zzz
+        or .vsubps_zzz
+        or .vsubpd_zzz
+        or .vmulps_zzz
+        or .vmulpd_zzz
+        or .vdivps_zzz
+        or .vdivpd_zzz
+        or .vshufi64x2_zzzi
+        or .vextract_byte_rzi => {
+            f.avx = true;
+            f.avx2 = true;
+            f.avx512f = true;
+        },
+        -- AVX2 (256-bit integer SIMD):
+        .vpbroadcastb_yr
+        or .vpbroadcastw_yr
+        or .vpbroadcastd_yr
+        or .vpbroadcastq_yr
+        or .vpcmpeqb_yyy
+        or .vpcmpeqw_yyy
+        or .vpcmpeqd_yyy
+        or .vpcmpeqd_ones_y
+        or .vpcmpeqq_yyy
+        or .vpcmpgtb_yyy
+        or .vpcmpgtw_yyy
+        or .vpcmpgtd_yyy
+        or .vpcmpgtq_yyy
+        or .vpmaxub_yyy
+        or .vpminub_yyy
+        or .vpminsb_yyy
+        or .vpmaxsb_yyy
+        or .vpminsw_yyy
+        or .vpmaxsw_yyy
+        or .vpminuw_yyy
+        or .vpmaxuw_yyy
+        or .vpminsd_yyy
+        or .vpmaxsd_yyy
+        or .vpminud_yyy
+        or .vpmaxud_yyy
+        or .vpshufb_yyy
+        or .vpmovmskb_ry
+        or .vpblendvb_yyyy
+        or .vpand_yyy
+        or .vpandn_yyy
+        or .vpor_yyy
+        or .vpxor_yyy
+        or .vpaddb_yyy
+        or .vpaddw_yyy
+        or .vpaddd_yyy
+        or .vpaddq_yyy
+        or .vpsubb_yyy
+        or .vpsubw_yyy
+        or .vpsubd_yyy
+        or .vpsubq_yyy
+        or .vpmulld_yyy
+        or .vpmuludq_yyy
+        or .vpsrld_yyi
+        or .vpslld_yyi
+        or .vpsrad_yyi
+        or .vpsllq_yyi
+        or .vpsrlq_yyi
+        or .vpsrld_yyx
+        or .vpslld_yyx
+        or .vpsrad_yyx
+        or .vpsllq_yyx
+        or .vpsrlq_yyx
+        or .vpsllvd_yyy
+        or .vpsllvq_yyy
+        or .vpsrlvd_yyy
+        or .vpsrlvq_yyy
+        or .vpsravd_yyy
+        or .vpunpcklbw_yyy
+        or .vpunpckhbw_yyy
+        or .vpunpcklwd_yyy
+        or .vpunpckhwd_yyy
+        or .vpunpckldq_yyy
+        or .vpunpckhdq_yyy
+        or .vpunpcklqdq_yyy
+        or .vpunpckhqdq_yyy
+        or .vperm2i128_yyyi
+        or .vpshufd_yyi => {
+            f.avx = true;
+            f.avx2 = true;
+        },
+        -- AVX (VEX 128/256 float/move/vzeroupper):
+        .vmovdqu_ym
+        or .vmovdqu_ym_sib
+        or .vmovdqu_my
+        or .vmovdqu_my_sib
+        or .vmovdqa_ym
+        or .vmovdqa_ym_sib
+        or .vmovdqa_my
+        or .vmovdqa_my_sib
+        or .vmovdqu_xm
+        or .vmovdqu_xm_sib
+        or .vmovdqu_mx
+        or .vmovdqu_mx_sib
+        or .vmovdqa_xm
+        or .vmovdqa_xm_sib
+        or .vmovdqa_mx
+        or .vmovdqa_mx_sib
+        or .vaddps_yyy
         or .vaddpd_yyy
         or .vsubps_yyy
         or .vsubpd_yyy
         or .vmulps_yyy
         or .vmulpd_yyy
+        or .vdivps_yyy
+        or .vdivpd_yyy
         or .vaddps_xxx
         or .vaddpd_xxx
         or .vsubps_xxx
         or .vsubpd_xxx
         or .vmulps_xxx
-        or .vmulpd_xxx =>
-            SchedInstDesc {
-                latency: 3u8,
-                uops: 1u8,
-                port_mask: 0x0003u16'bitvec,
-            },
-        .vdivps_yyy
-        or .vdivps_xxx => SchedInstDesc { latency: 11u8, uops: 1u8, port_mask: 0x0003u16'bitvec },
-        .vdivpd_yyy
-        or .vdivpd_xxx => SchedInstDesc { latency: 13u8, uops: 1u8, port_mask: 0x0003u16'bitvec },
-        .scalar_ordered_mask => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0003u16'bitvec },
-        .scalar_blend => SchedInstDesc { latency: 2u8, uops: 2u8, port_mask: 0x0003u16'bitvec },
-        .ucomiss_rr
-        or .ucomisd_rr =>
-            SchedInstDesc {
-                latency: 4u8,
-                uops: 2u8,
-                port_mask: 0x0003u16'bitvec,
-            },
-        .sdiv_rr64
-        or .udiv_rr64
-        or .srem_rr64
-        or .urem_rr64 => SchedInstDesc { latency: 24u8, uops: 10u8, port_mask: 0x0001u16'bitvec },
-        .vmovdqu_ym
-        or .vmovdqa_ym
-        or .vmovdqu_xm
-        or .vmovdqa_xm => SchedInstDesc { latency: 7u8, uops: 1u8, port_mask: 0x000Cu16'bitvec },
-        .pclmul_prefix_xor => SchedInstDesc { latency: 6u8, uops: 1u8, port_mask: 0x0020u16'bitvec },
-        .mov_rm64_sib
-        or .mov_rm32_sib
-        or .movzx_r64_m8_sib
-        or .movzx_r64_m16_sib => SchedInstDesc { latency: 5u8, uops: 1u8, port_mask: 0x000Cu16'bitvec },
-        .mov_rm64
-        or .mov_rm32
-        or .movzx_r64_m8
-        or .movzx_r64_m16 => SchedInstDesc { latency: 4u8, uops: 1u8, port_mask: 0x000Cu16'bitvec },
-        .mov_mr64
-        or .mov_mr32
-        or .mov_mr16
-        or .mov_mr8
-        or .mov_mr64_sib
-        or .mov_mr32_sib
-        or .mov_mr16_sib
-        or .mov_mr8_sib
-        or .vmovdqu_my
-        or .vmovdqa_my
-        or .vmovdqu_mx
-        or .vmovdqa_mx => SchedInstDesc { latency: 1u8, uops: 2u8, port_mask: 0x001Cu16'bitvec },
-        .mulhi_u64 or .mulhi_s64 => SchedInstDesc { latency: 4u8, uops: 2u8, port_mask: 0x0002u16'bitvec },
-        .imul_rr64
-        or .imul_rri32
-        or .popcnt_rr64
-        or .lzcnt_rr64
-        or .pext_rrr64
-        or .pdep_rrr64
-        or .lea_sib => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0002u16'bitvec },
-        .vpbroadcastb_yr => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0020u16'bitvec },
-        .tzcnt_rr64 => SchedInstDesc { latency: 2u8, uops: 2u8, port_mask: 0x0003u16'bitvec },
-        .vpshufb_yyy => SchedInstDesc { latency: 2u8, uops: 1u8, port_mask: 0x0020u16'bitvec },
-        .simd_swizzle_mem => SchedInstDesc { latency: 8u8, uops: 6u8, port_mask: 0x000Fu16'bitvec },
-        .add_checked or .sub_checked or .neg_checked =>
-            SchedInstDesc { latency: 2u8, uops: 2u8, port_mask: 0x000Fu16'bitvec },
-        .imul_checked or .mul_fixed_checked =>
-            SchedInstDesc { latency: 4u8, uops: 3u8, port_mask: 0x000Fu16'bitvec },
-        .int128_binop or .int128_neg or .int128_cmp =>
-            SchedInstDesc { latency: 6u8, uops: 6u8, port_mask: 0x000Fu16'bitvec },
-        .vpblendvb_yyyy => SchedInstDesc { latency: 2u8, uops: 2u8, port_mask: 0x0020u16'bitvec },
-        .vpmovmskb_ry
-        or .vextract_byte_ryi
+        or .vmulpd_xxx
+        or .vdivps_xxx
+        or .vdivpd_xxx
+        or .vzeroupper
+        or .vpxor_zero_x
+        or .vmovq_yr
         or .vmovq_ry
-        or .vmovd_ry => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0001u16'bitvec },
-        .vpcmpeqb_yyy
-        or .vpcmpgtb_yyy
-        or .vpmaxub_yyy
-        or .vpminub_yyy
-        or .vpaddb_yyy
-        or .vpsubb_yyy
-        or .vpand_yyy
-        or .vpor_yyy
-        or .vpxor_yyy
-        or .vpandn_yyy
-        or .vpsrld_yyi => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0023u16'bitvec },
-        .lea_disp or .lea_rip_sym => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0022u16'bitvec },
-        .bswap_r64 => SchedInstDesc { latency: 2u8, uops: 2u8, port_mask: 0x0022u16'bitvec },
-        .cmovcc_rr64
-        or .shlx_rrr64
-        or .shrx_rrr64
-        or .sarx_rrr64
-        or .shl_ri8
-        or .shr_ri8
-        or .sar_ri8
-        or .rol_ri8
-        or .ror_ri8
-        or .blsr_rr64
-        or .andn_rrr64 => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0041u16'bitvec },
-        .shl_cl64
-        or .shr_cl64
-        or .sar_cl64
-        or .rol_cl64
-        or .ror_cl64 => SchedInstDesc { latency: 3u8, uops: 3u8, port_mask: 0x0041u16'bitvec },
-        .jmp
-        or .jcc_nz
-        or .jcc_z
-        or .jcc_cc
-        or .jmp_sym
-        or .jmp_r => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0040u16'bitvec },
-        .call_sym
-        or .call_r
-        or .ret => SchedInstDesc { latency: 5u8, uops: 3u8, port_mask: 0x0041u16'bitvec },
-        _ => SchedInstDesc.default_alu(),
+        or .vmovd_ry
+        or .vmov_imm128_dup_yrr
+        or .vextract_byte_ryi => {
+            f.avx = true;
+        },
+        .pclmul_prefix_xor => {
+            f.avx = true;
+            f.pclmul = true;
+        },
+        .popcnt_rr64 or .popcnt_rr32 => {
+            f.popcnt = true;
+        },
+        .lzcnt_rr64 or .lzcnt_rr32 => {
+            f.lzcnt = true;
+        },
+        .tzcnt_rr64 or .tzcnt_rr32 or .blsr_rr64 or .blsi_rr64 or .andn_rrr64 or .bextr_rrr64 => {
+            f.bmi1 = true;
+        },
+        .pext_rrr64 or .pdep_rrr64 or .shlx_rrr64 or .shrx_rrr64 or .sarx_rrr64 => {
+            f.bmi2 = true;
+        },
+        _ => {},
     }
+    f
+}
+
+{- Evaluate whether an LLVM x86 `Predicate` is satisfied on x86-64 with `features`. -}
+pub pure fn llvm_predicate_satisfied_by(pred: Predicate, features: IsaFeatureMask) -> bool {
+    pred match {
+        -- Always true in 64-bit x86-64 baseline mode:
+        .in64_bit_mode
+        or .is_lp64
+        or .has_cmov
+        or .has_sse1
+        or .use_sse1
+        or .has_sse2
+        or .use_sse2
+        or .has_m_fence
+        or .has_sse_prefetch
+        or .true_predicate => true,
+        -- LLVM TableGen negative pattern-priority predicates (the legacy/VEX encoding itself
+        -- remains architecturally legal regardless of whether EVEX/APX/AVX512 are present):
+        .no_ndd
+        or .no_ndd_or_no_movbe
+        or .no_egpr
+        or .no_avx
+        or .no_avx512
+        or .no_vlx
+        or .no_vlx_or_no_bwi
+        or .no_vlx_or_no_vpclmulqdq
+        or .no_bwi
+        or .no_dqi
+        or .no_fma4 => true,
+        -- Positive ISA feature gates verified directly against `IsaFeatureMask`:
+        .has_ssse3 or .use_ssse3 => features.ssse3,
+        .use_sse41 => features.sse41,
+        .use_sse42 => features.sse42,
+        .has_popcnt => features.popcnt,
+        .has_pclmul => features.pclmul,
+        .has_avx or .use_avx => features.avx,
+        .has_avx2 => features.avx2,
+        .has_bmi => features.bmi1,
+        .has_bmi2 => features.bmi2,
+        .has_lzcnt => features.lzcnt,
+        .has_fma => features.fma,
+        .has_avx512 => features.avx512f,
+        .has_bwi => features.avx512bw,
+        .has_vlx => features.avx512vl,
+        -- Unsupported / unmodeled extensions (e.g. AVX-512DQ, VBMI, APX NDD/EGPR, 32-bit-only):
+        _ => false,
+    }
+}
+
+{- Cross-check an `X86MachOp`'s LLVM `Entry.requirements` against its required `IsaFeatureMask`. -}
+pub fn verify_x86_mach_op_legality(op: X86MachOp) -> bool {
+    let inst? = x86_mach_op_llvm_inst(op) else { return false; }
+    let req_feats = x86_mach_op_required_features(op);
+    let preds = inst.predicates();
+    for i in 0usize..preds.len() {
+        let p? = preds[i].* else { break; }
+        return false while not llvm_predicate_satisfied_by(p, req_feats);
+    }
+    true
 }
 
 test scalar_division_uses_precision_specific_costs {

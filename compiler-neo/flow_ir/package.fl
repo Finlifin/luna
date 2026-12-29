@@ -18,6 +18,7 @@ pub const PACKAGE = {
         luna_body_ir: { path: "../body_ir" },
         luna_fcu: { path: "../fcu" },
         luna_iir: { path: "../iir" },
+        luna_pipeline: { path: "../pipeline" },
         soa_kit: { path: "../../packages/soa_kit" },
         index_vec: { path: "../../packages/index_vec" },
         crypto_hash: { path: "../../packages/crypto_hash" },

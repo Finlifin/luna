@@ -36,6 +36,7 @@ use fixup.{
     RelocKind,
     encode_macho_addend_info,
 }
+use hardware_llvm_tables.aarch64.{Cpu, Instruction, Model}
 use isa.{AtomicOrder, AtomicSize, BarrierDomain, IsaFeatureMask, LseAtomicOp, PrefetchOp}
 use isel.{
     Aarch64MachOp,
@@ -95,7 +96,18 @@ use luna_mach_ir.{
     schedule_pre_ra,
     verify_allocation,
 }
-use luna_pipeline.{AtomKind, CguAtomKey, CompactReloc, DomainId, EntryRole, HydrateGroupId}
+use luna_pipeline.{
+    AtomKind,
+    CguAtomKey,
+    CompactReloc,
+    CoreOpCosts,
+    DomainId,
+    EntryRole,
+    HydrateGroupId,
+    OpCostEntry,
+    TuningFlags,
+    TuningSnapshot,
+}
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
 use regs.{
     CondCode,
@@ -115,10 +127,23 @@ use regs.{
     try_encode_bitmask_imm,
 }
 use schedule.{
+    DEFAULT_AARCH64_MODEL,
+    aarch64_core_op_costs,
+    aarch64_llvm_inst_legal_for,
+    aarch64_llvm_pair_fuse_for_tuning,
+    aarch64_mach_op_llvm_inst,
+    aarch64_mach_op_llvm_steps,
+    aarch64_mach_op_requires_neon,
+    aarch64_mach_op_steps_legal_for,
+    aarch64_macro_fuse_for_tuning,
     aarch64_macro_fuse_hook,
     aarch64_macro_fuse_kind,
     aarch64_post_ra_desc,
+    aarch64_post_ra_desc_for,
     aarch64_pre_ra_latency,
+    aarch64_pre_ra_latency_for,
+    aarch64_tuning_snapshot_for,
+    aarch64_tuning_snapshot_for_cpu,
 }
 use std.mem.AllocErr;
 use std.prelude.*;
@@ -722,11 +747,11 @@ test abi_and_schedule_invariants {
     std.panic.assert_eq(osdc.frame_bytes % 16u32, 0u32);
     std.panic.assert_eq(osdc.syscall_nr_reg, Gpr64.x8);
 
-    -- Schedule latencies & macro-fusion hooks
+    -- Schedule latencies & macro-fusion hooks (backed by LLVM 21.1.8 `DEFAULT_AARCH64_MODEL` = Neoverse V2)
     std.panic.assert_eq(aarch64_pre_ra_latency(Aarch64MachOp.add_rr64.code()), 1u16);
     std.panic.assert_eq(aarch64_pre_ra_latency(Aarch64MachOp.mul_rr64.code()), 3u16);
     std.panic.assert_eq(aarch64_pre_ra_latency(Aarch64MachOp.ldr_m64.code()), 4u16);
-    std.panic.assert_eq(aarch64_pre_ra_latency(Aarch64MachOp.sdiv_rr64.code()), 12u16);
+    std.panic.assert_eq(aarch64_pre_ra_latency(Aarch64MachOp.sdiv_rr64.code()), 20u16);
     std
         .panic
         .assert(
@@ -5022,4 +5047,543 @@ test audit_osdc_drop_handle_scope_tco_cc_and_mem_chain_propagation {
         std.panic.assert(saw_st_chain);
         std.panic.assert(saw_bs_chain);
     }
+}
+
+-- =============================================================================
+-- LLVM 21.1.8 AArch64 Schedule Tables, TuningSnapshot & Entry.requirements Audit
+-- =============================================================================
+fn assert_op_cost_nonzero(c: OpCostEntry) {
+    std.panic.assert(c.latency_x10 > 0u16);
+    std.panic.assert(c.rthroughput_x10 > 0u16);
+    std.panic.assert(c.uops_x10 > 0u16);
+}
+
+fn assert_all_24_core_costs_nonzero(costs: CoreOpCosts) {
+    assert_op_cost_nonzero(costs.int_alu);
+    assert_op_cost_nonzero(costs.int_mul);
+    assert_op_cost_nonzero(costs.int_div);
+    assert_op_cost_nonzero(costs.int_shift);
+    assert_op_cost_nonzero(costs.int_shift_var);
+    assert_op_cost_nonzero(costs.cmov);
+    assert_op_cost_nonzero(costs.popcnt);
+    assert_op_cost_nonzero(costs.lzcnt);
+    assert_op_cost_nonzero(costs.tzcnt);
+    assert_op_cost_nonzero(costs.pext);
+    assert_op_cost_nonzero(costs.lea_3op);
+    assert_op_cost_nonzero(costs.fp_add);
+    assert_op_cost_nonzero(costs.fp_mul);
+    assert_op_cost_nonzero(costs.fp_div);
+    assert_op_cost_nonzero(costs.fp_fma);
+    assert_op_cost_nonzero(costs.vec_alu);
+    assert_op_cost_nonzero(costs.vec_mul);
+    assert_op_cost_nonzero(costs.vec_div);
+    assert_op_cost_nonzero(costs.vec_shuffle);
+    assert_op_cost_nonzero(costs.vec_load);
+    assert_op_cost_nonzero(costs.vec_store);
+    assert_op_cost_nonzero(costs.scalar_load);
+    assert_op_cost_nonzero(costs.scalar_store);
+    assert_op_cost_nonzero(costs.branch);
+}
+
+test llvm_schedule_models_differentiate_latencies_uops_and_composites {
+    -- Real LLVM 21.1.8 model differences across Cortex-A510, Neoverse N1, Neoverse V2, and Apple Cyclone:
+    let a510_sdiv = aarch64_post_ra_desc_for(Model.cortex_a510, Aarch64MachOp.sdiv_rr64.code());
+    let n1_sdiv = aarch64_post_ra_desc_for(Model.neoverse_n1, Aarch64MachOp.sdiv_rr64.code());
+    let v2_sdiv = aarch64_post_ra_desc_for(Model.neoverse_v2, Aarch64MachOp.sdiv_rr64.code());
+    let cy_sdiv = aarch64_post_ra_desc_for(Model.cyclone, Aarch64MachOp.sdiv_rr64.code());
+    std.panic.assert_eq(a510_sdiv.latency, 16u8);
+    std.panic.assert_eq(n1_sdiv.latency, 20u8);
+    std.panic.assert_eq(v2_sdiv.latency, 20u8);
+    std.panic.assert_eq(cy_sdiv.latency, 13u8);
+    std.panic.assert(cy_sdiv.latency < a510_sdiv.latency);
+    std.panic.assert(a510_sdiv.latency < n1_sdiv.latency);
+
+    -- 128-bit Q load (`ldrq_ui`): A510=2, Cyclone=4, N1=5 (2 uops), V2=6 (1 uop)!
+    let a510_ldrq = aarch64_post_ra_desc_for(Model.cortex_a510, Aarch64MachOp.ldr_q.code());
+    let n1_ldrq = aarch64_post_ra_desc_for(Model.neoverse_n1, Aarch64MachOp.ldr_q.code());
+    let v2_ldrq = aarch64_post_ra_desc_for(Model.neoverse_v2, Aarch64MachOp.ldr_q.code());
+    let cy_ldrq = aarch64_post_ra_desc_for(Model.cyclone, Aarch64MachOp.ldr_q.code());
+    std.panic.assert_eq(a510_ldrq.latency, 2u8);
+    std.panic.assert_eq(cy_ldrq.latency, 4u8);
+    std.panic.assert_eq(n1_ldrq.latency, 5u8);
+    std.panic.assert_eq(n1_ldrq.uops, 2u8);
+    std.panic.assert_eq(v2_ldrq.latency, 6u8);
+    std.panic.assert_eq(v2_ldrq.uops, 1u8);
+
+    -- Scalar FP add (`faddd_rr`): N1/V2=2, A510=4, Cyclone=5!
+    std.panic.assert_eq(aarch64_pre_ra_latency_for(Model.neoverse_n1, Aarch64MachOp.float_bin.code()), 2u16);
+    std.panic.assert_eq(aarch64_pre_ra_latency_for(Model.neoverse_v2, Aarch64MachOp.float_bin.code()), 2u16);
+    std.panic.assert_eq(aarch64_pre_ra_latency_for(Model.cortex_a510, Aarch64MachOp.float_bin.code()), 4u16);
+    std.panic.assert_eq(aarch64_pre_ra_latency_for(Model.cyclone, Aarch64MachOp.float_bin.code()), 5u16);
+
+    -- Variant class fallback (`maddx_rrr` is `.variant` on Neoverse V2 -> resolves via `smulh_rr` = 3 vs N1 = 4, Cyclone = 5):
+    let n1_mul = aarch64_post_ra_desc_for(Model.neoverse_n1, Aarch64MachOp.mul_rr64.code());
+    let v2_mul = aarch64_post_ra_desc_for(Model.neoverse_v2, Aarch64MachOp.mul_rr64.code());
+    let cy_mul = aarch64_post_ra_desc_for(Model.cyclone, Aarch64MachOp.mul_rr64.code());
+    std.panic.assert_eq(v2_mul.latency, 3u8);
+    std.panic.assert_eq(n1_mul.latency, 4u8);
+    std.panic.assert_eq(cy_mul.latency, 5u8);
+
+    -- Composite pseudo-op `srem_rr64` = serial `sdiv + msub` (sums latencies & uops):
+    let n1_srem = aarch64_post_ra_desc_for(Model.neoverse_n1, Aarch64MachOp.srem_rr64.code());
+    let v2_srem = aarch64_post_ra_desc_for(Model.neoverse_v2, Aarch64MachOp.srem_rr64.code());
+    let cy_srem = aarch64_post_ra_desc_for(Model.cyclone, Aarch64MachOp.srem_rr64.code());
+    std.panic.assert_eq(n1_srem.latency, n1_sdiv.latency + n1_mul.latency);
+    std.panic.assert_eq(v2_srem.latency, v2_sdiv.latency + v2_mul.latency);
+    std.panic.assert_eq(cy_srem.latency, cy_sdiv.latency + cy_mul.latency);
+    std.panic.assert_eq(v2_srem.uops, 2u8);
+
+    -- Composite pseudo-op `adrp_add_sym` (`adrp + addx_ri`) & `popcnt_r64` (4 serial steps):
+    let v2_adrp = aarch64_post_ra_desc_for(Model.neoverse_v2, Aarch64MachOp.adrp_add_sym.code());
+    std.panic.assert_eq(v2_adrp.latency, 2u8);
+    std.panic.assert_eq(v2_adrp.uops, 2u8);
+    let n1_pop = aarch64_post_ra_desc_for(Model.neoverse_n1, Aarch64MachOp.popcnt_r64.code());
+    std.panic.assert(n1_pop.latency >= 10u8);
+    std.panic.assert(n1_pop.uops >= 4u8);
+
+    -- Backward-compatible default entry points match `DEFAULT_AARCH64_MODEL`:
+    std.panic.assert_eq(
+        aarch64_post_ra_desc(Aarch64MachOp.srem_rr64.code()),
+        aarch64_post_ra_desc_for(DEFAULT_AARCH64_MODEL, Aarch64MachOp.srem_rr64.code()),
+    );
+}
+
+test llvm_core_op_costs_all_24_nonzero_deterministic_and_digest_valid {
+    let models = [Model.cortex_a510, Model.neoverse_n1, Model.neoverse_v2, Model.cyclone, Model.none];
+    for i in 0usize..models.len() {
+        let m = models[i].*;
+        let c1 = aarch64_core_op_costs(m);
+        let c2 = aarch64_core_op_costs(m);
+        std.panic.assert_eq(c1, c2);
+        assert_all_24_core_costs_nonzero(c1);
+
+        let snap = aarch64_tuning_snapshot_for(m);
+        std.panic.assert(snap.tuning_digest != luna_base.Digest128.ZERO);
+        std.panic.assert_eq(snap.tuning_digest, snap.compute_digest());
+    }
+
+    -- Distinct models yield distinct `CoreOpCosts` and distinct `TuningSnapshot` digests!
+    let s_a510 = aarch64_tuning_snapshot_for_cpu(Cpu.generic);
+    let s_n1 = aarch64_tuning_snapshot_for(Model.neoverse_n1);
+    let s_v2 = aarch64_tuning_snapshot_for(Model.neoverse_v2);
+    let s_m1 = aarch64_tuning_snapshot_for_cpu(Cpu.apple_m1);
+    std.panic.assert(s_a510.costs != s_n1.costs);
+    std.panic.assert(s_n1.costs != s_v2.costs);
+    std.panic.assert(s_v2.costs != s_m1.costs);
+    std.panic.assert(s_a510.tuning_digest != s_n1.tuning_digest);
+    std.panic.assert(s_n1.tuning_digest != s_v2.tuning_digest);
+    std.panic.assert(s_v2.tuning_digest != s_m1.tuning_digest);
+
+    -- Verify specific LLVM throughput/latency differences in `CoreOpCosts`:
+    -- `fp_fma` (`fmaddd_rrr`): Cyclone=10 cycles (100 x10) vs Neoverse V2=4 cycles (40 x10)!
+    std.panic.assert_eq(s_m1.costs.fp_fma.latency_x10, 100u16);
+    std.panic.assert_eq(s_v2.costs.fp_fma.latency_x10, 40u16);
+    -- `vec_mul` (`mul_v4i32`): Neoverse N1=5 cycles (50 x10) vs Neoverse V2=4 cycles (40 x10)!
+    std.panic.assert_eq(s_n1.costs.vec_mul.latency_x10, 50u16);
+    std.panic.assert_eq(s_v2.costs.vec_mul.latency_x10, 40u16);
+    -- `vec_shuffle` (`tbl_v16i8one`): Cortex-A510=4 cycles (40 x10) vs Neoverse V2=2 cycles (20 x10)!
+    std.panic.assert_eq(s_a510.costs.vec_shuffle.latency_x10, 40u16);
+    std.panic.assert_eq(s_v2.costs.vec_shuffle.latency_x10, 20u16);
+}
+
+test tuning_macro_fusion_respects_fuse_adrp_add_and_fuse_aes {
+    let none_flags = TuningFlags.EMPTY;
+    let adrp_only = TuningFlags { fuse_adrp_add: true, fuse_aes: false };
+    let aes_only = TuningFlags { fuse_adrp_add: false, fuse_aes: true };
+    let both = TuningFlags { fuse_adrp_add: true, fuse_aes: true };
+
+    -- `adrp_add_sym + ldr_m64` / `adrp + addx_ri` driven strictly by `flags.fuse_adrp_add`:
+    std.panic.assert(
+        not aarch64_macro_fuse_for_tuning(
+            none_flags,
+            Aarch64MachOp.adrp_add_sym.code(),
+            Aarch64MachOp.ldr_m64.code(),
+        ),
+    );
+    std.panic.assert(
+        not aarch64_macro_fuse_for_tuning(
+            aes_only,
+            Aarch64MachOp.adrp_add_sym.code(),
+            Aarch64MachOp.ldr_m64.code(),
+        ),
+    );
+    std.panic.assert(
+        aarch64_macro_fuse_for_tuning(
+            adrp_only,
+            Aarch64MachOp.adrp_add_sym.code(),
+            Aarch64MachOp.ldr_m64.code(),
+        ),
+    );
+    std.panic.assert(
+        aarch64_llvm_pair_fuse_for_tuning(adrp_only, Instruction.adrp, Instruction.addx_ri),
+    );
+    std.panic.assert(
+        not aarch64_llvm_pair_fuse_for_tuning(aes_only, Instruction.adrp, Instruction.addx_ri),
+    );
+
+    -- `aese + aesmc` / `aesd + aesimc` driven strictly by `flags.fuse_aes`:
+    std.panic.assert(
+        not aarch64_macro_fuse_for_tuning(
+            none_flags,
+            Aarch64MachOp.aarch64_intr.code(),
+            Aarch64MachOp.aarch64_intr.code(),
+        ),
+    );
+    std.panic.assert(
+        not aarch64_macro_fuse_for_tuning(
+            adrp_only,
+            Aarch64MachOp.aarch64_intr.code(),
+            Aarch64MachOp.aarch64_intr.code(),
+        ),
+    );
+    std.panic.assert(
+        aarch64_macro_fuse_for_tuning(
+            aes_only,
+            Aarch64MachOp.aarch64_intr.code(),
+            Aarch64MachOp.aarch64_intr.code(),
+        ),
+    );
+    std.panic.assert(
+        aarch64_llvm_pair_fuse_for_tuning(both, Instruction.aese_rr, Instruction.aesmc_rr),
+    );
+    std.panic.assert(
+        aarch64_llvm_pair_fuse_for_tuning(aes_only, Instruction.aesd_rr, Instruction.aesimc_rr),
+    );
+    std.panic.assert(
+        not aarch64_llvm_pair_fuse_for_tuning(adrp_only, Instruction.aese_rr, Instruction.aesmc_rr),
+    );
+}
+
+test tuning_snapshot_controls_select_opt_loop_align_and_postra_sched {
+    -- A. `enable_select_opt`: pure diamond lowers to branchless `csel_cc` when true,
+    --    and to multi-block conditional branch diamond when false!
+    var (g_sel, ty) = new_test_graph(970u32);
+    let cond_p = g_sel.alloc_region_arg_val().unwrap();
+    let a_p = g_sel.alloc_region_arg_val().unwrap();
+    let b_p = g_sel.alloc_region_arg_val().unwrap();
+    let root =
+        g_sel
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p0,
+                    owner_node: null,
+                    parent: null,
+                    args: g_sel.push_extra_words([cond_p.raw_u32(), a_p.raw_u32(), b_p.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g_sel.root_region = root;
+    let t_a = g_sel.alloc_region_arg_val().unwrap();
+    let t_b = g_sel.alloc_region_arg_val().unwrap();
+    let e_a = g_sel.alloc_region_arg_val().unwrap();
+    let e_b = g_sel.alloc_region_arg_val().unwrap();
+    let then_r =
+        g_sel
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.gamma,
+                    purity_bound: PurityTier.p0,
+                    owner_node: null,
+                    parent: root,
+                    args: g_sel.push_extra_words([t_a.raw_u32(), t_b.raw_u32()].as_slice()),
+                    results: g_sel.push_extra_words([t_a.raw_u32()].as_slice()),
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let else_r =
+        g_sel
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.gamma,
+                    purity_bound: PurityTier.p0,
+                    owner_node: null,
+                    parent: root,
+                    args: g_sel.push_extra_words([e_a.raw_u32(), e_b.raw_u32()].as_slice()),
+                    results: g_sel.push_extra_words([e_b.raw_u32()].as_slice()),
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let g_data =
+        g_sel
+            .encode_packet(
+                [cond_p, a_p, b_p].as_slice(),
+                Slice<StateChainId>.empty(),
+                [ty].as_slice(),
+                Slice<StateChainId>.empty(),
+                [then_r.raw_u32(), else_r.raw_u32()].as_slice(),
+            );
+    let gamma_n =
+        g_sel
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.gamma_branch,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty,
+                    data: g_data,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    var rrow = g_sel.region_row(root).unwrap();
+    rrow.nodes = g_sel.push_extra_words([gamma_n.raw_u32()].as_slice());
+    rrow.results = g_sel.push_extra_words([val_of(gamma_n).raw_u32()].as_slice());
+    update_region(g_sel.ref, root, rrow);
+
+    let cfg_base = IselConfig {
+        call_conv: CallingConv.aapcs64,
+        features: IsaFeatureMask.baseline_aarch64(),
+    };
+    let t_sel_on = TuningSnapshot.generic_aarch64();
+    var t_sel_off = TuningSnapshot.generic_aarch64();
+    t_sel_off.flags.enable_select_opt = false;
+    t_sel_off = t_sel_off.finalize();
+
+    let mf_on = lower_flow_to_mach_aarch64(g_sel.ref, cfg_base, .tuning = t_sel_on).unwrap();
+    let mf_off = lower_flow_to_mach_aarch64(g_sel.ref, cfg_base, .tuning = t_sel_off).unwrap();
+    var saw_csel_on = false;
+    for i in 0usize..mf_on.inst_count() {
+        if mf_on.hot.get(i).unwrap().opcode == Aarch64MachOp.csel_cc.code() {
+            saw_csel_on = true;
+        }
+    }
+    var saw_csel_off = false;
+    for i in 0usize..mf_off.inst_count() {
+        if mf_off.hot.get(i).unwrap().opcode == Aarch64MachOp.csel_cc.code() {
+            saw_csel_off = true;
+        }
+    }
+    std.panic.assert(saw_csel_on);
+    std.panic.assert_eq(mf_on.block_count(), 1usize);
+    std.panic.assert(not saw_csel_off);
+    std.panic.assert(mf_off.block_count() >= 4usize);
+
+    -- B. `core.loop_align_bytes`: drives loop header alignment (32B vs 16B vs 0B)!
+    let sum_g = build_sum_loop_graph();
+    let reg_target = RegTargetConfig.aarch64_flurry_fast();
+    let ecfg_loop = EmitMachConfig {
+        key: test_atom_key(971u32),
+        hydrate_group: HydrateGroupId.primary,
+        target: reg_target,
+        features: IsaFeatureMask.armv8_2_lse(),
+    };
+    var mf_l32 = lower_flow_to_mach_aarch64(sum_g.ref, IselConfig {}).unwrap();
+    let _ = allocate_hybrid_3tier(mf_l32.ref, reg_target, MicroArchProfile.neoverse_v2, aarch64_post_ra_desc).unwrap();
+    let em_l32 = emit_mach_func_aarch64(mf_l32.ref, ecfg_loop, .tuning = TuningSnapshot.neoverse_v2()).unwrap();
+    std.panic.assert_eq(em_l32.product.header.section_tocs.get(0usize).unwrap().align_log2, 5u8);
+    std.panic.assert_eq(em_l32.product.header.exports.get(0usize).unwrap().align, 32u32);
+    var saw_hdr_32 = false;
+    for bi in 0usize..em_l32.product.header.bb_layout.len() {
+        let row = em_l32.product.header.bb_layout.get(bi).unwrap();
+        if builtin.math.bit_and(row.flags, luna_pipeline.BB_FLAG_LOOP_HEADER) != 0u16 {
+            std.panic.assert_eq(row.rel_offset % 32u32, 0u32);
+            saw_hdr_32 = true;
+        }
+    }
+    std.panic.assert(saw_hdr_32);
+
+    var mf_l16 = lower_flow_to_mach_aarch64(sum_g.ref, IselConfig {}).unwrap();
+    let _ = allocate_hybrid_3tier(mf_l16.ref, reg_target, MicroArchProfile.generic_aarch64, aarch64_post_ra_desc).unwrap();
+    let em_l16 = emit_mach_func_aarch64(mf_l16.ref, ecfg_loop, .tuning = TuningSnapshot.generic_aarch64()).unwrap();
+    std.panic.assert_eq(em_l16.product.header.section_tocs.get(0usize).unwrap().align_log2, 4u8);
+    var saw_hdr_16 = false;
+    for bi in 0usize..em_l16.product.header.bb_layout.len() {
+        let row = em_l16.product.header.bb_layout.get(bi).unwrap();
+        if builtin.math.bit_and(row.flags, luna_pipeline.BB_FLAG_LOOP_HEADER) != 0u16 {
+            std.panic.assert_eq(row.rel_offset % 16u32, 0u32);
+            saw_hdr_16 = true;
+        }
+    }
+    std.panic.assert(saw_hdr_16);
+
+    -- C. `use_postra_scheduler`: enables/disables Post-RA instruction scheduling in emit!
+    var mf_no_sched = build_postra_sched_test_func(972u32);
+    var mf_yes_sched = build_postra_sched_test_func(973u32);
+
+    var t_post_off = TuningSnapshot.neoverse_v2();
+    t_post_off.flags.use_postra_scheduler = false;
+    t_post_off = t_post_off.finalize();
+    let t_post_on = TuningSnapshot.neoverse_v2();
+
+    let ecfg_sched = EmitMachConfig {
+        key: test_atom_key(974u32),
+        hydrate_group: HydrateGroupId.primary,
+        target: RegTargetConfig.aarch64_aapcs64(),
+        call_conv: CallingConv.aapcs64,
+        features: IsaFeatureMask.baseline_aarch64(),
+    };
+    let _em_off = emit_mach_func_aarch64(mf_no_sched.ref, ecfg_sched, .tuning = t_post_off).unwrap();
+    let _em_on = emit_mach_func_aarch64(mf_yes_sched.ref, ecfg_sched, .tuning = t_post_on).unwrap();
+
+    let b0_id = MachBlockId.from_index(0usize).unwrap();
+    let ord_off = mf_no_sched.block_inst_slice(b0_id);
+    let ord_on = mf_yes_sched.block_inst_slice(b0_id);
+    -- Without Post-RA scheduler, `add_rr64` stays at index 0; with Post-RA scheduler, `sdiv_rr64` hoists to index 0!
+    std.panic.assert_eq(mf_no_sched.inst_row(ord_off[0usize].*).unwrap().opcode, Aarch64MachOp.add_rr64.code());
+    std.panic.assert_eq(mf_yes_sched.inst_row(ord_on[0usize].*).unwrap().opcode, Aarch64MachOp.sdiv_rr64.code());
+}
+
+fn build_postra_sched_test_func(sym: u32) -> luna_mach_ir.MachFunc {
+    var mf = luna_mach_ir.MachFunc.new(SymId.new(sym).unwrap(), .call_conv = .c_abi);
+    let x0 = luna_mach_ir.PReg.gp(0u8).unwrap();
+    let x1 = luna_mach_ir.PReg.gp(1u8).unwrap();
+    let x2 = luna_mach_ir.PReg.gp(2u8).unwrap();
+    let x3 = luna_mach_ir.PReg.gp(3u8).unwrap();
+    let x4 = luna_mach_ir.PReg.gp(4u8).unwrap();
+    var tfl = luna_mach_ir.MachInstFlags.empty();
+    tfl.is_terminator = true;
+
+    let b0 = mf.add_block(.exec_weight = 4u32).unwrap();
+    let v0 = mf.new_vreg(.gpr64).unwrap();
+    let v1 = mf.new_vreg(.gpr64).unwrap();
+    let v2 = mf.new_vreg(.gpr64).unwrap();
+    let v3 = mf.new_vreg(.gpr64).unwrap();
+    let v4 = mf.new_vreg(.gpr64).unwrap();
+    mf.assign_vreg(v0, luna_mach_ir.PhysLoc.from_reg(x0)).unwrap();
+    mf.assign_vreg(v1, luna_mach_ir.PhysLoc.from_reg(x1)).unwrap();
+    mf.assign_vreg(v2, luna_mach_ir.PhysLoc.from_reg(x2)).unwrap();
+    mf.assign_vreg(v3, luna_mach_ir.PhysLoc.from_reg(x3)).unwrap();
+    mf.assign_vreg(v4, luna_mach_ir.PhysLoc.from_reg(x4)).unwrap();
+
+    -- Short 1-cycle `add x3, x0, x1` placed BEFORE 20-cycle independent `sdiv x2, x0, x1`.
+    let i_add0 =
+        mf
+            .push_inst(
+                Aarch64MachOp.add_rr64.code(),
+                [
+                    luna_mach_ir.MachOperand.def_reg(v3, .gpr64),
+                    luna_mach_ir.MachOperand.use_reg(v0, .gpr64),
+                    luna_mach_ir.MachOperand.use_reg(v1, .gpr64),
+                ].as_slice(),
+            )
+            .unwrap();
+    let i_sdiv =
+        mf
+            .push_inst(
+                Aarch64MachOp.sdiv_rr64.code(),
+                [
+                    luna_mach_ir.MachOperand.def_reg(v2, .gpr64),
+                    luna_mach_ir.MachOperand.use_reg(v0, .gpr64),
+                    luna_mach_ir.MachOperand.use_reg(v1, .gpr64),
+                ].as_slice(),
+            )
+            .unwrap();
+    let i_add1 =
+        mf
+            .push_inst(
+                Aarch64MachOp.add_rr64.code(),
+                [
+                    luna_mach_ir.MachOperand.def_reg(v4, .gpr64),
+                    luna_mach_ir.MachOperand.use_reg(v3, .gpr64),
+                    luna_mach_ir.MachOperand.use_reg(v1, .gpr64),
+                ].as_slice(),
+            )
+            .unwrap();
+    let i_comb =
+        mf
+            .push_inst(
+                Aarch64MachOp.add_rr64.code(),
+                [
+                    luna_mach_ir.MachOperand.def_reg(v0, .gpr64),
+                    luna_mach_ir.MachOperand.use_reg(v2, .gpr64),
+                    luna_mach_ir.MachOperand.use_reg(v4, .gpr64),
+                ].as_slice(),
+            )
+            .unwrap();
+    let i_ret =
+        mf.push_inst(Aarch64MachOp.ret.code(), Slice<luna_mach_ir.MachOperand>.empty(), .flags = tfl).unwrap();
+    mf
+        .set_block_contents(
+            b0,
+            [i_add0, i_sdiv, i_add1, i_comb, i_ret].as_slice(),
+            Slice<luna_mach_ir.VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<luna_mach_ir.VReg>.empty(),
+        )
+        .unwrap();
+    mf
+}
+
+test llvm_entry_requirements_legality_audit_zero_mismatches {
+    let baseline = IsaFeatureMask.baseline_aarch64();
+    let scalar_only = IsaFeatureMask {
+        neon: false,
+        lse: false,
+        crc32: false,
+        dotprod: false,
+        crypto_aes: false,
+        crypto_pmull: false,
+        rcpc: false,
+        sve: false,
+    };
+
+    -- 1. Exhaustive cross-check across EVERY valid `Aarch64MachOp` (all 123 opcodes):
+    var mapped_count = 0usize;
+    for raw in 0u16..200u16 {
+        let op? = Aarch64MachOp.from_code(raw) else { continue; }
+        mapped_count += 1usize;
+
+        -- Primary LLVM instruction exists and every step is legal under baseline ARMv8.0+NEON:
+        let _primary = aarch64_mach_op_llvm_inst(op);
+        let steps = aarch64_mach_op_llvm_steps(op);
+        std.panic.assert(steps[0usize].*.is_some());
+        std.panic.assert(aarch64_mach_op_steps_legal_for(op, baseline));
+
+        -- Scalar-only legality MUST match `not aarch64_mach_op_requires_neon(op)` with ZERO mismatches!
+        let legal_without_neon = aarch64_mach_op_steps_legal_for(op, scalar_only);
+        std.panic.assert_eq(legal_without_neon, not aarch64_mach_op_requires_neon(op));
+    }
+    std.panic.assert_eq(mapped_count, 123usize);
+
+    -- 2. Explicit optional-extension `Entry.requirements` cross-check against `IsaFeatureMask`:
+    let full = IsaFeatureMask.armv8_2_lse();
+
+    -- LSE atomics (`ldaddalx`, `casalx`): require `features.lse`
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.ldaddalx, baseline));
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.casalx, baseline));
+    std.panic.assert(aarch64_llvm_inst_legal_for(Instruction.ldaddalx, full));
+    std.panic.assert(aarch64_llvm_inst_legal_for(Instruction.casalx, full));
+
+    -- CRC32 (`crc32b_rr`, `crc32cx_rr`): require `features.crc32`
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.crc32b_rr, baseline));
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.crc32cx_rr, baseline));
+    std.panic.assert(aarch64_llvm_inst_legal_for(Instruction.crc32b_rr, full));
+    std.panic.assert(aarch64_llvm_inst_legal_for(Instruction.crc32cx_rr, full));
+
+    -- AES crypto (`aese_rr`, `aesmc_rr`, `aesd_rr`, `aesimc_rr`): require `features.crypto_aes`
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.aese_rr, baseline));
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.aesmc_rr, baseline));
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.aesd_rr, baseline));
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.aesimc_rr, baseline));
+    std.panic.assert(aarch64_llvm_inst_legal_for(Instruction.aese_rr, full));
+    std.panic.assert(aarch64_llvm_inst_legal_for(Instruction.aesmc_rr, full));
+
+    -- DotProd (`sdot_v16i8`): requires `features.dotprod`
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.sdot_v16i8, baseline));
+    std.panic.assert(aarch64_llvm_inst_legal_for(Instruction.sdot_v16i8, full));
+
+    -- SHA2 (`sha256h_rrr`): not granted by `baseline` or `armv8_2_lse` (no SHA2 gate in `IsaFeatureMask`)
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.sha256h_rrr, baseline));
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.sha256h_rrr, full));
+
+    -- SVE (`add_zpmz_d`): requires `features.sve`
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.add_zpmz_d, baseline));
+    std.panic.assert(not aarch64_llvm_inst_legal_for(Instruction.add_zpmz_d, full));
+    var with_sve = full;
+    with_sve.sve = true;
+    std.panic.assert(aarch64_llvm_inst_legal_for(Instruction.add_zpmz_d, with_sve));
 }

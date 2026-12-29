@@ -91,7 +91,7 @@ use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use requests.{BackendKind, DriverErr, SessionOptions, TargetCpuProfile}
 use std.prelude.*;
 use std.sync.Send;
-use target_backend.{microarch_for_target, pull_rt_cgus_for_target}
+use target_backend.{microarch_for_options, microarch_for_target, pull_rt_cgus_for_target}
 
 fn x86_calling_conv_for(unit: *IirUnit) -> CallingConv {
     unit.link_attrs.call_conv.* match {
@@ -288,7 +288,7 @@ fn compile_flow_to_allocated_mach_x86(
 
     -- Both allocators return materialized operands. The hybrid allocator
     -- verifies its final solution internally, including any Unison edits.
-    let uarch = microarch_for_target(opts.target, opts.target_cpu);
+    let uarch = microarch_for_options(opts);
     let verify_ra = timings.verify_ra_enabled();
     let default_ra = if profile_enables_full_ra_sched(profile) {
         luna_pipeline.JointRaSchedMode.auto_select
@@ -676,7 +676,7 @@ fn compile_x86_synth_unit(
             }
         }
     }
-    let uarch = microarch_for_target(opts.target, opts.target_cpu);
+    let uarch = microarch_for_options(opts);
     let verify_ra = timings.verify_ra_enabled();
     if profile_enables_full_ra_sched(profile) {
         let _hyb = allocate_hybrid_3tier(
@@ -811,7 +811,7 @@ fn compile_flow_to_allocated_mach_aarch64(
         }
     }
 
-    let uarch = microarch_for_target(opts.target, opts.target_cpu);
+    let uarch = microarch_for_options(opts);
     let verify_ra = timings.verify_ra_enabled();
     let default_ra = if profile_enables_full_ra_sched(profile) {
         luna_pipeline.JointRaSchedMode.auto_select
@@ -1084,7 +1084,7 @@ fn compile_aarch64_synth_unit(
             }
         }
     }
-    let uarch = microarch_for_target(opts.target, opts.target_cpu);
+    let uarch = microarch_for_options(opts);
     let verify_ra = timings.verify_ra_enabled();
     if profile_enables_full_ra_sched(profile) {
         let _hyb = allocate_hybrid_3tier(

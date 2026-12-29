@@ -15,6 +15,7 @@ use graph.{FlowGraph, FlowNodeHotRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use lower_iir.verify_flow_graph;
 use luna_base.{ExtraSlice, deliver_domain_alloc}
+use luna_pipeline.TuningSnapshot;
 use ops.{FlowIntBinOp, FlowNodeFlags, FlowOpKind, FlowPacket, OverflowMode, purity_rank}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
@@ -22,6 +23,21 @@ use std.sync.{Send, Sync}
 
 pub const DEFAULT_IF_CONVERT_MAX_ARM_NODES: u32 = 4u32;
 pub const CMOV_SELECT_SUBOP: u32 = 25u32;
+
+-- Compute the branchless if-conversion arm size threshold from microarchitectural
+-- `mispredict_penalty`, `cmov.latency_x10`, and AArch64 `enable_select_opt`.
+-- Higher mispredict penalty / cheap cmov admits slightly larger branchless arms;
+-- lower penalty or expensive cmov stays conservative. Baseline `generic_x86_64`
+-- (`mispredict_penalty = 16`, `cmov.latency_x10 = 10`) recovers `4u32`.
+pub pure fn if_convert_max_arm_nodes_for(tuning: TuningSnapshot) -> u32 {
+    let mispredict = tuning.core.mispredict_penalty.as(u32);
+    let cmov_lat10 = tuning.costs.cmov.latency_x10.as(u32).max(10u32);
+    var limit = (mispredict.saturating_mul(10u32)) / (cmov_lat10.saturating_mul(4u32));
+    if tuning.arch == .aarch64 and tuning.flags.enable_select_opt {
+        limit = limit.saturating_add(1u32);
+    }
+    limit.clamp(1u32, 8u32)
+}
 
 pub struct IfConvertReport {
     pub gammas_scanned: u32,
@@ -484,6 +500,7 @@ pub fn try_if_convert_pure_gammas(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     .max_arm_nodes: u32 = DEFAULT_IF_CONVERT_MAX_ARM_NODES,
     .fold_identity: bool = false,
+    .tuning: ?TuningSnapshot = null,
 ) -> ![AllocErr, FlowErr] IfConvertReport
 where
     A: Type,
@@ -491,8 +508,17 @@ where
     quote alloc: lift *A,
     outcomes graph.mutate_outcomes(alloc),
 {
+    let effective_limit = if tuning is snap? do {
+        if max_arm_nodes == DEFAULT_IF_CONVERT_MAX_ARM_NODES {
+            if_convert_max_arm_nodes_for(snap)
+        } else {
+            max_arm_nodes
+        }
+    } else {
+        max_arm_nodes
+    }
     let tx = graph.begin_tx();
-    let res = try_if_convert_body(graph, max_arm_nodes, fold_identity);
+    let res = try_if_convert_body(graph, effective_limit, fold_identity);
     res match {
         report! => {
             let vres = verify_flow_graph(graph);
@@ -518,6 +544,7 @@ pub fn if_convert_pure_gammas(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     .max_arm_nodes: u32 = DEFAULT_IF_CONVERT_MAX_ARM_NODES,
     .fold_identity: bool = false,
+    .tuning: ?TuningSnapshot = null,
 ) -> !DecideAllocErr(alloc) !FlowErr IfConvertReport
 where
     A: Type,
@@ -527,6 +554,11 @@ where
 {
     deliver_domain_alloc<alloc>(
         FlowErr,
-        try_if_convert_pure_gammas(graph, .max_arm_nodes = max_arm_nodes, .fold_identity = fold_identity),
+        try_if_convert_pure_gammas(
+            graph,
+            .max_arm_nodes = max_arm_nodes,
+            .fold_identity = fold_identity,
+            .tuning = tuning,
+        ),
     )
 }

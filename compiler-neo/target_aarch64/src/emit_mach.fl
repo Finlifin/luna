@@ -54,6 +54,7 @@ use luna_mach_ir.{
     compute_frame_layout,
     compute_ipra_summary,
     edit_range,
+    schedule_post_ra,
     tpde_align_up_u32,
     try_index_edits,
 }
@@ -83,6 +84,7 @@ use luna_pipeline.{
     SectionKind,
     SectionToc,
     SymbolVisibility,
+    TuningSnapshot,
 }
 use regs.{
     CondCode,
@@ -97,6 +99,12 @@ use regs.{
     Vec128,
     VecElemSize,
 }
+use schedule.{
+    aarch64_macro_fuse_hook_for_tuning,
+    aarch64_model_for_tuning,
+    aarch64_post_ra_desc_fn,
+    aarch64_profile_for_tuning,
+}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use tpde.compute_canonical_section_digest;
@@ -110,6 +118,7 @@ pub struct EmitMachConfig {
     pub features: IsaFeatureMask = IsaFeatureMask.baseline_aarch64(),
     pub interface_hash: Digest128 = Digest128.ZERO,
     pub is_address_taken: bool = false,
+    pub tuning: TuningSnapshot = TuningSnapshot.generic_aarch64(),
 }
 
 derive Clone, Copy, Eq, Debug for EmitMachConfig;
@@ -3211,12 +3220,27 @@ where
     }
 }
 
+fn block_has_edits_for_emit(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    block: MachBlockId,
+) -> bool
+where
+    FA :- Allocator,
+    quote fa: lift *FA,
+{
+    for i in 0usize..func.edits.len() {
+        return true while func.edits.get(i).unwrap().block == block;
+    }
+    false
+}
+
 -- =============================================================================
 -- Top-level Track-2 AArch64 Post-RA Emitter Entry Point
 -- =============================================================================
 pub fn try_emit_mach_func_aarch64(
     func: *MachFunc<.A = FA, .allocator = fa>,
     config: EmitMachConfig,
+    .tuning: ?TuningSnapshot = null,
 ) -> ![AllocErr, Aarch64CodegenErr] EmitMachOutput<.A = A, .allocator = alloc>
 where
     FA: Type,
@@ -3231,6 +3255,41 @@ where
             and read(fa)
             and system(),
 {
+    let active_tuning = tuning.unwrap_or(config.tuning);
+
+    -- Optional LLVM-table-driven Post-RA scheduling controlled by `TuningFlags.use_postra_scheduler`.
+    if active_tuning.flags.use_postra_scheduler {
+        let sched_profile = aarch64_profile_for_tuning(active_tuning);
+        let sched_model = aarch64_model_for_tuning(active_tuning);
+        let desc_fn = aarch64_post_ra_desc_fn(sched_model);
+        let fuse_fn = aarch64_macro_fuse_hook_for_tuning(active_tuning.flags);
+        for bi in 0usize..func.block_count() {
+            let bid = MachBlockId.from_index(bi).unwrap();
+            continue while func.block_inst_slice(bid).len() <= 1usize;
+            continue while block_has_edits_for_emit(func, bid);
+            let post =
+                schedule_post_ra(
+                    func,
+                    bid,
+                    sched_profile,
+                    desc_fn,
+                    config.target,
+                    .macro_fuse_hook = fuse_fn,
+                ) match {
+                    r! => r,
+                    error _ => continue,
+                }
+            if func.blocks.get(bi) is blk? do {
+                let slice = blk.insts;
+                if post.order.len() == slice.len_usize() {
+                    for i in 0usize..post.order.len() {
+                        func.block_insts.set(slice.start_usize() + i, post.order.get(i).unwrap());
+                    }
+                }
+            }
+        }
+    }
+
     var layout = compute_frame_layout(func, config.target, .arch = FrameArch.aarch64_aapcs64) match {
         l! => l,
         error MachErr.FrameBoundExceeded { actual, limit } =>
@@ -3432,14 +3491,25 @@ where
     let vec_slice = vec_all.slice(0usize, vec_cnt).unwrap();
 
     -- Phase 0: Hot chain (section 0), immediately followed by shared epilogue when `total > 0`!
+    var sec_align_bytes: u32 = 16u32;
+    var sec_align_log2: u8 = 4u8;
     var cursor = hot_head;
     while cursor < n_blocks {
         let bi = cursor;
         let entry = placement.get(bi).unwrap();
         cursor = entry.following;
         let meta = func.blocks.get(bi).unwrap();
-        if meta.align_bytes >= 16u8 and bi > 0usize {
-            code.try_align_to(meta.align_bytes.as(usize))!;
+        let eff_align = if meta.is_loop_header and not meta.is_cold {
+            active_tuning.core.loop_align_bytes
+        } else {
+            meta.align_bytes
+        }
+        if eff_align >= 8u8 and bi > 0usize {
+            code.try_align_to(eff_align.as(usize))!;
+            if eff_align >= 32u8 {
+                sec_align_bytes = 32u32;
+                sec_align_log2 = 5u8;
+            }
         }
         let b_start = map_enc_only(code.cur_offset_u32())!;
         map_enc_only(code.bind_label(block_labels.get(bi).unwrap()))!;
@@ -3631,7 +3701,7 @@ where
     }
     let toc0 = SectionToc {
         kind: if emit_cold { SectionKind.text_hot } else { SectionKind.text_normal },
-        align_log2: 4u8,
+        align_log2: sec_align_log2,
         icf_flags: icf_flags,
         _pad0: 0u8,
         name_str_off: 0u32,
@@ -3710,7 +3780,7 @@ where
                 visibility: SymbolVisibility.global_export,
                 offset: 0u32,
                 size: sec0_len.as(u32),
-                align: 16u32,
+                align: sec_align_bytes,
             },
         )!;
     for bi in 0usize..bb_layout.len() {
@@ -3739,6 +3809,7 @@ where
 pub fn emit_mach_func_aarch64(
     func: *MachFunc<.A = FA, .allocator = fa>,
     config: EmitMachConfig,
+    .tuning: ?TuningSnapshot = null,
 ) -> !DecideAllocErr(alloc) !Aarch64CodegenErr EmitMachOutput<.A = A, .allocator = alloc>
 where
     FA: Type,
@@ -3755,6 +3826,10 @@ where
 {
     deliver_domain_alloc<alloc>(
         Aarch64CodegenErr,
-        try_emit_mach_func_aarch64<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func, config),
+        try_emit_mach_func_aarch64<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(
+            func,
+            config,
+            .tuning = tuning,
+        ),
     )
 }

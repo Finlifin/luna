@@ -30,7 +30,7 @@ use luna_pipeline.{
 use luna_pool.{RawTermTag, TermId}
 use luna_target_aarch64.IsaFeatureMask as Aarch64IsaMask;
 use luna_target_x86_64.IsaFeatureMask as X86IsaMask;
-use requests.{BackendKind, DriverErr, SessionOptions, TargetCpuProfile}
+use requests.{BackendKind, CpuName, DriverErr, SessionOptions, TargetCpuProfile}
 use std.prelude.*;
 
 struct HydrateGroupTable {
@@ -129,6 +129,8 @@ pure fn pipeline_features_for(backend: BackendKind, cpu: TargetCpuProfile) -> Pi
                 avx2: true,
                 fma: true,
                 avx512f: cpu == .x86_64_v3_avx512f,
+                avx512bw: cpu == .x86_64_v3_avx512f,
+                avx512vl: cpu == .x86_64_v3_avx512f,
             },
         .armv8_a => PipelineIsaMask.AARCH64_BASELINE,
         .armv8_2_a => PipelineIsaMask.AARCH64_V8_2_A,
@@ -164,6 +166,8 @@ pure fn x86_features_for(cpu: TargetCpuProfile) -> X86IsaMask {
         .x86_64_v3_avx512f => {
             var isa = X86IsaMask.x86_64_v3();
             isa.avx512f = true;
+            isa.avx512bw = true;
+            isa.avx512vl = true;
             isa
         },
     }
@@ -184,114 +188,101 @@ pure fn aarch64_features_for(cpu: TargetCpuProfile) -> Aarch64IsaMask {
 -- Resolve once before computing request, artifact and hotpatch keys.
 -- Linux reports usable extended state in each processor's flags. Only
 -- select features common to every processor and supported by both tracks.
-fn linux_cpu_profile(info: str) -> TargetCpuProfile {
-    var rest = info;
-    var cores = 0usize;
-    var lists = 0usize;
-    var wide = true;
-    while not rest.is_empty() {
-        let (line, next) = rest.split_once("\n").unwrap_or((rest, ""));
-        rest = next;
-        let (name, flags)? = line.split_once(":") else { continue; }
-        if name.trim() == "processor" {
-            cores += 1usize;
-        }
-        continue while name.trim() != "flags";
-        lists += 1usize;
-        let padded = std.fmt.format(" {} ", flags);
-        let text = padded.as_str();
-        return .baseline while not text.contains(" avx2 ")
-            or not text.contains(" fma ")
-            or not text.contains(" bmi1 ")
-            or not text.contains(" bmi2 ")
-            or not text.contains(" pclmulqdq ")
-            or not text.contains(" popcnt ")
-            or not text.contains(" ssse3 ")
-            or not text.contains(" sse4_1 ")
-            or not text.contains(" sse4_2 ")
-            or not text.contains(" abm ");
-        wide = wide and text.contains(" avx512f ");
-    }
-    return .baseline while lists == 0usize or lists != cores;
-    if wide { .x86_64_v3_avx512f } else { .x86_64_v3 }
-}
+fn linux_cpu_profile(info: str) -> TargetCpuProfile = hardware_tuning.probe_linux_x86_cpuinfo(info).profile;
 
 -- Parse ARM64 Linux `/proc/cpuinfo` `Features : ...` lines and intersect features across all cores.
-fn linux_aarch64_features(info: str) -> PipelineIsaMask {
-    var rest = info;
-    var cores = 0usize;
-    var lists = 0usize;
-    var common = PipelineIsaMask.AARCH64_MAX_PHASE1;
-    while not rest.is_empty() {
-        let (line, next) = rest.split_once("\n").unwrap_or((rest, ""));
-        rest = next;
-        let (name, feats)? = line.split_once(":") else { continue; }
-        let key = name.trim();
-        if key == "processor" {
-            cores += 1usize;
-        }
-        continue while key != "Features";
-        lists += 1usize;
-        let padded = std.fmt.format(" {} ", feats);
-        let text = padded.as_str();
-        common.neon = common.neon and text.contains(" asimd ");
-        common.lse = common.lse and text.contains(" atomics ");
-        common.aes = common.aes and text.contains(" aes ");
-        common.pmull = common.pmull and text.contains(" pmull ");
-        common.sha2 = common.sha2 and text.contains(" sha2 ");
-        common.sha3 = common.sha3 and text.contains(" sha3 ");
-        common.crc = common.crc and text.contains(" crc32 ");
-        common.dotprod = common.dotprod and text.contains(" asimddp ");
-        common.fp16 = common.fp16 and text.contains(" fphp ");
-        common.bf16 = common.bf16 and text.contains(" bf16 ");
-        common.i8mm = common.i8mm and text.contains(" i8mm ");
-        common.sve = common.sve and text.contains(" sve ");
-        common.sve2 = common.sve2 and text.contains(" sve2 ");
-        common.bti = common.bti and text.contains(" bti ");
-        common.pauth = common.pauth and text.contains(" paca ");
-    }
-    return PipelineIsaMask.AARCH64_BASELINE while lists == 0usize or lists != cores or not common.neon;
-    common
-}
+fn linux_aarch64_features(info: str) -> PipelineIsaMask = hardware_tuning.probe_linux_aarch64_cpuinfo(info).isa;
 
-fn linux_aarch64_cpu_profile(info: str) -> TargetCpuProfile {
-    let feats = linux_aarch64_features(info);
-    when {
-        PipelineIsaMask.AARCH64_NEOVERSE_V2.is_subset_of(feats) => .neoverse_v2,
-        PipelineIsaMask.AARCH64_V8_4_A.is_subset_of(feats) => .armv8_4_a,
-        PipelineIsaMask.AARCH64_V8_2_A.is_subset_of(feats) => .armv8_2_a,
-        else => .armv8_a,
+fn linux_aarch64_cpu_profile(info: str) -> TargetCpuProfile = hardware_tuning.probe_linux_aarch64_cpuinfo(info).profile;
+
+fn probe_host_for_target(target: luna_base.TargetSpec) -> hardware_tuning.HostProbeResult {
+    if target.arch == .x86_64 {
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+            if std.fs.read_to_string("/proc/cpuinfo") is data! do {
+                return hardware_tuning.probe_linux_x86_cpuinfo(data.as_str());
+            }
+        }
+        return hardware_tuning.HostProbeResult {
+            isa: PipelineIsaMask.X86_64_BASELINE,
+            profile: .baseline,
+            cpu_name: "x86-64",
+            tune_name: "generic",
+            is_fallback: true,
+        };
+    }
+    if target.arch == .aarch64 {
+        inline if build.target.is_macos() and build.target.is_arch(.aarch64) {
+            return hardware_tuning.HostProbeResult {
+                isa: PipelineIsaMask.AARCH64_APPLE_M1,
+                profile: .apple_m1,
+                cpu_name: "apple-m1",
+                tune_name: "apple-m1",
+                is_fallback: false,
+            };
+        }
+        inline if build.target.is_linux() and build.target.is_arch(.aarch64) {
+            if std.fs.read_to_string("/proc/cpuinfo") is data! do {
+                return hardware_tuning.probe_linux_aarch64_cpuinfo(data.as_str());
+            }
+        }
+        return hardware_tuning.HostProbeResult {
+            isa: PipelineIsaMask.AARCH64_BASELINE,
+            profile: .armv8_a,
+            cpu_name: "armv8-a",
+            tune_name: "generic",
+            is_fallback: true,
+        };
+    }
+    hardware_tuning.HostProbeResult {
+        isa: PipelineIsaMask.WASM32_MAX_PHASE1,
+        profile: .baseline,
+        cpu_name: "generic",
+        tune_name: "generic",
+        is_fallback: true,
     }
 }
 
 fn resolve_cpu(options: SessionOptions) -> SessionOptions {
-    return options while options.target_cpu != .native_cpu or options.backend == .wasm;
+    let cpu_str = options.ref.cpu_name.as_str();
+    let tune_str = options.ref.tune_cpu.as_str();
+    let cpu_native = options.target_cpu == .native_cpu or cpu_str == "native";
+    let tune_native = tune_str == "native";
+    return options while (not cpu_native and not tune_native) or options.backend == .wasm;
+
     var opts = options;
-    opts.native_cpu_requested = true;
-    if options.target.arch == .x86_64 {
-        opts.target_cpu = .baseline;
-        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-            let data = std.fs.read_to_string("/proc/cpuinfo")! {
-                _ => return opts,
-            }
-            opts.target_cpu = linux_cpu_profile(data.as_str());
+    -- Cross-architecture `native` never probes host `/proc/cpuinfo` or leaks host features.
+    if options.target.arch != luna_base.TargetSpec.host().arch {
+        if cpu_native {
+            opts.target_cpu = if options.target.arch == .aarch64 { .armv8_a } else { .baseline }
+            opts.cpu_name = CpuName.from_str(
+                hardware_tuning.default_cpu_name_for_profile(options.target, opts.target_cpu),
+            );
+            opts.native_probed_isa = null;
+            opts.native_tune_fallback = true;
+        }
+        if tune_native {
+            opts.tune_cpu = CpuName.from_str("generic");
+            opts.native_tune_fallback = true;
         }
         return opts;
     }
-    if options.target.arch == .aarch64 {
-        opts.target_cpu = inline if build.target.is_macos() and build.target.is_arch(.aarch64) {
-            .apple_m1
-        } else {
-            .armv8_a
-        }
-        inline if build.target.is_linux() and build.target.is_arch(.aarch64) {
-            let data = std.fs.read_to_string("/proc/cpuinfo")! {
-                _ => return opts,
-            }
-            opts.target_cpu = linux_aarch64_cpu_profile(data.as_str());
+
+    let probe = probe_host_for_target(options.target);
+    if cpu_native {
+        opts.native_cpu_requested = true;
+        opts.target_cpu = probe.profile;
+        opts.cpu_name = CpuName.from_str(probe.cpu_name);
+        opts.native_probed_isa = probe.isa;
+        if opts.tune_cpu.is_empty() or tune_native {
+            opts.tune_cpu = CpuName.from_str(probe.tune_name);
+            opts.native_tune_fallback = probe.is_fallback;
         }
         return opts;
     }
+
+    -- Fixed `--cpu` with `--tune native`: keep ISA untouched and resolve only host tuning!
+    opts.tune_cpu = CpuName.from_str(probe.tune_name);
+    opts.native_tune_fallback = probe.is_fallback;
     opts
 }
 
@@ -427,6 +418,75 @@ pub pure fn feature_bit_for_name(name: str) -> ?u32 {
     aarch64_feature_bit_for_name(name)
 }
 
+pure fn apply_pipeline_overrides(
+    target: luna_base.TargetSpec,
+    base_isa: PipelineIsaMask,
+    enable_mask: u32,
+    disable_mask: u32,
+) -> PipelineIsaMask {
+    return base_isa while enable_mask == 0u32 and disable_mask == 0u32;
+    var isa = base_isa;
+    if target.arch == .wasm32 {
+        isa.wasm_simd128 =
+            apply_feature_bit(isa.wasm_simd128, FEAT_WASM_SIMD128, enable_mask, disable_mask);
+        isa.wasm_bulk_mem =
+            apply_feature_bit(
+                isa.wasm_bulk_mem,
+                FEAT_WASM_BULK_MEM,
+                enable_mask,
+                disable_mask,
+            );
+        return isa;
+    }
+    if target.arch == .aarch64 {
+        isa.neon = apply_feature_bit(isa.neon, FEAT_NEON, enable_mask, disable_mask);
+        isa.lse = apply_feature_bit(isa.lse, FEAT_LSE, enable_mask, disable_mask);
+        isa.crc = apply_feature_bit(isa.crc, FEAT_CRC, enable_mask, disable_mask);
+        isa.dotprod = apply_feature_bit(isa.dotprod, FEAT_DOTPROD, enable_mask, disable_mask);
+        isa.aes = apply_feature_bit(isa.aes, FEAT_AES, enable_mask, disable_mask);
+        isa.pmull = apply_feature_bit(isa.pmull, FEAT_PMULL, enable_mask, disable_mask);
+        isa.sha2 = apply_feature_bit(isa.sha2, FEAT_SHA2, enable_mask, disable_mask);
+        isa.sha3 = apply_feature_bit(isa.sha3, FEAT_SHA3, enable_mask, disable_mask);
+        isa.fp16 = apply_feature_bit(isa.fp16, FEAT_FP16, enable_mask, disable_mask);
+        isa.bf16 = apply_feature_bit(isa.bf16, FEAT_BF16, enable_mask, disable_mask);
+        isa.i8mm = apply_feature_bit(isa.i8mm, FEAT_I8MM, enable_mask, disable_mask);
+        isa.sve = apply_feature_bit(isa.sve, FEAT_SVE, enable_mask, disable_mask);
+        isa.sve2 = apply_feature_bit(isa.sve2, FEAT_SVE2, enable_mask, disable_mask);
+        return isa;
+    }
+    isa.sse2 = apply_feature_bit(isa.sse2, FEAT_SSE2, enable_mask, disable_mask);
+    isa.ssse3 = apply_feature_bit(isa.ssse3, FEAT_SSSE3, enable_mask, disable_mask);
+    isa.sse4_2 = apply_feature_bit(isa.sse4_2, FEAT_SSE4_2, enable_mask, disable_mask);
+    isa.popcnt = apply_feature_bit(isa.popcnt, FEAT_POPCNT, enable_mask, disable_mask);
+    isa.pclmul = apply_feature_bit(isa.pclmul, FEAT_PCLMUL, enable_mask, disable_mask);
+    isa.avx2 = apply_feature_bit(isa.avx2, FEAT_AVX2, enable_mask, disable_mask);
+    isa.bmi1 = apply_feature_bit(isa.bmi1, FEAT_BMI1, enable_mask, disable_mask);
+    isa.bmi2 = apply_feature_bit(isa.bmi2, FEAT_BMI2, enable_mask, disable_mask);
+    isa.lzcnt = apply_feature_bit(isa.lzcnt, FEAT_LZCNT, enable_mask, disable_mask);
+    isa.tzcnt = apply_feature_bit(isa.tzcnt, FEAT_TZCNT, enable_mask, disable_mask);
+    isa.fma = apply_feature_bit(isa.fma, FEAT_FMA, enable_mask, disable_mask);
+    isa.avx512f = apply_feature_bit(isa.avx512f, FEAT_AVX512F, enable_mask, disable_mask);
+    isa.avx512bw = apply_feature_bit(isa.avx512bw, FEAT_AVX512BW, enable_mask, disable_mask);
+    isa.avx512vl = apply_feature_bit(isa.avx512vl, FEAT_AVX512VL, enable_mask, disable_mask);
+    let avx_off = builtin.math.bit_and(disable_mask, FEAT_AVX) != 0u32;
+    let avx2_on = builtin.math.bit_and(enable_mask, FEAT_AVX2) != 0u32;
+    if avx_off and not avx2_on {
+        isa.avx2 = false;
+    }
+    if not isa.avx2 {
+        if builtin.math.bit_and(enable_mask, FEAT_AVX512F) == 0u32 {
+            isa.avx512f = false;
+        }
+        if builtin.math.bit_and(enable_mask, FEAT_AVX512BW) == 0u32 {
+            isa.avx512bw = false;
+        }
+        if builtin.math.bit_and(enable_mask, FEAT_AVX512VL) == 0u32 {
+            isa.avx512vl = false;
+        }
+    }
+    isa
+}
+
 -- Single source of truth for effective ISA capabilities across comptime, FlowIR
 -- vectorization, native codegen, LLVM target-features, and cache digests.
 pub pure fn effective_isa_features(
@@ -436,22 +496,10 @@ pub pure fn effective_isa_features(
     disable_mask: u32,
 ) -> PipelineIsaMask {
     if target.arch == .wasm32 {
-        var isa = PipelineIsaMask.WASM32_MAX_PHASE1;
-        if enable_mask != 0u32 or disable_mask != 0u32 {
-            isa.wasm_simd128 =
-                apply_feature_bit(isa.wasm_simd128, FEAT_WASM_SIMD128, enable_mask, disable_mask);
-            isa.wasm_bulk_mem =
-                apply_feature_bit(
-                    isa.wasm_bulk_mem,
-                    FEAT_WASM_BULK_MEM,
-                    enable_mask,
-                    disable_mask,
-                );
-        }
-        return isa;
+        return apply_pipeline_overrides(target, PipelineIsaMask.WASM32_MAX_PHASE1, enable_mask, disable_mask);
     }
     if target.arch == .aarch64 {
-        var isa = cpu match {
+        let base = cpu match {
             .armv8_2_a => PipelineIsaMask.AARCH64_V8_2_A,
             .armv8_4_a => PipelineIsaMask.AARCH64_V8_4_A,
             .neoverse_n1 => PipelineIsaMask.AARCH64_NEOVERSE_N1,
@@ -459,24 +507,9 @@ pub pure fn effective_isa_features(
             .apple_m1 => PipelineIsaMask.AARCH64_APPLE_M1,
             _ => PipelineIsaMask.AARCH64_BASELINE,
         }
-        if enable_mask != 0u32 or disable_mask != 0u32 {
-            isa.neon = apply_feature_bit(isa.neon, FEAT_NEON, enable_mask, disable_mask);
-            isa.lse = apply_feature_bit(isa.lse, FEAT_LSE, enable_mask, disable_mask);
-            isa.crc = apply_feature_bit(isa.crc, FEAT_CRC, enable_mask, disable_mask);
-            isa.dotprod = apply_feature_bit(isa.dotprod, FEAT_DOTPROD, enable_mask, disable_mask);
-            isa.aes = apply_feature_bit(isa.aes, FEAT_AES, enable_mask, disable_mask);
-            isa.pmull = apply_feature_bit(isa.pmull, FEAT_PMULL, enable_mask, disable_mask);
-            isa.sha2 = apply_feature_bit(isa.sha2, FEAT_SHA2, enable_mask, disable_mask);
-            isa.sha3 = apply_feature_bit(isa.sha3, FEAT_SHA3, enable_mask, disable_mask);
-            isa.fp16 = apply_feature_bit(isa.fp16, FEAT_FP16, enable_mask, disable_mask);
-            isa.bf16 = apply_feature_bit(isa.bf16, FEAT_BF16, enable_mask, disable_mask);
-            isa.i8mm = apply_feature_bit(isa.i8mm, FEAT_I8MM, enable_mask, disable_mask);
-            isa.sve = apply_feature_bit(isa.sve, FEAT_SVE, enable_mask, disable_mask);
-            isa.sve2 = apply_feature_bit(isa.sve2, FEAT_SVE2, enable_mask, disable_mask);
-        }
-        return isa;
+        return apply_pipeline_overrides(target, base, enable_mask, disable_mask);
     }
-    var isa = cpu match {
+    let base = cpu match {
         .x86_64_v3
         or .x86_64_v3_avx512f
         or .native_cpu =>
@@ -493,46 +526,16 @@ pub pure fn effective_isa_features(
                 avx2: true,
                 fma: true,
                 avx512f: cpu == .x86_64_v3_avx512f,
+                avx512bw: cpu == .x86_64_v3_avx512f,
+                avx512vl: cpu == .x86_64_v3_avx512f,
             },
         _ => PipelineIsaMask.X86_64_BASELINE,
     }
-    if enable_mask != 0u32 or disable_mask != 0u32 {
-        isa.sse2 = apply_feature_bit(isa.sse2, FEAT_SSE2, enable_mask, disable_mask);
-        isa.ssse3 = apply_feature_bit(isa.ssse3, FEAT_SSSE3, enable_mask, disable_mask);
-        isa.sse4_2 = apply_feature_bit(isa.sse4_2, FEAT_SSE4_2, enable_mask, disable_mask);
-        isa.popcnt = apply_feature_bit(isa.popcnt, FEAT_POPCNT, enable_mask, disable_mask);
-        isa.pclmul = apply_feature_bit(isa.pclmul, FEAT_PCLMUL, enable_mask, disable_mask);
-        isa.avx2 = apply_feature_bit(isa.avx2, FEAT_AVX2, enable_mask, disable_mask);
-        isa.bmi1 = apply_feature_bit(isa.bmi1, FEAT_BMI1, enable_mask, disable_mask);
-        isa.bmi2 = apply_feature_bit(isa.bmi2, FEAT_BMI2, enable_mask, disable_mask);
-        isa.lzcnt = apply_feature_bit(isa.lzcnt, FEAT_LZCNT, enable_mask, disable_mask);
-        isa.tzcnt = apply_feature_bit(isa.tzcnt, FEAT_TZCNT, enable_mask, disable_mask);
-        isa.fma = apply_feature_bit(isa.fma, FEAT_FMA, enable_mask, disable_mask);
-        isa.avx512f = apply_feature_bit(isa.avx512f, FEAT_AVX512F, enable_mask, disable_mask);
-        isa.avx512bw = apply_feature_bit(isa.avx512bw, FEAT_AVX512BW, enable_mask, disable_mask);
-        isa.avx512vl = apply_feature_bit(isa.avx512vl, FEAT_AVX512VL, enable_mask, disable_mask);
-        let avx_off = builtin.math.bit_and(disable_mask, FEAT_AVX) != 0u32;
-        let avx2_on = builtin.math.bit_and(enable_mask, FEAT_AVX2) != 0u32;
-        if avx_off and not avx2_on {
-            isa.avx2 = false;
-        }
-        if not isa.avx2 {
-            if builtin.math.bit_and(enable_mask, FEAT_AVX512F) == 0u32 {
-                isa.avx512f = false;
-            }
-            if builtin.math.bit_and(enable_mask, FEAT_AVX512BW) == 0u32 {
-                isa.avx512bw = false;
-            }
-            if builtin.math.bit_and(enable_mask, FEAT_AVX512VL) == 0u32 {
-                isa.avx512vl = false;
-            }
-        }
-    }
-    isa
+    apply_pipeline_overrides(target, base, enable_mask, disable_mask)
 }
 
-pure fn effective_isa_features_for(backend: BackendKind, opts: SessionOptions) -> PipelineIsaMask {
-    if backend == .wasm {
+pub fn effective_isa_features_for(backend: BackendKind, opts: SessionOptions) -> PipelineIsaMask {
+    if backend == .wasm or opts.target.arch == .wasm32 {
         let wasm_target = luna_base.TargetSpec {
             arch: .wasm32,
             os: .unknown,
@@ -541,12 +544,69 @@ pure fn effective_isa_features_for(backend: BackendKind, opts: SessionOptions) -
             endian: .little,
             pointer_bits: 32u8,
         }
-        return effective_isa_features(
+        return apply_pipeline_overrides(
             wasm_target,
-            opts.target_cpu,
+            PipelineIsaMask.WASM32_MAX_PHASE1,
             opts.feature_enable_mask,
             opts.feature_disable_mask,
         );
+    }
+    if opts.native_probed_isa is probed? do {
+        return apply_pipeline_overrides(
+            opts.target,
+            probed,
+            opts.feature_enable_mask,
+            opts.feature_disable_mask,
+        );
+    }
+    let cpu_str = opts.ref.cpu_name.as_str();
+    if not cpu_str.is_empty() and cpu_str != "native" {
+        if opts.target.arch == .x86_64 {
+            if hardware_tuning.lookup_x86_processor(cpu_str) is proc? do {
+                let base = hardware_tuning.pipeline_features_from_x86_proc(proc);
+                return apply_pipeline_overrides(
+                    opts.target,
+                    base,
+                    opts.feature_enable_mask,
+                    opts.feature_disable_mask,
+                );
+            }
+        } else if opts.target.arch == .aarch64 {
+            cpu_str match {
+                "armv8-a" =>
+                    return apply_pipeline_overrides(
+                        opts.target,
+                        PipelineIsaMask.AARCH64_BASELINE,
+                        opts.feature_enable_mask,
+                        opts.feature_disable_mask,
+                    ),
+                "armv8.2-a" =>
+                    return apply_pipeline_overrides(
+                        opts.target,
+                        PipelineIsaMask.AARCH64_V8_2_A,
+                        opts.feature_enable_mask,
+                        opts.feature_disable_mask,
+                    ),
+                "armv8.4-a" =>
+                    return apply_pipeline_overrides(
+                        opts.target,
+                        PipelineIsaMask.AARCH64_V8_4_A,
+                        opts.feature_enable_mask,
+                        opts.feature_disable_mask,
+                    ),
+                _ => {
+                    if hardware_tuning.lookup_aarch64_processor(cpu_str) is proc? do {
+                        let base = hardware_tuning.pipeline_features_from_aarch64_proc(proc);
+                        return apply_pipeline_overrides(
+                            opts.target,
+                            base,
+                            opts.feature_enable_mask,
+                            opts.feature_disable_mask,
+                        );
+                    }
+                },
+            }
+        }
     }
     effective_isa_features(
         opts.target,
@@ -556,8 +616,19 @@ pure fn effective_isa_features_for(backend: BackendKind, opts: SessionOptions) -
     )
 }
 
-pure fn effective_x86_features(opts: SessionOptions) -> X86IsaMask {
-    var isa = x86_features_for(opts.target_cpu);
+pub fn effective_x86_features(opts: SessionOptions) -> X86IsaMask {
+    let cpu_str = opts.ref.cpu_name.as_str();
+    var isa = if opts.native_probed_isa is probed? do {
+        hardware_tuning.x86_features_from_pipeline(probed)
+    } else if not cpu_str.is_empty() and cpu_str != "native" {
+        if hardware_tuning.lookup_x86_processor(cpu_str) is proc? do {
+            hardware_tuning.x86_features_from_proc(proc)
+        } else {
+            x86_features_for(opts.target_cpu)
+        }
+    } else {
+        x86_features_for(opts.target_cpu)
+    }
     let en = opts.feature_enable_mask;
     let dis = opts.feature_disable_mask;
     if en != 0u32 or dis != 0u32 {
@@ -597,8 +668,23 @@ pure fn effective_x86_features(opts: SessionOptions) -> X86IsaMask {
     isa
 }
 
-pure fn effective_aarch64_features(opts: SessionOptions) -> Aarch64IsaMask {
-    var isa = aarch64_features_for(opts.target_cpu);
+pub fn effective_aarch64_features(opts: SessionOptions) -> Aarch64IsaMask {
+    let cpu_str = opts.ref.cpu_name.as_str();
+    var isa = if opts.native_probed_isa is probed? do {
+        hardware_tuning.aarch64_features_from_pipeline(probed)
+    } else if
+        not cpu_str.is_empty()
+            and cpu_str != "native"
+            and not hardware_tuning.is_abstract_aarch64_level(cpu_str)
+    {
+        if hardware_tuning.lookup_aarch64_processor(cpu_str) is proc? do {
+            hardware_tuning.aarch64_features_from_proc(proc)
+        } else {
+            aarch64_features_for(opts.target_cpu)
+        }
+    } else {
+        aarch64_features_for(opts.target_cpu)
+    }
     let en = opts.feature_enable_mask;
     let dis = opts.feature_disable_mask;
     if en != 0u32 or dis != 0u32 {
@@ -662,6 +748,7 @@ fn effective_feature_names(isa: PipelineIsaMask, x86: ?X86IsaMask) -> Vec<str> {
     push_feature_if(names.ref, isa.sha2, "sha2");
     push_feature_if(names.ref, isa.sha3, "sha3");
     push_feature_if(names.ref, isa.crc, "crc32");
+    push_feature_if(names.ref, isa.crc, "crc");
     push_feature_if(names.ref, isa.dotprod, "dotprod");
     push_feature_if(names.ref, isa.fp16, "fp16");
     push_feature_if(names.ref, isa.bf16, "bf16");
@@ -685,8 +772,43 @@ fn append_llvm_feat(out: *String, bit: u32, llvm_name: str, en: u32, dis: u32) {
 }
 
 fn llvm_target_features_for(opts: SessionOptions) -> Tuple<str, String> {
+    let cpu_str = opts.ref.cpu_name.as_str();
     let (cpu_name, base_feats) = if opts.target_cpu == .native_cpu or opts.native_cpu_requested {
         ("native", "")
+    } else if not cpu_str.is_empty() {
+        opts.target.arch match {
+            .x86_64 =>
+                cpu_str match {
+                    "baseline" or "generic" => ("", ""),
+                    "x86-64" => ("x86-64", ""),
+                    "x86-64-v2" => ("x86-64-v2", ""),
+                    "x86-64-v3" => ("x86-64-v3", "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c"),
+                    "x86-64-v4" =>
+                        (
+                            "x86-64-v4",
+                            "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+avx512f,+avx512bw,+avx512cd,+avx512dq,+avx512vl",
+                        ),
+                    _ =>
+                        if hardware_tuning.lookup_x86_processor(cpu_str) is proc? do {
+                            (proc.name(), "")
+                        } else {
+                            ("", "")
+                        },
+                },
+            .aarch64 =>
+                cpu_str match {
+                    "baseline" or "generic" or "armv8-a" => ("generic", ""),
+                    "armv8.2-a" => ("generic", "+v8.2a,+lse,+fullfp16"),
+                    "armv8.4-a" => ("generic", "+v8.4a,+lse,+dotprod,+rcpc"),
+                    _ =>
+                        if hardware_tuning.lookup_aarch64_processor(cpu_str) is proc? do {
+                            (proc.name(), "")
+                        } else {
+                            ("generic", "")
+                        },
+                },
+            _ => ("", ""),
+        }
     } else {
         opts.target_cpu match {
             .baseline => ("", ""),

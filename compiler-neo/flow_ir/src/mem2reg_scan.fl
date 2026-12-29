@@ -551,7 +551,7 @@ where
                 hot.op.code() == FlowOpKind.simd_mem.code()
                     and k == 0usize
                     and not hot.flags.is_volatile
-                    and (info.slot_size == 16u64 or info.slot_size == 32u64)
+                    and (info.slot_size == 16u64 or info.slot_size == 32u64 or info.slot_size == 64u64)
                     and simd_w.as(u64) == info.slot_size
                     and simd_disp == 0u32
                     and graph.env_of(nid).unwrap().is_empty();

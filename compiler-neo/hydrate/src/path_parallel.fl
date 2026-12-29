@@ -34,17 +34,31 @@ use std.mem.AllocErr;
 use std.prelude.*;
 use std.sync.Send;
 
-pub use link_plan_collect.{LinkConfig, find_unresolved_symbols_in_headers}
+pub use link_plan_collect.{
+    DEFAULT_AARCH64_TUNING,
+    DEFAULT_X86_64_TUNING,
+    LinkConfig,
+    default_tuning_for_elf_arch,
+    find_unresolved_symbols_in_headers,
+    tuned_loop_align_bytes,
+}
 pub use link_plan_layout.{AArch64VeneerSite, GlobalLinkPlan, PlacedSection}
 pub use link_plan_reloc.{
+    alignment_padding_bytes,
     emit_cgu_sections_and_relocs,
+    emit_loop_align_nop_padding,
     fill_aarch64_canonical_nops,
     fill_canonical_nops,
+    fill_canonical_nops_for_tuning,
+    fill_text_alignment_nops,
     fill_x86_64_canonical_nops,
+    fill_x86_64_canonical_nops_capped,
+    fill_x86_64_canonical_nops_for_tuning,
     relocate_section_slice_in_place,
     write_aarch64_veneers,
     write_aarch64_veneers_to_fd,
     write_got_entries,
+    write_text_alignment_nops_to_fd,
 }
 
 {-
@@ -526,6 +540,7 @@ where
         extra_libs: libs_views.as_slice(),
         codesig_ident: ident_copy.as_str(),
         debuglink_filename: dbglink_copy.as_str(),
+        tuning: config.tuning,
     }
 
     let n = products.len();
@@ -551,6 +566,7 @@ where
     write_elf64_dynamic_sections(image.as_slice(), plan.elf_layout, plan.dyn_data.ref).use(elf_to_hydrate)!;
     write_got_entries(image.as_slice(), plan.ref)!;
     write_aarch64_veneers(image.as_slice(), plan.ref)!;
+    fill_text_alignment_nops(image.as_slice(), plan.ref)!;
 
     write_products(products, order.as_slice(), image.as_slice(), plan.ref, jobs)!;
     let build_id = if plan.fast_debug_build_id is fast_id? do {
@@ -636,6 +652,7 @@ where
     let emit_got_for_globals = config.emit_got_for_globals;
     let fast_debug_link = config.fast_debug_link;
     let allow_dynamic_extern_c = config.allow_dynamic_extern_c;
+    let link_tuning = config.tuning;
 
     let n = flprod_buffers.len();
     var products = Vec<CguProduct>.try_with_capacity(n)!;
@@ -670,6 +687,7 @@ where
         extra_libs: libs_views.as_slice(),
         codesig_ident: ident_copy.as_str(),
         debuglink_filename: dbglink_copy.as_str(),
+        tuning: link_tuning,
     }
     link_path_parallel_products(prod_ptrs.as_slice(), strings, owned_cfg)
 }

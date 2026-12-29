@@ -67,7 +67,7 @@ where
                 or graph.packet_aux(pkt, 1usize) != 0u32
                 or graph.packet_aux(pkt, 3usize) != 0u32;
             let fw = graph.packet_aux(pkt, 2usize)?;
-            return null while fw != 16u32 and fw != 32u32;
+            return null while fw != 16u32 and fw != 32u32 and fw != 64u32;
             if expected is want? do {
                 return null while want != fw;
             } else {
@@ -90,7 +90,7 @@ where
         return null while op.result_is_gpr();
         let bits = graph.packet_aux(pkt, 1usize)?;
         let lanes = graph.packet_aux(pkt, 2usize)?;
-        return null while lanes > 32u32
+        return null while lanes > 64u32
             or not (bits == 8u32 or bits == 16u32 or bits == 32u32 or bits == 64u32);
         let w = lanes * (bits / 8u32);
         if expected is want? do {
@@ -163,7 +163,9 @@ where
             or row.flags.is_volatile
             or not graph.env_of(slot).unwrap().is_empty();
         let width? = graph.packet_aux(pkt, 1usize) else { continue; }
-        continue while (width != 16u32 and width != 32u32) or row.data < width.as(u64) or row.data > 512u64;
+        continue while (width != 16u32 and width != 32u32 and width != 64u32)
+            or row.data < width.as(u64)
+            or row.data > 512u64;
         let (simple, state) = single_state_chain_exact(graph, id);
         let chain? = state else { continue; }
         continue while not simple;
@@ -445,7 +447,7 @@ where
             or hot.region != root
             or hot.flags.is_packet
             or hot.flags.is_volatile
-            or (hot.data != 16u64 and hot.data != 32u64)
+            or (hot.data != 16u64 and hot.data != 32u64 and hot.data != 64u64)
             or not graph.env_of(id).unwrap().is_empty();
         if owners.is_empty() {
             owners.try_reserve(n)!;
@@ -651,7 +653,7 @@ where
                     pkt.val_in.len_usize() == 1usize
                         and pkt.val_out_tys.len_usize() == 1usize
                         and disp == 0u32
-                        and (width == 16u32 or width == 32u32)
+                        and (width == 16u32 or width == 32u32 or width == 64u32)
                         and ld_simple
                 {
                     let ptr_v = graph.packet_val_in(pkt, 0usize).unwrap();
@@ -708,7 +710,7 @@ where
                 pkt.val_in.len_usize() != 2usize
                     or not pkt.val_out_tys.is_empty()
                     or disp != 0u32
-                    or (width != 16u32 and width != 32u32)
+                    or (width != 16u32 and width != 32u32 and width != 64u32)
                     or not st_simple
                     or st_ch.is_none()
             {
