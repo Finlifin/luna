@@ -482,7 +482,10 @@ fn estimate_decl_hir_weight(fcu: &Fcu, decl: DeclId) -> u32 {
 
 fn estimate_unit_weight(fcu: &Fcu, unit: AnalUnit) -> u32 {
     let decl = match unit.kind {
-        fcu::AnalUnitKind::FnBody => DeclId(unit.id),
+        fcu::AnalUnitKind::FnBody
+        | fcu::AnalUnitKind::ConstVal
+        | fcu::AnalUnitKind::StaticDecl
+        | fcu::AnalUnitKind::ComptimeBlock => DeclId(unit.id),
         fcu::AnalUnitKind::OpenInstance => {
             let Some(key) = fcu.open_instances.key(fcu::OpenInstanceId(unit.id)) else {
                 return 1;
@@ -3603,7 +3606,7 @@ mod tests {
     }
 
     #[test]
-    fn estimate_unit_weight_resolves_fn_verify_instance_to_owner_decl_not_raw_decl_id() {
+    fn estimate_unit_weight_uses_the_decl_that_owns_the_body() {
         let fcu = Fcu::new(1);
         let path_sym = fcu.pool.intern_sym(ThreadId::MAIN, "test.fl");
         let file_id = fcu.hir.add_file(std::sync::Arc::new(FileHir {
@@ -3660,6 +3663,17 @@ mod tests {
         });
         assert_eq!(d0, DeclId(0));
         assert_eq!(d1, DeclId(1));
+
+        // Initializers and comptime blocks use declaration IDs directly.
+        // A signature for the same owner must not inherit the body weight.
+        for unit in [
+            AnalUnit::const_val(d1),
+            AnalUnit::static_decl(d1),
+            AnalUnit::comptime_block(d1),
+        ] {
+            assert_eq!(estimate_unit_weight(&fcu, unit), 250);
+        }
+        assert_eq!(estimate_unit_weight(&fcu, AnalUnit::decl_sig(d1)), 1);
 
         // OpenInstanceId(0) belongs to DeclId(1) (weight 250), NOT DeclId(0) (weight 3)!
         let inst_id = fcu.open_instances.get_or_intern(OpenInstanceKey {
