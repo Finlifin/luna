@@ -439,7 +439,8 @@ test structural_marker_guard_verifies_send_sync_recursively_and_rejects_raw_poin
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     -- Separate heads keep both structural guard checks independent of coherence.
     let src =
-        "pub unsafe trait Send {} "
+        "const a_send = .lang_send'builtin; "
+        "^a_send pub unsafe trait Send {} "
         "pub unsafe trait Spoof {} "
         "pub struct Good { a: u32, b: ?bool, } "
         "pub struct Bad { ptr: *u8, } "
@@ -458,7 +459,9 @@ test structural_marker_guard_verifies_send_sync_recursively_and_rejects_raw_poin
         "unsafe impl Send for Holder<*u8> {} "
         "unsafe impl Spoof for Good {}";
     let file = expr_tests.frontend(src, fc.ref.strings);
-    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    input.sysroot_count = 1usize;
     literals.prepare_literals(fc.ref, input);
     var builder = luna_fcu.ImplIndexBuilder.new();
     do {

@@ -14,6 +14,13 @@ pub fn nominal_head(fc: *Fcu, id: TermId) -> ?DeclId {
 fn primitive_kind(pool: *luna_pool.SemanticPool, t: TermId, axis: u32) -> ?bool {
     let n = t.raw_u32();
     if pool.primitive_family(t) is family? do {
+        if family == .arbitrary_integer {
+            return axis match {
+                3u32 => true,
+                4u32 or 5u32 => null,
+                _ => false,
+            }
+        }
         return axis match {
             3u32 => family != .bitvec,
             4u32 => family == .signed_integer,

@@ -533,7 +533,7 @@ const VFLAGS_DISALLOWED: VertexCandFlags = VertexCandFlags {
     invalidated: false,
     allowed_live: false,
     anticipable: false,
-    _pad: 0u4,
+    _pad: 0,
 }
 
 fn mark_post_chain_allowed_live(

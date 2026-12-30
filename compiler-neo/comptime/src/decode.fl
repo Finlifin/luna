@@ -137,7 +137,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                 }
             },
 
-            42u8 => {
+            42u8 or 180u8 => {
                 count = inputs.len_usize();
                 if count > 0usize {
                     let first = ExprId.new(self.extra(start)!).ok_or(ComptimeErr.InvalidBody)!;
@@ -217,7 +217,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
             _ => {},
         }
 
-        self.issue_children(i, tail.ref, start, count)#
+        self.issue_children(i, tail.ref, start, count, .suffix = if op == 42u8 { other } else { null })#
     }
 
     fn witness_callee(
@@ -470,12 +470,14 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
         tail: *Vec<u32>,
         start: usize,
         count: usize,
+        .suffix: ?u32 = null,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
         for j in 0usize..count {
             let child = self.extra(start + j)!;
             self.visit(child)#!;
             tail.push(child);
         }
+        if suffix is word? do { tail.push(word); }
         self.issue(i, tail.as_slice())#
     }
 }
@@ -668,7 +670,7 @@ test caller_assumption_witness_resolves_comptime_method_in_both_tiers {
 }
 
 test positional_type_param_caller_assumption_resolves_in_both_tiers {
-    -- Mirrors `issues/gc-matroid-comptime`: `evaluate(T: Type, x: X) where X, requires T :- Choice<X>`.
+    -- Mirrors issue 0440: `evaluate(T: Type, x: X) where X, requires T :- Choice<X>`.
     -- Clause param `X` is `Bound(0, 0)`, positional `T: Type` is `Bound(0, 1)` -> slot 0.
     let method = execution_tests.projected_method();
     var pool = luna_pool.SemanticPool.new();

@@ -83,27 +83,63 @@ derive Clone, Copy for ReachPayload;
 derive Clone, Copy for ReachBinding;
 
 impl:scopes Binder {
-    fn intrinsic(*self, sym: SymId) -> !ElabErr TermId {
+    fn builtin_type(*self, sym: SymId) -> !ElabErr TermId {
+        return error ElabErr.InvalidDeclaration while ingest.compiler_symbol(self.input.*, self.decl.*) != sym;
         let fc = self.fc.*;
         let text? = fc.strings.get(sym) else { return error ElabErr.InvalidType; }
         return TermId.ty_any while text == "Any";
-        integer_or_primitive(fc, text).ok_or(ElabErr.InvalidType)
+        primitive(text).ok_or(ElabErr.InvalidType)
     }
 
     -- Only the defining builtin view can introduce a primitive constructor.
     -- Its public spelling is immaterial. Select the primitive once,
     -- while processing the builtin symbol in its defining alias.
-    fn primitive_application(*self, id: HirNodeId, key: SymId, args: Slice<TermId>) -> !ElabErr TermId {
+    fn primitive_application(
+        *self,
+        id: HirNodeId,
+        key: SymId,
+        args: Slice<TermId>,
+        names: Slice<SymId>,
+        named: Slice<TermId>,
+    ) -> !ElabErr TermId {
         let input = self.input.*;
         let fc = self.fc.*;
-        return error ElabErr.InvalidDeclaration while ingest.builtin_package(input) != input.hir.pkg.*
+        return error ElabErr.InvalidDeclaration while not ingest.trusted(input, input.hir.pkg.*)
             or self.owner.item_tag.* != .typealias_def
             or self.owner.body.* != id;
-        return error ElabErr.UnknownName while fc.strings.get(key) != "BitVec";
-        return error ElabErr.InvalidCall while args.len() != 1usize;
-        fc.pool.primitive_type(.bitvec, args[0usize].*)! {
-            _ => return error ElabErr.InvalidType,
+        let sym_name? = fc.strings.get(key) else { return error ElabErr.UnknownName; }
+        if sym_name == "BitVec" {
+            return error ElabErr.InvalidCall while args.len() != 1usize or not names.is_empty();
+            return fc.pool.primitive_type(.bitvec, args[0usize].*)! {
+                _ => return error ElabErr.InvalidType,
+            };
         }
+        if sym_name == "ArbitraryWidthInteger" {
+            var width: ?TermId = if args.len() == 1usize {
+                args[0usize].*
+            } else if args.is_empty() {
+                null
+            } else {
+                return error ElabErr.InvalidCall;
+            }
+            var signed: TermId = TermId.val_false;
+            for i in 0usize..names.len() {
+                let n? = fc.strings.get(names[i].*) else { return error ElabErr.InvalidCall; }
+                if n == "width" {
+                    return error ElabErr.InvalidCall while width.is_some();
+                    width = named[i].*;
+                } else if n == "signed" {
+                    signed = named[i].*;
+                } else {
+                    return error ElabErr.InvalidCall;
+                }
+            }
+            let w? = width else { return error ElabErr.InvalidCall; }
+            return fc.pool.arbitrary_integer_type(w, signed)! {
+                _ => return error ElabErr.InvalidType,
+            };
+        }
+        error ElabErr.UnknownName
     }
 
     -- Resolve the parent in the candidate's file. A name bucket cannot

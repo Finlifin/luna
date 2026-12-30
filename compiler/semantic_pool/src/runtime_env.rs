@@ -1156,6 +1156,14 @@ pub(crate) fn map_children(
                 pool.intern_term(tid, &TermKey::ValRecord(&fields))
             }
         }
+        TermData::ValBuiltinAttr { id, payload } => {
+            let np = f(payload, 0);
+            if np == payload {
+                orig
+            } else {
+                pool.intern_term(tid, &TermKey::ValBuiltinAttr { id, payload: np })
+            }
+        }
         TermData::ValNominal {
             ty,
             variant,

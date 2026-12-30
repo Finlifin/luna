@@ -21,7 +21,7 @@
 `123456789012345678 × 987654321098765432` 的末四位十进制数，得到
 `1684719244478382896`。随机对拍分别用直接卷积和逐位乘法。
 
-[优化属性复现](../../../issues/gc-wavelet-pipeline/README.md)也适用于这里的
+[优化属性复现](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md)也适用于这里的
 `Simd<u64, 4>`。x86 原生执行覆盖向量蝶形，F13 的优化属性仍未通过。
 
 ## ALG-032 · 形式幂级数与转置中积
@@ -99,7 +99,7 @@ x = (a + bt) / (2ᵉ(1+t)) 的变换系数并检查变号数。若切点是根�
 
 `stream().visit()` 通过内联效应逐项交付两个带符号的小端 u32 字切片和共同指数。
 构造时同步保留紧凑字表，遍历无需分配。直接内联传递带 allocator 的 BigInt
-会触发[运行时依赖环境问题](../../../issues/gc-blossom-inline-owner/README.md)。
+会触发[运行时依赖环境问题](../../../issues/0449-inlined-effect-retains-original-receiver-environment/README.md)。
 种子 40 的 500 组已知根多项式另带重复因子和无实根因子，独立验证顺序和根值。
 另测有理重根、近邻根定点收缩、160 位平方根区间与流的逐字一致性，以及逐分配点失败。
 

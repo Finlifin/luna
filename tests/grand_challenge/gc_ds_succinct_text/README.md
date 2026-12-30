@@ -15,7 +15,7 @@
 
 ### 验收限制
 
-[Stage-0 拒绝局部 profile](../../../issues/gc-wavelet-pipeline/README.md)。
+[Stage-0 拒绝局部 profile](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md)。
 原生测试使用实际 SIMD 内核，优化档位覆盖尚未接通。
 默认矩阵会继续运行并比较摘要，同时将缺失的 F13 证据记为失败。
 
@@ -41,7 +41,7 @@ rank 先将完整游程的区间投影到末层，计算指定符号的总长度
 以 512 个连续的 `abracadabra` 为例，5632 字节原文只产生 9 个游程，
 索引占 939 个 u32，另计默认分配器下的容器本体。字节数不含分配器内部开销与临时构建工作区。
 短文本或游程密集的输入可能膨胀。词典按显式升序比较排序，
-[默认比较的编译期问题](../../../issues/gc-fm-comptime-ord/README.md)已单独复现。
+[默认比较的编译期问题](../../../issues/0439-comptime-u32-sort-missing-cmp-body/README.md)已单独复现。
 
 种子 24 的 500 步模型直接扫描原文，逐字节比较后缀以核对匹配位置的顺序，并直接复制片段。
 金样例在 `mississippi mississippi` 中搜索 `issi`，命中位置为 1、4、13、16。
@@ -75,7 +75,7 @@ rank 先将完整游程的区间投影到末层，计算指定符号的总长度
 按基数 257 追加到 u64 回绕轨迹，得到 `830416097924759926`。
 编译期用原文后缀两两比较独立计算每一步。随机对拍使用种子 25，检查所有位置的
 稳定排序秩和从随机位置出发的连续跳转。另测连锁切分和两个游程覆盖
-4294967295 个位置的边界。[临时切片诊断](../../../issues/gc-move-slice-temporary/README.md)
+4294967295 个位置的边界。[临时切片诊断](../../../issues/0458-temporary-subslice-rejected-e7302/README.md)
 记录了对拍中遇到的 E7302。
 
 ## DS-26 · Ukkonen 在线压缩后缀树
@@ -96,7 +96,7 @@ rank 先将完整游程的区间投影到末层，计算指定符号的总长度
 `tree.edge_span(node).label(source)` 在读取端点后只借用原文，排除虚拟终止符。
 树的列缓冲区扩容和拆边不改变已经取出的标签。原文缓冲区自身仍受借用约束。
 节点和活跃点都携带所属树的身份，[跨实例用例](reject/ds_26/src/main.fl) 应触发 E2237。
-自定义分配器下显式传入 `<tree.ref>`，跟踪[现有 owner 推断问题](../../../issues/gc-span-owner-inference/README.md)。
+自定义分配器下显式传入 `<tree.ref>`，跟踪[现有 owner 推断问题](../../../issues/0447-custom-allocator-window-owner-inference-fails/README.md)。
 
 `prepare()` 为当前显式树迭代生成 Euler 序，按节点的边数深度做 ±1 RMQ。
 设访问次数为 M，每块宽度 b 取 max(1, ⌊log₂ M / 2⌋)，
@@ -188,7 +188,7 @@ DFUDS 的导航可线性扫描，LCA 逐步上移较大编号。固定块宽的�
 `10391507986715271191`。短表还穷举全部切法与位宽以核对代价最优性。
 
 SIMD 扫描使用 `Simd<u32, 4>.ge`。与 DS-23 相同，
-[局部优化档位](../../../issues/gc-wavelet-pipeline/README.md)尚未接通，F13 仍未通过。
+[局部优化档位](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md)尚未接通，F13 仍未通过。
 
 ## 参考来源
 

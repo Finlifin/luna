@@ -7,6 +7,7 @@
     dependency; non-x86-64 targets retain the `target.System` host-intrinsic
     fallback.
 -}
+use bindings.host_intrinsic_linux_system;
 use builtin.text.str_data_addr;
 use hal.linux as hal_linux;
 use hal.posix as hal_posix;
@@ -14,6 +15,7 @@ use io.errors.IoErr;
 
 pub mod target {
     ^attrs.compilation.intrinsic_enum
+    ^host_intrinsic_linux_system
     pub enum System {
         write,
         write_byte,

@@ -310,6 +310,9 @@ where
         let call_regs = self.abi.for_call(hot.flags.call_abi());
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let callee_sym = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        if hot.op == .intrinsic_call and callee_sym == 0xA640_0001u32 {
+            return error X86CodegenErr.UnsupportedFlowOp;
+        }
         if hot.op == .eff_stack_pool and callee_sym == u32.MAX {
             let dst_reg = self.try_acquire_reg()!;
             let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
@@ -742,7 +745,7 @@ where
             self.code.try_and_ri32(Gpr64.r11, 1i32)!;
         } else if domain.width <= 32u32 {
             if domain.signed and domain.width < 32u32 {
-                let count = (64u32 - domain.width).as(u6);
+                let count = (64u32 - domain.width)'bitvec[0..6];
                 self.code.try_shl_ri8(Gpr64.r11, count)!;
                 self.code.try_sar_ri8(Gpr64.r11, count)!;
             }
@@ -1062,7 +1065,7 @@ where
             let disp = off.min(bytes - 8u32);
             self.code.try_mov_rm64(reg, MemAddr.disp(Gpr64.r11, disp.as(i32)))!;
             if off != disp {
-                self.code.try_shr_ri8(reg, ((off - disp) * 8u32)'bitvec[0..6].as(u6))!;
+                self.code.try_shr_ri8(reg, ((off - disp) * 8u32)'bitvec[0..6])!;
             }
         }
     }

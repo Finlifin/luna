@@ -1479,7 +1479,7 @@ impl:aggregates FlowLowerer {
         let mc_sym = self.runtime_symbol("flurry_memcmp")!;
         let cmp_args = [lhs_ptr, rhs_ptr, lhs_len];
         let cmp_raw =
-            self.emit_apply_direct(cmp_rid, mc_sym, self.ty_i32.*, cmp_args.as_slice(), span, origin);
+            self.emit_apply_direct(cmp_rid, mc_sym, self.ty_i32.*, cmp_args.as_slice(), span, origin, .compiler_rt = true);
         let cmp_res = self.emit_canonicalize_int(cmp_rid, cmp_raw, self.ty_i32.*, span, origin);
         let z32 = self.emit_const_int(cmp_rid, self.ty_i32.*, 0u64, span);
         let eq_v =

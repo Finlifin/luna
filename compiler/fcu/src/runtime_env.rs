@@ -339,6 +339,9 @@ pub fn collect_carried_runtime_holes(
                     bare_holes.push(u32::from(index));
                 }
             }
+            TermData::ValBuiltinAttr { payload, .. } => {
+                pending.push(payload);
+            }
             TermData::Primitive(_)
             | TermData::DomainMarker(_)
             | TermData::Bound { .. }

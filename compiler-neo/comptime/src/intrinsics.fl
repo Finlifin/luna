@@ -8,7 +8,7 @@ use arena.ArenaObjKind;
 use bytecode.Inst;
 use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
 use kernel.{Frame, Vm}
-use luna_body_ir.IntrinsicOperation;
+use luna_body_ir.BuiltinOperation;
 use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 use val.ComptimeVal;
@@ -88,7 +88,7 @@ impl:target_ops Vm {
 
     fn text_operation(
         *self,
-        op: IntrinsicOperation,
+        op: BuiltinOperation,
         ty: TermId,
         args: Slice<ComptimeVal>,
     ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
@@ -175,7 +175,7 @@ impl:target_ops Vm {
     -- and VM object handles cannot be serialized as process-local words.
     fn flat_snapshot(
         *self,
-        op: IntrinsicOperation,
+        op: BuiltinOperation,
         ty: TermId,
         args: Slice<ComptimeVal>,
     ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
@@ -197,13 +197,13 @@ impl:target_ops Vm {
         self.unpack(value, ty)
     }
 
-    fn intrinsic(
+    fn builtin_call(
         *self,
         f: Frame,
         i: Inst,
         tail: *Vec<u32>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
-        let op = IntrinsicOperation.from_code(i.x).ok_or(ComptimeErr.UnsupportedOp)!;
+        let op = BuiltinOperation.from_code(i.x).ok_or(ComptimeErr.UnsupportedOp)!;
         if op.family() == "text" or op == .str_byte or op == .str_byte_length or op == .str_slice {
             return error ComptimeErr.InvalidBody while tail.len() != op.arity();
 
@@ -235,7 +235,6 @@ impl:target_ops Vm {
             return self.session_op(op, i.ty, args.as_slice())#;
         }
 
-        return error ComptimeErr.PhaseMismatch while op.family() == "Atomic" or op.family() == "Memory";
         if op == .integer_representation {
             let source = TermId.from_raw(i.y).ok_or(ComptimeErr.InvalidBody)!;
             return error ComptimeErr.InvalidBody while tail.len() != 1usize
@@ -251,6 +250,22 @@ impl:target_ops Vm {
 
             return self.convert_integer(self.get(f, tail[0usize].*)!, i.ty)#;
         }
+        error ComptimeErr.UnsupportedOp
+    }
+
+    fn intrinsic(
+        *self,
+        f: Frame,
+        i: Inst,
+        tail: *Vec<u32>,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        let family = luna_base.DeclId.new(i.x).ok_or(ComptimeErr.InvalidBody)!;
+        let variant = tail.pop().ok_or(ComptimeErr.InvalidBody)!;
+        self.replayable.* = false;
+        let .host_operation(op) = comptime_host_observe(.resolve_intrinsic { family: family, variant: variant })# else {
+            return error ComptimeErr.UnsupportedOp;
+        }
+        return error ComptimeErr.PhaseMismatch while op.family() == "Atomic" or op.family() == "Memory";
         let arity = op match {
             .count_ones or .leading_zeros or .trailing_zeros or .reverse_bits or .swap_bytes => 1usize,
             .bit_and

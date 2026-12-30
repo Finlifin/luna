@@ -8,7 +8,7 @@ use luna_base.{DeclId, FnModifiers, SymId}
 use luna_body_ir.RawOp;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
-use sigs.{Binder, lookup, primitive, reference}
+use sigs.{Binder, lookup, primitive, reference, standalone_no_sysroot}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -1073,15 +1073,19 @@ impl:types Binder {
                     }
                 }
 
-                let text = self.fc.*.strings.get(name).unwrap_or("");
-                if primitive(text) is prim? do {
-                    return prim;
+                if reference(self.fc.*, self.input.*, id, name) is decl? do {
+                    return self.named(decl);
                 }
 
-                let decl? = reference(self.fc.*, self.input.*, id, name) else {
-                    return error ElabErr.UnknownName;
+                -- Standalone unit tests without a mounted sysroot may refer to
+                -- bare primitive spellings when scope resolution finds no binding.
+                if standalone_no_sysroot(self.fc.*, self.input.*) {
+                    let text = self.fc.*.strings.get(name).unwrap_or("");
+                    if primitive(text) is prim? do {
+                        return prim;
+                    }
                 }
-                self.named(decl)
+                error ElabErr.UnknownName
             },
 
             .defer_expr => {
@@ -1299,9 +1303,10 @@ impl:types Binder {
             .take_view => {
                 let view? = node.view else { return error ElabErr.InvalidType; }
                 return error ElabErr.InvalidType while view.kind != .builtin_sym;
+                return error ElabErr.InvalidDeclaration while self.owner.body.* != id;
 
                 let symbol = self.input.*.hir.node(self.child(id, 0usize)!).unwrap();
-                self.intrinsic(symbol.name.ok_or(ElabErr.InvalidType)!)
+                self.builtin_type(symbol.name.ok_or(ElabErr.InvalidType)!)
             },
 
             .unit_val => TermId.val_unit,
@@ -1806,7 +1811,7 @@ impl:types Binder {
                         if
                             scope.hir.expr_tag(e) == .take_view
                                 and scope.hir.node(value).unwrap().view.unwrap().kind == .builtin_sym
-                                and ingest.builtin_package(scope) == scope.hir.pkg.*
+                                and ingest.compiler_symbol(scope, id).is_some()
                         {
                             var target = self.nested(id)!;
                             let name =
@@ -1816,7 +1821,7 @@ impl:types Binder {
                                     .unwrap()
                                     .name
                                     .ok_or(ElabErr.InvalidType)!;
-                            return target.intrinsic(name);
+                            return target.builtin_type(name);
                         }
 
                         if scope.hir.expr_tag(e).unwrap() matches .lit or .lit_conv {

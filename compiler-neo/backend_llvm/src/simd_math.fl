@@ -2,7 +2,7 @@ use backend.LlvmBackendErr;
 use emit_fn.Writer;
 use emit_simd.{extract, lane_index, splat}
 use ir_helpers.{IrEmit, Operand, kind_of}
-use luna_iir.IntrinsicOperation;
+use luna_iir.HostOperation;
 use std.prelude.*;
 use types.{LlvmTypeKind, VectorShape}
 
@@ -33,7 +33,7 @@ fn extrema(shape: VectorShape, minimum: bool) -> llvm_kit.Intrinsic {
     }
 }
 
-fn native(op: IntrinsicOperation, shape: VectorShape) -> !LlvmBackendErr llvm_kit.Intrinsic {
+fn native(op: HostOperation, shape: VectorShape) -> !LlvmBackendErr llvm_kit.Intrinsic {
     op match {
         .simd_abs => if shape.real { .fabs } else { .abs },
         .simd_min or .simd_max => extrema(shape, op == .simd_min),
@@ -53,7 +53,7 @@ fn native(op: IntrinsicOperation, shape: VectorShape) -> !LlvmBackendErr llvm_ki
     }
 }
 
-fn binary(op: IntrinsicOperation, shape: VectorShape) -> !LlvmBackendErr llvm_kit.Arithmetic {
+fn binary(op: HostOperation, shape: VectorShape) -> !LlvmBackendErr llvm_kit.Arithmetic {
     op match {
         .simd_add or .simd_reduce_add => if shape.real { .fadd } else { .add },
         .simd_mul or .simd_reduce_mul => if shape.real { .fmul } else { .mul },
@@ -79,7 +79,7 @@ fn binary(op: IntrinsicOperation, shape: VectorShape) -> !LlvmBackendErr llvm_ki
 
 fn reduce(
     w: *Writer,
-    op: IntrinsicOperation,
+    op: HostOperation,
     shape: VectorShape,
     vector: Operand,
 ) -> !LlvmBackendErr Operand {
@@ -117,7 +117,7 @@ fn negate(ir: *IrEmit, shape: VectorShape, value: Operand) -> !LlvmBackendErr Op
 
 fn arithmetic(
     w: *Writer,
-    op: IntrinsicOperation,
+    op: HostOperation,
     shape: VectorShape,
     args: Slice<Operand>,
 ) -> !LlvmBackendErr Operand {

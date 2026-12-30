@@ -106,7 +106,8 @@ class MatrixTests(unittest.TestCase):
                     matrix.check_linear_rejection("s0", case, "cache")
 
     def test_pipeline_probe_requires_the_specific_error(self):
-        probe = matrix.ROOT / "issues/gc-wavelet-pipeline/repro.fl"
+        probe = matrix.ROOT / "issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/repro.fl"
+        self.assertTrue(probe.is_file(), probe)
         diagnostic = f"[E2001] Error: unknown reserved attribute key `__flurry_pipeline_profile`\n{probe}:1:2"
         with patch.object(matrix, "invoke", return_value=(b"", diagnostic)) as run:
             self.assertIn("E2001", matrix.pipeline_blocker("s0", "cache"))

@@ -883,7 +883,8 @@ test fixed_width_literal_suffixes_use_the_declared_primitive_shape {
     let narrow =
         expr_tests
             .program(
-                "typealias Small = .u3'builtin; fn run() -> Small { 3u3 + 4u3 }",
+                "pub typealias ArbitraryWidthInteger<width: Integer, .signed: bool = false> = .ArbitraryWidthInteger'builtin<width, .signed = signed>; "
+                "typealias Small = ArbitraryWidthInteger<3>; fn run() -> Small { 3u3 + 4u3 }",
                 code.ref,
                 .builtin_protocols = true,
             )
@@ -892,7 +893,8 @@ test fixed_width_literal_suffixes_use_the_declared_primitive_shape {
     let negative =
         expr_tests
             .program(
-                "typealias Signed = .i5'builtin; fn run() -> Signed { -16i5 }",
+                "pub typealias ArbitraryWidthInteger<width: Integer, .signed: bool = false> = .ArbitraryWidthInteger'builtin<width, .signed = signed>; "
+                "typealias Signed = ArbitraryWidthInteger<5, .signed = true>; fn run() -> Signed { -16i5 }",
                 code.ref,
                 .builtin_protocols = true,
             )

@@ -1,3 +1,4 @@
+use ..bindings.lang_comptime_ord;
 use builtin.{Integer, Order, Symbol, TotalFloat, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize}
 use equality.ComptimeEq;
 use text.bindings;
@@ -8,6 +9,7 @@ use text.bindings;
     Floating-point values are excluded because ordinary NaN comparison is not
     a total order.
 -}
+^lang_comptime_ord
 pub pure comptime trait ComptimeOrd :- ComptimeEq {
     comptime fn cmp(self, other: Self) -> Order;
     comptime fn lt(self, other: Self) -> bool =

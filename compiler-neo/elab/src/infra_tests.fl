@@ -201,7 +201,7 @@ test primitive_constructor_is_bound_at_its_declaration_and_aliases_reduce_after_
     let signature = fc.signature(primitive).unwrap().unwrap().term();
     std.panic.assert_eq(fc.ref.pool.tag_of(signature), RawTermTag.primitive_application);
     std.panic.assert_eq(fc.ref.pool.dispatch_tag(signature), RawTermTag.primitive_bitvec);
-    std.panic.assert(fc.metadata(primitive).unwrap().builtin_callable.is_none());
+    std.panic.assert(fc.metadata(primitive).unwrap().builtin_id.is_none());
     std.panic.assert_eq(fc.field_type(d, 0usize), TermId.ty_bv8);
     let b = fc.field_type(d, 1usize).unwrap();
     std.panic.assert_eq(fc.ref.pool.tag_of(b), RawTermTag.primitive_bitvec);

@@ -43,6 +43,7 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     pub target: TargetSpec,
+    pub host_bindings: luna_host_ops.HostBindings = luna_host_ops.HostBindings.new(),
     -- Set by the driver from the trusted language items before workers start.
     pub async_spawn_task: ?luna_base.DeclId = null,
     pub units: UnitTable,

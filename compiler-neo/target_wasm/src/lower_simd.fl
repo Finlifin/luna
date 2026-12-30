@@ -192,7 +192,7 @@ where
                         body
                             .try_simd_lane16(
                                 WasmSimdLane16Op.i8x16_extract_lane_u,
-                                imm_u32'bitvec[0..4].as(u4),
+                                imm_u32'bitvec[0..4],
                             )!;
                         body.try_op(WasmNullaryOp.i64_extend_i32_u)!;
                     },
@@ -201,7 +201,7 @@ where
                         body
                             .try_simd_lane8(
                                 WasmSimdLane8Op.i16x8_extract_lane_u,
-                                imm_u32'bitvec[0..3].as(u3),
+                                imm_u32'bitvec[0..3],
                             )!;
                         body.try_op(WasmNullaryOp.i64_extend_i32_u)!;
                     },
@@ -210,7 +210,7 @@ where
                         body
                             .try_simd_lane4(
                                 WasmSimdLane4Op.i32x4_extract_lane,
-                                imm_u32'bitvec[0..2].as(u2),
+                                imm_u32'bitvec[0..2],
                             )!;
                         body.try_op(WasmNullaryOp.i64_extend_i32_u)!;
                     },
@@ -219,7 +219,7 @@ where
                         body
                             .try_simd_lane2(
                                 WasmSimdLane2Op.i64x2_extract_lane,
-                                imm_u32'bitvec[0..1].as(u1),
+                                imm_u32'bitvec[0..1],
                             )!;
                     },
                 }

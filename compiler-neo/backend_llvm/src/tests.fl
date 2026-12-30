@@ -303,7 +303,7 @@ test logical_not_supports_wide_bitvec_widths {
                         nocapture: false,
                         nonnull: false,
                         dereferenceable: false,
-                        _pad: 0u2,
+                        _pad: 0,
                     },
                     by_move: false,
                 },
@@ -521,7 +521,7 @@ test safety_analysis_tracks_traps_after_operand_truncation {
     std.panic.assert(emit_fn.is_provably_safe_divisor(minus_one, 32u32, false));
     std.panic.assert(not emit_fn.is_provably_safe_divisor(trunc_zero, 32u32, false));
     let ops = [
-        luna_iir.IntrinsicOperation.simd_extract,
+        luna_iir.HostOperation.simd_extract,
         .simd_insert,
         .bit_left,
         .bit_right,

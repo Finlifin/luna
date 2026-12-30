@@ -201,7 +201,7 @@ test wrapping_intrinsics_use_the_observed_target_pointer_width {
     var fc = Fcu.new(target);
     let file =
         frontend(
-            "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.compilation.mark enum Scalar { "
+            "pub const mark = { __flurry_intrinsic_enum: true } ^mark enum Scalar { "
             "wrapping_sub, } const high:usize = unsafe { "
             "Scalar.wrapping_sub'intrinsic(0usize,1usize).as(usize) };",
             fc.ref.strings,
@@ -210,6 +210,7 @@ test wrapping_intrinsics_use_the_observed_target_pointer_width {
     input.builtin_root = file.module;
     input.attrs_root = file.module;
     var pt = PerThread<fc.ref>.new(0u16);
+    std.panic.assert(fc.ref.host_bindings.bind(infra_tests.find(fc.ref, input, "Scalar"), 0u32, .wrapping_sub));
     register(input, pt.ref);
     let id = infra_tests.find(fc.ref, input, "high");
     let result = elaborate_const_val(pt.ref, input, id)# {
@@ -257,7 +258,7 @@ test generic_calls_keep_distinct_arguments_on_reused_bytecode {
     var fc = Fcu.new(target);
     let file =
         frontend(
-            "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.compilation.mark enum Scalar { "
+            "pub const mark = { __flurry_intrinsic_enum: true } ^mark enum Scalar { "
             "wrapping_sub, } pure comptime fn difference(a:T,b:T) -> T where T { unsafe { "
             "Scalar.wrapping_sub'intrinsic(a,b).as(T) } } pure comptime fn forward(x:T,y:T) -> T "
             "where T { difference(x,y) } const small = forward(0u8,1u8); const large = "
@@ -268,6 +269,7 @@ test generic_calls_keep_distinct_arguments_on_reused_bytecode {
     input.builtin_root = file.module;
     input.attrs_root = file.module;
     var pt = PerThread<fc.ref>.new(0u16);
+    std.panic.assert(fc.ref.host_bindings.bind(infra_tests.find(fc.ref, input, "Scalar"), 0u32, .wrapping_sub));
     register(input, pt.ref);
     let functions = ["difference", "forward"];
     for i in 0usize..functions.len() {

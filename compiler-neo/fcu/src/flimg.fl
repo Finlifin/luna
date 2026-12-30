@@ -26,7 +26,10 @@ pub const FLIMG_MAGIC: Array<u8, 4usize> = [0x46u8, 0x4Cu8, 0x49u8, 0x4Du8]; -- 
 -- v17 relocates interface applications on delegated memory effects.
 -- v18 relocates applied interface terms on projected memory views.
 -- v19 persists template where declarations and their portable relocated clause records.
-pub const FLIMG_FORMAT_VERSION: u32 = 19u32;
+-- v20 persists closed declaration builtin anchors in bits 8..=31 of `flags`.
+-- v21 unifies all declaration builtin identities (anchors, runtime callables, build hooks)
+-- into a single closed `BuiltinId` in bits 8..=31 of `flags`; word 20 carries only ABI symbols.
+pub const FLIMG_FORMAT_VERSION: u32 = 21u32;
 
 pub const FLIMG_PAGE_BYTES: usize = 4096usize;
 

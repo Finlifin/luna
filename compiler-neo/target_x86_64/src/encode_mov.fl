@@ -582,7 +582,7 @@ where
     -- The caller owns RAX, RDX and the flags changed by the recombination.
     fn try_read_cycle_counter(*self) -> !AllocErr void {
         self.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op2_0f(0x31u8)))!;
-        self.try_shl_ri8(Gpr64.rdx, 32u6)!;
+        self.try_shl_ri8(Gpr64.rdx, 32)!;
         self.try_or_rr64(Gpr64.rax, Gpr64.rdx)!;
     }
 

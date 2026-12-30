@@ -6,7 +6,7 @@
 use backend.LlvmBackendErr;
 use emit_intrinsics.IntrinsicCall;
 use ir_helpers.{Operand, addr_of, kind_of}
-use luna_iir.{IirInstId, IntrinsicOperation}
+use luna_iir.{IirInstId, HostOperation}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
@@ -94,29 +94,25 @@ test string_intrinsics_guard_utf8_boundaries_and_out_of_range_loads {
         fields: Vec<TermId>.new(),
         digest: Digest256.ZERO,
     }
-    let family = DeclId.new(1u32).unwrap();
-    info.intrinsics.push(CodegenIntrinsic { family: family, variant: 1u32, operation: .str_byte });
-    info.intrinsics.push(CodegenIntrinsic { family: family, variant: 2u32, operation: .str_slice });
-    info.intrinsics.push(CodegenIntrinsic { family: family, variant: 3u32, operation: .str_byte_length });
     for i in 0usize..4usize {
         var u = emit_data.test_unit(pool.ref);
         u.unsafe_function = true;
         let text = u.append(RawIirOp.lit_str, key.raw_u32().as(u64), text_id, env, span);
         let index = u.append(RawIirOp.lit_u64, if i == 0usize { 0u64 } else { 2u64 }, wide, env, span);
         let size_inputs = [text];
-        let length_op = [1u32, 3u32, IntrinsicOperation.str_byte_length.code(), 0u32];
+        let length_op = [1u32, luna_body_ir.BuiltinOperation.str_byte_length.code(), 0u32];
         let size_data = u.encode(size_inputs.as_slice(), length_op.as_slice());
-        let size = u.append(RawIirOp.intrinsic_op, size_data, wide, env, span);
+        let size = u.append(RawIirOp.builtin_op, size_data, wide, env, span);
         let slice = i > 1usize;
         let payload = if slice { TermId.ty_str } else { TermId.ty_u8 }
         let opt =
             TypeId.from_term(pool.ref, pool.alloc_term(RawTermTag.optional, payload.raw_u32())).unwrap();
         let args = [text, if i == 1usize { size } else { index }, if i == 3usize { index } else { size }];
-        let operation = if slice { IntrinsicOperation.str_slice } else { IntrinsicOperation.str_byte }
-        let aux = [1u32, slice.select(2u32, 1u32), operation.code(), 0u32];
+        let operation = if slice { luna_body_ir.BuiltinOperation.str_slice } else { luna_body_ir.BuiltinOperation.str_byte }
+        let aux = [1u32, operation.code(), 0u32];
         let data =
             u.encode(args.as_slice().slice(0usize, slice.select(3usize, 2usize)).unwrap(), aux.as_slice());
-        let read = u.append(RawIirOp.intrinsic_op, data, opt, env, span);
+        let read = u.append(RawIirOp.builtin_op, data, opt, env, span);
         let wanted = if i == 0usize {
             let byte = u.append(RawIirOp.lit_u64, 97u64, byte_id, env, span);
             let field = [byte];

@@ -190,7 +190,7 @@ fn build_enum_variant_index_unit(pool: *SemanticPool, enum_term: TermId, structu
                     nocapture: true,
                     nonnull: true,
                     dereferenceable: true,
-                    _pad: 0u2,
+                    _pad: 0,
                 },
                 by_move: false,
             },

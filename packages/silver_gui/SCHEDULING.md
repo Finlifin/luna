@@ -1,6 +1,6 @@
 # Silver 组件调度
 
-对应设计文档 [组件栈与事件](../../tmp/silver-design/01-stack-instance-and-event-loop.md)、[响应式更新](../../tmp/silver-design/02-dsl-and-reactivity-bridge.md)、[帧调度](../../tmp/silver-design/03-async-and-scheduling.md) 和 [双轨动画](../../tmp/silver-design/05-layout-scene-and-rendering.md)。
+对应设计文档 [组件栈与事件](https://github.com/Finlifin/luna/blob/337af202d8197cfc4856a8fa490d0673a8b5910a/tmp/silver-design/01-stack-instance-and-event-loop.md)、[响应式更新](https://github.com/Finlifin/luna/blob/337af202d8197cfc4856a8fa490d0673a8b5910a/tmp/silver-design/02-dsl-and-reactivity-bridge.md)、[帧调度](https://github.com/Finlifin/luna/blob/337af202d8197cfc4856a8fa490d0673a8b5910a/tmp/silver-design/03-async-and-scheduling.md) 和 [双轨动画](https://github.com/Finlifin/luna/blob/337af202d8197cfc4856a8fa490d0673a8b5910a/tmp/silver-design/05-layout-scene-and-rendering.md)。
 
 ## 从窗口到组件
 

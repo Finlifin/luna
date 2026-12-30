@@ -883,9 +883,9 @@ fn layout_with_niche_at(
                 needs_bool_widen: false,
             }),
         }),
-        TermData::Primitive(Primitive::SizedInt { width, .. }) => {
-            Ok(no_niche(integer_layout_for_target(width.into(), world.target())?))
-        }
+        TermData::Primitive(Primitive::SizedInt { width, .. }) => Ok(no_niche(
+            integer_layout_for_target(width.into(), world.target())?,
+        )),
         TermData::Primitive(Primitive::I8 | Primitive::U8) => {
             Ok(no_niche(TypeLayout { size: 1, align: 1 }))
         }
@@ -1029,7 +1029,12 @@ fn layout_with_niche_at(
             for &err in &errors {
                 branches.push(layout_with_niche_at(world, err, depth + 1, visiting, fuel)?.layout);
             }
-            error_result_layout_with_tag_for_target(tag_repr, branch_count, &branches, world.target())
+            error_result_layout_with_tag_for_target(
+                tag_repr,
+                branch_count,
+                &branches,
+                world.target(),
+            )
         }
         TermData::Tuple(items) => {
             fields_layout_with_niche(world, &items, None, depth + 1, visiting, fuel)

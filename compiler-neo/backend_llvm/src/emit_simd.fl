@@ -5,7 +5,7 @@
 use backend.LlvmBackendErr;
 use emit_intrinsics.IntrinsicCall;
 use ir_helpers.{IrEmit, Operand, kind_of}
-use luna_iir.IntrinsicOperation;
+use luna_iir.HostOperation;
 use std.prelude.*;
 use types.{LlvmTypeKind, VectorShape}
 
@@ -39,7 +39,7 @@ fn splat(ir: *IrEmit, shape: VectorShape, x: Operand) -> Operand {
     shuffle(ir, seed, seed, indices.as_slice())
 }
 
-fn permute(ir: *IrEmit, op: IntrinsicOperation, shape: VectorShape, args: Slice<Operand>) -> Operand {
+fn permute(ir: *IrEmit, op: HostOperation, shape: VectorShape, args: Slice<Operand>) -> Operand {
     let a = args[0usize].*;
     let n = shape.lanes;
     if op == .simd_swizzle_dyn {
@@ -139,7 +139,7 @@ use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId}
 fn vector_call(
     info: *CodegenInfo,
     u: *IirUnit,
-    op: IntrinsicOperation,
+    op: HostOperation,
     ty: TypeId,
     args: Slice<IirInstId>,
 ) -> IirInstId {
@@ -149,7 +149,7 @@ fn vector_call(
     let aux = [family.raw_u32(), variant, op.code(), 0u32];
     let packet = u.encode(args, aux.as_slice());
     let origin = ItemRelSpan.direct(1u32, 1u32).unwrap();
-    u.append(RawIirOp.intrinsic_op, packet, ty, RuntimeEnvId.empty, origin)
+    u.append(RawIirOp.host_op, packet, ty, RuntimeEnvId.empty, origin)
 }
 
 fn vector_info(strings: *StringPool) -> &strings CodegenInfo {

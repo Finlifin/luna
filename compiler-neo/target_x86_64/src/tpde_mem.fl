@@ -373,7 +373,7 @@ where
             }
             let sh_bits = (byte_off * 8u32).min(63u32);
             if sh_bits > 0u32 {
-                let r1 = self.code.try_shr_ri8(dst_reg, sh_bits'bitvec[0..6].as(u6));
+                let r1 = self.code.try_shr_ri8(dst_reg, sh_bits'bitvec[0..6]);
                 if r1 is error e do {
                     self.regs.unlock_reg(d_guard);
                     self.release_use(s_guard);
@@ -497,7 +497,7 @@ where
                     eff_w == 16u8 => self.code.try_movzx_r64_r16(Gpr64.r11, Gpr64.r11),
                     eff_w == 32u8 => self.code.try_mov_rr32(Gpr64.r11, Gpr64.r11),
                     else => {
-                        let sh = (64u8 - eff_w)'bitvec[0..6].as(u6);
+                        let sh = (64u8 - eff_w)'bitvec[0..6];
                         let s0 = self.code.try_shl_ri8(Gpr64.r11, sh);
                         if s0 is error e do {
                             self.regs.unlock_reg(d_guard);
@@ -512,7 +512,7 @@ where
                 }
             }
             if bit_off > 0u8 {
-                let r_sh = self.code.try_shl_ri8(Gpr64.r11, bit_off'bitvec[0..6].as(u6));
+                let r_sh = self.code.try_shl_ri8(Gpr64.r11, bit_off'bitvec[0..6]);
                 if r_sh is error e do {
                     self.regs.unlock_reg(d_guard);
                     return error e;

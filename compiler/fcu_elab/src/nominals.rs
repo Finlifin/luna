@@ -2760,31 +2760,62 @@ pub(crate) fn eval_attr_list_to_object(
                 TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
                 _ => vt,
             };
-            if let TermData::ValRecord(entries) = pt.fcu.pool.view(rec_term) {
-                for (key, value) in entries {
-                    if pt.fcu.pool.sym_str(key) == "__flurry_intrinsic_enum" {
+            match pt.fcu.pool.view(rec_term) {
+                TermData::ValBuiltinAttr { id, .. } => {
+                    if id.is_intrinsic_family() {
                         let is_enum = owner_decl
                             .and_then(|d| pt.fcu.decls.meta(d))
                             .is_some_and(|meta| meta.kind == DeclKind::Enum);
-                        let message = if !is_enum {
-                            Some("intrinsic_enum is only valid on enum declarations")
-                        } else if !matches!(pt.fcu.pool.view(value), TermData::ValBool(_)) {
-                            Some("intrinsic_enum requires a bool value")
-                        } else {
-                            None
-                        };
-                        if let Some(message) = message {
+                        if !is_enum {
                             return Err(crate::sigs::sig_error(
                                 pt.fcu,
                                 pt.active_unit,
                                 file.file_id,
                                 attr.span,
-                                message,
+                                "builtin intrinsic family anchor is only valid on enum declarations",
                             ));
                         }
+                        if let Some(d) = owner_decl {
+                            pt.fcu.decls.set_builtin_anchor(d, id);
+                        }
+                    } else if id.is_language_item() {
+                        if let Some(d) = owner_decl {
+                            pt.fcu.decls.set_builtin_anchor(d, id);
+                        }
                     }
-                    merged.push((key, value));
                 }
+                TermData::ValRecord(entries) => {
+                    for (key, value) in entries {
+                        if pt.fcu.pool.sym_str(key) == "__flurry_intrinsic_enum" {
+                            let is_enum = owner_decl
+                                .and_then(|d| pt.fcu.decls.meta(d))
+                                .is_some_and(|meta| meta.kind == DeclKind::Enum);
+                            let message = if !is_enum {
+                                Some("intrinsic_enum is only valid on enum declarations")
+                            } else if !matches!(pt.fcu.pool.view(value), TermData::ValBool(_)) {
+                                Some("intrinsic_enum requires a bool value")
+                            } else {
+                                None
+                            };
+                            if let Some(message) = message {
+                                return Err(crate::sigs::sig_error(
+                                    pt.fcu,
+                                    pt.active_unit,
+                                    file.file_id,
+                                    attr.span,
+                                    message,
+                                ));
+                            }
+                            if matches!(pt.fcu.pool.view(value), TermData::ValBool(true))
+                                && let Some(d) = owner_decl
+                            {
+                                pt.fcu.decls.set_intrinsic_enum(d);
+                            }
+                        }
+                        merged.push((key, value));
+                    }
+                }
+                _ => {}
             }
         }
     }

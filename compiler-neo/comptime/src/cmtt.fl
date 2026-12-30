@@ -905,7 +905,7 @@ test generator_snapshots_freeze_when_quoting_and_never_become_ports {
 }
 
 test loop_captured_tags_compose_branch_and_survive_arena_gc {
-    -- Mirrors `issues/gc-cmtt-branch`: capture a changing loop local `tag` in a quote,
+    -- Mirrors issue 0437: capture a changing loop local `tag` in a quote,
     -- compose branches iteratively, and verify every iteration's frozen `tag` survives
     -- Mark-Compact arena GC in both Tier-0 and Tier-1.
     var pool = SemanticPool.new();

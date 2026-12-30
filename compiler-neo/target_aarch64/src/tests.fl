@@ -47,7 +47,7 @@ use isel.{
     mark_immediate_remats,
 }
 use luna_base.{DeclId, Digest128, DiskHandle, ExtraSlice, ItemRelSpan, PurityTier, SymId}
-use luna_body_ir.IntrinsicOperation;
+use luna_host_ops.HostOperation;
 use luna_flow_ir.{
     AbiFieldLeaf,
     AbiScalarKind,
@@ -877,7 +877,7 @@ fn run_tpde_tests() -> ![AllocErr, Aarch64CodegenErr] void {
             FlowOpKind.intrinsic_call,
             ty,
             Slice<FlowValId>.empty(),
-            [FLOW_INTRINSIC_AARCH64_MAGIC, IntrinsicOperation.aarch64_dmb_ish.code()].as_slice(),
+            [FLOW_INTRINSIC_AARCH64_MAGIC, HostOperation.aarch64_dmb_ish.code()].as_slice(),
         );
     let cnt_n =
         push_pkt_node(
@@ -886,7 +886,7 @@ fn run_tpde_tests() -> ![AllocErr, Aarch64CodegenErr] void {
             FlowOpKind.intrinsic_call,
             ty,
             Slice<FlowValId>.empty(),
-            [FLOW_INTRINSIC_AARCH64_MAGIC, IntrinsicOperation.aarch64_cntvct_el0.code()].as_slice(),
+            [FLOW_INTRINSIC_AARCH64_MAGIC, HostOperation.aarch64_cntvct_el0.code()].as_slice(),
         );
     let call_n =
         push_pkt_node(
@@ -4499,13 +4499,13 @@ test byte_scan_exact_16bit_bitmask_all_16_lanes_tpde_and_machir {
 -- and Darwin (`x16` + `svc #0x80`), return in `x0`, and proper clobber preservation.
 test aarch64_svc0_through_svc6_linux_and_darwin_tpde_and_machir {
     let svc_ops = [
-        IntrinsicOperation.aarch64_svc0,
-        IntrinsicOperation.aarch64_svc1,
-        IntrinsicOperation.aarch64_svc2,
-        IntrinsicOperation.aarch64_svc3,
-        IntrinsicOperation.aarch64_svc4,
-        IntrinsicOperation.aarch64_svc5,
-        IntrinsicOperation.aarch64_svc6,
+        HostOperation.aarch64_svc0,
+        HostOperation.aarch64_svc1,
+        HostOperation.aarch64_svc2,
+        HostOperation.aarch64_svc3,
+        HostOperation.aarch64_svc4,
+        HostOperation.aarch64_svc5,
+        HostOperation.aarch64_svc6,
     ];
     let ccs = [CallingConv.aapcs64, CallingConv.darwin_aapcs64];
 

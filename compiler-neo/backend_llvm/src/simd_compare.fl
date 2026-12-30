@@ -2,7 +2,7 @@ use backend.LlvmBackendErr;
 use emit_fn.Writer;
 use emit_simd.splat;
 use ir_helpers.{IrEmit, Operand, kind_of}
-use luna_iir.IntrinsicOperation;
+use luna_iir.HostOperation;
 use std.prelude.*;
 use types.{LlvmTypeKind, VectorShape}
 
@@ -17,7 +17,7 @@ fn integer_test(
     ir.keep(shape.flags(), bits)
 }
 
-fn real_predicate(op: IntrinsicOperation) -> !LlvmBackendErr llvm_kit.RealPredicate {
+fn real_predicate(op: HostOperation) -> !LlvmBackendErr llvm_kit.RealPredicate {
     op match {
         .simd_eq => .oeq,
         .simd_ne => .une,
@@ -29,7 +29,7 @@ fn real_predicate(op: IntrinsicOperation) -> !LlvmBackendErr llvm_kit.RealPredic
     }
 }
 
-fn integer_predicate(op: IntrinsicOperation, signed: bool) -> !LlvmBackendErr llvm_kit.IntPredicate {
+fn integer_predicate(op: HostOperation, signed: bool) -> !LlvmBackendErr llvm_kit.IntPredicate {
     op match {
         .simd_eq => .eq,
         .simd_ne => .ne,
@@ -43,7 +43,7 @@ fn integer_predicate(op: IntrinsicOperation, signed: bool) -> !LlvmBackendErr ll
 
 fn mask(
     ir: *IrEmit,
-    op: IntrinsicOperation,
+    op: HostOperation,
     shape: VectorShape,
     args: Slice<Operand>,
 ) -> !LlvmBackendErr Operand {

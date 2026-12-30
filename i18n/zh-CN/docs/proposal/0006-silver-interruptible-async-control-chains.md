@@ -11,7 +11,7 @@
 - **关联提案**：
   - [Proposal 0004: 完全无 TLS 效应 ABI、OSDCU 跨栈直链冷态展开与有界栈上界反射](0004-zero-tls-effect-abi-and-osdc-unwinding.md)
   - [Proposal 0005: 对齐 Nessa 的无抢占异步效应控制链与 100 万并发架构](0005-cooperative-async-control-chain-and-1m-concurrency.md)
-- **关联设计稿**：`tmp/silver-design/{00-overview,01-stack-instance-and-event-loop,02-dsl-and-reactivity-bridge,03-async-and-scheduling}.md`
+- **关联设计稿**：`337af202:tmp/silver-design/{00-overview,01-stack-instance-and-event-loop,02-dsl-and-reactivity-bridge,03-async-and-scheduling}.md`
 
 ---
 

@@ -746,6 +746,7 @@ fn operation(ctx: Context, e: VerifyErr) -> CompilerDiag {
             .read_ptr? => "reading through a pointer",
             .write_ptr? => "writing through a pointer",
             .intrinsic_op? => "intrinsic call",
+            .builtin_op? => "builtin call",
             .effect_request? => "effect request",
             .call? => "function call",
             _ => "",

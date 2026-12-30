@@ -1338,6 +1338,9 @@ impl<'a> VerifyCtx<'a> {
                     self.check_term(location, c, binder_depth);
                 }
             }
+            TermData::ValBuiltinAttr { payload, .. } => {
+                self.check_term(location, payload, binder_depth);
+            }
         }
     }
 

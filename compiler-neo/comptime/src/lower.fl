@@ -269,8 +269,14 @@ fn lower_call(inst: Inst, op: RawOp, c: luna_body_ir.CallExpr) -> !ComptimeErr S
             args = arguments;
         },
 
-        .intrinsic { family: _, variant: _, checked_op, inputs } => {
-            i.x = checked_op.ok_or(ComptimeErr.UnsupportedOp)!;
+        .builtin_call { operation, inputs, ... } => {
+            i.x = operation.code();
+            args = inputs;
+        },
+
+        .intrinsic { family, variant, inputs } => {
+            i.x = family.raw_u32();
+            other = variant;
             args = inputs;
         },
 

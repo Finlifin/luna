@@ -31,7 +31,7 @@
 种子插入 1 到 32，合并后将 32 降到 0。逐个弹出并按从 1 开始的序号加权求和，
 得到 `10912`。另有 4096 步双队列线性扫描对拍和三种修复的定向测试。
 满容量判定调用 `is_none()`，泛型分配器上下文直接匹配可选票据仍复现
-[可选归属句柄宽度问题](../../../issues/gc-gsam-niche/README.md)。
+[可选归属句柄宽度问题](../../../issues/0445-optional-owner-handle-icmp-width-mismatch/README.md)。
 
 ## DS-11 · 64 位有序集合
 
@@ -48,7 +48,7 @@
 以 257 为基数按 u64 回绕追加，得到 `4071891552026672801`。
 随机命令同时与独立有序集合对拍。
 
-[递归宽度交付问题](../../../issues/gc-veb-recursive-width/README.md)
+[递归宽度交付问题](../../../issues/0432-recursive-method-loses-comptime-width/README.md)
 记录了位置参数和方法子句的区别。这里用显式子句特化各层。
 
 ## DS-12 · 静态 Fusion Tree
@@ -83,7 +83,7 @@
 
 种子 13 的 500 步集合操作与四个 64 位字的独立位表对照。另测 12 种树高的布局双射、
 2048 个极值附近的连续插入和反向缩容。三分配器与编译期参考核对元素和值 1408。
-[F13 优化属性](../../../issues/gc-wavelet-pipeline/README.md)仍挂起。
+[F13 优化属性](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md)仍挂起。
 
 ## DS-14 · 自适应基数树
 
@@ -102,7 +102,7 @@ Node48 用 256 字节目录定位子槽，Node256 直接索引。升级或缩小
 种子 14 的 500 步与独立整数编码表对照。额外往返两次完整 256 个分支，
 逐次校验删除与缩小，覆盖重复槽、不同深度的前缀及误命中的拒绝。
 三分配器与编译期公式对照 64 个分支的删除加权值 43680。
-[F13 优化属性](../../../issues/gc-wavelet-pipeline/README.md)仍挂起。
+[F13 优化属性](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md)仍挂起。
 
 ## DS-15 · 分段几何学习索引
 
@@ -121,7 +121,7 @@ Node48 用 256 字节目录定位子槽，Node256 直接索引。升级或缩小
 种子 15 的 500 个随机输入与线性扫描对照，另在 1024 组间距序列上穷举所有点对约束，
 核对每段的可行性和最大性。测试覆盖 4096 键多层、全宽间隔、静态表的所有间隙及拒绝输入。
 三分配器与编译期枚举核对 64 个查询的秩和 1619。
-[F13 优化属性](../../../issues/gc-wavelet-pipeline/README.md)仍挂起。
+[F13 优化属性](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md)仍挂起。
 
 ## 参考来源
 

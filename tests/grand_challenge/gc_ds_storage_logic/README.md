@@ -103,7 +103,7 @@ x86 上以连续的 0 至 n−1 为成员，n 至 2n−1 为非成员做额外�
 `Diagram.robdd(width)` 和 `Diagram.zdd(width)` 支持 0 到 64 个变量。
 归属句柄 `Edge` 用 32 位编号，最高位表示极性。内部 `Wire` 采用离散布局，
 保留全一编码，`?Wire` 和 `Wire` 均为四字节。外部 `?Edge` 的布局和跨错误行返回
-仍有[独立阻塞](../../../issues/gc-bdd-optional-abi/README.md)。变量越界报告 DiagramErr。
+仍有[独立阻塞](../../../issues/0444-optional-owner-handle-layout-and-error-abi-mismatch/README.md)。变量越界报告 DiagramErr。
 `reject/ds_48` 检查跨实例误用。
 
 唯一表按变量及两条出边驻留节点。ROBDD 消去相等分支并归一化高边极性，

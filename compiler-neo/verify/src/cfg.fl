@@ -1341,12 +1341,7 @@ impl Builder {
                 self.series(body, environments, 1usize)!;
             },
 
-            .intrinsic {
-                family: _,
-                variant: _,
-                checked_op: _,
-                inputs,
-            } => self.series(body, inputs, 1usize)!,
+            .intrinsic { inputs, ... } or .builtin_call { inputs, ... } => self.series(body, inputs, 1usize)!,
             .dyn_cast { value, env_args, ... } => {
                 self.append(value)!;
                 self.series(body, env_args, 1usize)!;

@@ -1171,7 +1171,17 @@ impl:exprs FlowLowerer {
             .return_op(maybe_val) => self.lower_return_expr(rid, maybe_val, span, inst)!,
             .call_direct(c) => self.lower_call_direct(rid, c, ty, span, inst)!,
             .call_indirect(ind) => self.lower_call_indirect(rid, ind, ty, span, inst)!,
-            .intrinsic(call) => self.lower_intrinsic(rid, inst, call, ty, span)!,
+            .host_call(call) or .builtin_call(call) => self.lower_intrinsic(rid, inst, call, ty, span)!,
+            .intrinsic(_) => {
+                luna_fcu.report_codegen_failure(
+                    self.fc.*,
+                    self.unit.*.key.decl.*,
+                    "native intrinsic lowering",
+                    "unprojected intrinsic tag is not supported by the host pipeline",
+                    .at = span,
+                );
+                return error LoweringErr.InvalidLowering;
+            },
             .dyn_call(dc) => self.lower_dyn_call(rid, dc, ty, span, inst)!,
             .dyn_cast(dc) => self.lower_dyn_cast(rid, dc, ty, span, inst)!,
             .int_neg(src) if wide_integer(ty.term()) => {

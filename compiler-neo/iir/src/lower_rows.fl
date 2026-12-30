@@ -476,7 +476,7 @@ test closed_identity_decisions_preserve_distinct_carriers {
 }
 
 test instance_evaluates_recursive_comptime_arithmetic_width_div_two {
-    -- gc-veb-recursive-width parity: evaluate comptime integer arithmetic (`width / 2`,
+    -- Issue 0432: evaluate comptime integer arithmetic (`width / 2`,
     -- `width <= 1`, `width == 2`), bitwise shifts (`bitvec` slice + concat), and recursive
     -- `pure comptime fn` helper calls through the unified `luna_comptime` VM!
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
@@ -506,8 +506,9 @@ test instance_evaluates_recursive_comptime_arithmetic_width_div_two {
             .unwrap();
     let hw_read = hb.push_expr(RawOp.local, h_w.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_usize));
     let h_one = hb.push_expr(RawOp.lit_u64, 1u64, TypeRef.pure_core(TermId.ty_usize));
+    std.panic.assert(fc.ref.host_bindings.bind(next_width_decl, 0u32, .wrapping_shr));
     let shr_ops = [
-        luna_body_ir.BodyOperand.word(TermId.ty_usize.raw_u32()),
+        luna_body_ir.BodyOperand.decl(next_width_decl),
         .word(0u32),
         .word(2u32),
         .expr(hw_read),
@@ -517,7 +518,7 @@ test instance_evaluates_recursive_comptime_arithmetic_width_div_two {
         hb
             .packet_expr(
                 RawOp.intrinsic_op,
-                .word(luna_body_ir.IntrinsicOperation.wrapping_shr.code()),
+                .absent,
                 shr_ops.as_slice(),
                 TypeRef.pure_core(TermId.ty_usize),
             )

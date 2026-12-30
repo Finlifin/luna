@@ -30,7 +30,7 @@ pub struct VerifyFlags {
     pub affine_once_verified: bool,
     pub needs_drop_glue: bool,
     pub has_drop_across_unwind: bool,
-    pub _reserved: u17,
+    pub _reserved: BitVec<17>,
 }
 
 impl Clone for VerifyFlags {
@@ -64,7 +64,7 @@ impl VerifyFlags {
         affine_once_verified: false,
         needs_drop_glue: false,
         has_drop_across_unwind: false,
-        _reserved: 0u17,
+        _reserved: 0,
     }
 }
 
@@ -109,22 +109,22 @@ impl VerifyFlags {
 
     pub pure fn from_bits(value: u32) -> Self {
         Self {
-            is_pure: value'bitvec[0..1].as(u1) != 0u1,
-            is_unsafe: value'bitvec[1..2].as(u1) != 0u1,
-            is_spec: value'bitvec[2..3].as(u1) != 0u1,
-            has_text_provenance: value'bitvec[3..4].as(u1) != 0u1,
-            terminates: value'bitvec[4..5].as(u1) != 0u1,
-            no_trap_or_unwind: value'bitvec[5..6].as(u1) != 0u1,
-            no_free: value'bitvec[6..7].as(u1) != 0u1,
-            no_sync: value'bitvec[7..8].as(u1) != 0u1,
-            may_abort_oom: value'bitvec[8..9].as(u1) != 0u1,
-            has_non_direct_effect: value'bitvec[9..10].as(u1) != 0u1,
-            has_dynamic_call: value'bitvec[10..11].as(u1) != 0u1,
-            conservative_fallback: value'bitvec[11..12].as(u1) != 0u1,
-            affine_once_verified: value'bitvec[12..13].as(u1) != 0u1,
-            needs_drop_glue: value'bitvec[13..14].as(u1) != 0u1,
-            has_drop_across_unwind: value'bitvec[14..15].as(u1) != 0u1,
-            _reserved: value'bitvec[15..32].as(u17),
+            is_pure: value'bitvec[0..1].bool(),
+            is_unsafe: value'bitvec[1..2].bool(),
+            is_spec: value'bitvec[2..3].bool(),
+            has_text_provenance: value'bitvec[3..4].bool(),
+            terminates: value'bitvec[4..5].bool(),
+            no_trap_or_unwind: value'bitvec[5..6].bool(),
+            no_free: value'bitvec[6..7].bool(),
+            no_sync: value'bitvec[7..8].bool(),
+            may_abort_oom: value'bitvec[8..9].bool(),
+            has_non_direct_effect: value'bitvec[9..10].bool(),
+            has_dynamic_call: value'bitvec[10..11].bool(),
+            conservative_fallback: value'bitvec[11..12].bool(),
+            affine_once_verified: value'bitvec[12..13].bool(),
+            needs_drop_glue: value'bitvec[13..14].bool(),
+            has_drop_across_unwind: value'bitvec[14..15].bool(),
+            _reserved: value'bitvec[15..32],
         }
     }
 }

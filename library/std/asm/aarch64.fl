@@ -15,7 +15,10 @@
     - `dc_cvau` / `ic_ivau`: data-cache clean to PoU and instruction-cache
       invalidate to PoU for W^X trampoline and JIT code publication.
 -}
+use bindings.host_intrinsic_aarch64;
+
 ^attrs.compilation.intrinsic_enum
+^host_intrinsic_aarch64
 pub enum AArch64 {
     -- Linux AArch64 raw syscalls (nr in x8; args in x0..x5; returns i64 in x0).
     svc0,

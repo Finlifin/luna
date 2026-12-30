@@ -25,7 +25,7 @@ use luna_iir.{
     FunctionLinkAttrs,
     IirInstId,
     IirUnit,
-    IntrinsicOperation,
+    HostOperation,
     MonoKey,
     PhysicalCodegenKey,
     RawIirOp,
@@ -285,7 +285,7 @@ test layer2_safety_scan_and_target_string_attributes {
         readnone_mem: true,
         readonly_mem: true,
         has_capturing_effect: false,
-        _pad: 0u1,
+        _pad: 0,
     }
 
     let make_unit = |decl_idx: u32, ret: TypeId| -> IirUnit {
@@ -330,16 +330,16 @@ test layer2_safety_scan_and_target_string_attributes {
                     nocapture: false,
                     nonnull: false,
                     dereferenceable: false,
-                    _pad: 0u2,
+                    _pad: 0,
                 },
                 by_move: false,
             },
         );
     let p_local = u_vol.append(RawIirOp.local, 0u64, ptr_u32, e, s);
     let v_inputs = [p_local];
-    let v_aux = [intr_family.raw_u32(), 1u32, IntrinsicOperation.mem_volatile_read.code(), 0u32];
+    let v_aux = [intr_family.raw_u32(), 1u32, HostOperation.mem_volatile_read.code(), 0u32];
     let v_pkt = u_vol.encode(v_inputs.as_slice(), v_aux.as_slice());
-    u_vol.root = u_vol.append(RawIirOp.intrinsic_op, v_pkt, u32_ty, e, s);
+    u_vol.root = u_vol.append(RawIirOp.host_op, v_pkt, u32_ty, e, s);
     u_vol.refresh_hash(pool.ref);
 
     -- 2: runtime_check (may trap -> Layer-2 must block willreturn & memory(none))
@@ -1473,7 +1473,7 @@ test aapcs64_hfa_hva_and_packed_non_hfa_abi_classification {
                     nocapture: false,
                     nonnull: false,
                     dereferenceable: false,
-                    _pad: 0u2,
+                    _pad: 0,
                 },
                 by_move: false,
             },
@@ -1539,7 +1539,7 @@ test aapcs64_sret_thunks_and_darwin_small_int_extensions {
         nocapture: false,
         nonnull: false,
         dereferenceable: false,
-        _pad: 0u2,
+        _pad: 0,
     }
     u
         .params
@@ -1819,7 +1819,7 @@ test ir_quality_attributes_alignment_float_minmax_and_effect_fast_path {
                 nocapture: false,
                 nonnull: false,
                 dereferenceable: false,
-                _pad: 0u2,
+                _pad: 0,
             },
             by_move: false,
         },
@@ -1829,8 +1829,8 @@ test ir_quality_attributes_alignment_float_minmax_and_effect_fast_path {
     let lo =
         u
             .append(
-                RawIirOp.intrinsic_op,
-                u.encode([a, b].as_slice(), [family.raw_u32(), 1u32, IntrinsicOperation.float_min.code(), 0u32].as_slice()),
+                RawIirOp.host_op,
+                u.encode([a, b].as_slice(), [family.raw_u32(), 1u32, HostOperation.float_min.code(), 0u32].as_slice()),
                 f32_ty,
                 e,
                 s,
@@ -1838,8 +1838,8 @@ test ir_quality_attributes_alignment_float_minmax_and_effect_fast_path {
     let hi =
         u
             .append(
-                RawIirOp.intrinsic_op,
-                u.encode([lo, b].as_slice(), [family.raw_u32(), 2u32, IntrinsicOperation.float_max.code(), 0u32].as_slice()),
+                RawIirOp.host_op,
+                u.encode([lo, b].as_slice(), [family.raw_u32(), 2u32, HostOperation.float_max.code(), 0u32].as_slice()),
                 f32_ty,
                 e,
                 s,

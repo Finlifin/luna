@@ -945,6 +945,9 @@ pub fn term_has_bound_or_hole(pool: &SemanticPool, root: TermId) -> bool {
                 stack.push(ty);
                 stack.extend(captures);
             }
+            TermData::ValBuiltinAttr { payload, .. } => {
+                stack.push(payload);
+            }
             TermData::Primitive(_)
             | TermData::DomainMarker(_)
             | TermData::Rigid { .. }

@@ -282,7 +282,7 @@ where
                                     self.release_use(l_guard);
                                     return error e;
                                 }
-                                let r2 = self.code.try_shl_ri8(Gpr64.r11, 16u6);
+                                let r2 = self.code.try_shl_ri8(Gpr64.r11, 16);
                                 if r2 is error e do {
                                     self.regs.unlock_reg(d_guard);
                                     self.release_use(l_guard);
@@ -312,7 +312,7 @@ where
                                     self.release_use(l_guard);
                                     return error e;
                                 }
-                                let r2 = self.code.try_shl_ri8(Gpr64.r11, 24u6);
+                                let r2 = self.code.try_shl_ri8(Gpr64.r11, 24);
                                 if r2 is error e do {
                                     self.regs.unlock_reg(d_guard);
                                     self.release_use(l_guard);
@@ -410,7 +410,7 @@ where
             self.release_use(l_guard);
             return error e;
         }
-        let shifts = [1u6, 2u6, 4u6, 8u6, 16u6, 32u6];
+        let shifts: Array<BitVec<6>, 6> = [1, 2, 4, 8, 16, 32];
         for si in 0usize..6usize {
             let m1 = self.code.try_mov_rr64(Gpr64.r11, dst_reg);
             if m1 is error e do {
@@ -588,7 +588,7 @@ where
             self.release_use(l_guard);
             return error e;
         }
-        let sh6 = sh'bitvec[0..6].as(u6);
+        let sh6 = sh'bitvec[0..6];
         let r_sh = bin_op match {
             .bit_shl => self.code.try_shl_ri8(dst_reg, sh6),
             .bit_shr => self.code.try_shr_ri8(dst_reg, sh6),
@@ -614,16 +614,16 @@ where
             },
             div_w == 16u32 => {
                 if is_signed {
-                    self.code.try_shl_ri8(reg, 48u6)!;
-                    self.code.try_sar_ri8(reg, 48u6)!;
+                    self.code.try_shl_ri8(reg, 48)!;
+                    self.code.try_sar_ri8(reg, 48)!;
                 } else {
                     self.code.try_movzx_r64_r16(reg, reg)!;
                 }
             },
             div_w == 8u32 => {
                 if is_signed {
-                    self.code.try_shl_ri8(reg, 56u6)!;
-                    self.code.try_sar_ri8(reg, 56u6)!;
+                    self.code.try_shl_ri8(reg, 56)!;
+                    self.code.try_sar_ri8(reg, 56)!;
                 } else {
                     self.code.try_movzx_r64_r8(reg, reg)!;
                 }
@@ -1027,9 +1027,9 @@ where
                     return error e;
                 }
                 let r3 = if bin_op == .int_mulhi_u32 {
-                    self.code.try_shr_ri8(dst_reg, 32u6)
+                    self.code.try_shr_ri8(dst_reg, 32)
                 } else {
-                    self.code.try_sar_ri8(dst_reg, 32u6)
+                    self.code.try_sar_ri8(dst_reg, 32)
                 }
                 self.regs.unlock_reg(d_guard);
                 self.release_use(r_guard);
@@ -1700,7 +1700,7 @@ where
                 return error e;
             }
             if shift_bits > 0u32 {
-                let r2 = self.code.try_shr_ri8(dst_reg, shift_bits'bitvec[0..6].as(u6));
+                let r2 = self.code.try_shr_ri8(dst_reg, shift_bits'bitvec[0..6]);
                 if r2 is error e do {
                     self.regs.unlock_reg(d_guard);
                     self.release_use(s_guard);
@@ -1776,7 +1776,7 @@ where
                 self.release_use(g0);
                 return error e;
             }
-            let r2 = self.code.try_shl_ri8(dst_reg, lo_bits'bitvec[0..6].as(u6));
+            let r2 = self.code.try_shl_ri8(dst_reg, lo_bits'bitvec[0..6]);
             if r2 is error e do {
                 self.regs.unlock_reg(d_guard);
                 self.release_use(g1);
@@ -1862,7 +1862,7 @@ where
                     return error e;
                 }
                 if start_bits > 0u32 {
-                    let i3 = self.code.try_shl_ri8(Gpr64.r11, start_bits'bitvec[0..6].as(u6));
+                    let i3 = self.code.try_shl_ri8(Gpr64.r11, start_bits'bitvec[0..6]);
                     if i3 is error e do {
                         self.regs.unlock_reg(d_guard);
                         self.release_use(g1);

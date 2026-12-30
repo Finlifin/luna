@@ -16,7 +16,6 @@ use luna_body_ir.{
     BodyOperand,
     BodyWitnessRecord,
     ExprId,
-    IntrinsicOperation,
     LocalIdx,
     LocalMeta,
     MatchArm,
@@ -637,6 +636,7 @@ test wave9_interprocedural_nocapture_propagation_and_ptr_addr {
     --    while preserving `memory_effect == 0` (no memory reads/writes).
     let addr_fn = fc.decls.add();
     let fam = fc.decls.add();
+    std.panic.assert(fc.host_bindings.bind(fam, 1u32, .mem_ptr_addr));
     var b_addr = BodyIrBuilder.new(addr_fn);
     let p0 = b_addr.push_local(param_meta(ptr_u8)).unwrap();
     let r0 = b_addr.local_read(p0).unwrap();
@@ -645,7 +645,7 @@ test wave9_interprocedural_nocapture_propagation_and_ptr_addr {
         b_addr
             .packet_expr(
                 RawOp.intrinsic_op,
-                .word(IntrinsicOperation.mem_ptr_addr.code()),
+                .absent,
                 pkt_addr.as_slice(),
                 usize_t,
             )
@@ -708,7 +708,7 @@ test wave9_interprocedural_nocapture_propagation_and_ptr_addr {
         b_gc
             .packet_expr(
                 RawOp.intrinsic_op,
-                .word(IntrinsicOperation.mem_ptr_addr.code()),
+                .absent,
                 pkt_gc.as_slice(),
                 usize_t,
             )
@@ -1454,6 +1454,9 @@ test continuation_intrinsics_enforce_effects_escape_and_read_only_metadata {
     var pt = PerThread<fc>.new(0u16);
     var ov = ImplOverlay.new();
     let cont_decl = fc.decls.add();
+    std.panic.assert(fc.host_bindings.bind(cont_decl, 2u32, .cont_crosses_c_frame));
+    std.panic.assert(fc.host_bindings.bind(cont_decl, 4u32, .cont_ev_capture_slice));
+    std.panic.assert(fc.host_bindings.bind(cont_decl, 0u32, .cont_resume_raw));
     let ptr_cont = ptr_of(fc, TermId.ty_continuation);
     let ptr_usize = ptr_of(fc, TermId.ty_usize);
 
@@ -1467,7 +1470,7 @@ test continuation_intrinsics_enforce_effects_escape_and_read_only_metadata {
         b1
             .packet_expr(
                 RawOp.intrinsic_op,
-                .word(IntrinsicOperation.cont_crosses_c_frame.code()),
+                .absent,
                 pkt1.as_slice(),
                 ty(TermId.ty_bool),
             )
@@ -1502,7 +1505,7 @@ test continuation_intrinsics_enforce_effects_escape_and_read_only_metadata {
         b2
             .packet_expr(
                 RawOp.intrinsic_op,
-                .word(IntrinsicOperation.cont_ev_capture_slice.code()),
+                .absent,
                 pkt2.as_slice(),
                 ty(TermId.ty_void),
             )
@@ -1539,7 +1542,7 @@ test continuation_intrinsics_enforce_effects_escape_and_read_only_metadata {
         b3
             .packet_expr(
                 RawOp.intrinsic_op,
-                .word(IntrinsicOperation.cont_resume_raw.code()),
+                .absent,
                 pkt3.as_slice(),
                 ty(TermId.ty_usize),
             )
@@ -3349,6 +3352,8 @@ test wave18_manually_drop_intrinsics_are_pure_value_transfers_preserving_origins
     var pt = PerThread<fc>.new(0u16);
     let ov = ImplOverlay.new();
     let fam = fc.decls.add();
+    std.panic.assert(fc.host_bindings.bind(fam, 1u32, .mem_manually_drop_wrap));
+    std.panic.assert(fc.host_bindings.bind(fam, 2u32, .mem_manually_drop_unwrap));
     let ptr_u8 = ty(TermId.ty_ptr_u8);
     let eff_ty = ty(TermId.ty_memory_effect);
 
@@ -3374,7 +3379,7 @@ test wave18_manually_drop_intrinsics_are_pure_value_transfers_preserving_origins
         b1
             .packet_expr(
                 RawOp.intrinsic_op,
-                .word(IntrinsicOperation.mem_manually_drop_wrap.code()),
+                .absent,
                 [BodyOperand.decl(fam), .word(1u32), .word(1u32), .expr(r0)].as_slice(),
                 ptr_u8,
             )
@@ -3383,8 +3388,8 @@ test wave18_manually_drop_intrinsics_are_pure_value_transfers_preserving_origins
         b1
             .packet_expr(
                 RawOp.intrinsic_op,
-                .word(IntrinsicOperation.mem_manually_drop_unwrap.code()),
-                [BodyOperand.decl(fam), .word(1u32), .word(1u32), .expr(wrap1)].as_slice(),
+                .absent,
+                [BodyOperand.decl(fam), .word(2u32), .word(1u32), .expr(wrap1)].as_slice(),
                 ptr_u8,
             )
             .unwrap();
@@ -3422,7 +3427,7 @@ test wave18_manually_drop_intrinsics_are_pure_value_transfers_preserving_origins
         b2
             .packet_expr(
                 RawOp.intrinsic_op,
-                .word(IntrinsicOperation.mem_manually_drop_wrap.code()),
+                .absent,
                 [BodyOperand.decl(fam), .word(1u32), .word(1u32), .expr(addr)].as_slice(),
                 ptr_u8,
             )
@@ -3431,8 +3436,8 @@ test wave18_manually_drop_intrinsics_are_pure_value_transfers_preserving_origins
         b2
             .packet_expr(
                 RawOp.intrinsic_op,
-                .word(IntrinsicOperation.mem_manually_drop_unwrap.code()),
-                [BodyOperand.decl(fam), .word(1u32), .word(1u32), .expr(wrap2)].as_slice(),
+                .absent,
+                [BodyOperand.decl(fam), .word(2u32), .word(1u32), .expr(wrap2)].as_slice(),
                 ptr_u8,
             )
             .unwrap();
@@ -8689,6 +8694,7 @@ test wave30a_isolated_direct_stack_local_separation_and_wide_struct_projection {
     -- and `is_isolated_indirect(.stack(s).*) == false`, forcing separation through `is_isolated_direct(d)`.)
     let ptr_ptr_u64 = ptr_of(fc, ptr_u64.core);
     let addr_fam = fc.decls.add(.exported = true);
+    std.panic.assert(fc.host_bindings.bind(addr_fam, 1u32, .mem_ptr_addr));
     -- Recheck fresh, escaped and identical addresses under default effects.
     for iteration in 0u32..14u32 {
         let mode = iteration match {
@@ -8786,7 +8792,7 @@ test wave30a_isolated_direct_stack_local_separation_and_wide_struct_projection {
                     b
                         .packet_expr(
                             RawOp.intrinsic_op,
-                            .word(IntrinsicOperation.mem_ptr_addr.code()),
+                            .absent,
                             pkt.as_slice(),
                             ty(TermId.ty_usize),
                         )

@@ -735,6 +735,7 @@ fn temporary_use(body: *BodyIr, parent: ExprId, op: RawOp, child: ExprId) -> !Ve
         .call_simple
         or .call
         or .intrinsic_op
+        or .builtin_op
         or .dyn_call
         or .call_trait_witness
         or .effect_request

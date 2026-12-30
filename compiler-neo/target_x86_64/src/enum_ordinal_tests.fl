@@ -327,7 +327,7 @@ fn lower_enum_index_from_iir(
                     nocapture: true,
                     nonnull: true,
                     dereferenceable: true,
-                    _pad: 0u2,
+                    _pad: 0,
                 },
                 by_move: false,
             },

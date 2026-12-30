@@ -850,3 +850,80 @@ const bounded_stack_bytes_operation: pure comptime fn(comptime F: Type, F) -> ?u
 pub pure comptime fn bounded_stack_bytes(entry_fn: F) -> ?usize where F: Type {
     bounded_stack_bytes_operation(F, entry_fn)
 }
+
+-- Package-private host pipeline intrinsic enum anchors (never re-exported).
+typealias BuiltinAttrObject = .Object'builtin;
+const host_intrinsic_scalar: BuiltinAttrObject = .host_intrinsic_scalar'builtin;
+const host_intrinsic_memory: BuiltinAttrObject = .host_intrinsic_memory'builtin;
+const host_intrinsic_atomic: BuiltinAttrObject = .host_intrinsic_atomic'builtin;
+const host_intrinsic_control: BuiltinAttrObject = .host_intrinsic_control'builtin;
+const host_intrinsic_continuation: BuiltinAttrObject = .host_intrinsic_continuation'builtin;
+
+-- Package-private language-item declaration anchors (never re-exported).
+const lang_linear: BuiltinAttrObject = .lang_linear'builtin;
+const lang_once: BuiltinAttrObject = .lang_once'builtin;
+const lang_clone: BuiltinAttrObject = .lang_clone'builtin;
+const lang_copy: BuiltinAttrObject = .lang_copy'builtin;
+const lang_drop: BuiltinAttrObject = .lang_drop'builtin;
+const lang_default: BuiltinAttrObject = .lang_default'builtin;
+const lang_option_case: BuiltinAttrObject = .lang_option_case'builtin;
+const lang_list_pattern_view: BuiltinAttrObject = .lang_list_pattern_view'builtin;
+const lang_stable_list_pattern_view: BuiltinAttrObject = .lang_stable_list_pattern_view'builtin;
+const lang_list_pattern_view_endless: BuiltinAttrObject = .lang_list_pattern_view_endless'builtin;
+const lang_stable_list_pattern_view_endless: BuiltinAttrObject = .lang_stable_list_pattern_view_endless'builtin;
+const lang_range_pattern_view: BuiltinAttrObject = .lang_range_pattern_view'builtin;
+const lang_stable_range_pattern_view: BuiltinAttrObject = .lang_stable_range_pattern_view'builtin;
+const lang_concat_pattern_view: BuiltinAttrObject = .lang_concat_pattern_view'builtin;
+const lang_stable_concat_pattern_view: BuiltinAttrObject = .lang_stable_concat_pattern_view'builtin;
+const lang_map_pattern_view: BuiltinAttrObject = .lang_map_pattern_view'builtin;
+const lang_stable_map_pattern_view: BuiltinAttrObject = .lang_stable_map_pattern_view'builtin;
+const lang_struct_pattern_view: BuiltinAttrObject = .lang_struct_pattern_view'builtin;
+const lang_stable_struct_pattern_view: BuiltinAttrObject = .lang_stable_struct_pattern_view'builtin;
+const lang_variant_pattern_view: BuiltinAttrObject = .lang_variant_pattern_view'builtin;
+const lang_stable_variant_pattern_view: BuiltinAttrObject = .lang_stable_variant_pattern_view'builtin;
+const lang_handle_error: BuiltinAttrObject = .lang_handle_error'builtin;
+const lang_handle_effect: BuiltinAttrObject = .lang_handle_effect'builtin;
+const lang_handle_capturing_effect: BuiltinAttrObject = .lang_handle_capturing_effect'builtin;
+const lang_await: BuiltinAttrObject = .lang_await'builtin;
+const lang_async_runtime: BuiltinAttrObject = .lang_async_runtime'builtin;
+const lang_implicit_passing: BuiltinAttrObject = .lang_implicit_passing'builtin;
+const lang_variadic_collector: BuiltinAttrObject = .lang_variadic_collector'builtin;
+const lang_extended_variadic_collector: BuiltinAttrObject = .lang_extended_variadic_collector'builtin;
+const lang_try_variadic_collector: BuiltinAttrObject = .lang_try_variadic_collector'builtin;
+const lang_literal_into: BuiltinAttrObject = .lang_literal_into'builtin;
+const lang_memory_view_trait: BuiltinAttrObject = .lang_memory_view_trait'builtin;
+const lang_eq: BuiltinAttrObject = .lang_eq'builtin;
+const lang_ord: BuiltinAttrObject = .lang_ord'builtin;
+const lang_add: BuiltinAttrObject = .lang_add'builtin;
+const lang_sub: BuiltinAttrObject = .lang_sub'builtin;
+const lang_mul: BuiltinAttrObject = .lang_mul'builtin;
+const lang_div: BuiltinAttrObject = .lang_div'builtin;
+const lang_rem: BuiltinAttrObject = .lang_rem'builtin;
+const lang_lt: BuiltinAttrObject = .lang_lt'builtin;
+const lang_gt: BuiltinAttrObject = .lang_gt'builtin;
+const lang_neg: BuiltinAttrObject = .lang_neg'builtin;
+const lang_not: BuiltinAttrObject = .lang_not'builtin;
+const lang_implies: BuiltinAttrObject = .lang_implies'builtin;
+const lang_index: BuiltinAttrObject = .lang_index'builtin;
+const lang_iterator: BuiltinAttrObject = .lang_iterator'builtin;
+const lang_into_iterator: BuiltinAttrObject = .lang_into_iterator'builtin;
+const lang_add_assign: BuiltinAttrObject = .lang_add_assign'builtin;
+const lang_sub_assign: BuiltinAttrObject = .lang_sub_assign'builtin;
+const lang_mul_assign: BuiltinAttrObject = .lang_mul_assign'builtin;
+const lang_div_assign: BuiltinAttrObject = .lang_div_assign'builtin;
+const lang_rem_assign: BuiltinAttrObject = .lang_rem_assign'builtin;
+const lang_range_end: BuiltinAttrObject = .lang_range_end'builtin;
+const lang_range: BuiltinAttrObject = .lang_range'builtin;
+const lang_range_inclusive: BuiltinAttrObject = .lang_range_inclusive'builtin;
+const lang_range_from: BuiltinAttrObject = .lang_range_from'builtin;
+const lang_range_to: BuiltinAttrObject = .lang_range_to'builtin;
+const lang_range_to_inclusive: BuiltinAttrObject = .lang_range_to_inclusive'builtin;
+const lang_range_full: BuiltinAttrObject = .lang_range_full'builtin;
+const lang_slice: BuiltinAttrObject = .lang_slice'builtin;
+const lang_async_handle: BuiltinAttrObject = .lang_async_handle'builtin;
+const lang_async_scope_guard: BuiltinAttrObject = .lang_async_scope_guard'builtin;
+const lang_async_runtime_ops: BuiltinAttrObject = .lang_async_runtime_ops'builtin;
+const lang_call_context: BuiltinAttrObject = .lang_call_context'builtin;
+const lang_call_description: BuiltinAttrObject = .lang_call_description'builtin;
+const lang_runtime_abort: BuiltinAttrObject = .lang_runtime_abort'builtin;
+const lang_async_spawn_task: BuiltinAttrObject = .lang_async_spawn_task'builtin;

@@ -1,7 +1,8 @@
 {-
     DeclTable contains 21-word local records followed by field (term, name/visibility) pairs,
     associated DeclIds and u64 layout offsets. Word 20 carries the full
-    31-bit ABI or builtin-callable disk symbol index (u32.MAX when absent).
+    31-bit ABI disk symbol index (u32.MAX when absent); bits 8..=31 of `flags`
+    carry the unified closed `BuiltinId` (0 when absent).
     All references are disk handles except image-local symbol and module
     indices. The cold source record carries header and body digests
     independently.
@@ -13,7 +14,7 @@ use flimg_reader.{MappedFlimg, uint}
 use flimg_swiss.{Swiss, export_hash}
 use flimg_terms.{TermPlan, decode_term_in}
 use flimg_writer.Section;
-use luna_base.{DeclId, Digest128, ExtraSlice, StringPool, SymId}
+use luna_base.{BuiltinId, DeclId, Digest128, ExtraSlice, StringPool, SymId}
 use luna_pool.{NicheKind, NominalKind, SemanticPool, TermId, TypeLayout}
 use mmap_kit.ReadView;
 use std.mem.Allocator;
@@ -70,6 +71,9 @@ const INHERENT_MEMBER: u32 = 262144u32;
 -- declaration and field. Old readers reject the nonzero role bit.
 const ALIGNMENT: u32 = 1048576u32;
 
+-- Bits 8..=31 of the `flags` word carry the unified closed `BuiltinId` (0 = none).
+const BUILTIN_ID_SHIFT: u32 = 256u32;
+
 fn alignment_words(count: u32) -> !FlimgErr u32 {
     let n = count.checked_add(1u32).ok_or(FlimgErr.ImageTooLarge)!;
     n.checked_mul(2u32).ok_or(FlimgErr.ImageTooLarge)!
@@ -89,9 +93,26 @@ fn check_roles(raw_attributes: u32, flags: u32, abi_sym: u32, fields: u32) -> !F
                 and code != role(.transparent)
                 and (code != role(.structure) or attributes < STRUCT_DECL));
     }
-    return error FlimgErr.InvalidRecord while flags >= 256u32;
-    let is_where_template = flags >= 128u32;
-    let low_flags = flags % 128u32;
+    let raw_builtin = flags / BUILTIN_ID_SHIFT;
+    let base_flags = flags % BUILTIN_ID_SHIFT;
+    let op = flags'bitvec[3..6].as(u8);
+    return error FlimgErr.InvalidRecord while op == 7u8;
+    return error FlimgErr.InvalidRecord while abi_sym != u32.MAX and abi_sym >= 0x8000_0000u32;
+    let has_sym = abi_sym != u32.MAX;
+    if raw_builtin != 0u32 {
+        let bid? = BuiltinId.from_code(raw_builtin) else {
+            return error FlimgErr.InvalidRecord;
+        }
+        let role_code = attributes % PACKAGE_SOURCE;
+        if bid.is_intrinsic_family() and role_code != role(.enumeration) and role_code != ENCODED_ENUM {
+            return error FlimgErr.InvalidRecord;
+        }
+        if bid.is_callable_or_hook() and (op != 0u8 or has_sym or attributes % PUBLIC_MEMBER >= C_VARIADIC) {
+            return error FlimgErr.InvalidRecord;
+        }
+    }
+    let is_where_template = base_flags >= 128u32;
+    let low_flags = base_flags % 128u32;
     return error FlimgErr.InvalidRecord while is_where_template
         and (attributes >= SPEC_DECL
             or attributes % PUBLIC_MEMBER >= C_VARIADIC
@@ -106,10 +127,6 @@ fn check_roles(raw_attributes: u32, flags: u32, abi_sym: u32, fields: u32) -> !F
             or low_flags % 64u32 >= 8u32
             or abi_sym != u32.MAX
             or fields != 0u32);
-    return error FlimgErr.InvalidRecord while abi_sym != u32.MAX and abi_sym >= 0x8000_0000u32;
-    let has_sym = abi_sym != u32.MAX;
-    let op = flags'bitvec[3..6].as(u8);
-    return error FlimgErr.InvalidRecord while op == 7u8 and not has_sym;
     let is_spec = attributes % STRUCT_DECL >= SPEC_DECL;
     if attributes >= STRUCT_DECL {
         let storage = attributes % PUBLIC_MEMBER;
@@ -134,14 +151,16 @@ fn check_roles(raw_attributes: u32, flags: u32, abi_sym: u32, fields: u32) -> !F
         let other = base % STATIC_STORAGE;
         return error FlimgErr.InvalidRecord while not has_static
             or (other != 0u32 and other != PACKAGE_SOURCE)
-            or flags > 1u32
+            or base_flags > 1u32
+            or raw_builtin != 0u32
             or fields != 0u32;
     } else if base >= MODULE {
         -- A module may carry package provenance, but never a storage
         -- role, an operation ABI, a symbol payload or any runtime fields.
         let other = base % MODULE;
         return error FlimgErr.InvalidRecord while (other != 0u32 and other != PACKAGE_SOURCE)
-            or flags > 1u32
+            or base_flags > 1u32
+            or raw_builtin != 0u32
             or has_sym
             or fields != 0u32;
     } else if base >= INTRINSIC_ENUM {
@@ -413,13 +432,7 @@ fn declarations(
             flags += (op.as(u32) + 1u32) * 8u32;
         }
 
-        var payload = row.abi;
-        if row.builtin_callable is binding? do {
-            return error FlimgErr.InvalidRecord while flags >= 8u32 or payload.is_some() or row.c_variadic;
-            flags += 7u32 * 8u32;
-            payload = binding;
-        }
-        let abi_sym = payload match {
+        let abi_sym = row.abi match {
             sym? => plan.symbol(sym.raw_u32())!,
             null => u32.MAX,
         }
@@ -429,6 +442,12 @@ fn declarations(
         }
         if row.is_where_template {
             flags += 128u32;
+        }
+        if row.builtin_id is bid? do {
+            if bid.is_callable_or_hook() {
+                return error FlimgErr.InvalidRecord while flags % 64u32 >= 8u32 or row.abi.is_some() or row.c_variadic;
+            }
+            flags += bid.code() * BUILTIN_ID_SHIFT;
         }
         out.word(flags);
         let sig = table.signatures.get(i).unwrap();
@@ -1240,8 +1259,7 @@ impl:decl_access MappedFlimg {
         let abi_word = col(v, 20usize);
         var abi: ?SymId = null;
         let op = flags'bitvec[3..6].as(u8);
-        return error FlimgErr.InvalidRecord while op == 7u8 and abi_word == u32.MAX;
-
+        return error FlimgErr.InvalidRecord while op == 7u8;
         if abi_word != u32.MAX {
             abi = pool.mapped_symbol_in(self.image_idx.*, abi_word).ok_or(FlimgErr.InvalidHandle)!;
         }
@@ -1290,21 +1308,28 @@ impl:decl_access MappedFlimg {
         let without_spec = raw_attrs % SPEC_DECL;
         let public_member = without_spec >= PUBLIC_MEMBER;
         let attrs = without_spec % PUBLIC_MEMBER;
+        let raw_builtin = flags / BUILTIN_ID_SHIFT;
+        let base_flags = flags % BUILTIN_ID_SHIFT;
+        let builtin_id = if raw_builtin == 0u32 {
+            null
+        } else {
+            BuiltinId.from_code(raw_builtin).ok_or(FlimgErr.InvalidRecord)!
+        }
         let meta = DeclMeta {
             name: pool.mapped_symbol_in(self.image_idx.*, col(v, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
             module: col(v, 1usize),
-            exported: flags % 2u32 == 1u32,
-            transparent: flags % 4u32 >= 2u32,
+            exported: base_flags % 2u32 == 1u32,
+            transparent: base_flags % 4u32 >= 2u32,
             public_member: public_member,
             is_spec: is_spec,
-            is_final: (flags % 128u32) >= 64u32,
-            is_where_template: flags >= 128u32,
+            is_final: (base_flags % 128u32) >= 64u32,
+            is_where_template: base_flags >= 128u32,
             is_struct: raw_attrs % INHERENT_MEMBER >= STRUCT_DECL,
             minimum_alignment: minimum_alignment,
             has_field_alignment: has_field_alignment,
             inherent_member: raw_attrs >= INHERENT_MEMBER,
-            abi: if op == 7u8 { null } else { abi },
-            builtin_callable: if op == 7u8 { abi } else { null },
+            abi: abi,
+            builtin_id: builtin_id,
             c_variadic: attrs % INTRINSIC_ENUM >= C_VARIADIC,
             intrinsic_enum: attrs % MODULE >= INTRINSIC_ENUM,
             is_module: attrs % STATIC_STORAGE >= MODULE,
@@ -1314,7 +1339,7 @@ impl:decl_access MappedFlimg {
             value_receiver: op == 5u8,
             has_quote_params: op == 6u8,
             operation_abi: if op == 0u8 or op >= 5u8 { null } else { op - 1u8 },
-            comptime_phase: flags % 8u32 >= 4u32,
+            comptime_phase: base_flags % 8u32 >= 4u32,
             kind: kind,
             fields: fields,
             encoding: encoding,
@@ -1576,9 +1601,8 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
             );
         std.panic.assert(upstream.ref.decls.set_call_attributes(mut_static, c, false));
         let binding = upstream.ref.decls.add();
-        let symbol = upstream.ref.strings.intern("try_integer_convert").unwrap();
-        std.panic.assert(upstream.ref.decls.set_builtin_callable(binding, symbol));
-        std.panic.assert(not upstream.ref.decls.set_builtin_callable(binding, c));
+        std.panic.assert(upstream.ref.decls.set_builtin_id(binding, .rt_try_integer_convert));
+        std.panic.assert(not upstream.ref.decls.set_builtin_id(binding, .build_mode));
         let aligned = upstream.ref.decls.add();
         -- Reproduce the source constructor flag set by register_hir.
         do {
@@ -1626,7 +1650,7 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     std.panic.assert_eq(fc.field_alignment(aligned, 1usize), 16u32);
     std.panic.assert(fc.field_alignment(aligned, 2usize).is_none());
     let binding = fc.metadata(DeclId.new(9u32).unwrap()).unwrap();
-    std.panic.assert_eq(fc.ref.strings.get(binding.builtin_callable.unwrap()), "try_integer_convert");
+    std.panic.assert_eq(binding.builtin_id, BuiltinId.rt_try_integer_convert);
     std.panic.assert(binding.abi.is_none() and binding.operation_abi.is_none());
     std.panic.assert_eq(row.operation_abi, 1u8);
     std.panic.assert(fc.contract_words(DeclId.new(0u32).unwrap()).unwrap().is_none());
@@ -1755,7 +1779,22 @@ test final_headers_and_reserved_bits_are_checked_independently {
     check_roles(PACKAGE_SOURCE, 129u32, u32.MAX, 0u32).unwrap();
     std.panic.assert(check_roles(0u32, 128u32, 1u32, 0u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(0u32, 128u32, u32.MAX, 1u32) matches error FlimgErr.InvalidRecord);
+    -- Bits 8..=31 carry the unified closed `BuiltinId` (0 = none).
+    -- Intrinsic-family anchors require an enumeration role, unknown codes and retired op==7 are rejected.
+    check_roles(role(.enumeration) + INTRINSIC_ENUM, 256u32, u32.MAX, 0u32).unwrap();
+    check_roles(0u32, BuiltinId.rt_try_integer_convert.code() * BUILTIN_ID_SHIFT, u32.MAX, 0u32).unwrap();
     std.panic.assert(check_roles(0u32, 256u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(0u32, 7u32 * 8u32, 1u32, 0u32) matches error FlimgErr.InvalidRecord);
+    std
+        .panic
+        .assert(
+            check_roles(0u32, BuiltinId.build_mode.code() * BUILTIN_ID_SHIFT, 1u32, 0u32)
+                matches error FlimgErr.InvalidRecord,
+        );
+    std.panic.assert(
+        check_roles(role(.enumeration) + INTRINSIC_ENUM, 0xFFFF_0000u32, u32.MAX, 0u32)
+            matches error FlimgErr.InvalidRecord,
+    );
     std.panic.assert(check_roles(0u32, 0u32, 0x8000_0000u32, 0u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(C_VARIADIC, 0u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
 }
@@ -1987,24 +2026,22 @@ test v5_abi_and_builtin_symbol_roundtrip_above_26bit_cap {
     let path = std.fmt.format("/tmp/luna-v5-sym31-{}.flimg", std.process.id());
     let abi_hash = Digest128.hash_str("v5-sym31");
     let high_abi_disk = 70_000_000u32;
-    let high_builtin_disk = 0x7FFF_FFFEu32;
     let high_abi_live = SymId.new(70_000_001u32).unwrap();
-    let high_builtin_live = SymId.new(70_000_002u32).unwrap();
 
     var source = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let d_abi = source.ref.decls.add(.exported = true);
     std.panic.assert(source.ref.decls.set_call_attributes(d_abi, high_abi_live, true));
     std.panic.assert(source.ref.decls.set_c_variadic(d_abi));
     let d_builtin = source.ref.decls.add();
-    std.panic.assert(source.ref.decls.set_builtin_callable(d_builtin, high_builtin_live));
+    std.panic.assert(source.ref.decls.set_builtin_id(d_builtin, .build_package_metadata));
 
     let snapshot = source.ref.decls.storage.read();
     let table = unsafe { snapshot.as_ptr() }
     var plan = TermPlan.make(source.ref.pool, table.first_local()).unwrap();
 
-    -- Map the two live symbols to disk indices > 67,108,864 (old 26-bit ceiling).
+    -- Map the live ABI symbol to a disk index > 67,108,864 (old 26-bit ceiling).
+    -- Unified `BuiltinId` codes encode directly in `flags` bits 8..=31 without symbol remapping.
     let _ = plan.symbols.insert(high_abi_live.raw_u32(), high_abi_disk);
-    let _ = plan.symbols.insert(high_builtin_live.raw_u32(), high_builtin_disk);
     let (_, decls) = declarations(table, plan, luna_base.PackageId.new(0u16).unwrap()).unwrap();
 
     var archive = flimg_writer.Archive.new();
@@ -2023,21 +2060,21 @@ test v5_abi_and_builtin_symbol_roundtrip_above_26bit_cap {
     let image = image_tests.reopen(path.as_str(), bytes.ref, abi_hash).unwrap();
     std.panic.assert_eq(image.header.format_version, flimg.FLIMG_FORMAT_VERSION);
 
-    -- Verify dedicated word 20 holds full 31-bit disk symbol indices while flags stays < 64.
+    -- Verify word 20 holds full 31-bit disk symbol indices for ABI only,
+    -- and unified `BuiltinId` codes occupy `flags` bits 8..=31 with word 20 empty.
     let v0 = image.decl_view(0u32).unwrap();
     std.panic.assert(col(v0, 2usize) < 64u32);
     std.panic.assert_eq(col(v0, 20usize), high_abi_disk);
     let v1 = image.decl_view(1u32).unwrap();
-    std.panic.assert(col(v1, 2usize) < 64u32);
-    std.panic.assert_eq(col(v1, 20usize), high_builtin_disk);
+    std.panic.assert_eq(col(v1, 2usize) / BUILTIN_ID_SHIFT, BuiltinId.build_package_metadata.code());
+    std.panic.assert_eq(col(v1, 20usize), u32.MAX);
 
     -- Also verify full decode_header round-trip with live SymId > 67,108,864
-    -- via a mounted ReadonlyLane symbol remap table.
+    -- via a mounted ReadonlyLane symbol remap table (`builtin_id` needs no remap).
     var pool = SemanticPool.new();
     var sym_remap = Vec<SymId>.new();
     sym_remap.push(SymId.empty);
     sym_remap.push(high_abi_live);
-    sym_remap.push(high_builtin_live);
     let term_bytes = mmap_kit.Mapping.anonymous(64usize * 17usize + 100usize).unwrap();
     let raw_data = term_bytes.writable().unwrap();
     for i in 0usize..32usize {
@@ -2063,10 +2100,9 @@ test v5_abi_and_builtin_symbol_roundtrip_above_26bit_cap {
         _ => std.panic.panic("mount v5 sym31"),
     }
 
-    -- Re-encode with disk indices 1 and 2 mapped to live SymId(70_000_001 / 70_000_002).
+    -- Re-encode with disk index 1 mapped to live SymId(70_000_001).
     var plan2 = TermPlan.make(source.ref.pool, table.first_local()).unwrap();
     let _ = plan2.symbols.insert(high_abi_live.raw_u32(), 1u32);
-    let _ = plan2.symbols.insert(high_builtin_live.raw_u32(), 2u32);
     let (_, decls2) = declarations(table, plan2, luna_base.PackageId.new(0u16).unwrap()).unwrap();
     var archive2 = flimg_writer.Archive.new();
     archive2.add(Section.new(.import_table, 0usize)).unwrap();
@@ -2086,7 +2122,7 @@ test v5_abi_and_builtin_symbol_roundtrip_above_26bit_cap {
     std.panic.assert_eq(m0.abi, high_abi_live);
     std.panic.assert(m0.c_variadic and m0.exported and m0.comptime_phase);
     let m1 = image2.metadata(pool.ref, 1u32).unwrap();
-    std.panic.assert_eq(m1.builtin_callable, high_builtin_live);
+    std.panic.assert_eq(m1.builtin_id, BuiltinId.build_package_metadata);
     std.panic.assert(m1.abi.is_none());
 
     -- Earlier images, including the v7 collector wrapper, must be

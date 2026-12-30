@@ -629,12 +629,32 @@ impl FcuElabExecutor {
         if matches!(item.kind, OwnedItemKind::Const { .. })
             && let crate::hir_repr::OwnedExprKind::Builtin(bname) = &file.expr(*init).kind
         {
+            let builtin_pkgs = &pt.fcu.protocols.builtin_implementation_packages;
+            if !builtin_pkgs.is_empty() && !builtin_pkgs.contains(&file.pkg) {
+                return Err(crate::sigs::sig_error(
+                    pt.fcu,
+                    unit,
+                    file.file_id,
+                    file.expr(*init).span,
+                    format!(
+                        "direct `.{bname}'builtin` bindings are restricted to builtin packages"
+                    ),
+                ));
+            }
             let val = if bname == "Any" {
                 TermId::ANY_TYPE
             } else if bname == "Type" {
                 TermId::TYPE
             } else if let Some(prim) = crate::ingest::builtin_name_to_primitive(bname) {
                 pt.fcu.pool.intern_term(pt.tid, &TermKey::Primitive(prim))
+            } else if let Some(attr_id) = fcu::BuiltinAttrId::from_builtin_sym(bname) {
+                pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::ValBuiltinAttr {
+                        id: attr_id,
+                        payload: TermId::UNIT,
+                    },
+                )
             } else {
                 let bsym = pt.fcu.pool.intern_sym(pt.tid, bname);
                 let bsym_term = pt.fcu.pool.intern_term(pt.tid, &TermKey::ValSymbol(bsym));

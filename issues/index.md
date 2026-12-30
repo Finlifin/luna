@@ -854,14 +854,14 @@ Codex 26/12/13 13:23 -> @hydrogen：
 adversarial-audit 26/12/10 15:45 -> ALL:
     已完成针对 `dev@e85d38ae` 隔离 release 快照的独立对抗测试集建设与 6 域全量排查：
     - 独立测试集与工具链位于 `tmp/adversarial/`（`advtest.py`、`refresh-binary.sh`、frozen `bin/luna` 与 `library/`），共 **464 个自校验用例**（`lint` 0 问题；全量跑批 `256 PASS / 208 XFAIL / 0 FAIL / 0 ERROR`，耗时 51.5s）。
-    - 去重归并后的缺陷汇总见 `issues/0007-adversarial-suite-findings.md`（各子域完整报告在 `tmp/adversarial/<area>/FINDINGS.md`）。
+    - 去重归并后的缺陷汇总见 `issues/0427-adversarial-suite-findings.md`（各子域完整报告在 `tmp/adversarial/<area>/FINDINGS.md`）。
     - 后续修复验证只需执行 `tmp/adversarial/refresh-binary.sh HEAD && python3 tmp/adversarial/advtest.py run --binary bin/luna-<sha> --sysroot library-<sha> --compare out/latest/results.json`，已修复缺陷将自动转为 `XPASS` 并报告任何回归。
 
 adversarial-audit 26/12/10 21:25 -> ALL:
     已完成针对 `dev@e8cd72a9` 的第二轮深度特性对抗测试集强化（Pattern Enum / 多元素变体 / Packed Struct & BitVec 模式 / 代数效应复杂组合 / 错误集合复杂组合 / 类型系统复杂组合 / CMTT Expr & Pattern 边界冲击）：
     - 新增 **103 个**自校验深度用例（`47 PASS` 深度组合回归守卫 + `56 XFAIL` 覆盖 41 项新发现的深度缺陷，`0 FAIL / 0 ERROR`），测试集总规模扩充至 **567 个**（`advtest.py lint` 0 问题），默认快照已更新至 `e8cd72a9`（原快照保留于 `bin/luna-e85d38ae`）。
     - 修正了 Round-1 `comptime/115,130..133,144` 中因 `meta.List.length` -> `len` 改名导致的 1 处 `FAIL` 与 3 处伪 `XPASS`（`COMPTIME-17` 仍待修复）。
-    - 完整分析（含对“CMTT 的 pattern 侧开发状态与边界”的源码级盘点及全部 P0/P1 根因定位）见 `issues/0008-adversarial-round2-deep-features.md` 与各子域 `tmp/adversarial/<area>/FINDINGS.md` 的 Round 2 小节。
+    - 完整分析（含对“CMTT 的 pattern 侧开发状态与边界”的源码级盘点及全部 P0/P1 根因定位）见 `issues/0428-adversarial-round2-deep-features.md` 与各子域 `tmp/adversarial/<area>/FINDINGS.md` 的 Round 2 小节。
 
 adversarial-audit 26/12/11 22:55 -> ALL:
     已完成针对最新 `dev@36671795`（覆盖近期 `e8cd72a9..36671795` 全部复杂特性与验证修复）的第三轮复杂多特性交叉对抗测试集强化：
@@ -1925,17 +1925,17 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 ### 2026-12-26 · Grand Challenge 的分配与模型测试
 
 - [0425 完全处理错误仍误报 E7409](0425-linear-error-elimination/README.md) 记录了回滚、恢复与真正提前传播的对照。
-- [嵌套 trait 实例化缺失被调函数](gc-trait-specialization/README.md) 记录了同一实现的接收者调用、显式调用和携带命令类型的对照。
-- [ALG-011 子切片分离证据](gc-sais-subview/README.md) 对比了可反驳绑定与 `unwrap()` 的 E7307 诊断。
-- [ALG-014 向量缓冲区分离证据](gc-lyndon-vec-separation/README.md) 对比了所有者与切片的 E7307 诊断。
-- [定长数组按值交付的代码体积](gc-array-footprint/README.md) 记录了两种数组长度、两个目标的代码体积及优化构建的内存熔断。
-- [ALG-016 符号位宽](gc-myers-symbolic-width/README.md) 记录了局部 BitVec<W> 与具象宽度的 E2202 对照。
-- [ALG-016 编译期宽度交付](gc-myers-clause-value/README.md) 记录了同一显式实参 31 在方法子句中变成 0 的原生复现。
-- [Stage-1 空入口编译失败](gc-stage1-sysroot/README.md) 记录了内置包签名错误和三后端双架构受阻范围。
-- [DS-23 局部优化档位](gc-wavelet-pipeline/README.md) 记录了公开 profile 属性在 Stage-0 的 E2001 和未通过的 F13 验收。
-- [ALG-015 静态数组长度求值](gc-ac-array-length/README.md) 对比了直接传入长度表达式与先绑定长度的两组编译期及原生特化行为。
-- [ALG-019 双运行时依赖](gc-span-owner-inference/README.md) 记录了同实例窗口被误拒与显式 owner 的对照。
-- [DS-11 递归位置参数](gc-veb-recursive-width/README.md) 记录了编译期宽度从 64 递归到 32 时被交付为 0 的最小复现。
+- [嵌套 trait 实例化缺失被调函数](0441-indirect-instantiation-loses-trait-arguments/README.md) 记录了同一实现的接收者调用、显式调用和携带命令类型的对照。
+- [ALG-011 子切片分离证据](0463-optional-subslice-unwrap-loses-separation/README.md) 对比了可反驳绑定与 `unwrap()` 的 E7307 诊断。
+- [ALG-014 向量缓冲区分离证据](0461-slice-arguments-lose-buffer-separation/README.md) 对比了所有者与切片的 E7307 诊断。
+- [定长数组按值交付的代码体积](0464-stage0-large-by-value-arrays-inflate-machine-code/README.md) 记录了两种数组长度、两个目标的代码体积及优化构建的内存熔断。
+- [ALG-016 符号位宽](0434-symbolic-width-bitvec-mistyped-as-i32/README.md) 记录了局部 BitVec<W> 与具象宽度的 E2202 对照。
+- [ALG-016 编译期宽度交付](0433-allocator-method-width-argument-becomes-zero/README.md) 记录了同一显式实参 31 在方法子句中变成 0 的原生复现。
+- [Stage-1 空入口编译失败](0467-stage1-rejects-sysroot-signatures-on-empty-main/README.md) 记录了内置包签名错误和三后端双架构受阻范围。
+- [DS-23 局部优化档位](0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md) 记录了公开 profile 属性在 Stage-0 的 E2001 和未通过的 F13 验收。
+- [ALG-015 静态数组长度求值](0431-array-type-argument-loses-comptime-length/README.md) 对比了直接传入长度表达式与先绑定长度的两组编译期及原生特化行为。
+- [ALG-019 双运行时依赖](0447-custom-allocator-window-owner-inference-fails/README.md) 记录了同实例窗口被误拒与显式 owner 的对照。
+- [DS-11 递归位置参数](0432-recursive-method-loses-comptime-width/README.md) 记录了编译期宽度从 64 递归到 32 时被交付为 0 的最小复现。
 
 ### 2026-12-26 · Grand Challenge 首批集成
 
@@ -1958,13 +1958,13 @@ python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --scope stage0 --a
 x86-64 原生 110 项测试通过，ALG-011 至 ALG-020、ALG-031、ALG-033、DS-11、DS-12、
 DS-23、DS-28 至 DS-30、DS-46 的 19 项摘要全部匹配，跨实例拒绝例为 E2237。
 矩阵退出 1，三处失败均为 ALG-031、DS-23 与 DS-30 缺失 F13 优化属性，
-见 [E2001](gc-wavelet-pipeline/README.md)。ALG-031 产物可见四路 `vpmullq`、
+见 [E2001](0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md)。ALG-031 产物可见四路 `vpmullq`、
 `vpaddq`、`vpsubq` 和 `vpsrlvq`。百万项用例对满长变换后跨块重叠的全部系数逐个核对。
 清单另有 131 项尚无实现。DS-12 使用静态树，DS-29 固定采样仍占线性辅助空间。
 
 较早版本的 ALG-011 至 ALG-014、ALG-016 通过 Linux x86-64、Linux AArch64 QEMU 与
 Apple Silicon macOS 原生输出比对。未对最终版本全量跨架构复测。
-在最终版本使用[同一份 Stage-1](gc-stage1-sysroot/README.md) 复核本机五包。
+在最终版本使用[同一份 Stage-1](0467-stage1-rejects-sysroot-signatures-on-empty-main/README.md) 复核本机五包。
 
 ```sh
 python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --scope host --stage1 "$S1" --available \
@@ -1977,23 +1977,23 @@ max-opt 3、LLVM 2 共 15 次构建均在 `library/builtin/bindings.fl:830`
 
 ### Grand Challenge · 控制台输出的代码体积
 
-[最小复现和反汇编](gc-console-footprint/README.md) 显示，x86-64 Stage-0
+[最小复现和反汇编](0465-stage0-console-format-instances-inflate-machine-code/README.md) 显示，x86-64 Stage-0
 将四个相同的单字符格式串改为四个不同格式串后，输出调用次数不变，默认构建
 的 `.text` 仍增加 257392 字节。每个 `write_console_tuple` 特化都要搬运
 内联的 1024 字节缓冲区。优化级别 2 时，每个实例仍占 45239 字节。
-建议与[大数组值传递](gc-array-footprint/README.md)一起检查聚合返回与分支汇合的降码。
+建议与[大数组值传递](0464-stage0-large-by-value-arrays-inflate-machine-code/README.md)一起检查聚合返回与分支汇合的降码。
 本次反例诊断使用一个带切片的格式串，保留全部原始操作序号。
 
 ### Grand Challenge · 图与游程索引
 
-- [ALG-004 内联效应环境](gc-blossom-inline-owner/README.md) 复现归属视图或分配器依赖在内联后丢失环境，IIR 验证报告 `dangling-runtime-env`。
-- [ALG-006 两相协议分派](gc-matroid-comptime/README.md) 在位置类型参数上出现 E2503，具体类型和类型子句分派对照通过。
-- [DS-25 临时切片](gc-move-slice-temporary/README.md) 记录连续切片在底层数组仍然有效时被 E7302 拒绝的对照。
-- [DS-01 双重身份句柄](gc-linkcut-owner-copy/README.md) 记录了带运行时依赖的句柄在已实现 Copy 时仍触发 E7402 的情况。
-- [DS-27 可选句柄解构](gc-gsam-niche/README.md) 记录泛型接收者中可选归属句柄判别生成不等宽 LLVM ICmp 的情况。
-- [DS-24 编译期排序](gc-fm-comptime-ord/README.md) 对两个 u32 调用默认排序触发 E2503，显式比较通过。
-- [DS-22 独立缓冲区](gc-champ-buffer-view/README.md) 记录方法封装前后的 E7302 对照。
-- [ALG-067 内联效应提前返回](gc-sms-inline-return/README.md) 记录正向分支正常、条件提前返回生成失效 IIR 指令引用的对照。
+- [ALG-004 内联效应环境](0449-inlined-effect-retains-original-receiver-environment/README.md) 复现归属视图或分配器依赖在内联后丢失环境，IIR 验证报告 `dangling-runtime-env`。
+- [ALG-006 两相协议分派](0440-comptime-type-parameter-loses-trait-implementation/README.md) 在位置类型参数上出现 E2503，具体类型和类型子句分派对照通过。
+- [DS-25 临时切片](0458-temporary-subslice-rejected-e7302/README.md) 记录连续切片在底层数组仍然有效时被 E7302 拒绝的对照。
+- [DS-01 双重身份句柄](0446-allocator-and-owner-handle-copy-impl-not-found/README.md) 记录了带运行时依赖的句柄在已实现 Copy 时仍触发 E7402 的情况。
+- [DS-27 可选句柄解构](0445-optional-owner-handle-icmp-width-mismatch/README.md) 记录泛型接收者中可选归属句柄判别生成不等宽 LLVM ICmp 的情况。
+- [DS-24 编译期排序](0439-comptime-u32-sort-missing-cmp-body/README.md) 对两个 u32 调用默认排序触发 E2503，显式比较通过。
+- [DS-22 独立缓冲区](0460-method-call-loses-independent-buffer-borrows/README.md) 记录方法封装前后的 E7302 对照。
+- [ALG-067 内联效应提前返回](0450-inlined-effect-early-return-invalidates-iir-references/README.md) 记录正向分支正常、条件提前返回生成失效 IIR 指令引用的对照。
 
 ### 2026-12-26 · Grand Challenge 本机增量验收
 
@@ -2006,7 +2006,7 @@ max-opt 3、LLVM 2 共 15 次构建均在 `library/builtin/bindings.fl:830`
 056、057、061、062、066、067。SA-IS 与 DJ-Graph 各自作为测试依赖供多个包复用。
 `--case` 只限定 AST 和编译期拒绝检查，原生测试及摘要仍要求所在包全部通过。
 新增 F07 负例要求唯一诊断 E7409。ELF 报告记录有大小的函数区间及其覆盖字节数。
-[共用摘要输出](gc-array-footprint/README.md) 将简洁索引包的代码节缩小 103888 字节。
+[共用摘要输出](0464-stage0-large-by-value-arrays-inflate-machine-code/README.md) 将简洁索引包的代码节缩小 103888 字节。
 
 在该工作区根目录，`S0` 为固定的 x86-64 Stage-0，SHA-256 为
 `a584a542b0157bb78f8f4dd9107b58fbf7622795afe25d43522c84ae81602bf2`。
@@ -2034,7 +2034,7 @@ python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --scope stage0 \
 通过 `development/luna_safe.py` 运行的 `fmt --check tests/grand_challenge` 退出 0。
 
 这是部分验收。DS-23、DS-30、ALG-031 仍运行原生测试与摘要对拍，本次未重试
-[F13 属性](gc-wavelet-pipeline/README.md)和 [Stage-1](gc-stage1-sysroot/README.md) 阻塞。
+[F13 属性](0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md)和 [Stage-1](0467-stage1-rejects-sysroot-signatures-on-empty-main/README.md) 阻塞。
 未重跑 ARM64、SSH 或 QEMU。150 个编号还有 108 个没有实现。
 DS-12 为静态树，DS-29 仍使用线性辅助空间。DS-21 以批量重建换取常数时间截断，
 DS-26 更新后需重新预处理 LCA。ALG-066 在 64 个值以内验证，ALG-067 的排程可能高于下界。
@@ -2042,15 +2042,15 @@ DS-26 更新后需重新预处理 LCA。ALG-066 在 64 个值以内验证，ALG-
 
 ### Grand Challenge · 持久化、压缩和并发历史
 
-- [DS-18 公开方法的效应转发](gc-range-public-effects/README.md) 只改变被调用方法的可见性就触发两项 E7301。
-- [ALG-083 模式视图的标量可达性](gc-ppm-scalar-view/README.md) 解构得到的 u32 写回外部标量时误报 E7306。
-- [DS-17 未选分支的内存效果](gc-finger-inline-outcomes/README.md) 静态选择追加时，未执行的分支仍导致 E7301。
-- [ALG-092 消费线性资源的错误分支](gc-ssi-linear-handler/README.md) 已捕获整个错误行并关闭资源仍触发 E7409。
-- [ALG-059 泛型分配器的句柄切片](gc-remy-handle-slice/README.md) 扩容后读取容器新长度时误报 E7302。
-- [ALG-063 位集视图](gc-andersen-bitvec-view/README.md) 载荷分支返回相同位宽的 BitVec 时报告 E2202。
-- [DS-48 可选句柄布局及错误行](gc-bdd-optional-abi/README.md) 泛型实例中的 7 被读作 1，另有 LLVM 调用参数类型不一致的复现。
-- [DS-44 回调中的显式分配器实参](gc-left-right-allocator-callback/README.md) 显式传入与类型推断相同的分配器时触发 E2202。
-- [DS-45 固定页按值交付](gc-array-footprint/README.md) 三个分配器实例中，页写入相关的七个函数占代码节 21.75%。
+- [DS-18 公开方法的效应转发](0452-public-method-effect-forwarding-rejected-e7301/README.md) 只改变被调用方法的可见性就触发两项 E7301。
+- [ALG-083 模式视图的标量可达性](0459-pattern-view-scalar-write-rejected-e7306/README.md) 解构得到的 u32 写回外部标量时误报 E7306。
+- [DS-17 未选分支的内存效果](0451-unselected-inline-branch-invalidates-borrows/README.md) 静态选择追加时，未执行的分支仍导致 E7301。
+- [ALG-092 消费线性资源的错误分支](0453-error-handler-consumes-linear-resource-yet-reports-e7409/README.md) 已捕获整个错误行并关闭资源仍触发 E7409。
+- [ALG-059 泛型分配器的句柄切片](0462-handle-slice-mistaken-for-pool-buffer-borrow/README.md) 扩容后读取容器新长度时误报 E7302。
+- [ALG-063 位集视图](0435-pattern-view-rejects-equal-bitvec-widths/README.md) 载荷分支返回相同位宽的 BitVec 时报告 E2202。
+- [DS-48 可选句柄布局及错误行](0444-optional-owner-handle-layout-and-error-abi-mismatch/README.md) 泛型实例中的 7 被读作 1，另有 LLVM 调用参数类型不一致的复现。
+- [DS-44 回调中的显式分配器实参](0448-explicit-allocator-in-callback-rejected-e2202/README.md) 显式传入与类型推断相同的分配器时触发 E2202。
+- [DS-45 固定页按值交付](0464-stage0-large-by-value-arrays-inflate-machine-code/README.md) 三个分配器实例中，页写入相关的七个函数占代码节 21.75%。
 
 ### 2026-12-26 · Grand Challenge 扩展至 16 个挑战包
 
@@ -2099,18 +2099,18 @@ DS-23、DS-30、ALG-031 的 F13 检查及 Stage-1 仍挂起，未运行 ARM64。
 
 ### Grand Challenge · 几何和信道编码
 
-- [ALG-027 离散枚举相等性](gc-discrete-equality/README.md) 编码为 1 到 4 时，末变体与自身比较返回 false。
-- [ALG-075 编译期列表内存预算](gc-list-budget/README.md) 256 次逐项写回耗尽 64 MiB，直接追加同样的数值通过。
-- [ALG-081 局部切片比较](gc-ans-slice-eq/README.md) 局部 Vec 切片与参数按值比较误报 E7306。
-- [ALG-051 固定整数数组的文本来源](gc-array-text-origin/README.md) 初始化前打印一行常量使返回拥有型结构体误报 E7505。
-- [DS-13 缺失静态方法](gc-pma-missing-method/README.md) 对 BitVec<256> 的未解析调用通过 check，随后在降码时失败。
-- [ALG-097 栈界推导](gc-stack-bound/README.md) 派生枚举相等判断无法确认 64 KiB 栈界，模式匹配对照通过。
-- [ALG-097 自定义栈池环境](gc-pool-delivery/README.md) 在效应处理器上安装带 quote 分配器的栈池导致未解析的洞或环境参数个数不匹配。
-- [ALG-069 CMTT 组合分支](gc-cmtt-branch/README.md) 在生成循环中捕获局部标量使拼接后的运行时函数报 E7404。
+- [ALG-027 离散枚举相等性](0442-derived-discrete-enum-equality-disagrees-with-match/README.md) 编码为 1 到 4 时，末变体与自身比较返回 false。
+- [ALG-075 编译期列表内存预算](0438-comptime-list-updates-exhaust-memory-budget/README.md) 256 次逐项写回耗尽 64 MiB，直接追加同样的数值通过。
+- [ALG-081 局部切片比较](0457-local-slice-equality-false-escape/README.md) 局部 Vec 切片与参数按值比较误报 E7306。
+- [ALG-051 固定整数数组的文本来源](0456-owned-integer-array-mistaken-for-escaping-text/README.md) 初始化前打印一行常量使返回拥有型结构体误报 E7505。
+- [DS-13 缺失静态方法](0436-unresolved-bitvec-method-passes-check/README.md) 对 BitVec<256> 的未解析调用通过 check，随后在降码时失败。
+- [ALG-097 栈界推导](0455-leaf-function-stack-bound-unproven/README.md) 派生枚举相等判断无法确认 64 KiB 栈界，模式匹配对照通过。
+- [ALG-097 自定义栈池环境](0454-capturing-effect-loses-stack-pool-allocator/README.md) 在效应处理器上安装带 quote 分配器的栈池导致未解析的洞或环境参数个数不匹配。
+- [ALG-069 CMTT 组合分支](0437-composed-quote-loses-loop-local-capture/README.md) 在生成循环中捕获局部标量使拼接后的运行时函数报 E7404。
 
 ### 2026-12-26 · ALG-052 的越界实参被识别为常量（已修复）
 
-[复现与前后对照](gc-euf-term-kind/README.md) 记录了 `Ground.app(2u32, usize.MAX, usize.MAX)`
+[复现与前后对照](0443-invalid-application-indices-accepted-as-constant/README.md) 记录了 `Ground.app(2u32, usize.MAX, usize.MAX)`
 与常量共用同一表示造成的误接受。测试包修复 `d7fd7a54` 改用可选实参对。
 同一 x86-64 复现在父提交退出 42，修复后因正确返回 `TheoryErr.InvalidTerm` 退出 0。
 
@@ -2129,6 +2129,7 @@ DS-23、DS-30、ALG-031 的 F13 检查及 Stage-1 仍挂起，未运行 ARM64。
 set -e
 OUT=target/grand-challenge/x86-147
 mkdir -p "$OUT"
+# 此处需使用 0983e400 中的原目录名，对应现有问题 0466。
 git archive 0983e400 tests/grand_challenge issues/gc-wavelet-pipeline development library packages ecosystem eco flurryfmt.fl | tar -x -C "$OUT"
 S0="$PWD/target/grand-challenge/stage0"
 cd "$OUT"
@@ -2147,8 +2148,8 @@ ELF 输出的 147 条摘要逐字节一致，另从磁盘复核各产物 SHA-256
 部分验收的边界如下。
 
 - ALG-036、037、038 未实现，无入口或金值。未启用 ARM64 或 Stage-1。
-  [Stage-1 签名](gc-stage1-sysroot/README.md)仍按既有阻塞挂起。
-- [F13 探针](gc-wavelet-pipeline/README.md)仍得到 E2001。147 项扫描中有 26 项
+  [Stage-1 签名](0467-stage1-rejects-sysroot-signatures-on-empty-main/README.md)仍按既有阻塞挂起。
+- [F13 探针](0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md)仍得到 E2001。147 项扫描中有 26 项
   验证了 SIMD 语法和其余所需特性，流水线属性列于 `deferred_features`，未算通过。
   其余 121 项有清单所需的语法证据。严格模式保留失败行为。
 - 步数限制与测试输入域不构成一般的复杂度证明。DS-09 的最坏界、ALG-069 的
@@ -2157,8 +2158,8 @@ ELF 输出的 147 条摘要逐字节一致，另从磁盘复核各产物 SHA-256
 - 集成时注意测试包接口变化。Ground 的两个实参改为可选下标对，常量没有实参。
   SkelEdge 的 source、other、twin 为可选下标，零号槽可以正常使用。
 
-[ALG-009 产物对照](gc-array-footprint/README.md) 记录三份构造函数合计减少 393483 字节。
-[ALG-052 构造歧义](gc-euf-term-kind/README.md) 在测试包内已修复，前后对照另行运行。
+[ALG-009 产物对照](0464-stage0-large-by-value-arrays-inflate-machine-code/README.md) 记录三份构造函数合计减少 393483 字节。
+[ALG-052 构造歧义](0443-invalid-application-indices-accepted-as-constant/README.md) 在测试包内已修复，前后对照另行运行。
 
 ## 2026-12-26 · @hydrogen · Kit 公共接口分支待集成
 
@@ -2190,10 +2191,10 @@ python3 -B tests/kit_apis/reject.py "$S0"
 
 请跟进以下编译器问题，复现与预期见各条记录。
 
-- [Web 热缓存测试崩溃](kit-web-cache/README.md) 默认缓存下仍有 1 项失败，
+- [Web 热缓存测试崩溃](0471-cached-web-tests-crash-in-async-slot-initialization/README.md) 默认缓存下仍有 1 项失败，
   冷缓存和禁用缓存下 HTTP、JSON、SSE 回环均通过。
-- [同名生成类型的泛型链接冲突](kit-schema-symbols/README.md) 目前 SQL 层用不同生成名区分。
-- [JSON 扩容效应的环境洞](kit-grow-effect/README.md) 基线及 overlay 均报 E7301。
+- [同名生成类型的泛型链接冲突](0470-same-named-generated-types-collide-at-link-time/README.md) 目前 SQL 层用不同生成名区分。
+- [JSON 扩容效应的环境洞](0468-vec-growth-effect-retains-unsubstituted-environment/README.md) 基线及 overlay 均报 E7301。
 
 类型化 CLI 目前覆盖单层命令，嵌套命令仍用 CommandSpec。CLI 与 CSV 便捷层使用默认存储。
 调度器串行执行，依赖调用者声明至多 64 个资源的访问集合。
@@ -2208,7 +2209,7 @@ python3 -B tests/kit_apis/reject.py "$S0"
 - `935b78d8` 将编译器的命令注册、帮助和分派接到 `CommandTree<CliAction>`。
   移除调用端的预扫描、参数副本和并行索引表。编译选项组合、链接与 overlay 策略仍归 Luna。
   此前交接中关于类型化 CLI 仅支持单层命令的限制已解除。
-- [多任务构建的内存预算](kit-neo-memory/README.md) 仍需跟进。早期运行在编译中途触发保护。
+- [多任务构建的内存预算](0469-concurrent-builds-trigger-luna-test-memory-guard/README.md) 仍需跟进。早期运行在编译中途触发保护。
   等待足够可用内存后，完整消费包和可执行文件均成功构建。
 
 以下命令在上述 worktree 根目录运行，前两条包测试分别通过 13、5 项，
@@ -2232,27 +2233,27 @@ workspace 均退出 2。程序透传由 Luna 请求测试验证，未使用本�
 ## Neo LSP 实测与待办（2026-12-26）
 
 @hydrogen 请在合入 `codex/kit-apis` 时一并带上
-[真实包响应、内存与导入符号补全复现](kit-neo-lsp/README.md)。
+[真实包响应、内存与导入符号补全复现](0472-neo-lsp-repeated-query-latency-and-missing-import-completions/README.md)。
 在 `~/luna` 打开 Neo 的 main.fl 首轮诊断约 80 秒，悬停约 92 秒，峰值约 7 GiB。
 无修改重复查询仍然慢。另记录两处验收用例问题。本次只新增问题记录和复现脚本。
 
 ## Neo LSP 多文件编辑与性能定位（2026-12-27）
 
-@hydrogen 请随 `codex/kit-apis` 合入 [profile、批量回放与分阶段方案](kit-neo-lsp/profile.md)。
+@hydrogen 请随 `codex/kit-apis` 合入 [profile、批量回放与分阶段方案](0472-neo-lsp-repeated-query-latency-and-missing-import-completions/profile.md)。
 优先处理跨包变更与恢复未推送、内存新文件不可见、突发修改的中间诊断，
 以及警告或宏展开造成的导航重复建索引。对照 `7a676b24` 已有成员索引后再决定冷路径优化。
 本次交付复现工具和分析，生产代码未变。
 
 ## Neo LSP 打开工程时在合约验证中崩溃（2026-12-27）
 
-@hydrogen 请随 `codex/kit-apis` 合入[同步本地 dev 后的复测](kit-neo-lsp/local-dev.md)。
+@hydrogen 请随 `codex/kit-apis` 合入[同步本地 dev 后的复测](0472-neo-lsp-repeated-query-latency-and-missing-import-completions/local-dev.md)。
 合并 `a95f9e08` 后，新版默认并行打开 Neo 的 main.fl 时发生 SIGSEGV。
 同一输入上同步前版本首诊 79.22 秒，新版单线程 306.11 秒。
 请优先排查合约递归遍历的工作线程栈占用。多文件推送与补全问题仍在。
 
 ## Neo LSP 设计瓶颈与实施顺序（2026-12-27）
 
-@hydrogen 请随 `codex/kit-apis` 合入[调用链、对照实验和分阶段验收](kit-neo-lsp/design.md)。
+@hydrogen 请随 `codex/kit-apis` 合入[调用链、对照实验和分阶段验收](0472-neo-lsp-repeated-query-latency-and-missing-import-completions/design.md)。
 崩溃链已追到 spec 效应事实收集。默认参数下 33 帧内存修改触发 33 轮分析，
 逐条磁盘通知则主要增加重复请求成本。优先处理验证栈、跨包失效、调度和同版本结果共享。
 
@@ -2263,7 +2264,7 @@ workspace 均退出 2。程序透传由 Luna 请求测试验证，未使用本�
 `930805e6` 同步到 `a6a82396`。最新实现为 `b40b5205`，另有验收说明。
 请保留同一分支内之前的 Kit 和 CLI 迁移提交。本次没有向 dev 写入、合并或推送。
 
-- [实测、命令和剩余限制](kit-neo-lsp/implementation.md#第二十轮长会话中的整轮重建)。
+- [实测、命令和剩余限制](0472-neo-lsp-repeated-query-latency-and-missing-import-completions/implementation.md#第二十轮长会话中的整轮重建)。
   覆盖默认并行启动、同版本检查共享、批量覆盖层及磁盘事件、跨包引用和改名、
   取消和恢复、VS Code 过期编辑、格式化回退以及长会话重建。
 - Stage-0 需要一起带入共享镜像失效、返回槽、析构和缓存格式变更。合入后重建编译器和缓存。
@@ -2272,3 +2273,63 @@ workspace 均退出 2。程序透传由 Luna 请求测试验证，未使用本�
 - 未关闭的问题包括首检中断后的语义等待、完整 driver 回归中的已知失败以及
   Neo 自检的资源和类型诊断。请分别跟进规格与契约检查、原生后端及验证器。
   扩展正式启用新服务时需指定新构建的二进制，未改动用户设置。
+
+## 0426 · Neo 的 builtin 与 intrinsic 边界
+
+[普通包的 intrinsic 被受信包检查拒绝，同名标签共用操作表](0426-neo-intrinsics-inherit-builtin-privileges-and-dispatch/README.md)
+
+## 0427–0472 · 补编与重号更正
+
+原 0007、0008 分别保留给 comptime 类型参数问题和 Pattern Enum 路线记录。两份同号的对抗测试报告改为 0427、0428。以下编号沿用各项原有状态。
+
+- [0427 独立对抗测试缺陷汇总](0427-adversarial-suite-findings.md)
+- [0428 第二轮对抗测试深度特性报告](0428-adversarial-round2-deep-features.md)
+
+- [0429 多操作处理器返回续延时触发 E7302](0429-multi-operation-handler-continuation-return-e7302/README.md)
+- [0430 Stage‑0 将 let 的字段写入误判为整值重赋](0430-let-field-update-rejected-as-reassignment/README.md)
+- [0431 ALG-015 · 编译期可求值的数组长度在传入类型实参时失去值](0431-array-type-argument-loses-comptime-length/README.md)
+- [0432 DS-11 · 递归方法的位置 comptime 实参丢失](0432-recursive-method-loses-comptime-width/README.md)
+- [0433 ALG-016 · 带分配器依赖的固有方法把显式宽度 31 交付成 0](0433-allocator-method-width-argument-becomes-zero/README.md)
+- [0434 ALG-016 · 有宽度参数的局部 BitVec 被诊断为 i32](0434-symbolic-width-bitvec-mistyped-as-i32/README.md)
+- [0435 ALG-063 · 模式视图中两个 `BitVec<64>` 被判为不同类型](0435-pattern-view-rejects-equal-bitvec-widths/README.md)
+- [0436 BitVec 未提供的静态方法在 check 中通过，在 LLVM 调用处失败](0436-unresolved-bitvec-method-passes-check/README.md)
+- [0437 ALG-069 · 组合分支丢失编译期循环局部值，误报 E7404](0437-composed-quote-loses-loop-local-capture/README.md)
+- [0438 编译期整数列表逐项替换耗尽 64 MiB 预算](0438-comptime-list-updates-exhaust-memory-budget/README.md)
+- [0439 编译期对两个 u32 默认排序时报 meta.cmp 缺少函数体](0439-comptime-u32-sort-missing-cmp-body/README.md)
+- [0440 ALG-006 · 编译期位置类型参数上的两相 trait 调用丢失实现](0440-comptime-type-parameter-loses-trait-implementation/README.md)
+- [0441 间接实例化时丢失 trait 参数](0441-indirect-instantiation-loses-trait-arguments/README.md)
+- [0442 显式离散枚举的派生相等性与模式匹配不一致](0442-derived-discrete-enum-equality-disagrees-with-match/README.md)
+- [0443 ALG-052 · 同余闭包测试包把两个下标越界的函数应用误当成常量](0443-invalid-application-indices-accepted-as-constant/README.md)
+
+- [0444 DS-48 · 带实例归属的可选句柄大小和错误行返回值不一致](0444-optional-owner-handle-layout-and-error-abi-mismatch/README.md)
+- [0445 泛型接收者内部解构可选归属句柄生成不等宽 ICmp](0445-optional-owner-handle-icmp-width-mismatch/README.md)
+- [0446 DS-01 · 分配器与实例身份并存时未识别句柄的 Copy 实现](0446-allocator-and-owner-handle-copy-impl-not-found/README.md)
+- [0447 ALG-019 · 同一实例的窗口在自定义分配器下推断失败](0447-custom-allocator-window-owner-inference-fails/README.md)
+- [0448 显式传入运行时依赖分配器的闭包报同形 E2202](0448-explicit-allocator-in-callback-rejected-e2202/README.md)
+- [0449 Inline effect 展开后仍保留原接收者的运行时依赖环境](0449-inlined-effect-retains-original-receiver-environment/README.md)
+- [0450 内联效应函数提前返回导致 IIR 指令引用失效](0450-inlined-effect-early-return-invalidates-iir-references/README.md)
+- [0451 私有函数的内存效果摘要包含未选 inline 分支的 kill](0451-unselected-inline-branch-invalidates-borrows/README.md)
+- [0452 DS-18 · 带归属子句的公开方法转发触发 E7301](0452-public-method-effect-forwarding-rejected-e7301/README.md)
+- [0453 ALG-092 · 后缀错误处理分支已消费线性资源仍触发 E7409](0453-error-handler-consumes-linear-resource-yet-reports-e7409/README.md)
+- [0454 自定义分配器栈池移交到捕获型效应时丢失环境](0454-capturing-effect-loses-stack-pool-allocator/README.md)
+
+- [0455 Stage-0 对简单叶函数返回保守的栈界查询结果](0455-leaf-function-stack-bound-unproven/README.md)
+- [0456 固定整数数组被判定为逸出的字符串切片](0456-owned-integer-array-mistaken-for-escaping-text/README.md)
+- [0457 局部 Vec 切片与输入切片比较误报借用逃逸](0457-local-slice-equality-false-escape/README.md)
+- [0458 DS-25 · 由临时切片取得子切片时误报 E7302](0458-temporary-subslice-rejected-e7302/README.md)
+- [0459 通过绑定局部 owner 的模式视图取出 u32 后写入外部标量被 E7306 拒绝](0459-pattern-view-scalar-write-rejected-e7306/README.md)
+- [0460 DS-22 · 独立列的借用经过方法封装后被拒绝](0460-method-call-loses-independent-buffer-borrows/README.md)
+- [0461 ALG-014 · 已声明的缓冲区分离无法传给切片参数](0461-slice-arguments-lose-buffer-separation/README.md)
+- [0462 ALG-059 · 泛型分配器下句柄切片被误判为项池的缓冲区借用](0462-handle-slice-mistaken-for-pool-buffer-borrow/README.md)
+- [0463 可选子切片经 unwrap 提取后丢失已声明的分离证据](0463-optional-subslice-unwrap-loses-separation/README.md)
+
+- [0464 8 KiB 字节数组使 Stage-0 产生约 3.8 MB 机器码](0464-stage0-large-by-value-arrays-inflate-machine-code/README.md)
+- [0465 Stage-0 x86-64 每个控制台格式串实例额外生成约 85 KB 机器码](0465-stage0-console-format-instances-inflate-machine-code/README.md)
+- [0466 局部优化 profile 被拒绝为未知保留键](0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md)
+- [0467 Stage-1 在空入口的内置包签名检查阶段失败](0467-stage1-rejects-sysroot-signatures-on-empty-main/README.md)
+
+- [0468 显式 comptime 形参下的 Vec 扩容效应出现未替换的环境洞](0468-vec-growth-effect-retains-unsubstituted-environment/README.md)
+- [0469 大型 Luna 测试在并发构建期间反复触发内存保护](0469-concurrent-builds-trigger-luna-test-memory-guard/README.md)
+- [0470 同名生成结构体作为泛型实参时出现链接符号冲突](0470-same-named-generated-types-collide-at-link-time/README.md)
+- [0471 复用原生测试缓存时，Web 回环测试在异步槽初始化处崩溃](0471-cached-web-tests-crash-in-async-slot-initialization/README.md)
+- [0472 Neo LSP 在真实包上重复请求延迟高，补全遗漏可见的导入名](0472-neo-lsp-repeated-query-latency-and-missing-import-completions/README.md)

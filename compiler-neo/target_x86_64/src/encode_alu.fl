@@ -446,49 +446,49 @@ where
         self.try_unary_f7(false, 3, dst)
     }
 
-    pub fn try_shl_ri8(*self, dst: Gpr64, count: u6) -> !AllocErr void
+    pub fn try_shl_ri8(*self, dst: Gpr64, count: BitVec<6>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
         self.try_shift_ri8(OpSize.b64, 4, dst, count.as(u8))
     }
 
-    pub fn try_shr_ri8(*self, dst: Gpr64, count: u6) -> !AllocErr void
+    pub fn try_shr_ri8(*self, dst: Gpr64, count: BitVec<6>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
         self.try_shift_ri8(OpSize.b64, 5, dst, count.as(u8))
     }
 
-    pub fn try_shl_ri8_w32(*self, dst: Gpr64, count: u5) -> !AllocErr void
+    pub fn try_shl_ri8_w32(*self, dst: Gpr64, count: BitVec<5>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
         self.try_shift_ri8(OpSize.b32, 4, dst, count.as(u8))
     }
 
-    pub fn try_shr_ri8_w32(*self, dst: Gpr64, count: u5) -> !AllocErr void
+    pub fn try_shr_ri8_w32(*self, dst: Gpr64, count: BitVec<5>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
         self.try_shift_ri8(OpSize.b32, 5, dst, count.as(u8))
     }
 
-    pub fn try_sar_ri8(*self, dst: Gpr64, count: u6) -> !AllocErr void
+    pub fn try_sar_ri8(*self, dst: Gpr64, count: BitVec<6>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
         self.try_shift_ri8(OpSize.b64, 7, dst, count.as(u8))
     }
 
-    pub fn try_rol_ri8(*self, dst: Gpr64, count: u6) -> !AllocErr void
+    pub fn try_rol_ri8(*self, dst: Gpr64, count: BitVec<6>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
         self.try_shift_ri8(OpSize.b64, 0, dst, count.as(u8))
     }
 
-    pub fn try_ror_ri8(*self, dst: Gpr64, count: u6) -> !AllocErr void
+    pub fn try_ror_ri8(*self, dst: Gpr64, count: BitVec<6>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -532,7 +532,7 @@ where
         self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b64, OpcodeBytes.op2_0f(0xADu8), dst, src))
     }
 
-    pub fn try_shld_rri8_64(*self, dst: Gpr64, src: Gpr64, count: u6) -> !AllocErr void
+    pub fn try_shld_rri8_64(*self, dst: Gpr64, src: Gpr64, count: BitVec<6>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -550,7 +550,7 @@ where
             )
     }
 
-    pub fn try_shrd_rri8_64(*self, dst: Gpr64, src: Gpr64, count: u6) -> !AllocErr void
+    pub fn try_shrd_rri8_64(*self, dst: Gpr64, src: Gpr64, count: BitVec<6>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -582,14 +582,14 @@ where
         self.try_shift_cl(true, 1, dst)
     }
 
-    pub fn rol_ri8(*self, dst: Gpr64, count: u6) -> !DecideAllocErr(alloc) void
+    pub fn rol_ri8(*self, dst: Gpr64, count: BitVec<6>) -> !DecideAllocErr(alloc) void
     where
         outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_rol_ri8(dst, count))
     }
 
-    pub fn ror_ri8(*self, dst: Gpr64, count: u6) -> !DecideAllocErr(alloc) void
+    pub fn ror_ri8(*self, dst: Gpr64, count: BitVec<6>) -> !DecideAllocErr(alloc) void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -890,7 +890,7 @@ where
     }
 
     -- BTC r64, imm8 (0F BA /7), exact 6-bit index `u6` (0..=63).
-    fn try_btc_ri8(*self, dst: Gpr64, bit: u6) -> !AllocErr void {
+    fn try_btc_ri8(*self, dst: Gpr64, bit: BitVec<6>) -> !AllocErr void {
         self
             .try_emit_legacy_unchecked(
                 LegacyInst
@@ -916,21 +916,21 @@ where
         self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_ext(size, OpcodeBytes.op1(0xD3u8), ext, dst))
     }
 
-    pub fn shl_ri8(*self, dst: Gpr64, count: u6) -> !DecideAllocErr(alloc) void
+    pub fn shl_ri8(*self, dst: Gpr64, count: BitVec<6>) -> !DecideAllocErr(alloc) void
     where
         outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_shift_ri8(OpSize.b64, 4, dst, count.as(u8)))
     }
 
-    pub fn shr_ri8(*self, dst: Gpr64, count: u6) -> !DecideAllocErr(alloc) void
+    pub fn shr_ri8(*self, dst: Gpr64, count: BitVec<6>) -> !DecideAllocErr(alloc) void
     where
         outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_shift_ri8(OpSize.b64, 5, dst, count.as(u8)))
     }
 
-    pub fn sar_ri8(*self, dst: Gpr64, count: u6) -> !DecideAllocErr(alloc) void
+    pub fn sar_ri8(*self, dst: Gpr64, count: BitVec<6>) -> !DecideAllocErr(alloc) void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -1294,7 +1294,7 @@ where
                     self.try_adc_rr64(Gpr64.rcx, Gpr64.rdx)!;
                     -- Signed adjustment: - (ah < 0 ? B << 128 : 0) - (bh < 0 ? A << 128 : 0)
                     self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.rsi, 8i32))!;
-                    self.try_sar_ri8(Gpr64.rax, 63u6)!;
+                    self.try_sar_ri8(Gpr64.rax, 63)!;
                     self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.r8, 0i32))!;
                     self.try_and_rr64(Gpr64.rdx, Gpr64.rax)!;
                     self.try_sub_rr64(Gpr64.r11, Gpr64.rdx)!;
@@ -1303,7 +1303,7 @@ where
                     self.try_sbb_rr64(Gpr64.rcx, Gpr64.rdx)!;
 
                     self.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.r8, 8i32))!;
-                    self.try_sar_ri8(Gpr64.rax, 63u6)!;
+                    self.try_sar_ri8(Gpr64.rax, 63)!;
                     self.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.rsi, 0i32))!;
                     self.try_and_rr64(Gpr64.rdx, Gpr64.rax)!;
                     self.try_sub_rr64(Gpr64.r11, Gpr64.rdx)!;
@@ -1312,7 +1312,7 @@ where
                     self.try_sbb_rr64(Gpr64.rcx, Gpr64.rdx)!;
 
                     self.try_mov_rr64(Gpr64.rax, Gpr64.r10)!;
-                    self.try_sar_ri8(Gpr64.rax, 63u6)!;
+                    self.try_sar_ri8(Gpr64.rax, 63)!;
                     self.try_xor_rr64(Gpr64.r11, Gpr64.rax)!;
                     self.try_xor_rr64(Gpr64.rcx, Gpr64.rax)!;
                     self.try_or_rr64(Gpr64.r11, Gpr64.rcx)!;
@@ -1364,7 +1364,7 @@ where
                     self.try_mov_rr64(Gpr64.rcx, Gpr64.r8)!;
                 }
                 self.try_mov_rr64(Gpr64.r9, Gpr64.rdx)!;
-                self.try_sar_ri8(Gpr64.r9, 63u6)!;
+                self.try_sar_ri8(Gpr64.r9, 63)!;
                 self.try_shrd_rr_cl64(Gpr64.rax, Gpr64.rdx)!;
                 self.try_sar_cl(Gpr64.rdx)!;
                 self.try_test_ri8(Gpr64.rcx, 64u8)!;

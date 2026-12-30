@@ -29,7 +29,7 @@
 
 金样例先后沿 `[0,1,2]` 和换边后的 `[0,1,3,2]` 正反两个方向对 1 应用变换。
 编译期独立计算四个结果 `[72,53,512,329]`，按千进制拼接，乘 100 后加顶点 1 的计数 10，
-得到 `7205351232910`。另见[双重身份句柄的 Copy 复现](../../../issues/gc-linkcut-owner-copy/README.md)。
+得到 `7205351232910`。另见[双重身份句柄的 Copy 复现](../../../issues/0446-allocator-and-owner-handle-copy-impl-not-found/README.md)。
 
 ## DS-02 · 自调整 Top Tree
 
@@ -71,7 +71,7 @@ Compress 在公共边界拼接路径，Rake 将单边界分支收缩到同一点
 种子 3 的 500 次操作用独立可达闭包比较全点对连通性。另测 257 点链分层切分、
 平行边与过期句柄。三分配器覆盖预留失败、晋升及两次替换。跨实例调用触发 E2237，
 遗弃晋升事务参数触发 E7409。
-聚合可选句柄使用模式匹配，直接与 null 比较的 [niche 降码问题](../../../issues/gc-gsam-niche/README.md) 仍挂起。
+聚合可选句柄使用模式匹配，直接与 null 比较的 [niche 降码问题](../../../issues/0445-optional-owner-handle-icmp-width-mismatch/README.md) 仍挂起。
 
 ## DS-04 · 欧拉环游树
 
@@ -190,7 +190,7 @@ D 桶的源点由父列给出，J 桶的源点由逐目标位集给出。
 从 i 开始找下一个成员。视图实时反映更新。`reserve_blocks(k)` 预留 k 个新块，
 之后 `insert_reserved` 不分配，缺块时返回空且不改变图。
 测试跨预留插入和删除保留同一视图。普通插入只可能使块池存储失效，
-但跨独立缓冲区扩容的借用仍受 [E7302](../../../issues/gc-champ-buffer-view/README.md) 限制。
+但跨独立缓冲区扩容的借用仍受 [E7302](../../../issues/0460-method-call-loses-independent-buffer-borrows/README.md) 限制。
 
 三分配器测试逐点注入失败，检查动态块扩容失败后的原图。金样例从两个入口进入 2 ↔ 3 环，
 编译期对每个目标的有效简单路径求顶点交集，四种连通状态的大小依次为 34、33、54、00，

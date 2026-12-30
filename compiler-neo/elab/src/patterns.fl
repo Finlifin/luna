@@ -1210,7 +1210,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             },
             .val_int_big => {
                 let head = pool.extra_word(term, 0usize)?;
-                return null while head'bitvec[31..32].as(u1) == 1u1;
+                return null while head'bitvec[31..32].bool();
                 let count = head'bitvec[0..31].as(usize);
                 return null while count == 0usize or count > 2usize;
                 var acc = 0u64;
@@ -2955,35 +2955,38 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if tag == .binding or tag == .expr_as {
             let name? = n.name else { return null; }
             return null while tag == .binding and self.local(name).is_some();
-            if fc.strings.get(name) is text? do {
-                if sigs.primitive(text) is prim? do {
-                    return ty(prim);
+            if sigs.reference(fc, self.input.*, id, name) is d? do {
+                if self.input.*.for_decl(d) is scope? do {
+                    let row = scope.owner(d).unwrap();
+                    return null while not (row.item_tag
+                        matches .struct_def
+                        or .enum_def
+                        or .union_def
+                        or .newtype_def
+                        or .typealias_def);
+                    return ty(self.signature(d)!);
                 }
-                if infra_scopes.integer_or_primitive(fc, text) is prim? do {
-                    return ty(prim);
+                let meta = fc.metadata(d)! {
+                    _ => return null,
+                }
+                return null while meta.is_module or meta.is_static;
+                if self.signature(d) is sig! do {
+                    return ty(sig) while self.nominal(sig).is_some()
+                        or (meta.transparent and fc.pool.sort(sig) == .ty);
+                }
+                return null;
+            }
+            if sigs.standalone_no_sysroot(fc, self.input.*) {
+                if fc.strings.get(name) is text? do {
+                    if sigs.primitive(text) is prim? do {
+                        return ty(prim);
+                    }
+                    if infra_scopes.integer_or_primitive(fc, text) is prim? do {
+                        return ty(prim);
+                    }
                 }
             }
-            let d? = sigs.reference(fc, self.input.*, id, name) else {
-                return self.resolve_same_package_type(name);
-            }
-            if self.input.*.for_decl(d) is scope? do {
-                let row = scope.owner(d).unwrap();
-                return null while not (row.item_tag
-                    matches .struct_def
-                    or .enum_def
-                    or .union_def
-                    or .newtype_def
-                    or .typealias_def);
-                return ty(self.signature(d)!);
-            }
-            let meta = fc.metadata(d)! {
-                _ => return null,
-            }
-            return null while meta.is_module or meta.is_static;
-            if self.signature(d) is sig! do {
-                return ty(sig) while self.nominal(sig).is_some();
-            }
-            return null;
+            return self.resolve_same_package_type(name);
         }
         if tag == .projection {
             let member? = n.name else { return null; }
@@ -5934,7 +5937,8 @@ test bitvec_patterns_decode_literals_wildcards_typed_and_computed_segments {
     let body = expr_tests
         .program(
             "pub typealias BitVec<n: Integer> = .BitVec'builtin<n>; "
-            "pub typealias u4 = .u4'builtin; "
+            "pub typealias ArbitraryWidthInteger<width: Integer, .signed: bool = false> = .ArbitraryWidthInteger'builtin<width, .signed = signed>; "
+            "pub typealias u4 = ArbitraryWidthInteger<4>; "
             "const TAG: BitVec<2> = 2u2'bitvec; "
             "fn decode(x: u8) -> u8 { x'bitvec match { "
             "0b1010 (lo: BitVec<4>) => lo.as(u8), "
@@ -6847,7 +6851,9 @@ test multi_error_catch_all_specializes_per_member_and_keeps_borrowed_rejected {
 
 test arbitrary_width_integer_literal_patterns_and_var_pattern_mutability {
     var code = 0u16;
-    let prims = "pub typealias u3 = .u3'builtin; pub typealias u4 = .u4'builtin; ";
+    let prims =
+        "pub typealias ArbitraryWidthInteger<width: Integer, .signed: bool = false> = .ArbitraryWidthInteger'builtin<width, .signed = signed>; "
+        "pub typealias u3 = ArbitraryWidthInteger<3>; pub typealias u4 = ArbitraryWidthInteger<4>; ";
     let u3_ok =
         std
             .fmt
@@ -6961,7 +6967,8 @@ test integer_range_and_bitvec_exhaustiveness_proves_complete_and_rejects_gaps {
 test pattern_columns_follow_instantiated_width_and_projection {
     var code = 0u16;
     let literals =
-        "typealias Flag = .u1'builtin; struct Flags where T { a: T, b: T, } "
+        "pub typealias ArbitraryWidthInteger<width: Integer, .signed: bool = false> = .ArbitraryWidthInteger'builtin<width, .signed = signed>; "
+        "typealias Flag = ArbitraryWidthInteger<1>; struct Flags where T { a: T, b: T, } "
         "fn run(x: Flags<Flag>) -> u8 { x match { "
         "Flags { a: 0u1, .. } => 1u8, Flags { a: 1u1, .. } => 2u8, } }";
     let _ = expr_tests.program(literals, code.ref, .builtin_protocols = true)! {
@@ -6969,7 +6976,8 @@ test pattern_columns_follow_instantiated_width_and_projection {
     }
 
     let gap =
-        "typealias Flag = .u1'builtin; struct Flags where T { a: T, b: T, } "
+        "pub typealias ArbitraryWidthInteger<width: Integer, .signed: bool = false> = .ArbitraryWidthInteger'builtin<width, .signed = signed>; "
+        "typealias Flag = ArbitraryWidthInteger<1>; struct Flags where T { a: T, b: T, } "
         "fn run(x: Flags<Flag>) -> u8 { x match { "
         "Flags { a: 0u1, .. } => 1u8, Flags { b: 1u1, .. } => 2u8, } }";
     std
@@ -6982,7 +6990,8 @@ test pattern_columns_follow_instantiated_width_and_projection {
 
     code = 0u16;
     let ranges =
-        "typealias Small = .i7'builtin; "
+        "pub typealias ArbitraryWidthInteger<width: Integer, .signed: bool = false> = .ArbitraryWidthInteger'builtin<width, .signed = signed>; "
+        "typealias Small = ArbitraryWidthInteger<7, .signed = true>; "
         "fn run(x: Small) -> u32 { x match { -64i7..=-1i7 => 1u32, 0i7..=63i7 => 2u32, } }";
     let _ = expr_tests.program(ranges, code.ref, .builtin_protocols = true)! {
         err => std.panic.panic("signed ranges rejected {} {}", code, err'tag_name),

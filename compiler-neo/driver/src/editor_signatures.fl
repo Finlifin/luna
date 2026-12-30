@@ -661,56 +661,37 @@ fn help(
     null
 }
 
--- Register builtin/std resource traits on a fresh ImplOverlay from ModuleTree.
--- When the builtin package is absent (standalone mode), enable standalone
+-- Register resource/option protocols on a fresh ImplOverlay strictly by
+-- observing closed `'builtin` declaration identities (`BuiltinId`).
+-- When no anchored resource traits exist (standalone mode), enable standalone
 -- primitive resource classification without guessing user trait impls.
-fn build_resource_overlay(fc: *Fcu, tree: *ModuleTree) -> ImplOverlay {
+fn build_resource_overlay(fc: *Fcu, _tree: *ModuleTree) -> ImplOverlay {
     var overlay = ImplOverlay.new();
-    var has_builtin = false;
-    for i in 0usize..tree.modules.len() {
-        let m = tree.modules[i].*;
-        continue while not m.is_pkg_root;
-        let name = fc.strings.get(m.name).unwrap_or("");
-        if name == "builtin" {
-            has_builtin = true;
-            let pairs = [
-                ("Copy", Protocol.resource(.copy)),
-                ("Clone", Protocol.resource(.clone)),
-                ("Once", Protocol.resource(.once)),
-                ("Linear", Protocol.resource(.linear)),
-                ("Drop", Protocol.resource(.drop)),
-                ("OptionCase", Protocol.option_case),
-            ];
-            for k in 0usize..pairs.len() {
-                let (spelling, proto) = pairs[k].*;
-                let sym? = fc.strings.lookup(spelling) else { continue; }
-                let slot? = tree.local(m.id, sym) else { continue; }
-                if slot.target is .decl(d) do {
-                    overlay.ref.register(proto, d);
-                }
-            }
-        } else if name == "std" {
-            let sync_mod = if fc.strings.lookup("sync") is sync_sym? do {
-                if tree.local(m.id, sync_sym) is entry? do {
-                    if entry.target is .module_ref(sm) do { sm } else { m.id }
-                } else {
-                    m.id
-                }
-            } else {
-                m.id
-            }
-            let sync_pairs = [("Send", Protocol.resource(.send)), ("Sync", Protocol.resource(.sync))];
-            for k in 0usize..sync_pairs.len() {
-                let (spelling, proto) = sync_pairs[k].*;
-                let sym? = fc.strings.lookup(spelling) else { continue; }
-                let slot? = tree.local(sync_mod, sym) else { continue; }
-                if slot.target is .decl(d) do {
-                    overlay.ref.register(proto, d);
-                }
-            }
+    var has_anchored = false;
+    let total = fc.decls.first_local() + fc.decls.len().as(u32);
+    for raw in 0u32..total {
+        let d? = DeclId.new(raw) else { continue; }
+        let meta = fc.metadata(d)! {
+            _ => continue,
+        }
+        let anchor? = meta.builtin_id else { continue; }
+        let proto: ?Protocol = anchor match {
+            .lang_copy => Protocol.resource(.copy),
+            .lang_clone => Protocol.resource(.clone),
+            .lang_once => Protocol.resource(.once),
+            .lang_linear => Protocol.resource(.linear),
+            .lang_drop => Protocol.resource(.drop),
+            .lang_option_case => Protocol.option_case,
+            .lang_send => Protocol.resource(.send),
+            .lang_sync => Protocol.resource(.sync),
+            _ => null,
+        }
+        if proto is key? do {
+            has_anchored = true;
+            overlay.ref.register(key, d);
         }
     }
-    if not has_builtin {
+    if not has_anchored {
         overlay.ref.use_standalone_primitives();
     }
     overlay

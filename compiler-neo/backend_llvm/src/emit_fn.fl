@@ -468,7 +468,7 @@ fn is_provably_safe_divisor(literal: ?Tuple<u64, bool>, width: u32, signed: bool
     truncated != 0u64 and (not signed or truncated != mask)
 }
 
-fn scan_intrinsic_safety(op: luna_iir.IntrinsicOperation, out: *EmitSafety) {
+fn scan_intrinsic_safety(op: luna_iir.HostOperation, out: *EmitSafety) {
     if op.is_continuation() {
         out.mark_opaque();
         return;
@@ -571,6 +571,37 @@ fn scan_intrinsic_safety(op: luna_iir.IntrinsicOperation, out: *EmitSafety) {
             out.may_write_mem.* = true;
             out.may_read_mem.* = true;
         },
+        .x86_syscall0
+        or .x86_syscall1
+        or .x86_syscall2
+        or .x86_syscall3
+        or .x86_syscall4
+        or .x86_syscall5
+        or .x86_syscall6
+        or .x86_pause
+        or .x86_rdtsc
+        or .x86_lfence
+        or .x86_sfence
+        or .x86_mfence
+        or .x86_prefetch_t0
+        or .aarch64_svc0
+        or .aarch64_svc1
+        or .aarch64_svc2
+        or .aarch64_svc3
+        or .aarch64_svc4
+        or .aarch64_svc5
+        or .aarch64_svc6
+        or .aarch64_yield_hint
+        or .aarch64_prefetch
+        or .aarch64_cntvct_el0
+        or .aarch64_ctr_el0
+        or .aarch64_dmb_ish
+        or .aarch64_dmb_ishld
+        or .aarch64_dmb_ishst
+        or .aarch64_dsb_ish
+        or .aarch64_isb
+        or .aarch64_dc_cvau
+        or .aarch64_ic_ivau => out.mark_opaque(),
         _ => {},
     }
 }
@@ -755,11 +786,18 @@ fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
                 .static_addr(_) => {
                     out.may_read_mem = true;
                 },
-                .intrinsic(c) => {
+                .builtin_call(c) => {
+                    if luna_iir.runtime_builtin(u, c) is op? do {
+                        scan_intrinsic_safety(op, out.ref);
+                    } else {
+                        out.mark_opaque();
+                    }
+                },
+                .host_call(c) => {
                     let first = c.bindings.start_usize();
                     if c.bindings.len() == 4u32 {
                         let code = u.extra_slice().get(first + 2usize).unwrap_or(u32.MAX);
-                        if luna_iir.IntrinsicOperation.from_code(code) is op_kind? do {
+                        if luna_iir.HostOperation.from_code(code) is op_kind? do {
                             scan_intrinsic_safety(op_kind, out.ref);
                         } else {
                             out.mark_opaque();
@@ -810,6 +848,7 @@ fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
                         out.mark_opaque();
                     }
                 },
+                .intrinsic(_) => out.mark_opaque(),
                 _ => {},
             }
             return out while out.saturated();
@@ -1177,7 +1216,8 @@ impl Writer {
             .drop_trait_object(d) => self.drop_site(id, d, true)!,
             .drop_call_ptr(d) => self.drop_ptr(id, d)!,
             .call_direct(c) => self.direct(id, c)!,
-            .intrinsic(c) => self.intrinsic(id, c)!,
+            .host_call(c) or .builtin_call(c) => self.intrinsic(id, c)!,
+            .intrinsic(_) => return error LlvmBackendErr.UnsupportedIirOp,
             .dyn_cast(c) => self.dyn_cast(id, c)!,
             .dyn_call(c) => self.dyn_call(id, c)!,
             .effect_handle(h) => self.handle(id, h)!,

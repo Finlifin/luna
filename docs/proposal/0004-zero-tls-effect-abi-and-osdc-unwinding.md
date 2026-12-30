@@ -15,7 +15,7 @@
 - **Related Proposals**:
   - [Proposal 0005: Nessa-Aligned Non-Preemptive Async Effect Control Chains and 1M Concurrency Architecture](0005-cooperative-async-control-chain-and-1m-concurrency.md)
   - [Proposal 0006: Silver GUI Flexible Async Control Chains (Interruptible Animations, Gesture Handoff, and Zero-Boilerplate Interactions)](0006-silver-interruptible-async-control-chains.md)
-  - Historical Requirements Source: `tmp/silver-design/04-compiler-wishlist.md` (`P0-3`, `P1-1`)
+  - Historical Requirements Source: `337af202:tmp/silver-design/04-compiler-wishlist.md` (`P0-3`, `P1-1`)
 
 ---
 

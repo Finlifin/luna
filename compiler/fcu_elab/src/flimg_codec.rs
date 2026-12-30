@@ -113,6 +113,12 @@ const PRES_WHERE_TEMPLATE: u32 = 1 << 21;
 /// Expanded host clause bindings (`ExpandedHostClauses`).
 const PRES_EXPANDED_CLAUSES: u32 = 1 << 22;
 
+/// Concentrated `.ArbitraryWidthInteger'builtin` type-constructor binding marker (zero payload bytes).
+const PRES_BUILTIN_ARB_INT: u32 = 1 << 23;
+
+/// Closed `'builtin` declaration anchor (`BuiltinAttrId::code()`, 4-byte `u32` payload).
+const PRES_BUILTIN_ANCHOR: u32 = 1 << 24;
+
 // ── TermSection Compact Codec Tags ──────────────────────────────────────────
 
 const TTAG_ANY: u8 = 0;
@@ -230,6 +236,12 @@ const TTAG_REFINED_CALLBACK: u8 = 55;
 const TTAG_COMPUTATION_LAYERED: u8 = 56;
 
 const TTAG_VAL_TYPED_RECORD: u8 = 57;
+
+const TTAG_VAL_BUILTIN_ATTR: u8 = 58;
+
+const TTAG_VAL_BITVEC: u8 = 59;
+
+const TTAG_VAL_DECIMAL: u8 = 60;
 
 struct TermFlimgEncoder<'a> {
     fcu: &'a Fcu,
@@ -808,6 +820,30 @@ impl<'a> TermFlimgEncoder<'a> {
                         self.builder.term_extra.extend_from_slice(&pairs);
                         self.push_node(TTAG_VAL_RECORD, off)
                     }
+                }
+                TermData::ValBuiltinAttr { id, payload } => {
+                    let ep = self.encode_term(payload, depth + 1);
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(id.code());
+                    self.builder.term_extra.push(ep);
+                    self.push_node(TTAG_VAL_BUILTIN_ATTR, off)
+                }
+                TermData::ValBitVec(bv) => {
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(bv.width);
+                    self.builder.term_extra.push(bv.words.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&bv.words);
+                    self.push_node(TTAG_VAL_BITVEC, off)
+                }
+                TermData::ValDecimal(dec) => {
+                    let digits = self.encode_sym(dec.digits);
+                    let flags = u32::from(dec.negative) | (u32::from(dec.exp_negative) << 1);
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(digits);
+                    self.builder.term_extra.push(flags);
+                    self.builder.term_extra.push(dec.exp_limbs.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&dec.exp_limbs);
+                    self.push_node(TTAG_VAL_DECIMAL, off)
                 }
                 TermData::ClosureContextValue(elems) => {
                     let encoded: Vec<u32> = elems
@@ -1765,6 +1801,61 @@ fn decode_flimg_term_table(
                     TermId::ANY_TYPE
                 }
             }
+            TTAG_VAL_BUILTIN_ATTR => {
+                let off = d as usize;
+                if off + 1 < extra.len()
+                    && let Some(id) = fcu::BuiltinAttrId::from_code(extra[off])
+                {
+                    let payload = decoded
+                        .get(extra[off + 1] as usize)
+                        .copied()
+                        .unwrap_or(TermId::UNIT);
+                    pool.intern_term(ThreadId::MAIN, &TermKey::ValBuiltinAttr { id, payload })
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_VAL_BITVEC => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let width = extra[off];
+                    let len = extra[off + 1] as usize;
+                    let words = if off + 2 + len <= extra.len() {
+                        &extra[off + 2..off + 2 + len]
+                    } else {
+                        &[]
+                    };
+                    pool.intern_term(ThreadId::MAIN, &TermKey::ValBitVec { width, words })
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_VAL_DECIMAL => {
+                let off = d as usize;
+                if off + 3 <= extra.len() {
+                    let digits = intern_flimg_str(str_pool, pool, sym_cache, extra[off]);
+                    let flags = extra[off + 1];
+                    let negative = (flags & 1) != 0;
+                    let exp_negative = (flags & 2) != 0;
+                    let len = extra[off + 2] as usize;
+                    let exp_limbs = if off + 3 + len <= extra.len() {
+                        &extra[off + 3..off + 3 + len]
+                    } else {
+                        &[]
+                    };
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::ValDecimal {
+                            digits,
+                            negative,
+                            exp_negative,
+                            exp_limbs,
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
             TTAG_CLOSURE_CTX_VAL => {
                 let off = d as usize;
                 if off < extra.len() {
@@ -2143,6 +2234,8 @@ struct RawNominalRec {
     fields: Vec<(u32, u32)>,
     variants: Vec<(u32, u8, Vec<(u32, u32)>)>,
     is_volatile: bool,
+    is_intrinsic_enum: bool,
+    builtin_anchor: u32,
     volatile_fields: Vec<u32>,
     field_aligns: Vec<u32>,
     field_flags: Vec<u8>,
@@ -2322,6 +2415,8 @@ struct RawDeclMetaRec {
     symbol_enum_syms: Option<Vec<u32>>,
     member_default_terms: Option<Vec<u32>>,
     is_builtin_bitvec: bool,
+    is_builtin_arb_int: bool,
+    builtin_anchor: u32,
     where_template: Option<RawWhereTemplateRec>,
     expanded_clauses: Option<Vec<RawExpandedClauseEntry>>,
 }
@@ -2429,6 +2524,8 @@ fn decode_semantic_meta_blob(
                 fields,
                 variants,
                 is_volatile: r.get_u8()? != 0,
+                is_intrinsic_enum: r.get_u8()? != 0,
+                builtin_anchor: r.get_u32()?,
                 volatile_fields: r.get_u32_vec()?,
                 field_aligns: r.get_u32_vec()?,
                 field_flags: r.get_u8_vec()?,
@@ -2668,6 +2765,12 @@ fn decode_semantic_meta_blob(
             None
         };
         let is_builtin_bitvec = (mask & PRES_BUILTIN_BITVEC) != 0;
+        let is_builtin_arb_int = (mask & PRES_BUILTIN_ARB_INT) != 0;
+        let builtin_anchor = if (mask & PRES_BUILTIN_ANCHOR) != 0 {
+            r.get_u32()?
+        } else {
+            0
+        };
         let where_template = if (mask & PRES_WHERE_TEMPLATE) != 0 {
             let span_lo = r.get_u32()?;
             let span_hi = r.get_u32()?;
@@ -2782,6 +2885,8 @@ fn decode_semantic_meta_blob(
             symbol_enum_syms,
             member_default_terms,
             is_builtin_bitvec,
+            is_builtin_arb_int,
+            builtin_anchor,
             where_template,
             expanded_clauses,
         });
@@ -3159,6 +3264,16 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
             if fcu.decls.is_builtin_bitvec(decl) {
                 mask |= PRES_BUILTIN_BITVEC;
             }
+            if fcu.decls.is_builtin_arb_int(decl) {
+                mask |= PRES_BUILTIN_ARB_INT;
+            }
+            let decl_builtin_anchor = fcu
+                .decls
+                .builtin_anchor(decl)
+                .map_or(0u32, fcu::BuiltinAttrId::code);
+            if decl_builtin_anchor != 0 {
+                mask |= PRES_BUILTIN_ANCHOR;
+            }
             let catch_slot = fcu.decls.effect_catch_slots.get(decl.0).copied();
             if catch_slot.is_some() {
                 mask |= PRES_EFFECT_CATCH;
@@ -3230,6 +3345,12 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
                     }
                 }
                 meta_blob.put_u8(fcu.decls.is_nominal_volatile(decl) as u8);
+                meta_blob.put_u8(fcu.decls.is_intrinsic_enum(decl) as u8);
+                meta_blob.put_u32(
+                    fcu.decls
+                        .builtin_anchor(decl)
+                        .map_or(0u32, fcu::BuiltinAttrId::code),
+                );
                 let vfields = fcu
                     .decls
                     .nominal_volatile_fields
@@ -3417,6 +3538,9 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
                     let encoded = d.map_or(u32::MAX, |t| encoder.encode_term(t, 0));
                     meta_blob.put_u32(encoded);
                 }
+            }
+            if decl_builtin_anchor != 0 {
+                meta_blob.put_u32(decl_builtin_anchor);
             }
             if let Some(wt) = where_template_opt {
                 meta_blob.put_u32(wt.span.start);
@@ -3898,6 +4022,28 @@ pub fn mount_upstream_flimg(
             if rec.is_builtin_bitvec {
                 fcu.decls.register_builtin_bitvec(decl_id);
             }
+            if rec.is_builtin_arb_int {
+                fcu.decls.register_builtin_arb_int(decl_id);
+            }
+            if let Some(anchor) = fcu::BuiltinAttrId::from_code(rec.builtin_anchor) {
+                fcu.decls.set_builtin_anchor(decl_id, anchor);
+                if let Some(meta) = fcu.decls.meta(decl_id).copied() {
+                    crate::ingest::register_protocol_by_anchor(fcu, anchor, meta.kind, decl_id);
+                }
+                if fcu.protocols.default_allocator_decl == Some(decl_id) {
+                    let _ = fcu
+                        .runtime_origins
+                        .get_or_intern(GlobalRuntimeOrigin::DefaultAllocator);
+                    let digest =
+                        flurry_hash::Sha256::digest(b"flurry:std.mem.DefaultAllocator.default");
+                    let _ = fcu.pool.register_global_runtime(GlobalRuntimeDescriptor {
+                        owner: decl_id,
+                        field_path: vec![0],
+                        digest,
+                        label: "std.mem.DefaultAllocator.default".to_string(),
+                    });
+                }
+            }
         }
     }
 
@@ -4115,6 +4261,12 @@ pub fn mount_upstream_flimg(
                 );
                 if n.is_volatile {
                     fcu.decls.nominal_volatile.publish(decl_id.0, true);
+                }
+                if n.is_intrinsic_enum {
+                    fcu.decls.set_intrinsic_enum(decl_id);
+                }
+                if let Some(anchor) = fcu::BuiltinAttrId::from_code(n.builtin_anchor) {
+                    fcu.decls.set_builtin_anchor(decl_id, anchor);
                 }
                 if !n.volatile_fields.is_empty() {
                     let vf_slice = fcu.pool.alloc_extra(ThreadId::MAIN, &n.volatile_fields);

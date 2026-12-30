@@ -174,7 +174,7 @@ impl CodegenReach {
                 .static_addr(decl) or .fn_ref(decl) => self.pending.push(decl),
                 .const_addr(addr) => self.pending.push(addr.decl),
                 .call_direct(call) => self.pending.push(call.target),
-                .intrinsic(call) => {
+                .host_call(call) or .intrinsic(call) or .builtin_call(call) => {
                     self.pending.push(call.target);
                     if self.indexed.* {
                         self.sites.push(id);

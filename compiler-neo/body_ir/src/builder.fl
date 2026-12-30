@@ -38,8 +38,8 @@ pub pure fn pack2(low: u32, high: u32) -> u64 = (high'bitvec ++ low'bitvec).as(u
 
 pub pure fn pack_sub(sub: u8, payload: u32) -> u64 = pack2(sub.as(u32), payload);
 
-pub pure fn pack_flags24(flags: u8, code: u24, high: u32) -> u64 {
-    (high'bitvec ++ code'bitvec ++ flags'bitvec).as(u64)
+pub pure fn pack_flags24(flags: u8, code: BitVec<24>, high: u32) -> u64 {
+    (high'bitvec ++ code ++ flags'bitvec).u64()
 }
 
 fn room(start: usize, count: usize) -> !BodyErr ExtraSlice {

@@ -1,5 +1,6 @@
 use List;
 use bindings;
+use bindings.{lang_comptime_into_iterator, lang_comptime_iterator}
 use builtin.{Integer, Order, Tuple, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void}
 use data.resources.ComptimeClone;
 use data.text.{ComptimeTextBytes, decode_utf8_char}
@@ -14,6 +15,7 @@ use text.bindings as text_bindings;
     method names (zero `comptime_` prefixes) and comptime value-reference `self`
     semantics (zero pointers).
 -}
+^lang_comptime_into_iterator
 pub pure comptime trait ComptimeIntoIterator {
     assoc Item: Type;
     assoc Iter: Type;
@@ -53,6 +55,7 @@ pub pure comptime trait ComptimeProduct where .A: Type = Self {
         requires I.Item == A;
 }
 
+^lang_comptime_iterator
 pub pure comptime trait ComptimeIterator {
     assoc Item: Type;
 

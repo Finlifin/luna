@@ -660,6 +660,11 @@ pub enum TermKey<'a> {
     ValRecord(&'a [(SymId, TermId)]),
     /// Typed ordered `meta.Object` entries preserving exact Flurry `(key, entry_type, value)`.
     ValTypedRecord(&'a [(SymId, TermId, TermId)]),
+    /// Unforgeable compiler-recognized `'builtin` attribute / declaration anchor value.
+    ValBuiltinAttr {
+        id: crate::builtin_ids::BuiltinAttrId,
+        payload: TermId,
+    },
     ValNominal {
         ty: TermId,
         variant: Option<u32>,
@@ -855,6 +860,10 @@ pub enum TermData {
     ValSymbol(SymId),
     ValTuple(SmallVec<[TermId; 4]>),
     ValRecord(SmallVec<[(SymId, TermId); 4]>),
+    ValBuiltinAttr {
+        id: crate::builtin_ids::BuiltinAttrId,
+        payload: TermId,
+    },
     ValNominal {
         ty: TermId,
         variant: Option<u32>,

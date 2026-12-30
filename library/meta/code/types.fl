@@ -1,10 +1,12 @@
 use List;
 use ast.span.SourceSpan;
 use bindings;
+use bindings.{lang_code_binding, lang_code_seal, lang_expr_code}
 use builtin.{Any, Integer, Symbol, Type, bool, u32, u64, usize, void}
 
 {- Private zero-sized capability seal preventing user code from forging
    compiler-issued live `CodeBinding<T>` or `ExprCode<T>` handles. -}
+^lang_code_seal
 private struct Seal {}
 
 {- Failure categories for comptime code interface inspection and assembly. -}
@@ -36,6 +38,7 @@ pub enum CodeKind {
 {- Live, compiler-checked variable binding handle for `TuplePatternView` match
    sessions. Unforgeable: every `CodeBinding<T>` is minted by the compiler or by
    `meta`-internal intrinsic wrappers and sealed via a private `Seal` field. -}
+^lang_code_binding
 pub struct CodeBinding where T: Type {
     raw_name: Symbol,
     raw_is_mutable: bool,
@@ -414,6 +417,7 @@ impl CodeInterface {
    Unforgeable: every `ExprCode<T>` wraps a real compiler-checked `BodyFragment`
    handle (never a synthetic `raw_session == 0` shell) and is sealed against
    user struct-literal construction via `Seal`. -}
+^lang_expr_code
 pub struct ExprCode where T: Type {
     raw_ctx: CodeContext,
     raw_result_type: Type,

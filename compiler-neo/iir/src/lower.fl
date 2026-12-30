@@ -128,7 +128,7 @@ impl Lower {
     ^attrs.compilation.inline_always
     fn push(*self, frame: Frame, op: RawIirOp, data: u64) -> IirInstId {
         let site = self.out.*.append(op, data, frame.ty, frame.env, frame.span);
-        if op matches .call_direct or .call_indirect or .dyn_call or .intrinsic_op {
+        if op matches .call_direct or .call_indirect or .dyn_call or .host_op or .intrinsic_op or .builtin_op {
             let bits = self.callsite_behaviors.*.get(frame.source.index()).unwrap_or(0u32);
             if bits != 0u32 {
                 self.out.*.set_callsite_behavior(site, bits);
@@ -377,7 +377,7 @@ impl Lower {
             readonly_mem: summary.memory_effect == 1u8 or summary.memory_effect == 3u8,
             readnone_mem: summary.memory_effect == 0u8,
             has_capturing_effect: body_flags.has_capturing_effect or body_flags.has_async_effect,
-            _pad: 0u1,
+            _pad: 0,
         }
 
         self.parameters(summary)!;

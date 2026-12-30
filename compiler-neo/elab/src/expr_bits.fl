@@ -564,7 +564,8 @@ test bitvec_writes_preserve_snapshots_and_check_place_authority {
 test total_packed_bit_struct_allows_safe_bitvec_cast_and_rejects_partial {
     var code = 0u16;
     let ok =
-        "pub typealias u7 = .u7'builtin; "
+        "pub typealias ArbitraryWidthInteger<width: Integer, .signed: bool = false> = .ArbitraryWidthInteger'builtin<width, .signed = signed>; "
+        "pub typealias u7 = ArbitraryWidthInteger<7>; "
         "pub const bit = { __flurry_packed_mode: .bit } "
         "^attrs.packed.bit struct Flags { a: bool, b: u7, } "
         "fn run(raw: u8) -> Flags { raw'bitvec.as(Flags) }";

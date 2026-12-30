@@ -795,7 +795,7 @@ where
     }
 
     {- Emit a 16-lane `i8x16` lane instruction (`lane: u4` statically enforces `0..=15`). -}
-    pub fn try_simd_lane16(*self, simd: WasmSimdLane16Op, lane: u4) -> !AllocErr void
+    pub fn try_simd_lane16(*self, simd: WasmSimdLane16Op, lane: BitVec<4>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -804,7 +804,7 @@ where
         self.code.try_push(lane.as(u8))
     }
 
-    pub fn simd_lane16(*self, simd: WasmSimdLane16Op, lane: u4) -> !DecideAllocErr(alloc) void
+    pub fn simd_lane16(*self, simd: WasmSimdLane16Op, lane: BitVec<4>) -> !DecideAllocErr(alloc) void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -812,7 +812,7 @@ where
     }
 
     {- Emit an 8-lane `i16x8` lane instruction (`lane: u3` statically enforces `0..=7`). -}
-    pub fn try_simd_lane8(*self, simd: WasmSimdLane8Op, lane: u3) -> !AllocErr void
+    pub fn try_simd_lane8(*self, simd: WasmSimdLane8Op, lane: BitVec<3>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -821,7 +821,7 @@ where
         self.code.try_push(lane.as(u8))
     }
 
-    pub fn simd_lane8(*self, simd: WasmSimdLane8Op, lane: u3) -> !DecideAllocErr(alloc) void
+    pub fn simd_lane8(*self, simd: WasmSimdLane8Op, lane: BitVec<3>) -> !DecideAllocErr(alloc) void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -829,7 +829,7 @@ where
     }
 
     {- Emit a 4-lane `i32x4`/`f32x4` lane instruction (`lane: u2` statically enforces `0..=3`). -}
-    pub fn try_simd_lane4(*self, simd: WasmSimdLane4Op, lane: u2) -> !AllocErr void
+    pub fn try_simd_lane4(*self, simd: WasmSimdLane4Op, lane: BitVec<2>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -838,7 +838,7 @@ where
         self.code.try_push(lane.as(u8))
     }
 
-    pub fn simd_lane4(*self, simd: WasmSimdLane4Op, lane: u2) -> !DecideAllocErr(alloc) void
+    pub fn simd_lane4(*self, simd: WasmSimdLane4Op, lane: BitVec<2>) -> !DecideAllocErr(alloc) void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -846,7 +846,7 @@ where
     }
 
     {- Emit a 2-lane `i64x2`/`f64x2` lane instruction (`lane: u1` statically enforces `0..=1`). -}
-    pub fn try_simd_lane2(*self, simd: WasmSimdLane2Op, lane: u1) -> !AllocErr void
+    pub fn try_simd_lane2(*self, simd: WasmSimdLane2Op, lane: BitVec<1>) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -855,7 +855,7 @@ where
         self.code.try_push(lane.as(u8))
     }
 
-    pub fn simd_lane2(*self, simd: WasmSimdLane2Op, lane: u1) -> !DecideAllocErr(alloc) void
+    pub fn simd_lane2(*self, simd: WasmSimdLane2Op, lane: BitVec<1>) -> !DecideAllocErr(alloc) void
     where
         outcomes self.emit_outcomes(alloc),
     {

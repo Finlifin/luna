@@ -1233,15 +1233,16 @@ test checked_rawtermtag_wire_codes {
     std.panic.assert_eq(RawTermTag.runtime_global_addr.code(), 73u8);
     std.panic.assert_eq(RawTermTag.primitive_application.code(), 74u8);
     std.panic.assert_eq(RawTermTag.normal_argument.code(), 75u8);
+    std.panic.assert_eq(RawTermTag.val_builtin_attr.code(), 76u8);
     std.panic.assert_eq(Type.size_of(RawTermTag), 1usize);
     std.panic.assert_eq(RawTermTag.val_store_handle.code(), 71u8);
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawTermTag.try_from(code) is op? do {
-            std.panic.assert(i < 76usize and code != 10u8 and code != 20u8);
+            std.panic.assert(i < 77usize and code != 10u8 and code != 20u8);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 76usize or code == 10u8 or code == 20u8);
+            std.panic.assert(i >= 77usize or code == 10u8 or code == 20u8);
         }
     }
 }
@@ -2015,6 +2016,14 @@ test primitive_family_preserves_open_widths_and_normalizes_after_substitution {
             pool.primitive_type(.signed_integer, unusual).unwrap(),
             pool.integer_type(37u16, true).unwrap(),
         );
+    let signed_slot = pool.try_bound(0u32, 1u32, 1u32).unwrap();
+    let arb = pool.arbitrary_integer_type(slot, signed_slot).unwrap();
+    std.panic.assert_eq(pool.tag_of(arb), RawTermTag.primitive_application);
+    std.panic.assert_eq(pool.primitive_family(arb), constructors.PrimitiveFamily.arbitrary_integer);
+    let u32_args = [TypeRef.pure_core(n), TypeRef.pure_core(TermId.val_false)];
+    let i32_args = [TypeRef.pure_core(n), TypeRef.pure_core(TermId.val_true)];
+    std.panic.assert_eq(pool.try_instantiate(TypeRef.pure_core(arb), u32_args.as_slice()).unwrap().core, TermId.ty_u32);
+    std.panic.assert_eq(pool.try_instantiate(TypeRef.pure_core(arb), i32_args.as_slice()).unwrap().core, TermId.ty_i32);
     let zero = pool.alloc_term(.val_int, 0u32);
     std
         .panic

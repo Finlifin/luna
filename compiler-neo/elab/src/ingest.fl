@@ -4,7 +4,7 @@
     Builtin protocol spellings are interpreted only in the package identified by the supplied root.
 -}
 use input.UnitInput;
-use luna_base.{DeclId, ExtraSlice, PackageId, SymId}
+use luna_base.{BuiltinId, DeclId, ExtraSlice, PackageId, SymId}
 use luna_fcu.Fcu;
 use luna_hir.FileHir;
 use luna_resolution.{ImplOverlay, Protocol}
@@ -71,6 +71,16 @@ pub fn compiler_symbol(input: UnitInput, id: DeclId) -> ?SymId {
     symbol_of(file.hir, file.owner(id)?)
 }
 
+pub fn has_builtin_primitives(fc: *Fcu, input: UnitInput) -> bool {
+    let bool_sym? = fc.strings.lookup("bool") else { return false; }
+    if input.language_items is index? do {
+        return index.symbols.get(bool_sym).is_some();
+    }
+    return false while input.builtin_root.is_none() and input.sysroot_count == 0usize;
+    let index = LanguageItems.collect(fc, input);
+    index.symbols.get(bool_sym).is_some()
+}
+
 fn builtin_binding(fc: *Fcu, input: UnitInput, name: str) -> ?DeclId {
     let symbol = fc.strings.lookup(name)?;
     if input.language_items is index? do {
@@ -101,6 +111,24 @@ pub struct LanguageItems {
     runtime_keys: Vec<SymId>,
     records: HashMap<SymId, ?DeclId>,
     record_keys: Vec<SymId>,
+    anchors: HashMap<u32, ?DeclId>,
+    anchor_keys: Vec<u32>,
+}
+
+fn record_u32(table: *HashMap<u32, ?DeclId>, keys: *Vec<u32>, key: u32, decl: DeclId) {
+    if table.contains_key(key) {
+        let _ = table.insert(key, null);
+    } else {
+        keys.push(key);
+        let _ = table.insert(key, decl);
+    }
+}
+
+fn record_u32_ambiguous(table: *HashMap<u32, ?DeclId>, keys: *Vec<u32>, key: u32) {
+    if not table.contains_key(key) {
+        keys.push(key);
+    }
+    let _ = table.insert(key, null);
 }
 
 fn record(table: *HashMap<SymId, ?DeclId>, keys: *Vec<SymId>, key: SymId, decl: DeclId) {
@@ -125,6 +153,7 @@ const RECORD_STRUCT: u32 = 3u32;
 const RECORD_PROTOCOL: u32 = 4u32;
 const RECORD_COMPTIME_TRAIT: u32 = 5u32;
 const RECORD_TASK_SPAWN: u32 = 6u32;
+const RECORD_ANCHOR: u32 = 7u32;
 
 fn protocol_code(key: Protocol) -> ?Tuple<u32, u32> {
     key match {
@@ -214,6 +243,8 @@ impl LanguageItems {
             runtime_keys: Vec<SymId>.new(),
             records: HashMap<SymId, ?DeclId>.new(),
             record_keys: Vec<SymId>.new(),
+            anchors: HashMap<u32, ?DeclId>.new(),
+            anchor_keys: Vec<u32>.new(),
             symbols: HashMap<SymId, ?DeclId>.new(),
             symbol_keys: Vec<SymId>.new(),
             protocols: Vec<Entry>.new(),
@@ -223,7 +254,9 @@ impl LanguageItems {
 
     pub fn is_standalone(*self) -> bool = self.standalone.*;
 
-    pub fn is_record(kind: u32) -> bool = kind >= RECORD_SYMBOL and kind <= RECORD_TASK_SPAWN;
+    pub fn is_record(kind: u32) -> bool = kind >= RECORD_SYMBOL and kind <= RECORD_ANCHOR;
+
+    pub fn anchor_decl(*self, id: BuiltinId) -> ?DeclId = self.anchors.get(id.code())?;
 
     -- One trusted runtime entry may install a child with the parent's
     -- evidence. The same spelling in a different package has no authority.
@@ -270,6 +303,15 @@ impl LanguageItems {
                 out.push((RECORD_STRUCT, key, decl, 0u32));
             } else {
                 out.push((RECORD_STRUCT, key, placeholder, 1u32));
+            }
+        }
+        for i in 0usize..self.anchor_keys.len() {
+            let code = self.anchor_keys.get(i).unwrap();
+            let val = self.anchors.get(code).unwrap_or(null);
+            if val is decl? do {
+                out.push((RECORD_ANCHOR, SymId.empty, decl, code));
+            } else {
+                out.push((RECORD_ANCHOR, SymId.empty, placeholder, code + 0x8000_0000u32));
             }
         }
         for i in 0usize..self.protocols.len() {
@@ -321,6 +363,14 @@ impl LanguageItems {
                         result.register_spawn(rebased);
                     }
                 }
+            } else if kind == RECORD_ANCHOR {
+                if aux >= 0x8000_0000u32 {
+                    record_u32_ambiguous(result.ref.anchors, result.ref.anchor_keys, aux - 0x8000_0000u32);
+                } else if decl.raw_u32().checked_add(decl_base) is raw? do {
+                    if DeclId.new(raw) is rebased? do {
+                        record_u32(result.ref.anchors, result.ref.anchor_keys, aux, rebased);
+                    }
+                }
             } else if protocol_from_code(kind, aux, decl_base) is proto? do {
                 if decl.raw_u32().checked_add(decl_base) is raw? do {
                     if DeclId.new(raw) is rebased? do {
@@ -334,99 +384,104 @@ impl LanguageItems {
 
     pub fn collect(fc: *Fcu, input: UnitInput) -> Self {
         var result = Self.new();
-        let pkg? = builtin_package(input) else { return result; }
+        let pkg_opt = builtin_package(input);
+        return result while pkg_opt.is_none() and input.sysroot_count == 0usize;
         result.standalone = false;
 
         var order = Vec<SymId>.new();
         var pairs = HashMap<SymId, ?DeclId>.new();
         var pair_keys = Vec<SymId>.new();
+        var dual_anchors = HashMap<u32, ?DeclId>.new();
+        var dual_anchor_keys = Vec<u32>.new();
         let count = if input.files is files? do { files.len() } else { 1usize }
+        var saw_anchor = false;
 
+        -- Primary path: discover every compiler-recognized language item strictly
+        -- by observing closed `'builtin` declaration identities (`BuiltinId`),
+        -- never by package name, module path, declaration spelling, or prefix.
         for i in 0usize..count {
             let file = if input.files is files? do { files[i] } else { input.hir }
-            let primary = file.pkg.* == pkg;
-            continue while not primary and not trusted(input, file.pkg.*);
-
             let range = if input.ranges is ranges? do { ranges[i].* } else { input.range }
             let owners = file.owners_slice();
+            let is_trusted_pkg = (pkg_opt == file.pkg.*) or trusted(input, file.pkg.*);
             for j in 0usize..owners.len() {
                 let owner = owners[j].*;
-
-                if symbol_of(file, owner) is symbol? do {
-                    record(
-                        result.ref.symbols,
-                        result.ref.symbol_keys,
-                        symbol,
-                        DeclId.new(range.start() + j.as(u32)).unwrap(),
-                    );
-                }
-
                 let id = DeclId.new(range.start() + j.as(u32)).unwrap();
 
-                if owner.lexical_parent.is_none() {
-                    continue while owner.visibility != .public and input.builtin_root != file.module.*;
-                    if
-                        primary
-                            and owner.item_tag == .fn_def
-                            and owner.visibility == .public
-                            and fc.strings.get(owner.name) == "async_spawn_task"
-                    {
-                        result.register_spawn(id);
+                if is_trusted_pkg {
+                    if symbol_of(file, owner) is symbol? do {
+                        record(result.ref.symbols, result.ref.symbol_keys, symbol, id);
                     }
-                    if primary and (owner.item_tag matches .struct_def or .enum_def) {
-                        record(result.ref.records, result.ref.record_keys, owner.name, id);
-                    } else if
-                        trusted(input, file.pkg.*)
-                            and (owner.item_tag matches .struct_def or .enum_def)
-                            and (fc.strings.get(owner.name)
-                                matches "CodeBinding"?
-                                or "PatternShape"?
-                                or "PatternInput"?
-                                or "TuplePatternPrefix"?
-                                or "Seal"?
-                                or "PatternSeal"?)
-                    {
-                        record(result.ref.records, result.ref.record_keys, owner.name, id);
-                    }
-                    continue while owner.item_tag != .trait_def;
-                    if
-                        primary
-                            or (trusted(input, file.pkg.*)
-                                and (fc.strings.get(owner.name)
-                                    matches "AsCell"?
-                                    or "Send"?
-                                    or "Sync"?
-                                    or "TuplePatternView"?))
-                    {
-                        record(result.ref.runtime, result.ref.runtime_keys, owner.name, id);
-                        order.push(owner.name);
-                    }
+                }
 
-                    continue while not owner.modifiers.is_comptime or not owner.modifiers.is_pure;
-                    let text? = fc.strings.get(owner.name) else { continue; }
-                    let ordinary? = text.strip_prefix("Comptime") else { continue; }
-                    let symbol? = fc.strings.lookup(ordinary) else { continue; }
-                    record(pairs.ref, pair_keys.ref, symbol, id);
-                } else if trusted(input, file.pkg.*) and not primary {
-                    -- `meta.patterns` and `meta.code_types` live in inline submodules of `meta`.
-                    let is_meta_view_record =
-                        (owner.item_tag matches .struct_def or .enum_def)
-                            and (fc.strings.get(owner.name)
-                                matches "CodeBinding"?
-                                or "PatternShape"?
-                                or "PatternInput"?
-                                or "TuplePatternPrefix"?
-                                or "Seal"?
-                                or "PatternSeal"?);
-                    if is_meta_view_record {
-                        record(result.ref.records, result.ref.record_keys, owner.name, id);
-                    } else if
-                        owner.visibility == .public
-                            and owner.item_tag == .trait_def
-                            and fc.strings.get(owner.name) == "TuplePatternView"
-                    {
+                let anchor? = infra_attrs.decl_builtin_id(fc, input, id) else { continue; }
+                continue while not anchor.is_language_item();
+                saw_anchor = true;
+                record_u32(result.ref.anchors, result.ref.anchor_keys, anchor.code(), id);
+
+                if anchor == .lang_async_spawn_task and owner.item_tag == .fn_def {
+                    result.register_spawn(id);
+                }
+                if anchor.canonical_record_name() is rname? do {
+                    if fc.strings.lookup(rname) is rsym? do {
+                        record(result.ref.records, result.ref.record_keys, rsym, id);
+                    }
+                }
+                if anchor.canonical_trait_name() is tname? do {
+                    if fc.strings.lookup(tname) is tsym? do {
+                        record(result.ref.runtime, result.ref.runtime_keys, tsym, id);
+                    }
+                }
+                if anchor.comptime_dual_runtime() is rt_anchor? do {
+                    record_u32(dual_anchors.ref, dual_anchor_keys.ref, rt_anchor.code(), id);
+                }
+            }
+        }
+
+        for i in 0usize..result.anchor_keys.len() {
+            let code = result.anchor_keys.get(i).unwrap();
+            let id? = result.anchors.get(code).unwrap_or(null) else { continue; }
+            let anchor? = BuiltinId.from_code(code) else { continue; }
+
+            if anchor.canonical_trait_name() is tname? do {
+                if protocol(tname) is key? do {
+                    result.protocols.push(Entry { key: key, decl: id });
+                }
+            }
+            if dual_anchors.get(code).unwrap_or(null) is dual? do {
+                result.protocols.push(Entry { key: .comptime_trait(id), decl: dual });
+            }
+        }
+
+        -- Standalone synthetic single-file `elab` unit-test fallback ONLY when no
+        -- real sysroot (`sysroot_count == 0`) and no `^lang_*` anchors are present.
+        if input.sysroot_count == 0usize and not saw_anchor {
+            if pkg_opt is pkg? do {
+                for i in 0usize..count {
+                    let file = if input.files is files? do { files[i] } else { input.hir }
+                    let primary = file.pkg.* == pkg;
+                    continue while not primary;
+                    let range = if input.ranges is ranges? do { ranges[i].* } else { input.range }
+                    let owners = file.owners_slice();
+                    for j in 0usize..owners.len() {
+                        let owner = owners[j].*;
+                        let id = DeclId.new(range.start() + j.as(u32)).unwrap();
+                        continue while owner.lexical_parent.is_some();
+                        continue while owner.visibility != .public and input.builtin_root != file.module.*;
+                        if owner.item_tag == .fn_def and owner.visibility == .public and fc.strings.get(owner.name) == "async_spawn_task" {
+                            result.register_spawn(id);
+                        }
+                        if owner.item_tag matches .struct_def or .enum_def {
+                            record(result.ref.records, result.ref.record_keys, owner.name, id);
+                        }
+                        continue while owner.item_tag != .trait_def;
                         record(result.ref.runtime, result.ref.runtime_keys, owner.name, id);
                         order.push(owner.name);
+                        continue while not owner.modifiers.is_comptime or not owner.modifiers.is_pure;
+                        let text? = fc.strings.get(owner.name) else { continue; }
+                        let ordinary? = text.strip_prefix("Comptime") else { continue; }
+                        let symbol? = fc.strings.lookup(ordinary) else { continue; }
+                        record(pairs.ref, pair_keys.ref, symbol, id);
                     }
                 }
             }
@@ -458,7 +513,20 @@ impl LanguageItems {
     }
 }
 
+pub fn builtin_id_decl(fc: *Fcu, input: UnitInput, id: BuiltinId) -> ?DeclId {
+    if input.language_items is index? do {
+        return index.anchor_decl(id);
+    }
+    let catalog = LanguageItems.collect(fc, input);
+    catalog.anchor_decl(id)
+}
+
 fn builtin_record(fc: *Fcu, input: UnitInput, name: str) -> ?DeclId {
+    if BuiltinId.from_canonical_record_name(name) is anchor? do {
+        if builtin_id_decl(fc, input, anchor) is decl? do {
+            return decl;
+        }
+    }
     let key = fc.strings.lookup(name)?;
     if input.language_items is index? do {
         return index.records.get(key)?;
@@ -468,6 +536,11 @@ fn builtin_record(fc: *Fcu, input: UnitInput, name: str) -> ?DeclId {
 }
 
 fn builtin_trait(fc: *Fcu, input: UnitInput, name: str) -> ?DeclId {
+    if BuiltinId.from_canonical_trait_name(name) is anchor? do {
+        if builtin_id_decl(fc, input, anchor) is decl? do {
+            return decl;
+        }
+    }
     let key = fc.strings.lookup(name)?;
     if input.language_items is index? do {
         return index.runtime.get(key)?;
@@ -620,4 +693,49 @@ test task_spawn_identity_uses_the_trusted_package_and_relocates {
     let exported = items.export_records();
     let restored = LanguageItems.from_records(false, exported.as_slice(), .decl_base = 10u32);
     std.panic.assert_eq(restored.async_spawn_task(), DeclId.new(10u32));
+}
+
+test sysroot_language_items_require_builtin_anchors_and_ignore_spelling {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "const a_copy = .lang_copy'builtin; "
+                "const a_eq = .lang_eq'builtin; "
+                "const a_ct_eq = .lang_comptime_eq'builtin; "
+                "const a_spawn = .lang_async_spawn_task'builtin; "
+                "pub trait Copy {} "
+                "pub fn async_spawn_task() -> void {} "
+                "^a_copy pub trait RenamedCopy {} "
+                "^a_eq pub trait RenamedEq {} "
+                "^a_ct_eq pub pure comptime trait RenamedDual {} "
+                "^a_spawn pub fn custom_spawn() -> void {}",
+                fc.ref.strings,
+            );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    input.sysroot_count = 1usize;
+
+    let items = LanguageItems.collect(fc.ref, input);
+    std.panic.assert(not items.is_standalone());
+    -- Unanchored `Copy` (decl 4) and `async_spawn_task` (decl 5) must NOT win.
+    std.panic.assert_eq(items.anchor_decl(.lang_copy), input.decl(6usize));
+    std.panic.assert_eq(items.anchor_decl(.lang_eq), input.decl(7usize));
+    std.panic.assert_eq(items.anchor_decl(.lang_comptime_eq), input.decl(8usize));
+    std.panic.assert_eq(items.async_spawn_task(), input.decl(9usize));
+
+    input.language_items = items.ref;
+    std.panic.assert_eq(builtin_trait(fc.ref, input, "Copy"), input.decl(6usize));
+    std.panic.assert_eq(builtin_trait(fc.ref, input, "Eq"), input.decl(7usize));
+    let overlay = protocol_overlay<fc.ref>(input);
+    std.panic.assert_eq(overlay.lookup(.resource(.copy)), input.decl(6usize));
+    std.panic.assert_eq(overlay.lookup(.comptime_trait(input.decl(7usize).unwrap())), input.decl(8usize));
+
+    -- Round-trip and rebase across `.flres` protocol records.
+    let exported = items.export_records();
+    let restored = LanguageItems.from_records(false, exported.as_slice(), .decl_base = 100u32);
+    std.panic.assert_eq(restored.anchor_decl(.lang_copy), DeclId.new(106u32));
+    std.panic.assert_eq(restored.anchor_decl(.lang_eq), DeclId.new(107u32));
+    std.panic.assert_eq(restored.anchor_decl(.lang_comptime_eq), DeclId.new(108u32));
+    std.panic.assert_eq(restored.async_spawn_task(), DeclId.new(109u32));
 }

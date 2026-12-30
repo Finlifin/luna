@@ -161,7 +161,7 @@ impl Member {
         let behavior = Behavior { purity: c.purity_tag(), flags: c.flags, stack: c.bounded_stack_bytes }
         let memory = result.memory;
         let resources = memory.resources;
-        let (has_eff, has_addr) = body_has_effect_or_ptr_capture(body);
+        let (has_eff, has_addr) = body_has_effect_or_ptr_capture(fc, body);
         let eff =
             has_eff
                 or c.flags.has_non_direct_effect

@@ -111,11 +111,13 @@ Compile-time computation determines values, types, and program structure before 
 | [Compile-Time Computation Overview](comptime/index.md) | Mental model and reading roadmap |
 | [Normalization and Instantiation](comptime/normalization-and-instantiation.md) | `ordinary` / `loose`, PTC, deferral, query graph, and executor |
 | [Comptime Functions, Purity, and Normal Form](comptime/purity-and-normal-form.md) | Compile-time functions, clause parameters, defaults, `pure`, and caching |
+| [Checked Comptime Purity (Proposal 0022)](proposal/0022-checked-comptime-purity.md) | Local mutation, tracked inputs and observable behavior across cache hits |
 | [Comptime Blocks and `inline` Control Flow](comptime/inlining-comptime-code.md) | Branch checking, compile-time selection, unrolling, and runtime bodies |
 | [Cross-Stage Value Passing](comptime/quoting-and-splicing.md) | Splice, proxy types, and `quote` / `lift` boundaries |
 | [Two-Phase Traits](comptime/the-comptime-phases-of-traits.md) | Phase ownership and execution stage, shared coherence, `Eq` / `Hash`, and `Splice` |
 | [Statically Shaped Tensor Addition](comptime/static-shaped-tensors.md) | Case study in shape broadcasting and staged execution |
 | [Attribute System](comptime/attribute.md) | Compile-time metadata, objects, and configuration |
+| [Attribute Evaluation and Consumption (Proposal 0021)](proposal/0021-attribute-evaluation-and-consumption.md) | Local reflection, checked contracts and shared compiler queries |
 | [Compilation Pipeline](compilation/phases.md) | Phase inputs/outputs and implementation boundaries |
 
 ### 2. Type System
@@ -328,7 +330,7 @@ docs/
 ├── program-synthesis/                          # BitVec, matching automata, tensor, combinator IRs
 ├── code-organization/                          # Packages, modules, imports, visibility, sysroot
 ├── style/                                      # Idiomatic style, SOTA performance, API design
-└── proposal/                                   # Numbered architectural proposals (0001–0019)
+└── proposal/                                   # Numbered architectural proposals (0001–0022)
 ```
 
 ---
@@ -457,3 +459,6 @@ Proposals under `docs/proposal/` document major compiler, ABI, concurrency, veri
 | [0017 · A Calculus of Modal Types for Flurry](proposal/0017-modal-types.md) | Discussion draft on modal judgments, reductions and interactions |
 | [0018 · Hardware Descriptions and Optimization Costs in Flurry](proposal/0018-hardware-database.md) | Discussion draft on hardware data, versioned costs and reproducible optimization decisions |
 | [0019 · Flurry Project Configuration and Incremental Builds](proposal/0019-project-configuration-and-incremental-builds.md) | Discussion draft on comptime configuration, build instances and dependency tracking |
+| [0020 · Independent Comptime Traits](proposal/0020-independent-comptime-traits.md) | Discussion draft on context-sensitive lookup, builtin protocol identities and migration from two-phase traits |
+| [0021 · Attribute Evaluation and Consumption](proposal/0021-attribute-evaluation-and-consumption.md) | Discussion draft on one evaluation per attachment and shared checks across compiler stages |
+| [0022 · Checked Purity for Comptime Functions](proposal/0022-checked-comptime-purity.md) | Discussion draft on checked function contracts, task outputs and deterministic reuse |

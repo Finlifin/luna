@@ -199,14 +199,9 @@ fn encoded_facts(
     ExtraSlice.new(start.as(u32), (out.len() - start).as(u32)).ok_or(VerifyErr.CfgMalformed)
 }
 
-fn body_has_effect_or_ptr_capture(body: *BodyIr) -> Tuple<bool, bool> {
+fn body_has_effect_or_ptr_capture(fc: *Fcu, body: *BodyIr) -> Tuple<bool, bool> {
     var has_effect_request = false;
     var has_ptr_addr = false;
-    let ptr_addr_code = luna_body_ir.IntrinsicOperation.mem_ptr_addr.code();
-    let borrow_str_code = luna_body_ir.IntrinsicOperation.mem_borrow_str.code();
-    let cont_resume_code = luna_body_ir.IntrinsicOperation.cont_resume_raw.code();
-    let cont_abort_code = luna_body_ir.IntrinsicOperation.cont_abort_raw.code();
-    let cont_swap_code = luna_body_ir.IntrinsicOperation.cont_ev_swap_ancestor.code();
     for i in 0usize..body.expr_count() {
         let op = body.ops_slice()[i].*;
         if op == luna_body_ir.RawOp.effect_request {
@@ -214,14 +209,11 @@ fn body_has_effect_or_ptr_capture(body: *BodyIr) -> Tuple<bool, bool> {
         } else if op == luna_body_ir.RawOp.intrinsic_op {
             let id = ExprId.new(i.as(u32)).unwrap();
             let v = luna_body_ir.BodyExprView<.body = body> { id: id }
-            if v is .call(.intrinsic { checked_op, ... }) do {
-                if checked_op == ptr_addr_code or checked_op == borrow_str_code {
+            if v is .call(.intrinsic { family, variant, ... }) do {
+                let resolved? = fc.host_bindings.resolve(family, variant) else { return (true, true); }
+                if resolved matches .mem_ptr_addr or .mem_borrow_str {
                     has_ptr_addr = true;
-                } else if
-                    checked_op == cont_resume_code
-                        or checked_op == cont_abort_code
-                        or checked_op == cont_swap_code
-                {
+                } else if resolved matches .cont_resume_raw or .cont_abort_raw or .cont_ev_swap_ancestor {
                     has_effect_request = true;
                 }
             }
@@ -454,7 +446,7 @@ fn publish(
 ) -> !VerifyErr VerifyOutput {
     let c = result.certification.*;
     let f = c.flags;
-    let (has_effect_request, has_ptr_addr) = body_has_effect_or_ptr_capture(body);
+    let (has_effect_request, has_ptr_addr) = body_has_effect_or_ptr_capture(fc, body);
     let effectful =
         has_effect_request
             or f.has_non_direct_effect

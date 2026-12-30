@@ -59,25 +59,26 @@ const SLOT_PAGE0_LEN: usize = 1024usize;
 const SLOT_MAX_LEVELS: usize = 18usize;
 const OVERFLOW_SHARDS: usize = 64usize;
 
-fn state(tag: u3, gen: u32, data: u32) -> u64 {
-    (tag'bitvec ++ 0u1'bitvec ++ gen'bitvec[0..28] ++ data'bitvec).as(u64)
+fn state(tag: BitVec<3>, gen: u32, data: u32) -> u64 {
+    let zero: BitVec<1> = 0;
+    (tag ++ zero ++ gen'bitvec[0..28] ++ data'bitvec).u64()
 }
 
-fn epoch(word: u64) -> u32 = word'bitvec[32..60].as(u32);
+fn epoch(word: u64) -> u32 = word'bitvec[32..60].u32();
 
-fn waiter(word: u64) -> bool = word'bitvec[60..61].as(u1) == 1u1;
+fn waiter(word: u64) -> bool = word'bitvec[60..61].bool();
 
-fn payload(word: u64) -> u32 = word'bitvec[0..32].as(u32);
+fn payload(word: u64) -> u32 = word'bitvec[0..32].u32();
 
-fn owner(word: u64) -> u16 = word'bitvec[0..16].as(u16);
+fn owner(word: u64) -> u16 = word'bitvec[0..16].u16();
 
 fn decode(word: u64) -> UnitState {
-    word'bitvec[61..64].as(u3) match {
-        0u3 => .unstarted,
-        1u3 => .in_progress,
-        2u3 => .done,
-        3u3 => .failed,
-        4u3 => .transitive_fail,
+    word'bitvec[61..64].u8() match {
+        0u8 => .unstarted,
+        1u8 => .in_progress,
+        2u8 => .done,
+        3u8 => .failed,
+        4u8 => .transitive_fail,
         _ => .poisoned,
     }
 }
@@ -118,7 +119,7 @@ impl UnitSlot {
 
     fn claim(*self, old: u64, tid: u16) -> ?u64 {
         return null while decode(old) != .unstarted;
-        let fresh = state(1u3, epoch(old), tid.as(u32));
+        let fresh = state(1, epoch(old), tid.as(u32));
         self.word.compare_exchange(old, fresh, .acq_rel, .acquire) match {
             _! => fresh,
             error _ => null,
@@ -360,7 +361,7 @@ impl UnitTable {
     fn reset_if(*self, slot: *UnitSlot, old: u64) -> bool {
         let gen = epoch(old);
         return false while decode(old) == .in_progress or gen >= MAX_SLOT_EPOCH;
-        let next = state(0u3, gen + 1u32, 0u32);
+        let next = state(0, gen + 1u32, 0u32);
         slot.word.compare_exchange(old, next, .acq_rel, .acquire) match {
             _! => {
                 if self.high.generation.load(.relaxed) <= gen {
@@ -407,7 +408,7 @@ impl InFlightGuard<fcu> where quote fcu: *Fcu {
         word == self.claim_word.* or word == bit_or(self.claim_word.*, WAIT)
     }
 
-    fn close(self, tag: u3, data: u32) -> bool {
+    fn close(self, tag: BitVec<3>, data: u32) -> bool {
         let InFlightGuard { unit: _, generation: _, slot, claim_word } = self;
         let final_word = state(tag, epoch(claim_word), data);
         let current = slot.load();
@@ -429,7 +430,7 @@ impl InFlightGuard<fcu> where quote fcu: *Fcu {
         }
     }
 
-    fn commit_staged(self, handle: u32) -> bool = self.close(2u3, handle);
+    fn commit_staged(self, handle: u32) -> bool = self.close(2, handle);
 
     pub fn publish_done(self, handle: u32, .digest: Digest128 = Digest128.ZERO) -> bool {
         if self.owns() {
@@ -438,11 +439,11 @@ impl InFlightGuard<fcu> where quote fcu: *Fcu {
         self.commit_staged(handle)
     }
 
-    pub fn publish_failed(self, .diagnostic: u32 = 0u32) -> bool = self.close(3u3, diagnostic);
+    pub fn publish_failed(self, .diagnostic: u32 = 0u32) -> bool = self.close(3, diagnostic);
 
-    pub fn transitive_fail(self) -> bool = self.close(4u3, 0u32);
+    pub fn transitive_fail(self) -> bool = self.close(4, 0u32);
 
-    pub fn poison(self) -> bool = self.close(5u3, 0u32);
+    pub fn poison(self) -> bool = self.close(5, 0u32);
 }
 
 test unit_slot_detects_28bit_epoch_wrap_and_reports_max_epoch {
@@ -456,7 +457,7 @@ test unit_slot_detects_28bit_epoch_wrap_and_reports_max_epoch {
 
     -- Advance s0 to the high-water mark and verify telemetry reports it.
     let a = table.ref.at(u0);
-    a.word.store(state(2u3, SLOT_EPOCH_HIGH_WATER - 1u32, 0u32), .release);
+    a.word.store(state(2, SLOT_EPOCH_HIGH_WATER - 1u32, 0u32), .release);
     std.panic.assert(table.reset(a));
     std.panic.assert(a.is_near_epoch_limit());
     std.panic.assert_eq(table.ref.max_slot_epoch(), SLOT_EPOCH_HIGH_WATER);
@@ -466,7 +467,7 @@ test unit_slot_detects_28bit_epoch_wrap_and_reports_max_epoch {
 
     -- Saturate s1 at MAX_SLOT_EPOCH (2^28 - 1) and verify reset refuses to wrap to 0.
     let b = table.ref.at(u1);
-    b.word.store(state(2u3, MAX_SLOT_EPOCH - 1u32, 0u32), .release);
+    b.word.store(state(2, MAX_SLOT_EPOCH - 1u32, 0u32), .release);
     std.panic.assert(table.reset(b));
     std.panic.assert_eq(table.ref.max_slot_epoch(), MAX_SLOT_EPOCH);
     std.panic.assert(not table.reset(b));

@@ -199,7 +199,7 @@ seq_cst 栅栏配对，排除读者错过新发布且写者同时错过该读者
 128 批各 32 次操作，批间屏障保证历史可分开验证。每批由 ALG-098 检查寄存器的
 load/fetch_add 并重放见证，另测篡改记录、读者跨越发布和版本回绕。
 这里的并发运行证据限 x86-64。显式传递分配器的回调类型诊断见
-[独立复现](../../../issues/gc-left-right-allocator-callback/README.md)。
+[独立复现](../../../issues/0448-explicit-allocator-in-callback-rejected-e2202/README.md)。
 
 ## 参考来源
 

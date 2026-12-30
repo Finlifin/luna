@@ -175,7 +175,7 @@ test arena_compact_reclaims_dead_lists_and_preserves_snapshots {
 }
 
 test gc_list_concat_loop_stays_within_tight_arena_budget_in_both_tiers {
-    -- Reproduces `issues/gc-list-budget` shape in both Tier-0 and Tier-1:
+    -- Reproduces issue 0438 in both Tier-0 and Tier-1:
     -- build a list, take a snapshot, then repeatedly construct fresh lists via
     -- `RawOp.list_concat` under a tight 4 KiB budget (cumulative allocations >> 4 KiB).
     var pool = SemanticPool.new();

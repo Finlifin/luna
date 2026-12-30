@@ -7,7 +7,7 @@ use arena.ArenaObjKind;
 use engine.{BuildObjectOrigin, BuildReadOp, ComptimeErr, comptime_host_observe}
 use kernel.Vm;
 use luna_base.SymId;
-use luna_body_ir.IntrinsicOperation;
+use luna_body_ir.BuiltinOperation;
 use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 use val.ComptimeVal;
@@ -78,7 +78,7 @@ impl:object_ops Vm {
 
     fn object_op(
         *self,
-        op: IntrinsicOperation,
+        op: BuiltinOperation,
         out: TermId,
         args: *Vec<ComptimeVal>,
     ) -> #comptime_host_observe !ComptimeErr ComptimeVal {

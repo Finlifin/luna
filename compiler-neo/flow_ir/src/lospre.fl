@@ -71,7 +71,7 @@ pub struct VertexCandFlags {
     pub invalidated: bool,  -- v ∈ I
     pub allowed_live: bool, -- 操作数已支配且非早退出口
     pub anticipable: bool,  -- 向下必用（P1+ 非可推测表达式安全门禁）
-    pub _pad: u4,
+    pub _pad: BitVec<4>,
 }
 
 impl Clone for VertexCandFlags {
@@ -90,7 +90,7 @@ impl VertexCandFlags {
         invalidated: false,
         allowed_live: true,
         anticipable: false,
-        _pad: 0u4,
+        _pad: 0,
     }
 }
 

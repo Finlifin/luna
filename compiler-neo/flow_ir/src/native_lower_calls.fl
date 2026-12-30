@@ -302,6 +302,7 @@ pub fn context_free_arm(
     ctx: FlowValId,
     .imports: Slice<SymId> = Slice<SymId>.empty(),
     .closed: ?*native_symbols.SymSet = null,
+    .strings: ?*luna_base.StringPool = null,
 ) -> bool {
     for i in 0usize..graph.node_count() {
         let nid = FlowNodeId.from_index(i).unwrap();
@@ -325,14 +326,27 @@ pub fn context_free_arm(
         }
 
         -- A pinned direct call with no hidden task argument (or a noreturn
-        -- trap/abort guard) cannot observe this evidence chain. Still check
-        -- every explicit operand below.
+        -- trap/abort guard) cannot observe this evidence chain. Only genuine
+        -- compiler-synthesized closed runtime calls (marked `.compiler_rt`) or
+        -- closed Flurry functions in `closed` are permitted — user `extern "c"`
+        -- declarations with colliding names never gain this privilege.
         if hot.op == .apply_direct and hot.result_ty.term() != TermId.ty_noreturn {
-            let allowed? = closed else { return false; }
             let call? = graph.decode_packet(nid) else { return false; }
             let slot? = graph.packet_aux(call, 0usize) else { return false; }
             let sym? = imports.get(slot.as(usize)) else { return false; }
-            return false while not allowed.contains(sym);
+            let is_closed_rt = if hot.flags.is_compiler_rt() {
+                if strings is tbl? do {
+                    if tbl.get(sym) is name? do { is_closed_rt_primitive_name(name) } else { false }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if not is_closed_rt {
+                let allowed? = closed else { return false; }
+                return false while not allowed.contains(sym);
+            }
         }
         continue while not hot.flags.is_packet;
         let pkt? = graph.decode_packet(nid) else { return false; }
@@ -1431,7 +1445,7 @@ impl:calls FlowLowerer {
         let mc_sym = self.runtime_symbol("flurry_memcpy")!;
         let len_v = self.emit_const_int(rid, self.ty_u64.*, sz.as(u64), span);
         let cp_args = [out_ptr, val, len_v];
-        let _ = self.emit_apply_direct(rid, mc_sym, self.ty_unit.*, cp_args.as_slice(), span, origin);
+        let _ = self.emit_apply_direct(rid, mc_sym, self.ty_unit.*, cp_args.as_slice(), span, origin, .compiler_rt = true);
     }
 
     fn emit_load_from_out_ptr(
@@ -1999,16 +2013,6 @@ impl:calls FlowLowerer {
             _ => return error LoweringErr.InvalidLowering,
         }
         let synth_out? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
-        if not synth_out.frozen.* {
-            for ii in 0usize..child.import_syms.len() {
-                let imp_sym = child.import_syms.get(ii).unwrap();
-                if self.fc.*.strings.get(imp_sym) is name? do {
-                    if is_closed_rt_primitive_name(name) {
-                        synth_out.closed.insert(imp_sym);
-                    }
-                }
-            }
-        }
         let independent =
             not is_cap
                 and context_free_arm(
@@ -2016,6 +2020,7 @@ impl:calls FlowLowerer {
                     ctx_arg,
                     .imports = child.import_syms.as_slice(),
                     .closed = synth_out.closed,
+                    .strings = self.fc.*.strings,
                 );
         let captures = child.capture_layout;
         synth_out
@@ -2117,7 +2122,7 @@ impl:calls FlowLowerer {
         let cap_start_sym = self.runtime_symbol("flurry_cap_start")!;
         let start_args = [body_addr, frame, slot, ctx, zero, out_len_v];
         let initial =
-            self.emit_apply_direct(rid, cap_start_sym, self.ty_u64.*, start_args.as_slice(), span, origin);
+            self.emit_apply_direct(rid, cap_start_sym, self.ty_u64.*, start_args.as_slice(), span, origin, .compiler_rt = true);
 
         -- Trap on stack-allocation OOM sentinel (`initial == 1`).
         let oom_sentinel = self.emit_const_int(rid, self.ty_u64.*, 1u64, span);
@@ -2140,12 +2145,12 @@ impl:calls FlowLowerer {
         let op_sym = self.runtime_symbol("flurry_cont_operation")!;
         let op_args = [k_v];
         let op_tag =
-            self.emit_apply_direct(loop_rid, op_sym, self.ty_u64.*, op_args.as_slice(), span, origin);
+            self.emit_apply_direct(loop_rid, op_sym, self.ty_u64.*, op_args.as_slice(), span, origin, .compiler_rt = true);
 
         let find_sym = self.runtime_symbol("flurry_find_operation")!;
         let find_args = [ctx, op_tag];
         let binding =
-            self.emit_apply_direct(loop_rid, find_sym, self.ty_u64.*, find_args.as_slice(), span, origin);
+            self.emit_apply_direct(loop_rid, find_sym, self.ty_u64.*, find_args.as_slice(), span, origin, .compiler_rt = true);
         let owner =
             self.emit_mem_load(loop_rid, binding, OSDC_EV_OWNER_OFF, self.ty_u64.*, false, span, origin);
         let is_local =
@@ -2157,7 +2162,7 @@ impl:calls FlowLowerer {
         -- Forward path: yield to outer handler owning `op_tag`, then continue inner `k`.
         let fwd_sym = self.runtime_symbol("flurry_cont_forward")!;
         let fwd_args = [ctx, k_v];
-        let _ = self.emit_apply_direct(fwd_rid, fwd_sym, self.ty_unit.*, fwd_args.as_slice(), span, origin);
+        let _ = self.emit_apply_direct(fwd_rid, fwd_sym, self.ty_unit.*, fwd_args.as_slice(), span, origin, .compiler_rt = true);
         let cont_sym = self.runtime_symbol("flurry_cont_continue")!;
         let fwd_cont_args = [k_v, slot, ctx];
         let fwd_next =
@@ -2169,6 +2174,7 @@ impl:calls FlowLowerer {
                     fwd_cont_args.as_slice(),
                     span,
                     origin,
+                    .compiler_rt = true,
                 );
         self.emit_mem_store(fwd_rid, token_slot, fwd_next, self.ty_u64.*, 0i32, false, span, origin);
 
@@ -2185,7 +2191,7 @@ impl:calls FlowLowerer {
         let args_sym = self.runtime_symbol("flurry_cont_args")!;
         let k_single = [k_v];
         let args_ptr =
-            self.emit_apply_direct(loc_rid, args_sym, self.ty_u64.*, k_single.as_slice(), span, origin);
+            self.emit_apply_direct(loc_rid, args_sym, self.ty_u64.*, k_single.as_slice(), span, origin, .compiler_rt = true);
         self
             .emit_call_arm_with_outer_evidence(
                 loc_rid,
@@ -2210,7 +2216,7 @@ impl:calls FlowLowerer {
 
         let cont_args = [k_v, slot, ctx];
         let next_k =
-            self.emit_apply_direct(resume_rid, cont_sym, self.ty_u64.*, cont_args.as_slice(), span, origin);
+            self.emit_apply_direct(resume_rid, cont_sym, self.ty_u64.*, cont_args.as_slice(), span, origin, .compiler_rt = true);
         self.emit_mem_store(resume_rid, token_slot, next_k, self.ty_u64.*, 0i32, false, span, origin);
 
         let owned = self.emit_mem_load(stop_rid, token_slot, 8i32, self.ty_u64.*, false, span, origin);
@@ -2230,6 +2236,7 @@ impl:calls FlowLowerer {
                     abort_args.as_slice(),
                     span,
                     origin,
+                    .compiler_rt = true,
                 );
         let _ = self.emit_gamma_branch(stop_rid, need_abort, do_abort_rid, keep_k_rid, true, span, origin)!;
         let z_stop = self.emit_const_int(stop_rid, self.ty_u64.*, 0u64, span);
@@ -2996,7 +3003,7 @@ impl:calls FlowLowerer {
         let slow = self.alloc_child_region(rid, .gamma);
         self.set_region_results(fast, [head].as_slice())!;
         let find = self.runtime_symbol("flurry_find_operation")!;
-        let found = self.emit_apply_direct(slow, find, self.ty_u64.*, [ctx, key].as_slice(), span, inst);
+        let found = self.emit_apply_direct(slow, find, self.ty_u64.*, [ctx, key].as_slice(), span, inst, .compiler_rt = true);
         self.set_region_results(slow, [found].as_slice())!;
         let merged =
             self.emit_gamma_branch(rid, hit, fast, slow, true, span, inst, .result_ty = self.ty_u64.*)!;
@@ -3036,7 +3043,7 @@ impl:calls FlowLowerer {
             let ans_len_v = self.emit_const_int(rid, self.ty_u64.*, val_bytes.as(u64), span);
             let yield_sym = self.runtime_symbol("flurry_cont_yield")!;
             let y_args = [ctx, args_ptr, ans_slot, ans_len_v, op_k_v];
-            let _ = self.emit_apply_direct(rid, yield_sym, self.ty_unit.*, y_args.as_slice(), span, inst);
+            let _ = self.emit_apply_direct(rid, yield_sym, self.ty_unit.*, y_args.as_slice(), span, inst, .compiler_rt = true);
             return self.emit_load_from_out_ptr(rid, ans_slot, val_ty, span, inst);
         }
 
@@ -3133,7 +3140,7 @@ impl:calls FlowLowerer {
             let y_len_v = self.emit_const_int(rid, self.ty_u64.*, y_bytes.as(u64), span);
             let prep_sym = self.runtime_symbol("flurry_cont_prepare")!;
             let prep_args = [k_v, y_ptr, y_len_v];
-            let _ = self.emit_apply_direct(rid, prep_sym, self.ty_unit.*, prep_args.as_slice(), span, inst);
+            let _ = self.emit_apply_direct(rid, prep_sym, self.ty_unit.*, prep_args.as_slice(), span, inst, .compiler_rt = true);
             self.finish_resumption(rid, cell, span, inst);
             return self.emit_const_unit(rid, span);
         }
@@ -4603,4 +4610,145 @@ test native_unwind_thunk_publishes_then_restores_the_previous_head {
     check_native_unwind(true, false);
     check_native_unwind(true, true);
     check_native_unwind(false, false);
+}
+
+test context_free_arm_requires_compiler_rt_provenance_for_flurry_names {
+    var pool = SemanticPool.new();
+    var strings = luna_base.StringPool.new();
+    let memcpy_sym = strings.ref.intern("flurry_memcpy").unwrap();
+    let cont_sym = strings.ref.intern("flurry_cont_yield").unwrap();
+    let imports = [memcpy_sym, cont_sym];
+    var closed = native_symbols.SymSet.with_capacity(0usize);
+    let ty_unit = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let key = luna_iir.PhysicalCodegenKey {
+        decl: DeclId.new(0u32).unwrap(),
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: luna_iir.EnvAbiKind.empty_env,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+
+    -- Build a graph calling `flurry_memcpy` as a user `extern "c"` (compiler_rt = false).
+    var user_g = FlowGraph.new(key, memcpy_sym);
+    let user_r = user_g.ref.append_region(graph.FlowRegionRow {
+        kind: .fn_region,
+        purity_bound: ops.PurityTier.p0,
+        owner_node: null,
+        parent: null,
+        args: ExtraSlice.EMPTY,
+        results: ExtraSlice.EMPTY,
+        state_in: ExtraSlice.EMPTY,
+        state_out: ExtraSlice.EMPTY,
+        nodes: ExtraSlice.EMPTY,
+    });
+    let ctx_val = FlowValId.arg_at(0u32).unwrap();
+    let user_pkt = user_g.ref.encode_packet(
+        Slice<FlowValId>.empty(),
+        Slice<StateChainId>.empty(),
+        Slice<TypeId>.empty(),
+        Slice<StateChainId>.empty(),
+        [0u32, 0u32].as_slice(),
+    );
+    let _ = user_g.ref.append_node(
+        graph.FlowNodeHotRow {
+            op: .apply_direct,
+            flags: ops.FlowNodeFlags.STATEFUL_PACKET,
+            region: user_r,
+            result_ty: ty_unit,
+            data: user_pkt,
+        },
+        graph.FlowNodeColdRow { span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+        RuntimeEnvId.empty,
+    );
+    std.panic.assert(
+        not context_free_arm(
+            user_g.ref,
+            ctx_val,
+            .imports = imports.as_slice(),
+            .closed = closed.ref,
+            .strings = strings.ref,
+        ),
+    );
+
+    -- Compiler-synthesized `flurry_memcpy` (compiler_rt = true) IS accepted.
+    var rt_g = FlowGraph.new(key, memcpy_sym);
+    let rt_r = rt_g.ref.append_region(graph.FlowRegionRow {
+        kind: .fn_region,
+        purity_bound: ops.PurityTier.p0,
+        owner_node: null,
+        parent: null,
+        args: ExtraSlice.EMPTY,
+        results: ExtraSlice.EMPTY,
+        state_in: ExtraSlice.EMPTY,
+        state_out: ExtraSlice.EMPTY,
+        nodes: ExtraSlice.EMPTY,
+    });
+    let rt_pkt = rt_g.ref.encode_packet(
+        Slice<FlowValId>.empty(),
+        Slice<StateChainId>.empty(),
+        Slice<TypeId>.empty(),
+        Slice<StateChainId>.empty(),
+        [0u32, 0u32].as_slice(),
+    );
+    let _ = rt_g.ref.append_node(
+        graph.FlowNodeHotRow {
+            op: .apply_direct,
+            flags: ops.FlowNodeFlags.STATEFUL_PACKET.with_compiler_rt(true),
+            region: rt_r,
+            result_ty: ty_unit,
+            data: rt_pkt,
+        },
+        graph.FlowNodeColdRow { span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+        RuntimeEnvId.empty,
+    );
+    std.panic.assert(
+        context_free_arm(
+            rt_g.ref,
+            ctx_val,
+            .imports = imports.as_slice(),
+            .closed = closed.ref,
+            .strings = strings.ref,
+        ),
+    );
+
+    -- Non-closed compiler runtime helper (`flurry_cont_yield`, slot 1) is still rejected.
+    var cont_g = FlowGraph.new(key, cont_sym);
+    let cont_r = cont_g.ref.append_region(graph.FlowRegionRow {
+        kind: .fn_region,
+        purity_bound: ops.PurityTier.p0,
+        owner_node: null,
+        parent: null,
+        args: ExtraSlice.EMPTY,
+        results: ExtraSlice.EMPTY,
+        state_in: ExtraSlice.EMPTY,
+        state_out: ExtraSlice.EMPTY,
+        nodes: ExtraSlice.EMPTY,
+    });
+    let cont_pkt = cont_g.ref.encode_packet(
+        Slice<FlowValId>.empty(),
+        Slice<StateChainId>.empty(),
+        Slice<TypeId>.empty(),
+        Slice<StateChainId>.empty(),
+        [1u32, 0u32].as_slice(),
+    );
+    let _ = cont_g.ref.append_node(
+        graph.FlowNodeHotRow {
+            op: .apply_direct,
+            flags: ops.FlowNodeFlags.STATEFUL_PACKET.with_compiler_rt(true),
+            region: cont_r,
+            result_ty: ty_u64,
+            data: cont_pkt,
+        },
+        graph.FlowNodeColdRow { span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+        RuntimeEnvId.empty,
+    );
+    std.panic.assert(
+        not context_free_arm(
+            cont_g.ref,
+            ctx_val,
+            .imports = imports.as_slice(),
+            .closed = closed.ref,
+            .strings = strings.ref,
+        ),
+    );
 }

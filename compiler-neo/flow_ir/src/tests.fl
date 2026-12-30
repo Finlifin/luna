@@ -493,7 +493,7 @@ test all_live_raw_iir_ops_mapping_and_lowering {
     for i in 0usize..256usize {
         let code = i.as(u8);
         let decoded = RawIirOp.try_from(code);
-        if code == 78u8 or code > RawIirOp.enum_variant_index.code() {
+        if code == 78u8 or code > RawIirOp.builtin_op.code() {
             std.panic.assert(decoded.is_none());
             continue;
         }
@@ -518,7 +518,7 @@ test all_live_raw_iir_ops_mapping_and_lowering {
                     nocapture: true,
                     nonnull: true,
                     dereferenceable: true,
-                    _pad: 0u2,
+                    _pad: 0,
                 },
                 by_move: false,
             },
@@ -537,7 +537,7 @@ test all_live_raw_iir_ops_mapping_and_lowering {
                     nocapture: true,
                     nonnull: true,
                     dereferenceable: true,
-                    _pad: 0u2,
+                    _pad: 0,
                 },
                 by_move: false,
             },
@@ -556,7 +556,7 @@ test all_live_raw_iir_ops_mapping_and_lowering {
                     nocapture: true,
                     nonnull: true,
                     dereferenceable: true,
-                    _pad: 0u2,
+                    _pad: 0,
                 },
                 by_move: false,
             },
@@ -577,7 +577,7 @@ test all_live_raw_iir_ops_mapping_and_lowering {
                     nocapture: false,
                     nonnull: true,
                     dereferenceable: true,
-                    _pad: 0u2,
+                    _pad: 0,
                 },
                 by_move: false,
             },
@@ -1341,7 +1341,7 @@ test structured_rvsdg_gamma_theta_var_ssa_lowering {
                     nocapture: false,
                     nonnull: false,
                     dereferenceable: false,
-                    _pad: 0u2,
+                    _pad: 0,
                 },
                 by_move: false,
             },

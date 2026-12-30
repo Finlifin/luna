@@ -293,9 +293,9 @@ test simd_gate_rechecks_closed_storage_identity_and_scalar_lanes {
     var ir = empty(vector);
     let scalar = ir.append(RawIirOp.lit_u64, 42u64, lane, env, origin());
     let values = [scalar];
-    let binding = [1u32, 0u32, luna_body_ir.IntrinsicOperation.simd_splat.code(), 0u32];
+    let binding = [1u32, 0u32, luna_host_ops.HostOperation.simd_splat.code(), 0u32];
     let packet = ir.encode(values.as_slice(), binding.as_slice());
-    let call = ir.append(RawIirOp.intrinsic_op, packet, vector, env, origin());
+    let call = ir.append(RawIirOp.host_op, packet, vector, env, origin());
     let child = [call];
     let block = ir.encode(child.as_slice(), Slice<u32>.empty());
     ir.root = ir.append(RawIirOp.unsafe_scope, block, vector, env, origin());
@@ -304,9 +304,9 @@ test simd_gate_rechecks_closed_storage_identity_and_scalar_lanes {
     must_reject(ir.ref, pool.ref, IirVerifyErr.UnverifiedSafety);
     ir.simd_storage = storage;
     verify_iir_unit(ir.ref, pool.ref).unwrap();
-    let bad = [1u32, 0u32, luna_body_ir.IntrinsicOperation.simd_reverse.code(), 0u32];
+    let bad = [1u32, 0u32, luna_host_ops.HostOperation.simd_reverse.code(), 0u32];
     let changed = ir.encode(values.as_slice(), bad.as_slice());
-    ir.rewrite(call, RawIirOp.intrinsic_op, changed);
+    ir.rewrite(call, RawIirOp.host_op, changed);
     must_reject(ir.ref, pool.ref, IirVerifyErr.UnverifiedSafety);
 }
 
@@ -322,9 +322,9 @@ test reject_uncertified_intrinsics_and_effects_at_their_source {
     let id = ir.append(RawIirOp.error_wrap, invalid, ty, env, origin());
     ir.root = id;
     reject_code(ir.ref, pool.ref, diag_codes.E8110, .located = true);
-    let binding = [1u32, 0u32, luna_body_ir.IntrinsicOperation.leading_zeros.code(), 0u32];
+    let binding = [1u32, 0u32, luna_host_ops.HostOperation.leading_zeros.code(), 0u32];
     let args = ir.encode(values.as_slice(), binding.as_slice());
-    ir.rewrite(id, RawIirOp.intrinsic_op, args);
+    ir.rewrite(id, RawIirOp.host_op, args);
     reject_code(ir.ref, pool.ref, diag_codes.E8111, .located = true);
     let children = [id];
     let block = ir.encode(children.as_slice(), Slice<u32>.empty());
@@ -332,7 +332,7 @@ test reject_uncertified_intrinsics_and_effects_at_their_source {
     verify_iir_unit(ir.ref, pool.ref).unwrap();
     let unresolved = [1u32, 0u32, u32.MAX, 0u32];
     let pending = ir.encode(values.as_slice(), unresolved.as_slice());
-    ir.rewrite(id, RawIirOp.intrinsic_op, pending);
+    ir.rewrite(id, RawIirOp.host_op, pending);
     reject_code(ir.ref, pool.ref, diag_codes.E8111, .located = true);
     ir.rewrite(id, RawIirOp.effect_resume, args);
     reject_code(ir.ref, pool.ref, diag_codes.E8112, .located = true);
@@ -353,13 +353,15 @@ test checked_rawiirop_wire_codes {
     std.panic.assert_eq(Type.size_of(RawIirOp), 1usize);
     std.panic.assert_eq(RawIirOp.effect_using.code(), 82u8);
     std.panic.assert_eq(RawIirOp.enum_variant_index.code(), 83u8);
+    std.panic.assert_eq(RawIirOp.intrinsic_op.code(), 84u8);
+    std.panic.assert_eq(RawIirOp.builtin_op.code(), 85u8);
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawIirOp.try_from(code) is op? do {
-            std.panic.assert(i < 84usize and code != 78u8);
+            std.panic.assert(i < 86usize and code != 78u8);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 84usize or code == 78u8);
+            std.panic.assert(i >= 86usize or code == 78u8);
         }
     }
 }
@@ -385,7 +387,7 @@ test continuation_and_control_panic_intrinsics_verify_arity_and_unsafe {
     let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     let env = RuntimeEnvId.empty;
     let ops = [
-        luna_body_ir.IntrinsicOperation.cont_resume_raw,
+        luna_host_ops.HostOperation.cont_resume_raw,
         .cont_abort_raw,
         .cont_crosses_c_frame,
         .cont_origin_thread_id,
@@ -402,7 +404,7 @@ test continuation_and_control_panic_intrinsics_verify_arity_and_unsafe {
         }
         let binding = [1u32, i.as(u32), op.code(), 0u32];
         let packet = ir.encode(vals.as_slice(), binding.as_slice());
-        let call = ir.append(RawIirOp.intrinsic_op, packet, ty, env, origin());
+        let call = ir.append(RawIirOp.host_op, packet, ty, env, origin());
 
         -- Outside `unsafe_scope`: must be rejected with E8111.
         ir.root = call;
@@ -417,7 +419,7 @@ test continuation_and_control_panic_intrinsics_verify_arity_and_unsafe {
         let vals_slice = vals.as_slice();
         let short_vals = vals_slice.slice(0usize, op.arity() - 1usize).unwrap();
         let bad_packet = ir.encode(short_vals, binding.as_slice());
-        ir.rewrite(call, RawIirOp.intrinsic_op, bad_packet);
+        ir.rewrite(call, RawIirOp.host_op, bad_packet);
         reject_code(ir.ref, pool.ref, diag_codes.E8111, .located = true);
     }
 }

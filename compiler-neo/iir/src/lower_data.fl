@@ -398,13 +398,83 @@ impl:values Lower {
                 self.binary(f, kind, op, left, right)
             },
             .convert { conversion, value } => {
-                let v = self.visit(value)!;
-                if conversion != 0u8 and conversion != 1u8 and conversion != 3u8 {
-                    return self.emit_1_1(f, RawIirOp.unary_conv, v, conversion.as(u32));
+                var v = self.visit(value)!;
+                var conv = conversion;
+                if conv == 0u8 {
+                    let pool = self.fc.*.pool;
+                    let src_core = self.out.*.ty_of(v).ok_or(IirVerifyErr.MalformedTypeRef)!.term();
+                    let dst_core = f.ty.term();
+                    return v while src_core == dst_core;
+                    if pool.tag_of(src_core) == RawTermTag.primitive_bitvec {
+                        let old = pool.data_of(src_core);
+                        let target_width = if dst_core == TermId.ty_usize {
+                            self.fc.*.target.*.pointer_bytes().as(u32) * 8u32
+                        } else if pool.tag_of(dst_core) == RawTermTag.primitive_bitvec {
+                            pool.data_of(dst_core)
+                        } else if pool.integer_shape(dst_core) is shape? do {
+                            if not shape.signed { shape.width.as(u32) } else { old }
+                        } else {
+                            old
+                        }
+                        if old < target_width {
+                            let pad = target_width - old;
+                            let count = (pad.as(usize) + 31usize) / 32usize;
+                            var words = Vec<u32>.with_capacity(count + 1usize);
+                            words.push(pad);
+                            for _ in 0usize..count {
+                                words.push(0u32);
+                            }
+                            let zero_term = pool.intern(RawTermTag.val_bitvec, 0u32, words.as_slice());
+                            let pad_bv = pool.alloc_term(RawTermTag.primitive_bitvec, pad);
+                            var pad_frame = f;
+                            pad_frame.ty =
+                                luna_pool.TypeId.from_term(pool, pad_bv).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                            let high = self.push(pad_frame, RawIirOp.lit_term, zero_term.raw_u32().as(u64));
+                            let full_bv = pool.alloc_term(RawTermTag.primitive_bitvec, target_width);
+                            if old == 0u32 {
+                                v = high;
+                            } else {
+                                var full_frame = f;
+                                full_frame.ty =
+                                    luna_pool
+                                        .TypeId
+                                        .from_term(pool, full_bv)
+                                        .ok_or(IirVerifyErr.MalformedTypeRef)!;
+                                let inputs = [high, v];
+                                let aux = [RawOp.bit_concat.code().as(u32), 0u32];
+                                let data = self.out.*.encode(inputs.as_slice(), aux.as_slice());
+                                v = self.push(full_frame, RawIirOp.bit_concat, data);
+                            }
+                            return v while dst_core == full_bv;
+                        }
+                    } else if pool.tag_of(dst_core) != RawTermTag.primitive_bitvec {
+                        let src_num =
+                            pool.integer_shape(src_core).is_some()
+                                or src_core == TermId.ty_usize
+                                or src_core == TermId.ty_isize
+                                or src_core == TermId.ty_f16
+                                or src_core == TermId.ty_bf16
+                                or src_core == TermId.ty_f32
+                                or src_core == TermId.ty_f64;
+                        let dst_num =
+                            pool.integer_shape(dst_core).is_some()
+                                or dst_core == TermId.ty_usize
+                                or dst_core == TermId.ty_isize
+                                or dst_core == TermId.ty_f16
+                                or dst_core == TermId.ty_bf16
+                                or dst_core == TermId.ty_f32
+                                or dst_core == TermId.ty_f64;
+                        if src_num and dst_num {
+                            conv = 6u8;
+                        }
+                    }
+                }
+                if conv != 0u8 and conv != 1u8 and conv != 3u8 {
+                    return self.emit_1_1(f, RawIirOp.unary_conv, v, conv.as(u32));
                 }
                 var p = Packet.new();
                 p.push(v);
-                p.word(conversion.as(u32));
+                p.word(conv.as(u32));
                 self.pack_fields(p.ref);
                 self.emit(f, RawIirOp.unary_conv, p.ref)
             },

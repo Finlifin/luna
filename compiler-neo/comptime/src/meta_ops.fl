@@ -7,7 +7,7 @@ use arena.ArenaObjKind;
 use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
 use kernel.Vm;
 use luna_base.SymId;
-use luna_body_ir.IntrinsicOperation;
+use luna_body_ir.BuiltinOperation;
 use luna_pool.{RawTermTag, TermId}
 use meta_session.{FrozenFunction, MetaSession, PipelineArtifact}
 use std.prelude.*;
@@ -38,7 +38,7 @@ impl:session_ops Vm {
     fn function_info(
         *self,
         fun: *FrozenFunction,
-        op: IntrinsicOperation,
+        op: BuiltinOperation,
         domain: TermId,
     ) -> !ComptimeErr ComptimeVal {
         op match {
@@ -64,7 +64,7 @@ impl:session_ops Vm {
 
     fn iir_query(
         *self,
-        op: IntrinsicOperation,
+        op: BuiltinOperation,
         ty: TermId,
         args: Slice<ComptimeVal>,
     ) -> #comptime_side_effect !ComptimeErr ComptimeVal {
@@ -142,7 +142,7 @@ impl:session_ops Vm {
 
     fn session_op(
         *self,
-        op: IntrinsicOperation,
+        op: BuiltinOperation,
         ty: TermId,
         args: Slice<ComptimeVal>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {

@@ -481,7 +481,7 @@ fn scan_locals_in_expr(
                     }
                 }
             },
-            .call(.intrinsic { inputs, ... }) => {
+            .call(.intrinsic { inputs, ... }) or .call(.builtin_call { inputs, ... }) => {
                 if inputs.len_usize() > 0usize {
                     if extra_expr(body, inputs, 0usize) is a0! do {
                         record_comptime_receiver_mutation(
@@ -1693,8 +1693,8 @@ impl Prover {
                 let _ = self.walk_expr(env, value);
             },
             .error_op(.convert { conversion: 0u8, value }) => self.walk_exit(env, value),
-            .call(.intrinsic { checked_op, inputs, ... })
-                if checked_op == luna_body_ir.IntrinsicOperation.scalar_abs.code()
+            .call(.intrinsic { family, variant, inputs })
+                if self.fc.*.is_some() and self.fc.*.unwrap().host_bindings.resolve(family, variant) == luna_host_ops.HostOperation.scalar_abs
                     and inputs.len() == 1u32 => {
                 let input = extra_expr(self.body.*, inputs, 0usize).unwrap();
                 let original = self.walk_expr(env, input);
@@ -2133,7 +2133,7 @@ impl Prover {
                     }
                 }
                 -- Intrinsic / other call forms: walk inputs conservatively.
-                if view is .call(.intrinsic { inputs, ... }) do {
+                if view is .call(.intrinsic { inputs, ... }) or .call(.builtin_call { inputs, ... }) do {
                     for i in 0usize..inputs.len_usize() {
                         if extra_expr(self.body.*, inputs, i) is a! do {
                             let _ = self.walk_expr(env, a);

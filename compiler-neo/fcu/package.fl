@@ -17,6 +17,7 @@ pub const PACKAGE = {
         crypto_hash: { path: "../../packages/crypto_hash" },
         source_map: { path: "../../packages/source_map" },
         luna_pool: { path: "../pool" },
+        luna_host_ops: { path: "../host_ops" },
         luna_body_ir: { path: "../body_ir" },
         mmap_kit: { path: "../../packages/mmap_kit" },
         binary_kit: { path: "../../packages/binary_kit" },

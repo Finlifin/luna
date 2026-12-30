@@ -144,10 +144,15 @@ impl PtcTypeKind {
         return null while not pool.contains(ty);
         let tag = pool.tag_of(ty);
         if pool.primitive_family(ty) is family? do {
+            if family == .arbitrary_integer {
+                return null while self matches .signed_integer or .unsigned_integer;
+                return Self.integer.implies(self);
+            }
             let actual = family match {
                 .bitvec => Self.bitvec,
                 .signed_integer => Self.signed_integer,
                 .unsigned_integer => Self.unsigned_integer,
+                .arbitrary_integer => Self.integer,
             }
             return actual.implies(self);
         }

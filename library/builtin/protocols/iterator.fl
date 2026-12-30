@@ -4,6 +4,7 @@
     `FusedIterator`), plus `IntoIterator`, `FromIterator`, `Extend`, `Sum`,
     `Product`, full adapters, consumers, generators, and primitive impls.
 -}
+use bindings.{lang_into_iterator, lang_iterator}
 use mem.raw;
 use mem.raw.checked_add_usize;
 use mem.slice.Slice;
@@ -87,6 +88,7 @@ spec fn fold_outcomes(iter: I, initial: A, f: F) -> MemoryEffect where I, A, F {
     modify(iter'reach, initial'reach, f'reach, .heap, .external) and connect(iter'reach, .external) and connect(initial'reach, .external) and system()
 }
 
+^lang_iterator
 pub trait Iterator {
     assoc Item: IterationType;
 
@@ -1007,6 +1009,7 @@ pub trait FusedIterator :- StepIterator {}
 -- ── IntoIterator & FromIterator ────────────────────────────────────────────
 
 {- Container conversion transfers ownership to the returned iterator. -}
+^lang_into_iterator
 pub trait IntoIterator {
     assoc Iter: IterationType;
 

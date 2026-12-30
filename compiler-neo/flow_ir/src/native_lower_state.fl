@@ -1028,8 +1028,9 @@ impl:state FlowLowerer {
         span: ItemRelSpan,
         origin: ?IirInstId,
         .abi: FlowCallAbi = .inherited,
+        .compiler_rt: bool = false,
     ) -> FlowValId {
-        let flags = FlowNodeFlags.STATEFUL_PACKET.with_call_abi(abi);
+        let flags = FlowNodeFlags.STATEFUL_PACKET.with_call_abi(abi).with_compiler_rt(compiler_rt);
         let imp_idx = self.intern_import(callee_sym);
         let st = self.call_state_chains(args, origin, false);
         let single_ty = [ty];
@@ -1336,8 +1337,8 @@ impl:state FlowLowerer {
         let st_slice = if stateful {
             flags.has_state_edge = true;
             flags.no_trap = false;
-            if flags.purity_bits > 1u3 {
-                flags.purity_bits = 1u3;
+            if flags.purity_bits.u8() > 1u8 {
+                flags.purity_bits = 1;
             }
             collected.as_slice()
         } else {

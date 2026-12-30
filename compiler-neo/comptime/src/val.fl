@@ -40,23 +40,23 @@ unsafe impl OptionCase for ComptimeVal {
 }
 
 impl ComptimeVal {
-    pub const TAG_ARENA: u3 = 0u3;
-    pub const TAG_IMM: u3 = 1u3;
+    pub const TAG_ARENA: BitVec<3> = 0;
+    pub const TAG_IMM: BitVec<3> = 1;
 
-    pub const IMM_I64_SMALL: u4 = 0u4;
-    pub const IMM_U64_SMALL: u4 = 1u4;
-    pub const IMM_F64: u4 = 2u4;
-    pub const IMM_BOOL: u4 = 3u4;
-    pub const IMM_NULL: u4 = 5u4;
-    pub const IMM_UNIT: u4 = 6u4;
-    pub const IMM_CHAR: u4 = 7u4;
-    pub const IMM_TERM_ID: u4 = 8u4;
-    pub const IMM_SLOT_REF: u4 = 9u4;
-    pub const IMM_CODE: u4 = 10u4;
-    pub const IMM_USIZE_SMALL: u4 = 11u4;
-    pub const IMM_ISIZE_SMALL: u4 = 12u4;
-    pub const IMM_NARROW: u4 = 13u4;
-    pub const IMM_ABSTRACT_PARAM: u4 = 14u4;
+    pub const IMM_I64_SMALL: BitVec<4> = 0;
+    pub const IMM_U64_SMALL: BitVec<4> = 1;
+    pub const IMM_F64: BitVec<4> = 2;
+    pub const IMM_BOOL: BitVec<4> = 3;
+    pub const IMM_NULL: BitVec<4> = 5;
+    pub const IMM_UNIT: BitVec<4> = 6;
+    pub const IMM_CHAR: BitVec<4> = 7;
+    pub const IMM_TERM_ID: BitVec<4> = 8;
+    pub const IMM_SLOT_REF: BitVec<4> = 9;
+    pub const IMM_CODE: BitVec<4> = 10;
+    pub const IMM_USIZE_SMALL: BitVec<4> = 11;
+    pub const IMM_ISIZE_SMALL: BitVec<4> = 12;
+    pub const IMM_NARROW: BitVec<4> = 13;
+    pub const IMM_ABSTRACT_PARAM: BitVec<4> = 14;
 
     pub const UNIT: Self = Self { bits: 0x31u64 } -- (IMM_UNIT << 3) | TAG_IMM
     pub const NULL_VAL: Self = Self { bits: 0x29u64 } -- (IMM_NULL << 3) | TAG_IMM
@@ -65,17 +65,17 @@ impl ComptimeVal {
 
     pub pure fn raw_bits(self) -> u64 = self.bits;
 
-    pub pure fn tag(self) -> u3 = self.bits'bitvec[0..3].as(u3);
+    pub pure fn tag(self) -> BitVec<3> = self.bits'bitvec[0..3];
 
     pub pure fn is_arena_handle(self) -> bool = self.tag() == Self.TAG_ARENA;
 
     pub pure fn is_immediate(self) -> bool = self.tag() == Self.TAG_IMM;
 
-    pub pure fn is_rotated_f64(self) -> bool = self.tag().as(u8) >= 2u8;
+    pub pure fn is_rotated_f64(self) -> bool = self.tag().u8() >= 2u8;
 
-    pub pure fn imm_subtag(self) -> ?u4 {
+    pub pure fn imm_subtag(self) -> ?BitVec<4> {
         return null while not self.is_immediate();
-        self.bits'bitvec[3..7].as(u4)
+        self.bits'bitvec[3..7]
     }
 
     -- Keep the source optional type across aggregate copies and writes.
@@ -99,24 +99,24 @@ impl ComptimeVal {
 
     pub pure fn from_term_id(id: TermId) -> Self {
         let payload = id.raw_u32().as(u64) * 128u64;
-        Self { bits: payload + (Self.IMM_TERM_ID.as(u64) * 8u64) + 1u64 }
+        Self { bits: payload + (Self.IMM_TERM_ID.u64() * 8u64) + 1u64 }
     }
 
     pub pure fn as_term_id(self) -> ?TermId {
         let sub? = self.imm_subtag() else { return null; }
         return null while sub != Self.IMM_TERM_ID;
-        TermId.from_raw(self.bits'bitvec[7..39].as(u32))
+        TermId.from_raw(self.bits'bitvec[7..39].u32())
     }
 
     pub pure fn from_slot_ref(ref_idx: u32) -> Self {
         let payload = ref_idx.as(u64) * 128u64;
-        Self { bits: payload + (Self.IMM_SLOT_REF.as(u64) * 8u64) + 1u64 }
+        Self { bits: payload + (Self.IMM_SLOT_REF.u64() * 8u64) + 1u64 }
     }
 
     pub pure fn as_slot_ref(self) -> ?u32 {
         let sub? = self.imm_subtag() else { return null; }
         return null while sub != Self.IMM_SLOT_REF;
-        self.bits'bitvec[7..39].as(u32)
+        self.bits'bitvec[7..39].u32()
     }
 
     pub pure fn from_arena_handle(kind: u8, arena_idx: u32) -> ?Self {
@@ -127,16 +127,16 @@ impl ComptimeVal {
 
     pub pure fn arena_kind(self) -> ?u8 {
         return null while not self.is_arena_handle();
-        self.bits'bitvec[56..64].as(u8)
+        self.bits'bitvec[56..64].u8()
     }
 
     pub pure fn arena_index(self) -> ?u32 {
         return null while not self.is_arena_handle();
-        self.bits'bitvec[3..35].as(u32)
+        self.bits'bitvec[3..35].u32()
     }
 
-    pure fn imm(sub: u4, payload: u64) -> Self {
-        Self { bits: payload * 128u64 + sub.as(u64) * 8u64 + 1u64 }
+    pure fn imm(sub: BitVec<4>, payload: u64) -> Self {
+        Self { bits: payload * 128u64 + sub.u64() * 8u64 + 1u64 }
     }
 
     pub pure fn payload(self) -> u64 = self.bits'bitvec[7..64].as(u64);

@@ -6,11 +6,11 @@
 use backend.LlvmBackendErr;
 use emit_intrinsics.IntrinsicCall;
 use ir_helpers.{Operand, kind_of}
-use luna_iir.IntrinsicOperation;
+use luna_iir.HostOperation;
 use std.prelude.*;
 use types.{LlvmTypeKind, VectorShape}
 
-fn is_x86_arch_op(op: IntrinsicOperation) -> bool {
+fn is_x86_arch_op(op: HostOperation) -> bool {
     op match {
         .x86_bmi1_tzcnt64
         or .x86_bmi1_blsr64
@@ -510,7 +510,7 @@ use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
 fn build_x86_u64_unit(
     pool: *SemanticPool,
     info: *CodegenInfo,
-    op: IntrinsicOperation,
+    op: HostOperation,
     values: Slice<u64>,
     expected: u64,
 ) -> luna_iir.IirUnit {
@@ -529,7 +529,7 @@ fn build_x86_u64_unit(
     }
     let aux = [family.raw_u32(), 7u32, op.code(), 0u32];
     let data = u.encode(inputs.as_slice(), aux.as_slice());
-    let actual = u.append(RawIirOp.intrinsic_op, data, u64_ty, env, span);
+    let actual = u.append(RawIirOp.host_op, data, u64_ty, env, span);
     let wanted = u.append(RawIirOp.lit_u64, expected, u64_ty, env, span);
     let cmp_data = u.encode([actual, wanted].as_slice(), [luna_body_ir.RawOp.int_eq.code().as(u32), 0u32].as_slice());
     let equal = u.append(RawIirOp.scalar_cmp, cmp_data, flag, env, span);
@@ -539,7 +539,7 @@ fn build_x86_u64_unit(
 }
 
 fn ir_x86_u64(
-    op: IntrinsicOperation,
+    op: HostOperation,
     values: Slice<u64>,
     expected: u64,
     features: str,
@@ -564,7 +564,7 @@ fn ir_x86_u64(
     String.from_utf8_vec(be.compile_cgu(plan.groups[0usize], pool.ref, cfg.ref).unwrap()).unwrap()
 }
 
-fn exec_x86_u64(op: IntrinsicOperation, values: Slice<u64>, expected: u64) {
+fn exec_x86_u64(op: HostOperation, values: Slice<u64>, expected: u64) {
     inline if build.target.is_arch(.x86_64) {
         var pool = SemanticPool.new();
         var strings = StringPool.new();

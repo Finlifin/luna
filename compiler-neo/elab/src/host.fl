@@ -402,14 +402,14 @@ fn project_value(
 
 fn is_build_package_metadata_decl(fc: *Fcu, input: ?UnitInput, decl: DeclId) -> bool {
     if fc.metadata(decl) is meta! do {
-        if meta.builtin_callable is sym? do {
-            return true while fc.strings.get(sym) == "build_package_metadata";
-        }
+        return true while meta.builtin_id == .build_package_metadata;
     }
     if input is src? do {
         if src.for_decl(decl) is file? do {
             if ingest.compiler_symbol(file, decl) is sym? do {
-                return fc.strings.get(sym) == "build_package_metadata";
+                if fc.strings.get(sym) is name? do {
+                    return luna_base.BuiltinId.from_callable_sym(name) == .build_package_metadata;
+                }
             }
         }
     }
@@ -645,6 +645,11 @@ where
                 members.push(field);
             }
             .enum_layout { repr: repr, members: members }
+        },
+
+        .resolve_intrinsic { family, variant } => {
+            let op? = fc.host_bindings.resolve(family, variant) else { return .rejected(.UnsupportedOp); }
+            .host_operation(op)
         },
 
         .type_layout(t) => {

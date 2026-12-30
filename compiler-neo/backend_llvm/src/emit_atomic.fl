@@ -8,7 +8,7 @@ use backend.LlvmBackendErr;
 use emit_intrinsics.IntrinsicCall;
 use ir_helpers.{Operand, addr_of, kind_of}
 use llvm_kit.{Access, Ordering, Rmw}
-use luna_iir.IntrinsicOperation;
+use luna_iir.HostOperation;
 use std.prelude.*;
 use types.LlvmTypeKind;
 
@@ -22,7 +22,7 @@ fn ordering(tag: u32) -> Ordering {
     }
 }
 
-fn legal(op: IntrinsicOperation, success: u32, failure: u32) -> bool {
+fn legal(op: HostOperation, success: u32, failure: u32) -> bool {
     op match {
         .atomic_load => success == 0u32 or success == 1u32 or success == 4u32,
         .atomic_store => success == 0u32 or success == 2u32 or success == 4u32,
@@ -36,7 +36,7 @@ fn legal(op: IntrinsicOperation, success: u32, failure: u32) -> bool {
     }
 }
 
-fn rmw(op: IntrinsicOperation, signed: bool) -> !LlvmBackendErr Rmw {
+fn rmw(op: HostOperation, signed: bool) -> !LlvmBackendErr Rmw {
     op match {
         .atomic_swap => .exchange,
         .atomic_fetch_add => .add,
@@ -98,7 +98,7 @@ impl:atomic_intrinsics IntrinsicCall {
 
     fn ordered_access(
         *self,
-        op: IntrinsicOperation,
+        op: HostOperation,
         k: LlvmTypeKind,
         success: Ordering,
         failure: Ordering,
@@ -229,7 +229,7 @@ use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef}
 fn emit_access(
     u: *IirUnit,
     info: *CodegenInfo,
-    op: IntrinsicOperation,
+    op: HostOperation,
     ty: TypeId,
     args: Slice<IirInstId>,
 ) -> IirInstId {
@@ -238,7 +238,7 @@ fn emit_access(
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: variant, operation: op });
     let packet = [family.raw_u32(), variant, op.code(), 0u32];
     let data = u.encode(args, packet.as_slice());
-    u.append(RawIirOp.intrinsic_op, data, ty, RuntimeEnvId.empty, ItemRelSpan.direct(1u32, 1u32).unwrap())
+    u.append(RawIirOp.host_op, data, ty, RuntimeEnvId.empty, ItemRelSpan.direct(1u32, 1u32).unwrap())
 }
 
 test atomic_order_dispatch_preserves_fetch_and_compare_exchange_semantics {

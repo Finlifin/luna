@@ -66,8 +66,8 @@ Kasai 构造相邻后缀的 LCP，以笛卡尔树上的欧拉序把区间最小�
 `kitten` 对 `xxsitting` 的全局距离为 5，最优子串距离为 2，最早终点为 8。
 取 `5 * 1000000 + 2 * 1000 + 8` 得到 `5002008`。
 `WIDTHS` 目前实例化 31、64、128 和 256。受
-[符号宽度诊断](../../../issues/gc-myers-symbolic-width/README.md)和
-[子句值交付](../../../issues/gc-myers-clause-value/README.md)影响，宽度为必填编译期位置参数，
+[符号宽度诊断](../../../issues/0434-symbolic-width-bitvec-mistyped-as-i32/README.md)和
+[子句值交付](../../../issues/0433-allocator-method-width-argument-becomes-zero/README.md)影响，宽度为必填编译期位置参数，
 额外位宽需要先加入列表。
 
 ## ALG-017 · 最少因子 LZ77 分解

@@ -1,10 +1,11 @@
-use bindings.{str_byte, str_byte_length}
+use bindings.{lang_eq, lang_ord, str_byte, str_byte_length}
 use control.runtime_panic;
 use primitives.*;
 
 -- Equality and total ordering, independent of formatting and allocation.
 
 -- ── Equality ───────────────────────────────────────────────────────────────
+^lang_eq
 pub trait Eq where .Rhs: Type = Self {
     spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect {
         read(self) and read(other) and system()
@@ -21,6 +22,7 @@ pub trait Eq where .Rhs: Type = Self {
 }
 
 -- ── Order ───────────────────────────────────────────────────────────────
+^lang_ord
 pub trait Ord :- Eq {
     fn cmp(*self, other: *Self) -> Order;
 

@@ -420,6 +420,7 @@ fn structural_observation(
             true
         },
         .read_text(_) or .intern_text(_) or .decl_sig(_) => true,
+        .resolve_intrinsic { family, variant } => fc.host_bindings.resolve(family, variant).is_some(),
         .enum_layout(t) or .type_layout(t) => luna_pool.all_closed(fc.pool, [t].as_slice()),
         .check_application { term, ... } => luna_pool.all_closed(fc.pool, [term].as_slice()),
         .reflect { op, selector, subject, ... } => {
@@ -2264,13 +2265,20 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
                 return self.packet(op, .expr(target), words.as_slice(), t);
             },
-            .call(.intrinsic { family, variant, checked_op, inputs }) => {
+             .call(.builtin_call { binding, operation, inputs }) => {
+                var words = Vec<BodyOperand>.new();
+                words.push(.decl(binding));
+                words.push(.word(inputs.len()));
+                self.append_children(inputs, words.ref)!;
+                return self.packet(op, .word(operation.code()), words.as_slice(), t);
+            },
+            .call(.intrinsic { family, variant, inputs }) => {
                 var words = Vec<BodyOperand>.new();
                 words.push(.decl(family));
                 words.push(.word(variant));
                 words.push(.word(inputs.len()));
                 self.append_children(inputs, words.ref)!;
-                return self.packet(op, .word(checked_op.unwrap_or(u32.MAX)), words.as_slice(), t);
+                return self.packet(op, .absent, words.as_slice(), t);
             },
             .reflection(.binary { op: .tuple_append, left, right }) => {
                 let prefix = self.copy_node(left.raw_u32())!;

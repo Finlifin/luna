@@ -107,6 +107,7 @@ fn is_opaque_effect_or_call(op: FlowOpKind) -> bool {
         .apply_direct
         or .apply_indirect
         or .apply_dyn
+        or .intrinsic_call
         or .eff_request
         or .eff_resume
         or .osdc_drop_call

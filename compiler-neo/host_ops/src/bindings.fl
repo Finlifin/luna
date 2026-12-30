@@ -1,0 +1,61 @@
+use luna_base.DeclId;
+use operations.HostOperation;
+use std.prelude.*;
+
+pub struct HostBinding {
+    pub family: DeclId,
+    pub variant: u32,
+    pub operation: HostOperation,
+}
+
+derive Clone, Copy, Eq, Debug for HostBinding;
+
+-- Construct once per pipeline from resolved declarations, before worker
+-- dispatch. An operation can implement several independent tags.
+pub struct HostBindings {
+    rows: Vec<HostBinding> = Vec<HostBinding>.new(),
+    positions: std.collections.HashMap<u64, usize> = std.collections.HashMap<u64, usize>.new(),
+}
+
+impl HostBindings {
+    pub fn new() -> Self = Self {}
+
+    fn key(family: DeclId, variant: u32) -> u64 = (family.raw_u32()'bitvec ++ variant'bitvec).as(u64);
+
+    pub fn bind(*self, family: DeclId, variant: u32, op: HostOperation) -> bool
+    where outcomes modify(self) and kill(self.rows.buffer(), self.positions.buffer()) and heap_effect(),
+    {
+        return false while variant == u32.MAX or op.is_runtime_binding();
+        let key = Self.key(family, variant);
+        if self.positions.get(key) is i? do {
+            return self.rows.get(i).unwrap().operation == op;
+        }
+        let _ = self.positions.insert(key, self.rows.len());
+        self.rows.push(HostBinding { family: family, variant: variant, operation: op });
+        true
+    }
+
+    pub fn resolve(*self, family: DeclId, variant: u32) -> ?HostOperation {
+        let i = self.positions.get(Self.key(family, variant))?;
+        self.rows.get(i)?.operation
+    }
+
+    pub fn entries(*self) -> &self Slice<HostBinding> = self.rows.as_slice();
+}
+
+test each_pipeline_binds_exact_declarations_and_never_exposes_builtins {
+    let a = DeclId.new(3u32).unwrap();
+    let b = DeclId.new(5u32).unwrap();
+    var first = HostBindings {}
+    var second = HostBindings {}
+    std.panic.assert(first.ref.bind(a, 1u32, .count_ones));
+    std.panic.assert(second.ref.bind(a, 1u32, .bit_or));
+    std.panic.assert(first.ref.bind(b, 1u32, .bit_xor));
+    std.panic.assert(not first.ref.bind(a, 1u32, .bit_xor));
+    std.panic.assert(not first.ref.bind(b, 2u32, .str_byte));
+    std.panic.assert_eq(first.ref.resolve(a, 1u32), HostOperation.count_ones);
+    std.panic.assert_eq(second.ref.resolve(a, 1u32), HostOperation.bit_or);
+    std.panic.assert_eq(first.ref.resolve(b, 1u32), HostOperation.bit_xor);
+    std.panic.assert(first.ref.resolve(a, 0u32).is_none());
+    std.panic.assert(second.ref.resolve(b, 1u32).is_none());
+}

@@ -213,7 +213,7 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                     self.operation_keys(tags, pos, outer)!;
                 },
                 .assign_place => series(tags, at + 2usize, self.number(at + 1usize)!, 2usize, .decl)!,
-                .intrinsic_op => mark(tags, at, .decl)!,
+                .intrinsic_op or .builtin_op => mark(tags, at, .decl)!,
                 .dyn_call => {
                     mark(tags, at, .decl)!;
                     mark(tags, at + 2usize, .decl)!;

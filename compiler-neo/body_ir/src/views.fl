@@ -418,6 +418,7 @@ fn checked_tag(r: *Reader) -> BodyExprViewTag {
         .call
         or .call_simple
         or .intrinsic_op
+        or .builtin_op
         or .dyn_cast
         or .dyn_call
         or .function_instance

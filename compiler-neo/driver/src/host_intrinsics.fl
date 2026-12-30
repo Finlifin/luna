@@ -1,0 +1,82 @@
+{-
+    Host pipeline intrinsic bindings, populated strictly by observing closed
+    `'builtin` declaration identities (`BuiltinId`). Never selects declarations
+    by package name, module path, `sysroot_count`, or enum spelling.
+-}
+use luna_base.DeclId;
+use luna_fcu.Fcu;
+use luna_hir.{FileHir, HirNodeId}
+use luna_host_ops.{HostBindings, HostOperation}
+use std.prelude.*;
+
+fn leaves(
+    fc: *Fcu,
+    file: *FileHir,
+    decl: DeclId,
+    family: str,
+    parent: HirNodeId,
+    prefix: str,
+    start_ordinal: u32,
+) -> u32 {
+    var ordinal = start_ordinal;
+    let root = file.node(parent).unwrap();
+    for i in 0usize..root.children.len_usize() {
+        let id = file.child(parent, i).unwrap();
+        let node = file.node(id).unwrap();
+        continue while not (node.element matches .clause(.enum_variant));
+        let label? = node.name else { continue; }
+        var path = String.from_str(prefix);
+        path.push_str(fc.strings.get(label).unwrap());
+        if node.flags == 1u16 {
+            path.push_str(".");
+            ordinal = leaves(fc, file, decl, family, id, path.as_str(), ordinal);
+        } else {
+            if HostOperation.from_names(family, path.as_str()) is op? do {
+                std.panic.assert(fc.host_bindings.bind(decl, ordinal, op));
+            }
+            ordinal += 1u32;
+        }
+    }
+    ordinal
+}
+
+fn collect_into(fc: *Fcu, input: luna_elab.UnitInput) {
+    let files = input.files.unwrap();
+    let ranges = input.ranges.unwrap();
+    for i in 0usize..files.len() {
+        let file = files[i];
+        let owners = file.owners_slice();
+        for j in 0usize..owners.len() {
+            let owner = owners[j].*;
+            continue while owner.item_tag != .enum_def;
+            let decl = DeclId.new(ranges[i].start() + j.as(u32)).unwrap();
+            let anchor? = luna_elab.decl_builtin_id(fc, input, decl) else { continue; }
+            let family? = anchor.intrinsic_family_name() else { continue; }
+            let _ = leaves(fc, file, decl, family, owner.node, "", 0u32);
+        }
+    }
+}
+
+-- The protocol stores the leaf ordinal separately from the host opcode.
+const HOST_BASE: u32 = 1024u32;
+
+fn publish(fc: *Fcu, protocols: *Vec<luna_resolve.FlresProtocolEntry>)
+where
+    requires separated(fc, protocols),
+{
+    let host_rows = fc.host_bindings.entries();
+    for i in 0usize..host_rows.len() {
+        let row = host_rows[i].*;
+        protocols.push(luna_resolve.FlresProtocolEntry {
+            kind: HOST_BASE + row.operation.code(),
+            key: luna_base.SymId.empty,
+            decl: row.family,
+            aux: row.variant,
+        });
+    }
+}
+
+fn restore(fc: *Fcu, entry: luna_resolve.FlresProtocolEntry) -> bool {
+    let op? = HostOperation.from_code(entry.kind - HOST_BASE) else { return false; }
+    fc.host_bindings.bind(entry.decl, entry.aux, op)
+}

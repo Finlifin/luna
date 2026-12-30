@@ -31,7 +31,6 @@ const UP_PROTO_LINK: u32 = 10u32;
 const UP_PROTO_FILE_RANGE: u32 = 11u32;
 const UP_PROTO_DERIVER_FILE: u32 = 12u32;
 const UP_PROTO_DERIVED_RANGE: u32 = 13u32;
-
 struct UpstreamTier {
     upstream_count: usize,
     key: Digest256,
@@ -403,6 +402,7 @@ fn publish_upstream_cache(
         -- Collect once from the complete file list. All workers borrow
         -- the same finalized table through the last joined analysis.
         if inputs.get(0usize) is first? do {
+            host_intrinsics.collect_into(up_fc.ref, first);
             items = luna_elab.LanguageItems.collect(up_fc.ref, first);
             up_fc.async_spawn_task = items.ref.async_spawn_task();
         }
@@ -453,6 +453,8 @@ fn publish_upstream_cache(
                 },
             );
     }
+
+    host_intrinsics.publish(up_fc.ref, protocols.ref);
 
     let last_up_pkg = project.packages[tier.upstream_count - 1usize].pkg.*;
     let flimg_path = upstream_flimg_path(cache_dir, tier.key);
@@ -668,11 +670,14 @@ where
         links.push(null);
     }
     var item_records = Vec<Tuple<u32, SymId, DeclId, u32>>.new();
+    fc.host_bindings.* = luna_host_ops.HostBindings.new();
     var deriver_starts = std.collections.HashMap<u32, bool>.new();
     for i in 0usize..bundle.meta.protocols.len() {
         let p = bundle.meta.protocols.get(i).unwrap();
         if luna_elab.LanguageItems.is_record(p.kind) {
             item_records.push((p.kind, p.key, p.decl, p.aux));
+        } else if p.kind >= host_intrinsics.HOST_BASE {
+            return error DriverErr.CompilationFailed while not host_intrinsics.restore(fc, p);
         } else if p.kind == UP_PROTO_LINK {
             let idx = p.aux.as(usize);
             if idx < resolved_item_count {
@@ -1185,25 +1190,64 @@ pub fn effective_cache_dir(req: SemanticRequest, opts: SessionOptions) -> ?Strin
     default_flimg_cache_dir()
 }
 
+fn hir_builtin_anchor_sym(fc: *Fcu, file: *luna_hir.FileHir, owner: luna_hir.HirOwnerRecord) -> ?luna_base.BuiltinId {
+    return null while owner.lexical_parent.is_some() or owner.item_tag != .const_def;
+    let body = owner.body?;
+    let view = file.node(body)?.view?;
+    return null while view.kind != .builtin_sym;
+    let sym = file.node(file.child(body, 0usize)?)?.name?;
+    luna_base.BuiltinId.from_attr_sym(fc.strings.get(sym)?)
+}
+
 fn collect_structural_markers(
     fc: *Fcu,
     files: Slice<luna_hir.FileHir>,
     standard: ?luna_base.PackageId,
-    paths: Slice<SymId>,
+    _paths: Slice<SymId>,
 ) -> Vec<DeclId> {
     var out = Vec<DeclId>.new();
     let std_pkg? = standard else { return out; }
+    var marker_consts = Vec<DeclId>.new();
     for i in 0usize..files.len() {
         let file = files[i];
         continue while file.pkg.* != std_pkg;
-        let mod_sym? = paths.get(file.module.*.index()) else { continue; }
-        continue while fc.strings.get(mod_sym).unwrap_or("") != "std.sync.marker";
+        let owners = file.owners_slice();
+        for j in 0usize..owners.len() {
+            let owner = owners[j].*;
+            if hir_builtin_anchor_sym(fc, file, owner) is aid? do {
+                if aid matches .lang_send or .lang_sync {
+                    marker_consts.push(owner.decl_id);
+                }
+            }
+        }
+    }
+    return out while marker_consts.is_empty();
+    for i in 0usize..files.len() {
+        let file = files[i];
+        continue while file.pkg.* != std_pkg;
         let owners = file.owners_slice();
         for j in 0usize..owners.len() {
             let owner = owners[j].*;
             continue while owner.item_tag != .trait_def or owner.lexical_parent.is_some();
-            let name = fc.strings.get(owner.name).unwrap_or("");
-            if name == "Send" or name == "Sync" {
+            var matched = false;
+            for a in 0usize..owner.attrs.len_usize() {
+                let attr? = file.edge(owner.attrs, a) else { continue; }
+                let expr? = file.child(attr, 0usize) else { continue; }
+                let node? = file.node(expr) else { continue; }
+                let .expr(eid) = node.element else { continue; }
+                continue while file.expr_tag(eid) != .resolved_def;
+                let raw = file.expr_raw_data(eid).unwrap_or(u64.MAX);
+                continue while raw > u32.MAX.as(u64);
+                let target? = DeclId.new(raw.as(u32)) else { continue; }
+                for k in 0usize..marker_consts.len() {
+                    if marker_consts.get(k) == target {
+                        matched = true;
+                        break;
+                    }
+                }
+                break while matched;
+            }
+            if matched {
                 out.push(owner.decl_id);
             }
         }
@@ -1213,20 +1257,34 @@ fn collect_structural_markers(
 
 fn mounted_structural_markers(
     fc: *Fcu,
-    scope: *luna_resolve.ResolvedPackageSet,
-    standard: ?luna_base.PackageId,
-    paths: Slice<SymId>,
+    _scope: *luna_resolve.ResolvedPackageSet,
+    _standard: ?luna_base.PackageId,
+    _paths: Slice<SymId>,
     item_records: Slice<Tuple<u32, SymId, DeclId, u32>>,
     links: Slice<?DeclId>,
 ) -> Vec<DeclId> {
     var out = Vec<DeclId>.new();
+    let send_code = luna_base.BuiltinId.lang_send.code();
+    let sync_code = luna_base.BuiltinId.lang_sync.code();
     for i in 0usize..item_records.len() {
         let (kind, _, fcu_decl, aux) = item_records[i].*;
-        continue while kind != 4u32 or (aux != 29u32 and aux != 30u32);
+        let is_marker =
+            (kind == 7u32 and (aux == send_code or aux == sync_code))
+                or (kind == 4u32 and (aux == 29u32 or aux == 30u32));
+        continue while not is_marker;
         for idx in 0usize..links.len() {
             if links[idx].* == fcu_decl {
                 if DeclId.new(idx.as(u32)) is res_decl? do {
-                    out.push(res_decl);
+                    var dup = false;
+                    for e in 0usize..out.len() {
+                        if out.get(e) == res_decl {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if not dup {
+                        out.push(res_decl);
+                    }
                 }
                 break;
             }
@@ -1234,27 +1292,16 @@ fn mounted_structural_markers(
     }
     return out while not out.is_empty();
 
-    -- Older images can lack marker protocol records. Resolve the
-    -- canonical declarations in the same module as the source path.
-    -- Avoid decoding every exported header in the standard library.
-    let pkg? = standard else { return out; }
-    let names = [fc.strings.lookup("Send"), fc.strings.lookup("Sync")];
-    for i in 0usize..scope.tree.modules.len() {
-        let node = scope.tree.modules.get(i).unwrap();
-        continue while node.pkg != pkg
-            or fc.strings.get(paths.get(i).unwrap()).unwrap_or("") != "std.sync.marker";
-        for k in 0usize..2usize {
-            let name? = names[k].* else { continue; }
-            let binding? = scope.tree.local(node.id, name) else { continue; }
-            let .decl(id) = binding.target else { continue; }
-            let (origin, symbol)? = scope.tree.canonical_decl(id) else { continue; }
-            continue while origin != node.id or symbol != name or id.index() >= links.len();
-            let decl? = links[id.index()].* else { continue; }
-            let meta = fc.metadata(decl)! {
-                _ => continue,
-            }
-            if meta.exported and meta.name == name {
-                out.push(id);
+    -- Fallback for mounted images without flres protocol records: observe
+    -- persisted `BuiltinId` identities directly on mounted FCU metadata.
+    for idx in 0usize..links.len() {
+        let decl? = links[idx].* else { continue; }
+        let meta = fc.metadata(decl)! {
+            _ => continue,
+        }
+        if meta.builtin_id matches .lang_send? or .lang_sync? {
+            if DeclId.new(idx.as(u32)) is res_decl? do {
+                out.push(res_decl);
             }
         }
     }
@@ -1743,6 +1790,7 @@ where
             -- The first complete view covers every file and dense interval.
             -- Build the shared index before publishing any borrow of it.
             if i == 0usize {
+                host_intrinsics.collect_into(fc, input);
                 items = luna_elab.LanguageItems.collect(fc, input);
                 fc.async_spawn_task.* = items.ref.async_spawn_task();
             }

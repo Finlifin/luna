@@ -14261,9 +14261,35 @@ fn elaborate_call_expr(
     // 1.5. Target intrinsic or direct builtin op call:
     // `target.Scalar.bit_and'intrinsic(a, b)` or `.enum_variant_index'builtin(ptr)`.
     if let OwnedExprKind::TakeIntrinsic(intr_expr) = &file.expr(actual_callee).kind {
-        let canon_name = resolved_intrinsic_variant(elab.pt, file, *intr_expr)
-            .or_else(|| resolve_intrinsic_canonical_name(file, *intr_expr))
-            .unwrap_or_else(|| format!("expr_{}", intr_expr.0));
+        let Some((enum_decl, leaf_path)) =
+            resolve_intrinsic_decl_and_leaf(elab.pt, file, *intr_expr)
+        else {
+            let fallback = resolve_intrinsic_canonical_name(file, *intr_expr)
+                .unwrap_or_else(|| format!("expr_{}", intr_expr.0));
+            if elab.undo.in_speculative_probe() {
+                return Err(ElabError::TransitiveFail);
+            }
+            let diag = elab.emit_error(
+                span,
+                Some(2263),
+                format!(
+                    "intrinsic selector `{fallback}` must resolve to an `intrinsic_enum` variant"
+                ),
+            );
+            return Err(ElabError::Failed(diag));
+        };
+        let _ = elab.pt.ensure_nominal_header(enum_decl, exec);
+        if !elab.pt.fcu.decls.is_intrinsic_enum(enum_decl) {
+            if elab.undo.in_speculative_probe() {
+                return Err(ElabError::TransitiveFail);
+            }
+            let diag = elab.emit_error(
+                span,
+                Some(2263),
+                format!("enum for intrinsic `{leaf_path}'intrinsic` is not marked with `^attrs.compilation.intrinsic_enum`"),
+            );
+            return Err(ElabError::Failed(diag));
+        }
         if !is_in_unsafe_or_exempt(elab) {
             if elab.undo.in_speculative_probe() {
                 return Err(ElabError::TransitiveFail);
@@ -14272,7 +14298,7 @@ fn elaborate_call_expr(
                 span,
                 Some(2263),
                 format!(
-                    "calling intrinsic `{canon_name}'intrinsic` requires an `unsafe` block or function"
+                    "calling intrinsic `{leaf_path}'intrinsic` requires an `unsafe` block or function"
                 ),
             );
             return Err(ElabError::Failed(diag));
@@ -14290,40 +14316,29 @@ fn elaborate_call_expr(
             let (ir_a, _) = elaborate_expr(exec, elab, file, ae, None)?;
             ir_inputs.push(ir_a);
         }
-        let intr_sym = elab.intern_sym(&canon_name);
-        let res_ty = if canon_name.rsplit('.').next() == Some("representation_byte") {
-            if !is_in_unsafe_or_exempt(elab)
-                || ir_inputs.len() != 2
-                || !matches!(
-                    elab.pool().view(elab.body.expr_ty(ir_inputs[0]).core),
-                    TermData::Pointer(_)
-                )
-                || elab.body.expr_ty(ir_inputs[1]).core != TermId::USIZE
-            {
-                let diag = elab.emit_error(
-                    span,
-                    Some(2263),
-                    "`representation_byte` requires an unsafe context and arguments `(*T, usize)`",
-                );
-                return Err(ElabError::Failed(diag));
-            }
-            TypeRef::from_closed(TermId::U8)
-        } else if elab.in_typed_intrinsic_cast {
+        let leaf_sym = elab.intern_sym(&leaf_path);
+        let res_ty = if elab.in_typed_intrinsic_cast {
             expected.unwrap_or(TypeRef::from_closed(TermId::VOID))
         } else {
             // Per `docs/pipeline-projection/intrinsics.md`: an intrinsic call without an
             // immediate `.as(T)` delivers `void`; enclosing expected types do not substitute.
             TypeRef::from_closed(TermId::VOID)
         };
+        let anchor_code = elab
+            .pt
+            .fcu
+            .decls
+            .builtin_anchor(enum_decl)
+            .map_or(0u32, fcu::BuiltinAttrId::code);
         let binding = body_ir::IntrinsicBinding {
-            operation_id: intr_sym.0 & 0x00FF_FFFF,
+            operation_id: anchor_code & 0x00FF_FFFF,
             comptime: false,
-            sig_kind: body_ir::IntrinsicSigKind::Concrete,
+            sig_kind: body_ir::IntrinsicSigKind::TargetTag,
             sig_term: res_ty.core,
         };
         let e = elab.body.emit_intrinsic(
-            DeclId(TARGET_INTRINSIC_FAMILY_ID),
-            intr_sym.0,
+            enum_decl,
+            leaf_sym.0,
             Some(binding),
             &ir_inputs,
             res_ty,
@@ -31598,9 +31613,60 @@ fn try_eval_comptime_u64(
     }
 }
 
+/// Resolve an `'intrinsic` selector to its defining enum `DeclId` and leaf variant path
+/// (supporting nested sub-enums like `X86.sse2.loadu_128`, aliases, and cross-package `.flimg` imports).
+fn resolve_intrinsic_decl_and_leaf(
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    expr_id: OwnedExprId,
+) -> Option<(DeclId, String)> {
+    if expr_id.is_none() {
+        return None;
+    }
+    let mut tail: Vec<&str> = Vec::new();
+    let mut cur = expr_id;
+    while let OwnedExprKind::Projection(base, field) = &file.expr(cur).kind {
+        tail.push(field.as_str());
+        if let Some(decl) = resolve_expr_to_decl(pt, file, *base)
+            && pt
+                .fcu
+                .decls
+                .meta(decl)
+                .is_some_and(|m| matches!(m.kind, DeclKind::Enum | DeclKind::SyntheticEnum))
+        {
+            tail.reverse();
+            return Some((decl, tail.join(".")));
+        }
+        cur = *base;
+    }
+    if let OwnedExprKind::Path { segments, .. } = &file.expr(cur).kind {
+        // Try longest prefix that resolves to an Enum declaration (supports `mod.Enum.sub.leaf`).
+        for split in (1..=segments.len()).rev() {
+            if let Some(decl) = crate::sigs::resolve_path_in_fcu(pt, file, &segments[..split])
+                && pt
+                    .fcu
+                    .decls
+                    .meta(decl)
+                    .is_some_and(|m| matches!(m.kind, DeclKind::Enum | DeclKind::SyntheticEnum))
+            {
+                let mut leaf: Vec<&str> =
+                    segments[split..].iter().map(|s| s.name.as_str()).collect();
+                for seg in tail.iter().rev() {
+                    leaf.push(seg);
+                }
+                if !leaf.is_empty() {
+                    return Some((decl, leaf.join(".")));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Use the defining module and enum, not the spelling at an import site.
 /// Keep the syntax-only helper below for pre-elaboration scans and targets
 /// whose labels have no source declaration.
+#[allow(dead_code)]
 fn resolved_intrinsic_variant(
     pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
@@ -35306,6 +35372,9 @@ pub(crate) fn term_contains_hole(
                 for h in holes {
                     pending.push(h.ty);
                 }
+            }
+            TermData::ValBuiltinAttr { payload, .. } => {
+                pending.push(payload);
             }
             TermData::Primitive(_)
             | TermData::DomainMarker(_)

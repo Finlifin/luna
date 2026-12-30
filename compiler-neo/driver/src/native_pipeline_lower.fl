@@ -2278,6 +2278,7 @@ where
                                     ctx,
                                     .imports = helper.import_syms.as_slice(),
                                     .closed = effect_synth.closed.ref,
+                                    .strings = fc.strings,
                                 );
                         let _ = independent.insert(helper.sym, free);
                     }
@@ -3686,14 +3687,21 @@ impl RtFlowBuilder {
         rid
     }
 
-    fn emit_inline(*self, rid: FlowRegionId, op: FlowOpKind, ty: TypeId, data: u64) -> FlowValId {
+    fn emit_inline(
+        *self,
+        rid: FlowRegionId,
+        op: FlowOpKind,
+        ty: TypeId,
+        data: u64,
+        .flags: FlowNodeFlags = FlowNodeFlags.PURE_INLINE,
+    ) -> FlowValId {
         let nid =
             self
                 .graph
                 .append_node(
                     FlowNodeHotRow {
                         op: op,
-                        flags: FlowNodeFlags.PURE_INLINE,
+                        flags: flags,
                         region: rid,
                         result_ty: ty,
                         data: data,
@@ -4010,7 +4018,14 @@ impl RtFlowBuilder {
     fn fn_addr(*self, fc: *Fcu, rid: FlowRegionId, name: str) -> !DriverErr FlowValId {
         let sym = intern_str(fc, name)!;
         let idx = self.intern_import(sym);
-        self.emit_inline(rid, .fn_addr, self.ty_u64.*, idx.as(u64))
+        self
+            .emit_inline(
+                rid,
+                .fn_addr,
+                self.ty_u64.*,
+                idx.as(u64),
+                .flags = FlowNodeFlags.PURE_INLINE.with_compiler_rt(true),
+            )
     }
 
     fn call(
@@ -4036,7 +4051,7 @@ impl RtFlowBuilder {
                 .emit_pkt(
                     rid,
                     .apply_direct,
-                    FlowNodeFlags.STATEFUL_PACKET,
+                    FlowNodeFlags.STATEFUL_PACKET.with_compiler_rt(true),
                     ret_ty,
                     args,
                     st.as_slice(),
@@ -5107,8 +5122,11 @@ fn prove_closed_world_single_threaded(
                 continue while imp_i >= imps.len();
                 let isym = imps[imp_i].*;
                 continue while defined.contains_key(isym);
+                -- Only genuine compiler-synthesized runtime symbols may remain
+                -- external in a single-threaded closed world; user `extern "c"`
+                -- symbols never gain privilege from a `flurry_*` name prefix.
+                return false while not hot.flags.is_compiler_rt();
                 let name? = fc.strings.get(isym) else { return false; }
-                return false while not (name.starts_with("flurry_") or name.starts_with("__flurry_"));
                 return false while name.starts_with("flurry_aarch64_svc")
                     or name.starts_with("flurry_sys_clone")
                     or name.starts_with("flurry_thread_");
@@ -5121,7 +5139,7 @@ fn prove_closed_world_single_threaded(
             let callee_sym = imps[imp_i].*;
             let cname? = fc.strings.get(callee_sym) else { return false; }
             if not defined.contains_key(callee_sym) {
-                return false while not (cname.starts_with("flurry_") or cname.starts_with("__flurry_"));
+                return false while not hot.flags.is_compiler_rt();
                 return false while cname.starts_with("flurry_aarch64_svc")
                     or cname.starts_with("flurry_sys_clone")
                     or cname.starts_with("flurry_thread_");

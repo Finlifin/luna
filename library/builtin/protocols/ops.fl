@@ -1,3 +1,24 @@
+use bindings.{
+    lang_add,
+    lang_add_assign,
+    lang_div,
+    lang_div_assign,
+    lang_extended_variadic_collector,
+    lang_gt,
+    lang_implies,
+    lang_index,
+    lang_lt,
+    lang_mul,
+    lang_mul_assign,
+    lang_neg,
+    lang_not,
+    lang_rem,
+    lang_rem_assign,
+    lang_sub,
+    lang_sub_assign,
+    lang_try_variadic_collector,
+    lang_variadic_collector,
+}
 use primitives.*;
 
 -- ==========================================================================
@@ -6,60 +27,70 @@ use primitives.*;
 --
 -- Operator protocol declarations. Compiler language-item binding is explicit;
 -- these names alone do not enable operator elaboration.
+^lang_add
 pub trait Add where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     fn add(self, rhs: Rhs) -> Output;
 }
 
+^lang_sub
 pub trait Sub where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     fn sub(self, rhs: Rhs) -> Output;
 }
 
+^lang_mul
 pub trait Mul where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     fn mul(self, rhs: Rhs) -> Output;
 }
 
+^lang_div
 pub trait Div where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     fn div(self, rhs: Rhs) -> Output;
 }
 
+^lang_rem
 pub trait Rem where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     fn rem(self, rhs: Rhs) -> Output;
 }
 
+^lang_lt
 pub trait Lt where .Rhs: Type = Self, postfix: str {
     assoc Output: Type;
 
     fn lt(self, rhs: Rhs) -> Output;
 }
 
+^lang_gt
 pub trait Gt where .Rhs: Type = Self, postfix: str {
     assoc Output: Type;
 
     fn gt(self, rhs: Rhs) -> Output;
 }
 
+^lang_neg
 pub trait Neg {
     assoc Output: Type;
 
     fn neg(self) -> Output;
 }
 
+^lang_not
 pub trait Not {
     assoc Output: Type;
 
     fn invert(self) -> Output;
 }
 
+^lang_implies
 pub trait Implies where .Rhs: Type = Self {
     assoc Output: Type;
 
@@ -67,6 +98,7 @@ pub trait Implies where .Rhs: Type = Self {
 }
 
 -- ── Index & SpaceApply ──────────────────────────────────────────────────────
+^lang_index
 pub trait Index where Idx {
     assoc Output: Type;
 
@@ -89,27 +121,33 @@ pub trait SpaceApply {
 }
 
 -- ── Compound Assignment ────────────────────────────────────────────────────
+^lang_add_assign
 pub trait AddAssign where .Rhs: Type = Self {
     fn add_assign(*self, rhs: Rhs) -> void;
 }
 
+^lang_sub_assign
 pub trait SubAssign where .Rhs: Type = Self {
     fn sub_assign(*self, rhs: Rhs) -> void;
 }
 
+^lang_mul_assign
 pub trait MulAssign where .Rhs: Type = Self {
     fn mul_assign(*self, rhs: Rhs) -> void;
 }
 
+^lang_div_assign
 pub trait DivAssign where .Rhs: Type = Self {
     fn div_assign(*self, rhs: Rhs) -> void;
 }
 
+^lang_rem_assign
 pub trait RemAssign where .Rhs: Type = Self {
     fn rem_assign(*self, rhs: Rhs) -> void;
 }
 
 -- ── Variadic Collectors ────────────────────────────────────────────────────
+^lang_variadic_collector
 pub trait VariadicCollector {
     assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void }
 
@@ -127,6 +165,7 @@ pub trait VariadicCollector {
     comptime fn comptime_variadic_collect(args: S) -> Self where S;
 }
 
+^lang_extended_variadic_collector
 pub trait ExtendedVariadicCollector {
     assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void }
 
@@ -137,6 +176,7 @@ pub trait ExtendedVariadicCollector {
     comptime fn comptime_extended_variadic_collect(properties: Ps) -> Self where Ps;
 }
 
+^lang_try_variadic_collector
 pub trait TryVariadicCollector {
     assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void }
     assoc Err: Type;

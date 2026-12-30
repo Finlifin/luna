@@ -62,19 +62,19 @@ impl BuildInputs {
         Self { mode: mode, mode_symbol: symbol, arch: arch, os: os, feature_record: record }
     }
 
-    fn value(self, fc: *Fcu, operation: str, signature: TermId) -> !ElabErr TermId {
-        if operation == "build_mode" {
+    fn value(self, fc: *Fcu, operation: luna_base.BuiltinId, signature: TermId) -> !ElabErr TermId {
+        if operation == .build_mode {
             return error ElabErr.InvalidType while signature != TermId.ty_symbol;
             return fc.pool.alloc_term(RawTermTag.val_symbol, self.mode_symbol.raw_u32());
         }
 
-        if operation == "build_features" {
+        if operation == .build_features {
             let empty_words = [0u32];
             let empty_record = fc.pool.intern(RawTermTag.val_record, 0u32, empty_words.as_slice());
             return build_features_nominal(fc, signature, empty_record);
         }
 
-        return error ElabErr.InvalidDeclaration while operation != "build_target";
+        return error ElabErr.InvalidDeclaration while operation != .build_target;
         build_target_nominal(
             fc,
             signature,
@@ -672,18 +672,18 @@ impl BuildMount {
         fc: *Fcu,
         pkg: PackageId,
         owner_decl: ?DeclId,
-        operation: str,
+        operation: luna_base.BuiltinId,
         signature: TermId,
         .record_whole: bool = true,
     ) -> !ElabErr TermId {
         if
             self.config_phase.*
                 and self.instance_for(pkg).is_some()
-                and (operation == "build_features" or operation == "build_package_metadata")
+                and (operation == .build_features or operation == .build_package_metadata)
         {
             return error ElabErr.InvalidDeclaration;
         }
-        if operation == "build_mode" {
+        if operation == .build_mode {
             return error ElabErr.InvalidType while signature != TermId.ty_symbol;
             if self.instance_for(pkg) is inst? do {
                 let id = inst.identity.*;
@@ -706,7 +706,7 @@ impl BuildMount {
             }
             return self.fallback.*.value(fc, operation, signature);
         }
-        if operation == "build_target" {
+        if operation == .build_target {
             if self.instance_for(pkg) is inst? do {
                 let id = inst.identity.*;
                 let digest = inst.target_whole_digest();
@@ -731,7 +731,7 @@ impl BuildMount {
             }
             return self.fallback.*.value(fc, operation, signature);
         }
-        if operation == "build_features" {
+        if operation == .build_features {
             if self.instance_for(pkg) is inst? do {
                 let id = inst.identity.*;
                 let digest = inst.feature_whole_digest();

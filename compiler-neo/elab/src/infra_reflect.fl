@@ -1,7 +1,8 @@
 use host.failed;
 use input.UnitInput;
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyExprView, BodyIr, ExprId, IntrinsicOperation, RawOp}
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, RawOp}
+use luna_host_ops.HostOperation;
 use luna_comptime.{ComptimeVal, HostObserveReply}
 use luna_fcu.{Fcu, Observation, PerThread}
 use luna_pool.{PoolLayoutWorld, PoolTypeIdWorld, RawTermTag, TermId, TypeLayout, TypeRef}
@@ -431,11 +432,12 @@ fn decl_stable_since(fc: *Fcu, file: UnitInput, owner: luna_hir.HirOwnerRecord) 
         let row? = h.edge(owner.configs, i) else { continue; }
         let key? = h.node(row)?.name else { continue; }
         let ks = fc.strings.get(key).unwrap_or("");
-        continue while ks != "stable_since" and ks != "__flurry_stable_since";
+        continue while ks != "__flurry_stable_since";
         let val_node? = h.child(row, 0usize) else { continue; }
         let tok? = h.node(val_node)?.token else { continue; }
         return fc.strings.get(tok);
     }
+    let attrs_pkg = infra_attrs.package_for(file);
     for i in 0usize..owner.attrs.len_usize() {
         let row? = h.edge(owner.attrs, i) else { continue; }
         let expr? = h.child(row, 0usize) else { continue; }
@@ -447,6 +449,11 @@ fn decl_stable_since(fc: *Fcu, file: UnitInput, owner: luna_hir.HirOwnerRecord) 
             let name? = h.node(head)?.name else { continue; }
             let ns = fc.strings.get(name).unwrap_or("");
             continue while ns != "stable_since";
+            if attrs_pkg is apkg? do {
+                let resolved? = sigs.reference(fc, file, head, name) else { continue; }
+                let src? = file.for_decl(resolved) else { continue; }
+                continue while src.hir.pkg.* != apkg;
+            }
             let arg? = h.child(expr, 1usize) else { continue; }
             let tok? = h.node(arg)?.token else { continue; }
             return fc.strings.get(tok);
@@ -455,7 +462,7 @@ fn decl_stable_since(fc: *Fcu, file: UnitInput, owner: luna_hir.HirOwnerRecord) 
                 let f? = h.child(expr, j) else { continue; }
                 let fname? = h.node(f)?.name else { continue; }
                 let fs = fc.strings.get(fname).unwrap_or("");
-                continue while fs != "stable_since" and fs != "__flurry_stable_since";
+                continue while fs != "__flurry_stable_since";
                 let rhs? = h.child(f, 0usize) else { continue; }
                 let tok? = h.node(rhs)?.token else { continue; }
                 return fc.strings.get(tok);
@@ -878,7 +885,7 @@ fn resolve_witness_callee(fc: *Fcu, body: *BodyIr, impl_decl: DeclId, head: Expr
     member
 }
 
-fn bounded_scalar_intrinsic(op: IntrinsicOperation) -> bool {
+fn bounded_scalar_intrinsic(op: HostOperation) -> bool {
     op match {
         .wrapping_add
         or .wrapping_sub
@@ -1031,16 +1038,16 @@ fn inspect_body_stack(
                     other => return other,
                 }
             },
-            .call(.intrinsic { checked_op, variant, inputs, ... }) => {
-                let raw? = checked_op else { return .unbounded; }
-                let op? = IntrinsicOperation.from_code(raw) else { return .unbounded; }
+            .call(.builtin_call { operation, inputs, ... }) => {
+                return .unbounded while not operation.is_runtime() or operation.arity() != inputs.len_usize();
+            },
+            .call(.intrinsic { family, variant, inputs }) => {
+                let op? = fc.host_bindings.resolve(family, variant) else { return .unbounded; }
                 return .unbounded while op.arity() != inputs.len_usize();
-                let direct_builtin = op.family() == "builtin" and variant == 0u32;
                 let ok =
-                    direct_builtin
-                        or bounded_scalar_intrinsic(op)
+                    bounded_scalar_intrinsic(op)
                         or op.register_operation()
-                        or op == IntrinsicOperation.mem_representation_byte;
+                        or op == HostOperation.mem_representation_byte;
                 return .unbounded while not ok;
             },
             .effect_op(.request { abi, ... }) => {

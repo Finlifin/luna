@@ -726,7 +726,7 @@ where
             is_vector_hint: fnode.flags.is_vector_hint,
             has_dialect_ext: fnode.flags.has_dialect_ext,
             is_dead: false,
-            _reserved: 0u4,
+            _reserved: 0,
         }
         let pushed =
             caller

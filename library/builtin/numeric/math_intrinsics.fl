@@ -1,3 +1,4 @@
+use bindings.host_intrinsic_scalar;
 use primitives.*;
 
 {-
@@ -9,6 +10,7 @@ use primitives.*;
 -}
 pub mod target {
     ^attrs.compilation.intrinsic_enum
+    ^host_intrinsic_scalar
     pub enum Scalar {
         fma,
         sqrt,

@@ -1,7 +1,7 @@
 use engine.{ComptimeErr, VmBudget}
 use execution_tests.{builder, eval, ty}
 use luna_base.SymId;
-use luna_body_ir.{BodyIrBuilder, BodyOperand, ExprId, IntrinsicOperation, RawOp}
+use luna_body_ir.{BodyIrBuilder, BodyOperand, ExprId, BuiltinOperation, RawOp}
 use luna_pool.{RawTermTag, SemanticPool, TermId}
 use meta_tests.call;
 use std.prelude.*;

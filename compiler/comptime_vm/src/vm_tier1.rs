@@ -1828,8 +1828,29 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                             arg_vals.push(self.materialize_val(local_slots[slots_base + i])?);
                         }
                         regs[dst] = self.eval_named_builtin_intrinsic_val(&bname, &arg_vals, ty)?;
-                    } else if family == DeclId(0x494E_5452) {
+                    } else if family == DeclId(0x494E_5452)
+                        || binding
+                            .is_some_and(|b| b.sig_kind == body_ir::IntrinsicSigKind::TargetTag)
+                    {
                         let iname = self.pool().sym_str(SymId(variant)).to_string();
+                        if binding
+                            .is_some_and(|b| b.sig_kind == body_ir::IntrinsicSigKind::TargetTag)
+                        {
+                            let anchor = self
+                                .host
+                                .fcu()
+                                .and_then(|fcu| fcu.decls.builtin_anchor(family))
+                                .or_else(|| {
+                                    binding
+                                        .and_then(|b| fcu::BuiltinAttrId::from_code(b.operation_id))
+                                });
+                            if !anchor.is_some_and(|a| a.is_comptime_intrinsic_family()) {
+                                return Err(VmError::PhaseMismatch {
+                                    op: "intrinsic",
+                                    detail: "intrinsic has no comptime builtin identity",
+                                });
+                            }
+                        }
                         let mut arg_vals: SmallVec<[ComptimeVal; 4]> =
                             SmallVec::with_capacity(argc);
                         for i in 0..argc {

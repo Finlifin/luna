@@ -122,7 +122,7 @@ pub enum RawIirOp {
     unsafe_scope = 28,
     call_direct = 29,
     call_indirect = 30,
-    intrinsic_op = 31,
+    host_op = 31,
     dyn_cast = 32,
     dyn_call = 33,
     tuple = 34,
@@ -174,6 +174,8 @@ pub enum RawIirOp {
     union_init = 81,
     effect_using = 82,
     enum_variant_index = 83,
+    intrinsic_op = 84,
+    builtin_op = 85,
 }
 
 impl Clone for RawIirOp {
@@ -248,7 +250,9 @@ impl RawIirOp {
 
             .call_direct => "call_direct",
             .call_indirect => "call_indirect",
+            .host_op => "host_call",
             .intrinsic_op => "intrinsic",
+            .builtin_op => "builtin_call",
             .dyn_cast => "dyn_cast",
             .dyn_call => "dyn_call",
 
@@ -343,7 +347,9 @@ impl RawIirOp {
             or .unsafe_scope
             or .call_direct
             or .call_indirect
+            or .host_op
             or .intrinsic_op
+            or .builtin_op
             or .dyn_cast
             or .dyn_call
             or .tuple
@@ -406,7 +412,7 @@ pub struct PointerParamAttrs {
     pub nocapture: bool,
     pub nonnull: bool,
     pub dereferenceable: bool,
-    pub _pad: u2,
+    pub _pad: BitVec<2>,
 }
 
 impl Clone for PointerParamAttrs {
@@ -433,7 +439,7 @@ pub struct BehaviorAttributes {
     pub readonly_mem: bool,
     pub readnone_mem: bool,
     pub has_capturing_effect: bool,
-    pub _pad: u1,
+    pub _pad: BitVec<1>,
 }
 
 impl Clone for BehaviorAttributes {
@@ -460,7 +466,7 @@ impl BehaviorAttributes {
         readonly_mem: false,
         readnone_mem: false,
         has_capturing_effect: false,
-        _pad: 0u1,
+        _pad: 0,
     }
 }
 

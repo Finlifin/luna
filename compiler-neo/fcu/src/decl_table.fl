@@ -36,7 +36,7 @@ pub struct DeclMeta {
     pub abi: ?SymId = null,
     pub c_variadic: bool = false,
     pub intrinsic_enum: bool = false,
-    pub builtin_callable: ?SymId = null,
+    pub builtin_id: ?luna_base.BuiltinId = null,
     pub encoding: ?luna_pool.EnumRepr = null,
     pub minimum_alignment: u32 = 1u32,
     pub has_field_alignment: bool = false,
@@ -496,24 +496,24 @@ impl DenseDeclTable {
         true
     }
 
-    pub fn set_builtin_callable(*self, id: DeclId, symbol: SymId) -> bool {
-        let guard = self.storage.write();
-        let cols = guard.as_ptr();
-        let i? = cols.local_index(id) else { return false; }
-        if cols.meta[i].builtin_callable.* is old? do {
-            return old == symbol;
-        }
-        cols.meta[i].builtin_callable.* = symbol;
-        self.published.publish(cols, id);
-        true
-    }
-
     pub fn mark_intrinsic_enum(*self, id: DeclId) -> bool {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
         let i? = cols.local_index(id) else { return false; }
         return false while cols.meta[i].kind.* != .enumeration;
         cols.meta[i].intrinsic_enum.* = true;
+        self.published.publish(cols, id);
+        true
+    }
+
+    pub fn set_builtin_id(*self, id: DeclId, builtin_id: luna_base.BuiltinId) -> bool {
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let i? = cols.local_index(id) else { return false; }
+        if cols.meta[i].builtin_id.* is old? do {
+            return old == builtin_id;
+        }
+        cols.meta[i].builtin_id.* = builtin_id;
         self.published.publish(cols, id);
         true
     }

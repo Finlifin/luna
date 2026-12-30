@@ -1272,7 +1272,12 @@ impl<'a> BcCompiler<'a> {
                 inputs,
                 ..
             } => {
-                let op_id = if family == DeclId(0x4249_4C54) || family == DeclId(0x494E_5452) {
+                let is_target_tag =
+                    binding.is_some_and(|b| b.sig_kind == body_ir::IntrinsicSigKind::TargetTag);
+                let op_id = if family == DeclId(0x4249_4C54)
+                    || family == DeclId(0x494E_5452)
+                    || is_target_tag
+                {
                     variant
                 } else {
                     binding.map_or(variant, |b| b.operation_id)
@@ -1280,6 +1285,7 @@ impl<'a> BcCompiler<'a> {
                 let is_host_obs = family != DeclId(0x4249_4C54)
                     && family != DeclId(0x494E_5452)
                     && family != DeclId(0xFFFF_FFFE)
+                    && !is_target_tag
                     && crate::vm::comptime_intrinsic::is_host_observe(op_id);
                 if is_host_obs {
                     let (arg_base, arg_len) =
@@ -1294,6 +1300,7 @@ impl<'a> BcCompiler<'a> {
                     let is_slot_mut_op = family != DeclId(0x4249_4C54)
                         && family != DeclId(0x494E_5452)
                         && family != DeclId(0xFFFF_FFFE)
+                        && !is_target_tag
                         && matches!(
                             op_id,
                             crate::vm::comptime_intrinsic::LIST_PUSH

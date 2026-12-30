@@ -246,8 +246,8 @@ where
                     aux.as_slice(),
                 )!;
         hot.flags.has_state_edge = true;
-        if hot.flags.purity_bits > 2u3 {
-            hot.flags.purity_bits = 2u3;
+        if hot.flags.purity_bits.u8() > 2u8 {
+            hot.flags.purity_bits = 2;
         }
         caller.try_update_hot_row(nid, hot)!;
         ho_dosl.try_append_chain_to_enclosing(caller, hot.region, cid)!;

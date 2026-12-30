@@ -17,7 +17,7 @@
 - **关联提案**：
   - [Proposal 0005: 对齐 Nessa 的无抢占异步效应控制链与 100 万并发架构](0005-cooperative-async-control-chain-and-1m-concurrency.md)
   - [Proposal 0006: Silver GUI 灵活异步控制链设计（可中断动画、手势切换与零样板交互）](0006-silver-interruptible-async-control-chains.md)
-  - 历史需求源：`tmp/silver-design/04-compiler-wishlist.md`（`P0-3`、`P1-1`）
+  - 历史需求源：`337af202:tmp/silver-design/04-compiler-wishlist.md`（`P0-3`、`P1-1`）
 
 ---
 

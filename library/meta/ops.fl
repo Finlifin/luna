@@ -1,91 +1,125 @@
 use List;
 use ast.token_buffer.TokenBuffer;
+use bindings.{
+    lang_comptime_add,
+    lang_comptime_add_assign,
+    lang_comptime_div,
+    lang_comptime_div_assign,
+    lang_comptime_gt,
+    lang_comptime_implies,
+    lang_comptime_index,
+    lang_comptime_lt,
+    lang_comptime_mul,
+    lang_comptime_mul_assign,
+    lang_comptime_neg,
+    lang_comptime_not,
+    lang_comptime_rem,
+    lang_comptime_rem_assign,
+    lang_comptime_sub,
+    lang_comptime_sub_assign,
+}
 use builtin.{Float, Integer, Type, bf16, bool, f16, f32, f64, str, void}
 use data.object.Object;
 use data.text.ComptimeTextBytes;
 
 {- Comptime operator protocol companions for meta.ops.
    All comptime operator traits use value-reference `self` semantics with no pointers. -}
+^lang_comptime_add
 pub pure comptime trait ComptimeAdd where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     pure comptime fn add(self, rhs: Rhs) -> Output;
 }
 
+^lang_comptime_sub
 pub pure comptime trait ComptimeSub where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     pure comptime fn sub(self, rhs: Rhs) -> Output;
 }
 
+^lang_comptime_mul
 pub pure comptime trait ComptimeMul where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     pure comptime fn mul(self, rhs: Rhs) -> Output;
 }
 
+^lang_comptime_div
 pub pure comptime trait ComptimeDiv where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     pure comptime fn div(self, rhs: Rhs) -> Output;
 }
 
+^lang_comptime_rem
 pub pure comptime trait ComptimeRem where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     pure comptime fn rem(self, rhs: Rhs) -> Output;
 }
 
+^lang_comptime_lt
 pub pure comptime trait ComptimeLt where .Rhs: Type = Self, postfix: str {
     assoc Output: Type;
 
     pure comptime fn lt(self, rhs: Rhs) -> Output;
 }
 
+^lang_comptime_gt
 pub pure comptime trait ComptimeGt where .Rhs: Type = Self, postfix: str {
     assoc Output: Type;
 
     pure comptime fn gt(self, rhs: Rhs) -> Output;
 }
 
+^lang_comptime_neg
 pub pure comptime trait ComptimeNeg {
     assoc Output: Type;
 
     pure comptime fn neg(self) -> Output;
 }
 
+^lang_comptime_not
 pub pure comptime trait ComptimeNot {
     assoc Output: Type;
 
     pure comptime fn invert(self) -> Output;
 }
 
+^lang_comptime_implies
 pub pure comptime trait ComptimeImplies where .Rhs: Type = Self {
     assoc Output: Type;
 
     pure comptime fn implies(self, rhs: Rhs) -> Output;
 }
 
+^lang_comptime_add_assign
 pub pure comptime trait ComptimeAddAssign where .Rhs: Type = Self {
     comptime fn add_assign(self, rhs: Rhs) -> void;
 }
 
+^lang_comptime_sub_assign
 pub pure comptime trait ComptimeSubAssign where .Rhs: Type = Self {
     comptime fn sub_assign(self, rhs: Rhs) -> void;
 }
 
+^lang_comptime_mul_assign
 pub pure comptime trait ComptimeMulAssign where .Rhs: Type = Self {
     comptime fn mul_assign(self, rhs: Rhs) -> void;
 }
 
+^lang_comptime_div_assign
 pub pure comptime trait ComptimeDivAssign where .Rhs: Type = Self {
     comptime fn div_assign(self, rhs: Rhs) -> void;
 }
 
+^lang_comptime_rem_assign
 pub pure comptime trait ComptimeRemAssign where .Rhs: Type = Self {
     comptime fn rem_assign(self, rhs: Rhs) -> void;
 }
 
+^lang_comptime_index
 pub pure comptime trait ComptimeIndex where Idx: Type {
     assoc Output: Type;
 

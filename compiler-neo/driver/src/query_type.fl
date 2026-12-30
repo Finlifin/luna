@@ -62,10 +62,19 @@ fn describe(fc: *Fcu, core: TermId, out: *String, depth: usize) -> !DriverErr vo
 
     if tag == RawTermTag.primitive_application {
         if pool.primitive_family(core) is family? do {
+            if family == .arbitrary_integer {
+                out.push_str("ArbitraryWidthInteger<");
+                child(fc, core, 1usize, out, depth)!;
+                out.push_str(", .signed = ");
+                child(fc, core, 2usize, out, depth)!;
+                out.push_str(">");
+                return;
+            }
             let open = family match {
                 .bitvec => "BitVec<",
                 .signed_integer => "i<",
                 .unsigned_integer => "u<",
+                .arbitrary_integer => "ArbitraryWidthInteger<",
             }
             out.push_str(open);
             child(fc, core, 1usize, out, depth)!;

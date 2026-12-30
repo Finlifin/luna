@@ -1,3 +1,4 @@
+use bindings.{lang_clone, lang_copy, lang_drop, lang_linear, lang_once}
 use primitives.*;
 use protocols.conversion.InfallibleErr;
 
@@ -6,14 +7,17 @@ use protocols.conversion.InfallibleErr;
 -- ── Once / Linear / Clone / Copy ───────────────────────────────────────────
 -- A Linear parameter can accept any value and must transfer it exactly once.
 -- An explicit impl on a resource opts out of implicit discard.
+^lang_linear
 pub trait Linear {}
 
 -- Once adds implicit cleanup to the transfer contract. An unconstrained T
 -- has this default, so the blanket implementation covers affine inputs.
+^lang_once
 pub trait Once :- Linear {}
 
 impl Once for T where T {}
 
+^lang_clone
 pub trait Clone :- Once {
     spec fn clone_view(*self) -> MemoryView {
         empty_view()
@@ -22,6 +26,7 @@ pub trait Clone :- Once {
     fn clone(*self) -> &Self.as(Clone).clone_view(self) Self;
 }
 
+^lang_copy
 pub trait Copy :- Clone {}
 
 pub trait TryClone :- Once {
@@ -51,6 +56,7 @@ where
 }
 
 -- ── Drop ───────────────────────────────────────────────────────────────────
+^lang_drop
 pub trait Drop {
     fn drop(*self);
 }

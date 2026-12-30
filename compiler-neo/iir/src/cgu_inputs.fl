@@ -90,7 +90,7 @@ impl Index {
             let id = reach.sites.get(i).unwrap();
             let view = IirInstView<.unit = unit> { id: id }
             view match {
-                .intrinsic(call) => {
+                .host_call(call) => {
                     continue while call.bindings.len() != 4u32;
                     let variant = unit.extra_slice()[call.bindings.start_usize() + 1usize].*;
                     let key = Intrinsic { family: call.target, variant: variant }

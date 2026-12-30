@@ -301,6 +301,9 @@ pub enum RawTermTag {
     -- [normal-form head declaration, subject term, argument index, sort].
     -- A shape proof can precede the subject's concrete application.
     normal_argument = 75,
+
+    -- [BuiltinId code, payload term]. Produced strictly by `.sym'builtin`.
+    val_builtin_attr = 76,
 }
 
 impl Clone for RawTermTag {

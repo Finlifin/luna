@@ -297,7 +297,7 @@ impl:calls Lower {
     -- constant. Its term identifies a declaration, never a code address.
     fn bound_operation(*self, value: IirInstId) -> !IirVerifyErr ?Tuple<
         DeclId,
-        luna_body_ir.IntrinsicOperation> {
+        luna_body_ir.BuiltinOperation> {
         let unit = self.out.*;
         let view = views.IirInstView<.unit = unit> { id: value }
         let .lit_term(t) = view else { return null; }
@@ -307,12 +307,12 @@ impl:calls Lower {
         let meta = self.fc.*.metadata(decl)! {
             _ => return error IirVerifyErr.InvalidControlTarget,
         }
-        let symbol? = meta.builtin_callable else { return null; }
-        let name = self.fc.*.strings.get(symbol).ok_or(IirVerifyErr.InvalidControlTarget)!;
+        let bid? = meta.builtin_id else { return null; }
+        let op_code? = bid.runtime_op_code() else { return null; }
         let op =
             luna_body_ir
-                .IntrinsicOperation
-                .from_names("builtin", name)
+                .BuiltinOperation
+                .from_code(op_code)
                 .ok_or(IirVerifyErr.UnverifiedSafety)!;
         (decl, op)
     }
@@ -341,7 +341,6 @@ impl:calls Lower {
                         or env.len() != 0u32
                         or bindings.len() != 0u32;
                     p.word(decl.raw_u32());
-                    p.word(0u32);
                     p.word(operation.code());
                     p.word(f.elided.select(1u32, 0u32));
                     for i in 0usize..operation.arity() {
@@ -350,7 +349,7 @@ impl:calls Lower {
                             and self.read(at)! / 256u32 != i.as(u32);
                         p.push(self.visit(self.edge(at + step - 1usize)!)!);
                     }
-                    return self.emit(f, RawIirOp.intrinsic_op, p.ref);
+                    return self.emit(f, RawIirOp.builtin_op, p.ref);
                 }
                 op = RawIirOp.call_indirect;
                 p.push(value);
@@ -467,21 +466,17 @@ impl:calls Lower {
                 decl,
                 arguments: _,
             } => return self.push(f, RawIirOp.fn_ref, decl.raw_u32().as(u64)),
-            .intrinsic { family, variant, checked_op, inputs } => {
+            .builtin_call { binding, operation, inputs } => {
+                return error IirVerifyErr.UnverifiedSafety while not operation.is_runtime();
+                p.word(binding.raw_u32());
+                p.word(operation.code());
+                p.word(f.elided.select(1u32, 0u32));
+                self.inputs(p.ref, inputs)!;
+                RawIirOp.builtin_op
+            },
+            .intrinsic { family, variant, inputs } => {
                 p.word(family.raw_u32());
                 p.word(variant);
-                if checked_op is code? do {
-                    if luna_body_ir.IntrinsicOperation.from_code(code) is operation? do {
-                        if operation.is_continuation() {
-                            var flags = self.out.*.behavior.*;
-                            flags.has_capturing_effect = true;
-                            flags.no_free = false;
-                            flags.no_sync = false;
-                            self.out.*.behavior.* = flags;
-                        }
-                    }
-                }
-                p.word(checked_op.unwrap_or(u32.MAX));
                 p.word(f.elided.select(1u32, 0u32));
                 self.inputs(p.ref, inputs)!;
                 RawIirOp.intrinsic_op

@@ -203,7 +203,7 @@ use builtin.mem.target;
 pub fn main() -> i32 {
     let value = 1u32;
     let i = Type.size_of(u32);
-    let b = unsafe { target.Memory.representation_byte'intrinsic(value.ref, i) };
+    let b = unsafe { target.Memory.representation_byte'intrinsic(value.ref, i).as(u8) };
     b.as(i32)
 }
 "#;

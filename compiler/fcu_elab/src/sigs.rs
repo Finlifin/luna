@@ -3736,6 +3736,18 @@ pub fn eval_type_expr(
             if let Some(prim) = builtin_name_to_primitive(name) {
                 return Ok(pool.intern_term(tid, &TermKey::Primitive(prim)));
             }
+            if let Some(attr_id) = fcu::BuiltinAttrId::from_builtin_sym(name) {
+                let builtin_pkgs = &pt.fcu.protocols.builtin_implementation_packages;
+                if builtin_pkgs.is_empty() || builtin_pkgs.contains(&file.pkg) {
+                    return Ok(pool.intern_term(
+                        tid,
+                        &TermKey::ValBuiltinAttr {
+                            id: attr_id,
+                            payload: TermId::UNIT,
+                        },
+                    ));
+                }
+            }
             if matches!(
                 name.as_str(),
                 "Tuple" | "Pointer" | "Optional" | "ErrorQualified"
@@ -4544,6 +4556,39 @@ pub fn eval_type_expr(
                 && w >= 0
             {
                 return Ok(pool.intern_term(tid, &TermKey::Primitive(Primitive::BitVec(w as u32))));
+            }
+            if matches!(
+                &file.expr(effective_head).kind,
+                OwnedExprKind::Builtin(n) if n == "ArbitraryWidthInteger"
+            ) {
+                let mut width_term = pos_args.first().copied();
+                let mut signed_term: Option<TermId> = None;
+                for arg in &raw_args {
+                    if let RawTypeArg::Named(sym, val, _) = arg {
+                        match pool.sym_str(*sym) {
+                            "width" => width_term = Some(*val),
+                            "signed" => signed_term = Some(*val),
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(wt) = width_term
+                    && let TermData::ValInt(big) = pool.view(wt)
+                    && let Some(w) = big.to_i32()
+                    && w > 0
+                    && w <= u8::MAX as i32
+                {
+                    let signed = match signed_term.map(|s| pool.view(s)) {
+                        None => Some(false),
+                        Some(TermData::ValBool(b)) => Some(b),
+                        _ => None,
+                    };
+                    if let Some(is_signed) = signed
+                        && let Some(prim) = Primitive::fixed_integer(is_signed, w as u8)
+                    {
+                        return Ok(pool.intern_term(tid, &TermKey::Primitive(prim)));
+                    }
+                }
             }
             let resolved = resolve_expr_to_decl(pt, file, effective_head);
             // A leaf lookup can name an associated declaration, but only
@@ -5482,6 +5527,12 @@ pub fn eval_type_expr(
 #[inline]
 pub(crate) fn is_builtin_bitvec_typealias(fcu: &fcu::Fcu, decl: DeclId) -> bool {
     fcu.decls.is_builtin_bitvec(decl)
+}
+
+/// Returns `true` when `decl` is a registered concentrated `.ArbitraryWidthInteger'builtin` typealias.
+#[inline]
+pub(crate) fn is_builtin_arb_int_typealias(fcu: &fcu::Fcu, decl: DeclId) -> bool {
+    fcu.decls.is_builtin_arb_int(decl)
 }
 
 fn infer_comptime_val_domain(pool: &semantic_pool::SemanticPool, val: TermId) -> Option<TermId> {
@@ -7619,10 +7670,7 @@ pub(crate) fn resolve_decl_as_type_with_raw_args_in_scope(
             )));
         }
         DeclKind::TypeAlias => {
-            let alias = pt.ensure_alias_def(decl, exec)?;
-            let substituted = if !has_explicit_app && raw_args.is_empty() {
-                alias.target_ty
-            } else if is_builtin_bitvec_typealias(pt.fcu, decl) && raw_args.len() == 1 {
+            if is_builtin_bitvec_typealias(pt.fcu, decl) && raw_args.len() == 1 {
                 let w_arg = match raw_args[0] {
                     RawTypeArg::Positional(t, _)
                     | RawTypeArg::Named(_, t, _)
@@ -7646,7 +7694,83 @@ pub(crate) fn resolve_decl_as_type_with_raw_args_in_scope(
                         },
                     ));
                 }
-                TermId::ANY_TYPE
+                return Ok(TermId::ANY_TYPE);
+            }
+            if is_builtin_arb_int_typealias(pt.fcu, decl) && !raw_args.is_empty() {
+                let mut w_arg: Option<TermId> = None;
+                let mut s_arg: Option<TermId> = None;
+                let mut simple = true;
+                for arg in raw_args {
+                    match *arg {
+                        RawTypeArg::Positional(t, _) => {
+                            if w_arg.is_none() {
+                                w_arg = Some(t);
+                            } else {
+                                simple = false;
+                            }
+                        }
+                        RawTypeArg::Named(sym, t, _) => match pool.sym_str(sym) {
+                            "width" if w_arg.is_none() => w_arg = Some(t),
+                            "signed" if s_arg.is_none() => s_arg = Some(t),
+                            _ => simple = false,
+                        },
+                        RawTypeArg::Expand(_, _) => simple = false,
+                    }
+                }
+                let (w_arg, s_arg) = if simple && let Some(w) = w_arg {
+                    (w, s_arg.unwrap_or(TermId::VAL_FALSE))
+                } else {
+                    let sig = *pt.ensure_decl_sig(decl, exec)?;
+                    let params = fcu_tyres::decode_param_decls(pool, sig.type_params);
+                    let bound = bind_type_inputs_with_scope(
+                        exec,
+                        pt,
+                        &params,
+                        raw_args,
+                        scope,
+                        file,
+                        app_span,
+                        pool.sym_str(meta.name),
+                        meta.kind,
+                    )?;
+                    (
+                        bound.first().copied().unwrap_or(TermId::ANY_TYPE),
+                        bound.get(1).copied().unwrap_or(TermId::VAL_FALSE),
+                    )
+                };
+                if let (TermData::ValInt(big), TermData::ValBool(is_signed)) =
+                    (pool.view(w_arg), pool.view(s_arg))
+                {
+                    if let Some(w) = big.to_i32()
+                        && w > 0
+                        && w <= u8::MAX as i32
+                        && let Some(prim) = Primitive::fixed_integer(is_signed, w as u8)
+                    {
+                        return Ok(pool.intern_term(tid, &TermKey::Primitive(prim)));
+                    }
+                    return Err(sig_error(
+                        pt.fcu,
+                        pt.active_unit,
+                        file,
+                        app_span,
+                        format!("invalid ArbitraryWidthInteger width `{big:?}`"),
+                    ));
+                }
+                if w_arg != TermId::ANY_TYPE && s_arg != TermId::ANY_TYPE {
+                    return Ok(pool.intern_term(
+                        tid,
+                        &TermKey::NormalForm {
+                            head: decl,
+                            sort: Sort::Type,
+                            args: &[w_arg, s_arg],
+                        },
+                    ));
+                }
+                return Ok(TermId::ANY_TYPE);
+            }
+            let alias = pt.ensure_alias_def(decl, exec)?;
+            let substituted = if !has_explicit_app && raw_args.is_empty() {
+                alias.target_ty
             } else {
                 let sig = *pt.ensure_decl_sig(decl, exec)?;
                 let params = fcu_tyres::decode_param_decls(pool, sig.type_params);
@@ -8770,6 +8894,17 @@ pub(crate) fn normalize_error_result_with_self(
                     .fcu
                     .pool
                     .intern_term(pt.tid, &TermKey::Primitive(Primitive::BitVec(w as u32)));
+            }
+            if is_builtin_arb_int_typealias(pt.fcu, head)
+                && new_args.len() == 2
+                && let (TermData::ValInt(big), TermData::ValBool(is_signed)) =
+                    (pt.fcu.pool.view(new_args[0]), pt.fcu.pool.view(new_args[1]))
+                && let Some(w) = big.to_i32()
+                && w > 0
+                && w <= u8::MAX as i32
+                && let Some(prim) = Primitive::fixed_integer(is_signed, w as u8)
+            {
+                return pt.fcu.pool.intern_term(pt.tid, &TermKey::Primitive(prim));
             }
             if changed {
                 pt.fcu.pool.intern_term(
@@ -10384,6 +10519,40 @@ pub fn elaborate_alias_def(
                 args: &[b0],
             },
         )
+    } else if is_builtin_arb_int_typealias(pt.fcu, decl) && clause_params.len() == 2 {
+        let b0 = pt.fcu.pool.intern_term(
+            pt.tid,
+            &TermKey::Bound {
+                depth: 0,
+                index: 0,
+                sort: Sort::ComptimeValue,
+            },
+        );
+        let b1 = pt.fcu.pool.intern_term(
+            pt.tid,
+            &TermKey::Bound {
+                depth: 0,
+                index: 1,
+                sort: Sort::ComptimeValue,
+            },
+        );
+        pt.fcu.pool.intern_term(
+            pt.tid,
+            &TermKey::NormalForm {
+                head: decl,
+                sort: Sort::Type,
+                args: &[b0, b1],
+            },
+        )
+    } else if clause_params.is_empty()
+        && let OwnedExprKind::Application(head, args)
+        | OwnedExprKind::ExtendedApplication(head, args)
+        | OwnedExprKind::NFApplication(head, args) = &file.expr(*target).kind
+        && resolve_expr_to_decl(pt, &file, *head)
+            .is_some_and(|d| is_builtin_arb_int_typealias(pt.fcu, d))
+        && let Some(prim) = crate::ingest::syntactic_arb_int_primitive(&file, args)
+    {
+        pt.fcu.pool.intern_term(pt.tid, &TermKey::Primitive(prim))
     } else {
         eval_type_expr(exec, pt, &file, *target, &scope)?
     };
@@ -12874,6 +13043,8 @@ pub(crate) fn validate_item_attrs(
                         }
                     }
                 }
+            } else if matches!(pt.fcu.pool.view(rec_val), TermData::ValBuiltinAttr { .. }) {
+                // Closed compiler-recognized `'builtin` attribute / declaration anchor.
             } else if rec_val != TermId::ANY_TYPE {
                 return Err(sig_error(
                     pt.fcu,

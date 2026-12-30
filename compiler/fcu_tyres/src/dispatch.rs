@@ -460,6 +460,9 @@ fn term_mentions_target(pool: &semantic_pool::SemanticPool, root: TermId, target
             | TermData::ValString(_)
             | TermData::ValSymbol(_)
             | TermData::ValStoreHandle { .. } => {}
+            TermData::ValBuiltinAttr { payload, .. } => {
+                stack.push(payload);
+            }
         }
     }
     false

@@ -1,3 +1,4 @@
+use bindings.{lang_call_context, lang_call_description, lang_implicit_passing}
 use implicit_bindings.{implicit_caller, implicit_file, implicit_line, implicit_module, implicit_package}
 use primitives.{Symbol, Type, str, u32}
 use staging.Splice;
@@ -8,14 +9,17 @@ use staging.Splice;
     `Context` carries only compiler-populated identity fields and exposes no
     public constructors or probing getters; `CallDescription` stays empty.
 -}
+^lang_call_context
 pub struct Context {
     package_name_val: str,
     module_path_val: str,
     callable_name_val: str,
 }
 
+^lang_call_description
 pub struct CallDescription {}
 
+^lang_implicit_passing
 pub trait ImplicitPassing where param_name: Symbol {
     assoc ArgType: Type;
 

@@ -103,7 +103,7 @@ impl WaitGraph {
         for i in 0usize..path.len() {
             let slot = units.lookup(path.get(i).unwrap()).unwrap();
             let word = slot.load();
-            slot.word.store(state(3u3, epoch(word), 0u32), .release);
+            slot.word.store(state(3, epoch(word), 0u32), .release);
             slot.ready.notify_all();
         }
         self.cycles.push(path);

@@ -5,12 +5,12 @@
 use backend.LlvmBackendErr;
 use emit_fn.{Writer, pointer}
 use ir_helpers.{Operand, addr_of, kind_of}
-use luna_iir.{Call, IirInstId, IntrinsicOperation}
+use luna_iir.{Call, IirInstId, HostOperation}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
 impl:intrinsics Writer {
-    fn intrinsic_kind(*self, c: Call) -> !LlvmBackendErr IntrinsicOperation {
+    fn intrinsic_kind(*self, c: Call) -> !LlvmBackendErr HostOperation {
         let m = self.frame.module.*;
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.UnsupportedIirOp)!;
         return error LlvmBackendErr.VerificationFailed while c.bindings.len() != 4u32;
@@ -31,7 +31,12 @@ impl:intrinsics Writer {
     }
 
     fn intrinsic(*self, id: IirInstId, c: Call) -> !LlvmBackendErr Operand {
-        let op = self.intrinsic_kind(c)!;
+        let unit = self.frame.unit.*;
+        let op = if unit.op_of(id) == RawIirOp.builtin_op {
+            luna_iir.runtime_builtin(unit, c).ok_or(LlvmBackendErr.VerificationFailed)!
+        } else {
+            self.intrinsic_kind(c)!
+        }
 
         return error LlvmBackendErr.VerificationFailed while c.arguments.len() != op.arity();
         let ty = self.frame.kind(id)!;
@@ -58,7 +63,7 @@ struct IntrinsicCall {
     writer: *Writer,
     site: Call,
     id: IirInstId,
-    op: IntrinsicOperation,
+    op: HostOperation,
     ty: LlvmTypeKind,
     arguments: Slice<Operand>,
 
@@ -513,9 +518,9 @@ test intrinsic_family_is_selected_by_declaration_and_variant {
     let origin = ItemRelSpan.direct(1u32, 1u32).unwrap();
     let a = u.append(RawIirOp.lit_u64, 0x8000_0005u64, u.return_ty, RuntimeEnvId.empty, origin);
     let inputs = [a];
-    let aux = [family.raw_u32(), 2u32, IntrinsicOperation.count_ones.code(), 0u32];
+    let aux = [family.raw_u32(), 2u32, HostOperation.count_ones.code(), 0u32];
     let data = u.encode(inputs.as_slice(), aux.as_slice());
-    u.root = u.append(RawIirOp.intrinsic_op, data, u.return_ty, RuntimeEnvId.empty, origin);
+    u.root = u.append(RawIirOp.host_op, data, u.return_ty, RuntimeEnvId.empty, origin);
     emit_data.execute(pool.ref, u, 3i32, .info = info.ref);
 }
 
@@ -538,13 +543,13 @@ test wrapping_intrinsics_reduce_counts_before_native_shifts {
     let b = u.append(RawIirOp.lit_u64, 22u64, u.return_ty, RuntimeEnvId.empty, span);
     let count = u.append(RawIirOp.lit_u64, 33u64, u.return_ty, RuntimeEnvId.empty, span);
     let sum = [a, b];
-    let add = [1u32, 3u32, IntrinsicOperation.wrapping_add.code(), 0u32];
+    let add = [1u32, 3u32, HostOperation.wrapping_add.code(), 0u32];
     let left = u.encode(sum.as_slice(), add.as_slice());
-    let n = u.append(RawIirOp.intrinsic_op, left, u.return_ty, RuntimeEnvId.empty, span);
+    let n = u.append(RawIirOp.host_op, left, u.return_ty, RuntimeEnvId.empty, span);
     let inputs = [n, count];
-    let shift = [1u32, 7u32, IntrinsicOperation.wrapping_shl.code(), 0u32];
+    let shift = [1u32, 7u32, HostOperation.wrapping_shl.code(), 0u32];
     let data = u.encode(inputs.as_slice(), shift.as_slice());
-    u.root = u.append(RawIirOp.intrinsic_op, data, u.return_ty, RuntimeEnvId.empty, span);
+    u.root = u.append(RawIirOp.host_op, data, u.return_ty, RuntimeEnvId.empty, span);
     emit_data.execute(pool.ref, u, 42i32, .info = info.ref);
 }
 
@@ -567,9 +572,9 @@ test control_panic_traps_after_evaluating_the_message {
     let never = luna_pool.TypeId.from_term(pool.ref, TermId.ty_noreturn).unwrap();
     let msg = u.append(RawIirOp.lit_str, message.raw_u32().as(u64), text, RuntimeEnvId.empty, span);
     let args = [msg];
-    let aux = [family.raw_u32(), 0u32, IntrinsicOperation.control_panic.code(), 0u32];
+    let aux = [family.raw_u32(), 0u32, HostOperation.control_panic.code(), 0u32];
     let data = u.encode(args.as_slice(), aux.as_slice());
-    u.root = u.append(RawIirOp.intrinsic_op, data, never, RuntimeEnvId.empty, span);
+    u.root = u.append(RawIirOp.host_op, data, never, RuntimeEnvId.empty, span);
     emit_data.execute(pool.ref, u, 132i32, .info = info.ref);
 }
 
@@ -591,13 +596,13 @@ fn syscall_constraints(count: usize) -> ?str {
 
 test x86_system_calls_preserve_argument_order_and_memory_clobbers {
     let ops = [
-        IntrinsicOperation.x86_syscall0,
-        IntrinsicOperation.x86_syscall1,
-        IntrinsicOperation.x86_syscall2,
-        IntrinsicOperation.x86_syscall3,
-        IntrinsicOperation.x86_syscall4,
-        IntrinsicOperation.x86_syscall5,
-        IntrinsicOperation.x86_syscall6,
+        HostOperation.x86_syscall0,
+        HostOperation.x86_syscall1,
+        HostOperation.x86_syscall2,
+        HostOperation.x86_syscall3,
+        HostOperation.x86_syscall4,
+        HostOperation.x86_syscall5,
+        HostOperation.x86_syscall6,
     ];
     var strings = StringPool.new();
     let compiler = backend.LlvmBackend.open().unwrap();
@@ -622,7 +627,7 @@ test x86_system_calls_preserve_argument_order_and_memory_clobbers {
         }
         let aux = [family.raw_u32(), i.as(u32), op.code(), 0u32];
         let data = u.encode(inputs.as_slice(), aux.as_slice());
-        u.root = u.append(RawIirOp.intrinsic_op, data, u.return_ty, RuntimeEnvId.empty, origin);
+        u.root = u.append(RawIirOp.host_op, data, u.return_ty, RuntimeEnvId.empty, origin);
         var cfg = tests.config(0u8, .llvm_ir_text);
         cfg.target = luna_base.TargetSpec.host_x86_64_linux();
         cfg.info = info.ref;
@@ -648,7 +653,7 @@ test x86_system_calls_preserve_argument_order_and_memory_clobbers {
 
 test processor_hints_and_register_reads_preserve_architecture_and_side_effects {
     let ops = [
-        IntrinsicOperation.x86_pause,
+        HostOperation.x86_pause,
         .x86_lfence,
         .x86_sfence,
         .x86_mfence,
@@ -699,7 +704,7 @@ test processor_hints_and_register_reads_preserve_architecture_and_side_effects {
             args.push(u.append(RawIirOp.lit_i64, 128u64, ty, RuntimeEnvId.empty, origin));
         }
         let data = u.encode(args.as_slice(), aux.as_slice());
-        u.root = u.append(RawIirOp.intrinsic_op, data, u.return_ty, RuntimeEnvId.empty, origin);
+        u.root = u.append(RawIirOp.host_op, data, u.return_ty, RuntimeEnvId.empty, origin);
         var cfg = tests.config(0u8, .llvm_ir_text);
         let x86 = luna_base.TargetSpec.host_x86_64_linux();
         let arm = luna_base.TargetSpec.aarch64_linux_gnu();

@@ -77,7 +77,7 @@ null 填充孔洞。edges 低三位分别标记 AB、BC、CA 是否为原始边�
 
 种子 34 的 500 步序列与逐项整数枚举比较。三分配器验证有序点列触发重插、
 Hilbert 批建、反向射线与前五个近邻，另测四象限顺序和空树。
-[局部优化属性](../../../issues/gc-wavelet-pipeline/README.md) 仍挂起。
+[局部优化属性](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md) 仍挂起。
 
 ## DS-35 · Segment Tree Beats 与历史极值
 
@@ -113,7 +113,7 @@ Hilbert 批建、反向射线与前五个近邻，另测四象限顺序和空树
 非零方向绝对值≥10⁻¹⁸，越界射线返回 null。交点采用 f32 舍入，极近切点可能受影响。
 种子 36 的 500 组移动与射线同时对照两种宽度和独立 f64 标量扫描。
 三个分配器分别验证旋转、边界命中和逐分配点失败，另测空树、同心盒和无效更新。
-当前运行于 x86，未对拍 ARM64 双 NEON。[局部优化属性](../../../issues/gc-wavelet-pipeline/README.md) 仍挂起。
+当前运行于 x86，未对拍 ARM64 双 NEON。[局部优化属性](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md) 仍挂起。
 
 ## DS-37 · 持久化李超树与全动态二维凸包
 
