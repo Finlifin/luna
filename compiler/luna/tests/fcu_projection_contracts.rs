@@ -27,6 +27,24 @@ fn projection_contracts_preserve_the_root_and_every_field() {
         }
     };
 
+    // Passing a borrowed key to a lookup must not attach the key to the
+    // table. A real insertion with the same key still carries that view.
+    let probes = r#"use std.collections.HashMap;
+fn lookup(table: *HashMap<str, usize>, key: str) -> ?usize
+where
+    outcomes modify(table) and read(key'reach) and io_effect(),
+{
+    table.get_ref(key.ref)
+}
+"#;
+    check("borrowed_probe", probes, 0, &[]);
+    check(
+        "stored_key",
+        &probes.replace("table.get_ref(key.ref)", "table.insert(key, 1usize)"),
+        1,
+        &["E7301", "connect(key, table)"],
+    );
+
     let decoded = r#"^attrs.layout.base_type(u8)
 ^attrs.layout.width(8usize)
 ^attrs.layout.discrete_tag

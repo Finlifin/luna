@@ -1137,7 +1137,14 @@ where
         unsafe { builtin.mem.raw_read(V, val_addr_fast(V, self.raw_addr.*, v_off, slot)) }
     }
 
-    pub fn get_ref(*self, key: *K) -> ?V = self.lookup_copy(key);
+    -- A probe borrows the key only during hashing and comparison. The
+    -- returned value is copied from the table and cannot retain the probe.
+    pub fn get_ref(*self, key: *K) -> ?V
+    where
+        outcomes modify(self, key) and read(.heap) and write(.heap) and system(),
+    {
+        self.lookup_copy(key)
+    }
 
     pub fn get(*self, key: K) -> ?V
     where
