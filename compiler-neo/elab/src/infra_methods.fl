@@ -10,7 +10,6 @@ use luna_fcu.Fcu;
 use luna_fcu.PerThread;
 use luna_pool.{RawTermTag, TermId, TypeRef, data_is_term}
 use sigs.Binder;
-use std.collections.HashMap;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab, fcu_elab_view}
 
@@ -422,7 +421,7 @@ fn resolve_projection_ref(b: *Binder, facts: *UnitElab, projection: TypeRef) -> 
         args.push(projection_input(fc, projection, j)!);
     }
 
-    var pt = PerThread<fc>.new(0u16);
+    var pt = PerThread<fc>.new(b.input.query_worker.*);
     let outcome =
         luna_resolution
             .normalize_assoc_type(
@@ -470,7 +469,7 @@ fn resolve_projection_call_ref(b: *Binder, facts: *UnitElab, projection: TypeRef
         trait_args.push(projection_input(fc, projection, 5usize + j)!);
     }
 
-    var pt = PerThread<fc>.new(0u16);
+    var pt = PerThread<fc>.new(b.input.query_worker.*);
     let outcome =
         luna_resolution
             .normalize_assoc_type(
@@ -611,6 +610,77 @@ fn validate_pair(fc: *Fcu, file: UnitInput, row: luna_fcu.ImplEntry, pair: Metho
     }
 }
 
+struct SignatureSource {
+    file: usize,
+    range: luna_base.ExtraSlice,
+}
+
+derive Clone, Copy for SignatureSource;
+
+-- Keep only the dense registration intervals, not copies of UnitInput.
+-- Empty files do not own any declarations. Preserve first-match semantics
+-- even for callers with unordered or overlapping ranges.
+pub struct SignatureIndex {
+    files: Vec<SignatureSource>,
+    ordered: bool = true,
+}
+
+impl SignatureIndex {
+    pub fn new(inputs: Slice<UnitInput>) -> Self {
+        var index = Self { files: Vec<SignatureSource>.with_capacity(inputs.len()) }
+        var end = 0usize;
+        for i in 0usize..inputs.len() {
+            let range = inputs[i].range.*;
+            continue while range.is_empty();
+            if range.start_usize() < end {
+                index.ordered = false;
+            }
+            index.files.push(SignatureSource { file: i, range: range });
+            end = range.end_usize();
+        }
+        index
+    }
+
+    fn source(*self, owner: DeclId) -> ?usize {
+        let id = owner.index();
+        if not self.ordered.* {
+            for i in 0usize..self.files.len() {
+                let row = self.files.get(i).unwrap();
+                return row.file while row.range.start_usize() <= id and id < row.range.end_usize();
+            }
+            return null;
+        }
+        var lo = 0usize;
+        var hi = self.files.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            if self.files.get(mid).unwrap().range.end_usize() <= id {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        let row = self.files.get(lo)?;
+        return null while id < row.range.start_usize();
+        row.file
+    }
+}
+
+-- The frozen index already maps unique owners directly to rows.
+-- Preserve the last-insertion rule for owners with multiple entries.
+fn method_row(fc: *Fcu, owner: DeclId) -> ?luna_fcu.ImplEntry {
+    if fc.impl_index.unique_row(owner) is i? do {
+        return fc.impl_index.entry(i);
+    }
+    var end = fc.impl_index.len();
+    while end > 0usize {
+        end -= 1usize;
+        let row = fc.impl_index.entry(end)?;
+        return row while row.impl_decl == owner;
+    }
+    null
+}
+
 -- A method can reference a constrained nominal whose evidence is supplied
 -- by a later file. Never ask an incomplete candidate index for that proof.
 pub fn validate_methods(
@@ -625,26 +695,39 @@ where
             and kill(fc.pool.intern_view(), fc.body_cache_view())
             and io_effect(),
 {
-    var failed = false;
-    var rows = HashMap<DeclId, usize>.new();
-    for i in 0usize..fc.impl_index.len() {
-        let row = fc.impl_index.entry(i).unwrap();
-        let _ = rows.insert(row.impl_decl, i);
+    let index = SignatureIndex.new(inputs);
+    let ok = check_signature_obligations(fc, inputs, index.ref, pending, 0u16)#!;
+    return error ElabErr.TypeMismatch while not ok;
+    requirements.validate_determined_requirements(fc, inputs)#! {
+        _ => return error ElabErr.TypeMismatch,
     }
+}
 
+-- A rejected obligation emits a diagnostic and permits independent work.
+-- A malformed input terminates the ordered pass at that obligation.
+pub fn check_signature_obligations(
+    fc: *Fcu,
+    inputs: Slice<UnitInput>,
+    index: *SignatureIndex,
+    pending: Slice<SignatureObligation>,
+    worker: u16,
+) -> #emit_diag !ElabErr bool
+where
+    outcomes
+        read(inputs, index, pending)
+            and modify(fc)
+            and kill(fc.pool.intern_view(), fc.body_cache_view())
+            and io_effect(),
+{
+    var failed = false;
     for i in 0usize..pending.len() {
         let entry = pending[i];
         let owner = entry.owner.*;
         let .method(pair) = entry.goal.* else {
-            var origin: ?UnitInput = null;
-
-            for j in 0usize..inputs.len() {
-                continue while inputs[j].*.owner(owner).is_none();
-                origin = inputs[j].*;
-                break;
-            }
-
-            let file = origin.ok_or(ElabErr.InvalidDeclaration)!;
+            let j = index.source(owner).ok_or(ElabErr.InvalidDeclaration)!;
+            var file = inputs.get(j).ok_or(ElabErr.InvalidDeclaration)!;
+            file.query_worker = worker;
+            return error ElabErr.InvalidDeclaration while file.owner(owner).is_none();
             if entry.goal.* is .derivation(node) do {
                 let span = file.span(node);
                 derivation.check(fc, file, owner, node)! {
@@ -691,43 +774,72 @@ where
             continue;
         }
 
-        let index = rows.get(owner).ok_or(ElabErr.InvalidDeclaration)!;
-        let row = fc.impl_index.entry(index).unwrap();
-        var found = false;
-
-        for j in 0usize..inputs.len() {
-            let file = inputs[j].*;
-            let method? = file.owner(pair.implementation) else { continue; }
-            found = true;
-            let span = file.span(method.node);
-            validate_pair(fc, file, row, pair)! {
-                _ => {
-                    emit_diag(
-                        luna_base
-                            .CompilerDiag
-                            .new(
-                                luna_base.diag_codes.E2202,
-                                .error_sev,
-                                span,
-                                "method signature does not implement the selected interface",
-                            )
-                    )#;
-                    failed = true;
-                },
-            }
-            break;
-        }
-
-        return error ElabErr.InvalidDeclaration while not found;
-    }
-    if not failed {
-        requirements.validate_determined_requirements(fc, inputs)#! {
+        let row = method_row(fc, owner).ok_or(ElabErr.InvalidDeclaration)!;
+        let j = index.source(pair.implementation).ok_or(ElabErr.InvalidDeclaration)!;
+        var file = inputs.get(j).ok_or(ElabErr.InvalidDeclaration)!;
+        file.query_worker = worker;
+        let method = file.owner(pair.implementation).ok_or(ElabErr.InvalidDeclaration)!;
+        let span = file.span(method.node);
+        validate_pair(fc, file, row, pair)! {
             _ => {
+                emit_diag(
+                    luna_base
+                        .CompilerDiag
+                        .new(
+                            luna_base.diag_codes.E2202,
+                            .error_sev,
+                            span,
+                            "method signature does not implement the selected interface",
+                        )
+                )#;
                 failed = true;
             },
         }
     }
-    return error ElabErr.TypeMismatch while failed;
+    not failed
+}
+
+test signature_index_nested_binders_preserve_worker_without_changing_shared_input {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let files = [
+        expr_tests.frontend("struct Left {}", fc.ref.strings),
+        expr_tests.frontend("struct Right {}", fc.ref.strings),
+    ];
+    let ranges = [
+        luna_base.ExtraSlice.new(0u32, 1u32).unwrap(),
+        luna_base.ExtraSlice.new(1u32, 1u32).unwrap(),
+    ];
+    var source = UnitInput.new(files[0usize], ranges[0usize].*).unwrap();
+    source.files = files.as_slice();
+    source.ranges = ranges.as_slice();
+    for lane in [3u16, 7u16] {
+        var local = source;
+        local.query_worker = lane;
+        var caller = Binder.open(fc.ref, local, local.decl(0usize).unwrap()).unwrap();
+        let target = caller.ref.nested(DeclId.new(1u32).unwrap()).unwrap();
+        std.panic.assert_eq(target.input.query_worker, lane);
+        std.panic.assert_eq(source.query_worker, 0u16);
+    }
+}
+
+test signature_index_handles_empty_gapped_and_reordered_files {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend("struct A {}", fc.ref.strings);
+    let empty = expr_tests.frontend("", fc.ref.strings);
+    let a = UnitInput.new(file.ref, luna_base.ExtraSlice.new(2u32, 1u32).unwrap()).unwrap();
+    let b = UnitInput.new(file.ref, luna_base.ExtraSlice.new(5u32, 1u32).unwrap()).unwrap();
+    let gap = UnitInput.new(empty.ref, luna_base.ExtraSlice.new(5u32, 0u32).unwrap()).unwrap();
+    let files = [a, gap, b];
+    let sorted = SignatureIndex.new(files.as_slice());
+    std.panic.assert_eq(sorted.ref.source(a.decl(0usize).unwrap()).unwrap(), 0usize);
+    std.panic.assert_eq(sorted.ref.source(b.decl(0usize).unwrap()).unwrap(), 2usize);
+    for id in [1u32, 3u32, 4u32, 6u32] {
+        std.panic.assert(sorted.ref.source(DeclId.new(id).unwrap()).is_none());
+    }
+    let shuffled = [gap, b, a, b];
+    let other = SignatureIndex.new(shuffled.as_slice());
+    std.panic.assert_eq(other.ref.source(a.decl(0usize).unwrap()).unwrap(), 2usize);
+    std.panic.assert_eq(other.ref.source(b.decl(0usize).unwrap()).unwrap(), 1usize);
 }
 
 test associated_projection_inputs_keep_only_their_own_runtime_origins {

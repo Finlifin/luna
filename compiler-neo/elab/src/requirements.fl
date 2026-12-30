@@ -1009,7 +1009,7 @@ where
 {
     return while not constrained(callee.input.*, owner);
     let fc = caller.fc.*;
-    var pt = PerThread<fc>.new(0u16);
+    var pt = PerThread<fc>.new(caller.input.query_worker.*);
     if caller.evidence.* is live? do {
         if live.owner.* == caller.decl.* or caller.alias_args.*.is_some() {
             return check(
@@ -1145,12 +1145,29 @@ where
             and kill(fc.pool.intern_view(), fc.body_cache_view())
             and io_effect(),
 {
+    let ok = check_determined_requirements(fc, inputs, 0u16)#!;
+    return error ElabErr.TypeMismatch while not ok;
+}
+
+pub fn check_determined_requirements(
+    fc: *Fcu,
+    inputs: Slice<UnitInput>,
+    worker: u16,
+) -> #luna_base.emit_diag !ElabErr bool
+where
+    outcomes
+        read(inputs)
+            and modify(fc)
+            and kill(fc.pool.intern_view(), fc.body_cache_view())
+            and io_effect(),
+{
     var failed = false;
-    var pt = PerThread<fc>.new(0u16);
+    var pt = PerThread<fc>.new(worker);
     for i in 0usize..inputs.len() {
         let owner_count = inputs[i].*.hir.owner_count();
         for j in 0usize..owner_count {
-            let file = inputs[i].*;
+            var file = inputs[i].*;
+            file.query_worker = worker;
             let owner = file.hir.owners_slice()[j].*;
             continue while owner.item_tag
                 matches .deriver_def
@@ -1239,7 +1256,7 @@ where
             }
         }
     }
-    return error ElabErr.TypeMismatch while failed;
+    not failed
 }
 
 fn dynamic(

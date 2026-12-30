@@ -385,7 +385,8 @@ fn invoke(
     return null while where_count > pure_args.len();
     let all_args = pure_args.as_slice();
     let call_args? = all_args.slice(where_count, all_args.len()) else { return null; }
-    var pt = PerThread<fc>.new(0u16);
+    let lane = if context.input.* is file? do { file.query_worker } else { 0u16 }
+    var pt = PerThread<fc>.new(lane);
     let saved? = sigs.load_owned_body(fc, decl) else { return null; }
     let owned = if saved.flags.has_inline_control {
         let input? = context.input.* else { return null; }

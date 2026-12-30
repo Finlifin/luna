@@ -1386,7 +1386,7 @@ fn field_attributes(
 fn field_alignment(b: *Binder, id: HirNodeId, kind: NominalKind) -> !ElabErr ?u32 {
     return null while b.input.hir.*.member_attrs_of(id).is_empty();
     let fc = b.fc.*;
-    var worker = PerThread<fc>.new(0u16);
+    var worker = PerThread<fc>.new(b.input.query_worker.*);
     let facts = field_attributes(worker.ref, b, id, kind)!;
     facts.alignment
 }
@@ -1394,7 +1394,7 @@ fn field_alignment(b: *Binder, id: HirNodeId, kind: NominalKind) -> !ElabErr ?u3
 fn callable_abi(b: *Binder, id: HirNodeId, count: usize) -> !ElabErr ?SymId {
     let fc = b.fc.*;
     let file = b.input.*;
-    var worker = PerThread<fc>.new(0u16);
+    var worker = PerThread<fc>.new(b.input.query_worker.*);
     var entries = MergedObject {}
     for i in 0usize..count {
         let edge = b.child(id, count - i - 1usize)!;
@@ -1564,7 +1564,7 @@ impl MemberObjects {
 fn read(b: *Binder) -> !ElabErr Attributes {
     return Attributes {} while b.owner.attrs.*.is_empty() and b.owner.configs.*.is_empty();
     let fc = b.fc.*;
-    var worker = PerThread<fc>.new(0u16);
+    var worker = PerThread<fc>.new(b.input.query_worker.*);
     read_with(worker.ref, b)
 }
 

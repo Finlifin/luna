@@ -24,6 +24,9 @@ pub struct UnitInput {
     type_calls: ?Slice<calls.TypeCall> = null,
     probing_projection: bool = false,
     probing_row: bool = false,
+    -- Lane owning synchronous queries in this copy. A nested binder
+    -- changes declaration scope without changing the wait-graph owner.
+    pub query_worker: u16 = 0u16,
     pub build_inputs: ?build_inputs.BuildInputs = null,
     pub build_mount: ?*build_inputs.BuildMount = null,
     pub attrs_root: ?ModuleId = null,

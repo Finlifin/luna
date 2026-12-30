@@ -446,9 +446,10 @@ struct AssumptionsTask {
 }
 
 impl AssumptionsTask {
-    fn run(self, _worker: usize) {
+    fn run(self, worker: usize) {
         let fc = self.fc;
         var input = self.input.*;
+        input.query_worker = worker.as(u16);
         input.synth_decls = fc.decls;
         let facts = luna_elab.body_assumptions<fc>(input, self.decl)! {
             err => {

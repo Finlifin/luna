@@ -743,7 +743,7 @@ fn align_up(n: u64, a: u32) -> ?u64 {
 fn custom_optional(input: UnitInput, subject: TermId) -> ?bool where quote fc: *Fcu {
     var overlay = ingest.protocol_overlay<fc>(input);
     let iface? = overlay.lookup(.option_case) else { return false; }
-    var pt = PerThread<fc>.new(0u16);
+    var pt = PerThread<fc>.new(input.query_worker);
     var inf = luna_pool.InferenceArena.new();
     var solver = luna_resolution.PtcSolver.new();
     let selected =

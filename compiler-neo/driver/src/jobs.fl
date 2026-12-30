@@ -197,6 +197,7 @@ fn remember_failure(
 
 enum Job {
     unit(UnitJob),
+    signature_check { wave: *SignatureWave, index: usize },
     member { task: *luna_verify.VerificationTask, trace: bool, cancel: ?*cancellation.Token },
     assumptions { task: verify_units.AssumptionsTask, cancel: ?*cancellation.Token },
 }
@@ -205,6 +206,7 @@ enum Job {
 -- until the pool joins. Only its atomics can change across threads.
 -- The same barrier protects every input and slot. Every member
 -- job has a distinct proof, PTC scope, result slot and timing cell.
+-- Signature jobs read a frozen index and own disjoint diagnostic slots.
 unsafe impl Send for Job {}
 
 impl Task for Job {
@@ -214,6 +216,7 @@ impl Task for Job {
     {
         self match {
             .unit(job) => job.run(worker),
+            .signature_check { wave, index } => wave.run(index, worker),
             .member { task, trace, cancel } => {
                 return Control.cancel while cancellation.stopped(cancel);
                 task.run(worker, .trace = trace);
@@ -364,6 +367,7 @@ fn run_unit(
     cancel: ?*cancellation.Token,
 ) -> Control where quote fc: *Fcu {
     var source = input;
+    source.query_worker = pt.tid.*;
     if stage matches .signatures or .bodies or .restore_cleanup or .verify_public(_) or .body_and_verify_public(_) {
         source.synth_decls = fc.decls;
     }
@@ -602,6 +606,134 @@ where
     return error DriverErr.CompilationFailed while failed.any();
 }
 
+-- A normal rejection permits independent checks. A malformed obligation
+-- stops diagnostic publication at its original position even if subsequent
+-- work has completed. Neither case allows the next wave to consume results.
+struct SignatureResult {
+    accepted: ?bool = null,
+    diags: Vec<luna_base.CompilerDiag> = Vec<luna_base.CompilerDiag>.new(),
+}
+
+struct SignatureWave {
+    fc: *Fcu,
+    inputs: Slice<UnitInput>,
+    pending: Slice<luna_elab.SignatureObligation>,
+    index: *luna_elab.SignatureIndex,
+    determined: bool,
+    width: usize,
+    results: Slice<SignatureResult>,
+    cancel: ?*cancellation.Token,
+}
+
+impl SignatureWave {
+    fn run(*self, slot: usize, worker: usize) -> Control {
+        return Control.cancel while cancellation.stopped(self.cancel.*);
+        let start = slot * self.width.*;
+        let end = start + self.width.*;
+        let inputs = self.inputs.*;
+        let pending = self.pending.*;
+        var diags = Vec<luna_base.CompilerDiag>.new();
+        let outcome = if self.determined.* {
+            luna_elab
+                .check_determined_requirements(
+                    self.fc.*,
+                    inputs.slice(start, end.min(inputs.len())).unwrap(),
+                    worker.as(u16),
+                )# {
+                emit_diag(d) => frontend.record(diags.ref, d),
+            }
+        } else {
+            luna_elab
+                .check_signature_obligations(
+                    self.fc.*,
+                    inputs,
+                    self.index.*,
+                    pending.slice(start, end.min(pending.len())).unwrap(),
+                    worker.as(u16),
+                )# {
+                emit_diag(d) => frontend.record(diags.ref, d),
+            }
+        }
+        let result = self.results.*[slot];
+        result.diags.* = diags;
+        if outcome is ok! do {
+            result.accepted.* = ok;
+        }
+        Control.proceed
+    }
+}
+
+fn dispatch_signature_wave(pool: *ThreadPool<Job>, wave: *SignatureWave) -> bool
+where
+    outcomes modify(pool, wave) and kill(pool) and io_effect(),
+{
+    var group = TaskGroup<Job>.new();
+    let count = wave.results.*.len();
+    for i in 0usize..count {
+        group.push(Job.signature_check { wave: wave, index: i });
+    }
+    dispatch(pool, group, count)
+}
+
+fn check_impl_signatures(
+    fc: *Fcu,
+    inputs: Slice<UnitInput>,
+    pool: *ThreadPool<Job>,
+    cancel: ?*cancellation.Token,
+    pending: Slice<luna_elab.SignatureObligation>,
+) -> !DriverErr void {
+    let index = luna_elab.SignatureIndex.new(inputs);
+    -- Determined requirements may depend on successfully checked methods.
+    -- Keep this barrier and join both waves before releasing the frozen index.
+    for determined in [false, true] {
+        cancellation.checkpoint(cancel)!;
+        let started = timings.analysis_start();
+        let n = if determined { inputs.len() } else { pending.len() }
+        continue while n == 0usize;
+        let width = (n / (pool.workers() * 8usize)).max(1usize).min(8usize);
+        let count = 1usize + (n - 1usize) / width;
+        var slots = Vec<SignatureResult>.with_capacity(count);
+        for _ in 0usize..count {
+            slots.push(SignatureResult {});
+        }
+        let wave = SignatureWave {
+            fc: fc,
+            inputs: inputs,
+            pending: pending,
+            index: index.ref,
+            determined: determined,
+            width: width,
+            results: slots.as_slice(),
+            cancel: cancel,
+        }
+        let joined = dispatch_signature_wave(pool, wave.ref);
+        cancellation.checkpoint(cancel)!;
+        return error DriverErr.CompilationFailed while not joined;
+        if started.is_some() {
+            let phase = if determined { "requirements" } else { "obligations" }
+            eprintln(
+                "[analysis] wave={} count={} tasks={} workers={} wall_us={}",
+                phase,
+                n,
+                count,
+                pool.workers(),
+                timings.PhaseTimings.elapsed_us(started),
+            )! { _ => {}, }
+        }
+        var failed = false;
+        for i in 0usize..count {
+            let result = slots[i];
+            result.diags.reverse();
+            while result.diags.pop() is d? do {
+                fc.report(d);
+            }
+            let ok? = result.accepted.* else { return error DriverErr.CompilationFailed; }
+            failed = failed or not ok;
+        }
+        return error DriverErr.CompilationFailed while failed;
+    }
+}
+
 fn index_impls(
     fc: *Fcu,
     inputs: Slice<UnitInput>,
@@ -666,8 +798,12 @@ fn index_impls(
     -- Cross-trait projections require the complete candidate set. No
     -- worker can issue a body query until every signature is discharged.
     if not pending.is_empty() {
-        providers.validate_signatures(fc, inputs, pending.as_slice())! {
-            _ => return error DriverErr.CompilationFailed,
+        if pool is threads? do {
+            check_impl_signatures(fc, inputs, threads, cancel, pending.as_slice())!;
+        } else {
+            providers.validate_signatures(fc, inputs, pending.as_slice())! {
+                _ => return error DriverErr.CompilationFailed,
+            }
         }
     }
 }
@@ -1596,6 +1732,36 @@ where
             }
         }
         return error DriverErr.CompilationFailed;
+    }
+}
+
+test parallel_impl_obligations_join_before_requirement_validation_and_recover {
+    let path = std.fmt.format("/tmp/luna-signature-wave-{}.fl", std.process.id());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    let bad =
+        "trait Sink { fn push(self, x:i32); } "
+        "impl Sink for i32 { fn push(self, x:u32) {} } "
+        "impl Sink for u32 { fn push(self, x:bool) {} }";
+    let good =
+        "trait Sink { fn push(self, x:i32); } "
+        "impl Sink for i32 { fn push(self, x:i32) {} } "
+        "impl Sink for u32 { fn push(self, x:i32) {} }";
+    for lanes in [1u16, 4u16] {
+        var opts = requests.SessionOptions.default_options();
+        opts.jobs = lanes;
+        var compiler = engine.DriverEngine.new(opts);
+        compiler.set_overlay(req.path, bad).unwrap();
+        let rejected = compiler.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(rejected.exit_code, 1i32);
+        std.panic.assert_eq(rejected.diagnostics.len(), 2usize);
+        std.panic.assert_eq(rejected.diagnostics[0usize].code.number.*, 2202u16);
+        std.panic.assert_eq(rejected.diagnostics[1usize].code.number.*, 2202u16);
+        std.panic.assert(rejected.diagnostics[0usize].primary.start.*
+            < rejected.diagnostics[1usize].primary.start.*);
+        compiler.set_overlay(req.path, good).unwrap();
+        let fixed = compiler.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(fixed.exit_code, 0i32);
+        std.panic.assert(fixed.diagnostics.is_empty());
     }
 }
 
