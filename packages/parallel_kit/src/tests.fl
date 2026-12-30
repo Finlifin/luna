@@ -2,7 +2,7 @@ use jobs.{Control, PoolErr, Task, TaskGroup}
 use pool.ThreadPool;
 use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
 use std.prelude.*;
-use std.sync.{Arc, AtomicOrdering, AtomicUsize, Barrier, Send}
+use std.sync.{Arc, AtomicBool, AtomicOrdering, AtomicUsize, Barrier, Send}
 
 fn check(ok: bool) {
     if not ok {
@@ -544,6 +544,43 @@ impl Task for CancelAt {
     fn run(self, worker: usize) -> Control {
         let _ = worker;
         if self.should_cancel { Control.cancel } else { Control.proceed }
+    }
+}
+
+test cancellation_between_reservation_and_first_job_stops_reclaim {
+    for mode in 0usize..2usize {
+        let retired = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+        var flag = AtomicBool.new(false);
+        var lanes = [scheduler.Lane { front: 0usize, back: 0usize }, scheduler.Lane { front: 0usize, back: 0usize }];
+        var slots = Vec<?Stop>.new();
+        for _ in 0usize..4usize {
+            slots.push(Stop { retired: retired.clone() });
+        }
+        do {
+            -- The coordinator retains the fixed slots until both ranges
+            -- retire. Only worker zero takes ownership of a job.
+            var state = scheduler.State<Stop>.new();
+            let jobs = unsafe { scheduler.JobSlots<Stop>.new(slots.as_addr(), slots.len()) }
+            state.start(lanes.as_slice(), jobs, false, mode == 1usize).unwrap();
+            let first = state.try_claim_batch(0usize, flag.ref).unwrap();
+            let other = state.try_claim_batch(1usize, flag.ref).unwrap();
+            check(first.next_job(0usize, flag.ref).unwrap().run(0usize) == Control.cancel);
+            flag.store(true, AtomicOrdering.release);
+
+            -- Worker one wins the mutex before the cancelling worker.
+            check(not state.cancelled and state.running == 2usize);
+            check(other.next_job(0usize, flag.ref).is_none());
+            state.running -= 1usize;
+            check(state.try_claim_batch(1usize, flag.ref).is_none());
+            check(state.cancelled and state.pending == 2usize and state.running == 1usize);
+            check(not state.finished());
+            state.running -= 1usize;
+            check(state.finished());
+        }
+        check(unsafe { retired.as_ptr() }.load(AtomicOrdering.acquire) == 1usize);
+        slots.clear();
+        check(unsafe { retired.as_ptr() }.load(AtomicOrdering.acquire) == 4usize);
+        check(retired.strong_count() == 1usize);
     }
 }
 

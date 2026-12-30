@@ -42,6 +42,20 @@ struct ClaimBatch where T :- Task {
     reverse: bool,
 }
 
+impl ClaimBatch<T> where T :- Task {
+    fn next_job(*self, offset: usize, flag: *AtomicBool) -> ?T {
+        -- A range can be reserved before cancellation and started after
+        -- it. Leave every unstarted slot, including the first, for clear.
+        return null while flag.load(AtomicOrdering.acquire);
+        let index = if self.reverse.* {
+            self.start.* + (self.count.* - 1usize - offset)
+        } else {
+            self.start.* + offset
+        }
+        self.jobs.claim(index)
+    }
+}
+
 struct State where T :- Task {
     lanes: Slice<Lane>,
     jobs: JobSlots<T>,
@@ -139,6 +153,16 @@ impl State<T> where T :- Task {
         std.process.abort()
     }
 
+    -- Called under the state mutex. Another worker can publish cancellation
+    -- before it reacquires this mutex to retire its running batch.
+    fn try_claim_batch(*self, worker: usize, flag: *AtomicBool) -> ?ClaimBatch<T> {
+        if flag.load(AtomicOrdering.acquire) {
+            self.cancelled.* = true;
+            return null;
+        }
+        self.claim_batch(worker)
+    }
+
     fn claim_batch(*self, worker: usize) -> ClaimBatch<T> {
         let width = self.lanes.len();
         let pending = self.pending.*;
@@ -233,7 +257,7 @@ impl Shared<T> where T :- Task {
         while true {
             -- Fuse prior batch completion with claiming the next batch under one
             -- mutex acquisition to eliminate double lock round-trips per step.
-            let batch = do {
+            let reserved = do {
                 let lock = self.state.lock();
                 if has_completed {
                     let state = lock.as_ptr();
@@ -252,19 +276,12 @@ impl Shared<T> where T :- Task {
                 let ready_lock = self.ready.wait_while(lock, |s| not s.closed.* and (s.pending.* == 0usize or s.cancelled.*));
                 let state = ready_lock.as_ptr();
                 return while state.closed.*;
-                state.claim_batch(worker)
+                state.try_claim_batch(worker, self.cancelled_flag)
             }
+            let batch? = reserved else { continue; }
             has_completed = true;
             for k in 0usize..batch.count {
-                if k > 0usize and self.cancelled_flag.load(AtomicOrdering.relaxed) {
-                    break;
-                }
-                let index = if batch.reverse {
-                    batch.start + (batch.count - 1usize - k)
-                } else {
-                    batch.start + k
-                }
-                let job = batch.jobs.claim(index);
+                let job? = batch.next_job(k, self.cancelled_flag) else { break; }
                 let decision = job.run(worker);
                 ran += 1usize;
                 if decision == Control.cancel {
