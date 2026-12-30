@@ -1028,6 +1028,96 @@ fn prepare_fcu_session_with_diagnostics(
     }
 }
 
+/// `SourceMap` has interior mutability and `SourceFile` stores Rc<String>.
+/// Send only immutable views of the source to workers. A metadata-only prefix
+/// reserves the original offsets, including the inter-file byte, so neither
+/// AST spans nor diagnostic labels need a serial rebasing pass.
+struct FrontendSource<'a> {
+    name: &'a rustc_span::FileName,
+    src: &'a str,
+    start: rustc_span::BytePos,
+}
+
+impl<'a> FrontendSource<'a> {
+    fn from_file(file: &'a rustc_span::SourceFile) -> Option<Self> {
+        Some(Self {
+            name: &file.name,
+            src: file.src.as_deref()?.as_str(),
+            start: file.start_pos,
+        })
+    }
+
+    fn worker_map(&self) -> Option<rustc_span::SourceMap> {
+        use rustc_span::{BytePos, FileName, SourceFileHash, SourceFileHashAlgorithm, SourceMap};
+        let map = SourceMap::new(rustc_span::source_map::FilePathMapping::empty());
+        if self.start.0 > 0 {
+            static EMPTY_HASH: std::sync::OnceLock<SourceFileHash> = std::sync::OnceLock::new();
+            let prefix_len = self.start.0 - 1;
+            map.new_imported_source_file(
+                FileName::Custom("dummy".into()),
+                *EMPTY_HASH.get_or_init(|| SourceFileHash::new(SourceFileHashAlgorithm::Md5, "")),
+                0,
+                prefix_len as usize,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                BytePos(0),
+                BytePos(prefix_len),
+            );
+        }
+        let local = map.new_source_file(self.name.clone(), self.src.to_owned());
+        // A second normalization can remove a second BOM or another CR.
+        // Replay those unusual inputs on the original map.
+        (local.start_pos == self.start && local.src.as_deref()?.len() == self.src.len())
+            .then_some(map)
+    }
+}
+
+struct HirWork<'a> {
+    ast: &'a parse::ast::Ast,
+    file: vfs::FileId,
+    scope: resolve::ScopeId,
+    source: Option<FrontendSource<'a>>,
+    path: &'a Path,
+    is_root: bool,
+}
+
+impl HirWork<'_> {
+    fn lower_in_worker(
+        &self,
+        tree: &resolve::ModuleTree,
+    ) -> Option<(hir::HirPackageBox, Vec<diagnostic::Diagnostic>)> {
+        let map = self.source.as_ref()?.worker_map()?;
+        let diag = diagnostic::DiagnosticContext::new_silent(&map);
+        let package = self.lower(tree, &diag);
+        let diagnostics = diag.diagnostics().to_vec();
+        Some((package, diagnostics))
+    }
+
+    fn lower(
+        &self,
+        tree: &resolve::ModuleTree,
+        diag: &diagnostic::DiagnosticContext<'_>,
+    ) -> hir::HirPackageBox {
+        hir::HirPackageBox::new(|arena| {
+            let mut package = hir::Package::new();
+            let mut resolver = resolve::Resolver::new(tree);
+            ast_lowering::lower_to_hir(
+                self.ast,
+                self.file,
+                arena,
+                diag.source_map(),
+                diag,
+                &mut package,
+                &mut resolver,
+                self.scope,
+            );
+            package
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_fcu_session_once(
     entry: &Path,
@@ -1324,34 +1414,28 @@ fn prepare_fcu_session_once(
     struct ParseWork<'a> {
         vfs_slot: usize,
         file_id: vfs::FileId,
-        file_name: rustc_span::FileName,
-        src: &'a str,
-        target_start_pos: rustc_span::BytePos,
+        source: FrontendSource<'a>,
     }
     let parsed_results = {
         let mut parse_work = Vec::new();
         for (vfs_slot, (_, vfs)) in vfs_inputs.iter().enumerate() {
             for (file_id, entry) in vfs.files() {
-                let Some(src) = entry.source_file.src.as_deref() else {
+                let Some(source) = FrontendSource::from_file(&entry.source_file) else {
                     continue;
                 };
                 parse_work.push(ParseWork {
                     vfs_slot,
                     file_id,
-                    file_name: entry.source_file.name.clone(),
-                    src: src.as_str(),
-                    target_start_pos: entry.source_file.start_pos,
+                    source,
                 });
             }
         }
 
         let asts = parallel_map_ordered(&parse_work, effective_jobs, |item| -> Result<_, ()> {
-            let local_sm = rustc_span::source_map::SourceMap::new(
-                rustc_span::source_map::FilePathMapping::empty(),
-            );
-            let _ =
-                local_sm.new_source_file(rustc_span::FileName::Custom("dummy".into()), " ".into());
-            let local_sf = local_sm.new_source_file(item.file_name.clone(), item.src.to_owned());
+            let Some(local_sm) = item.source.worker_map() else {
+                return Ok(None);
+            };
+            let local_sf = local_sm.lookup_source_file(item.source.start);
             let local_diag = diagnostic::DiagnosticContext::new_silent(&local_sm);
             let mut budget = macro_expander::MacroBudget::default();
             let Ok((expanded, lex_errors)) =
@@ -1383,13 +1467,12 @@ fn prepare_fcu_session_once(
         parse_work
             .into_iter()
             .zip(asts)
-            .map(|(w, ast)| (w.vfs_slot, w.file_id, w.target_start_pos, ast))
+            .map(|(w, ast)| (w.vfs_slot, w.file_id, ast))
             .collect::<Vec<_>>()
     };
 
-    for (vfs_slot, file_id, target_start_pos, maybe_ast) in parsed_results {
-        if let Some(mut ast) = maybe_ast {
-            ast.rebase(target_start_pos);
+    for (vfs_slot, file_id, maybe_ast) in parsed_results {
+        if let Some(ast) = maybe_ast {
             vfs_inputs[vfs_slot].1.set_ast(file_id, ast);
         } else {
             // Sequential fallback with full diagnostics on error or builtin macro expansion.
@@ -1530,48 +1613,57 @@ fn prepare_fcu_session_once(
         let (res_id, vfs) = &vfs_inputs[vfs_slot];
         let file_offset = resolved.file_offsets[res_id];
         let selected_root = vfs.selected_root;
-        let mut lowered_files = Vec::new();
-
-        let mut file_entries: Vec<(vfs::FileId, PathBuf)> = vfs
-            .files()
-            .map(|(fid, entry)| (fid, entry.rel_path.clone()))
-            .collect();
-        file_entries.sort_by(|a, b| a.1.cmp(&b.1));
-
-        for (local_fid, rel_path) in file_entries {
+        let mut work = Vec::new();
+        for (local_fid, entry) in vfs.files() {
             let global_fid = vfs::FileId::from_raw(local_fid.raw() + file_offset);
             let Some(&file_scope) = resolved.tree.file_scopes.get(&global_fid) else {
                 continue;
             };
             let ast = vfs
                 .get_ast(local_fid)
-                .ok_or_else(|| format!("AST unavailable for '{}'", rel_path.display()))?;
-            let is_pkg_root = selected_root == Some(local_fid);
-            let module_path = derive_module_path(&rel_path, is_pkg_root);
-            let file_path = rel_path.to_string_lossy().replace('\\', "/");
-
-            let sm_ref = &source_map;
-            let diag_ref = &diag_ctx;
-            let tree_ref = &resolved.tree;
-            let hir_box = hir::HirPackageBox::new(|arena| {
-                let mut hir_pkg = hir::Package::new();
-                let mut resolver = resolve::Resolver::new(tree_ref);
-                ast_lowering::lower_to_hir(
-                    ast,
-                    global_fid,
-                    arena,
-                    sm_ref,
-                    diag_ref,
-                    &mut hir_pkg,
-                    &mut resolver,
-                    file_scope,
-                );
-                hir_pkg
+                .ok_or_else(|| format!("AST unavailable for '{}'", entry.rel_path.display()))?;
+            // Expanded ASTs may refer to both generated and original files.
+            // Keep them on the complete session map.
+            let source = FrontendSource::from_file(&entry.source_file)
+                .filter(|source| source.start == ast.file_byte_pos);
+            work.push(HirWork {
+                ast,
+                file: global_fid,
+                scope: file_scope,
+                source,
+                path: &entry.rel_path,
+                is_root: selected_root == Some(local_fid),
             });
+        }
+        work.sort_by_key(|item| item.path);
+
+        // The tree is immutable, each worker owns its arena, ribs and diagnostics.
+        // Keep a package barrier: report all errors in the first rejected package
+        // in canonical file order and never start the following package.
+        let tree = &resolved.tree;
+        let parallel = effective_jobs > 1 && work.len() > 1;
+        let results = parallel_map_ordered(&work, effective_jobs, |item| -> Result<_, ()> {
+            if !parallel {
+                return Ok(None);
+            }
+            Ok(item.lower_in_worker(tree))
+        })
+        .expect("HIR worker failures are reported through diagnostics");
+        let mut lowered_files = Vec::with_capacity(work.len());
+        for (item, result) in work.into_iter().zip(results) {
+            let hir_box = match result {
+                Some((package, diagnostics)) => {
+                    for diagnostic in diagnostics {
+                        diag_ctx.emit(diagnostic);
+                    }
+                    package
+                }
+                None => item.lower(tree, &diag_ctx),
+            };
             lowered_files.push(LoweredFile {
-                file_path,
-                module_path,
-                is_pkg_root,
+                file_path: item.path.to_string_lossy().replace('\\', "/"),
+                module_path: derive_module_path(item.path, item.is_root),
+                is_pkg_root: item.is_root,
                 hir_box,
             });
         }
@@ -3614,6 +3706,107 @@ fn term_nesting_depth(
     depth
 }
 
+/// One immutable breadth-first frontier. Only claimed indices can publish;
+/// on failure, closing the cursor leaves every earlier index in flight or
+/// complete, so ordered commit still returns the earliest error.
+struct MonoWave {
+    keys: Vec<MonoKey>,
+    next: std::sync::atomic::AtomicUsize,
+    results: Vec<std::sync::OnceLock<Result<Option<IirUnit>, String>>>,
+}
+
+impl MonoWave {
+    fn drain(&self, mut lower: impl FnMut(MonoKey) -> Result<Option<IirUnit>, String>) {
+        use std::sync::atomic::Ordering;
+        loop {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some(&key) = self.keys.get(i) else { break };
+            let result = lower(key);
+            if result.is_err() {
+                self.next.store(self.keys.len(), Ordering::Relaxed);
+            }
+            assert!(self.results[i].set(result).is_ok());
+        }
+    }
+}
+
+/// A worker owns its FCU scratch lane across waves. Dedicated acknowledgements
+/// make a worker panic disconnect its own waiter even if its peers are idle.
+struct MonoWorker {
+    start: std::sync::mpsc::SyncSender<std::sync::Arc<MonoWave>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+fn lower_mono_wave<'scope, 'env: 'scope, 'fcu: 'scope>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    workers: &mut Vec<MonoWorker>,
+    pt: &mut PerThread<'fcu>,
+    keys: Vec<MonoKey>,
+    lower: &'scope (impl Fn(&mut PerThread<'_>, MonoKey) -> Result<Option<IirUnit>, String> + Sync),
+    mut commit: impl FnMut(IirUnit),
+) -> Result<(), String> {
+    use std::sync::{Arc, mpsc::sync_channel};
+    let fcu = pt.fcu;
+    let jobs = fcu.num_threads().clamp(1, fcu::MAX_THREADS).min(keys.len());
+    if jobs <= 1 || keys.len() <= 2 {
+        for key in keys {
+            if let Some(unit) = lower(pt, key)? {
+                commit(unit);
+            }
+        }
+        return Ok(());
+    }
+
+    let wave = Arc::new(MonoWave {
+        results: (0..keys.len())
+            .map(|_| std::sync::OnceLock::new())
+            .collect(),
+        keys,
+        next: std::sync::atomic::AtomicUsize::new(0),
+    });
+    // The caller is lane zero. Grow only to the widest wave seen so far.
+    for lane in (workers.len() + 1)..jobs {
+        let (start, requests) = sync_channel::<Arc<MonoWave>>(1);
+        let (ack, done) = sync_channel(1);
+        std::thread::Builder::new()
+            .name(format!("fcu-mono-{lane}"))
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, move || {
+                let mut worker = PerThread::new(fcu, ThreadId(lane as u16));
+                while let Ok(batch) = requests.recv() {
+                    batch.drain(|key| lower(&mut worker, key));
+                    drop(batch);
+                    if ack.send(()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn FCU mono worker thread");
+        workers.push(MonoWorker { start, done });
+    }
+    let active = &workers[..jobs - 1];
+    for worker in active {
+        worker
+            .start
+            .send(Arc::clone(&wave))
+            .expect("start FCU mono wave");
+    }
+    wave.drain(|key| lower(pt, key));
+    for worker in active {
+        worker.done.recv().expect("finish FCU mono wave");
+    }
+    let wave = Arc::into_inner(wave).expect("workers released their wave");
+    for slot in wave.results {
+        if let Some(unit) = slot
+            .into_inner()
+            .expect("missing FCU mono result before failure")?
+        {
+            commit(unit);
+        }
+    }
+    Ok(())
+}
+
 fn lower_reachable_mono_units(
     fcu: &Fcu,
     exec: &FcuElabExecutor,
@@ -3639,8 +3832,6 @@ fn lower_reachable_mono_units(
         fcu_iir::FxHashMap::default();
     const MAX_MONO_TYPE_DEPTH: u32 = 48;
     const MAX_MONO_PER_DECL: usize = 65536;
-
-    let mono_jobs = fcu.num_threads().clamp(1, fcu::MAX_THREADS);
 
     let lower_one_key = |pt: &mut PerThread<'_>, key: MonoKey| -> Result<Option<IirUnit>, String> {
         let orig_meta = fcu.decls.meta(key.decl).copied();
@@ -3866,8 +4057,7 @@ fn lower_reachable_mono_units(
             let _t_callees = crate::timings::phase("mono.resolve_callees");
             let mut callees_rewritten = false;
             for callee in &mut unit.callees {
-                let c_args: Vec<TermId> =
-                    fcu.pool.term_slice(callee.type_args).into_iter().collect();
+                let c_args = fcu.pool.term_slice(callee.type_args);
                 if let Some((impl_method, impl_args)) =
                     resolve_trait_method_target(pt, exec, callee.decl, &c_args)
                 {
@@ -3889,104 +4079,51 @@ fn lower_reachable_mono_units(
         Ok(Some(unit))
     };
 
-    loop {
-        let mut progressed = false;
+    std::thread::scope(|scope| -> Result<(), String> {
+        let mut workers = Vec::new();
+        loop {
+            let mut progressed = false;
 
-        // Drain the entire current wave deterministically, checking recursion & instantiation limits.
-        let mut wave: Vec<MonoKey> = Vec::new();
-        while let Some(key) = worklist.pop_mono() {
-            progressed = true;
-            let orig_meta = fcu.decls.meta(key.decl).copied();
-            let orig_type_args: Vec<TermId> =
-                fcu.pool.term_slice(key.type_args).into_iter().collect();
+            // Drain the entire current wave deterministically, checking recursion & instantiation limits.
+            let mut wave: Vec<MonoKey> = Vec::new();
+            while let Some(key) = worklist.pop_mono() {
+                progressed = true;
+                let orig_meta = fcu.decls.meta(key.decl).copied();
+                let orig_type_args = fcu.pool.term_slice(key.type_args);
 
-            let max_arg_depth = orig_type_args
-                .iter()
-                .map(|&t| {
-                    term_nesting_depth(&fcu.pool, t, MAX_MONO_TYPE_DEPTH + 1, &mut depth_cache)
-                })
-                .max()
-                .unwrap_or(0);
-            if max_arg_depth > MAX_MONO_TYPE_DEPTH {
-                let fn_name = fcu
-                    .cold_meta
-                    .decl_path(key.decl)
-                    .or_else(|| orig_meta.map(|m| fcu.pool.sym_str(m.name).to_string()))
-                    .unwrap_or_else(|| format!("decl#{}", key.decl.0));
-                return Err(format!(
-                    "monomorphization recursion limit exceeded for `{fn_name}`: type argument nesting depth exceeded {MAX_MONO_TYPE_DEPTH} (possible infinite polymorphic recursion)"
-                ));
+                let max_arg_depth = orig_type_args
+                    .iter()
+                    .map(|&t| {
+                        term_nesting_depth(&fcu.pool, t, MAX_MONO_TYPE_DEPTH + 1, &mut depth_cache)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                if max_arg_depth > MAX_MONO_TYPE_DEPTH {
+                    let fn_name = fcu
+                        .cold_meta
+                        .decl_path(key.decl)
+                        .or_else(|| orig_meta.map(|m| fcu.pool.sym_str(m.name).to_string()))
+                        .unwrap_or_else(|| format!("decl#{}", key.decl.0));
+                    return Err(format!(
+                        "monomorphization recursion limit exceeded for `{fn_name}`: type argument nesting depth exceeded {MAX_MONO_TYPE_DEPTH} (possible infinite polymorphic recursion)"
+                    ));
+                }
+                let decl_count = per_decl_mono_counts.entry(key.decl).or_insert(0);
+                *decl_count += 1;
+                if *decl_count > MAX_MONO_PER_DECL {
+                    let fn_name = fcu
+                        .cold_meta
+                        .decl_path(key.decl)
+                        .or_else(|| orig_meta.map(|m| fcu.pool.sym_str(m.name).to_string()))
+                        .unwrap_or_else(|| format!("decl#{}", key.decl.0));
+                    return Err(format!(
+                        "monomorphization limit exceeded for `{fn_name}`: generated more than {MAX_MONO_PER_DECL} distinct instantiations (possible infinite polymorphic recursion)"
+                    ));
+                }
+                wave.push(key);
             }
-            let decl_count = per_decl_mono_counts.entry(key.decl).or_insert(0);
-            *decl_count += 1;
-            if *decl_count > MAX_MONO_PER_DECL {
-                let fn_name = fcu
-                    .cold_meta
-                    .decl_path(key.decl)
-                    .or_else(|| orig_meta.map(|m| fcu.pool.sym_str(m.name).to_string()))
-                    .unwrap_or_else(|| format!("decl#{}", key.decl.0));
-                return Err(format!(
-                    "monomorphization limit exceeded for `{fn_name}`: generated more than {MAX_MONO_PER_DECL} distinct instantiations (possible infinite polymorphic recursion)"
-                ));
-            }
-            wave.push(key);
-        }
 
-        if !wave.is_empty() {
-            let worker_count = mono_jobs.min(wave.len());
-            let wave_results: Vec<Result<Option<IirUnit>, String>> =
-                if worker_count <= 1 || wave.len() <= 2 {
-                    wave.iter().map(|&k| lower_one_key(&mut pt, k)).collect()
-                } else {
-                    use std::sync::atomic::{AtomicUsize, Ordering};
-                    let next_idx = AtomicUsize::new(0);
-                    let slots: Vec<std::sync::Mutex<Option<Result<Option<IirUnit>, String>>>> = (0
-                        ..wave.len())
-                        .map(|_| std::sync::Mutex::new(None))
-                        .collect();
-                    let wave_ref = &wave;
-                    let slots_ref = &slots;
-                    let lower_ref = &lower_one_key;
-                    std::thread::scope(|scope| {
-                        for w in 1..worker_count {
-                            let next_ref = &next_idx;
-                            std::thread::Builder::new()
-                                .name(format!("fcu-mono-{w}"))
-                                .stack_size(16 * 1024 * 1024)
-                                .spawn_scoped(scope, move || {
-                                    let mut w_pt = PerThread::new(fcu, ThreadId(w as u16));
-                                    loop {
-                                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                                        if idx >= wave_ref.len() {
-                                            break;
-                                        }
-                                        let res = lower_ref(&mut w_pt, wave_ref[idx]);
-                                        *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) =
-                                            Some(res);
-                                    }
-                                })
-                                .expect("spawn FCU mono worker thread");
-                        }
-                        loop {
-                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                            if idx >= wave_ref.len() {
-                                break;
-                            }
-                            let res = lower_ref(&mut pt, wave_ref[idx]);
-                            *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-                        }
-                    });
-                    slots
-                        .into_iter()
-                        .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap())
-                        .collect()
-                };
-
-            // Commit wave results in exact deterministic wave order!
-            for res in wave_results {
-                let Some(unit) = res? else {
-                    continue;
-                };
+            lower_mono_wave(scope, &mut workers, &mut pt, wave, &lower_one_key, |unit| {
                 for &callee in &unit.callees {
                     worklist.enqueue_mono(&fcu.pool, callee);
                 }
@@ -3997,35 +4134,37 @@ fn lower_reachable_mono_units(
                     worklist.record_vtable(&fcu.pool, vt);
                 }
                 units.push(unit);
+            })?;
+
+            // Drain ONLY newly discovered `DropGlueRoot`s since the previous wave (via an
+            // incremental cursor over `worklist.drop_glues()`, which is already structurally
+            // deduplicated and append-only).
+            let drop_end = worklist.drop_glues().len();
+            while drop_cursor < drop_end {
+                let root = worklist.drop_glues()[drop_cursor];
+                drop_cursor += 1;
+                progressed = true;
+                let synth_decl = DeclId(u32::MAX - 16 - synth_counter);
+                synth_counter += 1;
+                let (dg_unit, extra_callees, extra_drops) =
+                    synthesize_drop_glue_unit(&mut pt, exec, root, synth_decl);
+                for callee in extra_callees {
+                    worklist.enqueue_mono(&fcu.pool, callee);
+                }
+                for child_drop in extra_drops {
+                    worklist.record_drop_glue(&fcu.pool, child_drop);
+                }
+                units.push(dg_unit);
+                drop_glue_count += 1;
+            }
+
+            if !progressed {
+                break;
             }
         }
 
-        // Drain ONLY newly discovered `DropGlueRoot`s since the previous wave (via an
-        // incremental cursor over `worklist.drop_glues()`, which is already structurally
-        // deduplicated and append-only).
-        let drop_end = worklist.drop_glues().len();
-        while drop_cursor < drop_end {
-            let root = worklist.drop_glues()[drop_cursor];
-            drop_cursor += 1;
-            progressed = true;
-            let synth_decl = DeclId(u32::MAX - 16 - synth_counter);
-            synth_counter += 1;
-            let (dg_unit, extra_callees, extra_drops) =
-                synthesize_drop_glue_unit(&mut pt, exec, root, synth_decl);
-            for callee in extra_callees {
-                worklist.enqueue_mono(&fcu.pool, callee);
-            }
-            for child_drop in extra_drops {
-                worklist.record_drop_glue(&fcu.pool, child_drop);
-            }
-            units.push(dg_unit);
-            drop_glue_count += 1;
-        }
-
-        if !progressed {
-            break;
-        }
-    }
+        Ok(())
+    })?;
 
     // Check concrete dispatch and implicit cleanup before inlining obscures
     // call boundaries or any CGU caches a stale termination guarantee.
@@ -8066,6 +8205,112 @@ fn scripts_exclusion(package_entry: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod frontend_schedule_tests {
+    use super::*;
+
+    #[test]
+    fn hir_workers_preserve_item_order_and_global_spans() {
+        use rustc_span::{FileName, SourceMap, source_map::FilePathMapping};
+        let map = SourceMap::new(FilePathMapping::empty());
+        let diag = diagnostic::DiagnosticContext::new_silent(&map);
+        map.new_source_file(FileName::Custom("prefix".into()), " ".repeat(65536));
+        let mut vfs = vfs::Vfs::new("app", "/app".into());
+        for (path, source) in [
+            ("lib.fl", "pub struct First {}"),
+            ("other.fl", "pub struct Second {}"),
+        ] {
+            let file = map.new_source_file(FileName::Custom(path.into()), source.into());
+            let id = vfs.add_file(path.into(), file);
+            if path == "lib.fl" {
+                vfs.selected_root = Some(id);
+            }
+        }
+        let tree = resolve::build_module_tree(&map, &diag, &mut vfs);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert!(!diag.has_errors(), "{:?}", diag.diagnostics());
+        let work: Vec<_> = vfs
+            .files()
+            .map(|(id, entry)| HirWork {
+                ast: vfs.get_ast(id).unwrap(),
+                file: id,
+                scope: tree.file_scopes[&id],
+                source: FrontendSource::from_file(&entry.source_file),
+                path: &entry.rel_path,
+                is_root: vfs.selected_root == Some(id),
+            })
+            .collect();
+        let results =
+            parallel_map_ordered(&work, 2, |item| item.lower_in_worker(&tree).ok_or(())).unwrap();
+        let items = |package: &hir::HirPackageBox| {
+            package
+                .package()
+                .owners()
+                .filter_map(|(owner, _)| {
+                    let item = package.package().item(owner)?;
+                    Some((item.ident.name, item.span))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (item, (package, diagnostics)) in work.iter().zip(results) {
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            let serial = item.lower(&tree, &diag);
+            assert!(!items(&serial).is_empty());
+            assert_eq!(items(&package), items(&serial));
+        }
+    }
+
+    #[test]
+    fn mono_workers_reuse_lanes_and_publish_first_error_in_input_order() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let fcu = Fcu::new(2);
+        let mut pt = PerThread::new(&fcu, ThreadId::MAIN);
+        let rendezvous = Barrier::new(2);
+        let visited = AtomicUsize::new(0);
+        let lower = |pt: &mut PerThread<'_>, key: MonoKey| -> Result<Option<IirUnit>, String> {
+            visited.fetch_add(1, Ordering::Relaxed);
+            assert!(pt.tid.0 < 2);
+            if key.decl.0 < 2 {
+                rendezvous.wait();
+                return Err(key.decl.0.to_string());
+            }
+            Ok(None)
+        };
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            let keys = |range: std::ops::Range<u32>| {
+                range.map(|id| MonoKey::monomorphic(DeclId(id))).collect()
+            };
+            let result = lower_mono_wave(
+                scope,
+                &mut workers,
+                &mut pt,
+                keys(0..12),
+                &lower,
+                |_| unreachable!(),
+            );
+            assert_eq!(result.unwrap_err(), "0");
+            assert_eq!(visited.load(Ordering::Relaxed), 2);
+            for _ in 0..2 {
+                lower_mono_wave(
+                    scope,
+                    &mut workers,
+                    &mut pt,
+                    keys(2..12),
+                    &lower,
+                    |_| unreachable!(),
+                )
+                .unwrap();
+                assert_eq!(workers.len(), 1);
+            }
+            assert_eq!(visited.load(Ordering::Relaxed), 22);
+        });
+    }
 }
 
 #[cfg(test)]
