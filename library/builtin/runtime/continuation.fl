@@ -1,4 +1,5 @@
 use atomics.{atomic_cmpxchg, atomic_fetch_sub, atomic_load, atomic_store, atomic_swap}
+use bindings.host_intrinsic_continuation;
 use control.runtime_abort;
 use mem.maybe_uninit.MaybeUninit;
 use mem.raw as raw;
@@ -13,6 +14,7 @@ use types.tuple.Tuple;
 -}
 pub mod target {
     ^attrs.compilation.intrinsic_enum
+    ^host_intrinsic_continuation
     pub enum Continuation {
         resume_raw,
         abort_raw,

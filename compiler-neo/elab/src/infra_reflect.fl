@@ -1,7 +1,8 @@
 use host.failed;
 use input.UnitInput;
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyExprView, BodyIr, ExprId, IntrinsicOperation, RawOp}
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, RawOp}
+use luna_host_ops.HostOperation;
 use luna_comptime.{ComptimeVal, HostObserveReply}
 use luna_fcu.{Fcu, Observation, PerThread}
 use luna_pool.{PoolLayoutWorld, PoolTypeIdWorld, RawTermTag, TermId, TypeLayout, TypeRef}
@@ -878,7 +879,7 @@ fn resolve_witness_callee(fc: *Fcu, body: *BodyIr, impl_decl: DeclId, head: Expr
     member
 }
 
-fn bounded_scalar_intrinsic(op: IntrinsicOperation) -> bool {
+fn bounded_scalar_intrinsic(op: HostOperation) -> bool {
     op match {
         .wrapping_add
         or .wrapping_sub
@@ -1031,16 +1032,16 @@ fn inspect_body_stack(
                     other => return other,
                 }
             },
-            .call(.intrinsic { checked_op, variant, inputs, ... }) => {
-                let raw? = checked_op else { return .unbounded; }
-                let op? = IntrinsicOperation.from_code(raw) else { return .unbounded; }
+            .call(.builtin_call { operation, inputs, ... }) => {
+                return .unbounded while not operation.is_runtime() or operation.arity() != inputs.len_usize();
+            },
+            .call(.intrinsic { family, variant, inputs }) => {
+                let op? = fc.host_bindings.resolve(family, variant) else { return .unbounded; }
                 return .unbounded while op.arity() != inputs.len_usize();
-                let direct_builtin = op.family() == "builtin" and variant == 0u32;
                 let ok =
-                    direct_builtin
-                        or bounded_scalar_intrinsic(op)
+                    bounded_scalar_intrinsic(op)
                         or op.register_operation()
-                        or op == IntrinsicOperation.mem_representation_byte;
+                        or op == HostOperation.mem_representation_byte;
                 return .unbounded while not ok;
             },
             .effect_op(.request { abi, ... }) => {

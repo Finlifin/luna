@@ -1,0 +1,87 @@
+{-
+    Select the default host pipeline after generic IIR verification. Only
+    this pass introduces host opcodes. Keep the source identity and span.
+-}
+use luna_base.ItemRelSpan;
+use luna_body_ir.BuiltinOperation;
+use luna_fcu.Fcu;
+use luna_host_ops.HostOperation;
+use luna_pool.TypeRef;
+use pipeline.VerificationSite;
+use std.prelude.*;
+use unit.{IirInstId, IirUnit, RawIirOp}
+use views.IirInstView;
+
+pub enum HostProjectionErr {
+    UnsupportedTag,
+    UnsupportedArchitecture,
+    InvalidContract,
+}
+
+impl HostProjectionErr {
+    pub fn description(self) -> str {
+        self match {
+            .UnsupportedTag => "the selected host pipeline has no implementation for this intrinsic declaration",
+            .UnsupportedArchitecture => "the selected target architecture does not support this intrinsic",
+            .InvalidContract => "operands or output do not satisfy the selected host operation",
+        }
+    }
+}
+
+fn type_of(unit: *IirUnit, id: IirInstId) -> TypeRef {
+    TypeRef.with_env(unit.ty_of(id).unwrap().term(), unit.env_of(id).unwrap())
+}
+
+pub fn project_host(fc: *Fcu, unit: *IirUnit, site: *VerificationSite) -> !HostProjectionErr void
+where
+    outcomes modify(fc, unit, site) and kill(unit.extra.buffer()) and heap_effect(),
+{
+    var changed = false;
+    for i in 0usize..unit.inst_count() {
+        let id = IirInstId.from_index(i).unwrap();
+        let kind = unit.op_of(id).unwrap();
+        continue while kind != .intrinsic_op;
+        site.span.* = unit.span_of(id).unwrap_or(ItemRelSpan.SYNTHETIC);
+        let view = IirInstView<.unit = unit> { id: id }
+        let .intrinsic(call) = view else { return error HostProjectionErr.InvalidContract; }
+        return error HostProjectionErr.InvalidContract while call.bindings.len() != 3u32;
+        let start = call.bindings.start_usize();
+        let key = unit.extra_slice()[start + 1usize].*;
+        let elided = unit.extra_slice()[start + 2usize].*;
+        let op = fc.host_bindings.resolve(call.target, key).ok_or(HostProjectionErr.UnsupportedTag)!;
+        return error HostProjectionErr.UnsupportedArchitecture while
+            (op.is_aarch64() and fc.target.arch.* != .aarch64)
+            or (op.family() == "X86" and fc.target.arch.* != .x86_64);
+        var args = Vec<IirInstId>.new();
+        var types = Vec<TypeRef>.new();
+        for j in 0usize..call.arguments.len() {
+            let child = unit.input(call.arguments, j).unwrap();
+            args.push(child);
+            types.push(type_of(unit, child));
+        }
+        return error HostProjectionErr.InvalidContract while not luna_host_ops.accepts(
+            fc.pool, op, unit.simd_storage.*, types.as_slice(), type_of(unit, id),
+        );
+        let aux = [call.target.raw_u32(), key, op.code(), elided];
+        let data = unit.encode(args.as_slice(), aux.as_slice());
+        unit.rewrite(id, RawIirOp.host_op, data);
+        changed = true;
+        if op.is_continuation() {
+            unit.behavior.has_capturing_effect.* = true;
+            unit.behavior.no_free.* = false;
+            unit.behavior.no_sync.* = false;
+        }
+    }
+    if changed {
+        unit.refresh_hash(fc.pool);
+    }
+}
+
+-- Direct builtins retain their own packet and never enter the host tag table.
+pub fn runtime_builtin(unit: *IirUnit, call: payloads.Call) -> ?HostOperation {
+    return null while call.bindings.len() != 3u32;
+    let code = unit.extra_slice()[call.bindings.start_usize() + 1usize].*;
+    let op = BuiltinOperation.from_code(code)?;
+    return null while op.arity() != call.arguments.len();
+    HostOperation.runtime(op)
+}

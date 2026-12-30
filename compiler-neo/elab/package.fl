@@ -26,6 +26,7 @@ pub const PACKAGE = {
         luna_resolve: { path: "../resolve" },
         luna_hir: { path: "../hir" },
         luna_pool: { path: "../pool" },
+        luna_host_ops: { path: "../host_ops" },
         luna_body_ir: { path: "../body_ir" },
         luna_fcu: { path: "../fcu" },
         luna_resolution: { path: "../resolution" },

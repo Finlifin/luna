@@ -202,7 +202,7 @@ fn safe_subtree(
             or .drop_call
             or .drop_call_ptr
             or .drop_trait_object
-            or .intrinsic_op);
+            or .host_op or .intrinsic_op or .builtin_op);
 
     if op == .match_op {
         -- A tag projection is an actual call. Its carried expressions

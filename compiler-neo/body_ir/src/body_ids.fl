@@ -305,6 +305,7 @@ pub enum RawOp {
     callback_returns_only = 177,
     mem_sub_view = 178,
     mem_capability = 179,
+    builtin_op = 180,
 }
 
 ^attrs.layout.base_type(u8)
@@ -489,6 +490,7 @@ impl RawOp {
             .call => "call",
             .call_simple => "call_simple",
             .intrinsic_op => "intrinsic",
+            .builtin_op => "builtin",
             .dyn_cast => "dyn_cast",
             .dyn_call => "dyn_call",
 

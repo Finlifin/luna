@@ -18,7 +18,7 @@ where
         let len = Type.size_of(Self);
         var i: usize = 0usize;
         while i < len {
-            return true while unsafe { target.Memory.representation_byte'intrinsic(self, i) } != 0u8;
+            return true while unsafe { target.Memory.representation_byte'intrinsic(self, i).as(u8) } != 0u8;
             i = i.wrapping_add(1usize);
         }
         false

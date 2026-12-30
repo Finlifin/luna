@@ -487,6 +487,14 @@ impl fmt::Display for TermDisplay<'_> {
                     f.write_str("))")
                 }
             }
+            TermData::ValBuiltinAttr { id, payload } => {
+                write!(
+                    f,
+                    "(builtin-attr {} {})",
+                    id.sym_name(),
+                    TermDisplay(pool, payload)
+                )
+            }
             TermData::ValNominal {
                 ty,
                 variant,

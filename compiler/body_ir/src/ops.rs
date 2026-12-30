@@ -1922,6 +1922,8 @@ pub enum IntrinsicSigKind {
     Concrete = 0,
     Pending = 1,
     Payload = 2,
+    /// Open `'intrinsic` tag application carrying nominal `family: DeclId` + leaf variant.
+    TargetTag = 3,
 }
 
 impl IntrinsicSigKind {
@@ -1931,6 +1933,7 @@ impl IntrinsicSigKind {
             0 => Some(Self::Concrete),
             1 => Some(Self::Pending),
             2 => Some(Self::Payload),
+            3 => Some(Self::TargetTag),
             _ => None,
         }
     }

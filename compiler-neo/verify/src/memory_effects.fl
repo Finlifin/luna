@@ -1793,13 +1793,11 @@ impl Analysis {
                 graph.invalidate(Place { root: .temporary, ordinal: id.raw_u32() }, id);
             },
 
-            .call(.intrinsic { inputs, checked_op, ... }) => {
+            .call(.builtin_call { inputs, ... }) => self.intrinsic(graph, id, inputs)!,
+            .call(.intrinsic { family, variant, inputs }) => {
                 var handled = false;
-                if checked_op is code? do {
-                    let op = luna_body_ir.IntrinsicOperation.from_code(code);
-                    if op is known? do {
-                        handled = self.observe_pointer(graph, id, inputs, known)!;
-                    }
+                if self.fc.*.host_bindings.resolve(family, variant) is known? do {
+                    handled = self.observe_pointer(graph, id, inputs, known)!;
                 }
                 if not handled {
                     self.intrinsic(graph, id, inputs)!;

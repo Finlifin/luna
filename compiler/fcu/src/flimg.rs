@@ -37,7 +37,7 @@ pub const FLIMG_MAGIC: [u8; 4] = *b"FLIM";
 // v3 fixes static SwissTable triangular probing and stores package-relative DefId offsets.
 // v4 adds trait-relative view access guarantees to declaration signatures.
 // v5 adds Section 12 (`BuildObservationsSection`) for fine-grained Proposal 0019 revalidation.
-pub const FLIMG_FORMAT_VERSION: u32 = 5;
+pub const FLIMG_FORMAT_VERSION: u32 = 6;
 
 pub const FLIMG_PAGE_SIZE: usize = 4096;
 

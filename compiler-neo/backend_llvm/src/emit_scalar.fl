@@ -6,7 +6,7 @@
 use backend.LlvmBackendErr;
 use emit_intrinsics.IntrinsicCall;
 use ir_helpers.{Operand, kind_of}
-use luna_iir.IntrinsicOperation;
+use luna_iir.HostOperation;
 use std.prelude.*;
 use types.LlvmTypeKind;
 
@@ -41,7 +41,7 @@ impl:scalar IntrinsicCall {
         w.ir.math(.bit_and, raw, w.ir.number(kind_of(raw), masks.sign - 1u64))
     }
 
-    fn classify_float(*self, op: IntrinsicOperation, first: Operand) -> !LlvmBackendErr Operand {
+    fn classify_float(*self, op: HostOperation, first: Operand) -> !LlvmBackendErr Operand {
         let w = self.writer.*;
         let masks = FloatMasks.for_kind(kind_of(first))!;
         let raw = w.ir.raw(first)!;
@@ -77,7 +77,7 @@ impl:scalar IntrinsicCall {
 
     fn native_float_extrema(
         *self,
-        op: IntrinsicOperation,
+        op: HostOperation,
         first: Operand,
         second: Operand,
     ) -> !LlvmBackendErr ?Operand {
@@ -109,7 +109,7 @@ impl:scalar IntrinsicCall {
 
     fn compare_float(
         *self,
-        op: IntrinsicOperation,
+        op: HostOperation,
         first: Operand,
         second: Operand,
     ) -> !LlvmBackendErr Operand {
@@ -171,7 +171,7 @@ use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
 
 -- Compare all 32 bits, including NaN payloads, rather than narrowing the
 -- operation's result to the process exit status.
-fn check_scalar(op: IntrinsicOperation, input: TermId, output: TermId, values: Slice<u64>, expected: u64) {
+fn check_scalar(op: HostOperation, input: TermId, output: TermId, values: Slice<u64>, expected: u64) {
     var pool = SemanticPool.new();
     var strings = StringPool.new();
     var info = CodegenInfo {
@@ -200,7 +200,7 @@ fn check_scalar(op: IntrinsicOperation, input: TermId, output: TermId, values: S
     let aux = [family.raw_u32(), 7u32, op.code(), 0u32];
     let data = u.encode(inputs.as_slice(), aux.as_slice());
     let result =
-        u.append(RawIirOp.intrinsic_op, data, TypeId.from_term(pool.ref, output).unwrap(), env, span);
+        u.append(RawIirOp.host_op, data, TypeId.from_term(pool.ref, output).unwrap(), env, span);
     let to_bits = [result];
     let kind = [if output == TermId.ty_bool { 6u32 } else { 0u32 }];
     let cast = u.encode(to_bits.as_slice(), kind.as_slice());

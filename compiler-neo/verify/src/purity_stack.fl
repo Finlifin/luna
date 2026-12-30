@@ -114,7 +114,7 @@ fn frame_bytes(fc: *Fcu, body: *BodyIr) -> ?u32 {
 -- declaration-local variant ordinal has no cross-enum meaning.
 fn non_sync_memory_intrinsic(code: ?u32, count: usize) -> bool {
     let raw? = code else { return false; }
-    let op? = luna_body_ir.IntrinsicOperation.from_code(raw) else { return false; }
+    let op? = luna_host_ops.HostOperation.from_code(raw) else { return false; }
     return false while op.arity() != count;
     op match {
         .mem_raw_ptr
@@ -137,7 +137,7 @@ fn non_sync_memory_intrinsic(code: ?u32, count: usize) -> bool {
 
 fn value_operation(code: ?u32, count: usize, .variant: u32 = 0u32) -> bool {
     let raw? = code else { return false; }
-    let op? = luna_body_ir.IntrinsicOperation.from_code(raw) else { return false; }
+    let op? = luna_host_ops.HostOperation.from_code(raw) else { return false; }
     return false while op.arity() != count;
     op match {
         -- These direct compiler bindings observe immutable values. A
@@ -152,23 +152,23 @@ fn value_operation(code: ?u32, count: usize, .variant: u32 = 0u32) -> bool {
 }
 
 test direct_value_operations_require_both_a_valid_selector_and_arity {
-    let length = luna_body_ir.IntrinsicOperation.str_byte_length.code();
-    let byte = luna_body_ir.IntrinsicOperation.str_byte.code();
-    let slice = luna_body_ir.IntrinsicOperation.str_slice.code();
-    let convert = luna_body_ir.IntrinsicOperation.try_integer_convert.code();
+    let length = luna_host_ops.HostOperation.str_byte_length.code();
+    let byte = luna_host_ops.HostOperation.str_byte.code();
+    let slice = luna_host_ops.HostOperation.str_slice.code();
+    let convert = luna_host_ops.HostOperation.try_integer_convert.code();
     std.panic.assert(value_operation(length, 1usize));
     std.panic.assert(value_operation(byte, 2usize));
     std.panic.assert(value_operation(slice, 3usize));
     std.panic.assert(value_operation(convert, 1usize));
     std.panic.assert(not value_operation(byte, 1usize));
     std.panic.assert(not value_operation(slice, 3usize, .variant = 1u32));
-    std.panic.assert(not value_operation(luna_body_ir.IntrinsicOperation.copy_memory.code(), 3usize));
+    std.panic.assert(not value_operation(luna_host_ops.HostOperation.copy_memory.code(), 3usize));
 }
 
 test register_intrinsic_effects_exclude_memory_and_wrong_arities {
-    let compare = luna_body_ir.IntrinsicOperation.x86_sse2_pcmpeqb.code();
-    let load = luna_body_ir.IntrinsicOperation.x86_avx2_loadu_256.code();
-    let store = luna_body_ir.IntrinsicOperation.x86_avx512_storea_512.code();
+    let compare = luna_host_ops.HostOperation.x86_sse2_pcmpeqb.code();
+    let load = luna_host_ops.HostOperation.x86_avx2_loadu_256.code();
+    let store = luna_host_ops.HostOperation.x86_avx512_storea_512.code();
     std.panic.assert(value_operation(compare, 2usize));
     std.panic.assert(not value_operation(compare, 1usize));
     std.panic.assert(not value_operation(load, 1usize));
@@ -176,7 +176,7 @@ test register_intrinsic_effects_exclude_memory_and_wrong_arities {
     std.panic.assert(not value_operation(null, 2usize));
 }
 
-fn controls(body: *BodyIr, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior) -> !VerifyErr void {
+fn controls(fc: *Fcu, body: *BodyIr, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior) -> !VerifyErr void {
     var flags = behavior.flags.*;
     let ops = body.ops_slice();
     let words = body.extra_slice();
@@ -214,7 +214,7 @@ fn controls(body: *BodyIr, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior
                 flags.terminates = false;
                 flags.no_trap_or_unwind = false;
             },
-            .effect_handle or .effect_request or .intrinsic_op => {
+            .effect_handle or .effect_request or .intrinsic_op or .builtin_op => {
                 let v = BodyExprView<.body = body> { id: id }
                 v match {
                     .effect_op(.handle { handlers, ... }) => {
@@ -243,53 +243,39 @@ fn controls(body: *BodyIr, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior
                         }
                     },
 
-                    -- Register operations compute values. An implementation
-                    -- may use a math library, so this grants neither a stack bound
-                    -- nor a proof that the call cannot trap.
-                    .call(.intrinsic { checked_op, variant, inputs, ... })
-                        if value_operation(checked_op, inputs.len_usize(), .variant = variant) => {
-                        flags.no_trap_or_unwind = false;
-                        behavior.stack.* = null;
+                    .call(.builtin_call { operation, inputs, ... }) => {
+                        return error VerifyErr.CfgMalformed while operation.arity() != inputs.len_usize();
+                        if operation.is_runtime() {
+                            flags.no_trap_or_unwind = false;
+                            behavior.stack.* = null;
+                        } else {
+                            flags.no_sync = false;
+                            flags.no_free = false;
+                            flags.no_trap_or_unwind = false;
+                            flags.terminates = false;
+                            flags.may_abort_oom = true;
+                            behavior.purity.* = 0u8;
+                            behavior.stack.* = null;
+                        }
                     },
-
-                    -- Memory analysis has recorded the read and checked its shape.
-                    -- The unsafe context obligation is independent of purity.
-                    .call(.intrinsic { checked_op, ... })
-                        if checked_op
-                            == luna_body_ir.IntrinsicOperation.mem_representation_byte.code() => {
+                    .call(.intrinsic { family, variant, inputs }) => {
                         flags.no_trap_or_unwind = false;
-                    },
-
-                    -- Non-synchronizing, non-deallocating raw memory intrinsics and
-                    -- process abort. These do not certify P4 purity or foreign stack
-                    -- bounds, but preserve no_sync/no_free for read-only/empty outcomes.
-                    .call(.intrinsic { checked_op, inputs, ... })
-                        if non_sync_memory_intrinsic(checked_op, inputs.len_usize()) => {
-                        flags.no_trap_or_unwind = false;
-                        behavior.purity.* = 0u8;
-                        behavior.stack.* = null;
-                    },
-                    .call(.intrinsic { checked_op, inputs, ... })
-                        if checked_op == luna_body_ir.IntrinsicOperation.abort.code()
-                            and inputs.len_usize() == luna_body_ir.IntrinsicOperation.abort.arity() => {
-                        flags.no_trap_or_unwind = false;
-                        flags.terminates = false;
-                        behavior.purity.* = 0u8;
-                        behavior.stack.* = null;
-                    },
-                    .call(.intrinsic { variant, checked_op, inputs, ... }) => {
-                        continue while safe_intrinsic_binding(checked_op, variant, inputs.len_usize());
-                        if checked_op is raw? do {
-                            if luna_body_ir.IntrinsicOperation.from_code(raw) is iop? do {
-                                if
-                                    iop
-                                        matches .cont_resume_raw
-                                        or .cont_abort_raw
-                                        or .cont_ev_swap_ancestor
-                                {
-                                    flags.has_non_direct_effect = true;
-                                }
+                        if fc.host_bindings.resolve(family, variant) is op? do {
+                            let count = inputs.len_usize();
+                            continue while op == .mem_representation_byte and op.arity() == count;
+                            behavior.stack.* = null;
+                            continue while value_operation(op.code(), count);
+                            behavior.purity.* = 0u8;
+                            continue while non_sync_memory_intrinsic(op.code(), count);
+                            if op == .abort and op.arity() == count {
+                                flags.terminates = false;
+                                continue;
                             }
+                            if op matches .cont_resume_raw or .cont_abort_raw or .cont_ev_swap_ancestor {
+                                flags.has_non_direct_effect = true;
+                            }
+                        } else {
+                            flags.has_non_direct_effect = true;
                         }
                         flags.no_sync = false;
                         flags.no_free = false;
@@ -380,7 +366,7 @@ fn certify(
     var behavior = memory.calls.*;
     classify(memory, behavior.ref);
     var body_controls = Behavior.identity();
-    controls(body, graph, scalar, body_controls.ref)!;
+    controls(fc, body, graph, scalar, body_controls.ref)!;
     if memory.has_volatile_access.* {
         body_controls.purity = 0u8;
         body_controls.flags.no_sync = false;
@@ -499,28 +485,14 @@ where
     certify(fc, body, graph, scalar, memory, sig.ref, false)
 }
 
--- Only registered direct bindings have a typed, safe call interface.
--- Raw selectors and unknown operations retain their safety obligation.
-pub fn safe_intrinsic_binding(code: ?u32, variant: u32, inputs: usize) -> bool {
-    let raw? = code else { return false; }
-    let op? = luna_body_ir.IntrinsicOperation.from_code(raw) else { return false; }
-    variant == 0u32 and op.family() == "builtin" and op.arity() == inputs
-}
-
--- A compiler-supplied meta operation has no runtime ABI. Never authorize
--- it via safe_intrinsic_binding, which is also used by the IIR verifier.
 fn staged_binding(
     sig: *Signature,
     body: *BodyIr,
     graph: *Cfg,
     site: ExprId,
-    code: ?u32,
-    variant: u32,
+    op: luna_body_ir.BuiltinOperation,
     inputs: usize,
 ) -> bool {
-    return false while variant != 0u32;
-    let raw? = code else { return false; }
-    let op? = luna_body_ir.IntrinsicOperation.from_code(raw) else { return false; }
     return false while not op.permits_meta_call(inputs, sig.pure_call.*);
     return true while sig.comptime_phase.*;
 
@@ -551,6 +523,7 @@ fn safety(fc: *Fcu, body: *BodyIr, graph: *Cfg, sig: *Signature) -> !VerifyErr v
     for i in 0usize..ops.len() {
         continue while not (ops[i].*
             matches .intrinsic_op
+            or .builtin_op
             or .call_simple
             or .call
             or .call_trait_witness
@@ -560,11 +533,13 @@ fn safety(fc: *Fcu, body: *BodyIr, graph: *Cfg, sig: *Signature) -> !VerifyErr v
 
         let v = BodyExprView<.body = body> { id: id }
         let obligation = v match {
-            .call(
-                .intrinsic { variant, checked_op, inputs, ... },
-            ) =>
-                not safe_intrinsic_binding(checked_op, variant, inputs.len_usize())
-                    and not staged_binding(sig, body, graph, id, checked_op, variant, inputs.len_usize()),
+            .call(.intrinsic { ... }) => true,
+            .call(.builtin_call { operation, inputs, ... }) => {
+                let count = inputs.len_usize();
+                return error VerifyErr.CfgMalformed while not ((operation.is_runtime() and operation.arity() == count)
+                    or staged_binding(sig, body, graph, id, operation, count));
+                false
+            },
             .call(.simple { callee, ... }) or .call(.general { callee, ... }) => {
                 let t = body.ty_of(callee).ok_or(VerifyErr.CfgMalformed)!;
                 let call = Signature.decode(fc.pool, t.core)!;
@@ -626,6 +601,7 @@ fn impure_site(body: *BodyIr, graph: *Cfg, memory: *MemoryEffects, root: ExprId)
         return id while v
             matches .effect_op(.request { ... })
             or .call(.intrinsic { ... })
+            or .call(.builtin_call { ... })
             or .call(.simple { ... })
             or .call(.general { ... });
     }
@@ -633,19 +609,18 @@ fn impure_site(body: *BodyIr, graph: *Cfg, memory: *MemoryEffects, root: ExprId)
 }
 
 test portable_simd_purity_requires_a_registered_register_signature {
-    let pair = luna_body_ir.IntrinsicOperation.simd_add.code();
-    let fused = luna_body_ir.IntrinsicOperation.simd_fma.code();
-    let compare = luna_body_ir.IntrinsicOperation.simd_eq.code();
+    let pair = luna_host_ops.HostOperation.simd_add.code();
+    let fused = luna_host_ops.HostOperation.simd_fma.code();
+    let compare = luna_host_ops.HostOperation.simd_eq.code();
     std.panic.assert(value_operation(pair, 2usize));
     std.panic.assert(value_operation(compare, 2usize));
     std.panic.assert(value_operation(fused, 3usize));
     std.panic.assert(not value_operation(pair, 1usize));
     std.panic.assert(not value_operation(fused, 2usize));
     std.panic.assert(not value_operation(u32.MAX, 2usize));
-    std.panic.assert(not safe_intrinsic_binding(pair, 0u32, 2usize));
 
     let memory = [
-        luna_body_ir.IntrinsicOperation.simd_load_aligned,
+        luna_host_ops.HostOperation.simd_load_aligned,
         .simd_load_unaligned,
         .simd_masked_load,
         .simd_store_aligned,
@@ -660,7 +635,7 @@ test portable_simd_purity_requires_a_registered_register_signature {
 
 test non_sync_memory_intrinsics_exclude_writes_atomics_and_wrong_arity {
     let allowed = [
-        luna_body_ir.IntrinsicOperation.mem_raw_ptr,
+        luna_host_ops.HostOperation.mem_raw_ptr,
         .mem_ptr_addr,
         .mem_borrow_str,
         .mem_raw_read,
@@ -680,7 +655,7 @@ test non_sync_memory_intrinsics_exclude_writes_atomics_and_wrong_arity {
     }
 
     let rejected = [
-        luna_body_ir.IntrinsicOperation.mem_raw_write,
+        luna_host_ops.HostOperation.mem_raw_write,
         .simd_store_aligned,
         .simd_store_unaligned,
         .simd_masked_store,

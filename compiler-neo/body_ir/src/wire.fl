@@ -17,7 +17,7 @@
     distinguish raw words from relocatable disk handles without pointer casts.
 -}
 -- BIR7 reserves bit 1 of the witness phase word for inherited bodies.
-pub const BODY_WIRE_MAGIC: u32 = 0x42495237u32;
+pub const BODY_WIRE_MAGIC: u32 = 0x42495238u32;
 
 use body.{
     BodyContracts,

@@ -198,7 +198,7 @@ fn origin_required(op: RawIirOp) -> bool {
     op match {
         .call_direct
         or .call_indirect
-        or .intrinsic_op
+        or .host_op or .intrinsic_op or .builtin_op
         or .dyn_cast
         or .dyn_call
         or .int_neg
@@ -730,17 +730,33 @@ where
                 .intrinsic(call) => {
                     flags.needs_scope_check = true;
                     let first = call.bindings.start_usize();
+                    return error IirVerifyErr.UnverifiedSafety while call.bindings.len() != 3u32
+                        or extra[first + 1usize].* == u32.MAX
+                        or extra[first + 2usize].* > 1u32;
+                },
+                .builtin_call(call) => {
+                    let first = call.bindings.start_usize();
+                    return error IirVerifyErr.UnverifiedSafety while call.bindings.len() != 3u32
+                        or extra[first + 2usize].* > 1u32;
+                    let builtin = luna_body_ir.BuiltinOperation.from_code(extra[first + 1usize].*)
+                        .ok_or(IirVerifyErr.UnverifiedSafety)!;
+                    return error IirVerifyErr.UnverifiedSafety while not builtin.is_runtime()
+                        or builtin.arity() != call.arguments.len();
+                },
+                .host_call(call) => {
+                    flags.needs_scope_check = true;
+                    let first = call.bindings.start_usize();
                     return error IirVerifyErr.UnverifiedSafety while call.bindings.len() != 4u32
                         or extra[first + 1usize].* == u32.MAX
                         or extra[first + 3usize].* > 1u32;
                     let code = extra[first + 2usize].*;
                     let checked =
-                        luna_body_ir
-                            .IntrinsicOperation
+                        luna_host_ops
+                            .HostOperation
                             .from_code(code)
                             .ok_or(IirVerifyErr.UnverifiedSafety)!;
-                    return error IirVerifyErr.UnverifiedSafety while checked.arity()
-                        != call.arguments.len();
+                    return error IirVerifyErr.UnverifiedSafety while checked.is_runtime_binding()
+                        or checked.arity() != call.arguments.len();
                     if checked.simd_signature() is signature? do {
                         let storage = unit.simd_storage.*.ok_or(IirVerifyErr.UnverifiedSafety)!;
                         var operands = Vec<TypeRef>.new();
@@ -1441,14 +1457,8 @@ fn scopes(
             cursor.span.* = spans[i].*;
         }
 
-        if op == RawIirOp.intrinsic_op and not active.unsafe_allowed {
-            let packet = unit.operands(id).unwrap();
-            let first = packet.aux.start_usize();
-            let code = unit.extra.get(first + 2usize);
-            let variant = unit.extra.get(first + 1usize).unwrap();
-            return error IirVerifyErr.UnverifiedSafety while not luna_verify
-                .safe_intrinsic_binding(code, variant, packet.inputs.len());
-        }
+        return error IirVerifyErr.UnverifiedSafety while (op matches .intrinsic_op or .host_op)
+            and not active.unsafe_allowed;
 
         return error IirVerifyErr.UnverifiedEffect while op == RawIirOp.effect_resume
             and not active.resume_allowed;

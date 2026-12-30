@@ -3532,12 +3532,20 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             }
 
             ExprView::Intrinsic {
+                family,
                 variant,
                 binding,
                 inputs,
                 ..
             } => {
-                if binding.is_some()
+                let is_target_tag =
+                    binding.is_some_and(|b| b.sig_kind == body_ir::IntrinsicSigKind::TargetTag);
+                let is_mem_anchor = !is_target_tag
+                    || self.pt.fcu.decls.builtin_anchor(family).or_else(|| {
+                        binding.and_then(|b| fcu::BuiltinAttrId::from_code(b.operation_id))
+                    }) == Some(fcu::BuiltinAttrId::HostIntrinsicMemory);
+                if is_mem_anchor
+                    && binding.is_some()
                     && self
                         .pt
                         .fcu

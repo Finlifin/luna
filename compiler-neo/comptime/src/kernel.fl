@@ -1408,7 +1408,8 @@ impl Vm {
         if operand is term? do {
             step.x = self.resolve_operand(f, term, 0u32)#!.raw_u32();
         }
-        if needs_instance_resolve and inst.op == RawOp.intrinsic_op.code() and not tail.is_empty() {
+        if needs_instance_resolve and ((inst.op == RawOp.intrinsic_op.code() and tail.len() > 1usize)
+            or (inst.op == RawOp.builtin_op.code() and not tail.is_empty())) {
             step.y = self.specialize(f, TermId.from_raw(inst.y).ok_or(ComptimeErr.InvalidBody)!)!.raw_u32();
         }
         let value = self.operation(f, step, tail)#!;
@@ -1577,6 +1578,7 @@ impl Vm {
                 self.take_view(f, i)
             },
             42u8 => self.intrinsic(f, i, tail)#,
+            180u8 => self.builtin_call(f, i, tail)#,
             63u8..=87u8 or 117u8 => {
                 let a = self.get(f, x)!;
                 let b = if op == 63u8 or op == 75u8 { a } else { self.get(f, y)! }

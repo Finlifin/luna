@@ -746,6 +746,11 @@ fn write_term(
             write_term(fcu, clause_scope, ty, depth + 1, out);
         }
         TermData::ValStoreHandle { .. } => out.push_str("<store handle>"),
+        TermData::ValBuiltinAttr { id, .. } => {
+            out.push('.');
+            out.push_str(id.sym_name());
+            out.push_str("'builtin");
+        }
     }
 }
 

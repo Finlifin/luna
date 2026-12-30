@@ -5596,17 +5596,44 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(())
             }
             IirInstView::Intrinsic {
-                variant, inputs, ..
+                family,
+                variant,
+                binding,
+                inputs,
             } => {
-                let canon_name = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
-                let op_short = canon_name.rsplit('.').next().unwrap_or(canon_name);
+                let raw_name = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
+                let is_target_tag =
+                    binding.is_some_and(|b| b.sig_kind == body_ir::IntrinsicSigKind::TargetTag);
+                let host_anchor = if is_target_tag {
+                    let Some(anchor) = self
+                        .fcu
+                        .decls
+                        .builtin_anchor(family)
+                        .or_else(|| {
+                            binding.and_then(|b| fcu::BuiltinAttrId::from_code(b.operation_id))
+                        })
+                        .filter(|a| a.is_intrinsic_family())
+                    else {
+                        return Err(EmitError::MalformedUnit(format!(
+                            "unsupported runtime intrinsic `{raw_name}` on host pipeline"
+                        )));
+                    };
+                    Some(anchor)
+                } else {
+                    None
+                };
+                let op_short = raw_name.rsplit('.').next().unwrap_or(raw_name);
+                let is_memory =
+                    !is_target_tag || host_anchor == Some(fcu::BuiltinAttrId::HostIntrinsicMemory);
                 match op_short {
-                    "uninit" => Ok(()),
-                    "zeroed" => {
+                    "uninit" if is_memory => Ok(()),
+                    "zeroed" if is_memory => {
                         self.emit_memset_zero_bytes(dest_ptr, size);
                         Ok(())
                     }
-                    "raw_read" | "ptr_read" | "read_unaligned" if inputs.len() == 1 => {
+                    "raw_read" | "ptr_read" | "read_unaligned"
+                        if is_memory && inputs.len() == 1 =>
+                    {
                         let mut src_ptr = self.emit_inst(ctx, inputs[0])?;
                         if !ctx.terminated {
                             let addr_ty =
@@ -5619,7 +5646,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         }
                         Ok(())
                     }
-                    "manually_drop_wrap" | "manually_drop_unwrap" if inputs.len() == 1 => {
+                    "manually_drop_wrap" | "manually_drop_unwrap"
+                        if is_memory && inputs.len() == 1 =>
+                    {
                         self.emit_inst_into(ctx, inputs[0], dest_ptr, dest_byte_packed)
                     }
                     _ => {
@@ -9585,7 +9614,29 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 binding,
                 inputs,
             } => {
-                let canon_name = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
+                let raw_name = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
+                let is_target_tag =
+                    binding.is_some_and(|b| b.sig_kind == body_ir::IntrinsicSigKind::TargetTag);
+                let host_canon_owned: Option<String> = if is_target_tag {
+                    let Some(anchor) = self
+                        .fcu
+                        .decls
+                        .builtin_anchor(family)
+                        .or_else(|| {
+                            binding.and_then(|b| fcu::BuiltinAttrId::from_code(b.operation_id))
+                        })
+                        .filter(|a| a.is_intrinsic_family())
+                    else {
+                        return Err(EmitError::MalformedUnit(format!(
+                            "unsupported runtime intrinsic `{raw_name}` on host pipeline"
+                        )));
+                    };
+                    let fam_name = anchor.intrinsic_family_name().unwrap_or("");
+                    Some(format!("{fam_name}.{raw_name}"))
+                } else {
+                    None
+                };
+                let canon_name: &str = host_canon_owned.as_deref().unwrap_or(raw_name);
                 let op_short = canon_name.rsplit('.').next().unwrap_or(canon_name);
                 if matches!(op_short, "raw_write" | "ptr_write" | "write_unaligned")
                     && inputs.len() == 2
@@ -9925,9 +9976,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     vals.push(self.emit_inst(ctx, inp)?);
                     arg_unsigned.push(is_unsigned_term(self.fcu, ctx.unit.tys[inp.index()].core));
                 }
-                if family == DeclId(0x494E_5452)
-                    && canon_name == "builtin.atomics.target.Atomic.store"
-                {
+                if is_target_tag && canon_name == "Atomic.store" {
                     if unwrap_value_term(self.fcu, inst_ty_term) != TermId::VOID {
                         return Err(EmitError::MalformedUnit(
                             "Atomic.store cannot return a value".into(),

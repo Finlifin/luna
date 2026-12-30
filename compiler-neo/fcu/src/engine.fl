@@ -597,6 +597,7 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
             mask = mask * 2u32 + flag.select(1u32, 0u32);
         }
         h.write_u32(mask);
+        h.write_u32(if m.builtin_anchor is a? do { a.code() } else { 0u32 });
         h.write_u32(if m.operation_abi is abi? do { abi.as(u32) } else { u32.MAX });
         h
             .write_u32(

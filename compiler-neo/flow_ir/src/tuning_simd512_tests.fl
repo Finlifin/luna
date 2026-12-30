@@ -11,7 +11,7 @@ use interleave.InterleaveConfig;
 use loop_guard_tests.{node, region, set_region, value}
 use lower_iir.verify_flow_graph;
 use luna_base.{DeclId, Digest128, Digest256, ExtraSlice, ItemRelSpan, SymId, TargetSpec}
-use luna_body_ir.IntrinsicOperation;
+use luna_host_ops.HostOperation;
 use luna_fcu.Fcu;
 use luna_iir.{CodegenDecl, CodegenInfo, IirInstId, IirUnit, MonoKey, PhysicalCodegenKey, RawIirOp}
 use luna_pipeline.{IsaFeatureMask as PipelineIsaMask, TuningSnapshot}
@@ -516,13 +516,13 @@ test h4_vectorize_64b_vs_32b_vs_16b_tuning {
 fn push_simd_test_intrinsic(
     ir: *IirUnit,
     target: DeclId,
-    op: IntrinsicOperation,
+    op: HostOperation,
     vals: Slice<IirInstId>,
     out: TypeId,
 ) -> IirInstId {
     let binding = [target.raw_u32(), 0u32, op.code(), 0u32];
     let pkt = ir.encode(vals, binding.as_slice());
-    ir.append(RawIirOp.intrinsic_op, pkt, out, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC)
+    ir.append(RawIirOp.host_op, pkt, out, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC)
 }
 
 test simd_512_u8x64_native_lowering_and_verify {

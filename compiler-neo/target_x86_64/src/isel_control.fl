@@ -1695,6 +1695,9 @@ where
         let insts = bb.insts;
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let sym_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        if hot.op == .intrinsic_call and sym_raw == 0xA640_0001u32 {
+            return error X86CodegenErr.UnsupportedFlowOp;
+        }
         if hot.op == .eff_stack_pool and sym_raw == u32.MAX {
             let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
 

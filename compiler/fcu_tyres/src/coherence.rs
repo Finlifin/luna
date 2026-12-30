@@ -501,6 +501,9 @@ fn find_local_identity(
             | TermData::ValString(_)
             | TermData::ValSymbol(_)
             | TermData::ValStoreHandle { .. } => {}
+            TermData::ValBuiltinAttr { payload, .. } => {
+                stack.push(payload);
+            }
         }
     }
     Ok(None)

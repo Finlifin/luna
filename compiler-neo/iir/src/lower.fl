@@ -128,7 +128,7 @@ impl Lower {
     ^attrs.compilation.inline_always
     fn push(*self, frame: Frame, op: RawIirOp, data: u64) -> IirInstId {
         let site = self.out.*.append(op, data, frame.ty, frame.env, frame.span);
-        if op matches .call_direct or .call_indirect or .dyn_call or .intrinsic_op {
+        if op matches .call_direct or .call_indirect or .dyn_call or .host_op or .intrinsic_op or .builtin_op {
             let bits = self.callsite_behaviors.*.get(frame.source.index()).unwrap_or(0u32);
             if bits != 0u32 {
                 self.out.*.set_callsite_behavior(site, bits);

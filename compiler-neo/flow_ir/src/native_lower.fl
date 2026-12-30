@@ -23,7 +23,8 @@ use ho_dosl.{StatePartitionPlan, build_state_partition}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use lower_iir.{verify_flow_graph}
 use luna_base.{DeclId, Digest128, Digest256, ExtraSlice, ItemRelSpan, StringPool, SymId, TargetSpec}
-use luna_body_ir.{IntrinsicOperation, LocalIdx, PatId, RawOp, RawPatOp}
+use luna_host_ops.HostOperation;
+use luna_body_ir.{LocalIdx, PatId, RawOp, RawPatOp}
 use luna_fcu.{Fcu, FnVerificationSummary}
 use luna_iir.{CodegenDecl, CodegenInfo, EnvAbiKind, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey}
 use luna_pipeline.{IsaFeatureMask as PipelineIsaMask, TuningSnapshot}
@@ -543,6 +544,8 @@ pub fn local_requests_only(pool: *SemanticPool, u: *IirUnit, syms: *UnitSymTable
         return false while op
             matches .call_indirect
             or .dyn_call
+            or .host_op
+            or .builtin_op
             or .intrinsic_op
             or .drop_call
             or .drop_call_ptr
@@ -691,32 +694,6 @@ pure fn discriminant_bytes(domain: u32) -> u32 {
     }
 }
 
-pure fn syscall_stub_name_for_arity(arity: u32) -> ?str {
-    arity match {
-        0u32 => "flurry_syscall0",
-        1u32 => "flurry_syscall1",
-        2u32 => "flurry_syscall2",
-        3u32 => "flurry_syscall3",
-        4u32 => "flurry_syscall4",
-        5u32 => "flurry_syscall5",
-        6u32 => "flurry_syscall6",
-        _ => null,
-    }
-}
-
-pure fn syscall_stub_name_for_decl_name(name: str) -> ?str {
-    when {
-        name == "syscall0" or name == "flurry_syscall0" => "flurry_syscall0",
-        name == "syscall1" or name == "flurry_syscall1" => "flurry_syscall1",
-        name == "syscall2" or name == "flurry_syscall2" => "flurry_syscall2",
-        name == "syscall3" or name == "flurry_syscall3" => "flurry_syscall3",
-        name == "syscall4" or name == "flurry_syscall4" => "flurry_syscall4",
-        name == "syscall5" or name == "flurry_syscall5" => "flurry_syscall5",
-        name == "syscall6" or name == "flurry_syscall6" => "flurry_syscall6",
-        else => null,
-    }
-}
-
 fn bitvec_width_of_term(pool: *SemanticPool, term: TermId) -> ?u32 {
     when {
         term == TermId.ty_bv1 or term == TermId.ty_bool => 1u32,
@@ -827,10 +804,10 @@ fn unit_uses_ctx_intrinsics(u: *IirUnit) -> bool {
     for i in 0usize..u.inst_count() {
         let id? = IirInstId.from_index(i) else { continue; }
         let view = IirInstView<.unit = u> { id: id }
-        if view is .intrinsic(c) do {
+        if view is .host_call(c) do {
             continue while c.bindings.len() < 3u32;
             let code = extra[c.bindings.start_usize() + 2usize].*;
-            let op? = IntrinsicOperation.from_code(code) else { continue; }
+            let op? = HostOperation.from_code(code) else { continue; }
             return true while op
                 matches .cont_resume_raw
                 or .cont_abort_raw
@@ -2184,13 +2161,19 @@ test mounted_upstream_decl_metadata_resolves_symbol_names {
 fn push_test_intrinsic(
     ir: *IirUnit,
     target: DeclId,
-    op: IntrinsicOperation,
+    op: HostOperation,
     vals: Slice<IirInstId>,
     out: TypeId,
 ) -> IirInstId {
+    if op.is_runtime_binding() {
+        let builtin = luna_body_ir.BuiltinOperation.from_names("builtin", op.member()).unwrap();
+        let aux = [target.raw_u32(), builtin.code(), 0u32];
+        let data = ir.encode(vals, aux.as_slice());
+        return ir.append(luna_iir.RawIirOp.builtin_op, data, out, luna_pool.RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
+    }
     let binding = [target.raw_u32(), 0u32, op.code(), 0u32];
     let pkt = ir.encode(vals, binding.as_slice());
-    ir.append(luna_iir.RawIirOp.intrinsic_op, pkt, out, luna_pool.RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC)
+    ir.append(luna_iir.RawIirOp.host_op, pkt, out, luna_pool.RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC)
 }
 
 test scalar_bitrev_sat_overflow_funnel_and_try_convert_lower_without_imports {

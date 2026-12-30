@@ -390,10 +390,16 @@ fn builtin_value(fc: *Fcu, input: UnitInput, decl: DeclId, node: luna_hir.HirNod
     }
     if sig == TermId.ty_type {
         var binder = sigs.Binder.open(fc, input, decl)!;
-        return binder.intrinsic(name);
+        return binder.builtin_type(name);
+    }
+    if luna_base.BuiltinAttrId.from_builtin_sym(symbol) is attr_id? do {
+        let words = [attr_id.code(), TermId.val_unit.raw_u32()];
+        return fc.pool.intern_checked(RawTermTag.val_builtin_attr, 0u32, words.as_slice())! {
+            _ => return error ElabErr.InvalidType,
+        }
     }
     return error ElabErr.InvalidType while sigs.function_core(fc, sig).is_none();
-    if luna_body_ir.IntrinsicOperation.from_names("builtin", symbol).is_some() {
+    if luna_body_ir.BuiltinOperation.from_names("builtin", symbol).is_some() {
         return error ElabErr.InvalidDeclaration while not fc.decls.set_builtin_callable(decl, name);
     }
     if builtin_kind(symbol).is_some() {

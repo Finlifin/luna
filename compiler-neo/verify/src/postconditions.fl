@@ -713,8 +713,8 @@ test signed_abs_result_stays_related_to_its_snapshot_without_assuming_nonnegativ
         b.set_contracts(clauses).unwrap();
         let arg = b.local_read(x).unwrap();
         let packet = [luna_body_ir.BodyOperand.decl(owner), .word(0u32), .word(1u32), .expr(arg)];
-        let code = luna_body_ir.IntrinsicOperation.scalar_abs.code();
-        let abs = b.packet_expr(RawOp.intrinsic_op, .word(code), packet.as_slice(), signed).unwrap();
+        std.panic.assert(fc.host_bindings.bind(owner, 0u32, .scalar_abs));
+        let abs = b.packet_expr(RawOp.intrinsic_op, .absent, packet.as_slice(), signed).unwrap();
         let root = b.push_expr(RawOp.unsafe_scope, abs.raw_u32().as(u64), signed);
         let body = b.finish(root).unwrap();
         let verdict = check_exits(fc, body.ref, body.ref, Slice<DeclId>.empty(), false);

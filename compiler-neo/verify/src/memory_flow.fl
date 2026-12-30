@@ -730,7 +730,7 @@ impl:origins Analysis {
         graph: *DependencyGraph,
         id: ExprId,
         inputs: ExtraSlice,
-        op: luna_body_ir.IntrinsicOperation,
+        op: luna_host_ops.HostOperation,
     ) -> !VerifyErr bool {
         -- An RMW observes the old cell even when its result is discarded.
         -- Compare-exchange also reads expected and writes the observed

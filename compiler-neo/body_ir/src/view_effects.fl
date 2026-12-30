@@ -77,15 +77,19 @@ impl:compound Reader {
             .call_simple =>
                 .simple { callee: self.expr(x)?, arguments: self.series(1usize, self.count(0usize)?)? },
             .intrinsic_op => {
-                let flag: ?u32 = if x == u32.MAX { null } else { x }
+                return null while x != u32.MAX or self.word(1usize)? == u32.MAX;
                 CallExpr.intrinsic {
                     family: DeclId.new(self.word(0usize)?)?,
                     variant: self.word(1usize)?,
-                    checked_op: flag,
                     inputs: self.series(3usize, self.count(2usize)?)?,
                 }
             },
 
+            .builtin_op => CallExpr.builtin_call {
+                binding: DeclId.new(self.word(0usize)?)?,
+                operation: builtins.BuiltinOperation.from_code(x)?,
+                inputs: self.series(2usize, self.count(1usize)?)?,
+            },
             .dyn_cast => {
                 let n = self.count(5usize)?;
                 let evidence = self.word(1usize)?;

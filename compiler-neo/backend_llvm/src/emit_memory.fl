@@ -7,7 +7,7 @@ use backend.LlvmBackendErr;
 use emit_intrinsics.IntrinsicCall;
 use ir_helpers.{Operand, addr_of, kind_of}
 use llvm_kit.Access;
-use luna_iir.{IirInstId, IntrinsicOperation}
+use luna_iir.{IirInstId, HostOperation}
 use luna_pool.TermId;
 use std.prelude.*;
 use types.LlvmTypeKind;

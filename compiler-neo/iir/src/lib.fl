@@ -19,7 +19,7 @@ pub use pipeline.{
     CodegenOptionCase,
     DebugLevel,
     IirVerifyErr,
-    IntrinsicOperation,
+    HostOperation,
     LtoMode,
     VerificationSite,
     run_iir_opt_passes,
@@ -86,6 +86,7 @@ pub use views.{IirInstView, IirInstViewPayload, IirInstViewTag}
 use opt_tests;
 pub use discovery.{Discovered, certified_cleanup_count, certified_cleanup_target}
 pub use lower.lower_body;
+pub use host_projection.{HostProjectionErr, project_host, runtime_builtin}
 pub use lower_env.{append_carrier, install_witness_frame}
 pub use mono.{Instance, MAX_MONO_TYPE_DEPTH, MonoErr, MonoQueue, term_nesting_depth}
 pub use projection.field_type;

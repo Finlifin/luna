@@ -3,6 +3,7 @@
 //! `OpenInstanceKey` canonicalization, zero-copy `.flimg` mounted lanes, and
 //! `PtcWorld` / `LayoutWorld` / `TypeIdWorld` kernels.
 
+pub mod builtin_ids;
 pub mod display;
 pub mod handles;
 pub mod hash;
@@ -20,6 +21,7 @@ pub mod worlds;
 
 // ── Top-Level Canonical Re-exports (Cross-Document FCU API Contract) ─────────
 
+pub use builtin_ids::BuiltinAttrId;
 pub use display::{OpenInstanceKeyDisplay, RuntimeEnvDisplay, TermDisplay, TypeRefDisplay};
 pub use handles::{
     DeclId, DiagId, DiskDeclId, DiskRuntimeEnvId, DiskSymId, DiskTermId, ExtraSlice, FileId,

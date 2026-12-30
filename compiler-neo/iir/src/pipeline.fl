@@ -211,12 +211,12 @@ impl CodegenMethod {
     }
 }
 
-pub use luna_body_ir.IntrinsicOperation;
+pub use luna_host_ops.HostOperation;
 
 pub struct CodegenIntrinsic {
     pub family: DeclId,
     pub variant: u32,
-    pub operation: IntrinsicOperation,
+    pub operation: HostOperation,
 }
 
 derive Clone, Copy, Eq, Debug for CodegenIntrinsic;

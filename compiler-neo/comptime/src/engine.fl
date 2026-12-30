@@ -161,6 +161,7 @@ pub enum BuildReadOp {
 derive Clone, Copy, Eq, Debug for BuildReadOp;
 
 pub enum HostObserveReq {
+    resolve_intrinsic { family: DeclId, variant: u32 },
     read_text(SymId),
     intern_text(str),
     decl_attributes(DeclId),
@@ -196,6 +197,7 @@ pub enum HostObserveReq {
 derive Clone, Copy, Eq, Debug for HostObserveReq;
 
 pub enum HostObserveReply {
+    host_operation(luna_host_ops.HostOperation),
     enum_layout { repr: luna_pool.EnumRepr, members: Vec<TermId> },
     text(String),
     member_names(Vec<String>),

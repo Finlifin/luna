@@ -97,6 +97,7 @@ use native_lower_loops_tests;
 use native_lower_tests;
 use native_pipeline;
 use native_pipeline_codegen;
+use host_intrinsics;
 use native_pipeline_hydrate;
 use native_pipeline_lower;
 use native_pipeline_tests;

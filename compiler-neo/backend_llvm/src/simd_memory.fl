@@ -1,11 +1,11 @@
 use emit_fn.Writer;
 use emit_simd.{extract, insert, lane_index}
 use ir_helpers.{Operand, addr_of, kind_of}
-use luna_iir.IntrinsicOperation;
+use luna_iir.HostOperation;
 use std.prelude.*;
 use types.VectorShape;
 
-fn access(w: *Writer, op: IntrinsicOperation, shape: VectorShape, args: Slice<Operand>) -> Operand {
+fn access(w: *Writer, op: HostOperation, shape: VectorShape, args: Slice<Operand>) -> Operand {
     let ir = w.ir;
     let base = args[0usize].*;
     var address =

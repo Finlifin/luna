@@ -7,7 +7,7 @@ use arena.ArenaObjKind;
 use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
 use kernel.Vm;
 use luna_base.{DeclId, SymId}
-use luna_body_ir.IntrinsicOperation;
+use luna_body_ir.BuiltinOperation;
 use luna_pool.{RawTermTag, SemanticPool, TermId}
 use meta_session.{ProcessRequest, RuntimeInvocation}
 use std.prelude.*;
@@ -156,7 +156,7 @@ impl:invocations Vm {
 
     fn invoke_host(
         *self,
-        op: IntrinsicOperation,
+        op: BuiltinOperation,
         domain: TermId,
         args: *Vec<ComptimeVal>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {

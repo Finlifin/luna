@@ -74,7 +74,8 @@ impl WitnessCall {
 pub enum CallExpr {
     simple { callee: ExprId, arguments: ExtraSlice },
     general { callee: ExprId, arguments: ExtraSlice, environments: ExtraSlice, bindings: ExtraSlice },
-    intrinsic { family: DeclId, variant: u32, checked_op: ?u32, inputs: ExtraSlice },
+    intrinsic { family: DeclId, variant: u32, inputs: ExtraSlice },
+    builtin_call { binding: DeclId, operation: builtins.BuiltinOperation, inputs: ExtraSlice },
     dyn_cast {
         value: ExprId,
         iface: DeclId,

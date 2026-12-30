@@ -9,7 +9,7 @@ use engine.{
 }
 use execution_tests.{builder, ty}
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyIr, BodyIrBuilder, BodyOperand, ExprId, IntrinsicOperation, LocalMeta, RawOp}
+use luna_body_ir.{BodyIr, BodyIrBuilder, BodyOperand, ExprId, BuiltinOperation, LocalMeta, RawOp}
 use luna_pool.{RawTermTag, SemanticPool, TermId}
 use meta_session.{FrozenFunction, IirParameter, MetaSession, PatternConstant}
 use std.prelude.*;
@@ -37,15 +37,14 @@ fn evaluate(
     }
 }
 
-fn call(b: *BodyIrBuilder, op: IntrinsicOperation, args: Slice<ExprId>, result: TermId) -> ExprId {
+fn call(b: *BodyIrBuilder, op: BuiltinOperation, args: Slice<ExprId>, result: TermId) -> ExprId {
     var fields = Vec<BodyOperand>.new();
     fields.push(.decl(DeclId.new(3u32).unwrap()));
-    fields.push(.word(0u32));
     fields.push(.word(args.len().as(u32)));
     for i in 0usize..args.len() {
         fields.push(.expr(args[i].*));
     }
-    b.packet_expr(RawOp.intrinsic_op, .word(op.code()), fields.as_slice(), ty(result)).unwrap()
+    b.packet_expr(RawOp.builtin_op, .word(op.code()), fields.as_slice(), ty(result)).unwrap()
 }
 
 fn snapshot(pool: *SemanticPool) -> MetaSession {
@@ -64,7 +63,7 @@ fn snapshot(pool: *SemanticPool) -> MetaSession {
 
 test iir_snapshots_check_identity_and_materialize_each_query_in_both_tiers {
     let ops = [
-        IntrinsicOperation.iir_verify_handle,
+        BuiltinOperation.iir_verify_handle,
         .iir_func_symbol,
         .iir_func_return_type,
         .iir_func_body_sexpr,

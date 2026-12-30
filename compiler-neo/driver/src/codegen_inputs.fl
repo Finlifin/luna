@@ -11,7 +11,7 @@ use luna_iir.{
     IirInstId,
     IirInstView,
     IirUnit,
-    IntrinsicOperation,
+    HostOperation,
     RawIirOp,
 }
 use luna_pool.{NicheKind, TermId}
@@ -351,16 +351,16 @@ fn collect_intrinsics(
 ) -> !DriverErr void {
     for i in 0usize..unit.inst_count() {
         let id = IirInstId.new(i.as(u32)).unwrap();
-        continue while unit.op_of(id) != RawIirOp.intrinsic_op;
+        continue while unit.op_of(id) != RawIirOp.host_op;
 
         let view = IirInstView<.unit = unit> { id: id }
-        let .intrinsic(call) = view else { return error DriverErr.CompilationFailed; }
+        let .host_call(call) = view else { return error DriverErr.CompilationFailed; }
         return error DriverErr.CompilationFailed while call.bindings.len() != 4u32;
 
         let start = call.bindings.start_usize();
         let variant = unit.extra_slice()[start + 1usize].*;
         let code = unit.extra_slice()[start + 2usize].*;
-        let operation = IntrinsicOperation.from_code(code).ok_or(DriverErr.CompilationFailed)!;
+        let operation = HostOperation.from_code(code).ok_or(DriverErr.CompilationFailed)!;
         if needs_context is required? do {
             if operation matches .cont_ev_capture_slice or .cont_ev_swap_ancestor or .cont_resume_raw {
                 required.* = true;
@@ -409,13 +409,13 @@ test resolved_intrinsics_collapse_duplicates_and_reject_conflicting_bindings {
     let variants = [5u32, 2u32, 5u32, 5u32];
     for i in 0usize..variants.len() {
         let op = if i == 0usize or i == 2usize {
-            IntrinsicOperation.count_ones
+            HostOperation.count_ones
         } else {
-            IntrinsicOperation.leading_zeros
+            HostOperation.leading_zeros
         }
         let packet = [7u32, variants[i].*, op.code(), 0u32];
         let data = unit.encode(values.as_slice(), packet.as_slice());
-        unit.root = unit.append(RawIirOp.intrinsic_op, data, ty, env, span);
+        unit.root = unit.append(RawIirOp.host_op, data, ty, env, span);
         var rows = Vec<CodegenIntrinsic>.new();
         let result = collect_intrinsics(unit.ref, rows.ref);
         if i == 3usize {
@@ -423,7 +423,7 @@ test resolved_intrinsics_collapse_duplicates_and_reject_conflicting_bindings {
         } else {
             result.unwrap();
             std.panic.assert_eq(rows.len(), (i + 1usize).min(2usize));
-            std.panic.assert_eq(rows[rows.len() - 1usize].operation.*, IntrinsicOperation.count_ones);
+            std.panic.assert_eq(rows[rows.len() - 1usize].operation.*, HostOperation.count_ones);
         }
     }
 }

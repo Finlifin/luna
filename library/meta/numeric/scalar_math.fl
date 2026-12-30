@@ -1,4 +1,5 @@
 use builtin.*;
+use numeric.bindings.comptime_intrinsic_scalar;
 
 {-
   meta.math provides comptime counterparts of builtin.math scalar operations.
@@ -9,6 +10,7 @@ use builtin.*;
 -}
 pub mod target {
     ^attrs.compilation.intrinsic_enum
+    ^comptime_intrinsic_scalar
     pub enum Scalar {
         fma,
         sqrt,

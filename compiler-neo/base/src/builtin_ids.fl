@@ -1,0 +1,86 @@
+{-
+    Closed compiler-recognized `'builtin` identity tags for host/comptime
+    intrinsic enum families and language-item declaration anchors.
+
+    Wire codes match Stage-0 (`compiler/semantic_pool/src/builtin_ids.rs`):
+    - `1..=99`   : Host / comptime intrinsic enum identities
+    - `200..=399`: Builtin language-item declaration anchors
+-}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum BuiltinAttrId {
+    host_intrinsic_scalar = 1,
+    host_intrinsic_memory = 2,
+    host_intrinsic_atomic = 3,
+    host_intrinsic_control = 4,
+    host_intrinsic_continuation = 5,
+    comptime_intrinsic_scalar = 6,
+    host_intrinsic_system = 7,
+    host_intrinsic_x86 = 8,
+    host_intrinsic_aarch64 = 9,
+    host_intrinsic_llvm_simd = 10,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for BuiltinAttrId;
+
+unsafe impl Send for BuiltinAttrId {}
+
+unsafe impl Sync for BuiltinAttrId {}
+
+impl BuiltinAttrId {
+    pub fn from_builtin_sym(name: str) -> ?Self {
+        name match {
+            "host_intrinsic_scalar" => Self.host_intrinsic_scalar,
+            "host_intrinsic_memory" => Self.host_intrinsic_memory,
+            "host_intrinsic_atomic" => Self.host_intrinsic_atomic,
+            "host_intrinsic_control" => Self.host_intrinsic_control,
+            "host_intrinsic_continuation" => Self.host_intrinsic_continuation,
+            "comptime_intrinsic_scalar" => Self.comptime_intrinsic_scalar,
+            "host_intrinsic_linux_system" => Self.host_intrinsic_system,
+            "host_intrinsic_x86" => Self.host_intrinsic_x86,
+            "host_intrinsic_aarch64" => Self.host_intrinsic_aarch64,
+            "host_intrinsic_llvm_simd" => Self.host_intrinsic_llvm_simd,
+            _ => null,
+        }
+    }
+
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+
+    pub fn from_code(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn is_intrinsic_family(self) -> bool {
+        self matches
+            .host_intrinsic_scalar
+            or .host_intrinsic_memory
+            or .host_intrinsic_atomic
+            or .host_intrinsic_control
+            or .host_intrinsic_continuation
+            or .comptime_intrinsic_scalar
+            or .host_intrinsic_system
+            or .host_intrinsic_x86
+            or .host_intrinsic_aarch64
+            or .host_intrinsic_llvm_simd
+    }
+
+    pub pure fn is_comptime_intrinsic_family(self) -> bool {
+        self matches .comptime_intrinsic_scalar or .host_intrinsic_scalar
+    }
+
+    pub fn intrinsic_family_name(self) -> ?str {
+        self match {
+            .host_intrinsic_scalar or .comptime_intrinsic_scalar => "Scalar",
+            .host_intrinsic_memory => "Memory",
+            .host_intrinsic_atomic => "Atomic",
+            .host_intrinsic_control => "Control",
+            .host_intrinsic_continuation => "Continuation",
+            .host_intrinsic_system => "System",
+            .host_intrinsic_x86 => "X86",
+            .host_intrinsic_aarch64 => "AArch64",
+            .host_intrinsic_llvm_simd => "LlvmSimd",
+        }
+    }
+}

@@ -1040,6 +1040,15 @@ fn lower_verified(
         },
     }
 
+    luna_iir.project_host(fc, unit.ref, verification.ref)! {
+        e => return error failure(
+            fc, id, "host intrinsic selection", e.description(),
+            .code = diag_codes.PipelineRule.unsupported_intrinsic.diagnostic(),
+            .at = verification.span,
+            .help = "check the operation declaration, target architecture, inputs and explicit output type",
+        ),
+    }
+    gate(fc, unit.ref, "host IIR verification")!;
     ensure_emitted_callees_for_codegen(fc, unit.ref, bindings)!;
     queue.discover_references(item, body, unit.ref, edges.ref)! {
         e => return error failure(fc, id, "function reference discovery", e.description()),

@@ -642,7 +642,7 @@ test stack_origins_opaque_aggregate {
 }
 
 fn pointer_access(
-    op: luna_body_ir.IntrinsicOperation,
+    op: luna_host_ops.HostOperation,
     output: TermId,
     .operand: TermId = TermId.ty_usize,
 ) -> !VerifyErr u8 {
@@ -654,6 +654,7 @@ fn pointer_access(
     let base = b.local_read(p).unwrap();
     var packet = Vec<BodyOperand>.new();
     packet.push(.decl(owner));
+    std.panic.assert(fc.ref.host_bindings.bind(owner, 1u32, op));
     packet.push(.word(1u32));
     packet.push(.word(op.arity().as(u32)));
     packet.push(.expr(base));
@@ -663,7 +664,7 @@ fn pointer_access(
     }
     let value =
         b
-            .packet_expr(RawOp.intrinsic_op, .word(op.code()), packet.as_slice(), TypeRef.pure_core(output))
+            .packet_expr(RawOp.intrinsic_op, .absent, packet.as_slice(), TypeRef.pure_core(output))
             .unwrap();
     let body = b.finish(value).unwrap();
     let graph = build_cfg(body.ref).unwrap();
@@ -716,12 +717,13 @@ fn representation_access(index_type: TermId) -> !VerifyErr u8 {
     let base = b.local_read(p).unwrap();
     let offset = b.push_expr(RawOp.lit_u64, 0u64, TypeRef.pure_core(index_type));
     let packet = [BodyOperand.decl(owner), .word(1u32), .word(2u32), .expr(base), .expr(offset)];
-    let op = luna_body_ir.IntrinsicOperation.mem_representation_byte;
+    let op = luna_host_ops.HostOperation.mem_representation_byte;
+    std.panic.assert(fc.ref.host_bindings.bind(owner, 1u32, op));
     let read =
         b
             .packet_expr(
                 RawOp.intrinsic_op,
-                .word(op.code()),
+                .absent,
                 packet.as_slice(),
                 TypeRef.pure_core(TermId.ty_u8),
             )
@@ -762,16 +764,17 @@ test checked_scalar_calls_preserve_purity_without_certifying_foreign_stack_use {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let t = TypeRef.pure_core(TermId.ty_u32);
     let ops = [
-        luna_body_ir.IntrinsicOperation.from_names("Scalar", "ctpop").unwrap(),
-        luna_body_ir.IntrinsicOperation.bit_or,
-        luna_body_ir.IntrinsicOperation.mem_raw_read,
+        luna_host_ops.HostOperation.from_names("Scalar", "ctpop").unwrap(),
+        luna_host_ops.HostOperation.bit_or,
+        luna_host_ops.HostOperation.mem_raw_read,
     ];
     for i in 0usize..ops.len() {
         let owner = fc.decls.add();
         var b = BodyIrBuilder.new(owner);
         let x = b.push_expr(RawOp.lit_u64, 3u64, t);
         let packet = [BodyOperand.decl(owner), .word(5u32), .word(1u32), .expr(x)];
-        let call = b.packet_expr(RawOp.intrinsic_op, .word(ops[i].code()), packet.as_slice(), t).unwrap();
+        std.panic.assert(fc.ref.host_bindings.bind(owner, 5u32, ops[i].*));
+        let call = b.packet_expr(RawOp.intrinsic_op, .absent, packet.as_slice(), t).unwrap();
         let root = b.push_expr(RawOp.unsafe_scope, call.raw_u32().as(u64), t);
         let body = b.finish(root).unwrap();
         let graph = build_cfg(body.ref).unwrap();
@@ -1242,7 +1245,7 @@ test vector_memory_intrinsics_observe_external_storage_even_with_integer_address
     let address = TypeRef.pure_core(TermId.ty_usize);
     let unit = TypeRef.pure_core(TermId.ty_void);
     let tests = [
-        luna_body_ir.IntrinsicOperation.simd_load_aligned,
+        luna_host_ops.HostOperation.simd_load_aligned,
         .simd_store_unaligned,
         .simd_masked_load,
         .simd_masked_store,
@@ -1256,6 +1259,7 @@ test vector_memory_intrinsics_observe_external_storage_even_with_integer_address
         let dst = b.push_expr(RawOp.lit_u64, 0u64, address);
         var packet = Vec<BodyOperand>.new();
         packet.push(.decl(owner));
+        std.panic.assert(fc.ref.host_bindings.bind(owner, i.as(u32), op));
         packet.push(.word(i.as(u32)));
         packet.push(.word(op.arity().as(u32)));
         packet.push(.expr(dst));
@@ -1267,7 +1271,7 @@ test vector_memory_intrinsics_observe_external_storage_even_with_integer_address
             packet.push(.expr(b.local_read(slot).unwrap()));
         }
         let output = if load { v } else { unit }
-        let call = b.packet_expr(RawOp.intrinsic_op, .word(op.code()), packet.as_slice(), output).unwrap();
+        let call = b.packet_expr(RawOp.intrinsic_op, .absent, packet.as_slice(), output).unwrap();
         let root = b.push_expr(RawOp.unsafe_scope, call.raw_u32().as(u64), output);
         let body = b.finish(root).unwrap();
         let graph = build_cfg(body.ref).unwrap();

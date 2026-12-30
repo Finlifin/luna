@@ -1233,15 +1233,16 @@ test checked_rawtermtag_wire_codes {
     std.panic.assert_eq(RawTermTag.runtime_global_addr.code(), 73u8);
     std.panic.assert_eq(RawTermTag.primitive_application.code(), 74u8);
     std.panic.assert_eq(RawTermTag.normal_argument.code(), 75u8);
+    std.panic.assert_eq(RawTermTag.val_builtin_attr.code(), 76u8);
     std.panic.assert_eq(Type.size_of(RawTermTag), 1usize);
     std.panic.assert_eq(RawTermTag.val_store_handle.code(), 71u8);
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawTermTag.try_from(code) is op? do {
-            std.panic.assert(i < 76usize and code != 10u8 and code != 20u8);
+            std.panic.assert(i < 77usize and code != 10u8 and code != 20u8);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 76usize or code == 10u8 or code == 20u8);
+            std.panic.assert(i >= 77usize or code == 10u8 or code == 20u8);
         }
     }
 }

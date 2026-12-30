@@ -12,19 +12,26 @@ use luna_body_ir.{BodyIr, BodyIrBuilder, BodyOperand, ExprId, LocalMeta, RawOp, 
 use luna_pool.{SemanticPool, TermId, TypeRef}
 use std.prelude.*;
 
-fn eval(pool: *SemanticPool, body: *BodyIr, bc: bool, budget: VmBudget) -> !ComptimeErr TermId {
+fn eval(pool: *SemanticPool, body: *BodyIr, bc: bool, budget: VmBudget, .bindings: ?*luna_host_ops.HostBindings = null) -> !ComptimeErr TermId {
     let args = Vec<TermId>.new();
     if bc {
         let code = compile_body_to_bc(body)!;
         return eval_bytecode(pool, code.ref, args.as_slice(), budget.ref)# {
-            comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+            comptime_host_observe(req, k) => resume test_observe(req, bindings),
             comptime_side_effect(_op) => error ComptimeErr.HostFailed,
         }
     }
     eval_tier0(pool, body, args.as_slice(), budget.ref)# {
-        comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        comptime_host_observe(req, k) => resume test_observe(req, bindings),
         comptime_side_effect(_op) => error ComptimeErr.HostFailed,
     }
+}
+
+fn test_observe(req: engine.HostObserveReq, bindings: ?*luna_host_ops.HostBindings) -> engine.HostObserveReply {
+    let .resolve_intrinsic { family, variant } = req else { return .rejected(.HostFailed); }
+    let table? = bindings else { return .rejected(.UnsupportedOp); }
+    let op? = table.resolve(family, variant) else { return .rejected(.UnsupportedOp); }
+    .host_operation(op)
 }
 
 fn builder() -> BodyIrBuilder = BodyIrBuilder.new(DeclId.new(3u32).unwrap());
@@ -983,7 +990,7 @@ test destructure_projects_only_selected_alternatives_and_runs_guard_once {
 
 test checked_intrinsics_keep_width_and_wrap_only_when_requested {
     let operations = [
-        luna_body_ir.IntrinsicOperation.count_ones,
+        luna_host_ops.HostOperation.count_ones,
         .wrapping_add,
         .bit_xor,
         .wrapping_shl,
@@ -1008,10 +1015,13 @@ test checked_intrinsics_keep_width_and_wrap_only_when_requested {
         let all = items.as_slice();
         let args = all.slice(0usize, unary.select(4usize, 5usize)).unwrap();
         let op = operations[j].*;
-        let root = b.packet_expr(RawOp.intrinsic_op, .word(op.code()), args, t).unwrap();
+        let root = b.packet_expr(RawOp.intrinsic_op, .absent, args, t).unwrap();
         let body = b.finish(root).unwrap();
+        var bindings = luna_host_ops.HostBindings.new();
+        std.panic.assert(bindings.ref.bind(DeclId.new(3u32).unwrap(), j.as(u32), op));
         for k in 0usize..2usize {
-            let result = eval(pool.ref, body.ref, k != 0usize, VmBudget.default_budget());
+            std.panic.assert(eval(pool.ref, body.ref, k != 0usize, VmBudget.default_budget()) matches error ComptimeErr.UnsupportedOp);
+            let result = eval(pool.ref, body.ref, k != 0usize, VmBudget.default_budget(), .bindings = bindings.ref);
             if op == .bit_left {
                 std.panic.assert(result matches error ComptimeErr.IntegerOverflow);
             } else {

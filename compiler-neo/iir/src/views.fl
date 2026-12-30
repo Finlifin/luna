@@ -81,6 +81,8 @@ pub enum IirInstViewTag {
     call_direct,
     call_indirect,
     intrinsic,
+    builtin_call,
+    host_call,
     dyn_cast,
     dyn_call,
     tuple_value,
@@ -167,7 +169,7 @@ pub pure comptime fn IirInstViewPayload(tag: Symbol) -> Type {
         or .read_ptr
         or .optional_present
         or .effect_resume => IirInstId,
-        .call_direct or .intrinsic => Call,
+        .call_direct or .intrinsic or .builtin_call or .host_call => Call,
         .dyn_cast => DynamicCast,
         .dyn_call => DynamicCall,
         .call_indirect => Indirect,
@@ -549,7 +551,7 @@ impl Reader {
             .dyn_cast => self.dynamic_cast().is_some(),
             .dyn_call => self.dynamic_call().is_some(),
 
-            .call_direct or .intrinsic_op or .variant_unit or .variant_op or .union_init => index,
+            .call_direct or .host_op or .intrinsic_op or .builtin_op or .variant_unit or .variant_op or .union_init => index,
             .call_indirect or .closure or .effect_computation or .effect_run => n >= 1usize,
             .effect_handle =>
                 n >= 1usize
@@ -655,6 +657,8 @@ impl Reader {
 
             .call_direct => .call_direct,
             .call_indirect => .call_indirect,
+            .host_op => .host_call,
+            .builtin_op => .builtin_call,
             .intrinsic_op => .intrinsic,
 
             .dyn_cast => .dyn_cast,
@@ -770,8 +774,7 @@ fn payload(r: *Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
             or tag == .optional_present
             or tag == .effect_resume => r.first(),
         tag == .call_direct
-            or tag
-                == .intrinsic =>
+            or tag == .intrinsic or tag == .builtin_call or tag == .host_call =>
             Call { target: r.decl(), arguments: r.parts.*.inputs, bindings: r.parts.*.aux },
         tag == .dyn_cast => r.dynamic_cast().unwrap(),
         tag == .dyn_call => r.dynamic_call().unwrap(),

@@ -15,7 +15,7 @@ use abi.{
 use errors.Aarch64CodegenErr;
 use fixup.{LabelId, MachSymId}
 use isa.{BarrierDomain, PrefetchOp}
-use luna_body_ir.IntrinsicOperation;
+use luna_host_ops.HostOperation;
 use luna_flow_ir.{
     FLOW_RET_ABI_GPRS,
     FLOW_RET_ABI_HFA,
@@ -34,10 +34,10 @@ use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use tpde_ctx.{TpdeCtx, map_enc, map_enc_only, preg_to_gpr}
 
--- Sentinel `aux[0]` tag identifying inline AArch64 hardware intrinsics (`aux[1]` = `IntrinsicOperation.code()`).
+-- Sentinel `aux[0]` tag identifying inline AArch64 hardware intrinsics (`aux[1]` = `HostOperation.code()`).
 use luna_flow_ir.FLOW_INTRINSIC_AARCH64_MAGIC;
 
-pure fn svc_arg_count(op: IntrinsicOperation) -> ?usize {
+pure fn svc_arg_count(op: HostOperation) -> ?usize {
     op match {
         .aarch64_svc0 => 0usize,
         .aarch64_svc1 => 1usize,
@@ -88,7 +88,7 @@ where
 
     fn try_emit_cache_or_prefetch_body(
         *self,
-        op: IntrinsicOperation,
+        op: HostOperation,
         pr: Gpr64,
     ) -> ![AllocErr, Aarch64CodegenErr] void {
         op match {
@@ -117,7 +117,7 @@ where
             return;
         }
         let op_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
-        let op? = IntrinsicOperation.from_code(op_raw) else {
+        let op? = HostOperation.from_code(op_raw) else {
             return error Aarch64CodegenErr.UnsupportedFlowOp;
         }
 

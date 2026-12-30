@@ -71,6 +71,7 @@ impl MergedObject {
 
     fn apply(*self, fc: *Fcu, value: TermId, site: HirNodeId) -> !ElabErr void {
         let pool = fc.pool;
+        return while pool.tag_of(value) == RawTermTag.val_builtin_attr;
         return error ElabErr.InvalidType while pool.tag_of(value) != RawTermTag.val_record;
         let count = pool.extra_word(value, 0usize).ok_or(ElabErr.InvalidType)!.as(usize);
         return error ElabErr.InvalidType while pool.extra_slice(value).len_usize()
@@ -466,6 +467,7 @@ struct Attributes {
     abi: ?SymId = null,
     value_receiver: bool = false,
     intrinsic_enum: bool = false,
+    builtin_anchor: ?luna_base.BuiltinAttrId = null,
     enum_base: ?TermId = null,
     enum_width: ?u32 = null,
     discrete: bool = false,
@@ -1218,14 +1220,116 @@ fn field_alignment(b: *Binder, id: HirNodeId, kind: NominalKind) -> !ElabErr ?u3
     found.alignment
 }
 
+-- Resolve an attribute expression strictly through `'builtin` bindings
+-- (`RawTermTag.val_builtin_attr` or a `.sym'builtin` const chain). Never inspects
+-- package names, module paths, or raw `__flurry_*` keys.
+pub fn resolve_builtin_attr(
+    fc: *Fcu,
+    input: UnitInput,
+    expr: HirNodeId,
+) -> ?luna_base.BuiltinAttrId {
+    var current: ?DeclId = input.resolved(expr);
+    if current.is_none() {
+        let kind? = tag(input, expr) else { return null; }
+        if kind matches .resolved_def or .path {
+            if input.hir.node(expr)?.name is sym? do {
+                current = sigs.reference(fc, input, expr, sym);
+            }
+        }
+    }
+    var decl = current?;
+    for _ in 0usize..8usize {
+        if fc.const_value(decl) is ok_val! do {
+            if ok_val is frozen? do {
+                let term = frozen.term();
+                if fc.pool.tag_of(term) == RawTermTag.val_builtin_attr {
+                    return luna_base.BuiltinAttrId.from_code(fc.pool.extra_word(term, 0usize)?);
+                }
+            }
+        }
+        if ingest.compiler_symbol(input, decl) is sym? do {
+            return luna_base.BuiltinAttrId.from_builtin_sym(fc.strings.get(sym)?);
+        }
+        let source? = input.for_decl(decl) else { return null; }
+        let owner? = source.owner(decl) else { return null; }
+        return null while owner.item_tag != .const_def;
+        let body? = owner.body else { return null; }
+        var next: ?DeclId = source.resolved(body);
+        if next.is_none() {
+            if tag(source, body) is bkind? do {
+                if bkind matches .resolved_def or .path {
+                    if source.hir.node(body)?.name is sym? do {
+                        next = sigs.reference(fc, source, body, sym);
+                    }
+                }
+            }
+        }
+        decl = next?;
+    }
+    null
+}
+
+-- Observe a declaration's `'builtin` anchor directly from published/mounted
+-- metadata or its unresolved HIR prefix attributes. Never checks package or path.
+pub fn decl_builtin_anchor(
+    fc: *Fcu,
+    input: UnitInput,
+    decl: DeclId,
+) -> ?luna_base.BuiltinAttrId {
+    if fc.metadata(decl) is meta! do {
+        if meta.builtin_anchor is anchor? do {
+            return anchor;
+        }
+    }
+    let source? = input.for_decl(decl) else { return null; }
+    let owner? = source.owner(decl) else { return null; }
+    for i in 0usize..owner.attrs.len_usize() {
+        let attr = source.hir.edge(owner.attrs, i)?;
+        let expr = source.hir.child(attr, 0usize)?;
+        if resolve_builtin_attr(fc, source, expr) is id? do {
+            if id.is_intrinsic_family() {
+                return id;
+            }
+        }
+    }
+    null
+}
+
+fn apply_builtin_attr(
+    b: *Binder,
+    attributes: *Attributes,
+    attr: HirNodeId,
+    .fn_type: bool = false,
+) -> !ElabErr bool {
+    let input = b.input.*;
+    let fc = b.fc.*;
+    let node = b.child(attr, 0usize)!;
+    let called = tag(input, node) == .call;
+    let target = if called { b.child(node, 0usize)! } else { node }
+    let id? = resolve_builtin_attr(fc, input, target) else { return false; }
+    let owner = b.owner.*;
+    if id.is_intrinsic_family() {
+        return error ElabErr.InvalidDeclaration while called
+            or fn_type
+            or attributes.builtin_anchor.*.is_some()
+            or owner.item_tag != .enum_def;
+        attributes.builtin_anchor.* = id;
+        return true;
+    }
+    false
+}
+
 fn read(b: *Binder) -> !ElabErr Attributes {
     var result = Attributes {}
     let owner = b.owner.*;
     return result while owner.attrs.is_empty();
-    let pkg? = package_for(b.input.*) else { return result; }
+    let pkg = package_for(b.input.*);
     for i in 0usize..owner.attrs.len_usize() {
         let node = b.input.hir.*.edge(owner.attrs, i).unwrap();
-        apply(b, result.ref, pkg, node)!;
+        continue while apply_builtin_attr(b, result.ref, node)!;
+        if pkg is attrs_pkg? do {
+            apply(b, result.ref, attrs_pkg, node)!;
+        }
     }
     if result.inline_always {
         if result.target_features is tf? do {

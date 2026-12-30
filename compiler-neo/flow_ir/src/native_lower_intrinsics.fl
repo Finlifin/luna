@@ -1,5 +1,5 @@
 {-
-    `luna_flow_ir.native_lower_intrinsics` — Categorized `IntrinsicOperation` and
+    `luna_flow_ir.native_lower_intrinsics` — Categorized `HostOperation` and
     `X86` architectural lowering (`impl:intrinsics`):
     - Narrow-width-exact wrapping arithmetic, shift-count masking, and `8/16/32/64`-bit
       `popcnt`/`tzcnt`/`lzcnt`/`bswap` bitops;
@@ -15,7 +15,7 @@
 use luna_base.ItemRelSpan;
 use errors.LoweringErr;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
-use luna_body_ir.IntrinsicOperation;
+use luna_host_ops.HostOperation;
 use luna_iir.{Call, IirInstId}
 use luna_pool.{RawTermTag, TermId, TypeId}
 use native_lower.{
@@ -27,8 +27,6 @@ use native_lower.{
     is_signed_narrow_int,
     is_void_or_unit_term,
     layout_type_size_bytes,
-    syscall_stub_name_for_arity,
-    syscall_stub_name_for_decl_name,
     unsigned_narrow_mask,
 }
 use native_lower_wide.wide_integer;
@@ -95,7 +93,7 @@ pub const CONT_CF_ANSWER_BYTES_OFF: i32 = 192i32;
 pub const CONT_CF_CHILD_OFF: i32 = 208i32;
 pub const CONT_CF_ORIGIN_THREAD_OFF: i32 = 240i32;
 
-pure fn intrinsic_wrapping_binop(op: IntrinsicOperation) -> ?FlowIntBinOp {
+pure fn intrinsic_wrapping_binop(op: HostOperation) -> ?FlowIntBinOp {
     op match {
         .wrapping_add => FlowIntBinOp.int_add,
         .wrapping_sub => FlowIntBinOp.int_sub,
@@ -109,7 +107,7 @@ pure fn intrinsic_wrapping_binop(op: IntrinsicOperation) -> ?FlowIntBinOp {
     }
 }
 
-pure fn intrinsic_unary_bitop(op: IntrinsicOperation) -> ?FlowIntBinOp {
+pure fn intrinsic_unary_bitop(op: HostOperation) -> ?FlowIntBinOp {
     op match {
         .count_ones => FlowIntBinOp.bit_popcnt,
         .trailing_zeros or .x86_bmi1_tzcnt64 => FlowIntBinOp.bit_tzcnt,
@@ -121,7 +119,7 @@ pure fn intrinsic_unary_bitop(op: IntrinsicOperation) -> ?FlowIntBinOp {
     }
 }
 
-pure fn intrinsic_rt_mem_symbol(op: IntrinsicOperation) -> ?str {
+pure fn intrinsic_rt_mem_symbol(op: HostOperation) -> ?str {
     op match {
         .copy_memory => "flurry_memcpy",
         .move_memory => "flurry_memmove",
@@ -252,7 +250,7 @@ impl:intrinsics FlowLowerer {
     fn lower_atomic_cas_rmw(
         *self,
         rid: FlowRegionId,
-        op: IntrinsicOperation,
+        op: HostOperation,
         ptr_v: FlowValId,
         rhs_v: FlowValId,
         width_b: u32,
@@ -373,7 +371,7 @@ impl:intrinsics FlowLowerer {
     fn try_lower_intrinsic_atomic(
         *self,
         rid: FlowRegionId,
-        op: IntrinsicOperation,
+        op: HostOperation,
         call: Call,
         args: Slice<FlowValId>,
         ty: TypeId,
@@ -538,7 +536,7 @@ impl:intrinsics FlowLowerer {
     fn try_lower_intrinsic_scalar(
         *self,
         rid: FlowRegionId,
-        op: IntrinsicOperation,
+        op: HostOperation,
         call: Call,
         args: Slice<FlowValId>,
         ty: TypeId,
@@ -1011,7 +1009,7 @@ impl:intrinsics FlowLowerer {
     fn try_lower_intrinsic_float_math(
         *self,
         rid: FlowRegionId,
-        op: IntrinsicOperation,
+        op: HostOperation,
         args: Slice<FlowValId>,
         ty: TypeId,
         span: ItemRelSpan,
@@ -1298,7 +1296,7 @@ impl:intrinsics FlowLowerer {
     fn try_lower_intrinsic_float_bits(
         *self,
         rid: FlowRegionId,
-        op: IntrinsicOperation,
+        op: HostOperation,
         call: Call,
         args: Slice<FlowValId>,
         ty: TypeId,
@@ -1609,7 +1607,7 @@ impl:intrinsics FlowLowerer {
     fn lower_intrinsic_overflow_arith(
         *self,
         rid: FlowRegionId,
-        op: IntrinsicOperation,
+        op: HostOperation,
         call: Call,
         a: FlowValId,
         b: FlowValId,
@@ -2129,7 +2127,7 @@ impl:intrinsics FlowLowerer {
     fn try_lower_intrinsic_simd_mem(
         *self,
         rid: FlowRegionId,
-        op: IntrinsicOperation,
+        op: HostOperation,
         call: Call,
         args: Slice<FlowValId>,
         ty: TypeId,
@@ -2350,7 +2348,7 @@ impl:intrinsics FlowLowerer {
     fn simd_lane_mask(
         *self,
         rid: FlowRegionId,
-        op: IntrinsicOperation,
+        op: HostOperation,
         args: Slice<FlowValId>,
         elem: TermId,
         lb: u32,
@@ -2538,7 +2536,7 @@ impl:intrinsics FlowLowerer {
     fn try_lower_intrinsic_simd_alu(
         *self,
         rid: FlowRegionId,
-        op: IntrinsicOperation,
+        op: HostOperation,
         call: Call,
         args: Slice<FlowValId>,
         ty: TypeId,
@@ -3227,7 +3225,7 @@ impl:intrinsics FlowLowerer {
     fn try_lower_intrinsic_str_or_mem(
         *self,
         rid: FlowRegionId,
-        op: IntrinsicOperation,
+        op: HostOperation,
         call: Call,
         args: Slice<FlowValId>,
         ty: TypeId,
@@ -3400,7 +3398,7 @@ impl:intrinsics FlowLowerer {
     fn try_lower_intrinsic_cont_or_control(
         *self,
         rid: FlowRegionId,
-        op: IntrinsicOperation,
+        op: HostOperation,
         args: Slice<FlowValId>,
         ty: TypeId,
         span: ItemRelSpan,
@@ -3946,35 +3944,13 @@ impl:intrinsics FlowLowerer {
         }
         let extra = self.unit.*.extra_slice();
         let bstart = call.bindings.start_usize();
-        let target_decl_name = self.fc.*.metadata(call.target) match {
-            dmeta! => self.fc.*.strings.get(dmeta.name).unwrap_or(""),
-            error _ => "",
-        }
-        let is_x86 = target_decl_name == "X86";
-        let is_scalar = target_decl_name == "Scalar";
-
-        -- Prefer the resolved operation. Older packets only carry the
-        -- intrinsic enum's variant index. Decode that form once here.
-        let op_opt: ?IntrinsicOperation = if call.bindings.len() >= 3u32 {
-            IntrinsicOperation.from_code(extra[bstart + 2usize].*)
-        } else if is_x86 and call.bindings.len() == 2u32 {
-            let index = extra[bstart + 1usize].*;
-            if syscall_stub_name_for_arity(index) is stub_name? do {
-                let sym = self.runtime_symbol(stub_name)!;
-                return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst);
-            }
-            index match {
-                7u32 => .x86_pause,
-                8u32 => .x86_rdtsc,
-                9u32 => .x86_lfence,
-                10u32 => .x86_sfence,
-                11u32 => .x86_mfence,
-                12u32 => .x86_prefetch_t0,
-                _ => null,
-            }
+        let op_opt = if self.unit.*.op_of(inst) == luna_iir.RawIirOp.builtin_op {
+            luna_iir.runtime_builtin(self.unit.*, call)
         } else {
-            null
+            return error LoweringErr.InvalidLowering while call.bindings.len() != 4u32;
+            HostOperation.from_code(extra[bstart + 2usize].*)
         }
+        return error LoweringErr.InvalidLowering while op_opt.is_none() or op_opt.unwrap().arity() != args.len();
         if op_opt is xop? do {
             let direct_sc: ?str = xop match {
                 .x86_syscall0 => "flurry_syscall0",
@@ -4101,17 +4077,6 @@ impl:intrinsics FlowLowerer {
                 return fv;
             }
         }
-        if target_decl_name == "pause" {
-            return self.emit_cpu_hint_packet(rid, .pause, null, 0i32, span, inst);
-        }
-        if target_decl_name == "prefetch_t0" and args.len() >= 1usize {
-            return self.emit_cpu_hint_packet(rid, .prefetch_t0, args[0usize].*, 0i32, span, inst);
-        }
-        if syscall_stub_name_for_decl_name(target_decl_name) is stub_name? do {
-            let sym = self.runtime_symbol(stub_name)!;
-            return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst);
-        }
-
         if op_opt is op? do {
             let atom_v = self.try_lower_intrinsic_atomic(rid, op, call, args.as_slice(), ty, span, inst)!;
             if atom_v is v? do {
@@ -4143,56 +4108,15 @@ impl:intrinsics FlowLowerer {
             }
         }
 
-        if is_x86 or (op_opt.is_some() and op_opt.unwrap().family() == "X86") {
-            let detail = if op_opt is op? do { op.member() } else { "unknown X86 variant" }
-            luna_fcu
-                .report_codegen_failure(
-                    self.fc.*,
-                    self.unit.*.key.decl.*,
-                    "native X86 intrinsic lowering",
-                    detail,
-                    .at = span,
-                );
-            return error LoweringErr.InvalidLowering;
-        }
-
-        if is_scalar or (op_opt.is_some() and op_opt.unwrap().family() == "Scalar") {
-            let detail = if op_opt is op? do { op.member() } else { "unknown Scalar variant" }
-            luna_fcu
-                .report_codegen_failure(
-                    self.fc.*,
-                    self.unit.*.key.decl.*,
-                    "native scalar intrinsic lowering",
-                    detail,
-                    .at = span,
-                );
-            return error LoweringErr.InvalidLowering;
-        }
-        let target_sym = self.lookup_decl_symbol(call.target);
-        let imp_idx = self.intern_import(target_sym);
-        let st = [self.state_plan.io_chain.*];
-        let single_ty = [ty];
-        let vout = if is_void_or_unit_term(ty.term()) {
-            Slice<TypeId>.empty()
-        } else {
-            single_ty.as_slice()
-        }
-        let aux = [imp_idx, call.target.raw_u32()];
-        let (_, fv) =
-            self
-                .emit_packet(
-                    rid,
-                    .intrinsic_call,
-                    FlowNodeFlags.STATEFUL_PACKET,
-                    ty,
-                    args.as_slice(),
-                    st.as_slice(),
-                    vout,
-                    st.as_slice(),
-                    aux.as_slice(),
-                    span,
-                    inst,
-                );
-        fv
+        let detail = if op_opt is op? do { op.member() } else { "unsupported intrinsic operation" }
+        luna_fcu
+            .report_codegen_failure(
+                self.fc.*,
+                self.unit.*.key.decl.*,
+                "native intrinsic lowering",
+                detail,
+                .at = span,
+            );
+        return error LoweringErr.InvalidLowering;
     }
 }

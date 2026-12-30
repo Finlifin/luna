@@ -4,7 +4,7 @@
     borrow. The caller supplies the type display for the current scope.
 -}
 use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, SymId, TargetSpec}
-use luna_body_ir.{BodyIrBuilder, BodyOperand, IntrinsicOperation, RawOp}
+use luna_body_ir.{BodyIrBuilder, BodyOperand, BuiltinOperation, RawOp}
 use luna_comptime.{
     ComptimeErr,
     FrozenFunction,
@@ -1520,11 +1520,11 @@ test only_verified_iir_can_supply_a_comptime_pipeline_snapshot {
     var b = BodyIrBuilder.new(decl);
     let id = b.push_expr(RawOp.lit_u64, session.id(), TypeRef.pure_core(TermId.ty_usize));
     let optional = fc.pool.alloc_term(RawTermTag.optional, TermId.ty_str.raw_u32());
-    let args = [BodyOperand.decl(decl), .word(0u32), .word(1u32), .expr(id)];
-    let op = IntrinsicOperation.iir_func_body_sexpr;
+    let args = [BodyOperand.decl(decl), .word(1u32), .expr(id)];
+    let op = BuiltinOperation.iir_func_body_sexpr;
     let root =
         b
-            .packet_expr(RawOp.intrinsic_op, .word(op.code()), args.as_slice(), TypeRef.pure_core(optional))
+            .packet_expr(RawOp.builtin_op, .word(op.code()), args.as_slice(), TypeRef.pure_core(optional))
             .unwrap();
     let body = b.finish(root).unwrap();
     var budget = VmBudget.default_budget();

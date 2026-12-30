@@ -1,3 +1,4 @@
+use bindings.host_intrinsic_atomic;
 use control.runtime_abort;
 use mem.marker.{TypeMarker, make_type_marker}
 use mem.non_null.NonNull;
@@ -20,6 +21,7 @@ use protocols.traits.Default;
 -}
 pub mod target {
     ^attrs.compilation.intrinsic_enum
+    ^host_intrinsic_atomic
     pub enum Atomic {
         load,
         store,

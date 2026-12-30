@@ -1116,6 +1116,10 @@ pub struct DenseDeclTable {
     pub nominals: ChunkedOnceSlab<NominalHeaderData>,
     /// True for nominal `struct`/`newtype` declarations carrying `^attrs.mem.volatile` (`__flurry_volatile: true`).
     pub nominal_volatile: ChunkedOnceSlab<bool>,
+    /// True for `enum` declarations carrying `^attrs.compilation.intrinsic_enum`.
+    pub intrinsic_enums: ChunkedOnceSlab<bool>,
+    /// Closed `'builtin` declaration anchor (`BuiltinAttrId::code()`, 0 = none), populated strictly by `.sym'builtin`.
+    pub builtin_anchors: ChunkedOnceSlab<u32>,
     /// Field indices (`ExtraSlice` of `u32`) on a `struct` carrying field-level `^attrs.mem.volatile`.
     pub nominal_volatile_fields: ChunkedOnceSlab<ExtraSlice>,
     /// Per-field alignment overrides (`ExtraSlice` of `(field_idx: u32, align_bytes: u32)` pairs)
@@ -1166,6 +1170,8 @@ impl DenseDeclTable {
             effect_catch_slots: ChunkedOnceSlab::new(),
             nominals: ChunkedOnceSlab::new(),
             nominal_volatile: ChunkedOnceSlab::new(),
+            intrinsic_enums: ChunkedOnceSlab::new(),
+            builtin_anchors: ChunkedOnceSlab::new(),
             nominal_volatile_fields: ChunkedOnceSlab::new(),
             nominal_field_aligns: ChunkedOnceSlab::new(),
             nominal_field_flags: ChunkedOnceSlab::new(),
@@ -1201,6 +1207,31 @@ impl DenseDeclTable {
     #[inline]
     pub fn is_builtin_bitvec(&self, decl: DeclId) -> bool {
         self.builtin_bitvec_decls.read().contains(&decl)
+    }
+
+    /// Mark `decl` as an `^attrs.compilation.intrinsic_enum` declaration.
+    pub fn set_intrinsic_enum(&self, decl: DeclId) {
+        self.intrinsic_enums.publish(decl.0, true);
+    }
+
+    /// Returns `true` iff `decl` is marked `^attrs.compilation.intrinsic_enum`.
+    #[inline]
+    pub fn is_intrinsic_enum(&self, decl: DeclId) -> bool {
+        self.intrinsic_enums.get(decl.0).copied().unwrap_or(false)
+    }
+
+    /// Anchor `decl` to a closed compiler `'builtin` identity (`BuiltinAttrId`).
+    pub fn set_builtin_anchor(&self, decl: DeclId, id: semantic_pool::BuiltinAttrId) {
+        self.builtin_anchors.publish(decl.0, id.code());
+    }
+
+    /// Observe the closed `'builtin` identity anchored on `decl`, if any.
+    #[inline]
+    pub fn builtin_anchor(&self, decl: DeclId) -> Option<semantic_pool::BuiltinAttrId> {
+        self.builtin_anchors
+            .get(decl.0)
+            .copied()
+            .and_then(semantic_pool::BuiltinAttrId::from_code)
     }
 
     /// Record normalized comma-separated LLVM target features (`__flurry_target_feature`) for `decl`.

@@ -261,6 +261,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             or .bound_large
             or .rigid_value
             or .normal_argument
+            or .val_builtin_attr
             or .associated_value
             or .normal_form_value
             or .comptime_call => {
@@ -471,7 +472,8 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             or .val_closure_snap
             or .val_closure
             or .call_view
-            or .val_store_handle => .comptime_val,
+            or .val_store_handle
+            or .val_builtin_attr => .comptime_val,
             .normal_form_runtime
             or .rigid_runtime
             or .runtime_global_val

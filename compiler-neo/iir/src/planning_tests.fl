@@ -360,7 +360,7 @@ test iir_verify_err_sexpr_display_and_snd06_tables {
 
 use luna_base.{ExtraSlice, SymId}
 use luna_pool.RuntimeEnvId;
-use pipeline.{CguUnit, CodegenIntrinsic, CodegenOptionCase, DebugLevel, IntrinsicOperation}
+use pipeline.{CguUnit, CodegenIntrinsic, CodegenOptionCase, DebugLevel, HostOperation}
 
 fn one_group(pool: *SemanticPool, u: IirUnit) -> CguUnit {
     var plan = CguPlan.single(u, configured(2u8), pool);
@@ -452,9 +452,9 @@ test cgu_indexes_intrinsics_by_variant_and_option_cases_by_caller {
     let family = DeclId.new(7u32).unwrap();
     let x = u.append(.lit_u64, 3u64, ty, RuntimeEnvId.empty, tests.origin());
     let args = [x];
-    let aux = [family.raw_u32(), 2u32, IntrinsicOperation.count_ones.code(), 0u32];
+    let aux = [family.raw_u32(), 2u32, HostOperation.count_ones.code(), 0u32];
     let data = u.encode(args.as_slice(), aux.as_slice());
-    u.root = u.append(.intrinsic_op, data, ty, RuntimeEnvId.empty, tests.origin());
+    u.root = u.append(.host_op, data, ty, RuntimeEnvId.empty, tests.origin());
     u.refresh_hash(pool.ref);
     let group = one_group(pool.ref, u);
     var strings = StringPool.new();

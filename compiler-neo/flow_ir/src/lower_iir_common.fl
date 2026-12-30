@@ -57,7 +57,7 @@ pub pure fn map_raw_iir_op(op: RawIirOp) -> FlowOpKind {
         -- 29..33 调用与动态分派
         .call_direct => .apply_direct,
         .call_indirect => .apply_indirect,
-        .intrinsic_op => .intrinsic_call,
+        .intrinsic_op or .host_op or .builtin_op => .intrinsic_call,
         .dyn_cast => .dyn_cast,
         .dyn_call => .apply_dyn,
         -- 34..42 聚合与闭包
@@ -117,7 +117,7 @@ fn op_needs_state(op: RawIirOp) -> bool {
         or .call_direct
         or .call_indirect
         or .dyn_call
-        or .intrinsic_op
+        or .intrinsic_op or .host_op or .builtin_op
         or .effect_computation
         or .effect_run
         or .effect_request
@@ -183,7 +183,8 @@ where
             }
             plan.fallback_mem_chain()
         },
-        .call_direct or .call_indirect or .dyn_call or .intrinsic_op => {
+        .intrinsic_op => plan.io_chain.*,
+        .call_direct or .call_indirect or .dyn_call or .host_op or .builtin_op => {
             if call_flags is cf? do {
                 if
                     not cf.conservative_fallback
@@ -232,7 +233,13 @@ fn build_flags(
             base.purity_bits = 1u3;
             base.has_state_edge = true;
         },
-        .call_direct or .call_indirect or .dyn_call or .intrinsic_op => {
+        .intrinsic_op => {
+            base.no_trap = false;
+            base.terminates = false;
+            base.has_state_edge = true;
+            base.purity_bits = 0u3;
+        },
+        .call_direct or .call_indirect or .dyn_call or .host_op or .builtin_op => {
             if call_flags is cf? do {
                 if not cf.conservative_fallback {
                     base.no_trap = cf.no_trap_or_unwind;

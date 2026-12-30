@@ -3736,6 +3736,18 @@ pub fn eval_type_expr(
             if let Some(prim) = builtin_name_to_primitive(name) {
                 return Ok(pool.intern_term(tid, &TermKey::Primitive(prim)));
             }
+            if let Some(attr_id) = fcu::BuiltinAttrId::from_builtin_sym(name) {
+                let builtin_pkgs = &pt.fcu.protocols.builtin_implementation_packages;
+                if builtin_pkgs.is_empty() || builtin_pkgs.contains(&file.pkg) {
+                    return Ok(pool.intern_term(
+                        tid,
+                        &TermKey::ValBuiltinAttr {
+                            id: attr_id,
+                            payload: TermId::UNIT,
+                        },
+                    ));
+                }
+            }
             if matches!(
                 name.as_str(),
                 "Tuple" | "Pointer" | "Optional" | "ErrorQualified"
@@ -12874,6 +12886,8 @@ pub(crate) fn validate_item_attrs(
                         }
                     }
                 }
+            } else if matches!(pt.fcu.pool.view(rec_val), TermData::ValBuiltinAttr { .. }) {
+                // Closed compiler-recognized `'builtin` attribute / declaration anchor.
             } else if rec_val != TermId::ANY_TYPE {
                 return Err(sig_error(
                     pt.fcu,

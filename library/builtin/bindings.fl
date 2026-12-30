@@ -850,3 +850,11 @@ const bounded_stack_bytes_operation: pure comptime fn(comptime F: Type, F) -> ?u
 pub pure comptime fn bounded_stack_bytes(entry_fn: F) -> ?usize where F: Type {
     bounded_stack_bytes_operation(F, entry_fn)
 }
+
+-- Package-private host pipeline intrinsic enum anchors (never re-exported).
+typealias BuiltinAttrObject = .Object'builtin;
+const host_intrinsic_scalar: BuiltinAttrObject = .host_intrinsic_scalar'builtin;
+const host_intrinsic_memory: BuiltinAttrObject = .host_intrinsic_memory'builtin;
+const host_intrinsic_atomic: BuiltinAttrObject = .host_intrinsic_atomic'builtin;
+const host_intrinsic_control: BuiltinAttrObject = .host_intrinsic_control'builtin;
+const host_intrinsic_continuation: BuiltinAttrObject = .host_intrinsic_continuation'builtin;

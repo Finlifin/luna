@@ -1,5 +1,9 @@
 use builtin.{Integer, char, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize}
 
+-- Package-private comptime scalar intrinsic enum anchor (never re-exported).
+typealias BuiltinAttrObject = .Object'builtin;
+const comptime_intrinsic_scalar: BuiltinAttrObject = .comptime_intrinsic_scalar'builtin;
+
 -- Bind target-sized representation observations to the comptime phase.
 pub const usize_representation: comptime fn(usize) -> u128 = .integer_representation'builtin;
 pub const isize_representation: comptime fn(isize) -> u128 = .integer_representation'builtin;

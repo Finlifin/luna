@@ -3122,6 +3122,9 @@ pub(crate) fn push_children(data: TermData, depth: u32, stack: &mut SmallVec<[(T
                 stack.push((c, depth));
             }
         }
+        TermData::ValBuiltinAttr { payload, .. } => {
+            stack.push((payload, depth));
+        }
     }
 }
 

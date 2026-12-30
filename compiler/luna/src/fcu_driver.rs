@@ -5597,7 +5597,7 @@ fn synthesize_drop_glue_unit(
             let op_sym = fcu.pool.intern_sym(pt.tid, "cont_drop_abort");
             let intr_extra = unit.extra.len() as u32;
             unit.extra
-                .extend_from_slice(&[0x494E_5452, op_sym.0, TermId::VOID.0, 1, base_ptr.0]);
+                .extend_from_slice(&[0x4249_4C54, op_sym.0, TermId::VOID.0, 1, base_ptr.0]);
             let abort_inst = unit.push_inst(
                 IirOp::Intrinsic,
                 body_ir::pack_flags24(0, 0, intr_extra),

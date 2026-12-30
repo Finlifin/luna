@@ -437,7 +437,7 @@ test word_layout_and_relocations {
     body.write_words(out.ref).unwrap();
     let words = out.words.as_slice();
     std.panic.assert_eq(words.len(), body.word_count());
-    std.panic.assert_eq(words[0usize].*, 0x42495237u32);
+    std.panic.assert_eq(words[0usize].*, 0x42495238u32);
     std.panic.assert_eq(words[1usize].*, 20_001u32);
     std.panic.assert_eq(words[2usize].*, root.raw_u32());
     std.panic.assert_eq(words[6usize].*, 2u32);
@@ -1148,13 +1148,14 @@ test checked_rawop_wire_codes {
     std.panic.assert_eq(RawOp.callback_returns_only.code(), 177u8);
     std.panic.assert_eq(RawOp.mem_sub_view.code(), 178u8);
     std.panic.assert_eq(RawOp.mem_capability.code(), 179u8);
+    std.panic.assert_eq(RawOp.builtin_op.code(), 180u8);
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawOp.try_from(code) is op? do {
-            std.panic.assert(i < 180usize);
+            std.panic.assert(i < 181usize);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 180usize);
+            std.panic.assert(i >= 181usize);
         }
     }
 }

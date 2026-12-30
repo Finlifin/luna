@@ -239,9 +239,9 @@ fn subtree_jumps_to_active_loop(
             inst_list_jumps_to_active_loop(unit, ec.handlers, 0usize, target_label, outer_loops, next_d)
         },
         .call_direct(c)
-        or .intrinsic(
-            c,
-        ) => inst_list_jumps_to_active_loop(unit, c.arguments, 0usize, target_label, outer_loops, next_d),
+        or .builtin_call(c)
+        or .host_call(c)
+        or .intrinsic(c) => inst_list_jumps_to_active_loop(unit, c.arguments, 0usize, target_label, outer_loops, next_d),
         .call_indirect(ind) =>
             subtree_jumps_to_active_loop(unit, ind.callee, target_label, outer_loops, next_d)
                 or inst_list_jumps_to_active_loop(
@@ -382,6 +382,8 @@ fn subtree_has_continue_for_loop(
                 or subtree_has_continue_for_loop(unit, ec.success, target_label, next_d)
                 or inst_list_has_continue_for_loop(unit, ec.handlers, target_label, next_d),
         .call_direct(c)
+        or .builtin_call(c)
+        or .host_call(c)
         or .intrinsic(c) => inst_list_has_continue_for_loop(unit, c.arguments, target_label, next_d),
         .call_indirect(ind) =>
             subtree_has_continue_for_loop(unit, ind.callee, target_label, next_d)

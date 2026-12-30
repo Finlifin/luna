@@ -378,7 +378,7 @@ test issue_0206_invoke_fn_and_pipeline_reject_unsafe_fn_in_both_tiers {
             meta_tests
                 .call(
                     b.ref,
-                    luna_body_ir.IntrinsicOperation.invoke_fn,
+                    luna_body_ir.BuiltinOperation.invoke_fn,
                     [target, inp, fuel, in_t, out_t].as_slice(),
                     result_ty,
                 );
@@ -416,7 +416,7 @@ test issue_0206_invoke_fn_and_pipeline_reject_unsafe_fn_in_both_tiers {
             meta_tests
                 .call(
                     b.ref,
-                    luna_body_ir.IntrinsicOperation.invoke_fn,
+                    luna_body_ir.BuiltinOperation.invoke_fn,
                     [target, inp, fuel, in_t, out_t].as_slice(),
                     result_ty,
                 );

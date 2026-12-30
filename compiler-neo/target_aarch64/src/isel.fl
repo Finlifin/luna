@@ -27,7 +27,7 @@ use errors.Aarch64CodegenErr;
 use isa.IsaFeatureMask;
 use tpde_arith.infer_int_width_and_signed;
 use luna_base.deliver_domain_alloc;
-use luna_body_ir.IntrinsicOperation;
+use luna_host_ops.HostOperation;
 use luna_flow_ir.FLOW_INTRINSIC_AARCH64_MAGIC;
 use luna_flow_ir.{
     FLOW_AGG_PACK_MAGIC,
@@ -373,7 +373,7 @@ pub fn aarch64_opcode_mnemonic(op: u16) -> str {
     if Aarch64MachOp.from_code(op) is m? do { m.mnemonic() } else { "unknown" }
 }
 
-pure fn svc_arg_count(op: IntrinsicOperation) -> ?usize {
+pure fn svc_arg_count(op: HostOperation) -> ?usize {
     op match {
         .aarch64_svc0 => 0usize,
         .aarch64_svc1 => 1usize,
@@ -4758,7 +4758,7 @@ where
         }
         if op == .intrinsic_call and aux0 == FLOW_INTRINSIC_AARCH64_MAGIC {
             let op_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
-            let iop = IntrinsicOperation.from_code(op_raw);
+            let iop = HostOperation.from_code(op_raw);
             let svc_args: ?usize = if iop is o? do { svc_arg_count(o) } else { null }
             if svc_args is expected_args? do {
                 if pkt.val_in.len_usize() < 1usize + expected_args {
@@ -4805,6 +4805,11 @@ where
                 let dst = self.try_copy_gpr(ret0_fixed)!;
                 self.val_vreg.set(out_slot, dst);
                 return;
+            }
+            if HostOperation.from_code(op_raw) is checked_op? do {
+                return error Aarch64CodegenErr.UnsupportedFlowOp while not checked_op.is_aarch64();
+            } else {
+                return error Aarch64CodegenErr.UnsupportedFlowOp;
             }
             let dst = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
             var fl = MachInstFlags.empty();

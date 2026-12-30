@@ -288,6 +288,24 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 }
                 format_into(self.line, ")")!;
             },
+            .intrinsic_op or .builtin_op => {
+                let owner = self.body.*.extra.get(start).unwrap();
+                let intrinsic = op == RawOp.intrinsic_op;
+                let offset = if intrinsic { 2usize } else { 1usize }
+                if intrinsic {
+                    let ordinal = self.body.*.extra.get(start + 1usize).unwrap();
+                    format_into(self.line, " (family {}) (variant {})", owner, ordinal)!;
+                } else {
+                    format_into(self.line, " (binding {}) (operation {})", owner, lo)!;
+                }
+                let count = self.body.*.extra.get(start + offset).unwrap().as(usize);
+                format_into(self.line, " (inputs")!;
+                for j in 0usize..count {
+                    let arg = self.body.*.extra.get(start + offset + 1usize + j).unwrap();
+                    format_into(self.line, " {}", arg)!;
+                }
+                format_into(self.line, ")")!;
+            },
             .local => format_into(self.line, " (local {})", lo)!,
             .effect_using => {
                 let pool_w = self.body.*.extra.get(start).unwrap_or(u32.MAX);

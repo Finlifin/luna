@@ -25,7 +25,7 @@ use fixup.{CodeReloc, LabelId, MachSymId, RelocKind}
 use isa.{AtomicOrder, AtomicSize, BarrierDomain, IsaFeatureMask, PrefetchOp}
 use isel.Aarch64MachOp;
 use luna_base.{Digest128, DiskHandle, deliver_domain_alloc}
-use luna_body_ir.IntrinsicOperation;
+use luna_host_ops.HostOperation;
 use luna_flow_ir.{
     FlowAtomicOp,
     FlowAtomicOrdering,
@@ -2818,7 +2818,7 @@ where
         },
         .aarch64_intr => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
-            let iop = IntrinsicOperation.from_code(ops[1usize].*.payload);
+            let iop = HostOperation.from_code(ops[1usize].*.payload);
             if iop is o? do {
                 o match {
                     .aarch64_svc0
@@ -2907,8 +2907,10 @@ where
                             ext.forget(d);
                         }
                     },
-                    _ => code.try_nop()!,
+                    _ => return error Aarch64CodegenErr.UnsupportedFlowOp,
                 }
+            } else {
+                return error Aarch64CodegenErr.UnsupportedFlowOp;
             }
         },
         .bl_sym => {

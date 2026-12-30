@@ -1,413 +1,371 @@
 {-
-    Checked operation IDs are shared by direct interpretation, bytecode and
-    native code generation. The pipeline resolves an authorized target
-    family first. Always retain its declaration and variant in BodyIr.
-    New entries are appended to keep existing wire numbers stable.
+    The host pipelines share machine operations and runtime implementations
+    of five direct compiler bindings. Only explicitly registered enum leaves
+    can select target operations. Numeric codes are private to host lowering.
 -}
 use std.prelude.*;
 
-pub enum IntrinsicOperation {
-    count_ones,
-    leading_zeros,
-    trailing_zeros,
-    reverse_bits,
-    swap_bytes,
-    float_abs,
-    float_sqrt,
-    float_sin,
-    float_cos,
-    float_exp,
-    float_exp2,
-    float_log,
-    float_log2,
-    float_log10,
-    float_floor,
-    float_ceil,
-    float_round,
-    float_trunc,
-    float_fma,
-    float_pow,
-    float_min,
-    float_max,
-    bit_and,
-    bit_or,
-    bit_xor,
-    bit_left,
-    bit_right,
-    bit_signed_right,
-    copy_memory,
-    move_memory,
-    fill_memory,
-    abort,
-    wrapping_add,
-    wrapping_sub,
-    wrapping_mul,
-    wrapping_shl,
-    wrapping_shr,
-    float_roundeven,
-    float_copysign,
-    str_byte_length,
-    str_byte,
-    str_slice,
-    atomic_load,
-    atomic_store,
-    atomic_swap,
-    atomic_cmpxchg,
-    atomic_cmpxchg_weak,
-    atomic_fetch_add,
-    atomic_fetch_sub,
-    atomic_fetch_and,
-    atomic_fetch_or,
-    atomic_fetch_xor,
-    atomic_fetch_max,
-    atomic_fetch_min,
-    atomic_fence,
-    atomic_compiler_fence,
-    mem_raw_read,
-    mem_raw_write,
-    mem_ptr_read,
-    mem_ptr_write,
-    mem_volatile_read,
-    mem_volatile_write,
-    mem_read_unaligned,
-    mem_write_unaligned,
-    mem_raw_ptr,
-    mem_compare_bytes,
-    mem_borrow_str,
-    mem_ptr_addr,
-    mem_uninit,
-    mem_zeroed,
-    mem_manually_drop_wrap,
-    mem_manually_drop_unwrap,
-    mem_representation_byte,
-    try_integer_convert,
-    scalar_powi,
-    scalar_ldexp,
-    scalar_minimum,
-    scalar_maximum,
-    scalar_fshl,
-    scalar_fshr,
-    scalar_isnan,
-    scalar_isinf,
-    scalar_isfinite,
-    scalar_isnormal,
-    scalar_issubnormal,
-    scalar_signbit,
-    scalar_add_sat,
-    scalar_sub_sat,
-    scalar_min,
-    scalar_max,
-    scalar_abs,
-    scalar_tan,
-    scalar_asin,
-    scalar_acos,
-    scalar_atan,
-    scalar_atan2,
-    scalar_sinh,
-    scalar_cosh,
-    scalar_tanh,
-    scalar_asinh,
-    scalar_acosh,
-    scalar_atanh,
-    scalar_cbrt,
-    scalar_hypot,
-    scalar_expm1,
-    scalar_log1p,
-    scalar_fdim,
-    scalar_nextafter,
-    scalar_erf,
-    scalar_erfc,
-    scalar_tgamma,
-    scalar_lgamma,
-    scalar_lgamma_sign,
-    scalar_remquo_rem,
-    scalar_remquo_quo,
-    scalar_add_overflow,
-    scalar_sub_overflow,
-    scalar_mul_overflow,
-    scalar_mul_high,
-    iir_verify_handle,
-    iir_func_symbol,
-    iir_func_param_names,
-    iir_func_param_types,
-    iir_func_return_type,
-    iir_func_op_count,
-    iir_func_block_count,
-    iir_func_body_sexpr,
-    iir_emit_artifact,
-    code_wrap_expr,
-    code_bind_port,
-    code_from_binding,
-    code_binding_tuple_elem,
-    code_binding_type,
-    tuple_pat_prep_bind,
-    tuple_pat_prep_try_bind,
-    tuple_pat_prep_test,
-    pattern_input_constant_as,
-    object_length,
-    object_key,
-    object_entry_type,
-    object_value,
-    object_get,
-    object_concat,
-    object_append,
-    object_replace,
-    object_remove,
-    object_slice,
-    int_to_str,
-    str_to_symbol,
-    symbol_to_str,
-    str_concat,
-    str_from_char,
-    symbol_byte_length,
-    symbol_byte,
-
-    x86_sse2_loadu_128,
-    x86_sse2_loada_128,
-    x86_sse2_storeu_128,
-    x86_sse2_storea_128,
-    x86_sse2_splat_epi8,
-    x86_sse2_splat_epi32,
-    x86_sse2_splat_epi64,
-    x86_sse2_pcmpeqb,
-    x86_sse2_pcmpgtb,
-    x86_sse2_pcmpltu8,
-    x86_sse2_pand,
-    x86_sse2_por,
-    x86_sse2_pxor,
-    x86_sse2_pandn,
-    x86_sse2_paddb,
-    x86_sse2_psubb,
-    x86_sse2_pminub,
-    x86_sse2_pmaxub,
-    x86_sse2_pmovmskb,
-    x86_sse2_psrl_nibble,
-    x86_sse2_paddd,
-    x86_sse2_psubd,
-    x86_sse2_addpd,
-    x86_sse2_subpd,
-    x86_sse2_mulpd,
-    x86_sse2_divpd,
-    x86_ssse3_pshufb,
-    x86_pclmul_clmul_prefix_xor,
-    x86_pclmul_pclmulqdq,
-    x86_avx2_loadu_256,
-    x86_avx2_loada_256,
-    x86_avx2_storeu_256,
-    x86_avx2_storea_256,
-    x86_avx2_splat_epi8,
-    x86_avx2_splat_epi32,
-    x86_avx2_splat_epi64,
-    x86_avx2_vpcmpeqb,
-    x86_avx2_vpcmpgtb,
-    x86_avx2_vpcmpltu8,
-    x86_avx2_vpand,
-    x86_avx2_vpor,
-    x86_avx2_vpxor,
-    x86_avx2_vpandn,
-    x86_avx2_vpaddb,
-    x86_avx2_vpsubb,
-    x86_avx2_vpminub,
-    x86_avx2_vpmaxub,
-    x86_avx2_vpshufb,
-    x86_avx2_vpmovmskb,
-    x86_avx2_vpsrl_nibble,
-    x86_avx2_vpaddd,
-    x86_avx2_vpsubd,
-    x86_avx2_vaddpd,
-    x86_avx2_vsubpd,
-    x86_avx2_vmulpd,
-    x86_avx2_vdivpd,
-    x86_avx512_loadu_512,
-    x86_avx512_loada_512,
-    x86_avx512_storeu_512,
-    x86_avx512_storea_512,
-    x86_avx512_splat_epi8,
-    x86_avx512_splat_epi32,
-    x86_avx512_splat_epi64,
-    x86_avx512_vpcmpeqb_mask,
-    x86_avx512_vpcmpltu8_mask,
-    x86_avx512_vpcmpgtu8_mask,
-    x86_avx512_vpcmpgtb_mask,
-    x86_avx512_vpandq,
-    x86_avx512_vporq,
-    x86_avx512_vpxorq,
-    x86_avx512_vpaddb,
-    x86_avx512_vpsubb,
-    x86_avx512_vpminub,
-    x86_avx512_vpmaxub,
-    x86_avx512_vpshufb,
-    x86_avx512_vmovb2m,
-    x86_avx512_vpsrl_nibble,
-    x86_avx512_vpaddd,
-    x86_avx512_vpsubd,
-    x86_avx512_vaddpd,
-    x86_avx512_vsubpd,
-    x86_avx512_vmulpd,
-    x86_avx512_vdivpd,
-    x86_bmi1_tzcnt64,
-    x86_bmi1_blsr64,
-    x86_bmi1_blsi64,
-    x86_bmi2_pext64,
-    x86_bmi2_pdep64,
-    simd_load_unaligned,
-    simd_load_aligned,
-    simd_store_unaligned,
-    simd_store_aligned,
-    simd_masked_load,
-    simd_masked_store,
-    simd_splat,
-    simd_extract,
-    simd_insert,
-    simd_bitcast,
-    simd_cast,
-    simd_add,
-    simd_sub,
-    simd_mul,
-    simd_div,
-    simd_rem,
-    simd_neg,
-    simd_abs,
-    simd_min,
-    simd_max,
-    simd_sat_add,
-    simd_sat_sub,
-    simd_fma,
-    simd_sqrt,
-    simd_floor,
-    simd_ceil,
-    simd_trunc,
-    simd_round,
-    simd_and,
-    simd_or,
-    simd_xor,
-    simd_not,
-    simd_andnot,
-    simd_shl,
-    simd_shr,
-    simd_rotl,
-    simd_rotr,
-    simd_ctpop,
-    simd_ctlz,
-    simd_cttz,
-    simd_bswap,
-    simd_eq,
-    simd_ne,
-    simd_lt,
-    simd_le,
-    simd_gt,
-    simd_ge,
-    simd_select,
-    simd_msb_mask,
-    simd_reduce_add,
-    simd_reduce_mul,
-    simd_reduce_min,
-    simd_reduce_max,
-    simd_reduce_and,
-    simd_reduce_or,
-    simd_reduce_xor,
-    simd_swizzle_dyn,
-    simd_reverse,
-    simd_interleave_lo,
-    simd_interleave_hi,
-    product_append_type,
-    flat_encode,
-    flat_decode,
-    flat_cache_key,
-    invoke_command,
-    invoke_fn,
-    invoke_pipeline,
-    invoke_pipeline_tool,
-    cont_resume_raw,
-    cont_abort_raw,
-    cont_crosses_c_frame,
-    cont_origin_thread_id,
-    cont_ev_capture_slice,
-    cont_ev_swap_ancestor,
-    control_panic,
-    x86_syscall0,
-    x86_syscall1,
-    x86_syscall2,
-    x86_syscall3,
-    x86_syscall4,
-    x86_syscall5,
-    x86_syscall6,
-    x86_pause,
-    x86_rdtsc,
-    x86_lfence,
-    x86_sfence,
-    x86_mfence,
-    x86_prefetch_t0,
-    sys_write,
-    sys_write_byte,
-    sys_read_byte,
-    sys_open,
-    sys_close,
-    sys_unlink,
-    sys_getpid,
-    sys_alloc,
-    sys_dealloc,
-    sys_write_raw,
-    sys_read_raw,
-    integer_representation,
-    aarch64_svc0,
-    aarch64_svc1,
-    aarch64_svc2,
-    aarch64_svc3,
-    aarch64_svc4,
-    aarch64_svc5,
-    aarch64_svc6,
-    aarch64_yield_hint,
-    aarch64_prefetch,
-    aarch64_cntvct_el0,
-    aarch64_ctr_el0,
-    aarch64_dmb_ish,
-    aarch64_dmb_ishld,
-    aarch64_dmb_ishst,
-    aarch64_dsb_ish,
-    aarch64_isb,
-    aarch64_dc_cvau,
-    aarch64_ic_ivau,
-    aarch64_neon_vld1q_u8,
-    aarch64_neon_vst1q_u8,
-    aarch64_neon_vdupq_n_u8,
-    aarch64_neon_vandq_u8,
-    aarch64_neon_vorrq_u8,
-    aarch64_neon_veorq_u8,
-    aarch64_neon_vbicq_u8,
-    aarch64_neon_vaddq_u8,
-    aarch64_neon_vsubq_u8,
-    aarch64_neon_vminq_u8,
-    aarch64_neon_vmaxq_u8,
-    aarch64_neon_vceqq_u8,
-    aarch64_neon_vqtbl1q_u8,
-    aarch64_neon_vaddq_s32,
-    aarch64_neon_vsubq_s32,
-    aarch64_neon_vaddq_u64,
-    aarch64_neon_vaddq_f32,
-    aarch64_neon_vmulq_f32,
-    aarch64_neon_vaddq_f64,
-    aarch64_neon_vsubq_f64,
-    aarch64_neon_vmulq_f64,
-    aarch64_neon_vdivq_f64,
-    aarch64_neon_vaddvq_u8,
-    aarch64_neon_vmaxvq_u8,
-    aarch64_crc32_b,
-    aarch64_crc32_h,
-    aarch64_crc32_w,
-    aarch64_crc32_x,
-    aarch64_crc32_cb,
-    aarch64_crc32_ch,
-    aarch64_crc32_cw,
-    aarch64_crc32_cx,
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum HostOperation {
+    count_ones = 0,
+    leading_zeros = 1,
+    trailing_zeros = 2,
+    reverse_bits = 3,
+    swap_bytes = 4,
+    float_abs = 5,
+    float_sqrt = 6,
+    float_sin = 7,
+    float_cos = 8,
+    float_exp = 9,
+    float_exp2 = 10,
+    float_log = 11,
+    float_log2 = 12,
+    float_log10 = 13,
+    float_floor = 14,
+    float_ceil = 15,
+    float_round = 16,
+    float_trunc = 17,
+    float_fma = 18,
+    float_pow = 19,
+    float_min = 20,
+    float_max = 21,
+    bit_and = 22,
+    bit_or = 23,
+    bit_xor = 24,
+    bit_left = 25,
+    bit_right = 26,
+    bit_signed_right = 27,
+    copy_memory = 28,
+    move_memory = 29,
+    fill_memory = 30,
+    abort = 31,
+    wrapping_add = 32,
+    wrapping_sub = 33,
+    wrapping_mul = 34,
+    wrapping_shl = 35,
+    wrapping_shr = 36,
+    float_roundeven = 37,
+    float_copysign = 38,
+    str_byte_length = 39,
+    str_byte = 40,
+    str_slice = 41,
+    atomic_load = 42,
+    atomic_store = 43,
+    atomic_swap = 44,
+    atomic_cmpxchg = 45,
+    atomic_cmpxchg_weak = 46,
+    atomic_fetch_add = 47,
+    atomic_fetch_sub = 48,
+    atomic_fetch_and = 49,
+    atomic_fetch_or = 50,
+    atomic_fetch_xor = 51,
+    atomic_fetch_max = 52,
+    atomic_fetch_min = 53,
+    atomic_fence = 54,
+    atomic_compiler_fence = 55,
+    mem_raw_read = 56,
+    mem_raw_write = 57,
+    mem_ptr_read = 58,
+    mem_ptr_write = 59,
+    mem_volatile_read = 60,
+    mem_volatile_write = 61,
+    mem_read_unaligned = 62,
+    mem_write_unaligned = 63,
+    mem_raw_ptr = 64,
+    mem_compare_bytes = 65,
+    mem_borrow_str = 66,
+    mem_ptr_addr = 67,
+    mem_uninit = 68,
+    mem_zeroed = 69,
+    mem_manually_drop_wrap = 70,
+    mem_manually_drop_unwrap = 71,
+    mem_representation_byte = 72,
+    try_integer_convert = 73,
+    scalar_powi = 74,
+    scalar_ldexp = 75,
+    scalar_minimum = 76,
+    scalar_maximum = 77,
+    scalar_fshl = 78,
+    scalar_fshr = 79,
+    scalar_isnan = 80,
+    scalar_isinf = 81,
+    scalar_isfinite = 82,
+    scalar_isnormal = 83,
+    scalar_issubnormal = 84,
+    scalar_signbit = 85,
+    scalar_add_sat = 86,
+    scalar_sub_sat = 87,
+    scalar_min = 88,
+    scalar_max = 89,
+    scalar_abs = 90,
+    scalar_tan = 91,
+    scalar_asin = 92,
+    scalar_acos = 93,
+    scalar_atan = 94,
+    scalar_atan2 = 95,
+    scalar_sinh = 96,
+    scalar_cosh = 97,
+    scalar_tanh = 98,
+    scalar_asinh = 99,
+    scalar_acosh = 100,
+    scalar_atanh = 101,
+    scalar_cbrt = 102,
+    scalar_hypot = 103,
+    scalar_expm1 = 104,
+    scalar_log1p = 105,
+    scalar_fdim = 106,
+    scalar_nextafter = 107,
+    scalar_erf = 108,
+    scalar_erfc = 109,
+    scalar_tgamma = 110,
+    scalar_lgamma = 111,
+    scalar_lgamma_sign = 112,
+    scalar_remquo_rem = 113,
+    scalar_remquo_quo = 114,
+    scalar_add_overflow = 115,
+    scalar_sub_overflow = 116,
+    scalar_mul_overflow = 117,
+    scalar_mul_high = 118,
+    x86_sse2_loadu_128 = 154,
+    x86_sse2_loada_128 = 155,
+    x86_sse2_storeu_128 = 156,
+    x86_sse2_storea_128 = 157,
+    x86_sse2_splat_epi8 = 158,
+    x86_sse2_splat_epi32 = 159,
+    x86_sse2_splat_epi64 = 160,
+    x86_sse2_pcmpeqb = 161,
+    x86_sse2_pcmpgtb = 162,
+    x86_sse2_pcmpltu8 = 163,
+    x86_sse2_pand = 164,
+    x86_sse2_por = 165,
+    x86_sse2_pxor = 166,
+    x86_sse2_pandn = 167,
+    x86_sse2_paddb = 168,
+    x86_sse2_psubb = 169,
+    x86_sse2_pminub = 170,
+    x86_sse2_pmaxub = 171,
+    x86_sse2_pmovmskb = 172,
+    x86_sse2_psrl_nibble = 173,
+    x86_sse2_paddd = 174,
+    x86_sse2_psubd = 175,
+    x86_sse2_addpd = 176,
+    x86_sse2_subpd = 177,
+    x86_sse2_mulpd = 178,
+    x86_sse2_divpd = 179,
+    x86_ssse3_pshufb = 180,
+    x86_pclmul_clmul_prefix_xor = 181,
+    x86_pclmul_pclmulqdq = 182,
+    x86_avx2_loadu_256 = 183,
+    x86_avx2_loada_256 = 184,
+    x86_avx2_storeu_256 = 185,
+    x86_avx2_storea_256 = 186,
+    x86_avx2_splat_epi8 = 187,
+    x86_avx2_splat_epi32 = 188,
+    x86_avx2_splat_epi64 = 189,
+    x86_avx2_vpcmpeqb = 190,
+    x86_avx2_vpcmpgtb = 191,
+    x86_avx2_vpcmpltu8 = 192,
+    x86_avx2_vpand = 193,
+    x86_avx2_vpor = 194,
+    x86_avx2_vpxor = 195,
+    x86_avx2_vpandn = 196,
+    x86_avx2_vpaddb = 197,
+    x86_avx2_vpsubb = 198,
+    x86_avx2_vpminub = 199,
+    x86_avx2_vpmaxub = 200,
+    x86_avx2_vpshufb = 201,
+    x86_avx2_vpmovmskb = 202,
+    x86_avx2_vpsrl_nibble = 203,
+    x86_avx2_vpaddd = 204,
+    x86_avx2_vpsubd = 205,
+    x86_avx2_vaddpd = 206,
+    x86_avx2_vsubpd = 207,
+    x86_avx2_vmulpd = 208,
+    x86_avx2_vdivpd = 209,
+    x86_avx512_loadu_512 = 210,
+    x86_avx512_loada_512 = 211,
+    x86_avx512_storeu_512 = 212,
+    x86_avx512_storea_512 = 213,
+    x86_avx512_splat_epi8 = 214,
+    x86_avx512_splat_epi32 = 215,
+    x86_avx512_splat_epi64 = 216,
+    x86_avx512_vpcmpeqb_mask = 217,
+    x86_avx512_vpcmpltu8_mask = 218,
+    x86_avx512_vpcmpgtu8_mask = 219,
+    x86_avx512_vpcmpgtb_mask = 220,
+    x86_avx512_vpandq = 221,
+    x86_avx512_vporq = 222,
+    x86_avx512_vpxorq = 223,
+    x86_avx512_vpaddb = 224,
+    x86_avx512_vpsubb = 225,
+    x86_avx512_vpminub = 226,
+    x86_avx512_vpmaxub = 227,
+    x86_avx512_vpshufb = 228,
+    x86_avx512_vmovb2m = 229,
+    x86_avx512_vpsrl_nibble = 230,
+    x86_avx512_vpaddd = 231,
+    x86_avx512_vpsubd = 232,
+    x86_avx512_vaddpd = 233,
+    x86_avx512_vsubpd = 234,
+    x86_avx512_vmulpd = 235,
+    x86_avx512_vdivpd = 236,
+    x86_bmi1_tzcnt64 = 237,
+    x86_bmi1_blsr64 = 238,
+    x86_bmi1_blsi64 = 239,
+    x86_bmi2_pext64 = 240,
+    x86_bmi2_pdep64 = 241,
+    simd_load_unaligned = 242,
+    simd_load_aligned = 243,
+    simd_store_unaligned = 244,
+    simd_store_aligned = 245,
+    simd_masked_load = 246,
+    simd_masked_store = 247,
+    simd_splat = 248,
+    simd_extract = 249,
+    simd_insert = 250,
+    simd_bitcast = 251,
+    simd_cast = 252,
+    simd_add = 253,
+    simd_sub = 254,
+    simd_mul = 255,
+    simd_div = 256,
+    simd_rem = 257,
+    simd_neg = 258,
+    simd_abs = 259,
+    simd_min = 260,
+    simd_max = 261,
+    simd_sat_add = 262,
+    simd_sat_sub = 263,
+    simd_fma = 264,
+    simd_sqrt = 265,
+    simd_floor = 266,
+    simd_ceil = 267,
+    simd_trunc = 268,
+    simd_round = 269,
+    simd_and = 270,
+    simd_or = 271,
+    simd_xor = 272,
+    simd_not = 273,
+    simd_andnot = 274,
+    simd_shl = 275,
+    simd_shr = 276,
+    simd_rotl = 277,
+    simd_rotr = 278,
+    simd_ctpop = 279,
+    simd_ctlz = 280,
+    simd_cttz = 281,
+    simd_bswap = 282,
+    simd_eq = 283,
+    simd_ne = 284,
+    simd_lt = 285,
+    simd_le = 286,
+    simd_gt = 287,
+    simd_ge = 288,
+    simd_select = 289,
+    simd_msb_mask = 290,
+    simd_reduce_add = 291,
+    simd_reduce_mul = 292,
+    simd_reduce_min = 293,
+    simd_reduce_max = 294,
+    simd_reduce_and = 295,
+    simd_reduce_or = 296,
+    simd_reduce_xor = 297,
+    simd_swizzle_dyn = 298,
+    simd_reverse = 299,
+    simd_interleave_lo = 300,
+    simd_interleave_hi = 301,
+    cont_resume_raw = 310,
+    cont_abort_raw = 311,
+    cont_crosses_c_frame = 312,
+    cont_origin_thread_id = 313,
+    cont_ev_capture_slice = 314,
+    cont_ev_swap_ancestor = 315,
+    control_panic = 316,
+    x86_syscall0 = 317,
+    x86_syscall1 = 318,
+    x86_syscall2 = 319,
+    x86_syscall3 = 320,
+    x86_syscall4 = 321,
+    x86_syscall5 = 322,
+    x86_syscall6 = 323,
+    x86_pause = 324,
+    x86_rdtsc = 325,
+    x86_lfence = 326,
+    x86_sfence = 327,
+    x86_mfence = 328,
+    x86_prefetch_t0 = 329,
+    sys_write = 330,
+    sys_write_byte = 331,
+    sys_read_byte = 332,
+    sys_open = 333,
+    sys_close = 334,
+    sys_unlink = 335,
+    sys_getpid = 336,
+    sys_alloc = 337,
+    sys_dealloc = 338,
+    sys_write_raw = 339,
+    sys_read_raw = 340,
+    integer_representation = 341,
+    aarch64_svc0 = 342,
+    aarch64_svc1 = 343,
+    aarch64_svc2 = 344,
+    aarch64_svc3 = 345,
+    aarch64_svc4 = 346,
+    aarch64_svc5 = 347,
+    aarch64_svc6 = 348,
+    aarch64_yield_hint = 349,
+    aarch64_prefetch = 350,
+    aarch64_cntvct_el0 = 351,
+    aarch64_ctr_el0 = 352,
+    aarch64_dmb_ish = 353,
+    aarch64_dmb_ishld = 354,
+    aarch64_dmb_ishst = 355,
+    aarch64_dsb_ish = 356,
+    aarch64_isb = 357,
+    aarch64_dc_cvau = 358,
+    aarch64_ic_ivau = 359,
+    aarch64_neon_vld1q_u8 = 360,
+    aarch64_neon_vst1q_u8 = 361,
+    aarch64_neon_vdupq_n_u8 = 362,
+    aarch64_neon_vandq_u8 = 363,
+    aarch64_neon_vorrq_u8 = 364,
+    aarch64_neon_veorq_u8 = 365,
+    aarch64_neon_vbicq_u8 = 366,
+    aarch64_neon_vaddq_u8 = 367,
+    aarch64_neon_vsubq_u8 = 368,
+    aarch64_neon_vminq_u8 = 369,
+    aarch64_neon_vmaxq_u8 = 370,
+    aarch64_neon_vceqq_u8 = 371,
+    aarch64_neon_vqtbl1q_u8 = 372,
+    aarch64_neon_vaddq_s32 = 373,
+    aarch64_neon_vsubq_s32 = 374,
+    aarch64_neon_vaddq_u64 = 375,
+    aarch64_neon_vaddq_f32 = 376,
+    aarch64_neon_vmulq_f32 = 377,
+    aarch64_neon_vaddq_f64 = 378,
+    aarch64_neon_vsubq_f64 = 379,
+    aarch64_neon_vmulq_f64 = 380,
+    aarch64_neon_vdivq_f64 = 381,
+    aarch64_neon_vaddvq_u8 = 382,
+    aarch64_neon_vmaxvq_u8 = 383,
+    aarch64_crc32_b = 384,
+    aarch64_crc32_h = 385,
+    aarch64_crc32_w = 386,
+    aarch64_crc32_x = 387,
+    aarch64_crc32_cb = 388,
+    aarch64_crc32_ch = 389,
+    aarch64_crc32_cw = 390,
+    aarch64_crc32_cx = 391,
 }
 
-derive Clone, Copy, Eq, Debug for IntrinsicOperation;
+derive Clone, Copy, Eq, Debug for HostOperation;
 
 struct Binding {
     family: str,
     member: str,
-    op: IntrinsicOperation,
+    op: HostOperation,
 }
 
 derive Clone, Copy for Binding;
@@ -416,7 +374,7 @@ unsafe impl Send for Binding {}
 
 unsafe impl Sync for Binding {}
 
-static BINDINGS: Array<Binding, 392usize> = [
+static BINDINGS: Array<Binding, 349usize> = [
     Binding { family: "Scalar", member: "ctpop", op: .count_ones },
     Binding { family: "Scalar", member: "ctlz", op: .leading_zeros },
     Binding { family: "Scalar", member: "cttz", op: .trailing_zeros },
@@ -536,41 +494,6 @@ static BINDINGS: Array<Binding, 392usize> = [
     Binding { family: "Scalar", member: "sub_overflow", op: .scalar_sub_overflow },
     Binding { family: "Scalar", member: "mul_overflow", op: .scalar_mul_overflow },
     Binding { family: "Scalar", member: "mul_high", op: .scalar_mul_high },
-    Binding { family: "meta", member: "iir_verify_handle", op: .iir_verify_handle },
-    Binding { family: "meta", member: "iir_func_symbol", op: .iir_func_symbol },
-    Binding { family: "meta", member: "iir_func_param_names", op: .iir_func_param_names },
-    Binding { family: "meta", member: "iir_func_param_types", op: .iir_func_param_types },
-    Binding { family: "meta", member: "iir_func_return_type", op: .iir_func_return_type },
-    Binding { family: "meta", member: "iir_func_op_count", op: .iir_func_op_count },
-    Binding { family: "meta", member: "iir_func_block_count", op: .iir_func_block_count },
-    Binding { family: "meta", member: "iir_func_body_sexpr", op: .iir_func_body_sexpr },
-    Binding { family: "meta", member: "iir_emit_artifact", op: .iir_emit_artifact },
-    Binding { family: "meta", member: "code_wrap_expr", op: .code_wrap_expr },
-    Binding { family: "meta", member: "code_bind_port", op: .code_bind_port },
-    Binding { family: "meta", member: "code_from_binding", op: .code_from_binding },
-    Binding { family: "meta", member: "code_binding_tuple_elem", op: .code_binding_tuple_elem },
-    Binding { family: "meta", member: "code_binding_type", op: .code_binding_type },
-    Binding { family: "meta", member: "tuple_pat_prep_bind", op: .tuple_pat_prep_bind },
-    Binding { family: "meta", member: "tuple_pat_prep_try_bind", op: .tuple_pat_prep_try_bind },
-    Binding { family: "meta", member: "tuple_pat_prep_test", op: .tuple_pat_prep_test },
-    Binding { family: "meta", member: "pattern_input_constant_as", op: .pattern_input_constant_as },
-    Binding { family: "object", member: "object_length", op: .object_length },
-    Binding { family: "object", member: "object_key", op: .object_key },
-    Binding { family: "object", member: "object_entry_type", op: .object_entry_type },
-    Binding { family: "object", member: "object_value", op: .object_value },
-    Binding { family: "object", member: "object_get", op: .object_get },
-    Binding { family: "object", member: "object_concat", op: .object_concat },
-    Binding { family: "object", member: "object_append", op: .object_append },
-    Binding { family: "object", member: "object_replace", op: .object_replace },
-    Binding { family: "object", member: "object_remove", op: .object_remove },
-    Binding { family: "object", member: "object_slice", op: .object_slice },
-    Binding { family: "text", member: "int_to_str", op: .int_to_str },
-    Binding { family: "text", member: "str_to_symbol", op: .str_to_symbol },
-    Binding { family: "text", member: "symbol_to_str", op: .symbol_to_str },
-    Binding { family: "text", member: "str_concat", op: .str_concat },
-    Binding { family: "text", member: "str_from_char", op: .str_from_char },
-    Binding { family: "text", member: "symbol_byte_length", op: .symbol_byte_length },
-    Binding { family: "text", member: "symbol_byte", op: .symbol_byte },
     Binding { family: "X86", member: "sse2.loadu_128", op: .x86_sse2_loadu_128 },
     Binding { family: "X86", member: "sse2.loada_128", op: .x86_sse2_loada_128 },
     Binding { family: "X86", member: "sse2.storeu_128", op: .x86_sse2_storeu_128 },
@@ -719,14 +642,6 @@ static BINDINGS: Array<Binding, 392usize> = [
     Binding { family: "LlvmSimd", member: "simd_reverse", op: .simd_reverse },
     Binding { family: "LlvmSimd", member: "simd_interleave_lo", op: .simd_interleave_lo },
     Binding { family: "LlvmSimd", member: "simd_interleave_hi", op: .simd_interleave_hi },
-    Binding { family: "meta", member: "tuple_append_type", op: .product_append_type },
-    Binding { family: "meta", member: "meta_runtime_encode_flat", op: .flat_encode },
-    Binding { family: "meta", member: "meta_runtime_decode_flat", op: .flat_decode },
-    Binding { family: "meta", member: "meta_runtime_cache_key", op: .flat_cache_key },
-    Binding { family: "meta", member: "meta_runtime_invoke_command", op: .invoke_command },
-    Binding { family: "meta", member: "meta_runtime_invoke_fn", op: .invoke_fn },
-    Binding { family: "meta", member: "meta_runtime_invoke_pipeline", op: .invoke_pipeline },
-    Binding { family: "meta", member: "meta_runtime_invoke_pipeline_tool", op: .invoke_pipeline_tool },
     Binding { family: "Continuation", member: "resume_raw", op: .cont_resume_raw },
     Binding { family: "Continuation", member: "abort_raw", op: .cont_abort_raw },
     Binding { family: "Continuation", member: "crosses_c_frame", op: .cont_crosses_c_frame },
@@ -811,7 +726,7 @@ static BINDINGS: Array<Binding, 392usize> = [
     Binding { family: "AArch64", member: "crc32.cx", op: .aarch64_crc32_cx },
 ];
 
-impl IntrinsicOperation {
+impl HostOperation {
     pub fn from_names(family: str, member: str) -> ?Self {
         for i in 0usize..BINDINGS.len() {
             let row = BINDINGS[i].*;
@@ -820,19 +735,39 @@ impl IntrinsicOperation {
         null
     }
 
-    pub fn family(self) -> str = BINDINGS[self.code().as(usize)].family.*;
+    fn binding(self) -> Binding {
+        for i in 0usize..BINDINGS.len() {
+            return BINDINGS[i].* while BINDINGS[i].op.* == self;
+        }
+        std.panic.panic("unregistered operation")
+    }
 
-    pub fn member(self) -> str = BINDINGS[self.code().as(usize)].member.*;
+    pub fn family(self) -> str = self.binding().family;
+
+    pub fn member(self) -> str = self.binding().member;
+
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+
+    pub fn from_code(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub fn runtime(op: luna_body_ir.BuiltinOperation) -> ?Self {
+        op match {
+            .str_byte_length => .str_byte_length,
+            .str_byte => .str_byte,
+            .str_slice => .str_slice,
+            .integer_representation => .integer_representation,
+            .try_integer_convert => .try_integer_convert,
+            _ => null,
+        }
+    }
+
+    pub fn is_runtime_binding(self) -> bool {
+        self matches .str_byte_length or .str_byte or .str_slice or .integer_representation or .try_integer_convert
+    }
 
     pub fn is_aarch64(self) -> bool = self.family() == "AArch64";
 
     pub fn parse_aarch64(member: str) -> ?Self = Self.from_names("AArch64", member);
-
-    -- These operations are safe only inside checked comptime wrappers.
-    -- Keep them distinct from the intrinsic whitelist for native IIR.
-    pub fn invokes_host(self) -> bool {
-        self matches .invoke_command or .invoke_fn or .invoke_pipeline or .invoke_pipeline_tool
-    }
 
     pub fn is_continuation(self) -> bool {
         self
@@ -842,12 +777,6 @@ impl IntrinsicOperation {
             or .cont_origin_thread_id
             or .cont_ev_capture_slice
             or .cont_ev_swap_ancestor
-    }
-
-    pub fn permits_meta_call(self, inputs: usize, pure_call: bool) -> bool {
-        (self.family() == "meta" or self.family() == "object" or self.family() == "text")
-            and self.arity() == inputs
-            and (not pure_call or (self != .iir_emit_artifact and not self.invokes_host()))
     }
 
     -- Only registered operations have a portable SIMD signature. Target
@@ -1039,142 +968,40 @@ impl IntrinsicOperation {
             return inputs;
         }
         self match {
-            .object_append or .object_replace => 4usize,
-            .object_value or .object_get or .object_slice => 3usize,
-            .object_key or .object_entry_type or .object_concat or .object_remove => 2usize,
-            .invoke_pipeline_tool or .x86_syscall6 or .aarch64_svc6 => 7usize,
-            .invoke_command or .x86_syscall5 or .aarch64_svc5 => 6usize,
-            .invoke_fn or .code_bind_port or .x86_syscall4 or .aarch64_svc4 => 5usize,
-            .invoke_pipeline or .x86_syscall2 or .aarch64_svc2 => 3usize,
-            .iir_emit_artifact or .x86_syscall3 or .aarch64_svc3 => 4usize,
-            .code_binding_tuple_elem or .pattern_input_constant_as => 3usize,
-            .flat_decode
-            or .flat_cache_key
-            or .product_append_type
-            or .code_from_binding
-            or .code_binding_type
-            or .tuple_pat_prep_bind
-            or .tuple_pat_prep_try_bind
-            or .tuple_pat_prep_test => 2usize,
-            .mem_zeroed
-            or .mem_uninit
-            or .abort
-            or .x86_pause
-            or .x86_rdtsc
-            or .x86_lfence
-            or .x86_sfence
-            or .x86_mfence
-            or .sys_getpid
-            or .aarch64_yield_hint
-            or .aarch64_cntvct_el0
-            or .aarch64_ctr_el0
-            or .aarch64_dmb_ish
-            or .aarch64_dmb_ishld
-            or .aarch64_dmb_ishst
-            or .aarch64_dsb_ish
-            or .aarch64_isb => 0usize,
-            .mem_compare_bytes
-            or .mem_borrow_str
-            or .sys_write
-            or .sys_open
-            or .sys_dealloc
-            or .sys_write_raw
-            or .sys_read_raw => 3usize,
-            .mem_raw_write
-            or .mem_ptr_write
-            or .mem_volatile_write
-            or .mem_write_unaligned
-            or .mem_representation_byte
-            or .x86_syscall1
-            or .aarch64_svc1
-            or .sys_write_byte
-            or .sys_alloc => 2usize,
+            .x86_syscall6 or .aarch64_svc6 => 7usize,
+            .x86_syscall5 or .aarch64_svc5 => 6usize,
+            .x86_syscall4 or .aarch64_svc4 => 5usize,
+            .x86_syscall2 or .aarch64_svc2 => 3usize,
+            .x86_syscall3 or .aarch64_svc3 => 4usize,
+            .mem_zeroed or .mem_uninit or .abort or .x86_pause or .x86_rdtsc or .x86_lfence or .x86_sfence or .x86_mfence or .sys_getpid or .aarch64_yield_hint or .aarch64_cntvct_el0 or .aarch64_ctr_el0 or .aarch64_dmb_ish or .aarch64_dmb_ishld or .aarch64_dmb_ishst or .aarch64_dsb_ish or .aarch64_isb => 0usize,
+            .mem_compare_bytes or .mem_borrow_str or .sys_write or .sys_open or .sys_dealloc or .sys_write_raw or .sys_read_raw => 3usize,
+            .mem_raw_write or .mem_ptr_write or .mem_volatile_write or .mem_write_unaligned or .mem_representation_byte or .x86_syscall1 or .aarch64_svc1 or .sys_write_byte or .sys_alloc => 2usize,
             .atomic_cmpxchg or .atomic_cmpxchg_weak => 5usize,
-            .atomic_store
-            or .atomic_swap
-            or .atomic_fetch_add
-            or .atomic_fetch_sub
-            or .atomic_fetch_and
-            or .atomic_fetch_or
-            or .atomic_fetch_xor
-            or .atomic_fetch_max
-            or .atomic_fetch_min => 3usize,
+            .atomic_store or .atomic_swap or .atomic_fetch_add or .atomic_fetch_sub or .atomic_fetch_and or .atomic_fetch_or or .atomic_fetch_xor or .atomic_fetch_max or .atomic_fetch_min => 3usize,
             .atomic_load => 2usize,
-            .cont_resume_raw
-            or .scalar_fshl
-            or .scalar_fshr
-            or .str_slice
-            or .float_fma
-            or .copy_memory
-            or .move_memory
-            or .fill_memory => 3usize,
-            .cont_ev_capture_slice or .str_concat or .symbol_byte => 2usize,
-            .str_byte
-            or .scalar_powi
-            or .scalar_ldexp
-            or .scalar_minimum
-            or .scalar_maximum
-            or .scalar_add_sat
-            or .scalar_sub_sat
-            or .scalar_min
-            or .scalar_max
-            or .scalar_atan2
-            or .scalar_hypot
-            or .scalar_fdim
-            or .scalar_nextafter
-            or .scalar_remquo_rem
-            or .scalar_remquo_quo
-            or .scalar_add_overflow
-            or .scalar_sub_overflow
-            or .scalar_mul_overflow
-            or .scalar_mul_high
-            or .wrapping_add
-            or .wrapping_sub
-            or .wrapping_mul
-            or .wrapping_shl
-            or .wrapping_shr
-            or .float_copysign
-            or .float_pow
-            or .float_min
-            or .float_max
-            or .bit_and
-            or .bit_or
-            or .bit_xor
-            or .bit_left
-            or .bit_right
-            or .bit_signed_right => 2usize,
+            .cont_resume_raw or .scalar_fshl or .scalar_fshr or .str_slice or .float_fma or .copy_memory or .move_memory or .fill_memory => 3usize,
+            .cont_ev_capture_slice => 2usize,
+            .str_byte or .scalar_powi or .scalar_ldexp or .scalar_minimum or .scalar_maximum or .scalar_add_sat or .scalar_sub_sat or .scalar_min or .scalar_max or .scalar_atan2 or .scalar_hypot or .scalar_fdim or .scalar_nextafter or .scalar_remquo_rem or .scalar_remquo_quo or .scalar_add_overflow or .scalar_sub_overflow or .scalar_mul_overflow or .scalar_mul_high or .wrapping_add or .wrapping_sub or .wrapping_mul or .wrapping_shl or .wrapping_shr or .float_copysign or .float_pow or .float_min or .float_max or .bit_and or .bit_or or .bit_xor or .bit_left or .bit_right or .bit_signed_right => 2usize,
             _ => 1usize,
         }
     }
-
-    pub fn code(self) -> u32 {
-        for i in 0usize..BINDINGS.len() {
-            return i.as(u32) while BINDINGS[i].op.* == self;
-        }
-        std.panic.panic("unregistered intrinsic operation")
-    }
-
-    pub fn from_code(raw: u32) -> ?Self {
-        return null while raw.as(usize) >= BINDINGS.len();
-        BINDINGS[raw.as(usize)].op.*
-    }
 }
 
-test intrinsic_wire_ids_and_pipeline_bindings_are_unique {
+test operation_codes_and_names_are_unique {
     for i in 0usize..BINDINGS.len() {
         let row = BINDINGS[i].*;
-        let op = IntrinsicOperation.from_names(row.family, row.member).unwrap();
-        std.panic.assert_eq(op.code(), i.as(u32));
-        std.panic.assert_eq(IntrinsicOperation.from_code(op.code()).unwrap(), op);
+        let op = HostOperation.from_names(row.family, row.member).unwrap();
+        std.panic.assert_eq(op, row.op);
+        std.panic.assert_eq(HostOperation.from_code(op.code()).unwrap(), op);
     }
-    std.panic.assert(IntrinsicOperation.from_names("Memory", "ctpop").is_none());
-    std.panic.assert(IntrinsicOperation.from_code(u32.MAX).is_none());
+    std.panic.assert(HostOperation.from_names("Memory", "ctpop").is_none());
+    std.panic.assert(HostOperation.from_code(u32.MAX).is_none());
 }
 
 test portable_simd_registration_is_closed_and_preserves_prior_wire_numbers {
-    std.panic.assert_eq(IntrinsicOperation.x86_bmi2_pdep64.code(), 241u32);
-    std.panic.assert(IntrinsicOperation.from_names("Other", "simd_add").is_none());
-    std.panic.assert(IntrinsicOperation.from_names("LlvmSimd", "simd_unknown").is_none());
+    std.panic.assert_eq(HostOperation.x86_bmi2_pdep64.code(), 241u32);
+    std.panic.assert(HostOperation.from_names("Other", "simd_add").is_none());
+    std.panic.assert(HostOperation.from_names("LlvmSimd", "simd_unknown").is_none());
     var count = 0usize;
     for i in 0usize..BINDINGS.len() {
         let entry = BINDINGS[i].*;
@@ -1186,23 +1013,9 @@ test portable_simd_registration_is_closed_and_preserves_prior_wire_numbers {
     std.panic.assert_eq(count, 60usize);
 }
 
-test runtime_invocations_are_not_pure_meta_observations {
-    let ops = [IntrinsicOperation.invoke_command, .invoke_fn, .invoke_pipeline, .invoke_pipeline_tool];
-    let sizes = [6usize, 5usize, 3usize, 7usize];
-    for i in 0usize..ops.len() {
-        let op = ops[i].*;
-        let n = sizes[i].*;
-        std.panic.assert(op.invokes_host());
-        std.panic.assert(op.permits_meta_call(n, false));
-        std.panic.assert(not op.permits_meta_call(n, true));
-        std.panic.assert(not op.permits_meta_call(n - 1usize, false));
-    }
-    std.panic.assert_eq(IntrinsicOperation.flat_cache_key.code(), 305u32);
-}
-
 test continuation_and_control_panic_intrinsics_preserve_wire_ids_and_arities {
     let ops = [
-        IntrinsicOperation.cont_resume_raw,
+        HostOperation.cont_resume_raw,
         .cont_abort_raw,
         .cont_crosses_c_frame,
         .cont_origin_thread_id,
@@ -1233,22 +1046,20 @@ test continuation_and_control_panic_intrinsics_preserve_wire_ids_and_arities {
         let op = ops[i].*;
         let code = 310u32 + i.as(u32);
         std.panic.assert_eq(op.code(), code);
-        std.panic.assert_eq(IntrinsicOperation.from_code(code).unwrap(), op);
-        std.panic.assert_eq(IntrinsicOperation.from_names(families[i].*, members[i].*).unwrap(), op);
+        std.panic.assert_eq(HostOperation.from_code(code).unwrap(), op);
+        std.panic.assert_eq(HostOperation.from_names(families[i].*, members[i].*).unwrap(), op);
         std.panic.assert_eq(op.family(), families[i].*);
         std.panic.assert_eq(op.member(), members[i].*);
         std.panic.assert_eq(op.arity(), arities[i].*);
         std.panic.assert_eq(op.is_continuation(), i < 6usize);
-        std.panic.assert(not op.invokes_host());
         std.panic.assert(not op.register_operation());
         std.panic.assert(op.simd_signature().is_none());
-        std.panic.assert(not op.permits_meta_call(arities[i].*, false));
     }
 }
 
 test x86_scalar_and_system_intrinsics_preserve_wire_ids_and_arities {
     let ops = [
-        IntrinsicOperation.x86_syscall0,
+        HostOperation.x86_syscall0,
         .x86_syscall1,
         .x86_syscall2,
         .x86_syscall3,
@@ -1303,18 +1114,17 @@ test x86_scalar_and_system_intrinsics_preserve_wire_ids_and_arities {
         let op = ops[i].*;
         let code = 317u32 + i.as(u32);
         std.panic.assert_eq(op.code(), code);
-        std.panic.assert_eq(IntrinsicOperation.from_code(code).unwrap(), op);
-        std.panic.assert_eq(IntrinsicOperation.from_names(op.family(), op.member()).unwrap(), op);
+        std.panic.assert_eq(HostOperation.from_code(code).unwrap(), op);
+        std.panic.assert_eq(HostOperation.from_names(op.family(), op.member()).unwrap(), op);
         std.panic.assert_eq(op.arity(), arities[i].*);
         std.panic.assert(not op.register_operation());
         std.panic.assert(op.simd_signature().is_none());
-        std.panic.assert(not op.permits_meta_call(arities[i].*, false));
     }
 }
 
 test aarch64_scalar_neon_and_crc32_intrinsics_preserve_wire_ids_and_arities {
     let scalar_ops = [
-        IntrinsicOperation.aarch64_svc0,
+        HostOperation.aarch64_svc0,
         .aarch64_svc1,
         .aarch64_svc2,
         .aarch64_svc3,
@@ -1357,16 +1167,15 @@ test aarch64_scalar_neon_and_crc32_intrinsics_preserve_wire_ids_and_arities {
         let op = scalar_ops[i].*;
         let code = 342u32 + i.as(u32);
         std.panic.assert_eq(op.code(), code);
-        std.panic.assert_eq(IntrinsicOperation.from_code(code).unwrap(), op);
+        std.panic.assert_eq(HostOperation.from_code(code).unwrap(), op);
         std.panic.assert(op.is_aarch64());
-        std.panic.assert_eq(IntrinsicOperation.parse_aarch64(op.member()).unwrap(), op);
+        std.panic.assert_eq(HostOperation.parse_aarch64(op.member()).unwrap(), op);
         std.panic.assert_eq(op.arity(), scalar_arities[i].*);
         std.panic.assert(not op.register_operation());
-        std.panic.assert(not op.permits_meta_call(scalar_arities[i].*, false));
     }
 
     let vec_ops = [
-        IntrinsicOperation.aarch64_neon_vld1q_u8,
+        HostOperation.aarch64_neon_vld1q_u8,
         .aarch64_neon_vst1q_u8,
         .aarch64_neon_vdupq_n_u8,
         .aarch64_neon_vandq_u8,
@@ -1437,14 +1246,14 @@ test aarch64_scalar_neon_and_crc32_intrinsics_preserve_wire_ids_and_arities {
         let op = vec_ops[i].*;
         let code = 360u32 + i.as(u32);
         std.panic.assert_eq(op.code(), code);
-        std.panic.assert_eq(IntrinsicOperation.from_code(code).unwrap(), op);
+        std.panic.assert_eq(HostOperation.from_code(code).unwrap(), op);
         std.panic.assert(op.is_aarch64());
-        std.panic.assert_eq(IntrinsicOperation.parse_aarch64(op.member()).unwrap(), op);
+        std.panic.assert_eq(HostOperation.parse_aarch64(op.member()).unwrap(), op);
         std.panic.assert_eq(op.arity(), vec_arities[i].*);
         let expect_reg_only = i >= 2usize;
         std.panic.assert_eq(op.register_operation(), expect_reg_only);
     }
 
-    std.panic.assert(IntrinsicOperation.parse_aarch64("nonexistent").is_none());
-    std.panic.assert(not IntrinsicOperation.x86_syscall0.is_aarch64());
+    std.panic.assert(HostOperation.parse_aarch64("nonexistent").is_none());
+    std.panic.assert(not HostOperation.x86_syscall0.is_aarch64());
 }

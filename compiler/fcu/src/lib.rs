@@ -25,9 +25,9 @@ pub mod wait_graph;
 
 pub use body_ir::{BodyIr, BodyIrBudget, BodyIrRef, ExprId, LocalIdx, PatId};
 pub use semantic_pool::{
-    DeclId, ExtraSlice, FileId, GlobalRuntimeId, ModuleId, OpenInstanceId, OpenInstanceKey,
-    OptDeclId, OptSymId, OptTermId, PackageId, RawTag, RuntimeEnvId, SemanticPool, Sort, SymId,
-    TermId, TypeRef,
+    BuiltinAttrId, DeclId, ExtraSlice, FileId, GlobalRuntimeId, ModuleId, OpenInstanceId,
+    OpenInstanceKey, OptDeclId, OptSymId, OptTermId, PackageId, RawTag, RuntimeEnvId, SemanticPool,
+    Sort, SymId, TermId, TypeRef,
 };
 
 pub use decl_table::{

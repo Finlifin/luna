@@ -1,0 +1,11 @@
+{-
+    Centralized private `'builtin` declaration anchors for `std`.
+    Raw `.sym'builtin` references live strictly in this file and are kept
+    package-private so user packages cannot forge host pipeline identities.
+-}
+use meta.Object;
+
+const host_intrinsic_linux_system: Object = .host_intrinsic_linux_system'builtin;
+const host_intrinsic_x86: Object = .host_intrinsic_x86'builtin;
+const host_intrinsic_aarch64: Object = .host_intrinsic_aarch64'builtin;
+const host_intrinsic_llvm_simd: Object = .host_intrinsic_llvm_simd'builtin;

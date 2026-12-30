@@ -559,8 +559,8 @@ fn expr_is_volatile_access(fc: *Fcu, lookup: HirLookup, body: *BodyIr, id: ExprI
         .local_write(.assign { local, value })
         or .local_write(.bind { local, value }) =>
             check_volatile_place(fc, lookup, body, local, ExtraSlice.EMPTY, value),
-        .call(.intrinsic { checked_op: code?, ... }) => {
-            let iop? = luna_body_ir.IntrinsicOperation.from_code(code) else { return false; }
+        .call(.intrinsic { family, variant, ... }) => {
+            let iop? = fc.host_bindings.resolve(family, variant) else { return false; }
             iop matches .mem_volatile_read or .mem_volatile_write
         },
         _ => false,

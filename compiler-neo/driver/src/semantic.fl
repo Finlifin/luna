@@ -31,7 +31,6 @@ const UP_PROTO_LINK: u32 = 10u32;
 const UP_PROTO_FILE_RANGE: u32 = 11u32;
 const UP_PROTO_DERIVER_FILE: u32 = 12u32;
 const UP_PROTO_DERIVED_RANGE: u32 = 13u32;
-
 struct UpstreamTier {
     upstream_count: usize,
     key: Digest256,
@@ -403,6 +402,7 @@ fn publish_upstream_cache(
         -- Collect once from the complete file list. All workers borrow
         -- the same finalized table through the last joined analysis.
         if inputs.get(0usize) is first? do {
+            host_intrinsics.collect_into(up_fc.ref, first);
             items = luna_elab.LanguageItems.collect(up_fc.ref, first);
             up_fc.async_spawn_task = items.ref.async_spawn_task();
         }
@@ -453,6 +453,8 @@ fn publish_upstream_cache(
                 },
             );
     }
+
+    host_intrinsics.publish(up_fc.ref, protocols.ref);
 
     let last_up_pkg = project.packages[tier.upstream_count - 1usize].pkg.*;
     let flimg_path = upstream_flimg_path(cache_dir, tier.key);
@@ -668,11 +670,14 @@ where
         links.push(null);
     }
     var item_records = Vec<Tuple<u32, SymId, DeclId, u32>>.new();
+    fc.host_bindings.* = luna_host_ops.HostBindings.new();
     var deriver_starts = std.collections.HashMap<u32, bool>.new();
     for i in 0usize..bundle.meta.protocols.len() {
         let p = bundle.meta.protocols.get(i).unwrap();
         if luna_elab.LanguageItems.is_record(p.kind) {
             item_records.push((p.kind, p.key, p.decl, p.aux));
+        } else if p.kind >= host_intrinsics.HOST_BASE {
+            return error DriverErr.CompilationFailed while not host_intrinsics.restore(fc, p);
         } else if p.kind == UP_PROTO_LINK {
             let idx = p.aux.as(usize);
             if idx < resolved_item_count {
@@ -1743,6 +1748,7 @@ where
             -- The first complete view covers every file and dense interval.
             -- Build the shared index before publishing any borrow of it.
             if i == 0usize {
+                host_intrinsics.collect_into(fc, input);
                 items = luna_elab.LanguageItems.collect(fc, input);
                 fc.async_spawn_task.* = items.ref.async_spawn_task();
             }

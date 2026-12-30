@@ -1,4 +1,4 @@
-use bindings.{compile_error, usize_representation}
+use bindings.{compile_error, host_intrinsic_memory, usize_representation}
 use mem.manually_drop.ManuallyDropStorage;
 use mem.maybe_uninit.MaybeUninitStorage;
 use numeric.math_ext;
@@ -14,6 +14,7 @@ use verification.{read as mem_read_eff, system as mem_system_eff, write as mem_w
 -}
 pub mod target {
     ^attrs.compilation.intrinsic_enum
+    ^host_intrinsic_memory
     pub enum Memory {
         raw_read,
         raw_write,

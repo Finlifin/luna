@@ -1,0 +1,13 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_host_ops",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "Host pipeline operation contracts and nominal tag bindings",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        luna_pool: { path: "../pool" },
+        luna_body_ir: { path: "../body_ir" },
+    },
+}

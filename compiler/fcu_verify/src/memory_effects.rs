@@ -9790,7 +9790,21 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 inputs,
             } => {
                 let is_type_layout_query = family == DeclId(0) && (101..=108).contains(&variant);
-                let canon_name = if binding.is_some() || family == DeclId(0x4249_4C54) {
+                let is_target_tag =
+                    binding.is_some_and(|b| b.sig_kind == body_ir::IntrinsicSigKind::TargetTag);
+                let host_anchor = if is_target_tag {
+                    self.pt
+                        .fcu
+                        .decls
+                        .builtin_anchor(family)
+                        .or_else(|| {
+                            binding.and_then(|b| fcu::BuiltinAttrId::from_code(b.operation_id))
+                        })
+                        .filter(|a| a.is_intrinsic_family())
+                } else {
+                    None
+                };
+                let raw_name = if binding.is_some() || family == DeclId(0x4249_4C54) {
                     self.pt
                         .fcu
                         .pool
@@ -9799,10 +9813,22 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 } else {
                     ""
                 };
+                let host_canon_owned = host_anchor.and_then(|a| {
+                    a.intrinsic_family_name()
+                        .map(|fam| format!("{fam}.{raw_name}"))
+                });
+                let canon_name: &str = if is_target_tag {
+                    host_canon_owned.as_deref().unwrap_or("")
+                } else {
+                    raw_name
+                };
                 let op_short = canon_name.rsplit('.').next().unwrap_or(canon_name);
 
                 let mut all_inp_deps = DepSet::new();
-                let repr_byte = binding.is_some() && op_short == "representation_byte";
+                let repr_byte = (!is_target_tag
+                    || host_anchor == Some(fcu::BuiltinAttrId::HostIntrinsicMemory))
+                    && binding.is_some()
+                    && op_short == "representation_byte";
                 for (i, inp) in inputs.iter().enumerate() {
                     let deps = self.eval_expr(state, inp);
                     if repr_byte && i == 0 {
@@ -9839,9 +9865,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 };
 
+                let is_opaque_user_intrinsic = is_target_tag && host_anchor.is_none();
                 let is_syscall = (op_short.starts_with("syscall") && op_short.len() == 8)
                     || (op_short.starts_with("svc") && op_short.len() == 4);
-                let is_system_by_name = is_syscall
+                let is_system_by_name = is_opaque_user_intrinsic
+                    || is_syscall
                     || canon_name.contains("System.")
                     || matches!(
                         op_short,
@@ -9862,10 +9890,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             | "crosses_c_frame"
                             | "origin_thread_id"
                     );
-                let is_alloc_by_name =
-                    matches!(op_short, "alloc" | "malloc" | "calloc" | "realloc");
-                let is_free_by_name = matches!(op_short, "free" | "dealloc" | "realloc" | "munmap");
-                let is_sync_by_name = canon_name.contains("Atomic.")
+                let is_alloc_by_name = is_opaque_user_intrinsic
+                    || matches!(op_short, "alloc" | "malloc" | "calloc" | "realloc");
+                let is_free_by_name = is_opaque_user_intrinsic
+                    || matches!(op_short, "free" | "dealloc" | "realloc" | "munmap");
+                let is_sync_by_name = is_opaque_user_intrinsic
+                    || canon_name.contains("Atomic.")
                     || op_short.starts_with("atomic_")
                     || matches!(
                         op_short,

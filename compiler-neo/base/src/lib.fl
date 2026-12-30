@@ -3,6 +3,8 @@
 -}
 pub mod diag_codes;
 
+pub use builtin_ids.BuiltinAttrId;
+
 pub use diag.{
     CompilerDiag,
     DiagCode,

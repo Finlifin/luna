@@ -231,6 +231,8 @@ const TTAG_COMPUTATION_LAYERED: u8 = 56;
 
 const TTAG_VAL_TYPED_RECORD: u8 = 57;
 
+const TTAG_VAL_BUILTIN_ATTR: u8 = 58;
+
 struct TermFlimgEncoder<'a> {
     fcu: &'a Fcu,
     pkg_id: PackageId,
@@ -808,6 +810,13 @@ impl<'a> TermFlimgEncoder<'a> {
                         self.builder.term_extra.extend_from_slice(&pairs);
                         self.push_node(TTAG_VAL_RECORD, off)
                     }
+                }
+                TermData::ValBuiltinAttr { id, payload } => {
+                    let ep = self.encode_term(payload, depth + 1);
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(id.code());
+                    self.builder.term_extra.push(ep);
+                    self.push_node(TTAG_VAL_BUILTIN_ATTR, off)
                 }
                 TermData::ClosureContextValue(elems) => {
                     let encoded: Vec<u32> = elems
@@ -1765,6 +1774,20 @@ fn decode_flimg_term_table(
                     TermId::ANY_TYPE
                 }
             }
+            TTAG_VAL_BUILTIN_ATTR => {
+                let off = d as usize;
+                if off + 1 < extra.len()
+                    && let Some(id) = fcu::BuiltinAttrId::from_code(extra[off])
+                {
+                    let payload = decoded
+                        .get(extra[off + 1] as usize)
+                        .copied()
+                        .unwrap_or(TermId::UNIT);
+                    pool.intern_term(ThreadId::MAIN, &TermKey::ValBuiltinAttr { id, payload })
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
             TTAG_CLOSURE_CTX_VAL => {
                 let off = d as usize;
                 if off < extra.len() {
@@ -2143,6 +2166,8 @@ struct RawNominalRec {
     fields: Vec<(u32, u32)>,
     variants: Vec<(u32, u8, Vec<(u32, u32)>)>,
     is_volatile: bool,
+    is_intrinsic_enum: bool,
+    builtin_anchor: u32,
     volatile_fields: Vec<u32>,
     field_aligns: Vec<u32>,
     field_flags: Vec<u8>,
@@ -2429,6 +2454,8 @@ fn decode_semantic_meta_blob(
                 fields,
                 variants,
                 is_volatile: r.get_u8()? != 0,
+                is_intrinsic_enum: r.get_u8()? != 0,
+                builtin_anchor: r.get_u32()?,
                 volatile_fields: r.get_u32_vec()?,
                 field_aligns: r.get_u32_vec()?,
                 field_flags: r.get_u8_vec()?,
@@ -3230,6 +3257,12 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
                     }
                 }
                 meta_blob.put_u8(fcu.decls.is_nominal_volatile(decl) as u8);
+                meta_blob.put_u8(fcu.decls.is_intrinsic_enum(decl) as u8);
+                meta_blob.put_u32(
+                    fcu.decls
+                        .builtin_anchor(decl)
+                        .map_or(0u32, fcu::BuiltinAttrId::code),
+                );
                 let vfields = fcu
                     .decls
                     .nominal_volatile_fields
@@ -4115,6 +4148,12 @@ pub fn mount_upstream_flimg(
                 );
                 if n.is_volatile {
                     fcu.decls.nominal_volatile.publish(decl_id.0, true);
+                }
+                if n.is_intrinsic_enum {
+                    fcu.decls.set_intrinsic_enum(decl_id);
+                }
+                if let Some(anchor) = fcu::BuiltinAttrId::from_code(n.builtin_anchor) {
+                    fcu.decls.set_builtin_anchor(decl_id, anchor);
                 }
                 if !n.volatile_fields.is_empty() {
                     let vf_slice = fcu.pool.alloc_extra(ThreadId::MAIN, &n.volatile_fields);

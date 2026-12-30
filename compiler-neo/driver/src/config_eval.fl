@@ -1728,6 +1728,7 @@ fn publish_cfg5_bootstrap(
             inputs.push(input);
         }
         if inputs.get(0usize) is first? do {
+            host_intrinsics.collect_into(up_fc.ref, first);
             items = luna_elab.LanguageItems.collect(up_fc.ref, first);
             up_fc.async_spawn_task = items.ref.async_spawn_task();
         }
@@ -1749,6 +1750,7 @@ fn publish_cfg5_bootstrap(
     var up_reported = up_fc.ref.take_diagnostics().sorted(up_sources.ref);
     return false while has_errors(up_reported.ref);
 
+    host_intrinsics.publish(up_fc.ref, protocols.ref);
     let item_records = items.export_records();
     for i in 0usize..item_records.len() {
         let (kind, key, decl, aux) = item_records.get(i).unwrap();
@@ -1947,10 +1949,13 @@ fn try_evaluate_flurry_const_mounted(
         links.push(null);
     }
     var item_records = Vec<Tuple<u32, SymId, DeclId, u32>>.new();
+    fc.host_bindings.* = luna_host_ops.HostBindings.new();
     for i in 0usize..bundle.meta.protocols.len() {
         let p = bundle.meta.protocols.get(i).unwrap();
         if luna_elab.LanguageItems.is_record(p.kind) {
             item_records.push((p.kind, p.key, p.decl, p.aux));
+        } else if p.kind >= host_intrinsics.HOST_BASE {
+            return null while not host_intrinsics.restore(fc, p);
         } else if p.kind == CFG5_PROTO_LINK {
             let idx = p.aux.as(usize);
             if idx < resolved_item_count {
@@ -2481,6 +2486,7 @@ fn evaluate_flurry_const(
         input.package_name = pkg_names_col.values.get(files[i].pkg.*.index());
         input.module_name = mod_names_col.values.get(files[i].module.*.index());
         if i == 0usize {
+            host_intrinsics.collect_into(fc, input);
             items = luna_elab.LanguageItems.collect(fc, input);
         }
         input.language_items = items.ref;

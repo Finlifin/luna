@@ -1,0 +1,75 @@
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
+use operations.HostOperation;
+use std.prelude.*;
+
+fn pointer_to(pool: *SemanticPool, arg: TermId, inner: TermId) -> bool {
+    pool.tag_of(arg) == RawTermTag.pointer and pool.data_of(arg) == inner.raw_u32()
+}
+
+-- Strip reachability annotations, never a user refinement predicate.
+fn operand(pool: *SemanticPool, value: TermId) -> ?TermId {
+    var item = value;
+    for _ in 0usize..128usize {
+        return item while pool.tag_of(item) != RawTermTag.refinement
+            or pool.extra_slice(item).len() != 3u32
+            or pool.extra_word(item, 1usize) != TermId.ty_reachability.raw_u32();
+        item = TermId.from_raw(pool.extra_word(item, 0usize)?)?;
+    }
+    null
+}
+
+pub fn accepts(
+    pool: *SemanticPool,
+    op: HostOperation,
+    storage: ?luna_base.DeclId,
+    args: Slice<TypeRef>,
+    out: TypeRef,
+) -> bool {
+    return false while args.len() != op.arity();
+    if op.simd_signature() is signature? do {
+        let decl? = storage else { return false; }
+        return signature.accepts(pool, decl, args, out);
+    }
+    if op == .mem_representation_byte {
+        return pool.tag_of(args[0usize].core.*) == RawTermTag.pointer
+            and args[1usize].* == TypeRef.pure_core(TermId.ty_usize)
+            and out == TypeRef.pure_core(TermId.ty_u8);
+    }
+    return true while not op.is_continuation() and op != .control_panic;
+    let first? = operand(pool, args[0usize].core.*) else { return false; }
+    op match {
+        .cont_resume_raw => first == TermId.ty_continuation
+            and operand(pool, args[1usize].core.*) == TermId.ty_usize
+            and operand(pool, args[2usize].core.*) == TermId.ty_usize
+            and out.core == TermId.ty_usize,
+        .cont_abort_raw => first == TermId.ty_continuation and out.core == TermId.ty_void,
+        .cont_crosses_c_frame => pointer_to(pool, first, TermId.ty_continuation) and out.core == TermId.ty_bool,
+        .cont_origin_thread_id => pointer_to(pool, first, TermId.ty_continuation) and out.core == TermId.ty_u64,
+        .cont_ev_capture_slice => {
+            let other? = operand(pool, args[1usize].core.*) else { return false; }
+            pointer_to(pool, first, TermId.ty_usize) and pointer_to(pool, other, TermId.ty_usize)
+                and out.core == TermId.ty_void
+        },
+        .cont_ev_swap_ancestor => first == TermId.ty_usize and out.core == TermId.ty_usize,
+        .control_panic => first == TermId.ty_str and out.core == TermId.ty_noreturn,
+        _ => false,
+    }
+}
+
+test host_validates_representation_continuation_and_simd_contracts {
+    var pool = SemanticPool.new();
+    let u = TypeRef.pure_core(TermId.ty_usize);
+    let ptr = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let b = TypeRef.pure_core(TermId.ty_u8);
+    let v = TypeRef.pure_core(TermId.ty_void);
+    let cont = TypeRef.pure_core(TermId.ty_continuation);
+    std.panic.assert(accepts(pool.ref, .mem_representation_byte, null, [ptr, u].as_slice(), b));
+    std.panic.assert(not accepts(pool.ref, .mem_representation_byte, null, [ptr, u].as_slice(), v));
+    std.panic.assert(not accepts(pool.ref, .mem_representation_byte, null, [ptr, b].as_slice(), b));
+    std.panic.assert(not accepts(pool.ref, .mem_representation_byte, null, [u, u].as_slice(), b));
+    std.panic.assert(accepts(pool.ref, .cont_resume_raw, null, [cont, u, u].as_slice(), u));
+    std.panic.assert(not accepts(pool.ref, .cont_resume_raw, null, [cont, b, u].as_slice(), u));
+    std.panic.assert(not accepts(pool.ref, .cont_crosses_c_frame, null, [ptr].as_slice(), TypeRef.pure_core(TermId.ty_bool)));
+    std.panic.assert(not accepts(pool.ref, .simd_add, luna_base.DeclId.new(3u32), [u, u].as_slice(), u));
+    std.panic.assert(not accepts(pool.ref, .count_ones, null, [u, u].as_slice(), u));
+}

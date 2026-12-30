@@ -714,6 +714,7 @@ impl SemanticPool {
             | RawTag::VAL_TUPLE
             | RawTag::VAL_RECORD
             | RawTag::VAL_TYPED_RECORD
+            | RawTag::VAL_BUILTIN_ATTR
             | RawTag::VAL_NOMINAL
             | RawTag::VAL_LIST_CONCAT
             | RawTag::VAL_OPT_NONE
@@ -1220,6 +1221,15 @@ impl SemanticPool {
                 }
                 TermData::ValRecord(fields)
             }
+            RawTag::VAL_BUILTIN_ATTR => {
+                let w = self.read_term_extra_exact(id, data, 2);
+                let aid = crate::builtin_ids::BuiltinAttrId::from_code(w[0])
+                    .unwrap_or(crate::builtin_ids::BuiltinAttrId::HostIntrinsicScalar);
+                TermData::ValBuiltinAttr {
+                    id: aid,
+                    payload: rt(w[1]),
+                }
+            }
             RawTag::VAL_NOMINAL => {
                 let len = self.read_term_extra_word(id, data, 2);
                 let w = self.read_term_extra_exact(id, data, 3 + len);
@@ -1421,6 +1431,7 @@ impl SemanticPool {
             ValSymbol,
             ValTuple,
             ValRecord,
+            ValBuiltinAttr,
             ValNominal,
             ValOptional,
             ValError,
@@ -1468,6 +1479,7 @@ impl SemanticPool {
                 TermData::ValSymbol(_) => Some(ClosedHead::ValSymbol),
                 TermData::ValTuple(_) => Some(ClosedHead::ValTuple),
                 TermData::ValRecord(_) => Some(ClosedHead::ValRecord),
+                TermData::ValBuiltinAttr { .. } => Some(ClosedHead::ValBuiltinAttr),
                 TermData::ValNominal { .. } => Some(ClosedHead::ValNominal),
                 TermData::ValOptional { .. } => Some(ClosedHead::ValOptional),
                 TermData::ValError { .. } => Some(ClosedHead::ValError),
@@ -2840,6 +2852,14 @@ impl SemanticPool {
                 }
                 (RawTag::VAL_TYPED_RECORD, 0)
             }
+            TermKey::ValBuiltinAttr { id, payload } => {
+                h.write_u8(RawTag::VAL_BUILTIN_ATTR.0);
+                h.write_u32(id.code());
+                h.write_u64(self.stable_hash(payload));
+                extra.push(id.code());
+                extra.push(payload.0);
+                (RawTag::VAL_BUILTIN_ATTR, 0)
+            }
             TermKey::ValNominal {
                 ty,
                 variant,
@@ -3056,7 +3076,8 @@ impl SemanticPool {
             | RawTag::RUNTIME_FIELD
             | RawTag::VAL_FLOAT64
             | RawTag::VAL_OPT_SOME
-            | RawTag::VAL_ERR_SUCCESS => 2,
+            | RawTag::VAL_ERR_SUCCESS
+            | RawTag::VAL_BUILTIN_ATTR => 2,
             RawTag::VARIANT_FIELD_TYPE | RawTag::BOUND_LARGE | RawTag::VAL_ERR_LABEL => 3,
             RawTag::VAL_STORE_HANDLE => 4,
             RawTag::CLOSURE_CONTEXT_VALUE | RawTag::TUPLE | RawTag::VAL_TUPLE => 1 + w(0),
@@ -3485,6 +3506,14 @@ impl SemanticPool {
             TermData::ValSymbol(s) => self.encode_term_key(&TermKey::ValSymbol(*s), extra, h),
             TermData::ValTuple(v) => self.encode_term_key(&TermKey::ValTuple(v), extra, h),
             TermData::ValRecord(v) => self.encode_term_key(&TermKey::ValRecord(v), extra, h),
+            TermData::ValBuiltinAttr { id, payload } => self.encode_term_key(
+                &TermKey::ValBuiltinAttr {
+                    id: *id,
+                    payload: *payload,
+                },
+                extra,
+                h,
+            ),
             TermData::ValNominal {
                 ty,
                 variant,
@@ -3858,6 +3887,13 @@ impl SemanticPool {
             TermData::ValSymbol(s) => self.intern_term(tid, &TermKey::ValSymbol(*s)),
             TermData::ValTuple(v) => self.intern_term(tid, &TermKey::ValTuple(v)),
             TermData::ValRecord(v) => self.intern_term(tid, &TermKey::ValRecord(v)),
+            TermData::ValBuiltinAttr { id, payload } => self.intern_term(
+                tid,
+                &TermKey::ValBuiltinAttr {
+                    id: *id,
+                    payload: *payload,
+                },
+            ),
             TermData::ValNominal {
                 ty,
                 variant,
