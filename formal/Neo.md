@@ -124,6 +124,8 @@ python3 -B formal/capture/test_record.py
 
 [Endpoint.check](Flurry/Neo/Pipeline/Endpoint.lean) 把原始 IIR 解码、带位置的降码、两张实测 Flow 图、净变化验证、全部 Mach 记录、发码和按符号读回放在同一检查中。ELF 使用目标架构和符号，Darwin ARM64 使用带下划线的符号和已生成的字节数。检查成功可提取寄存器分配证书。另由 Chain 沿实测顺序逐个证明 Mach 执行视图之间的精化，覆盖重复出现的快照。[leaf_verified 和 Sum.via_capture](Flurry/Neo/Recorded/Endpoint.lean) 对 O1 的三种主机目标分别给出了完整组合，恒等函数接受任意 u64，加法精确原始终止原因要求结果可表示。证明入口是叶函数的调用 ABI，未覆盖进程启动代码、操作系统加载器或前端构造证书的过程。
 
+[Sum.all_words](Flurry/Neo/Recorded/Sum/Attribution.lean) 另外证明了带外部故障位置表的观察结果。x86-64 的 UD2 在偏移 9，模型完成解码后 PC 为 11。ARM64 的 BRK #1 在偏移 8，PC 保持为 8。只有终止原因、指令和位置同时匹配时，观察器才交付 overflow。此时任意两个 u64 参数均可沿所有实测 Mach 步骤精化至读回的指令。截断指令及错误位置保留原始原因。这个表只用于证明，未假定操作系统或运行时自带该表。
+
 要重采集并比较全部受版本控制的样例，可在仓库根目录运行以下命令。可选参数 `--sysroot-cache DIR` 指向一个含各目标配套镜像的只读缓存目录。检查器每次编译使用独立的临时工程缓存。它不会运行生成的程序。
 
 ```sh

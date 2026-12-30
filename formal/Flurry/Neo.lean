@@ -36,3 +36,4 @@ import Flurry.Neo.Recorded.Sum.Verified
 import Flurry.Neo.Recorded.Located
 import Flurry.Neo.Recorded.Optimized
 import Flurry.Neo.Recorded.Endpoint
+import Flurry.Neo.Recorded.Sum.Attribution

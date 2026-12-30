@@ -30,3 +30,9 @@ python3 -B development/luna_safe.py --luna-bin tmp/release-010/luna-neo --timeou
 ## 降码复核
 
 [Located.lower](../../formal/Flurry/Neo/Lower/Located.lean) 现将原始构图与 IIR 位置和叶函数控制事实组合。两种架构的加法样例已按全图相等复核，包含冷列 (70, 5) 与 P4。原构图器仍用于不带证书的抽象证明。该修正不改变原始指令陷阱及其反例。
+
+## 故障观察复核
+
+[all_words](../../formal/Flurry/Neo/Recorded/Sum/Attribution.lean) 在外部表标明故障指令后覆盖所有 u64 参数。映射只在 x86 的 UD2 和 ARM 的 BRK #1 各自站点生效。截断一字节或偏移错误时保留原始原因。原始机器的 raw_iff 和 counterexample 仍然成立。
+
+在 dev 的 2d6ba776d 编译器源码上重新构建带采集点的 Neo，同一对输入由 Linux x86-64 真机执行得到 42 和 132，Darwin ARM64 真机验签后执行得到 42 和 133。两份 Darwin 文件名均为 macos-max-opt-1，其 SHA-256 分别为 2dcdddf4d4c75bea7d22239c3f805a2d16350a74b42eff4491fc4075ecdf9715 和 d22a4790c57bca74bef23eb5783775681bcd603e566f86cd9a21889018c1e77a。

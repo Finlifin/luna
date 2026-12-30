@@ -77,3 +77,7 @@ run_cmd do
 #print axioms Flurry.Neo.Recorded.leaf_verified
 #print axioms Flurry.Neo.Recorded.reject_ambiguous_entry
 #print axioms Flurry.Neo.Recorded.Sum.via_capture
+#print axioms Flurry.Neo.X86.TrapSite.evidence
+#print axioms Flurry.Neo.Recorded.Sum.truncated
+#print axioms Flurry.Neo.Recorded.Sum.attributed_chain
+#print axioms Flurry.Neo.Recorded.Sum.all_words
