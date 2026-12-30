@@ -28,8 +28,10 @@ pub enum Doc {
     DedentToZero(Rc<Doc>),
     /// Scoped `max_width` override (used by `--% .max_width N`).
     WithMaxWidth(usize, Rc<Doc>),
-    /// Pad with spaces to at least column `target_col` (minimum 1 space), used for aligned trailing comments.
+    /// Pad with spaces to at least column `target_col` (minimum 1 space).
     PadToCol(usize),
+    /// One space, optionally expanded if adjacent output lines still share a comment column.
+    TrailingCommentSpace(usize),
     /// Emit a single `' '` if the immediately preceding output character on this line is non-whitespace.
     EnsureLeadingWs,
     /// Require at least one whitespace character before the next non-whitespace token on this line.
@@ -133,7 +135,7 @@ impl Doc {
     pub fn first_char(&self) -> Option<char> {
         match self {
             Doc::Nil | Doc::SoftLine | Doc::EnsureLeadingWs | Doc::EnsureTrailingWs => None,
-            Doc::Line | Doc::PadToCol(_) => Some(' '),
+            Doc::Line | Doc::PadToCol(_) | Doc::TrailingCommentSpace(_) => Some(' '),
             Doc::HardLine | Doc::BlankLine => Some('\n'),
             Doc::Text(s) | Doc::Verbatim(s) => s.chars().next(),
             Doc::Indent(_, inner)
@@ -155,7 +157,7 @@ impl Doc {
         fn walk(doc: &Doc, acc: &mut (Option<char>, Option<char>)) {
             match doc {
                 Doc::Nil | Doc::SoftLine | Doc::EnsureLeadingWs | Doc::EnsureTrailingWs => {}
-                Doc::Line | Doc::PadToCol(_) => push(acc, ' '),
+                Doc::Line | Doc::PadToCol(_) | Doc::TrailingCommentSpace(_) => push(acc, ' '),
                 Doc::HardLine | Doc::BlankLine => push(acc, '\n'),
                 Doc::Text(s) | Doc::Verbatim(s) => {
                     for c in s.chars() {
@@ -220,12 +222,22 @@ enum Mode {
     Break,
 }
 
+/// A source alignment group can split when the formatter wraps a line.
+/// Hold off padding its first member until a second comment actually
+/// lands in the same column on the very next output line.
+struct PendingComment {
+    offset: usize,
+    target: usize,
+    extra: usize,
+}
+
 /// Render `doc` to a `String` using `max_width` and `newline` (`"\n"` or `"\r\n"`).
 pub fn print_doc(doc: &Doc, max_width: usize, newline: &str) -> String {
     let mut out = String::new();
     let mut col = 0usize;
     let mut pending_indent: Option<usize> = None;
     let mut require_ws_before_token = false;
+    let mut pending_comment: Option<PendingComment> = None;
     let mut stack: Vec<(usize, usize, Mode, &Doc)> = vec![(0, max_width, Mode::Break, doc)];
 
     while let Some((indent, cur_max_width, mode, cur)) = stack.pop() {
@@ -301,6 +313,37 @@ pub fn print_doc(doc: &Doc, max_width: usize, newline: &str) -> String {
                         // Empty first segment before `\n`: drop pending indent so we don't leave trailing spaces.
                         pending_indent = None;
                     }
+                }
+            }
+            Doc::TrailingCommentSpace(target) => {
+                require_ws_before_token = false;
+                if pending_indent.is_some() {
+                    pending_comment = None;
+                    continue;
+                }
+                out.push(' ');
+                col += 1;
+                let prev = pending_comment.take();
+                if col <= *target {
+                    let mut extra = *target - col;
+                    if let Some(prev) = prev
+                        && prev.target == *target
+                        && out[prev.offset..]
+                            .split_once('\n')
+                            .is_some_and(|(_, tail)| !tail.contains('\n'))
+                    {
+                        if prev.extra != 0 {
+                            out.insert_str(prev.offset, &" ".repeat(prev.extra));
+                        }
+                        out.extend(std::iter::repeat_n(' ', extra));
+                        col = *target;
+                        extra = 0;
+                    }
+                    pending_comment = Some(PendingComment {
+                        offset: out.len(),
+                        target: *target,
+                        extra,
+                    });
                 }
             }
             Doc::PadToCol(target_col) => {
@@ -449,7 +492,7 @@ fn flat_width_only(doc: &Doc, limit: Option<usize>) -> Option<usize> {
                 }
                 total += s.chars().count();
             }
-            Doc::PadToCol(_) | Doc::Line => {
+            Doc::PadToCol(_) | Doc::TrailingCommentSpace(_) | Doc::Line => {
                 total += 1;
             }
             Doc::HardLine | Doc::BlankLine => return None,
@@ -524,6 +567,15 @@ fn fits_in_width(
                 let w = s.chars().count();
                 rem -= w as isize;
                 col += w;
+                if rem < 0 {
+                    return false;
+                }
+            }
+            // Optional padding must never cause a group to break. A break
+            // can split the alignment group that motivated the padding.
+            Doc::TrailingCommentSpace(_) => {
+                rem -= 1;
+                col += 1;
                 if rem < 0 {
                     return false;
                 }

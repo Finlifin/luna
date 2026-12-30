@@ -216,8 +216,10 @@ impl<'a> CommentCursor<'a> {
             match c.kind {
                 CommentKind::Line => {
                     let text = format_line_comment(self.parsed, c, cfg.normalize_comments);
-                    if let Some(&orig_col) = self.aligned_trailing.get(&c_idx) {
-                        docs.push(Doc::PadToCol(orig_col));
+                    if let Some(&orig_col) = self.aligned_trailing.get(&c_idx)
+                        && orig_col.saturating_add(text.chars().count()) <= cfg.max_width
+                    {
+                        docs.push(Doc::TrailingCommentSpace(orig_col));
                     } else {
                         docs.push(Doc::space());
                     }

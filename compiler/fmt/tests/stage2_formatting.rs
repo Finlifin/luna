@@ -361,6 +361,40 @@ fn handle_it() {
 }
 
 #[test]
+fn trailing_alignment_does_not_force_breaks_or_leave_orphan_padding() {
+    let cfg = FormatConfig {
+        max_width: 45,
+        ..FormatConfig::default()
+    };
+    // Normalizing a type annotation can also move one member past
+    // the target column. Do not pad its now isolated neighbor.
+    assert_eq!(
+        fmt_with_cfg(
+            "const A: u32 = 1u32;  -- one\nconst BBB:u32 = 1u32; -- two\n",
+            &cfg
+        ),
+        "const A: u32 = 1u32; -- one\nconst BBB: u32 = 1u32; -- two\n"
+    );
+    // The second comment fits only with a single space. The last pair
+    // still fits at the original column, even after normalizing "--ok".
+    let src = "\
+const A: u32 = 1u32;        -- one
+const B: u32 = 2u32;        -- 012345678901234567
+const C: u32 = 3u32;        --ok
+const D: u32 = 4u32;        -- four
+";
+    assert_eq!(
+        fmt_with_cfg(src, &cfg),
+        "\
+const A: u32 = 1u32; -- one
+const B: u32 = 2u32; -- 012345678901234567
+const C: u32 = 3u32;        -- ok
+const D: u32 = 4u32;        -- four
+"
+    );
+}
+
+#[test]
 fn macros_comments_alignment_and_directives() {
     let src = "\
 @define_macro1
