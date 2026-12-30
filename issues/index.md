@@ -2272,3 +2272,7 @@ workspace 均退出 2。程序透传由 Luna 请求测试验证，未使用本�
 - 未关闭的问题包括首检中断后的语义等待、完整 driver 回归中的已知失败以及
   Neo 自检的资源和类型诊断。请分别跟进规格与契约检查、原生后端及验证器。
   扩展正式启用新服务时需指定新构建的二进制，未改动用户设置。
+
+## 0426 · Neo 的 builtin 与 intrinsic 边界
+
+[普通包的 intrinsic 被受信包检查拒绝，同名标签共用操作表](0426-neo-intrinsics-inherit-builtin-privileges-and-dispatch/README.md)
