@@ -318,29 +318,25 @@ fn verify_wave(
     }
 }
 
-fn assumptions_wave(
-    pool: *ThreadPool<Job>,
-    cancel: ?*cancellation.Token,
-    fc: *Fcu,
-    inputs: Slice<UnitInput>,
-    batch: Slice<Pending>,
-    slots: Slice<verify_units.AssumptionsSlot>,
-) -> bool {
+-- The reusable pool retires the entire group on success, cancellation,
+-- and submission failure. Its state never retains a result-slot borrow.
+fn assumptions_wave(pool: *ThreadPool<Job>, wave: *verify_units.AssumptionsWave) -> bool
+where
+    outcomes modify(pool, wave) and kill(pool.submission_state()) and io_effect(),
+{
     var group = TaskGroup<Job>.new();
-    for i in 0usize..batch.len() {
-        let item = batch[i].*;
+    let count = wave.batch.*.len();
+    for i in 0usize..count {
+        let item = wave.batch.*[i].*;
         let task = verify_units.AssumptionsTask {
-            fc: fc,
-            input: inputs[item.source],
+            fc: wave.fc.*,
+            input: wave.inputs.*[item.source],
             decl: item.decl,
-            result: slots[i],
+            result: wave.slots.*[i],
         }
-        group.push(Job.assumptions { task: task, cancel: cancel });
+        group.push(Job.assumptions { task: task, cancel: wave.cancel.* });
     }
-    let stats = pool.run(group, .ranked = true)! {
-        _ => return false,
-    }
-    not stats.cancelled() and stats.completed() == batch.len()
+    dispatch(pool, group, count)
 }
 
 impl UnitJob {
@@ -366,6 +362,24 @@ fn run_unit(
     failed: *Failures,
     cancel: ?*cancellation.Token,
 ) -> Control where quote fc: *Fcu {
+    -- Body queries grow the worker's observation log. Borrow the
+    -- declaration table again for publication after that query ends.
+    if stage matches .body_and_verify_public(_) {
+        var body_input = input;
+        body_input.query_worker = pt.tid.*;
+        body_input.synth_decls = fc.decls;
+        let _ = ensure_fn_body(pt, body_input, decl)! {
+            _ => {
+                failed.report();
+                return Control.proceed;
+            },
+        }
+        if not fc.decls.has_cached_body(decl) {
+            failed.report();
+            return Control.proceed;
+        }
+    }
+
     var source = input;
     source.query_worker = pt.tid.*;
     if stage matches .signatures or .bodies or .restore_cleanup or .verify_public(_) or .body_and_verify_public(_) {
@@ -375,29 +389,30 @@ fn run_unit(
         .signatures => ensure_decl_sig(pt, source, decl),
         .spec_views or .contracts => {
             let view_phase = stage matches .spec_views;
+            -- Registration can grow declaration storage. Carry only scalar
+            -- failure metadata across the call, not the worker's source view.
+            let pkg = source.hir.pkg.*.index();
+            let owner = source.owner(decl).unwrap();
+            let item_name = owner.name;
+            let module_name = source.module_name;
+            let file: ?usize = if view_phase or owner.modifiers.is_spec {
+                null
+            } else {
+                source.hir.file.*.index()
+            }
             let before = timings.analysis_start();
             verify_units.register(pt, source, decl, .view_phase = view_phase)! {
-                _ => {
-                    let is_spec = source.owner(decl).unwrap().modifiers.is_spec;
-                    failed
-                        .report(
-                            .pkg = source.hir.pkg.*.index(),
-                            .file = if view_phase or is_spec {
-                                null
-                            } else {
-                                source.hir.file.*.index()
-                            },
-                        );
-                },
+                _ => failed.report(.pkg = pkg, .file = file),
             }
             if before.is_some() {
                 let phase = if view_phase { "spec_view" } else { "contract" }
                 timings
-                    .analysis_unit(
+                    .analysis_symbol(
                         phase,
                         timings.PhaseTimings.elapsed_us(before),
                         fc,
-                        source,
+                        module_name,
+                        item_name,
                         decl,
                     );
             }
@@ -412,35 +427,7 @@ fn run_unit(
             }
             return Control.proceed;
         },
-        .verify_public(publication) => {
-            let inputs = [source];
-            let batch =
-                [Pending { source: 0usize, module: source.hir.module.*.index(), decl: decl }];
-            verify_units
-                .publish(
-                    pt,
-                    inputs.as_slice(),
-                    batch.as_slice(),
-                    false,
-                    publication.discard,
-                    .replay = publication.replay,
-                    .cancel = cancel,
-                )! {
-                _ => failed.report(),
-            }
-            return Control.proceed;
-        },
-        .body_and_verify_public(publication) => {
-            let _ = ensure_fn_body(pt, source, decl)! {
-                _ => {
-                    failed.report();
-                    return Control.proceed;
-                },
-            }
-            if not fc.decls.has_cached_body(decl) {
-                failed.report();
-                return Control.proceed;
-            }
+        .verify_public(publication) or .body_and_verify_public(publication) => {
             let inputs = [source];
             let batch =
                 [Pending { source: 0usize, module: source.hir.module.*.index(), decl: decl }];
@@ -479,13 +466,10 @@ fn run_units(
 ) -> !DriverErr void {
     cancellation.checkpoint(cancel)!;
     return while batch.is_empty();
-    -- Only the coordinator enters this path after the previous wave joined.
-    if batch.len() == 1usize {
-        let item = batch[0usize].*;
-        var pt = PerThread<fc>.new(0u16);
-        let _ = run_unit(pt.ref, inputs[item.source].*, item.decl, stage, failed.ref, cancel);
-        return;
-    }
+    -- Inline singletons use lane zero through the same joined wave as
+    -- pooled jobs. The wave borrows frozen inputs. Only the worker's
+    -- local copy gets a reference to the FCU's synthetic declarations.
+    let executor: ?*ThreadPool<Job> = if batch.len() == 1usize { null } else { pool }
     let started = timings.analysis_start();
     var slots = Vec<Slot>.with_capacity(batch.len());
     for i in 0usize..batch.len() {
@@ -493,7 +477,7 @@ fn run_units(
     }
     order_slots(slots.as_slice());
 
-    let lanes = if pool is threads? do { threads.workers() } else { 1usize }
+    let lanes = if executor is threads? do { threads.workers() } else { 1usize }
     var storage = Vec<?WorkerScratch>.with_capacity(lanes);
     for _ in 0usize..lanes {
         storage.push(null);
@@ -506,7 +490,7 @@ fn run_units(
         scratch: storage.as_slice(),
         cancel: cancel,
     }
-    dispatch_unit_wave(wave.ref, pool, batch, slots.as_slice(), started)
+    dispatch_unit_wave(wave.ref, executor, batch, slots.as_slice(), started)
 }
 
 -- The descriptor and the scratch table stay in the caller's frame.

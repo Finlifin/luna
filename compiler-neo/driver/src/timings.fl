@@ -66,8 +66,20 @@ fn analysis_unit(
 ) {
     return while elapsed < 10000u64;
     let owner? = input.owner(decl) else { return; }
-    let module = if input.module_name is sym? do { fc.strings.get(sym).unwrap_or("") } else { "" }
-    let name = fc.strings.get(owner.name).unwrap_or("");
+    analysis_symbol(phase, elapsed, fc, input.module_name, owner.name, decl);
+}
+
+fn analysis_symbol(
+    phase: str,
+    elapsed: u64,
+    fc: *luna_fcu.Fcu,
+    module_name: ?luna_base.SymId,
+    item_name: luna_base.SymId,
+    decl: luna_base.DeclId,
+) {
+    return while elapsed < 10000u64;
+    let module = if module_name is sym? do { fc.strings.get(sym).unwrap_or("") } else { "" }
+    let name = fc.strings.get(item_name).unwrap_or("");
     eprintln(
         "[analysis] phase={} elapsed_us={} decl={} module={} name={}",
         phase,

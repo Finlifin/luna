@@ -86,6 +86,7 @@ struct Types {
     checked_fast: Array<TypeRef, 16usize>,
     checked_len: usize,
     checked_cursor: usize,
+    site: ?*VerificationSite,
 }
 
 impl Types {
@@ -167,7 +168,12 @@ impl Types {
             tag == RawTermTag.rigid_runtime => return error IirVerifyErr.DanglingRuntimeEnv,
             (tag matches .bound or .bound_large) => {
                 let (level, _, _) = pool.bound_parts(id);
-                return error IirVerifyErr.FreeBinder while level >= binders;
+                if level >= binders {
+                    if self.site.* is cursor? do {
+                        cursor.free_binder.* = id;
+                    }
+                    return error IirVerifyErr.FreeBinder;
+                }
             },
 
             data_is_term(tag) => {
@@ -298,8 +304,7 @@ where
     outcomes read(unit, info) and modify(site) and pool.write_outcomes(std.mem.DefaultAllocator.default),
 {
     if site is cursor? do {
-        cursor.started.* = true;
-        cursor.span.* = ItemRelSpan.SYNTHETIC;
+        cursor.* = VerificationSite { started: true }
     }
 
     let n = unit.inst_count();
@@ -312,6 +317,7 @@ where
     var types = Types {
         pool: pool,
         owner: unit.key.decl.*,
+        site: site,
         locals: unit.locals.len(),
         env_params: unit.env_params.as_slice(),
         seen: HashSet<TypeRef>.new(),
@@ -333,7 +339,14 @@ where
     types.term(TypeRef.with_env(effects, unit.effect_row_env.*), 0usize, 0u32)!;
 
     for i in 0usize..unit.locals.len() {
-        types.check(unit.locals.get(i).unwrap())!;
+        types.check(unit.locals.get(i).unwrap())! {
+            e => {
+                if site is cursor? do {
+                    cursor.local.* = i;
+                }
+                return error e;
+            },
+        }
     }
 
     for i in 0usize..unit.params.len() {

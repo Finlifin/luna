@@ -29,8 +29,12 @@ where
         read(.external) and write(.external) and kill(killed, .external) and system()
     }
 
+    -- A synchronous submission retires the shared batch state. The
+    -- pool handle and its worker threads remain live for the next batch.
+    pub spec fn submission_state(*self) -> MemoryView = self.shared.pointee();
+
     spec fn submit_effect(*self, ga: *G, group_cell: MemoryView, group_reach: MemoryView) -> MemoryEffect where G :- Allocator {
-        modify(self, G.as(Allocator).alloc_state_view(ga), group_cell, group_reach) and Self.ext_kill_effect(self.shared.pointee())
+        modify(self, G.as(Allocator).alloc_state_view(ga), group_cell, group_reach) and Self.ext_kill_effect(self.submission_state())
     }
 
     spec fn lpt_effect(*self, ga: *G, group_cell: MemoryView, group_reach: MemoryView, weights: Slice<u32>) -> MemoryEffect where G :- Allocator {

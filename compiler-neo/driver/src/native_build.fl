@@ -78,6 +78,7 @@ impl Native {
         let test_wrappers = not tests.is_empty();
         var cases = Vec<luna_iir.CodegenOptionCase>.new();
         var methods = Vec<luna_iir.CodegenMethod>.new();
+        timings.analysis_boundary("iir_instances");
         let units =
             codegen
                 .instances<fc>(
@@ -91,6 +92,7 @@ impl Native {
                     .methods = methods.ref,
                 )!;
 
+        timings.analysis_boundary("iir_snapshot");
         var info =
             codegen_inputs
                 .snapshot(
@@ -124,9 +126,11 @@ impl Native {
             build_mode: build_mode_name(opts.build_mode),
         }
 
+        timings.analysis_boundary("llvm_plan");
         let plan = self.host.*.plan(units, cfg, fc.pool, .single_module = single)! {
             _ => return error DriverErr.CompilationFailed,
         }
+        timings.analysis_boundary("llvm_codegen");
         native_jobs
             .compile_all(
                 self.host.*,
@@ -265,6 +269,7 @@ where
     build.options.thin_lto = thin;
     let (link_cpu, _) = build.resolved_llvm_target()!;
     let bytes = build.objects<fc>(id)!;
+    timings.analysis_boundary("link");
 
     if cmd == .run_cmd {
         return linker

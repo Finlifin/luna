@@ -63,7 +63,7 @@ test checked_inst_payloads {
 }
 
 use luna_pool.{RawTermTag, TypeRef}
-use pipeline.IirVerifyErr;
+use pipeline.{IirVerifyErr, VerificationSite}
 use verify_iir.verify_iir_unit;
 
 fn must_reject(ir: *IirUnit, pool: *SemanticPool, expected: IirVerifyErr) {
@@ -119,7 +119,15 @@ test seven_instance_invariants {
     let bound = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     ir.locals.set(0usize, TypeRef.pure_core(bound));
     must_reject(ir.ref, pool.ref, .FreeBinder);
+    var site = VerificationSite {}
+    std.panic.assert(
+        verify_iir_unit(ir.ref, pool.ref, .site = site.ref) matches error IirVerifyErr.FreeBinder,
+    );
+    std.panic.assert_eq(site.local.unwrap(), 0usize);
+    std.panic.assert_eq(site.free_binder.unwrap(), bound);
     ir.locals.set(0usize, TypeRef.pure_core(TermId.ty_u64));
+    verify_iir_unit(ir.ref, pool.ref, .site = site.ref).unwrap();
+    std.panic.assert(site.free_binder.is_none() and site.local.is_none());
 
     ir.root = IirInstId.new(42u32);
     must_reject(ir.ref, pool.ref, .InvalidInstruction);

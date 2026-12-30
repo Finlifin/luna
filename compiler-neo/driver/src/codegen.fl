@@ -993,6 +993,35 @@ fn lower_verified(
         )! {
         e => {
             if verification.started {
+                if verification.free_binder is term? do {
+                    let (level, index, sort) = fc.pool.bound_parts(term);
+                    let location = if verification.local is slot? do {
+                        if body.locals_slice().get(slot) is local? do {
+                            std.fmt.format(" in `{}`", fc.strings.get(local.name).unwrap_or("_"))
+                        } else {
+                            std.fmt.format(" in local {}", slot)
+                        }
+                    } else {
+                        String.new()
+                    }
+                    let detail = std.fmt.format(
+                        "{}{} (level {}, index {}, sort {}, {} instance arguments)",
+                        e.description(),
+                        location.as_str(),
+                        level,
+                        index,
+                        sort,
+                        actuals.len(),
+                    );
+                    return error failure(
+                        fc,
+                        id,
+                        "IIR verification",
+                        detail.as_str(),
+                        .code = e.diagnostic_code(),
+                        .at = verification.span,
+                    );
+                }
                 return error failure(
                     fc,
                     id,
@@ -1121,7 +1150,10 @@ enum InstanceJob {
 unsafe impl Send for InstanceJob {}
 
 impl Task for InstanceJob {
-    fn run(self, worker: usize) -> Control {
+    fn run(self, worker: usize) -> Control
+    where
+        outcomes modify(self'cell, self'reach) and kill(self'reach) and io_effect(),
+    {
         self match {
             .replay(job) => job.run(worker),
             .optimize(job) => job.run(worker),
@@ -1179,8 +1211,12 @@ struct ReplayBatch {
 }
 
 struct ReplayJob {
-    batch: *ReplayBatch,
-    index: usize,
+    fc: *Fcu,
+    world: *ImplOverlay,
+    sources: *pipeline_session.Sources,
+    memo: *luna_comptime.ComptimeMemo,
+    task: *PreparedReplay,
+    output: *ReplayOutput,
 }
 
 -- Each replay worker operates on coordinator-hydrated frozen inputs and
@@ -1286,16 +1322,22 @@ fn run_replay_task(
 }
 
 impl Task for ReplayJob {
-    fn run(self, worker: usize) -> Control {
-        let batch = self.batch;
-        let idx = self.index;
-        let fc = batch.fc.*;
+    fn run(self, worker: usize) -> Control
+    where
+        outcomes
+            read(self'cell, self.world, self.sources, self.task)
+                and modify(self.fc, self.memo, self.output)
+                and kill(self.fc.body_cache_view(), self.fc.pool.intern_view())
+                and io_effect(),
+    {
+        -- Loading a mounted body can grow the body cache and relocate
+        -- pool bindings. The prepared arguments and output slot stay fixed.
+        let fc = self.fc;
         let tid = (worker + 1usize).as(u16);
         let start = timings.analysis_start();
-        var result =
-            run_replay_task<fc>(batch.world.*, batch.sources.*, batch.memo.*, batch.tasks.*[idx], tid);
+        var result = run_replay_task<fc>(self.world, self.sources, self.memo, self.task, tid);
         result.elapsed_us = timings.PhaseTimings.elapsed_us(start);
-        batch.outputs.*[idx].* = result;
+        self.output.* = result;
         Control.proceed
     }
 }
@@ -1313,7 +1355,15 @@ where
     let n = batch.tasks.*.len();
     var tasks = TaskGroup<InstanceJob>.new();
     for ri in 0usize..n {
-        tasks.push(.replay(ReplayJob { batch: batch, index: ri }));
+        let job = ReplayJob {
+            fc: batch.fc.*,
+            world: batch.world.*,
+            sources: batch.sources.*,
+            memo: batch.memo.*,
+            task: batch.tasks.*[ri],
+            output: batch.outputs.*[ri],
+        }
+        tasks.push(.replay(job));
     }
     let stats = threads.try_run_batch_lpt(tasks.ref, weights)! {
         _ => return error DriverErr.CompilationFailed,
@@ -1371,29 +1421,34 @@ struct IirOptBatch {
 }
 
 struct IirOptJob {
-    batch: *IirOptBatch,
-    index: usize,
+    unit: *IirUnit,
+    pool: *luna_pool.SemanticPool,
+    opt_level: u8,
+    err: *?IirOptError,
 }
 
--- Each optimization job mutates one exclusive `IirUnit` against the frozen `SemanticPool`.
+-- Each job owns one unit and one diagnostic slot until the join.
+-- Verification may intern terms through the shared pool's locks.
 unsafe impl Send for IirOptJob {}
 
 impl Task for IirOptJob {
-    fn run(self, worker: usize) -> Control {
-        let batch = self.batch;
-        let idx = self.index;
-        let unit = batch.units.*[idx];
-        let pool = batch.pool.*;
+    fn run(self, worker: usize) -> Control
+    where
+        outcomes
+            self.unit.opt_callees_outcomes(std.mem.DefaultAllocator.default)
+                and self.pool.write_outcomes(std.mem.DefaultAllocator.default)
+                and modify(self.err)
+                and io_effect(),
+    {
+        let decl = self.unit.key.decl.*;
         let changed =
-            luna_iir.run_iir_opt_passes_tracked(unit, pool, batch.opt_level.*, .pending_discovery = true);
+            luna_iir.run_iir_opt_passes_tracked(self.unit, self.pool, self.opt_level, .pending_discovery = true);
         if changed > 0usize {
             var cursor = luna_iir.VerificationSite {}
-            luna_iir.verify_iir_unit(unit, pool, .site = cursor.ref)! {
+            luna_iir.verify_iir_unit(self.unit, self.pool, .site = cursor.ref)! {
                 e => {
-                    batch
-                        .errs.*[idx]
-                        .* = IirOptError {
-                        decl: unit.key.decl.*,
+                    self.err.* = IirOptError {
+                        decl: decl,
                         reason: String.from_str(e.description()),
                         code: e.diagnostic_code(),
                         span: cursor.span,
@@ -1418,12 +1473,37 @@ where
     var weights = Vec<u32>.with_capacity(n);
     for ui in 0usize..n {
         weights.push(batch.units.*[ui].inst_count().max(1usize).as(u32));
-        tasks.push(.optimize(IirOptJob { batch: batch, index: ui }));
+        let job = IirOptJob {
+            unit: batch.units.*[ui],
+            pool: batch.pool.*,
+            opt_level: batch.opt_level.*,
+            err: batch.errs.*[ui],
+        }
+        tasks.push(.optimize(job));
     }
     let stats = threads.try_run_batch_lpt(tasks.ref, weights.as_slice())! {
         _ => return error DriverErr.CompilationFailed,
     }
     return error DriverErr.CompilationFailed while stats.completed() != n;
+}
+
+-- The serial fallback executes the same checked operation as a pool
+-- worker. Stop at the first failure and let the coordinator report it
+-- after the optimizer has released all unit and pool borrows.
+fn run_serial_iir_opt(batch: *IirOptBatch) {
+    let count = batch.units.*.len();
+    for ui in 0usize..count {
+        let job = IirOptJob {
+            unit: batch.units.*[ui],
+            pool: batch.pool.*,
+            opt_level: batch.opt_level.*,
+            err: batch.errs.*[ui],
+        }
+        let _ = job.run(0usize);
+        if batch.errs.*[ui] is _? do {
+            return;
+        }
+    }
 }
 
 fn optimize_iir_wave(
@@ -1440,33 +1520,27 @@ where
     -- optimization and verification for every newly emitted unit.
     let units = emitted.slice(start, emitted.len()).ok_or(DriverErr.CompilationFailed)!;
     let n = units.len();
+    var errs = Vec<?IirOptError>.with_capacity(n);
+    for _ in 0usize..n {
+        errs.push(null);
+    }
+    var batch = IirOptBatch { units: units, pool: fc.pool, opt_level: opt_level, errs: errs.ref }
     if workers.prepare(n) {
-        var errs = Vec<?IirOptError>.with_capacity(n);
-        for _ in 0usize..n {
-            errs.push(null);
-        }
-        var batch = IirOptBatch { units: units, pool: fc.pool, opt_level: opt_level, errs: errs.ref }
         let threads? = workers.threads else { return error DriverErr.CompilationFailed; }
         dispatch_iir_opt_batch(batch.ref, threads)!;
-        for ui in 0usize..n {
-            if errs[ui].take() is e? do {
-                return error failure(
-                    fc,
-                    e.decl,
-                    "optimized IIR verification",
-                    e.reason.as_str(),
-                    .code = e.code,
-                    .at = e.span,
-                );
-            }
-        }
-        return;
+    } else {
+        run_serial_iir_opt(batch.ref);
     }
     for ui in 0usize..n {
-        let changed =
-            luna_iir.run_iir_opt_passes_tracked(units[ui], fc.pool, opt_level, .pending_discovery = true);
-        if changed > 0usize {
-            gate(fc, units[ui], "optimized IIR verification")!;
+        if errs[ui].take() is e? do {
+            return error failure(
+                fc,
+                e.decl,
+                "optimized IIR verification",
+                e.reason.as_str(),
+                .code = e.code,
+                .at = e.span,
+            );
         }
     }
 }
@@ -1735,21 +1809,23 @@ fn lower_entry(
     let item = entry.item;
     if entry.replay_slot is rslot? do {
         let id = item.key.decl;
-        let out = replay_outputs[rslot];
+        -- Consume a slot by value. Other entries retain their original
+        -- replay indices, even when physical duplicates are skipped.
+        var out = replay_outputs.replace(rslot, ReplayOutput {}).ok_or(DriverErr.CompilationFailed)!;
         out.diags.reverse();
         while out.diags.pop() is d? do {
             fc.report(d);
         }
-        if out.err.take() is e? do {
+        if out.err is e? do {
             if not e.reported {
                 return error failure(fc, id, replay_stage_name(e.stage), e.reason.as_str());
             }
             return error DriverErr.CompilationFailed;
         }
-        let body = out.body.take().unwrap();
-        let cert = out.cert.take().unwrap();
-        let declared_result = out.declared_result.*;
-        let bound = out.bound.*.unwrap();
+        let body = out.body.ok_or(DriverErr.CompilationFailed)!;
+        let cert = out.cert.ok_or(DriverErr.CompilationFailed)!;
+        let declared_result = out.declared_result;
+        let bound = out.bound.ok_or(DriverErr.CompilationFailed)!;
         let lowered =
             lower_verified(
                 queue,

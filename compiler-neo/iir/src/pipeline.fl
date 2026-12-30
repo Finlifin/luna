@@ -58,6 +58,8 @@ impl Display for IirVerifyErr {
 pub struct VerificationSite {
     pub started: bool = false,
     pub span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    pub local: ?usize = null,
+    pub free_binder: ?TermId = null,
 }
 
 impl IirVerifyErr {

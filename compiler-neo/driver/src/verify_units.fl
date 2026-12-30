@@ -436,6 +436,16 @@ struct AssumptionsSlot {
     diag: ?luna_base.CompilerDiag = null,
 }
 
+-- The coordinator owns the descriptor and all result storage through
+-- the synchronous join. No worker may retain the descriptor afterwards.
+struct AssumptionsWave {
+    fc: *Fcu,
+    inputs: Slice<UnitInput>,
+    batch: Slice<Pending>,
+    slots: Slice<AssumptionsSlot>,
+    cancel: ?*cancellation.Token,
+}
+
 -- Each task has exclusive access to its preallocated result slot. The
 -- coordinator never resizes the slot array or reads it before joining.
 struct AssumptionsTask {
@@ -487,8 +497,14 @@ fn certify(
         for _ in 0usize..batch.len() {
             slots.push(AssumptionsSlot {});
         }
-        return error QueryErr.Failed while not jobs
-            .assumptions_wave(pool.unwrap(), cancel, fc, inputs, batch, slots.as_slice());
+        let wave = AssumptionsWave {
+            fc: fc,
+            inputs: inputs,
+            batch: batch,
+            slots: slots.as_slice(),
+            cancel: cancel,
+        }
+        return error QueryErr.Failed while not jobs.assumptions_wave(pool.unwrap(), wave.ref);
         -- Merge in declaration order, including the first diagnostic.
         slots.reverse();
         for i in 0usize..batch.len() {
