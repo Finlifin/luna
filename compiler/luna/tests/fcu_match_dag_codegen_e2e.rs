@@ -1398,6 +1398,8 @@ fn dag_bitvec_patterns_ir_and_native() {
     let src = r#"
 use std.prelude.*;
 
+typealias SignBit = ArbitraryWidthInteger<1>;
+typealias UnsignedNibble = ArbitraryWidthInteger<4>;
 typealias Nibble = BitVec<4>;
 typealias Pair2 = BitVec<2>;
 
@@ -1421,11 +1423,11 @@ fn selected_segment(value: Nibble) -> Pair2 {
     }
 }
 
--- 3. Multi-segment BitVec<8> with fixed prefixes, wildcards, typed u4/bool/i4 slices, and arm guard
+-- 3. Multi-segment BitVec<8> with fixed prefixes, wildcards, typed UnsignedNibble/bool/BitVec slices, and arm guard
 fn decode_byte_bv(bits: BitVec<8>) -> i32 {
     bits match {
-        0b1111 (lo: u4) if lo >= 10u4 => 500i32 + lo'bitvec.as(u32).as(i32),
-        0b1111 (lo: u4) => 400i32 + lo'bitvec.as(u32).as(i32),
+        0b1111 (lo: UnsignedNibble) if lo >= 10 => 500i32 + lo'bitvec.as(u32).as(i32),
+        0b1111 (lo: UnsignedNibble) => 400i32 + lo'bitvec.as(u32).as(i32),
         0b (flag: bool) 010 (lo: BitVec<4>) => {
             if flag { 300i32 + lo.as(u32).as(i32) } else { 200i32 + lo.as(u32).as(i32) }
         },
@@ -1434,12 +1436,12 @@ fn decode_byte_bv(bits: BitVec<8>) -> i32 {
     }
 }
 
--- 4. IEEE-754 f32 bit decomposition with typed u1/u8/BitVec<23> segments and guard
+-- 4. IEEE-754 f32 bit decomposition with typed SignBit/u8/BitVec<23> segments and guard
 fn classify_f32_bits(bits: BitVec<32>) -> i32 {
     bits match {
-        0b(_: u1) 11111111 (mantissa: BitVec<23>) if mantissa != 0 => 1i32,
-        0b(sign: u1) 11111111 00000000000000000000000 => if sign == 0u1 { 2i32 } else { 3i32 },
-        0b(sign: u1) (exp: u8) (mant: BitVec<23>) if exp == 130u8 and mant == 0b10110100000000000000000 => {
+        0b(_: SignBit) 11111111 (mantissa: BitVec<23>) if mantissa != 0 => 1i32,
+        0b(sign: SignBit) 11111111 00000000000000000000000 => if sign == 0 { 2i32 } else { 3i32 },
+        0b(sign: SignBit) (exp: u8) (mant: BitVec<23>) if exp == 130u8 and mant == 0b10110100000000000000000 => {
             10i32 + sign'bitvec.as(u32).as(i32)
         },
         _ => 0i32,
@@ -1457,8 +1459,8 @@ fn outside_prefix(value: Nibble) -> bool {
 -- 6. Fallback parity: inner guard inside a typed BitVec segment must fall back safely
 fn inner_guard_bv(bits: BitVec<8>) -> i32 {
     bits match {
-        0b1010 ((x if x > 5u4): u4) => 100i32 + x'bitvec.as(u32).as(i32),
-        0b1010 (x: u4) => 50i32 + x'bitvec.as(u32).as(i32),
+        0b1010 ((x if x > 5): UnsignedNibble) => 100i32 + x'bitvec.as(u32).as(i32),
+        0b1010 (x: UnsignedNibble) => 50i32 + x'bitvec.as(u32).as(i32),
         _ => 0i32,
     }
 }
@@ -1775,7 +1777,7 @@ fn issue_0306_range_endpoints_are_checked_before_coverage() {
         ("u8_lower", "u8", "-1..", "E2238"),
         ("i8_upper", "i8", "..128", "E2238"),
         ("i8_lower", "i8", "-129..=0", "E2238"),
-        ("narrow", "u4", "..=16", "E2238"),
+        ("narrow", "ArbitraryWidthInteger<4>", "..=16", "E2238"),
         ("suffix", "u8", "0..=10u16", "E2202"),
         ("char", "char", "1..=2", "E2202"),
         ("computed", "i32", "0..=limit", "E2202"),
