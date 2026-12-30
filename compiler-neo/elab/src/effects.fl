@@ -619,16 +619,18 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     if binder.ref.binding(name)! is bound? do {
                         return bound;
                     }
-                    if fc.strings.get(name) is text? do {
-                        if sigs.primitive(text) is prim? do {
-                            return prim;
-                        }
-                        if infra_scopes.integer_or_primitive(fc, text) is prim? do {
-                            return prim;
-                        }
-                    }
                     if sigs.reference(fc, self.input.*, id, name) is decl? do {
                         return binder.ref.named(decl)!;
+                    }
+                    if sigs.standalone_no_sysroot(fc, self.input.*) {
+                        if fc.strings.get(name) is text? do {
+                            if sigs.primitive(text) is prim? do {
+                                return prim;
+                            }
+                            if infra_scopes.integer_or_primitive(fc, text) is prim? do {
+                                return prim;
+                            }
+                        }
                     }
                 }
             }

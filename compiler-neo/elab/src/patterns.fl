@@ -2955,35 +2955,38 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if tag == .binding or tag == .expr_as {
             let name? = n.name else { return null; }
             return null while tag == .binding and self.local(name).is_some();
-            if fc.strings.get(name) is text? do {
-                if sigs.primitive(text) is prim? do {
-                    return ty(prim);
+            if sigs.reference(fc, self.input.*, id, name) is d? do {
+                if self.input.*.for_decl(d) is scope? do {
+                    let row = scope.owner(d).unwrap();
+                    return null while not (row.item_tag
+                        matches .struct_def
+                        or .enum_def
+                        or .union_def
+                        or .newtype_def
+                        or .typealias_def);
+                    return ty(self.signature(d)!);
                 }
-                if infra_scopes.integer_or_primitive(fc, text) is prim? do {
-                    return ty(prim);
+                let meta = fc.metadata(d)! {
+                    _ => return null,
+                }
+                return null while meta.is_module or meta.is_static;
+                if self.signature(d) is sig! do {
+                    return ty(sig) while self.nominal(sig).is_some()
+                        or (meta.transparent and fc.pool.sort(sig) == .ty);
+                }
+                return null;
+            }
+            if sigs.standalone_no_sysroot(fc, self.input.*) {
+                if fc.strings.get(name) is text? do {
+                    if sigs.primitive(text) is prim? do {
+                        return ty(prim);
+                    }
+                    if infra_scopes.integer_or_primitive(fc, text) is prim? do {
+                        return ty(prim);
+                    }
                 }
             }
-            let d? = sigs.reference(fc, self.input.*, id, name) else {
-                return self.resolve_same_package_type(name);
-            }
-            if self.input.*.for_decl(d) is scope? do {
-                let row = scope.owner(d).unwrap();
-                return null while not (row.item_tag
-                    matches .struct_def
-                    or .enum_def
-                    or .union_def
-                    or .newtype_def
-                    or .typealias_def);
-                return ty(self.signature(d)!);
-            }
-            let meta = fc.metadata(d)! {
-                _ => return null,
-            }
-            return null while meta.is_module or meta.is_static;
-            if self.signature(d) is sig! do {
-                return ty(sig) while self.nominal(sig).is_some();
-            }
-            return null;
+            return self.resolve_same_package_type(name);
         }
         if tag == .projection {
             let member? = n.name else { return null; }

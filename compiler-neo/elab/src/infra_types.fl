@@ -8,7 +8,7 @@ use luna_base.{DeclId, FnModifiers, SymId}
 use luna_body_ir.RawOp;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
-use sigs.{Binder, lookup, primitive, reference}
+use sigs.{Binder, lookup, primitive, reference, standalone_no_sysroot}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -1073,15 +1073,19 @@ impl:types Binder {
                     }
                 }
 
-                let text = self.fc.*.strings.get(name).unwrap_or("");
-                if primitive(text) is prim? do {
-                    return prim;
+                if reference(self.fc.*, self.input.*, id, name) is decl? do {
+                    return self.named(decl);
                 }
 
-                let decl? = reference(self.fc.*, self.input.*, id, name) else {
-                    return error ElabErr.UnknownName;
+                -- Standalone unit tests without a mounted sysroot may refer to
+                -- bare primitive spellings when scope resolution finds no binding.
+                if standalone_no_sysroot(self.fc.*, self.input.*) {
+                    let text = self.fc.*.strings.get(name).unwrap_or("");
+                    if primitive(text) is prim? do {
+                        return prim;
+                    }
                 }
-                self.named(decl)
+                error ElabErr.UnknownName
             },
 
             .defer_expr => {

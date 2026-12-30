@@ -980,11 +980,18 @@ fn is_builtin_target_type(b: *Binder, subject: TermId) -> bool {
     let fc = b.fc.*;
     return true while is_builtin_type_head(fc.pool, subject);
     let head? = luna_resolution.nominal_head(fc, subject) else { return false; }
-    if fc.decls.source(head) is src? do {
-        return ingest.trusted(b.input.*, src.pkg);
-    }
-    if fc.upstream(head) is img? do {
-        return b.input.*.sysroot_count != 0usize and img.image_idx.*.as(usize) < b.input.*.sysroot_count;
+    if fc.pool.dispatch_tag(subject) matches .normal_form_type or .normal_form_value or .normal_form_runtime {
+        if fc.metadata(head) is meta! do {
+            return true while meta.builtin_callable.is_some()
+                or (meta.builtin_anchor
+                    matches .lang_nf_array?
+                        or .lang_nf_tuple?
+                        or .lang_nf_pointer?
+                        or .lang_nf_optional?
+                        or .lang_nf_error_qualified?
+                        or .lang_nf_list?);
+        }
+        return ingest.compiler_symbol(b.input.*, head).is_some();
     }
     false
 }
@@ -2204,16 +2211,17 @@ test orphan_rule_checks_unmounted_impls_and_6builtin_exemption_symmetry {
     let ub_inh_decl = ub_in.decl(1usize).unwrap();
     let ub_trait_decl = ub_in.decl(2usize).unwrap();
 
-    -- 1. Trusted `std` package: BOTH inherent impl AND trait impl on builtin types pass.
+    -- 1. Trusted `std` package: BOTH inherent impl AND trait impl on genuine compiler
+    --    builtin types (`u32`) pass, while ordinary nominals (`BuiltinBox`, `UserType`)
+    --    remain subject to the normal orphan rule.
     var b_std_inh = Binder.open(fc.ref, std_in, std_inh_decl).unwrap();
     std.panic.assert(valid_mount(b_std_inh.ref, TermId.ty_u32, std_inh_decl, Slice<TermId>.empty()));
-    std.panic.assert(valid_mount(b_std_inh.ref, builtin_box_ty, std_inh_decl, Slice<TermId>.empty()));
-    -- Non-builtin target (`UserType`) is NOT exempted even in `std`.
+    std.panic.assert(not valid_mount(b_std_inh.ref, builtin_box_ty, std_inh_decl, Slice<TermId>.empty()));
     std.panic.assert(not valid_mount(b_std_inh.ref, user_type_ty, std_inh_decl, Slice<TermId>.empty()));
 
     var b_std_tr = Binder.open(fc.ref, std_in, std_trait_decl).unwrap();
     std.panic.assert(valid_mount(b_std_tr.ref, TermId.ty_u32, core_eq_id, Slice<TermId>.empty()));
-    std.panic.assert(valid_mount(b_std_tr.ref, builtin_box_ty, core_eq_id, Slice<TermId>.empty()));
+    std.panic.assert(not valid_mount(b_std_tr.ref, builtin_box_ty, core_eq_id, Slice<TermId>.empty()));
     -- `std` implementing foreign trait for user type MUST be rejected.
     std.panic.assert(not valid_mount(b_std_tr.ref, user_type_ty, user_trait_id, Slice<TermId>.empty()));
 

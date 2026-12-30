@@ -71,6 +71,16 @@ pub fn compiler_symbol(input: UnitInput, id: DeclId) -> ?SymId {
     symbol_of(file.hir, file.owner(id)?)
 }
 
+pub fn has_builtin_primitives(fc: *Fcu, input: UnitInput) -> bool {
+    let bool_sym? = fc.strings.lookup("bool") else { return false; }
+    if input.language_items is index? do {
+        return index.symbols.get(bool_sym).is_some();
+    }
+    return false while input.builtin_root.is_none() and input.sysroot_count == 0usize;
+    let index = LanguageItems.collect(fc, input);
+    index.symbols.get(bool_sym).is_some()
+}
+
 fn builtin_binding(fc: *Fcu, input: UnitInput, name: str) -> ?DeclId {
     let symbol = fc.strings.lookup(name)?;
     if input.language_items is index? do {

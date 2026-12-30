@@ -124,7 +124,7 @@ fn is_proposition(
         if kind == .nf_call or bare or qualified {
             let head = if kind == .nf_call { hir.child(left, 0usize).unwrap() } else { left }
             let decl? = sigs.initializer_reference(fc, file, head) else {
-                return false while not bare;
+                return false while not bare or not sigs.standalone_no_sysroot(fc, file);
                 let name? = hir.node(left).unwrap().name else { return false; }
                 return sigs.primitive(fc.strings.get(name).unwrap_or("")).is_some();
             }

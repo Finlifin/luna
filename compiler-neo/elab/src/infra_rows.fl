@@ -8,7 +8,7 @@ use infra_binders.has;
 use luna_base.{DeclId, SymId}
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
-use sigs.{Binder, reference}
+use sigs.{Binder, reference, standalone_no_sysroot}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -43,9 +43,26 @@ impl:rows Binder {
         }
         return 0u32 while has(n.flags, 1024u16) or n.children.is_empty();
         let h = self.input.hir.*;
-        let first = h.node(h.child(id, 0usize).unwrap()).unwrap();
+        let first_id = h.child(id, 0usize).unwrap();
+        let first = h.node(first_id).unwrap();
         if first.name is sym? do {
-            return 0u32 while self.fc.*.strings.get(sym) == "Type";
+            if reference(self.fc.*, self.input.*, first_id, sym) is decl? do {
+                if ingest.compiler_symbol(self.input.*, decl) is csym? do {
+                    return 0u32 while self.fc.*.strings.get(csym) == "Type";
+                }
+                if self.fc.*.signature(decl) is sig! do {
+                    if sig is ty_id? do {
+                        return 0u32 while ty_id.term() == TermId.ty_type;
+                    }
+                }
+                if self.named(decl) is resolved! do {
+                    return 0u32 while resolved == TermId.ty_type;
+                }
+                return 1u32;
+            }
+            if standalone_no_sysroot(self.fc.*, self.input.*) {
+                return 0u32 while self.fc.*.strings.get(sym) == "Type";
+            }
         }
         1u32
     }

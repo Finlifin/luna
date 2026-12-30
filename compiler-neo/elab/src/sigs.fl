@@ -11,6 +11,9 @@ use luna_pool.{PoolLocal, RawTermTag, TermId}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
+fn standalone_no_sysroot(fc: *Fcu, input: UnitInput) -> bool =
+    not ingest.has_builtin_primitives(fc, input);
+
 fn primitive(name: str) -> ?TermId {
     name match {
         "Type" => TermId.ty_type,

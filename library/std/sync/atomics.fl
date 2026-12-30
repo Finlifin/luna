@@ -67,33 +67,18 @@ where
 {}
 
 -- ── Zero-`unsafe` Shared Atomic Views (`SharedRef<Atomic<T>>`) ───────────────
-impl Atomic<T>
-where
-    T: Type,
-    requires T :- AtomicScalar,
-{
-    pub fn share(*self) -> &self SharedRef<Self>
-    where
-        outcomes empty_effect(),
-    {
-        unsafe { SharedRef<Self>.from_ptr_unchecked(self) }
-    }
-}
-
-impl AtomicPtr<T> where T: Type {
-    pub fn share(*self) -> &self SharedRef<Self>
-    where
-        outcomes empty_effect(),
-    {
-        unsafe { SharedRef<Self>.from_ptr_unchecked(self) }
-    }
-}
-
 impl SharedRef<Atomic<T>>
 where
     T: Type,
     requires T :- AtomicScalar,
 {
+    pub fn from_atomic(atom: *Atomic<T>) -> &atom Self
+    where
+        outcomes empty_effect(),
+    {
+        unsafe { Self.from_ptr_unchecked(atom) }
+    }
+
     pub fn load(self, order: AtomicOrdering) -> T {
         unsafe { self.as_ptr().load(order) }
     }
@@ -158,5 +143,14 @@ where
 
     pub fn fetch_min(self, val: T, order: AtomicOrdering) -> T {
         unsafe { self.as_ptr().fetch_min(val, order) }
+    }
+}
+
+impl SharedRef<AtomicPtr<T>> where T: Type {
+    pub fn from_atomic_ptr(atom: *AtomicPtr<T>) -> &atom Self
+    where
+        outcomes empty_effect(),
+    {
+        unsafe { Self.from_ptr_unchecked(atom) }
     }
 }

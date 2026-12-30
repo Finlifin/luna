@@ -546,6 +546,18 @@ impl FlowNodeFlags {
         out
     }
 
+    -- On `.apply_direct` and `.fn_addr` nodes, records that the call/address was
+    -- synthesized directly by compiler runtime lowering (never a user declaration
+    -- or user `extern "c"` symbol). Shares the loop-only `is_vector_hint` slot so
+    -- `FlowNodeFlags` remains 2 bytes and survives inlining verbatim.
+    pub pure fn is_compiler_rt(self) -> bool = self.is_vector_hint;
+
+    pub pure fn with_compiler_rt(self, v: bool) -> Self {
+        var out = self;
+        out.is_vector_hint = v;
+        out
+    }
+
     pub pure fn to_u16(self) -> u16 = self'bitvec.as(u16);
 }
 

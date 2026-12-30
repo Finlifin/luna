@@ -833,7 +833,7 @@ impl:intrinsics FlowLowerer {
                 let flags = self.emit_const_int(rid, self.ty_u64.*, mode, span);
                 let inputs = [args[0usize].*, args[1usize].*, flags];
                 let sym = self.runtime_symbol("flurry_int128")!;
-                return self.emit_apply_direct(rid, sym, self.ty_bool.*, inputs.as_slice(), span, inst);
+                return self.emit_apply_direct(rid, sym, self.ty_bool.*, inputs.as_slice(), span, inst, .compiler_rt = true);
             }
             return self
                 .lower_intrinsic_overflow_arith(rid, op, call, args[0usize].*, args[1usize].*, span, inst);
@@ -1101,7 +1101,7 @@ impl:intrinsics FlowLowerer {
             }
             let x = args[0usize].*;
             let sym = self.runtime_symbol(name)!;
-            return self.emit_apply_direct(rid, sym, ty, [x].as_slice(), span, inst);
+            return self.emit_apply_direct(rid, sym, ty, [x].as_slice(), span, inst, .compiler_rt = true);
         }
         if fb == 32u32 or fb == 64u32 {
             if op == .float_pow and args.len() == 2usize {
@@ -1158,9 +1158,9 @@ impl:intrinsics FlowLowerer {
                 let y = args.get(1usize);
                 let sym = self.runtime_symbol(name)!;
                 if y is rhs? do {
-                    return self.emit_apply_direct(rid, sym, ty, [x, rhs].as_slice(), span, inst);
+                    return self.emit_apply_direct(rid, sym, ty, [x, rhs].as_slice(), span, inst, .compiler_rt = true);
                 }
-                return self.emit_apply_direct(rid, sym, ty, [x].as_slice(), span, inst);
+                return self.emit_apply_direct(rid, sym, ty, [x].as_slice(), span, inst, .compiler_rt = true);
             }
         }
         if op == .scalar_powi and args.len() >= 2usize {
@@ -3363,6 +3363,7 @@ impl:intrinsics FlowLowerer {
                                         [slot, zero_b, len_v].as_slice(),
                                         span,
                                         inst,
+                                        .compiler_rt = true,
                                     );
                         }
                     }
@@ -3457,7 +3458,7 @@ impl:intrinsics FlowLowerer {
                 let prep_sym = self.runtime_symbol("flurry_cont_prepare")!;
                 let prep_args = [k_in, arg_addr, ans_len];
                 let _ =
-                    self.emit_apply_direct(rid, prep_sym, self.ty_unit.*, prep_args.as_slice(), span, inst);
+                    self.emit_apply_direct(rid, prep_sym, self.ty_unit.*, prep_args.as_slice(), span, inst, .compiler_rt = true);
 
                 let ctx = self.emit_cont_or_fallback_ctx(rid, span, inst)!;
                 let cur_k_slot = self.alloc_root_stack_slot(8u32, span);
@@ -3526,6 +3527,7 @@ impl:intrinsics FlowLowerer {
                             cont_args.as_slice(),
                             span,
                             inst,
+                            .compiler_rt = true,
                         );
                 self.emit_mem_store(loop_rid, res_slot, next_k, self.ty_u64.*, 0i32, false, span, inst);
 
@@ -3572,6 +3574,7 @@ impl:intrinsics FlowLowerer {
                             fwd_args.as_slice(),
                             span,
                             inst,
+                            .compiler_rt = true,
                         );
                 self.emit_mem_store(fwd_rid, cur_k_slot, next_k, self.ty_u64.*, 0i32, false, span, inst);
                 let one_fwd = self.emit_const_int(fwd_rid, self.ty_u64.*, 1u64, span);
@@ -3620,6 +3623,7 @@ impl:intrinsics FlowLowerer {
                             abort_args.as_slice(),
                             span,
                             inst,
+                            .compiler_rt = true,
                         );
                 let _ = self.emit_gamma_branch(rid, non_null, abort_rid, skip_rid, true, span, inst)!;
                 self.emit_const_unit(rid, span)
@@ -3921,7 +3925,7 @@ impl:intrinsics FlowLowerer {
             .abort or .control_panic => {
                 let sym = self.runtime_symbol("flurry_runtime_abort")!;
                 let _ =
-                    self.emit_apply_direct(rid, sym, self.ty_unit.*, Slice<FlowValId>.empty(), span, inst);
+                    self.emit_apply_direct(rid, sym, self.ty_unit.*, Slice<FlowValId>.empty(), span, inst, .compiler_rt = true);
                 self.emit_runtime_trap(rid, span, inst);
                 self.emit_const_unit(rid, span)
             },
@@ -3964,7 +3968,7 @@ impl:intrinsics FlowLowerer {
             }
             if direct_sc is stub_name? do {
                 let sym = self.runtime_symbol(stub_name)!;
-                return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst);
+                return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst, .compiler_rt = true);
             }
             if xop == .x86_rdtsc {
                 if not args.is_empty() or ty.term() != TermId.ty_u64 {
@@ -4094,7 +4098,7 @@ impl:intrinsics FlowLowerer {
             }
             if intrinsic_rt_mem_symbol(op) is rt_name? do {
                 let sym = self.runtime_symbol(rt_name)!;
-                return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst);
+                return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst, .compiler_rt = true);
             }
             let str_mem =
                 self.try_lower_intrinsic_str_or_mem(rid, op, call, args.as_slice(), ty, span, inst)!;
