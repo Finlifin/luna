@@ -762,11 +762,15 @@ where use std.mem.alloc_binding
 
 -- Decode `primitive_bitvec`, `val_bitvec`, `val_int`, and `val_int_big` terms
 -- referenced by a `BodyIr` directly from a `SemanticPool`.
+-- When a matrix owns a fresh suffix of patterns, pass the pattern count
+-- captured before lowering any of its arms. Replay of existing rows and
+-- callers requesting evidence for the whole body leave this unset.
 pub fn try_extract_domain_evidence(
     body: *BodyIr<.A = BA, .allocator = balloc>,
     pool: *SemanticPool<.A = PA, .allocator = palloc>,
     subject: TermId,
     .pointer_bits: ?u32 = null,
+    .matrix_start: ?usize = null,
     .literal_types: Slice<Tuple<PatId, TermId>> = Slice<Tuple<PatId, TermId>>.empty(),
 ) -> !AllocErr OwnedDomainEvidence<.A = BA, .allocator = balloc>
 where
@@ -774,11 +778,6 @@ where
     use std.mem.alloc_binding as { A = PA, alloc = palloc },
 {
     let root = ScalarDomain.from_type(pool, subject, pointer_bits);
-    let slots = body.locals_slice();
-    var locals = Vec<ScalarDomain, .A = BA, .allocator = balloc>.try_with_capacity(slots.len())!;
-    for i in 0usize..slots.len() {
-        locals.try_push(ScalarDomain.from_type(pool, slots[i].ty.core.*, pointer_bits))!;
-    }
     var literals = Vec<LiteralDomain, .A = BA, .allocator = balloc>.try_with_capacity(literal_types.len())!;
     for i in 0usize..literal_types.len() {
         let (pat, ty) = literal_types[i].*;
@@ -788,21 +787,44 @@ where
     var bit_terms = Vec<BitTermValue, .A = BA, .allocator = balloc>.new();
     var int_terms = Vec<IntTermValue, .A = BA, .allocator = balloc>.new();
 
-    for i in 0usize..body.pat_count() {
-        let pat = PatId.new(i.as(u32)).unwrap();
-        continue while body.pat_op(pat) != RawPatOp.lit_term;
-        let raw = body.pat_data(pat).unwrap()'bitvec[0..32].as(u32);
-        let term? = TermId.from_raw(raw) else { continue; }
+    -- Guards can refer back to existing expressions. Then-patterns can
+    -- test a slice of an observed local. Other rows never consult these
+    -- columns, so a sequence of structural matches need not rescan every
+    -- preceding local and expression for each new decision plan.
+    let ops = body.pat_ops_slice();
+    let data = body.pat_data_slice();
+    let start = matrix_start.unwrap_or(0usize);
+    let whole = matrix_start.is_none() or start > ops.len();
+    var guards = whole;
+    var projected = whole;
+    let first = if whole { 0usize } else { start }
+    for i in first..ops.len() {
+        let op = ops[i].*;
+        if op == RawPatOp.guard {
+            guards = true;
+        }
+        if op == RawPatOp.then_op {
+            projected = true;
+        }
+        continue while op != RawPatOp.lit_term;
+        let term? = TermId.from_raw(data[i].*'bitvec[0..32].as(u32)) else { continue; }
         try_record_pool_term(pool, term, bit_terms.ref, int_terms.ref)!;
     }
 
-    for i in 0usize..body.expr_count() {
-        let eid = body_ids.ExprId.new(i.as(u32)).unwrap();
-        let op = body.op_of(eid).unwrap();
-        continue while op != RawOp.lit_term;
-        let raw = body.raw_data_of(eid).unwrap()'bitvec[0..32].as(u32);
-        let term? = TermId.from_raw(raw) else { continue; }
-        try_record_pool_term(pool, term, bit_terms.ref, int_terms.ref)!;
+    let slots = body.locals_slice();
+    let count = if guards or projected { slots.len() } else { 0usize }
+    var locals = Vec<ScalarDomain, .A = BA, .allocator = balloc>.try_with_capacity(count)!;
+    for i in 0usize..count {
+        locals.try_push(ScalarDomain.from_type(pool, slots[i].ty.core.*, pointer_bits))!;
+    }
+    if guards {
+        let expr_ops = body.ops_slice();
+        let expr_data = body.data_slice();
+        for i in 0usize..expr_ops.len() {
+            continue while expr_ops[i].* != RawOp.lit_term;
+            let term? = TermId.from_raw(expr_data[i].*'bitvec[0..32].as(u32)) else { continue; }
+            try_record_pool_term(pool, term, bit_terms.ref, int_terms.ref)!;
+        }
     }
 
     OwnedDomainEvidence<
@@ -1209,4 +1231,38 @@ where
     outcomes read(body, bit_terms),
 {
     extract_slice_bit_cube(body, total_width, 0u32, total_width, pat, bit_terms)
+}
+
+test fresh_matrix_preserves_guards_referencing_prior_expressions {
+    var pool = SemanticPool.new();
+    var b = builder.BodyIrBuilder.new(tests.owner());
+    let core = pool.integer_type(7u16, false).unwrap();
+    let ty = luna_pool.TypeRef.pure_core(core);
+    let prior = pool.alloc_term(RawTermTag.val_int, 64u32);
+    let _ = b.push_pattern(RawPatOp.lit_term, prior.raw_u32().as(u64));
+    let cut = pool.alloc_term(RawTermTag.val_int, 19u32);
+    let bound = b.push_expr(RawOp.lit_term, cut.raw_u32().as(u64), ty);
+
+    -- Both rows use the same already emitted endpoint. Without its term
+    -- or the nonstandard width of the bound locals the proof has a gap.
+    let start = b.body.pat_count();
+    let low = tests.make_int_range_pat(b.ref, ty, null, bound, false);
+    let high = tests.make_int_range_pat(b.ref, ty, bound, null, false);
+    let rows = [
+        match_plan.MatchArm { pattern: low, body: bound },
+        match_plan.MatchArm { pattern: high, body: bound },
+    ];
+    let ev = try_extract_domain_evidence(b.body.ref, pool.ref, core, .matrix_start = start).unwrap();
+    std.panic.assert_eq(ev.int_terms.len(), 1usize);
+    std.panic.assert_eq(ev.int_terms.get(0usize).unwrap().term, cut);
+    let slot = b.compile_match(ty, rows.as_slice(), .domain_evidence = ev.as_evidence()).unwrap();
+    std.panic.assert(b.body.plan_of(slot).unwrap().is_exhaustive);
+
+    let next = b.body.pat_count();
+    let _ = b.push_pattern(RawPatOp.wild, 0u64);
+    let structural = try_extract_domain_evidence(b.body.ref, pool.ref, core, .matrix_start = next).unwrap();
+    std.panic.assert(structural.int_terms.is_empty() and structural.locals.is_empty());
+    let full = try_extract_domain_evidence(b.body.ref, pool.ref, core).unwrap();
+    std.panic.assert_eq(full.int_terms.len(), 2usize);
+    std.panic.assert_eq(full.locals.len(), 2usize);
 }

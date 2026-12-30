@@ -865,6 +865,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 fc.pool,
                 op.sig,
                 .pointer_bits = fc.target.pointer_bits.*.as(u32),
+                .matrix_start = domains.first_pattern.*,
                 .literal_types = domains.literal_types.as_slice(),
             )! {
             _ => return error ElabErr.InvalidPattern,
@@ -1960,7 +1961,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 scope = active;
                 steps = prefix;
             }
-            var domains = PatternDomains {}
+            var domains = PatternDomains { first_pattern: self.unit.*.body.body.pat_count() }
             var rows = Vec<luna_body_ir.MatchArm>.with_capacity(arms.len());
             for j in 0usize..arms.len() {
                 let source_arm = self.node(arms.get(j).unwrap());

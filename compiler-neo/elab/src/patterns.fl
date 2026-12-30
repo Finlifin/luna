@@ -49,6 +49,9 @@ test pending_observations_do_not_enable_an_alternative_view {
 -- frozen body. Variant views share a declaration. Error rows belong to
 -- the precise occurrence because adjacent projections can disagree.
 struct PatternDomains {
+    -- Keep the boundary in the matrix being built. Nested matches
+    -- and failed branch trials must never advance their parent's mark.
+    first_pattern: usize = 0usize,
     match_site: ?HirNode = null,
     variants: Vec<VariantDomain> = Vec<VariantDomain>.new(),
     errors: ErrorRows = ErrorRows {},
@@ -3821,7 +3824,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let mark = self.unit.*.slots.len();
         let alternatives = self.alternatives.*;
         self.alternatives.* = null;
-        var domains = PatternDomains {}
+        var domains = PatternDomains { first_pattern: self.unit.*.body.body.pat_count() }
         let probe =
             self.pattern(self.child(n, 0usize)!, t, domains.ref, .projected_address = projected_address);
         self.alternatives.* = alternatives;
@@ -3842,6 +3845,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     boolean,
                     false,
                     .error_domains = domains.errors.view(),
+                    .first_pattern = domains.first_pattern,
                     .literal_types = domains.literal_types.as_slice(),
                 )!;
         self
@@ -4265,6 +4269,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         out: TypeRef,
         warn: bool,
         .contract_shape: ?TypeRef = null,
+        .first_pattern: usize = 0usize,
         .error_domains: ErrorPatternDomains = ErrorPatternDomains {},
         .literal_types: Slice<Tuple<PatId, TermId>> = Slice<Tuple<PatId, TermId>>.empty(),
         .arm_sources: Slice<usize> = Slice<usize>.empty(),
@@ -4289,6 +4294,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 fc.pool,
                 t.core,
                 .pointer_bits = fc.target.pointer_bits.*.as(u32),
+                .matrix_start = first_pattern,
                 .literal_types = literal_types,
             )! {
             _ => return error ElabErr.InvalidPattern,
@@ -4485,7 +4491,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let two = exit.is_some() or n.children.len() == 4u32;
         let count = fc.pool.extra_slice(catch_all.row.core).len_usize();
         let mark = self.unit.*.slots.len();
-        var domains = PatternDomains {}
+        var domains = PatternDomains { first_pattern: self.unit.*.body.body.pat_count() }
         var arms = Vec<MatchArm>.new();
 
         if has_else and want.is_none() {
@@ -4520,6 +4526,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         out,
                         false,
                         .error_domains = domains.errors.view(),
+                        .first_pattern = domains.first_pattern,
                         .literal_types = domains.literal_types.as_slice(),
                     );
             }
@@ -4570,6 +4577,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         out,
                         false,
                         .error_domains = domains.errors.view(),
+                        .first_pattern = domains.first_pattern,
                         .literal_types = domains.literal_types.as_slice(),
                     );
             }
@@ -4722,6 +4730,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 out,
                 false,
                 .error_domains = domains.errors.view(),
+                .first_pattern = domains.first_pattern,
                 .literal_types = domains.literal_types.as_slice(),
             )
     }
@@ -4758,7 +4767,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     no_raw
                 }
                 let mark = self.unit.*.slots.len();
-                var domains = PatternDomains {}
+                var domains = PatternDomains { first_pattern: self.unit.*.body.body.pat_count() }
                 let p = self.pattern(pat_id, self.value_type(value), domains.ref)!;
                 let yes_val = self.check(yes_id, opt_ty)!;
                 self.unit.*.slots.truncate(mark);
@@ -4775,11 +4784,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         out,
                         false,
                         .error_domains = domains.errors.view(),
+                        .first_pattern = domains.first_pattern,
                         .literal_types = domains.literal_types.as_slice(),
                     );
             } else if not yes_null and no_null {
                 let mark = self.unit.*.slots.len();
-                var domains = PatternDomains {}
+                var domains = PatternDomains { first_pattern: self.unit.*.body.body.pat_count() }
                 let p = self.pattern(pat_id, self.value_type(value), domains.ref)!;
                 let yes_raw = self.check(yes_id, null)!;
                 self.unit.*.slots.truncate(mark);
@@ -4804,6 +4814,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         out,
                         false,
                         .error_domains = domains.errors.view(),
+                        .first_pattern = domains.first_pattern,
                         .literal_types = domains.literal_types.as_slice(),
                     );
             }
@@ -4813,7 +4824,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let two = exit.is_some() or n.children.len() == 4u32;
         let expected = if two { want } else { null }
         if not has_else or want.is_some() {
-            var domains = PatternDomains {}
+            var domains = PatternDomains { first_pattern: self.unit.*.body.body.pat_count() }
             let p = self.pattern(pat_id, self.value_type(value), domains.ref)!;
             let yes = self.check(yes_id, expected)!;
             self.unit.*.slots.truncate(mark);
@@ -4836,6 +4847,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     out,
                     false,
                     .error_domains = domains.errors.view(),
+                    .first_pattern = domains.first_pattern,
                     .literal_types = domains.literal_types.as_slice(),
                 );
         }
@@ -4854,7 +4866,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let before_yes_issues = self.tx.issues.len();
         let before_yes_unreachable = self.tx.unreachable.len();
 
-        var domains = PatternDomains {}
+        var domains = PatternDomains { first_pattern: self.unit.*.body.body.pat_count() }
         var p = self.pattern(pat_id, self.value_type(value), domains.ref)! {
             err => {
                 self.unit.*.scheduler.rollback(before_yes_sched);
@@ -4893,7 +4905,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 self.unit.*.body.rollback(before_yes_body);
                 self.tx.issues.truncate(before_yes_issues);
                 self.tx.unreachable.truncate(before_yes_unreachable);
-                domains = PatternDomains {}
+                domains = PatternDomains { first_pattern: self.unit.*.body.body.pat_count() }
                 p = self.pattern(pat_id, self.value_type(value), domains.ref)!;
                 yes = self.check(yes_id, b)!;
                 self.unit.*.slots.truncate(mark);
@@ -5003,6 +5015,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 out,
                 false,
                 .error_domains = domains.errors.view(),
+                .first_pattern = domains.first_pattern,
                 .literal_types = domains.literal_types.as_slice(),
             )
     }
@@ -5203,7 +5216,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             and fc.pool.tag_of(shape.core) != RawTermTag.optional;
         let mark = self.unit.*.slots.len();
         var arms = Vec<MatchArm>.new();
-        var domains = PatternDomains { match_site: n }
+        var domains = PatternDomains { first_pattern: self.unit.*.body.body.pat_count(), match_site: n }
 
         if tag == .matches_expr {
             let pat_id = self.child(n, 1usize)!;
@@ -5234,6 +5247,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     ty(TermId.ty_bool),
                     false,
                     .error_domains = domains.errors.view(),
+                    .first_pattern = domains.first_pattern,
                     .literal_types = domains.literal_types.as_slice(),
                 );
         }
@@ -5411,6 +5425,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 true,
                 .contract_shape = contract_shape,
                 .error_domains = domains.errors.view(),
+                .first_pattern = domains.first_pattern,
                 .literal_types = domains.literal_types.as_slice(),
                 .arm_sources = arm_sources.as_slice(),
             )
