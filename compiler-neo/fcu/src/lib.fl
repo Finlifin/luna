@@ -3,7 +3,7 @@
 -}
 pub use anal_unit.{AnalUnit, AnalUnitKind, DependeeKind}
 pub use dep_graph.{DepGraph, Dependee, FrozenDeps, Observation}
-pub use fcu.{CapacityTelemetry, Fcu, PerThread}
+pub use fcu.{CapacityTelemetry, Fcu, PerThread, WorkerScratch}
 pub use flimg.{
     FLIMG_FORMAT_VERSION,
     FLIMG_MAGIC,

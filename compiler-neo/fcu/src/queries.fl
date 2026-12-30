@@ -321,13 +321,17 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where use std.mem.alloc_bind
 impl:decl_queries Fcu<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn simd_storage(*self) -> ?DeclId = self.decls.published.vector_storage();
 
+    ^attrs.compilation.inline_always
     pub fn upstream(*self, id: DeclId) -> &self ?*MappedFlimg {
         -- Mounting publishes contiguous, immutable ranges before local
         -- declarations. Classifying a local must not lock the mutable table.
         let raw = id.raw_u32();
-        var hi = self.mounted_images.len();
-        return null while hi == 0usize or raw >= self.mounted_images[hi - 1usize].decl_end.*;
+        return null while raw >= self.decls.published.base.*;
+        self.mounted_decl(raw)
+    }
 
+    fn mounted_decl(*self, raw: u32) -> &self ?*MappedFlimg {
+        var hi = self.mounted_images.len();
         -- First exclusive end above raw also skips empty images.
         var lo = 0usize;
         while lo < hi {

@@ -114,11 +114,13 @@ impl Row {
 }
 
 struct Headers {
+    -- Keep the base and the hottest page pointers away from the count
+    -- written on every append. Directory entries are published only once.
     base: u32 = 0u32,
+    page_ptrs: Array<AtomicUsize, MAX_LEVELS>,
     local_len: AtomicUsize,
     vector_storage_raw: AtomicU32,
     volatile_present: AtomicU32,
-    page_ptrs: Array<AtomicUsize, MAX_LEVELS>,
 }
 
 -- A u32 index above 4095 has at most 20 bits above the first twelve.
@@ -192,8 +194,6 @@ impl Headers {
     }
 
     fn publish(*self, cols: *DeclColumns, id: DeclId, .refresh_fields: bool = false) {
-        self.local_len.store(cols.len(), .release);
-        self.set_vector_storage(cols.vector_storage.*);
         let i = cols.local_index(id).unwrap();
         let meta = cols.meta.get(i).unwrap();
         let signature = cols.signatures.get(i).unwrap();
@@ -264,7 +264,8 @@ impl Headers {
                         associated: associated,
                     },
                 );
-        if i == cols.headers.len() {
+        let appending = i == cols.headers.len();
+        if appending {
             cols.headers.push(row);
         } else {
             let prior = cols.headers.replace(i, row).unwrap();
@@ -285,5 +286,32 @@ impl Headers {
         let slot_addr = page_addr + offset * builtin.mem.stride_of(AtomicUsize);
         unsafe { builtin.mem.raw_ptr(AtomicUsize, slot_addr) }
         .store(unsafe { builtin.mem.ptr_addr(ptr) }, .release);
+
+        -- A batch may already have filled all the columns. Publish only
+        -- the initialized prefix, never the full batch on its first row.
+        -- Replacing a row does not invalidate the count for other readers.
+        if cols.vector_storage.* == id and self.vector_storage_raw.load(.relaxed) == 0u32 {
+            self.set_vector_storage(id);
+        }
+        if appending {
+            self.local_len.store(i + 1usize, .release);
+        }
     }
+}
+
+test batch_header_count_covers_only_initialized_rows {
+    var cols = DeclColumns.new();
+    var headers = Headers.new();
+    let first = cols.add(.module = 1u32).unwrap();
+    let second = cols.add(.module = 2u32).unwrap();
+    headers.publish(cols.ref, first);
+    std.panic.assert_eq(headers.local_len.load(.acquire), 1usize);
+    std.panic.assert_eq(headers.get(first).unwrap().meta.module.*, 1u32);
+    std.panic.assert(headers.get(second).is_none());
+    headers.publish(cols.ref, second);
+    std.panic.assert_eq(headers.local_len.load(.acquire), 2usize);
+    std.panic.assert_eq(headers.get(second).unwrap().meta.module.*, 2u32);
+    headers.publish(cols.ref, first, .refresh_fields = true);
+    std.panic.assert_eq(headers.local_len.load(.acquire), 2usize);
+    std.panic.assert_eq(headers.get(second).unwrap().meta.module.*, 2u32);
 }

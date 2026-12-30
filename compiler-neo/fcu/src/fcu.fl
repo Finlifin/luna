@@ -216,6 +216,13 @@ impl PathBlock {
     }
 }
 
+-- Only idle storage crosses a root query boundary.
+pub struct WorkerScratch {
+    stack: Box<PathBlock>,
+    observed: Vec<Observation>,
+    pool_local: PoolLocal,
+}
+
 -- Each worker owns one stack and one exclusive lock-free pool slab cursor.
 -- Nested calls push independent edge marks. `PoolLocal` is affine (non-Copy)
 -- so it cannot be aliased across threads.
@@ -231,6 +238,23 @@ pub struct PerThread where quote fcu: *Fcu {
 }
 
 impl PerThread<fcu> where quote fcu: *Fcu {
+    pub fn from_scratch(tid: u16, storage: ?WorkerScratch) -> Self {
+        let saved? = storage else { return Self.new(tid); }
+        Self {
+            tid: tid,
+            active_unit: null,
+            stack: saved.stack,
+            depth: 0usize,
+            observed: saved.observed,
+            pool_local: saved.pool_local,
+        }
+    }
+
+    pub fn retire(self) -> WorkerScratch {
+        std.panic.assert(self.depth == 0usize and self.active_unit.is_none() and self.observed.is_empty());
+        WorkerScratch { stack: self.stack, observed: self.observed, pool_local: self.pool_local }
+    }
+
     pub fn new(tid: u16) -> Self {
         Self {
             tid: tid,
@@ -270,4 +294,16 @@ test incomplete_query_path_is_rejected_before_parking {
     block.ref.enter(16usize, last);
     let path = block.ref.snapshot(17usize).unwrap();
     std.panic.assert_eq(path.get(16usize).unwrap(), last);
+}
+
+test worker_scratch_retains_storage_and_starts_with_an_empty_path {
+    let fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    var first = PerThread<fc.ref>.from_scratch(0u16, null);
+    first.stack.as_ptr().enter(16usize, AnalUnit.of(.fn_body, 7u32));
+    let saved = first.retire();
+    var second = PerThread<fc.ref>.from_scratch(1u16, saved);
+    std.panic.assert(second.stack.as_ptr().snapshot(17usize).unwrap().len() == 17usize);
+    std.panic.assert_eq(second.tid, 1u16);
+    std.panic.assert(second.active_unit.is_none() and second.observed.is_empty());
+    std.panic.assert(second.stack.as_ptr().snapshot(second.depth).unwrap().is_empty());
 }

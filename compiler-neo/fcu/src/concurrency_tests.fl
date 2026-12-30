@@ -657,6 +657,15 @@ impl Task for HeaderJob {
                     .panic
                     .assert(self.table.set_fields(self.id, fields.as_slice(), .names = names.as_slice()));
             } else {
+                -- The acquired prefix must already include a readable last
+                -- row even while the writer is adding and replacing headers.
+                let end = self.table.len();
+                let last = luna_base.DeclId.from_index(end - 1usize).unwrap();
+                std.panic.assert_eq(self.table.local_index(last).unwrap(), end - 1usize);
+                let meta = self.table.metadata(last).unwrap();
+                if end > 1usize {
+                    std.panic.assert_eq(meta.module, (end - 2usize).as(u32));
+                }
                 let (name, ty) = self.table.named_field(self.id, 0usize).unwrap();
                 std
                     .panic
