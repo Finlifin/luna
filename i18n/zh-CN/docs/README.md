@@ -107,6 +107,7 @@ Flurry 的语言架构围绕以下八个相互支撑的核心维度展开。每�
 | [编译时计算总览](comptime/index.md) | 两级类型论心智模型与完整阅读路线 |
 | [Normalization 与 instantiation](comptime/normalization-and-instantiation.md) | ordinary / loose 模式、PTC、`defer`、query 图与执行器 |
 | [Comptime 函数、纯性与范式](comptime/purity-and-normal-form.md) | 编译时函数、子句参数、默认值、`pure` 与范式缓存 |
+| [检查 comptime 函数的纯度（提案 0022）](proposal/0022-checked-comptime-purity.md) | 局部修改、受管理输入与缓存命中时的可观察行为 |
 | [Comptime 块与 inline 控制流](comptime/inlining-comptime-code.md) | 分支检查、编译时选择、静态展开与 runtime 主体交互 |
 | [跨阶段值传递](comptime/quoting-and-splicing.md) | Splice、同名 proxy、`quote` / `lift` 阶段边界 |
 | [Trait 两相](comptime/the-comptime-phases-of-traits.md) | phase 归属与执行阶段、共享 coherence、`Eq` / `Hash` 与 Splice |
@@ -430,6 +431,7 @@ Flurry 语言规范与六个内置 sysroot 包协同演进；除 `std` 外，其
 | [0019](proposal/0019-project-configuration-and-incremental-builds.md) | Flurry 工程配置与增量构建 | 讨论稿 |
 | [0020](proposal/0020-independent-comptime-traits.md) | 移除双相 trait，独立声明 comptime trait | 讨论稿 |
 | [0021](proposal/0021-attribute-evaluation-and-consumption.md) | 属性只求值一次，编译阶段共享检查结果 | 讨论稿 |
+| [0022](proposal/0022-checked-comptime-purity.md) | 检查 comptime 函数的纯度 | 讨论稿 |
 
 ---
 
