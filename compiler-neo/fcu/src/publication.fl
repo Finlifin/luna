@@ -46,44 +46,40 @@ fn relocate(s: FnVerificationSummary, cursor: *u32) -> ?FnVerificationSummary {
     out
 }
 
-fn commit_discard_body(cols: *decl_columns.DeclColumns, id: DeclId) -> bool
+fn commit_discard_body(cols: *decl_columns.DeclColumns, id: DeclId) -> ?body_store.StoredBody
 where
     outcomes cols.mutate_io(cols.body_buffers()),
 {
-    let i? = cols.local_index(id) else { return false; }
-    let slot? = cols.body_indices.get(i).unwrap() else { return false; }
+    let i = cols.local_index(id)?;
+    let slot = cols.body_indices.get(i).unwrap()?;
     let charge = cols.resident_size(slot);
-    let _? = cols.bodies.swap_remove(slot.index()) else { return false; }
+    let retired = cols.bodies.swap_remove(slot.index())?;
     cols.release_charge(charge);
     cols.body_indices[i].* = null;
     cols.body_revisions[i].* = cols.body_revisions[i].*.wrapping_add(1u32);
     let moved_from = cols.bodies.len();
     if slot.index() < moved_from {
-        let old_tail = decl_columns.BodySlotId.from_index(moved_from).unwrap();
-        var repaired_free = false;
-        for k in 0usize..cols.reusable_body_slots.len() {
-            if cols.reusable_body_slots[k].* == old_tail {
-                cols.reusable_body_slots[k].* = slot;
-                repaired_free = true;
-                break;
+        if cols.bodies[slot.index()] is entry? do {
+            -- A live tail has exactly one owner, even in an arena with
+            -- many vacant slots. Only a moved hole needs free-list repair.
+            let moved = entry.owner();
+            if moved.raw_u32() < cols.first_local() {
+                cols.upstream_body_indices[moved.index()].* = slot;
+            } else {
+                let index = cols.local_index(moved).unwrap();
+                cols.body_indices[index].* = slot;
             }
-        }
-        if not repaired_free {
-            if cols.bodies[slot.index()] is entry? do {
-                let moved = entry.owner();
-
-                -- The dense arena is shared. Repair the moved owner's original
-                -- index even when the last row was demand-loaded from an image.
-                if moved.raw_u32() < cols.first_local() {
-                    cols.upstream_body_indices[moved.index()].* = slot;
-                } else {
-                    let index = cols.local_index(moved).unwrap();
-                    cols.body_indices[index].* = slot;
+        } else {
+            let old_tail = decl_columns.BodySlotId.from_index(moved_from).unwrap();
+            for k in 0usize..cols.reusable_body_slots.len() {
+                if cols.reusable_body_slots[k].* == old_tail {
+                    cols.reusable_body_slots[k].* = slot;
+                    break;
                 }
             }
         }
     }
-    true
+    retired
 }
 
 struct PreparedContract {
@@ -221,6 +217,12 @@ struct PreparedVerifiedRow {
     word_start: usize,
     word_len: u32,
     effect_len: u32,
+
+    -- Filled while validating the complete batch under the write guard.
+    index: usize = 0usize,
+    allocation: ExtraSlice = ExtraSlice.EMPTY,
+    reuse: bool = false,
+    members: ?ExtraSlice = null,
 }
 
 derive Clone, Copy for PreparedVerifiedRow;
@@ -230,18 +232,6 @@ struct PreparedVerifiedBatch {
     words: Vec<u32>,
     effects: Vec<u32>,
 }
-
-struct VerifiedRow {
-    index: usize,
-    certificate: FnVerificationSummary,
-    allocation: ExtraSlice,
-    word_start: usize,
-    word_len: u32,
-    reuse: bool,
-    members: ?ExtraSlice,
-}
-
-derive Clone, Copy for VerifiedRow;
 
 fn commit_publish_verified(
     cols: *decl_columns.DeclColumns,
@@ -260,11 +250,10 @@ where
         or staged.effects.len() > u32.MAX.as(usize) - cols.contract_extra.len();
     var cursor = cols.summary_extra.len().as(u32);
     var local_end = cols.contract_extra.len().as(u32);
-    var batch = Vec<VerifiedRow>.with_capacity(staged.rows.len());
     var any_reuse = false;
     var append_words = 0usize;
     for i in 0usize..staged.rows.len() {
-        let item = staged.rows.get(i).unwrap();
+        var item = staged.rows.get(i).unwrap();
         let index? = cols.local_index(item.decl) else { return (false, staged); }
         return (false, staged) while cols.summaries.get(index).unwrap().is_some();
         let required = item.word_len;
@@ -288,18 +277,14 @@ where
             let span? = packed_range(local_end.ref, item.effect_len) else { return (false, staged); }
             members = span;
         }
-        batch
-            .push(
-                VerifiedRow {
-                    index: index,
-                    certificate: cert,
-                    allocation: allocation,
-                    word_start: item.word_start,
-                    word_len: required,
-                    reuse: reuse,
-                    members: members,
-                },
-            );
+        -- Reuse the allocation made before locking. No table word or
+        -- header becomes visible if any later validation fails.
+        item.index = index;
+        item.summary = cert;
+        item.allocation = allocation;
+        item.reuse = reuse;
+        item.members = members;
+        staged.rows[i].* = item;
     }
     if not any_reuse {
         if not staged.words.is_empty() {
@@ -309,8 +294,8 @@ where
         if append_words != 0usize {
             cols.summary_extra.reserve(append_words);
         }
-        for i in 0usize..batch.len() {
-            let row = batch.get(i).unwrap();
+        for i in 0usize..staged.rows.len() {
+            let row = staged.rows.get(i).unwrap();
             let count = row.word_len.as(usize);
             continue while count == 0usize;
             if row.reuse {
@@ -327,11 +312,12 @@ where
     if not staged.effects.is_empty() {
         cols.contract_extra.extend_from_slice(staged.effects.as_slice());
     }
-    for row in batch {
+    for i in 0usize..staged.rows.len() {
+        let row = staged.rows.get(i).unwrap();
         if row.members is span? do {
             cols.effect_members[row.index].* = span;
         }
-        cols.summaries[row.index].* = row.certificate;
+        cols.summaries[row.index].* = row.summary;
         cols.verified_ranges[row.index].* = row.allocation;
     }
     (true, staged)
@@ -362,8 +348,13 @@ impl:verified_products DenseDeclTable {
     where
         outcomes modify(self) and kill(self.storage.payload().body_buffers()) and io_effect(),
     {
-        let guard = self.storage.write();
-        commit_discard_body(guard.as_ptr(), id)
+        -- Drop the table's strong reference only after releasing the
+        -- writer. An archived body can unmap pages on its final release.
+        let retired = do {
+            let guard = self.storage.write();
+            commit_discard_body(guard.as_ptr(), id)
+        }
+        retired.is_some()
     }
 
     pub fn set_contract(
@@ -540,13 +531,15 @@ impl:verified_products DenseDeclTable {
         outcomes modify(self) and kill(self.verification_buffers()) and read(records) and io_effect(),
     {
         var seen = std.collections.HashSet<DeclId>.new();
+        if records.len() > 1usize {
+            seen.reserve(records.len());
+        }
         var prepared = Vec<PreparedVerifiedRow>.with_capacity(records.len());
         var packed_words = Vec<u32>.new();
         var packed_effects = Vec<u32>.new();
         for i in 0usize..records.len() {
             let item = records[i];
-            return false while seen.contains(item.decl.*);
-            let _ = seen.insert(item.decl.*);
+            return false while records.len() > 1usize and not seen.insert(item.decl.*);
             let fresh = item.summary.*.seal(pool, item.words.*)! {
                 _ => return false,
             }
@@ -569,13 +562,11 @@ impl:verified_products DenseDeclTable {
             if effect_count != 0usize {
                 packed_effects.extend_from_slice(item.effect_members.*);
             }
-            var rel_cursor = 0u32;
-            let rel0? = relocate(item.summary.*, rel_cursor.ref) else { return false; }
             prepared
                 .push(
                     PreparedVerifiedRow {
                         decl: item.decl.*,
-                        summary: rel0,
+                        summary: fresh,
                         word_start: word_start,
                         word_len: required,
                         effect_len: effect_count.as(u32),
@@ -725,7 +716,11 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where use std.mem.alloc_bi
         }
         self.decls.published.publish(cols, id);
         return true while cols.body_indices.get(i).unwrap().is_none();
-        if reuse_body_slot { cols.vacate_body_for_reuse(id) } else { commit_discard_body(cols, id) }
+        if reuse_body_slot {
+            cols.vacate_body_for_reuse(id)
+        } else {
+            commit_discard_body(cols, id).is_some()
+        }
     }
 
     -- Materialize only the requested function's seven ranges. The original
@@ -794,6 +789,32 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where use std.mem.alloc_bi
         return error FlimgErr.InvalidRecord while fresh.summary_hash != summary.summary_hash;
         Certificate { summary: compact, words: words, effect_members: members }
     }
+}
+
+test discard_repairs_both_live_and_vacant_tails_while_retaining_readers {
+    var table = DenseDeclTable.new();
+    let a = table.add();
+    let b = table.add();
+    let c = table.add();
+    let d = table.add();
+    for id in [a, b, c, d] {
+        std.panic.assert(table.set_body(id, BodyIr.new(id)));
+    }
+    let held = table.body(a).unwrap();
+    do {
+        let guard = table.ref.storage.write();
+        std.panic.assert(guard.as_ptr().vacate_body_for_reuse(c));
+    }
+    std.panic.assert(table.discard_body(a));
+    std.panic.assert(not table.discard_body(a));
+    std.panic.assert_eq(table.body(d).unwrap().view().owner.*, d);
+    std.panic.assert(table.discard_body(b));
+    std.panic.assert_eq(table.body_count(), 2usize);
+    std.panic.assert(table.set_body(c, BodyIr.new(c)));
+    std.panic.assert_eq(table.body_count(), 2usize);
+    std.panic.assert_eq(table.body(c).unwrap().view().owner.*, c);
+    std.panic.assert_eq(table.body(d).unwrap().view().owner.*, d);
+    std.panic.assert_eq(held.view().owner.*, a);
 }
 
 test private_batch_is_atomic_and_bodies_leave_no_holes {

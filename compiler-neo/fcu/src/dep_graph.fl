@@ -295,28 +295,43 @@ impl DepGraph {
     -- Reserve sequence numbers under the respective shard mutex. After
     -- reading the boundary, taking each mutex observes every preceding
     -- reservation. Keep newer entries in their shard for the next drain.
-    fn drain_before(*self, limit: u64) -> Vec<PendingPublish> {
-        var out = Vec<PendingPublish>.new();
+    fn drain_before(*self, start: u64, limit: u64) -> Vec<PendingPublish> {
+        let count = (limit - start).as(usize);
+        var out = Vec<PendingPublish>.with_capacity(count);
         for s in 0usize..self.shards.len() {
             let guard = self.shards[s].lock.lock();
             let list = guard.as_ptr();
+            continue while list.is_empty() or list[0usize].seq.* >= limit;
+
+            -- Sequence numbers increase within a shard. Usually we can
+            -- move the whole prefix in one copy, retaining shard capacity.
             var later = Vec<PendingPublish>.new();
-            while list.pop() is entry? do {
-                if entry.seq < limit {
-                    out.push(entry);
-                } else {
-                    later.push(entry);
-                }
+            while not list.is_empty() and list[list.len() - 1usize].seq.* >= limit {
+                later.push(list.pop().unwrap());
             }
+            out.append(list);
             while later.pop() is entry? do {
                 list.push(entry);
+            }
+        }
+
+        -- The reservation interval is dense and unique. Place each entry
+        -- directly in reverse sequence order for consuming with pop(). A
+        -- swap fixes at least one slot, so all cycles together take O(n).
+        std.panic.assert_eq(out.len(), count);
+        for i in 0usize..out.len() {
+            while true {
+                let seq = out[i].seq.*;
+                let target = (limit - 1u64 - seq).as(usize);
+                break while target == i;
+                std.panic.assert(out.swap(i, target));
             }
         }
         out
     }
 
     -- The writer serializes commits, never admission. Publishers from
-    -- subsequent rounds can append during sorting and edge replacement.
+    -- subsequent rounds can append during reordering and edge replacement.
     fn flush_pending_locked(*self)
     where
         outcomes modify(self) and kill(self.state_view()) and io_effect(),
@@ -324,10 +339,7 @@ impl DepGraph {
         let limit = self.seq.load(.acquire);
         let start = self.applied.load(.relaxed);
         return while limit == start;
-        var drained = self.drain_before(limit);
-        std.panic.assert_eq(drained.len().as(u64), limit - start);
-        -- Pop in publication order and transfer each observation batch to its commit.
-        drained.as_slice().sort_unstable_by(|a, b| b.seq.*.cmp(a.seq));
+        var drained = self.drain_before(start, limit);
         while drained.pop() is e? do {
             self.commit_locked(e.unit, e.obs, e.digest, e.failed);
         }
@@ -470,15 +482,18 @@ impl DepGraph {
         outcomes modify(self) and kill(self.state_view()) and io_effect(),
     {
         self.ensure_materialized();
-        let guard = self.lock.read();
-        var cursor = self.users.get(key);
         var result = Vec<AnalUnit>.new();
-        while cursor is id? do {
-            let row = self.edges.get(id.index()).unwrap();
-            result.push(row.caller);
-            cursor = row.next_user;
+        do {
+            let guard = self.lock.read();
+            var cursor = self.users.get(key);
+            while cursor is id? do {
+                let row = self.edges.get(id.index()).unwrap();
+                result.push(row.caller);
+                cursor = row.next_user;
+            }
         }
-        result.as_slice().sort_by(|a, b| a.cmp(b));
+        -- The copy is independent of subsequent edge replacements.
+        result.as_slice().sort_unstable_by(|a, b| a.cmp(b));
         result
     }
 
@@ -487,11 +502,16 @@ impl DepGraph {
         outcomes modify(self) and kill(self.state_view()) and io_effect(),
     {
         self.ensure_materialized();
-        let guard = self.lock.read();
-        self.ordered(unit)
+        var out = Vec<Observation>.new();
+        do {
+            let guard = self.lock.read();
+            self.collect_into(unit, out.ref);
+        }
+        out.as_slice().sort_unstable_by(|a, b| a.dependee.cmp(b.dependee));
+        out
     }
 
-    fn ordered_into(*self, unit: AnalUnit, out: *Vec<Observation>) {
+    fn collect_into(*self, unit: AnalUnit, out: *Vec<Observation>) {
         out.clear();
         var edge = self.heads.get(unit).unwrap_or(null);
         while edge is id? do {
@@ -499,13 +519,6 @@ impl DepGraph {
             out.push(row.value);
             edge = row.next;
         }
-        out.as_slice().sort_by(|a, b| a.dependee.cmp(b.dependee));
-    }
-
-    fn ordered(*self, unit: AnalUnit) -> Vec<Observation> {
-        var out = Vec<Observation>.new();
-        self.ordered_into(unit, out.ref);
-        out
     }
 
     pub fn freeze(*self) -> FrozenDeps
@@ -542,7 +555,8 @@ impl DepGraph {
         var values = Vec<Observation>.new();
         for i in 0usize..callers.len() {
             let unit = callers.get(i).unwrap();
-            self.ordered_into(unit, values.ref);
+            self.collect_into(unit, values.ref);
+            values.as_slice().sort_unstable_by(|a, b| a.dependee.cmp(b.dependee));
 
             for j in 0usize..values.len() {
                 let row = values.get(j).unwrap();
@@ -575,4 +589,30 @@ test admission_remains_sharded_after_freeze {
     std.panic.assert_eq(deps.applied.load(.acquire), 1u64);
     std.panic.assert_eq(deps.dependents(source.dependee).len(), 2usize);
     std.panic.assert_eq(deps.applied.load(.acquire), 2u64);
+}
+
+test sharded_drains_preserve_order_across_partial_reservations {
+    var deps = DepGraph.new();
+    -- Shards contain both earlier and later reservations, including
+    -- several replacements of the same unit and both failure states.
+    for i in 0u32..139u32 {
+        let unit = AnalUnit.of(.fn_body, (i * 13u32) % 41u32);
+        let source = Observation.new(.src_body_hash, i.as(u64), Digest128.ZERO);
+        var inputs = Vec<Observation>.new();
+        inputs.push(source);
+        deps.enqueue(unit, Digest128.ZERO, inputs, i % 2u32 == 1u32);
+    }
+    var start = 0u64;
+    for limit in [3u64, 79u64, 80u64, 139u64] {
+        var batch = deps.drain_before(start, limit);
+        for seq in start..limit {
+            let item = batch.pop().unwrap();
+            std.panic.assert_eq(item.seq, seq);
+            std.panic.assert_eq(item.unit.id, (seq.as(u32) * 13u32) % 41u32);
+            std.panic.assert_eq(item.obs[0usize].dependee.key.*, seq);
+            std.panic.assert_eq(item.failed, seq % 2u64 == 1u64);
+        }
+        std.panic.assert(batch.is_empty());
+        start = limit;
+    }
 }

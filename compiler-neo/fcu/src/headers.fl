@@ -1,7 +1,7 @@
 {-
-    Dense local declaration headers. Level 0 holds 4096 slots directly
-    indexed without division or `leading_zeros`; higher levels cover
-    8192, 16384, ... slots. Neither a published level nor a row moves
+    Dense local declaration headers. Sixteen direct pages hold 4096
+    slots each. Higher levels grow geometrically to cover the remaining
+    declaration space. Neither a published level nor a row moves
     when columns grow. All writes run under `DenseDeclTable.storage`'s
     exclusive guard. Readers perform 2 acquire loads with zero `OnceLock`
     or `RwLock` atomic RMW contention.
@@ -15,9 +15,10 @@ use std.prelude.*;
 use std.sync.{AtomicU32, AtomicUsize}
 use verify_summary.FnVerificationSummary;
 
-const PAGE0_SHIFT: u32 = 12u32;
-const PAGE0_LEN: usize = 4096usize;
-const MAX_LEVELS: usize = 20usize;
+const PAGE_LEN: usize = 4096usize;
+const DIRECT_PAGES: usize = 16usize;
+const DIRECT_LIMIT: usize = DIRECT_PAGES * PAGE_LEN;
+const MAX_LEVELS: usize = 32usize;
 
 fn summary_eq(a: ?FnVerificationSummary, b: ?FnVerificationSummary) -> bool {
     (a, b) match {
@@ -123,19 +124,18 @@ struct Headers {
     volatile_present: AtomicU32,
 }
 
--- A u32 index above 4095 has at most 20 bits above the first twelve.
--- Bias the page number so every level begins at a power of two.
+-- The direct pages cover [0, 2^16). Starting at directory slot 16,
+-- slot k covers [2^k, 2^(k+1)). Larger pages are still allocated lazily.
 ^attrs.compilation.inline_always
 pure fn location_slow(index: usize) -> Tuple<usize, usize, usize> {
-    let page = index.wrapping_shr(PAGE0_SHIFT).as(u32) + 1u32;
-    let level = 31u32 - page.leading_zeros();
-    let width = PAGE0_LEN.wrapping_shl(level);
-    (level.as(usize), index - (width - PAGE0_LEN), width)
+    let level = 31u32 - index.as(u32).leading_zeros();
+    let width = 1usize.wrapping_shl(level);
+    (level.as(usize), index - width, width)
 }
 
 ^attrs.compilation.inline_always
 pure fn location(index: usize) -> Tuple<usize, usize, usize> {
-    return (0usize, index, PAGE0_LEN) while index < PAGE0_LEN;
+    return (index / PAGE_LEN, index % PAGE_LEN, PAGE_LEN) while index < DIRECT_LIMIT;
     location_slow(index)
 }
 
@@ -169,10 +169,10 @@ impl Headers {
         let base = self.base.*;
         return null while raw < base;
         let idx = (raw - base).as(usize);
-        if idx < PAGE0_LEN {
-            let page_addr = self.page_ptrs[0usize].load(.acquire);
+        if idx < DIRECT_LIMIT {
+            let page_addr = self.page_ptrs[idx / PAGE_LEN].load(.acquire);
             return null while page_addr == 0usize;
-            let slot_addr = page_addr + idx * builtin.mem.stride_of(AtomicUsize);
+            let slot_addr = page_addr + (idx % PAGE_LEN) * builtin.mem.stride_of(AtomicUsize);
             let addr = unsafe { builtin.mem.raw_ptr(AtomicUsize, slot_addr) }.load(.acquire);
             return null while addr == 0usize;
 
@@ -314,4 +314,20 @@ test batch_header_count_covers_only_initialized_rows {
     headers.publish(cols.ref, first, .refresh_fields = true);
     std.panic.assert_eq(headers.local_len.load(.acquire), 2usize);
     std.panic.assert_eq(headers.get(second).unwrap().meta.module.*, 2u32);
+}
+
+test header_directory_covers_each_page_boundary_once {
+    var start = 0usize;
+    for page in 0usize..MAX_LEVELS {
+        let (first, offset, width) = location(start);
+        std.panic.assert_eq(first, page);
+        std.panic.assert_eq(offset, 0usize);
+        let (last, end_offset, end_width) = location(start + (width - 1usize));
+        std.panic.assert_eq(last, page);
+        std.panic.assert_eq(end_offset, width - 1usize);
+        std.panic.assert_eq(end_width, width);
+        if page + 1usize < MAX_LEVELS {
+            start += width;
+        }
+    }
 }
