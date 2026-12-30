@@ -861,6 +861,14 @@ impl Fcu {
         }
     }
 
+    /// Process-local identity for bounded caches of FCU-relative IDs.
+    /// Pair it with the publication epochs of every table the answer reads.
+    /// Moving an FCU preserves this value. A fresh compilation never reuses it.
+    #[inline]
+    pub fn resolution_domain(&self) -> u64 {
+        self.resolution_domain
+    }
+
     #[inline]
     pub(crate) fn trait_resolution_epoch(&self) -> (u64, u64, u64, u64) {
         (

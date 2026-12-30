@@ -2979,9 +2979,19 @@ pub(crate) fn drop_env_param_term(fcu: &Fcu, ty: TermId, env_slot: u32) -> Optio
 /// in `body`. Used by Tarjan SCC discovery (`scc.rs`) over same-module private functions.
 pub fn collect_direct_callees(body: BodyIrRef<'_>) -> Vec<DeclId> {
     let mut callees = Vec::new();
-    for i in 0..body.node_count() {
-        let id = ExprId::new(i as u32);
-        if let Some(decl) = extract_direct_callee_decl(body, id) {
+    // Most nodes are unrelated to dispatch. Inspect the dense opcode
+    // column before touching operand payloads or decoding an ExprView.
+    use body_ir::RawOp;
+    for (i, &op) in body.ops.iter().enumerate() {
+        if matches!(
+            op,
+            RawOp::FUNCTION
+                | RawOp::FUNCTION_INSTANCE
+                | RawOp::COMPTIME_FN_INSTANCE
+                | RawOp::PLANNED_FN_INSTANCE
+                | RawOp::TRAIT_METHOD
+        ) && let Some(decl) = extract_direct_callee_decl(body, ExprId::new(i as u32))
+        {
             callees.push(decl);
         }
     }

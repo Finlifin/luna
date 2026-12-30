@@ -13,6 +13,7 @@ use fcu::{
     ModuleId, PerThread, PurityTier, StackBoundKind, TermId, VerifyFlags, VerifyKey,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::{SmallVec, smallvec};
 
 use crate::affine_cleanup::verify_affine_and_cleanup;
 use crate::codec::{FootprintEntry, FootprintKind, FootprintRootKind, Projection, SummaryDraft};
@@ -155,9 +156,7 @@ impl CycleEdges {
     }
 
     fn published_cleanup(pt: &PerThread<'_>, summary: &fcu::FnVerificationSummary) -> Vec<DeclId> {
-        crate::codec::decode_cleanup_plan(pt.fcu.summaries.extra_slice(summary.cleanup_sites))
-            .drop_glue_roots
-            .into_iter()
+        crate::codec::cleanup_roots(pt.fcu.summaries.extra_slice(summary.cleanup_sites))
             .filter_map(|ty| crate::provider::cleanup_summary_types(pt, ty))
             .flatten()
             .filter_map(|ty| nominal_drop_method(pt.fcu, ty, &[], &[]))
@@ -184,133 +183,120 @@ pub fn discover_private_scc(
     }
     let module = root_meta.module;
 
-    // Collect adjacency lists for unfinished same-module private functions reachable from `root`.
-    let mut adj: FxHashMap<DeclId, Vec<DeclId>> = FxHashMap::default();
-    let mut stack = vec![root];
-    let mut seen = FxHashSet::default();
-    seen.insert(root);
+    // Number reachable declarations once. Tarjan then operates on dense
+    // indices and has no need for per-field hash tables or a component
+    // allocation for every acyclic helper.
+    struct Vertex {
+        decl: DeclId,
+        edges: SmallVec<[usize; 2]>,
+        order: usize,
+        low: usize,
+        active: bool,
+    }
+    impl Vertex {
+        fn new(decl: DeclId) -> Self {
+            Self {
+                decl,
+                edges: SmallVec::new(),
+                order: usize::MAX,
+                low: usize::MAX,
+                active: false,
+            }
+        }
+    }
 
-    while let Some(u) = stack.pop() {
-        // Already-verified functions cannot belong to an unfinished SCC with `root`.
+    let mut vertices: SmallVec<[Vertex; 4]> = smallvec![Vertex::new(root)];
+    let mut indices = FxHashMap::default();
+    let mut pending: SmallVec<[usize; 8]> = smallvec![0];
+    let mut self_edge = false;
+    let mut returns_to_root = false;
+    while let Some(index) = pending.pop() {
+        let u = vertices[index].decl;
         if u != root && pt.fcu.decls.verify_summaries.get(u.0).is_some() {
             continue;
         }
-        let body = match provider.body_for(pt, VerifyKey::Decl(u)) {
-            Ok(Some(b)) => b,
-            _ => {
-                // Body may have just been dropped after a racing SCC leader published its summary.
+        let Ok(Some(body)) = provider.body_for(pt, VerifyKey::Decl(u)) else {
+            // A racing SCC leader may have published and released the body.
+            continue;
+        };
+        for callee in CycleEdges::from_body(pt, (*body).as_ref(), provider).targets() {
+            let Some(meta) = provider.resolve_meta(pt.fcu, callee) else {
+                continue;
+            };
+            if meta.boundary != ContractBoundary::Private
+                || meta.module != module
+                || crate::provider::overridable_trait_impl_method_target(pt.fcu, callee, Some(meta))
+                    .is_some()
+                || (callee != root && pt.fcu.decls.verify_summaries.get(callee.0).is_some())
+            {
                 continue;
             }
-        };
-        let direct = CycleEdges::from_body(pt, (*body).as_ref(), provider).targets();
-        let mut priv_edges = Vec::new();
-        for callee in direct {
-            if let Some(cmeta) = provider.resolve_meta(pt.fcu, callee) {
-                if cmeta.boundary == ContractBoundary::Private
-                    && cmeta.module == module
-                    && crate::provider::overridable_trait_impl_method_target(
-                        pt.fcu,
-                        callee,
-                        Some(cmeta),
-                    )
-                    .is_none()
-                {
-                    // Only follow edges to unfinished private helpers (or back to `root`).
-                    if callee == root || pt.fcu.decls.verify_summaries.get(callee.0).is_none() {
-                        priv_edges.push(callee);
-                        if seen.insert(callee) {
-                            stack.push(callee);
-                        }
-                    }
-                }
-            }
-        }
-        adj.insert(u, priv_edges);
-    }
-
-    // Run iterative Tarjan's SCC over the discovered subgraph starting from `root`
-    // (explicit call stack avoids host stack overflow on deep linear call chains).
-    let mut next_index: u32 = 0;
-    let mut indices: FxHashMap<DeclId, u32> = FxHashMap::default();
-    let mut lowlink: FxHashMap<DeclId, u32> = FxHashMap::default();
-    let mut on_stack: FxHashSet<DeclId> = FxHashSet::default();
-    let mut tarjan_stack: Vec<DeclId> = Vec::new();
-    let mut root_scc: Option<Vec<DeclId>> = None;
-
-    struct Frame {
-        v: DeclId,
-        next_edge: usize,
-    }
-
-    indices.insert(root, next_index);
-    lowlink.insert(root, next_index);
-    next_index += 1;
-    tarjan_stack.push(root);
-    on_stack.insert(root);
-    let mut call_stack = vec![Frame {
-        v: root,
-        next_edge: 0,
-    }];
-
-    while let Some(frame) = call_stack.last_mut() {
-        let v = frame.v;
-        let neighbors = adj.get(&v).map(Vec::as_slice).unwrap_or(&[]);
-        if frame.next_edge < neighbors.len() {
-            let w = neighbors[frame.next_edge];
-            frame.next_edge += 1;
-            if !indices.contains_key(&w) {
-                let idx = next_index;
-                next_index += 1;
-                indices.insert(w, idx);
-                lowlink.insert(w, idx);
-                tarjan_stack.push(w);
-                on_stack.insert(w);
-                call_stack.push(Frame { v: w, next_edge: 0 });
-            } else if on_stack.contains(&w) {
-                let iw = indices[&w];
-                if let Some(lv) = lowlink.get_mut(&v)
-                    && iw < *lv
-                {
-                    *lv = iw;
-                }
-            }
-        } else {
-            let finished = call_stack.pop();
-            let Some(finished) = finished else {
-                break;
+            let target = if callee == root {
+                self_edge |= index == 0;
+                returns_to_root |= index != 0;
+                0
+            } else {
+                *indices.entry(callee).or_insert_with(|| {
+                    let next = vertices.len();
+                    vertices.push(Vertex::new(callee));
+                    pending.push(next);
+                    next
+                })
             };
-            let v = finished.v;
-            let lv = lowlink.get(&v).copied().unwrap_or(0);
-            if let Some(parent) = call_stack.last()
-                && let Some(lp) = lowlink.get_mut(&parent.v)
-                && lv < *lp
-            {
-                *lp = lv;
+            vertices[index].edges.push(target);
+        }
+    }
+
+    // Absent an incoming edge from another reachable private function,
+    // the only possible cycle containing root is a direct self-call.
+    if !returns_to_root {
+        return self_edge.then(|| PrivateScc {
+            leader: root,
+            members: vec![root],
+            module,
+        });
+    }
+
+    // Iterative Tarjan. Completed non-root components can be discarded
+    // immediately. When root finishes, its component is the remaining stack.
+    let mut next_order = 1;
+    vertices[0].order = 0;
+    vertices[0].low = 0;
+    vertices[0].active = true;
+    let mut active: SmallVec<[usize; 8]> = smallvec![0];
+    let mut frames: SmallVec<[(usize, usize); 8]> = smallvec![(0, 0)];
+    while let Some((current, next_edge)) = frames.last_mut() {
+        let v = *current;
+        if let Some(&w) = vertices[v].edges.get(*next_edge) {
+            *next_edge += 1;
+            if vertices[w].order == usize::MAX {
+                vertices[w].order = next_order;
+                vertices[w].low = next_order;
+                vertices[w].active = true;
+                next_order += 1;
+                active.push(w);
+                frames.push((w, 0));
+            } else if vertices[w].active {
+                vertices[v].low = vertices[v].low.min(vertices[w].order);
             }
-            if lv == indices.get(&v).copied().unwrap_or(u32::MAX) {
-                let mut comp = Vec::new();
-                while let Some(w) = tarjan_stack.pop() {
-                    on_stack.remove(&w);
-                    comp.push(w);
-                    if w == v {
-                        break;
-                    }
-                }
-                if comp.contains(&root) {
-                    root_scc = Some(comp);
+            continue;
+        }
+        frames.pop();
+        let Some(&(parent, _)) = frames.last() else {
+            break;
+        };
+        vertices[parent].low = vertices[parent].low.min(vertices[v].low);
+        if vertices[v].low == vertices[v].order {
+            while let Some(w) = active.pop() {
+                vertices[w].active = false;
+                if w == v {
+                    break;
                 }
             }
         }
     }
-
-    let mut members = root_scc?;
+    let mut members: Vec<_> = active.into_iter().map(|i| vertices[i].decl).collect();
     members.sort_unstable();
-    members.dedup();
-
-    let is_cyclic = members.len() > 1 || adj.get(&root).is_some_and(|edges| edges.contains(&root));
-    if !is_cyclic {
-        return None;
-    }
 
     Some(PrivateScc {
         leader: members[0],
@@ -332,13 +318,11 @@ fn callees_for_cycle_check(
         && !sid.is_none()
         && let Some(sum) = pt.fcu.summaries.get(sid)
     {
-        let direct = crate::codec::decode_callsite_behaviors(
-            pt.fcu.summaries.extra_slice(sum.callsite_behaviors),
-        )
-        .into_iter()
-        .filter(|e| e.target_id != u32::MAX)
-        .map(|e| DeclId(e.target_id))
-        .collect();
+        let direct =
+            crate::codec::callsite_behaviors(pt.fcu.summaries.extra_slice(sum.callsite_behaviors))
+                .filter(|e| e.target_id != u32::MAX)
+                .map(|e| DeclId(e.target_id))
+                .collect();
         return CycleEdges {
             direct,
             cleanup: CycleEdges::published_cleanup(pt, sum),
@@ -366,7 +350,7 @@ pub fn discover_same_pkg_mutual_cycle(
     };
     let root_pkg = root_meta.pkg;
 
-    let mut stack: Vec<DeclId> = Vec::new();
+    let mut stack: SmallVec<[DeclId; 8]> = SmallVec::new();
     let mut visited: FxHashSet<DeclId> = FxHashSet::default();
     let edges = callees_for_cycle_check(pt, root, provider);
     // A destructor that drops another value of its own type recurs via

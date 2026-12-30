@@ -2422,7 +2422,7 @@ struct MemoryVerifier<'a, 'fcu> {
     /// Pointer expressions directly consumed by `ReadPtr`/`WritePtr`/`BitWritePtr`, used to
     /// distinguish immediate volatile field access (`r.mmio.*` / `r.mmio.* = v`) from safe
     /// escaping non-volatile `*T` pointers derived from `^attrs.mem.volatile` fields (DR-0015).
-    direct_ptr_access_exprs: FxHashSet<ExprId>,
+    direct_ptr_access_exprs: DirectPointerUses,
     /// Stack of resource nodes borrowed/passed into active `EffectHandle` computations,
     /// used to detect reentrant handler `kill`/`realloc` conflicts (`E7302`).
     effect_comp_borrowed: Vec<FxHashSet<ResourceNodeId>>,
@@ -8502,7 +8502,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 // DR-0015 Option A: forbid safely taking a non-volatile `*T` pointer to a
                 // `^attrs.mem.volatile` field outside direct `ReadPtr`/`WritePtr`/`BitWritePtr`.
                 if self.unsafe_depth == 0
-                    && !self.direct_ptr_access_exprs.contains(&expr)
+                    && !self.direct_ptr_access_exprs.contains(expr)
                     && let ExprView::Field {
                         value: base,
                         declaration,
@@ -9154,7 +9154,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 declaration,
                 index,
             } => {
-                if self.unsafe_depth == 0 && !self.direct_ptr_access_exprs.contains(&expr) {
+                if self.unsafe_depth == 0 && !self.direct_ptr_access_exprs.contains(expr) {
                     self.check_safe_volatile_field_ptr_escape(pointer, declaration, index, expr);
                 }
                 let mut ptr_deps = self.eval_expr(state, pointer);
@@ -26805,7 +26805,12 @@ pub fn verify_memory_effects(
 ) -> MemoryEffectOutput {
     let param_count = (body.header.param_count as usize).min(body.locals.len());
     let view_protocol_traits = collect_memory_view_protocol_traits(pt.fcu);
-    let sync_trait = find_std_sync_trait(pt.fcu);
+    let (direct_ptr_access_exprs, async_handlers) = collect_memory_uses(body);
+    let sync_trait = if async_handlers {
+        find_std_sync_trait(pt.fcu)
+    } else {
+        None
+    };
     let mut state = TwoGraphState::new(pt.fcu, body, &view_protocol_traits);
     for i in 0..param_count {
         if pt.fcu.pool.has_callback_guarantee(
@@ -26920,7 +26925,7 @@ pub fn verify_memory_effects(
         active_handler_kills: FxHashMap::default(),
         loop_stack: Vec::new(),
         guard_protected_nodes: Vec::new(),
-        direct_ptr_access_exprs: collect_direct_ptr_access_exprs(body),
+        direct_ptr_access_exprs,
         effect_comp_borrowed: Vec::new(),
         effect_comp_dep_sets: Vec::new(),
         active_async_scopes: Vec::new(),
@@ -27371,29 +27376,76 @@ fn is_opaque_type_param(fcu: &fcu::Fcu, ty: TermId) -> bool {
     )
 }
 
-/// Returns `true` iff any error member of an `ErrorResult` / `DeferredErrorResult` scrutinee
-/// may carry a borrowed view, pointer, closure, or opaque generic type parameter.
-/// Discover canonical memory-view protocol trait declarations (`AsCell`, `MemoryView`, `AsRange`)
-/// once per `verify_memory_effects` invocation so view-carrier classification uses general protocol
-/// membership rather than hardcoded type names (Issue 0073).
-fn collect_memory_view_protocol_traits(fcu: &fcu::Fcu) -> SmallVec<[DeclId; 4]> {
-    let builtin_pkg = fcu
-        .protocols
-        .copy_trait
-        .or(fcu.protocols.drop_trait)
-        .or(fcu.protocols.once_trait)
+/// Discovery reads only immutable declaration metadata, ordered trait
+/// exports and the protocol bindings used to restrict their packages.
+/// A reservation can precede metadata publication, so track both counters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ViewProtocolEpoch {
+    domain: u64,
+    declarations: u32,
+    published: u64,
+    exports: u64,
+    builtin: Option<DeclId>,
+    verification: Option<DeclId>,
+    as_cell: Option<DeclId>,
+}
+
+impl ViewProtocolEpoch {
+    fn current(fcu: &fcu::Fcu) -> Self {
+        Self {
+            domain: fcu.resolution_domain(),
+            declarations: fcu.decls.decl_count(),
+            published: fcu.decls.meta.publish_count(),
+            exports: fcu.modules.exported_trait_count(),
+            builtin: fcu
+                .protocols
+                .copy_trait
+                .or(fcu.protocols.drop_trait)
+                .or(fcu.protocols.once_trait),
+            verification: fcu
+                .protocols
+                .as_cell_trait
+                .or(fcu.protocols.empty_view)
+                .or(fcu.protocols.union_view),
+            as_cell: fcu.protocols.as_cell_trait,
+        }
+    }
+}
+
+type ViewProtocols = SmallVec<[DeclId; 4]>;
+
+thread_local! {
+    // One inline result per worker, including a negative result. Never
+    // retain a reference to the FCU or hold a borrow while resolving.
+    static RECENT_VIEW_PROTOCOLS: std::cell::Cell<Option<(ViewProtocolEpoch, [Option<DeclId>; 4])>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn collect_memory_view_protocol_traits(fcu: &fcu::Fcu) -> ViewProtocols {
+    let epoch = ViewProtocolEpoch::current(fcu);
+    if let Some((saved, ids)) = RECENT_VIEW_PROTOCOLS.with(std::cell::Cell::get)
+        && saved == epoch
+    {
+        return ids.into_iter().flatten().collect();
+    }
+    let traits = discover_memory_view_protocol_traits(fcu, epoch);
+    if traits.len() <= 4 && ViewProtocolEpoch::current(fcu) == epoch {
+        let ids = std::array::from_fn(|i| traits.get(i).copied());
+        RECENT_VIEW_PROTOCOLS.with(|recent| recent.set(Some((epoch, ids))));
+    }
+    traits
+}
+
+fn discover_memory_view_protocol_traits(fcu: &fcu::Fcu, epoch: ViewProtocolEpoch) -> ViewProtocols {
+    let builtin_pkg = epoch.builtin.and_then(|d| fcu.decls.meta(d).map(|m| m.pkg));
+    let verification_pkg = epoch
+        .verification
         .and_then(|d| fcu.decls.meta(d).map(|m| m.pkg));
-    let verification_pkg = fcu
-        .protocols
-        .as_cell_trait
-        .or(fcu.protocols.empty_view)
-        .or(fcu.protocols.union_view)
-        .and_then(|d| fcu.decls.meta(d).map(|m| m.pkg));
-    let mut traits: SmallVec<[DeclId; 4]> = SmallVec::new();
-    if let Some(as_cell) = fcu.protocols.as_cell_trait {
+    let mut traits = ViewProtocols::new();
+    if let Some(as_cell) = epoch.as_cell {
         traits.push(as_cell);
     }
-    let record = |traits: &mut SmallVec<[DeclId; 4]>, decl: DeclId| {
+    let record = |traits: &mut ViewProtocols, decl: DeclId| {
         let Some(meta) = fcu.decls.meta(decl) else {
             return;
         };
@@ -30306,42 +30358,68 @@ fn pat_moves_all_payload(body: BodyIrRef<'_>, pat: PatId) -> bool {
     }
 }
 
-/// Returns `true` iff `target` of `AddressOf(target)` evaluates an rvalue temporary (such as a
-/// function call or struct literal) rather than an existing addressable place.
-/// Collect pointer expressions directly consumed by `ReadPtr`, `WritePtr`, or `BitWritePtr`
-/// (unwrapping transparent `Block`/`CallPrep` wrappers) for DR-0015 volatile field pointer checks.
-fn collect_direct_ptr_access_exprs(body: BodyIrRef<'_>) -> FxHashSet<ExprId> {
-    let mut out = FxHashSet::default();
-    let count = body.node_count();
-    for i in 0..count {
-        let e = ExprId(i as u32);
-        let ptr_opt = match body.expr_view(e) {
+/// ExprIds are dense. Small bodies and bodies without direct pointer
+/// accesses need no heap allocation for this set.
+#[derive(Default)]
+struct DirectPointerUses(SmallVec<[u64; 2]>);
+
+impl DirectPointerUses {
+    fn insert(&mut self, expr: ExprId) {
+        let word = expr.index() / 64;
+        if word >= self.0.len() {
+            self.0.resize(word + 1, 0);
+        }
+        self.0[word] |= 1 << (expr.index() % 64);
+    }
+
+    fn contains(&self, expr: ExprId) -> bool {
+        self.0
+            .get(expr.index() / 64)
+            .is_some_and(|word| word & (1 << (expr.index() % 64)) != 0)
+    }
+}
+
+/// Scan the opcode column once for DR-0015 volatile access checks and
+/// async handlers. Only async handler arms consult the Sync marker. Do not
+/// assume generated bodies have a complete effect row or HAS_EFFECTS.
+fn collect_memory_uses(body: BodyIrRef<'_>) -> (DirectPointerUses, bool) {
+    use body_ir::RawOp;
+    let mut direct = DirectPointerUses::default();
+    let mut async_handlers = false;
+    for (i, &op) in body.ops.iter().enumerate() {
+        if !matches!(
+            op,
+            RawOp::READ_PTR | RawOp::WRITE_PTR | RawOp::BIT_WRITE_PTR | RawOp::EFFECT_HANDLE
+        ) {
+            continue;
+        }
+        let mut p = match body.expr_view(ExprId(i as u32)) {
             ExprView::ReadPtr(p)
             | ExprView::WritePtr { pointer: p, .. }
-            | ExprView::BitWritePtr { pointer: p, .. } => Some(p),
-            _ => None,
+            | ExprView::BitWritePtr { pointer: p, .. } => p,
+            ExprView::EffectHandle { handlers, .. } => {
+                async_handlers |= handlers.iter().any(|h| h.abi == EffectAbi::Async);
+                continue;
+            }
+            _ => continue,
         };
-        if let Some(mut p) = ptr_opt {
-            for _ in 0..8 {
-                if p.is_none() || p.index() >= count {
-                    break;
+        for _ in 0..8 {
+            if p.is_none() || p.index() >= body.node_count() {
+                break;
+            }
+            direct.insert(p);
+            match body.expr_view(p) {
+                ExprView::Block {
+                    statements, result, ..
                 }
-                out.insert(p);
-                match body.expr_view(p) {
-                    ExprView::Block {
-                        statements, result, ..
-                    }
-                    | ExprView::CallPrep {
-                        statements, result, ..
-                    } if statements.is_empty() && result.is_some() => {
-                        p = result;
-                    }
-                    _ => break,
-                }
+                | ExprView::CallPrep {
+                    statements, result, ..
+                } if statements.is_empty() && result.is_some() => p = result,
+                _ => break,
             }
         }
     }
-    out
+    (direct, async_handlers)
 }
 
 /// Returns `true` iff `ty` (after unwrapping optional / lift / error / computation wrappers)
@@ -30704,5 +30782,140 @@ pub(crate) fn format_type_short_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) ->
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "T".to_string()),
         _ => "_".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod memory_index_tests {
+    use super::*;
+    use fcu::{DeclKind, DeclMeta, Fcu, OptDeclId, PackageId, StableDefHash128, ThreadId, TypeRef};
+
+    fn metadata(fcu: &Fcu, name: &str, pkg: PackageId) -> DeclMeta {
+        DeclMeta {
+            pkg,
+            kind: DeclKind::Trait,
+            boundary: ContractBoundary::Public,
+            file: FileId(0),
+            module: ModuleId(0),
+            flags: DeclFlags::empty(),
+            hir_item: 0,
+            name: fcu.pool.intern_sym(ThreadId::MAIN, name),
+            parent: OptDeclId::NONE,
+            stable_hash: StableDefHash128::ZERO,
+        }
+    }
+
+    #[test]
+    fn protocol_discovery_tracks_publication_exports_and_protocol_bindings() {
+        let mut fcu = Fcu::new(1);
+        let module = fcu.modules.add_module(
+            PackageId(0),
+            None,
+            true,
+            fcu.pool.intern_sym(ThreadId::MAIN, "root"),
+        );
+        let discover = collect_memory_view_protocol_traits;
+        assert!(discover(&fcu).is_empty());
+        let a = fcu
+            .decls
+            .alloc_static_decl(metadata(&fcu, "MemoryView", PackageId(0)));
+        let b = fcu
+            .decls
+            .alloc_static_decl(metadata(&fcu, "AsRange", PackageId(1)));
+        assert_eq!(discover(&fcu).as_slice(), &[a, b]);
+        fcu.modules.add_exported_trait(module, b);
+        assert_eq!(discover(&fcu).as_slice(), &[b]);
+        fcu.modules.add_exported_trait(module, a);
+        assert_eq!(discover(&fcu).as_slice(), &[b, a]);
+        fcu.protocols.copy_trait = Some(a);
+        assert_eq!(discover(&fcu).as_slice(), &[a]);
+        fcu.protocols.as_cell_trait = Some(b);
+        assert_eq!(discover(&fcu).as_slice(), &[b, a]);
+        // An export can precede the publication of its metadata.
+        let later = DeclId(10);
+        fcu.modules.add_exported_trait(module, later);
+        assert_eq!(discover(&fcu).as_slice(), &[b, a]);
+        fcu.decls
+            .meta
+            .publish(later.0, metadata(&fcu, "AsCell", PackageId(0)));
+        assert_eq!(discover(&fcu).as_slice(), &[b, a, later]);
+    }
+
+    #[test]
+    fn equal_counts_across_compilations_do_not_reuse_declaration_ids() {
+        for (name, expected) in [("AsRange", true), ("Other", false), ("MemoryView", true)] {
+            let fcu = Fcu::new(1);
+            let id = fcu
+                .decls
+                .alloc_static_decl(metadata(&fcu, name, PackageId(0)));
+            for _ in 0..2 {
+                assert_eq!(
+                    collect_memory_view_protocol_traits(&fcu).contains(&id),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn direct_access_index_tracks_transparent_wrappers_and_async_handlers() {
+        use body_ir::{
+            AnalUnitId, BodyIrBuilder, EffectHandlerInput, EffectOp, FunctionPhase, SourceRange,
+        };
+        let span = SourceRange::DUMMY;
+        let ty = TypeRef::from_closed(TermId::I32);
+        let mut b = BodyIrBuilder::new(
+            AnalUnitId(0),
+            DeclId(0),
+            FunctionPhase::Runtime,
+            body_ir::SafetyLevel::Safe,
+            body_ir::ContractBoundary::Private,
+            span,
+        );
+        let fcu = Fcu::new(1);
+        let ptr = TypeRef::from_closed(fcu.pool.intern_term(
+            ThreadId::MAIN,
+            &semantic_pool::TermKey::Pointer(TermId::I32),
+        ));
+        let input = b.push_param(ptr, fcu::OptSymId::NONE, false);
+        let value = b.emit_lit_i64(1, ty, span);
+        let source = b.emit_local(input, ptr, span);
+        for _ in 0..130 {
+            b.emit_lit_i64(0, ty, span);
+        }
+        let read = b.emit_block(&[], source, ptr, span);
+        let transparent = b.emit_call_prep(&[], read, ptr, span);
+        b.emit_read_ptr(transparent, ty, span);
+        let hidden = b.emit_local(input, ptr, span);
+        let write = b.emit_block(&[value], hidden, ptr, span);
+        let void = TypeRef::from_closed(TermId::VOID);
+        b.emit_write_ptr(write, value, void, span);
+        let bits = b.emit_local(input, ptr, span);
+        b.emit_bit_write_ptr(bits, &[], value, void, span);
+        let root = b.emit_effect_handle(
+            value,
+            &[EffectHandlerInput {
+                operation: EffectOp {
+                    declaration: DeclId(1),
+                    arguments: fcu::ExtraSlice::EMPTY,
+                },
+                abi: EffectAbi::Async,
+                is_inline: false,
+                fallback: None,
+                signature: ty,
+                arms: &[],
+            }],
+            &[],
+            ty,
+            span,
+        );
+        let ir = b.finish(root);
+        let (index, has_async) = collect_memory_uses(ir.as_ref());
+        assert!(has_async);
+        for id in [source, read, transparent, write, bits] {
+            assert!(index.contains(id));
+        }
+        assert!(!index.contains(hidden));
+        assert!(!index.contains(root));
     }
 }

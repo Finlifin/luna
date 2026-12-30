@@ -3772,3 +3772,77 @@ fn rob_05_01_iterative_tarjan_handles_deep_linear_private_chain() {
         "ROB-05-01: 2000-deep acyclic private chain must complete iteratively without stack overflow"
     );
 }
+
+#[test]
+fn private_scc_excludes_reachable_sibling_cycles_and_public_edges() {
+    let fcu = Fcu::new(1);
+    let provider = FcuVerifyProvider::new();
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let ids = ["a", "b", "c", "d", "e", "f", "g"].map(|name| {
+        alloc_fn_decl(
+            &fcu,
+            ModuleId(0),
+            name,
+            if name == "g" {
+                ContractBoundary::Public
+            } else {
+                ContractBoundary::Private
+            },
+            DeclFlags::empty(),
+        )
+    });
+    let [a, b, c, d, e, f, g] = ids;
+    let edges: [&[DeclId]; 7] = [&[b, c, g], &[a], &[d], &[c], &[e, c], &[a], &[f]];
+    for (decl, neighbors) in ids.into_iter().zip(edges) {
+        let mut body = new_builder(decl, fcu.decls.meta(decl).unwrap().boundary);
+        for &target in neighbors {
+            body.emit_function(target, tr(TermId::VOID), SPAN);
+        }
+        let root = body.emit_lit_i64(0, tr(TermId::I32), SPAN);
+        attach_body(&fcu, decl, body.finish(root));
+    }
+    for (root, expected) in [
+        (a, vec![a, b]),
+        (b, vec![a, b]),
+        (c, vec![c, d]),
+        (e, vec![e]),
+    ] {
+        let scc = fcu_verify::discover_private_scc(&mut pt, root, &provider).unwrap();
+        assert_eq!(scc.leader, expected[0]);
+        assert_eq!(scc.members, expected);
+    }
+    for root in [f, g] {
+        assert!(fcu_verify::discover_private_scc(&mut pt, root, &provider).is_none());
+    }
+}
+
+#[test]
+fn direct_callee_scan_includes_every_function_value_form_in_declaration_order() {
+    let mut b = new_builder(DeclId(0), ContractBoundary::Private);
+    let ty = tr(TermId::VOID);
+    b.emit_function(DeclId(5), ty, SPAN);
+    b.emit_comptime_fn_instance(
+        DeclId(3),
+        &body_ir::ClauseOperandsInput::default(),
+        ty,
+        SPAN,
+    );
+    b.emit_planned_fn_instance(DeclId(4), &[], None, ty, SPAN);
+    b.emit_trait_method(
+        DeclId(77),
+        DeclId(2),
+        ExtraSlice::EMPTY,
+        ExtraSlice::EMPTY,
+        ty,
+        ty,
+        SPAN,
+    );
+    b.emit_function_instance(DeclId(1), ExtraSlice::EMPTY, ty, SPAN);
+    b.emit_function(DeclId(1), ty, SPAN);
+    let root = b.emit_lit_i64(11, tr(TermId::I32), SPAN);
+    let ir = b.finish(root);
+    assert_eq!(
+        fcu_verify::collect_direct_callees(ir.as_ref()),
+        vec![DeclId(1), DeclId(2), DeclId(3), DeclId(4), DeclId(5)]
+    );
+}

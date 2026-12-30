@@ -1075,39 +1075,32 @@ pub fn encode_cleanup_plan(sites: &[CleanupSite], drop_glue_roots: &[TermId]) ->
     out
 }
 
+/// Borrow the two contiguous regions of a cleanup plan. Cycle discovery
+/// needs only the root types and can skip arbitrarily many cleanup sites.
+fn cleanup_sections(words: &[u32]) -> (&[u32], &[u32]) {
+    let [sites, roots, payload @ ..] = words else {
+        return (&[], &[]);
+    };
+    let site_count = (*sites as usize).min(payload.len() / 4);
+    let (sites, tail) = payload.split_at(site_count * 4);
+    (sites, &tail[..(*roots as usize).min(tail.len())])
+}
+
+pub(crate) fn cleanup_roots(words: &[u32]) -> impl Iterator<Item = TermId> + '_ {
+    cleanup_sections(words).1.iter().copied().map(TermId)
+}
+
 pub fn decode_cleanup_plan(words: &[u32]) -> DecodedCleanupPlan {
-    if words.len() < 2 {
-        return DecodedCleanupPlan::default();
-    }
-    let site_count = words[0] as usize;
-    let root_count = words[1] as usize;
-    let mut cursor = 2usize;
-    let mut sites = Vec::with_capacity(site_count);
-    for _ in 0..site_count {
-        if cursor + 4 > words.len() {
-            break;
+    let (sites, roots) = cleanup_sections(words);
+    let mut decoded = Vec::with_capacity(sites.len() / 4);
+    for site in sites.chunks_exact(4) {
+        if let Some(site) = CleanupSite::decode([site[0], site[1], site[2], site[3]]) {
+            decoded.push(site);
         }
-        if let Some(site) = CleanupSite::decode([
-            words[cursor],
-            words[cursor + 1],
-            words[cursor + 2],
-            words[cursor + 3],
-        ]) {
-            sites.push(site);
-        }
-        cursor += 4;
-    }
-    let mut drop_glue_roots = Vec::with_capacity(root_count);
-    for _ in 0..root_count {
-        if cursor >= words.len() {
-            break;
-        }
-        drop_glue_roots.push(TermId(words[cursor]));
-        cursor += 1;
     }
     DecodedCleanupPlan {
-        sites,
-        drop_glue_roots,
+        sites: decoded,
+        drop_glue_roots: roots.iter().copied().map(TermId).collect(),
     }
 }
 
@@ -1311,11 +1304,16 @@ pub fn encode_callsite_behaviors(entries: &[CallsiteBehaviorEntry]) -> Vec<u32> 
     out
 }
 
-pub fn decode_callsite_behaviors(words: &[u32]) -> Vec<CallsiteBehaviorEntry> {
+pub(crate) fn callsite_behaviors(
+    words: &[u32],
+) -> impl Iterator<Item = CallsiteBehaviorEntry> + '_ {
     words
         .chunks_exact(3)
         .map(|c| CallsiteBehaviorEntry::decode([c[0], c[1], c[2]]))
-        .collect()
+}
+
+pub fn decode_callsite_behaviors(words: &[u32]) -> Vec<CallsiteBehaviorEntry> {
+    callsite_behaviors(words).collect()
 }
 
 // ── Lattice Operations & Mutable `SummaryDraft` ─────────────────────────────
@@ -1934,5 +1932,27 @@ impl fmt::Display for SummaryDraft {
             self.reachability.len(),
             self.cleanup_sites.len()
         )
+    }
+}
+
+#[cfg(test)]
+mod borrowed_sections_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_roots_follow_complete_sites_including_unrecognized_actions() {
+        let words = [2, 2, 7, 0, 3, 8, 9, 127, 5, 2, 17, 23, 29];
+        let decoded = decode_cleanup_plan(&words);
+        assert_eq!(decoded.sites.len(), 1);
+        assert_eq!(decoded.drop_glue_roots, [TermId(17), TermId(23)]);
+        assert_eq!(
+            cleanup_roots(&words).collect::<Vec<_>>(),
+            decoded.drop_glue_roots
+        );
+        assert_eq!(
+            cleanup_roots(&words[..11]).collect::<Vec<_>>(),
+            [TermId(17)]
+        );
+        assert_eq!(cleanup_roots(&words[..1]).count(), 0);
     }
 }
