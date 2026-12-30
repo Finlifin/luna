@@ -24,6 +24,7 @@ use crate::term::{
 use smallvec::SmallVec;
 use std::cmp::Ordering as CmpOrdering;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Telemetry snapshot for diagnostics and memory budget verification.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,6 +45,9 @@ pub struct SemanticPool {
     sym_shards: Box<[Shard<SymId>]>,
     env_shards: Box<[Shard<RuntimeEnvId>]>,
     memo_shards: Box<[MemoShard]>,
+    // Positive flatness proofs for immutable list terms. An exact handle
+    // match is required. Eviction only costs another scan of the parts.
+    flat_lists: [AtomicU32; DEFAULT_SHARD_COUNT],
     mounted_images: Box<[MountedImage]>,
     global_runtimes: GlobalRuntimeRegistry,
 }
@@ -114,6 +118,7 @@ impl SemanticPool {
             sym_shards: sym_shards.into_boxed_slice(),
             env_shards: env_shards.into_boxed_slice(),
             memo_shards: memo_shards.into_boxed_slice(),
+            flat_lists: [const { AtomicU32::new(u32::MAX) }; DEFAULT_SHARD_COUNT],
             mounted_images: mounted_images.into_boxed_slice(),
             global_runtimes: GlobalRuntimeRegistry::new(),
         };
@@ -826,6 +831,46 @@ impl SemanticPool {
         } else {
             self.local_by_lane(lane).extra_slice_local(data, len)
         }
+    }
+
+    /// Borrow the elements of a flat comptime list. Indexing with `nth`
+    /// resolves just that child, including any mounted-image relocation.
+    /// Untyped lists never splice their children. Typed lists may still
+    /// have same-typed sublists after bounded normalization or mounting.
+    pub fn flat_list_elements(
+        &self,
+        id: TermId,
+    ) -> Option<impl ExactSizeIterator<Item = TermId> + '_> {
+        let (tag, data) = self.term_header(id);
+        if tag != RawTag::VAL_LIST_CONCAT {
+            return None;
+        }
+        let len = self.read_term_extra_word(id, data, 1);
+        let words = self.read_term_extra_exact(id, data, 2 + len);
+        let ty = self.resolve_child_term(id.lane(), words[0]);
+        let items = words[2..]
+            .iter()
+            .map(move |&raw| self.resolve_child_term(id.lane(), raw));
+        if ty != TermId::ANY_TYPE {
+            let slot = &self.flat_lists[id.local_idx() as usize % self.flat_lists.len()];
+            // The pool already published the term. This hint publishes no
+            // data of its own and never refers to a different pool.
+            if slot.load(Ordering::Relaxed) != id.0 {
+                for child in items.clone() {
+                    let (tag, data) = self.term_header(child);
+                    if tag == RawTag::VAL_LIST_CONCAT
+                        && self.resolve_child_term(
+                            child.lane(),
+                            self.read_term_extra_word(child, data, 0),
+                        ) == ty
+                    {
+                        return None;
+                    }
+                }
+                slot.store(id.0, Ordering::Relaxed);
+            }
+        }
+        Some(items)
     }
 
     /// Decode a typed `Object` (`RawTag::VAL_TYPED_RECORD`) into exact `(key, entry_type, value)`

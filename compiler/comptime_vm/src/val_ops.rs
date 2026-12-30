@@ -1436,11 +1436,15 @@ pub fn eval_type_list_index_val(
             len: elems.len(),
         });
     }
-    let mut flat = Vec::new();
-    flatten_list_val(arena, pool, list, &mut flat)?;
-    flat.get(idx).copied().ok_or(VmError::IndexOutOfBounds {
-        index: idx as i128,
-        len: flat.len(),
+    if let Some(term) = list.as_term() {
+        return crate::reflection::list_item_at(pool, term, idx).map(ComptimeVal::term);
+    }
+    Err(VmError::TypeMismatch {
+        expected: "list or tuple",
+        detail: match arena.get(list) {
+            Some(other) => format!("got arena {other:?}"),
+            None => format!("got {list}"),
+        },
     })
 }
 

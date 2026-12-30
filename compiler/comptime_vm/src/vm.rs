@@ -7842,6 +7842,13 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             "list_length" => {
                 if let Some(&list_term) = args.last() {
+                    if let Some(items) = self.pool().flat_list_elements(list_term) {
+                        return Ok(crate::ops_kernel::intern_u64_term(
+                            self.pool(),
+                            tid,
+                            items.len() as u64,
+                        ));
+                    }
                     let len = match self.pool().view(list_term) {
                         TermData::ValListConcat { .. } => {
                             let mut elems = Vec::new();

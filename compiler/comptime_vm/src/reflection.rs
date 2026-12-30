@@ -2905,6 +2905,10 @@ pub(crate) fn extract_sym(pool: &SemanticPool, term: TermId) -> VmResult<SymId> 
 }
 
 pub fn flatten_list_term(pool: &SemanticPool, term: TermId, out: &mut Vec<TermId>) -> VmResult<()> {
+    if let Some(items) = pool.flat_list_elements(term) {
+        out.extend(items);
+        return Ok(());
+    }
     match pool.view(term) {
         TermData::ValListConcat {
             ty: outer_ty,
@@ -2942,9 +2946,26 @@ pub fn flatten_list_term(pool: &SemanticPool, term: TermId, out: &mut Vec<TermId
 }
 
 fn list_len_of_term(pool: &SemanticPool, term: TermId) -> VmResult<usize> {
+    if let Some(items) = pool.flat_list_elements(term) {
+        return Ok(items.len());
+    }
     let mut flat = Vec::new();
     flatten_list_term(pool, term, &mut flat)?;
     Ok(flat.len())
+}
+
+pub(crate) fn list_item_at(pool: &SemanticPool, list: TermId, index: usize) -> VmResult<TermId> {
+    let bounds = |len| VmError::IndexOutOfBounds {
+        index: index as i128,
+        len,
+    };
+    if let Some(mut items) = pool.flat_list_elements(list) {
+        let len = items.len();
+        return items.nth(index).ok_or_else(|| bounds(len));
+    }
+    let mut flat = Vec::new();
+    flatten_list_term(pool, list, &mut flat)?;
+    flat.get(index).copied().ok_or_else(|| bounds(flat.len()))
 }
 
 fn extract_tuple_nf_args(pool: &SemanticPool, args: &[TermId]) -> Vec<TermId> {
@@ -2997,5 +3018,81 @@ pub(crate) fn infer_value_type_basic(
                 TermId::ANY_TYPE
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+    use crate::{ComptimeArena, ComptimeVal, ops_kernel, val_ops};
+    use semantic_pool::{MountedImageBuilder, RawTag};
+
+    #[test]
+    fn list_index_and_length_preserve_mounted_splices_and_untyped_nesting() {
+        let mut image = MountedImageBuilder::new(0);
+        let ty = image.add_term_import(TermId::TYPE);
+        let any = image.add_term_import(TermId::ANY_TYPE);
+        let item = image.add_term_import(TermId::TY_PTR_U8);
+        let (child, flat) =
+            image.push_anchored_term(RawTag::VAL_LIST_CONCAT, 0, &[ty.0, 2, item.0, item.0], 1);
+        let (_, spliced) =
+            image.push_anchored_term(RawTag::VAL_LIST_CONCAT, 0, &[ty.0, 1, child.0], 2);
+        let (_, nested) =
+            image.push_anchored_term(RawTag::VAL_LIST_CONCAT, 0, &[any.0, 1, child.0], 3);
+        let pool = SemanticPool::with_mounted_images(2, vec![image.finish()]);
+        assert!(pool.flat_list_elements(spliced).is_none());
+        assert_eq!(list_len_of_term(&pool, spliced).unwrap(), 2);
+        assert_eq!(list_item_at(&pool, spliced, 1).unwrap(), TermId::TY_PTR_U8);
+        assert_eq!(list_len_of_term(&pool, nested).unwrap(), 1);
+        assert_eq!(list_item_at(&pool, nested, 0).unwrap(), flat);
+        assert_eq!(
+            pool.flat_list_elements(flat).unwrap().nth(1),
+            Some(TermId::TY_PTR_U8)
+        );
+    }
+
+    #[test]
+    fn list_index_agrees_across_lanes_and_preserves_bounds() {
+        let pool = SemanticPool::with_threads(2);
+        let mut parts = vec![TermId::U32; 22000];
+        parts[21999] = TermId::U8;
+        let list = pool.intern_term(
+            ThreadId(1),
+            &TermKey::ValListConcat {
+                ty: TermId::TYPE,
+                parts: &parts,
+            },
+        );
+        let index = ops_kernel::intern_u64_term(&pool, ThreadId::MAIN, 21999);
+        let past = ops_kernel::intern_u64_term(&pool, ThreadId::MAIN, 22000);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let arena = ComptimeArena::default();
+                    for _ in 0..16 {
+                        assert_eq!(list_len_of_term(&pool, list).unwrap(), 22000);
+                        let item = val_ops::eval_type_list_index_val(
+                            &arena,
+                            &pool,
+                            ComptimeVal::term(list),
+                            ComptimeVal::term(index),
+                        )
+                        .unwrap();
+                        assert_eq!(item.as_term(), Some(TermId::U8));
+                        assert_eq!(
+                            ops_kernel::eval_field_read(&pool, list, 0, None).unwrap(),
+                            TermId::U32
+                        );
+                    }
+                    assert!(matches!(
+                        ops_kernel::eval_type_list_index(&pool, list, past),
+                        Err(VmError::IndexOutOfBounds {
+                            index: 22000,
+                            len: 22000
+                        })
+                    ));
+                });
+            }
+        });
     }
 }

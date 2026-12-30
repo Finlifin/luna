@@ -1539,6 +1539,12 @@ pub fn eval_field_read(
     expected_decl: Option<DeclId>,
 ) -> VmResult<TermId> {
     let idx = index as usize;
+    if let Some(mut items) = pool.flat_list_elements(value) {
+        let len = items.len();
+        return items
+            .nth(idx)
+            .ok_or(VmError::FieldOutOfBounds { index, len });
+    }
     match pool.view(value) {
         TermData::ValNominal { ty, fields, .. } => {
             if let Some(exp) = expected_decl {
@@ -1621,12 +1627,7 @@ pub fn eval_type_list_index(
     idx_term: TermId,
 ) -> VmResult<TermId> {
     let idx = term_to_usize(pool, idx_term)?;
-    let mut flat = Vec::new();
-    flatten_list_term(pool, list, &mut flat)?;
-    flat.get(idx).copied().ok_or(VmError::IndexOutOfBounds {
-        index: idx as i128,
-        len: flat.len(),
-    })
+    crate::reflection::list_item_at(pool, list, idx)
 }
 
 pub fn eval_list_concat(
