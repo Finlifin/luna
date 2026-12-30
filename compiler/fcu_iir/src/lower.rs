@@ -879,6 +879,15 @@ impl<'a> UnitLowerer<'a> {
     }
 
     fn lower(&mut self) -> Result<IirUnit, DiagId> {
+        // Check decoded handles before substitutions can append new terms.
+        for &ty in &self.declared_drop_roots {
+            if !self.fcu.pool.contains_term(ty) {
+                return Err(self.emit_lower_error(
+                    self.body.header.body_span,
+                    "invalid term handle in supplemental drop glue roots",
+                ));
+            }
+        }
         if self.body.ops.contains(&body_ir::RawOp::PENDING_MEMBER_CALL) {
             return Err(self.emit_lower_error(
                 self.body.header.body_span,
@@ -1304,9 +1313,11 @@ impl<'a> UnitLowerer<'a> {
             }
         }
 
-        // 6b. Register any explicit `DropGlue(TermId)` roots published by `fcu_verify`.
-        let roots = std::mem::take(&mut self.declared_drop_roots);
-        for raw_ty in roots {
+        // 6b. The verifier serializes a set in pool-local TermId order.
+        // Only sort its additions. Cleanup instructions already reference
+        // the prefix by index and must retain their execution order.
+        let mut extra = SmallVec::<[DropGlueRoot; 4]>::new();
+        for raw_ty in std::mem::take(&mut self.declared_drop_roots) {
             let concrete_ty = self.subst_term_concrete(raw_ty);
             if self.is_comptime_erased_type(concrete_ty) {
                 continue;
@@ -1318,7 +1329,21 @@ impl<'a> UnitLowerer<'a> {
                 .find(|l| l.ty.core == concrete_ty && !l.ty.env.is_empty())
                 .map_or(TypeRef::from_closed(concrete_ty), |l| l.ty);
             let env_shape = self.infer_env_shape_for_type(matching_tr);
-            self.register_drop_glue(DropGlueRoot::new(concrete_ty, env_shape));
+            let root = DropGlueRoot::new(concrete_ty, env_shape);
+            if !self.unit.drop_glues.contains(&root) && !extra.contains(&root) {
+                extra.push(root);
+            }
+        }
+        if extra.len() > 1 {
+            extra.sort_by_cached_key(|root| {
+                let mut ty = Sha256::new();
+                crate::mono::hash_term_canonical(self.fcu, root.ty, &mut ty);
+                let shape = resolve_runtime_env_shape(root.env_shape);
+                (ty.finalize(), crate::symbol::env(self.fcu, &shape))
+            });
+        }
+        for root in extra {
+            self.register_drop_glue(root);
         }
 
         // 7. Compute drop_and_dispatch_hash, PhysicalCodegenKey, deterministic symbol & content hash.
@@ -2915,12 +2940,8 @@ impl<'a> UnitLowerer<'a> {
     }
 
     fn register_drop_glue(&mut self, root: DropGlueRoot) -> u32 {
-        let pool = &self.fcu.pool;
-        let h = pool.stable_hash(root.ty);
-        for (i, existing) in self.unit.drop_glues.iter().enumerate() {
-            if existing.env_shape == root.env_shape && pool.stable_hash(existing.ty) == h {
-                return i as u32;
-            }
+        if let Some(i) = self.unit.drop_glues.iter().position(|&old| old == root) {
+            return i as u32;
         }
         // Dropping a concrete type distinguishes physical codegen if destructors differ!
         self.dispatch_hasher.update(b"DROP");

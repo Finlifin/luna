@@ -606,6 +606,23 @@ impl SemanticPool {
         self.env_meta(env).hash
     }
 
+    /// Check the bounds of a decoded term handle before reading its slot.
+    /// Dynamic lanes use their append cursor, not allocated chunk capacity.
+    pub fn contains_term(&self, id: TermId) -> bool {
+        if id.is_preinterned() {
+            // The remaining reserved slots have no entry in init_preinterned.
+            return id.0 <= TermId::TY_OPT_U8.0;
+        }
+        if id.is_mounted() {
+            return self
+                .mounted_image((id.lane() - MMAP_LANE_BASE) as usize)
+                .is_some_and(|image| id.local_idx() < image.term_count());
+        }
+        self.locals
+            .get(id.lane() as usize)
+            .is_some_and(|lane| id.local_idx() < lane.counts().0)
+    }
+
     // ── TermId Low-Level Lock-Free Reads ─────────────────────────────────────
 
     #[inline(always)]

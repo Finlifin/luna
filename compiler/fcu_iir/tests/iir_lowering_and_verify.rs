@@ -1132,6 +1132,143 @@ fn verify_iir_unit_rejects_unresolved_hole_pending_comptime_dangling_env_and_abi
 }
 
 #[test]
+fn supplemental_drop_roots_are_lane_independent_without_reordering_cleanup() {
+    let lower = |swap: bool| {
+        let fcu = Fcu::new(2);
+        let register = |name: &str, kind| {
+            register_fn_decl(
+                &fcu,
+                PackageId(0),
+                ModuleId(0),
+                name,
+                name,
+                kind,
+                DeclAttrBits::empty(),
+            )
+        };
+        let nominal = |name: &str, lane| {
+            let decl = register(name, DeclKind::Struct);
+            fcu.pool
+                .intern_term(ThreadId(lane), &TermKey::Nominal { decl, args: &[] })
+        };
+        let first = nominal("First", 0);
+        let last = nominal("Last", 0);
+        let a = nominal("GuardA", u16::from(swap));
+        let b = nominal("GuardB", u16::from(!swap));
+        assert_eq!(a > b, swap);
+        let decl = register("caller", DeclKind::Function);
+        let mut body = BodyIrBuilder::new(
+            AnalUnitId::ZERO,
+            decl,
+            FunctionPhase::Runtime,
+            BodySafety::Safe,
+            BodyBoundary::Public,
+            span(0, 10),
+        );
+        let mut sites = [first, last].map(|ty| SummaryCleanupSite {
+            guard_root: false,
+            body_expr_id: 0,
+            action: CleanupActionKind::ScopeExitDrop,
+            field_index: None,
+            local: body.push_local(LocalMeta::new(
+                TypeRef::from_closed(ty),
+                OptSymId::NONE,
+                LocalFlags::empty(),
+                0,
+            )),
+            payload: ty.0,
+        });
+        let root = body.emit_lit_u64(0, TypeRef::from_closed(TermId::U32), span(2, 3));
+        let body = body.finish(root);
+        for site in &mut sites {
+            site.body_expr_id = root.0;
+        }
+        let mut roots = [first, last, a, b, b];
+        roots.sort_unstable();
+        let words = encode_cleanup_plan(&sites, &roots);
+        let summary = publish_summary(
+            &fcu,
+            SummaryInput {
+                flags: VerifyFlags::EMPTY.with(VerifyFlags::NEEDS_DROP_GLUE),
+                cleanup_sites: &words,
+                ..SummaryInput::default()
+            },
+        );
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+        let unit = lower_mono_unit(&mut pt, MonoKey::monomorphic(decl), body.as_ref(), &summary)
+            .expect("lowering with supplemental roots");
+        assert_eq!(unit.cleanup_sites.len(), 2);
+        assert_eq!(unit.drop_glues.len(), 4);
+        for (i, expected) in sites.iter().rev().enumerate() {
+            let site = unit.cleanup_sites[i];
+            assert_eq!(site.local, expected.local);
+            assert_eq!(site.drop_glue_idx, Some(i as u32));
+            assert_eq!(unit.drop_glues[i].ty.0, expected.payload);
+        }
+        assert!(unit.drop_glues[2..].iter().any(|r| r.ty == a));
+        assert!(unit.drop_glues[2..].iter().any(|r| r.ty == b));
+        (
+            unit.symbol,
+            unit.link_digest,
+            unit.physical_key.drop_and_dispatch_hash,
+            unit.content_hash,
+        )
+    };
+    assert_eq!(lower(false), lower(true));
+}
+
+#[test]
+fn supplemental_drop_roots_reject_unknown_handles_and_unresolved_types() {
+    let fcu = Fcu::new(1);
+    let decl = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "reject",
+        "app.reject",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    let mut body = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        span(0, 10),
+    );
+    let root = body.emit_lit_u64(0, TypeRef::from_closed(TermId::U32), span(2, 3));
+    let body = body.finish(root);
+    let hole = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Hole {
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    for invalid in [
+        TermId(u32::MAX),
+        TermId(0x00ff_ffff),
+        TermId::from_lane_idx(128, 0),
+        hole,
+    ] {
+        let words = encode_cleanup_plan(&[], &[TermId::U32, invalid]);
+        let summary = publish_summary(
+            &fcu,
+            SummaryInput {
+                flags: VerifyFlags::EMPTY.with(VerifyFlags::NEEDS_DROP_GLUE),
+                cleanup_sites: &words,
+                ..SummaryInput::default()
+            },
+        );
+        assert!(
+            lower_mono_unit(&mut pt, MonoKey::monomorphic(decl), body.as_ref(), &summary).is_err()
+        );
+    }
+}
+
+#[test]
 fn fcu_verify_wire_codec_cleanup_plan_and_param_contracts_roundtrip() {
     let fcu = Fcu::new(1);
     let res_a = register_fn_decl(
