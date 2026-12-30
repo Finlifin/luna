@@ -1320,7 +1320,7 @@ where
     }
 
     if cleanup.active() {
-        cleanup.ref.check<fc>(primary)!;
+        cleanup.ref.check<fc>(primary, jobs)!;
     }
     timings.add_elab_us(prof, t_elab);
     MountAttempt.compiled(selected)
@@ -2068,7 +2068,7 @@ where
         edit.retain_hirs(files, source_count);
     }
     if cleanup.active() {
-        let checked = cleanup.ref.check<fc>(primary);
+        let checked = cleanup.ref.check<fc>(primary, jobs);
         if revision is edit? do {
             if cleanup.ref.bindings.pipeline.sources is kept? do {
                 var restored = Vec<luna_hir.FileHir>.new();

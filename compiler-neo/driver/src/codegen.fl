@@ -516,8 +516,10 @@ impl CleanupReplay {
         seen
     }
 
-    fn check(*self, pkg: PackageId) -> !DriverErr void where quote fc: *Fcu {
-        let result = self.replay<fc>(pkg);
+    fn check(*self, pkg: PackageId, jobs: u16) -> !DriverErr void where quote fc: *Fcu {
+        timings.analysis_boundary("cleanup_roots");
+        let result = self.replay<fc>(pkg, jobs);
+        timings.analysis_boundary("cleanup_retire");
         if self.bindings.restore_discarded.* {
             -- Match the normal streaming publication boundary. Transparent
             -- bodies are still needed to instantiate imported definitions.
@@ -532,7 +534,7 @@ impl CleanupReplay {
         result!;
     }
 
-    fn replay(*self, pkg: PackageId) -> !DriverErr void where quote fc: *Fcu {
+    fn replay(*self, pkg: PackageId, jobs: u16) -> !DriverErr void where quote fc: *Fcu {
         var queue = MonoQueue<fc>.new();
         let reachable = self.affected<fc>();
         for i in 0usize..fc.decls.len() {
@@ -569,10 +571,41 @@ impl CleanupReplay {
         }
         var proofs = DeclarationProofs {}
         var pending = Vec<LateDropCheck>.new();
-        while queue.next() is item? do {
-            let unit = expand(queue.ref, item, self.bindings, proofs.ref, false)!;
-            collect_late_drops(fc, unit.ref, pending.ref)!;
+        -- Bound resident bodies even when the queue contains many roots.
+        -- Every logical instance still contributes its own destructor edges.
+        let limit = requests.effective_workers(jobs)!;
+        let width = (limit * 4usize).min(256usize);
+        var workers = WavePool<InstanceJob> { limit: limit, stack_bytes: INSTANCE_STACK_BYTES }
+        timings.analysis_boundary("cleanup_instances");
+        var replayed = 0usize;
+        var waves = 0usize;
+        while true {
+            var wave = Vec<WaveEntry>.new();
+            var weights = Vec<u32>.new();
+            while wave.len() < width {
+                let item? = queue.next() else { break; }
+                plan_instance<fc>(item, self.bindings, proofs.ref, false, wave.ref, weights.ref)!;
+            }
+            break while wave.is_empty();
+            replayed += weights.len();
+            waves += 1usize;
+            var outputs =
+                specialize_wave(queue.ref, self.bindings, proofs.ref, wave.as_slice(), weights, workers.ref)!;
+            for wi in 0usize..wave.len() {
+                let entry = wave.get(wi).unwrap();
+                let unit = lower_entry(queue.ref, self.bindings, proofs.ref, entry, outputs.ref)!;
+                collect_late_drops(fc, unit.ref, pending.ref)!;
+            }
+            -- No declaration slot is reused by cleanup. Retain hydration
+            -- knowledge but release this wave's certificates immediately.
+            proofs.sealed.clear();
         }
+        if timings.is_enabled() {
+            eprintln("[analysis] cleanup instances={} replayed={} waves={}", queue.len(), replayed, waves)! {
+                _ => {},
+            }
+        }
+        timings.analysis_boundary("cleanup_drops");
         for i in 0usize..pending.len() {
             validate_late_drops(queue.ref, pending[i])!;
         }
@@ -650,56 +683,6 @@ struct DeclarationProofs {
     hydrated_terms: HashMap<luna_pool.TermId, u8> = HashMap<luna_pool.TermId, u8>.new(),
 }
 
-fn expand(
-    queue: *MonoQueue<fc>,
-    item: Instance,
-    bindings: *Bindings,
-    proofs: *DeclarationProofs,
-    allow_reuse: bool,
-) -> !DriverErr IirUnit where quote fc: *Fcu {
-    let id = item.key.decl;
-    let reusable =
-        allow_reuse
-            and (item.key.type_args.len() != 0u32
-                or item.key.receiver.is_some()
-                or not (item.key.env_shape matches .empty));
-    if reusable {
-        if proofs.slots.get(id) is known? do {
-            known match {
-                .replay => return specialize(queue, item, bindings, proofs),
-                .sealed(index) => return lower_saved_direct(queue, item, bindings, proofs.sealed[index]),
-            }
-        }
-    }
-    let saved = fc.certificate(id)! {
-        _ => return error DriverErr.CacheCorrupted,
-    }
-
-    let cert? = saved else { return error failure(fc, id, "lowering", "missing certificate"); }
-    ensure_local_body_for_codegen(fc, id, bindings)!;
-
-    -- Inspect and lower the same lease. Replaying an instance may enter
-    -- the elaborator, so release this guard before doing any replay work.
-    do {
-        let guard = load_body_read(fc, id)! {
-            _ => return error failure(fc, id, "lowering", "the verified body is unavailable"),
-        }
-        if not requires_replay(guard.view(), cert.ref) {
-            if not reusable {
-                return lower_verified(queue, item, bindings, guard.view(), cert.ref);
-            }
-            let index = proofs.sealed.len();
-            proofs.sealed.push(cert);
-            let _ = proofs.slots.insert(id, Prepared.sealed(index));
-            return lower_verified(queue, item, bindings, guard.view(), proofs.sealed[index]);
-        }
-    }
-    if reusable {
-        let _ = proofs.slots.insert(id, Prepared.replay);
-    }
-    specialize(queue, item, bindings, proofs)
-}
-
 fn needs_hydration(
     proofs: *DeclarationProofs,
     id: DeclId,
@@ -743,133 +726,6 @@ fn record_hydrated(
             let _ = proofs.hydrated_terms.insert(c, 1u8);
         }
     }
-}
-
-fn specialize(
-    queue: *MonoQueue<fc>,
-    item: Instance,
-    bindings: *Bindings,
-    proofs: *DeclarationProofs,
-) -> !DriverErr IirUnit where quote fc: *Fcu {
-    let id = item.key.decl;
-    let sources? = bindings.pipeline.sources else {
-        return error failure(fc, id, "specialization", "the declaration source is unavailable");
-    }
-    let actuals? = queue.arguments(item.key) else {
-        return error failure(fc, id, "specialization", "missing monomorphization arguments");
-    }
-    var recv_ty: ?luna_pool.TermId = null;
-    var recv_iface: ?DeclId = null;
-    if item.key.receiver is r? do {
-        recv_ty = r.subject.core;
-        recv_iface = r.iface;
-    }
-    if needs_hydration(proofs, id, actuals, recv_ty, recv_iface) {
-        sources.ensure_hydrated(fc, id, .actuals = actuals, .receiver = recv_ty, .iface = recv_iface)!;
-        record_hydrated(proofs, id, actuals, recv_ty, recv_iface);
-    }
-    var pt = luna_fcu.PerThread<fc>.new(0u16);
-
-    -- A freshly elaborated body owns its hidden carrier locals. Reuse
-    -- their physical order for discovery and lowering, without adding
-    -- another copy of the same prefix in IIR.
-    let physical? = queue.carriers(item) else { return error DriverErr.CacheCorrupted; }
-    let hidden? = physical.slice(0usize, item.type_carriers.as(usize)) else {
-        return error DriverErr.CacheCorrupted;
-    }
-    var bound = item;
-    if not hidden.is_empty() {
-        var atoms = Vec<luna_pool.RuntimeAtom>.new();
-        for i in 0usize..hidden.len() {
-            atoms
-                .push(
-                    luna_pool.RuntimeAtom {
-                        kind: .rigid_param,
-                        payload_a: id.raw_u32(),
-                        payload_b: i.as(u32),
-                    },
-                );
-        }
-        for i in 0usize..fc.pool.env_len(item.runtime) {
-            atoms.push(fc.pool.env_atom(item.runtime, i).unwrap());
-        }
-        bound.runtime = fc.pool.intern_env(atoms.as_slice());
-        bound.carried = luna_base.ExtraSlice.EMPTY;
-        bound.type_carriers = 0u32;
-    }
-    let input? = sources.input(id) else {
-        return error failure(fc, id, "specialization", "the declaration source is unavailable");
-    }
-    let expanded = luna_elab
-        .elaborate_instance_with_access(
-            pt.ref,
-            input,
-            id,
-            actuals,
-            .runtime = item.runtime,
-            .carriers = hidden,
-            .delivery = bound.runtime,
-        )# {
-        luna_base.emit_diag(diag) => fc.report(diag),
-    }
-    let (body, declared_result, access) = expanded! {
-        err => {
-            let reason = std.fmt.format("could not instantiate the inline body ({})", err'tag_name);
-            return error failure(fc, id, "specialization", reason.as_str());
-        },
-    }
-    return error failure(
-        fc,
-        id,
-        "specialization",
-        "the inline selector is still open",
-    ) while body.flags.has_inline_control;
-    var scope = luna_elab.body_assumptions<fc>(input, id, .actuals = actuals, .frame = body.impl_frame)! {
-        _ => return error failure(fc, id, "specialization", "could not bind the declaration constraints"),
-    }
-    var reported = false;
-    let check = luna_verify
-        .verify_fn_unit(
-            pt.ref,
-            id,
-            body.ref,
-            bindings.world,
-            .hir = input.hir,
-            .owner = input.owner(id),
-            .assumptions = scope.ref,
-            .runtime = bound.runtime,
-            .actuals = actuals,
-        )# {
-        luna_base.emit_diag(diag) => {
-            if diag.severity == .error_sev {
-                reported = true;
-            }
-            fc.report(diag);
-        },
-    }
-    let proof = check! {
-        err => {
-            if not reported {
-                return error failure(fc, id, "verification", err'tag_name);
-            }
-            return error DriverErr.CompilationFailed;
-        },
-    }
-    let local = luna_fcu.Certificate { summary: proof.summary, words: proof.extra_words }
-    let lowered =
-        lower_verified(
-            queue,
-            bound,
-            bindings,
-            body.ref,
-            local.ref,
-            .declared_result = declared_result,
-            .declared_env_start = item.type_carriers.as(usize),
-        )!;
-    for i in 0usize..access.len() {
-        proofs.fields.push(PendingFieldAccess { target: item.key, access: access.get(i).unwrap() });
-    }
-    lowered
 }
 
 -- Certificates are cheap to keep for repeated specializations. Obtain a
@@ -1608,6 +1464,180 @@ fn hash_instances(
     }
 }
 
+-- Both cleanup checks and code generation consume the same logical
+-- instances. Only code generation may coalesce physical transports.
+fn plan_instance(
+    item: Instance,
+    bindings: *Bindings,
+    proofs: *DeclarationProofs,
+    batch_hash: bool,
+    wave: *Vec<WaveEntry>,
+    replay_weights: *Vec<u32>,
+) -> !DriverErr void
+where
+    quote fc: *Fcu,
+    requires separated(proofs, replay_weights),
+    requires separated(proofs, wave),
+    requires separated(wave, replay_weights),
+{
+    let id = item.key.decl;
+    let reusable =
+        batch_hash
+            and (item.key.type_args.len() != 0u32
+                or item.key.receiver.is_some()
+                or not (item.key.env_shape matches .empty));
+    var is_replay = false;
+    var sealed_slot: ?usize = null;
+    var weight = 1u32;
+    var resolved_slot = false;
+    if reusable {
+        if proofs.slots.get(id) is known? do {
+            resolved_slot = true;
+            known match {
+                .replay => {
+                    is_replay = true;
+                    if fc.decls.body(id) is guard? do {
+                        weight = guard.view().expr_count().max(1usize).as(u32);
+                    }
+                },
+                .sealed(idx) => {
+                    sealed_slot = idx;
+                },
+            }
+        }
+    }
+    if not resolved_slot {
+        let saved = fc.certificate(id)! {
+            _ => return error DriverErr.CacheCorrupted,
+        }
+        let cert? = saved else { return error failure(fc, id, "lowering", "missing certificate"); }
+        ensure_local_body_for_codegen(fc, id, bindings)!;
+        do {
+            let guard = load_body_read(fc, id)! {
+                _ => return error failure(fc, id, "lowering", "the verified body is unavailable"),
+            }
+            weight = guard.view().expr_count().max(1usize).as(u32);
+            is_replay = requires_replay(guard.view(), cert.ref);
+        }
+        if is_replay {
+            if reusable {
+                let _ = proofs.slots.insert(id, Prepared.replay);
+            }
+        } else {
+            let index = proofs.sealed.len();
+            proofs.sealed.push(cert);
+            if reusable {
+                let _ = proofs.slots.insert(id, Prepared.sealed(index));
+            }
+            sealed_slot = index;
+        }
+    }
+    if is_replay {
+        let rslot = replay_weights.len();
+        replay_weights.push(weight);
+        wave.push(WaveEntry { item: item, replay_slot: rslot });
+    } else {
+        wave.push(WaveEntry { item: item, sealed_slot: sealed_slot });
+    }
+}
+
+-- Hydrate on the coordinator before publishing any input to the pool.
+-- All leases expire at the join before lowering discovers more edges.
+fn specialize_wave(
+    queue: *MonoQueue<fc>,
+    bindings: *Bindings,
+    proofs: *DeclarationProofs,
+    wave: Slice<WaveEntry>,
+    weights: Vec<u32>,
+    workers: *WavePool<InstanceJob>,
+) -> !DriverErr Vec<ReplayOutput> where quote fc: *Fcu {
+    var replay_weights = weights;
+    var replay_outputs = Vec<ReplayOutput>.with_capacity(replay_weights.len());
+    if not replay_weights.is_empty() {
+        for wi in 0usize..wave.len() {
+            let entry = wave.get(wi).unwrap();
+            if entry.replay_slot.is_some() {
+                hydrate_replay_item(queue, entry.item, bindings, proofs)!;
+            }
+        }
+        do {
+            let sources? = bindings.pipeline.sources else { return error DriverErr.CompilationFailed; }
+            var replay_tasks = Vec<PreparedReplay>.with_capacity(replay_weights.len());
+            for wi in 0usize..wave.len() {
+                let entry = wave.get(wi).unwrap();
+                if entry.replay_slot is rslot? do {
+                    let prepared =
+                        build_prepared_replay(
+                            queue,
+                            entry.item,
+                            replay_weights.get(rslot).unwrap(),
+                        )!;
+                    replay_tasks.push(prepared);
+                    replay_outputs.push(ReplayOutput {});
+                }
+            }
+            run_replay_wave<fc>(
+                bindings.world,
+                sources,
+                bindings.memo,
+                replay_tasks.as_slice(),
+                replay_outputs.ref,
+                replay_weights.ref,
+                workers,
+            )!;
+        }
+    }
+    replay_outputs
+}
+
+-- Consume diagnostics and register callees strictly in MonoQueue order.
+fn lower_entry(
+    queue: *MonoQueue<fc>,
+    bindings: *Bindings,
+    proofs: *DeclarationProofs,
+    entry: WaveEntry,
+    replay_outputs: *Vec<ReplayOutput>,
+) -> !DriverErr IirUnit where quote fc: *Fcu {
+    let item = entry.item;
+    if entry.replay_slot is rslot? do {
+        let id = item.key.decl;
+        let out = replay_outputs[rslot];
+        out.diags.reverse();
+        while out.diags.pop() is d? do {
+            fc.report(d);
+        }
+        if out.err.take() is e? do {
+            if not e.reported {
+                return error failure(fc, id, replay_stage_name(e.stage), e.reason.as_str());
+            }
+            return error DriverErr.CompilationFailed;
+        }
+        let body = out.body.take().unwrap();
+        let cert = out.cert.take().unwrap();
+        let declared_result = out.declared_result.*;
+        let bound = out.bound.*.unwrap();
+        let lowered =
+            lower_verified(
+                queue,
+                bound,
+                bindings,
+                body.ref,
+                cert.ref,
+                .declared_result = declared_result,
+                .declared_env_start = item.type_carriers.as(usize),
+            )!;
+        for ai in 0usize..out.access.len() {
+            proofs
+                .fields
+                .push(PendingFieldAccess { target: item.key, access: out.access.get(ai).unwrap() });
+        }
+        lowered
+    } else {
+        let cert_idx = entry.sealed_slot.unwrap();
+        lower_saved_direct(queue, item, bindings, proofs.sealed[cert_idx])!
+    }
+}
+
 fn instances(
     pkg: PackageId,
     selected: ?DeclId,
@@ -1729,108 +1759,14 @@ where
                     or wave_transport.contains(item.physical);
                 let _ = wave_transport.insert(item.physical);
             }
-            let id = item.key.decl;
-            let reusable =
-                batch_hash
-                    and (item.key.type_args.len() != 0u32
-                        or item.key.receiver.is_some()
-                        or not (item.key.env_shape matches .empty));
-            var is_replay = false;
-            var sealed_slot: ?usize = null;
-            var weight = 1u32;
-            var resolved_slot = false;
-            if reusable {
-                if proofs.slots.get(id) is known? do {
-                    resolved_slot = true;
-                    known match {
-                        .replay => {
-                            is_replay = true;
-                            if fc.decls.body(id) is guard? do {
-                                weight = guard.view().expr_count().max(1usize).as(u32);
-                            }
-                        },
-                        .sealed(idx) => {
-                            sealed_slot = idx;
-                        },
-                    }
-                }
-            }
-            if not resolved_slot {
-                let saved = fc.certificate(id)! {
-                    _ => return error DriverErr.CacheCorrupted,
-                }
-                let cert? = saved else { return error failure(fc, id, "lowering", "missing certificate"); }
-                ensure_local_body_for_codegen(fc, id, bindings)!;
-                do {
-                    let guard = load_body_read(fc, id)! {
-                        _ => return error failure(fc, id, "lowering", "the verified body is unavailable"),
-                    }
-                    weight = guard.view().expr_count().max(1usize).as(u32);
-                    is_replay = requires_replay(guard.view(), cert.ref);
-                }
-                if is_replay {
-                    if reusable {
-                        let _ = proofs.slots.insert(id, Prepared.replay);
-                    }
-                } else {
-                    let index = proofs.sealed.len();
-                    proofs.sealed.push(cert);
-                    if reusable {
-                        let _ = proofs.slots.insert(id, Prepared.sealed(index));
-                    }
-                    sealed_slot = index;
-                }
-            }
-            if is_replay {
-                let rslot = replay_weights.len();
-                replay_weights.push(weight);
-                wave.push(WaveEntry { item: item, replay_slot: rslot });
-            } else {
-                wave.push(WaveEntry { item: item, sealed_slot: sealed_slot });
-            }
+            plan_instance<fc>(item, bindings, proofs.ref, batch_hash, wave.ref, replay_weights.ref)!;
         }
         break while wave.is_empty();
 
-        -- Phase A: Execute wave specialization + verification (parallel when >= 2 replay items).
-        -- Scope `replay_tasks` here so all `UnitInput` borrows of `bindings.pipeline.sources`
-        -- expire cleanly before Phase B lowers and mutates `bindings` / `queue`.
-        var replay_outputs = Vec<ReplayOutput>.with_capacity(replay_weights.len());
-        if not replay_weights.is_empty() {
-            let t_spec = timings.mark_opt(prof);
-            for wi in 0usize..wave.len() {
-                let entry = wave.get(wi).unwrap();
-                if entry.replay_slot.is_some() {
-                    hydrate_replay_item(queue.ref, entry.item, bindings, proofs.ref)!;
-                }
-            }
-            do {
-                let sources? = bindings.pipeline.sources else { return error DriverErr.CompilationFailed; }
-                var replay_tasks = Vec<PreparedReplay>.with_capacity(replay_weights.len());
-                for wi in 0usize..wave.len() {
-                    let entry = wave.get(wi).unwrap();
-                    if entry.replay_slot is rslot? do {
-                        let prepared =
-                            build_prepared_replay(
-                                queue.ref,
-                                entry.item,
-                                replay_weights.get(rslot).unwrap(),
-                            )!;
-                        replay_tasks.push(prepared);
-                        replay_outputs.push(ReplayOutput {});
-                    }
-                }
-                run_replay_wave<fc>(
-                    bindings.world,
-                    sources,
-                    bindings.memo,
-                    replay_tasks.as_slice(),
-                    replay_outputs.ref,
-                    replay_weights.ref,
-                    workers.ref,
-                )!;
-            }
-            timings.add_iir_inst_specialize_us(prof, t_spec);
-        }
+        let t_spec = timings.mark_opt(prof);
+        var replay_outputs =
+            specialize_wave(queue.ref, bindings, proofs.ref, wave.as_slice(), replay_weights, workers.ref)!;
+        timings.add_iir_inst_specialize_us(prof, t_spec);
 
         -- Phase B: Deterministically lower wave units & register discovered edges in queue order.
         let t_low = timings.mark_opt(prof);
@@ -1841,44 +1777,7 @@ where
             let item = entry.item;
             continue while batch_hash and item.transport and emitted_physical.contains(item.physical);
 
-            var unit = if entry.replay_slot is rslot? do {
-                let id = item.key.decl;
-                let out = replay_outputs[rslot];
-                out.diags.reverse();
-                while out.diags.pop() is d? do {
-                    fc.report(d);
-                }
-                if out.err.take() is e? do {
-                    if not e.reported {
-                        return error failure(fc, id, replay_stage_name(e.stage), e.reason.as_str());
-                    }
-                    return error DriverErr.CompilationFailed;
-                }
-                let body = out.body.take().unwrap();
-                let cert = out.cert.take().unwrap();
-                let declared_result = out.declared_result.*;
-                let bound = out.bound.*.unwrap();
-                let lowered =
-                    lower_verified(
-                        queue.ref,
-                        bound,
-                        bindings,
-                        body.ref,
-                        cert.ref,
-                        .declared_result = declared_result,
-                        .declared_env_start = item.type_carriers.as(usize),
-                    )!;
-                for ai in 0usize..out.access.len() {
-                    proofs
-                        .fields
-                        .push(PendingFieldAccess { target: item.key, access: out.access.get(ai).unwrap() });
-                }
-                lowered
-            } else {
-                let cert_idx = entry.sealed_slot.unwrap();
-                lower_saved_direct(queue.ref, item, bindings, proofs.sealed[cert_idx])!
-            }
-
+            var unit = lower_entry(queue.ref, bindings, proofs.ref, entry, replay_outputs.ref)!;
             verify_callees(fc, unit.ref, "IIR verification")!;
             collect_late_drops(fc, unit.ref, late_drops.ref)!;
             let key =

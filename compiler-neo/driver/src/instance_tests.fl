@@ -807,3 +807,47 @@ test symbols_and_enum_arguments_use_the_declared_clause_domain {
     let source = String.from_utf8(bytes.as_slice()).unwrap();
     assert_instance_exit(source.as_str(), "clause_domain");
 }
+
+-- Every caller shares one generic destructor edge. Only the last root
+-- changes its contract, after the first batch has already been joined.
+test parallel_cleanup_replay_checks_the_last_caller_and_recovers {
+    var head = String.from_str(
+        "use builtin.Drop; struct Notify {} "
+        "impl Drop for Notify { fn drop(*self) where outcomes system() {} } "
+        "fn clear(x: T) where T { inline if T == Notify { let y = Notify {} } } ",
+    );
+    for i in 0usize..130usize {
+        let name = std.fmt.format("pub fn caller_{}()", i);
+        head.push_str(name.as_str());
+        head.push_str(" { clear(Notify {}); } ");
+    }
+    let path = std.fmt.format("/tmp/luna-cleanup-tail-{}.fl", std.process.id());
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    let request = SemanticRequest {
+        path: path.as_str(),
+        sysroot: "library",
+        cache_dir: scratch.path.as_str(),
+    }
+    var options = SessionOptions.default_options();
+    options.jobs = 32u16;
+    var engine = DriverEngine.new(options);
+    for reject in [false, true, false] {
+        let tail = if reject {
+            "pub fn last() where outcomes empty_effect() { clear(Notify {}); }"
+        } else {
+            "pub fn last() { clear(Notify {}); }"
+        }
+        let source = std.fmt.format("{}{}", head.as_str(), tail);
+        engine.set_overlay(path.as_str(), source.as_str()).unwrap();
+        let result = engine.execute_semantic(.check_cmd, request).unwrap();
+        if reject {
+            std.panic.assert_eq(result.exit_code, 1i32);
+            std.panic.assert(not result.diagnostics.is_empty());
+            std.panic.assert_eq(result.diagnostics[0usize].code.*, luna_base.diag_codes.E7301);
+        } else {
+            std.panic.assert_eq(result.exit_code, 0i32);
+            std.panic.assert(result.diagnostics.is_empty());
+        }
+    }
+}
