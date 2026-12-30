@@ -1,5 +1,5 @@
 use std.mem.Rc;
-use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
+use std.mem.AllocErr;
 use std.prelude.*;
 
 const WIDTH: usize = 32usize;
@@ -70,60 +70,58 @@ where
         self.leaves[i].ptr_eq(other.leaves[j])
     }
 
-    -- Only the directory is copied. Shared leaf payloads are immutable.
-    fn fork(*self) -> !AllocErr Self {
-        var leaves = Vec<Rc<Leaf<T>, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.try_with_capacity(self.len())!;
-        for i in 0usize..self.len() {
-            leaves.try_push(clone_leaf(self.leaves[i]))!;
+    -- Construct the new directory in order. Untouched pages keep their identity.
+    -- On allocation failure the partial directory drops its references.
+    fn publish(
+        *self,
+        i: usize,
+        page: Leaf<T>,
+        count: usize,
+        .right: ?*Leaf<T> = null,
+    ) -> !AllocErr Self {
+        let suffix = if i < self.len() { i + 1usize } else { i }
+        let kept = i + (self.len() - suffix);
+        let capacity = kept + (page.len() != 0usize).select(1usize, 0usize)
+            + right.is_some().select(1usize, 0usize);
+        var leaves = Vec<Rc<Leaf<T>, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.try_with_capacity(capacity)!;
+        for k in 0usize..i {
+            leaves.try_push(clone_leaf(self.leaves[k]))!;
         }
-        Self { leaves: leaves, count: self.count.* }
-    }
-
-    fn publish(*self, i: usize, page: Leaf<T>) -> !AllocErr void {
-        if page.len() == 0usize {
-            let _ = self.leaves.remove(i).unwrap();
-            return;
+        if page.len() != 0usize {
+            leaves.try_push(Rc<Leaf<T>, .A = A, .allocator = alloc>.try_new(page)!)!;
         }
-        let leaf = Rc<Leaf<T>, .A = A, .allocator = alloc>.try_new(page)!;
-        if i == self.len() {
-            self.leaves.try_push(leaf)!;
-        } else {
-            let _ = self.leaves.replace(i, leaf).unwrap();
+        if right is tail? do {
+            leaves.try_push(Rc<Leaf<T>, .A = A, .allocator = alloc>.try_new(tail.*)!)!;
         }
+        for k in suffix..self.len() {
+            leaves.try_push(clone_leaf(self.leaves[k]))!;
+        }
+        Self { leaves: leaves, count: count }
     }
 
     fn edit(*self, i: usize, j: usize, value: T, replace: bool) -> !AllocErr Self {
-        var next = self.fork()!;
         var page = if i == self.len() { Leaf<T>.empty() } else { self.leaves[i].get() }
         if replace {
             page.values[j].* = value;
-        } else if page.len() < WIDTH {
-            page.insert(j, value);
-            next.count += 1usize;
-        } else {
-            var right = page.split();
-            if j < page.len() {
-                page.insert(j, value);
-            } else {
-                right.insert(j - page.len(), value);
-            }
-            let leaf = Rc<Leaf<T>, .A = A, .allocator = alloc>.try_new(right)!;
-            let inserted = next.leaves.insert(i + 1usize, leaf)!;
-            if not inserted {
-                std.process.abort();
-            }
-            next.count += 1usize;
+            return self.publish(i, page, self.count.*);
         }
-        next.publish(i, page)!;
-        next
+        let count = self.count.* + 1usize;
+        if page.len() < WIDTH {
+            page.insert(j, value);
+            return self.publish(i, page, count);
+        }
+        var right = page.split();
+        if j < page.len() {
+            page.insert(j, value);
+        } else {
+            right.insert(j - page.len(), value);
+        }
+        self.publish(i, page, count, .right = right.ref)
     }
 
     fn remove(*self, i: usize, j: usize) -> !AllocErr Self {
-        var next = self.fork()!;
         var page = self.leaves[i].get();
         page.remove(j);
-        next.publish(i, page)!;
-        next.count -= 1usize;
-        next
+        self.publish(i, page, self.count.* - 1usize)
     }
 }

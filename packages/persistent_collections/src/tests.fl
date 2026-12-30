@@ -97,3 +97,22 @@ test optional_elements {
     check(changed.get(0usize).unwrap().contains(15usize));
     check(values.get(0usize).unwrap().is_none());
 }
+
+test splitting_a_full_first_page_preserves_the_suffix {
+    var original = PersistentMap<usize, usize>.new();
+    for i in 0usize..48usize {
+        original = original.insert(4usize * i, i);
+    }
+    for i in 0usize..16usize {
+        original = original.insert(2usize * i + 1usize, i);
+    }
+    check(original.page_count() == 2usize);
+    let split = original.insert(34usize, 101usize);
+    check(split.page_count() == 3usize and split.len() == 65usize);
+    check(original.get(34usize).is_none());
+    check(split.get(34usize).contains(101usize));
+    check(split.shares_key(original.ref, 64usize));
+    for i in 0usize..48usize {
+        check(split.get(4usize * i).contains(i));
+    }
+}
