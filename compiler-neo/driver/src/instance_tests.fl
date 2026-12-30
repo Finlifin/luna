@@ -816,7 +816,7 @@ test parallel_cleanup_replay_checks_the_last_caller_and_recovers {
         "impl Drop for Notify { fn drop(*self) where outcomes system() {} } "
         "fn clear(x: T) where T { inline if T == Notify { let y = Notify {} } } ",
     );
-    for i in 0usize..130usize {
+    for i in 0usize..260usize {
         let name = std.fmt.format("pub fn caller_{}()", i);
         head.push_str(name.as_str());
         head.push_str(" { clear(Notify {}); } ");

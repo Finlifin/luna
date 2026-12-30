@@ -93,6 +93,7 @@ enum Stage {
     spec_views,
     contracts,
     bodies,
+    restore_cleanup,
     verify_public(Publication),
     body_and_verify_public(Publication),
 }
@@ -363,7 +364,7 @@ fn run_unit(
     cancel: ?*cancellation.Token,
 ) -> Control where quote fc: *Fcu {
     var source = input;
-    if stage matches .signatures or .bodies or .verify_public(_) or .body_and_verify_public(_) {
+    if stage matches .signatures or .bodies or .restore_cleanup or .verify_public(_) or .body_and_verify_public(_) {
         source.synth_decls = fc.decls;
     }
     let result = stage match {
@@ -399,6 +400,14 @@ fn run_unit(
             return Control.proceed;
         },
         .bodies => ensure_fn_body(pt, source, decl),
+        .restore_cleanup => {
+            -- The successful query and its certificate survived streaming.
+            -- Republish only the body, once per distinct selected root.
+            codegen.restore_for_cleanup<fc>(pt, source, decl)! {
+                _ => failed.report(),
+            }
+            return Control.proceed;
+        },
         .verify_public(publication) => {
             let inputs = [source];
             let batch =
@@ -834,6 +843,7 @@ fn elaborate_skipped_bodies(
     srcs: *pipeline_session.Sources,
     decls: Slice<DeclId>,
     jobs: u16,
+    .restore_cleanup: bool = false,
 ) -> !DriverErr void {
     return while decls.is_empty();
     let failed = Failures.new();
@@ -843,18 +853,25 @@ fn elaborate_skipped_bodies(
         let id = decls[i].*;
         continue while fc.decls.has_cached_body(id);
         let input? = srcs.input(id) else { continue; }
-        batch.push(Pending { source: inputs.len(), module: input.hir.module.*.index(), decl: id });
+        var pending = Pending { source: inputs.len(), module: input.hir.module.*.index(), decl: id }
+        if input.owner(id) is owner? do {
+            if owner.body is body? do {
+                pending.weight = body_weight(input, body);
+            }
+        }
+        batch.push(pending);
         inputs.push(input);
     }
     return while batch.is_empty();
     let workers = requests.effective_workers(jobs)!.min(batch.len());
+    let stage = if restore_cleanup { Stage.restore_cleanup } else { Stage.bodies }
     if workers <= 1usize {
-        run_units(fc, inputs.as_slice(), null, null, batch.as_slice(), .bodies, failed.share())!;
+        run_units(fc, inputs.as_slice(), null, null, batch.as_slice(), stage, failed.share())!;
     } else {
         var threads = ThreadPool<Job>.new(workers, .stack_size = ANALYSIS_STACK_BYTES)! {
             _ => return error DriverErr.CompilationFailed,
         }
-        run_units(fc, inputs.as_slice(), threads.ref, null, batch.as_slice(), .bodies, failed.share())!;
+        run_units(fc, inputs.as_slice(), threads.ref, null, batch.as_slice(), stage, failed.share())!;
     }
     return error DriverErr.CompilationFailed while failed.any();
 }

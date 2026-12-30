@@ -28,18 +28,20 @@ fn has_pipeline_sources(bindings: *Bindings) -> bool {
     if bindings.pipeline.sources is _? do { true } else { false }
 }
 
+fn missing_local_body(fc: *Fcu, id: DeclId, restore: bool) -> bool {
+    return false while id.raw_u32() < fc.decls.first_local() or fc.decls.has_cached_body(id);
+    return false while fc.decls.summary(id).is_none();
+    let src? = fc.decls.source(id) else { return false; }
+    (src.owner.item_tag == .fn_def or (restore and src.owner.item_tag == .test_def))
+        and src.owner.body.is_some()
+        and not src.owner.modifiers.is_comptime
+        and not src.owner.modifiers.is_spec
+}
+
 -- Lazily elaborate an unchanged local declaration whose BodyIr was skipped during
--- incremental analysis because its verified summary was reused from `.flinc`.
+-- incremental analysis because its verified summary was reused from the image.
 fn ensure_local_body_for_codegen(fc: *Fcu, id: DeclId, bindings: *Bindings) -> !DriverErr void {
-    return while not bindings.has_skipped_bodies.*;
-    return while id.raw_u32() < fc.decls.first_local() or fc.decls.has_cached_body(id);
-    return while fc.decls.summary(id).is_none();
-    let src_info? = fc.decls.source(id) else { return; }
-    return while (src_info.owner.item_tag != .fn_def
-        and not (bindings.restore_discarded.* and src_info.owner.item_tag == .test_def))
-        or src_info.owner.body.is_none()
-        or src_info.owner.modifiers.is_comptime
-        or src_info.owner.modifiers.is_spec;
+    return while not bindings.has_skipped_bodies.* or not missing_local_body(fc, id, bindings.restore_discarded.*);
     let srcs? = bindings.pipeline.sources else { return; }
     let input? = srcs.input(id) else { return; }
     var src = input;
@@ -336,6 +338,11 @@ struct CleanupUse {
 
 derive Clone, Copy, Send for CleanupUse;
 
+struct CleanupRoot {
+    id: DeclId,
+    arguments: ?Vec<luna_pool.TypeRef> = null,
+}
+
 struct CleanupReplay {
     uses: std.sync.Mutex<Vec<CleanupUse>> = std.sync.Mutex<Vec<CleanupUse>>.new(Vec<CleanupUse>.new()),
     subjects: HashSet<DeclId> = HashSet<DeclId>.new(),
@@ -534,9 +541,10 @@ impl CleanupReplay {
         result!;
     }
 
-    fn replay(*self, pkg: PackageId, jobs: u16) -> !DriverErr void where quote fc: *Fcu {
+    fn replay(*self, pkg: PackageId, budget: u16) -> !DriverErr void where quote fc: *Fcu {
         var queue = MonoQueue<fc>.new();
         let reachable = self.affected<fc>();
+        var selected = Vec<CleanupRoot>.new();
         for i in 0usize..fc.decls.len() {
             let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
             let src? = fc.decls.source(id) else { continue; }
@@ -546,8 +554,7 @@ impl CleanupReplay {
                 or src.owner.modifiers.is_spec
                 or self.bindings.pipeline.needs_arguments(id);
             if src.owner.item_tag == .test_def {
-                ensure_local_body_for_codegen(fc, id, self.bindings)!;
-                root(queue.ref, id)!;
+                selected.push(CleanupRoot { id: id });
                 continue;
             }
             continue while src.owner.item_tag != .fn_def;
@@ -566,15 +573,34 @@ impl CleanupReplay {
                 _ => return error DriverErr.CompilationFailed,
             }
             let actuals? = args else { continue; }
-            ensure_local_body_for_codegen(fc, id, self.bindings)!;
-            root(queue.ref, id, .arguments = actuals.as_slice())!;
+            selected.push(CleanupRoot { id: id, arguments: actuals });
+        }
+
+        -- The scan visits each owner once. Rebuild discarded definitions
+        -- independently, then register roots in the original declaration order.
+        timings.analysis_boundary("cleanup_restore");
+        if self.bindings.restore_discarded.* and not selected.is_empty() {
+            let sources? = self.bindings.pipeline.sources else { return error DriverErr.CompilationFailed; }
+            var missing = Vec<DeclId>.new();
+            for i in 0usize..selected.len() {
+                let id = selected[i].id.*;
+                if missing_local_body(fc, id, true) { missing.push(id); }
+            }
+            jobs.elaborate_skipped_bodies(fc, sources, missing.as_slice(), budget, .restore_cleanup = true)!;
+        }
+        timings.analysis_boundary("cleanup_register");
+        for i in 0usize..selected.len() {
+            let row = selected[i];
+            let args = if row.arguments is actuals? do { actuals.as_slice() } else { null }
+            ensure_local_body_for_codegen(fc, row.id.*, self.bindings)!;
+            root(queue.ref, row.id.*, .arguments = args)!;
         }
         var proofs = DeclarationProofs {}
         var pending = Vec<LateDropCheck>.new();
         -- Bound resident bodies even when the queue contains many roots.
         -- Every logical instance still contributes its own destructor edges.
-        let limit = requests.effective_workers(jobs)!;
-        let width = (limit * 4usize).min(256usize);
+        let limit = requests.effective_workers(budget)!;
+        let width = (limit * 8usize).min(256usize);
         var workers = WavePool<InstanceJob> { limit: limit, stack_bytes: INSTANCE_STACK_BYTES }
         timings.analysis_boundary("cleanup_instances");
         var replayed = 0usize;
@@ -1047,6 +1073,7 @@ struct ReplayOutput {
     cert: ?luna_fcu.Certificate = null,
     diags: Vec<CompilerDiag> = Vec<CompilerDiag>.new(),
     err: ?ReplayError = null,
+    elapsed_us: u64 = 0u64,
 }
 
 struct PreparedReplay {
@@ -1178,8 +1205,10 @@ impl Task for ReplayJob {
         let idx = self.index;
         let fc = batch.fc.*;
         let tid = (worker + 1usize).as(u16);
-        let result =
+        let start = timings.analysis_start();
+        var result =
             run_replay_task<fc>(batch.world.*, batch.sources.*, batch.memo.*, batch.tasks.*[idx], tid);
+        result.elapsed_us = timings.PhaseTimings.elapsed_us(start);
         batch.outputs.*[idx].* = result;
         Control.proceed
     }
@@ -1234,7 +1263,10 @@ where
         return dispatch_replay_batch(batch.ref, threads, weights.as_slice());
     }
     for ri in 0usize..n {
-        replay_outputs[ri].* = run_replay_task<fc>(world, sources, memo, replay_tasks[ri], 0u16);
+        let start = timings.analysis_start();
+        var result = run_replay_task<fc>(world, sources, memo, replay_tasks[ri], 0u16);
+        result.elapsed_us = timings.PhaseTimings.elapsed_us(start);
+        replay_outputs[ri].* = result;
     }
 }
 
@@ -1552,6 +1584,7 @@ fn specialize_wave(
     workers: *WavePool<InstanceJob>,
 ) -> !DriverErr Vec<ReplayOutput> where quote fc: *Fcu {
     var replay_weights = weights;
+    let instance_count = wave.len();
     var replay_outputs = Vec<ReplayOutput>.with_capacity(replay_weights.len());
     if not replay_weights.is_empty() {
         for wi in 0usize..wave.len() {
@@ -1576,6 +1609,7 @@ fn specialize_wave(
                     replay_outputs.push(ReplayOutput {});
                 }
             }
+            let start = timings.analysis_start();
             run_replay_wave<fc>(
                 bindings.world,
                 sources,
@@ -1585,6 +1619,20 @@ fn specialize_wave(
                 replay_weights.ref,
                 workers,
             )!;
+            if start.is_some() {
+                let elapsed = timings.PhaseTimings.elapsed_us(start);
+                var longest = 0u64;
+                var total = 0u64;
+                for ri in 0usize..replay_outputs.len() {
+                    let us = replay_outputs[ri].elapsed_us.*;
+                    longest = longest.max(us);
+                    total += us;
+                }
+                eprintln(
+                    "[analysis] instances={} replay={} dispatch_us={} task_us={} longest_us={}",
+                    instance_count, replay_outputs.len(), elapsed, total, longest,
+                )! { _ => {}, }
+            }
         }
     }
     replay_outputs
