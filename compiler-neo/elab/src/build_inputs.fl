@@ -245,6 +245,19 @@ impl BuildObservation {
         }
     }
 
+    -- Only group observations of the same read site. The digests and
+    -- result still participate in exact equality, including on a collision.
+    fn read_hash(*self) -> u64 {
+        var hash = luna_base.StableHasher.new();
+        hash.write_u32(self.owner_pkg.*.raw_u16().as(u32));
+        hash.write_u32(if self.owner_decl.* is d? do { d.raw_u32() } else { u32.MAX });
+        hash.write_u8(self.kind.*.code());
+        hash.write_u64(self.alias.len().as(u64));
+        hash.write_str(self.alias.as_str());
+        hash.write_str(self.key.as_str());
+        hash.finish()
+    }
+
     pub fn same_observation(*self, other: *Self) -> bool {
         self.owner_pkg.* == other.owner_pkg.*
             and self.owner_pkg_identity.* == other.owner_pkg_identity.*
@@ -260,7 +273,10 @@ impl BuildObservation {
 }
 
 struct ObservationBucket {
+    -- Keep the first observation order for snapshot and wire consumers.
     items: Vec<BuildObservation> = Vec<BuildObservation>.new(),
+    heads: std.collections.HashMap<u64, usize> = std.collections.HashMap<u64, usize>.new(),
+    previous: Vec<?usize> = Vec<?usize>.new(),
 }
 
 derive Send for ObservationBucket;
@@ -277,13 +293,22 @@ impl BuildObservationLog {
     }
 
     fn record(*self, obs: BuildObservation) {
+        -- Hash caller-owned strings before entering the shared critical
+        -- section. Check and append under one lock so workers cannot race.
+        let key = obs.ref.read_hash();
         let cell = self.inner.as_ref();
         let guard = cell.lock();
         let bucket = guard.as_ptr();
-        for i in 0usize..bucket.items.len() {
+        let head = bucket.heads.get(key);
+        var cursor = head;
+        while cursor is i? do {
             return while bucket.items[i].same_observation(obs.ref);
+            cursor = bucket.previous.get(i).unwrap();
         }
+        let index = bucket.items.len();
         bucket.items.push(obs);
+        bucket.previous.push(head);
+        let _ = bucket.heads.insert(key, index);
     }
 
     pub fn snapshot(*self) -> Vec<BuildObservation> {
@@ -1149,6 +1174,34 @@ pub fn decode_observations(bytes: Slice<u8>) -> ?Vec<BuildObservation> {
 }
 
 -- ── Unit Tests ───────────────────────────────────────────────────────────────
+
+test observation_log_preserves_distinct_results_and_first_seen_order {
+    var log = BuildObservationLog.new();
+    let original = BuildObservation {
+        owner_pkg: PackageId.from_index(0usize).unwrap(),
+        owner_pkg_identity: Digest128.hash_str("owner"),
+        kind: .dep_feature_get,
+        alias: String.from_str("dep"),
+        key: String.from_str("feature"),
+    }
+    var changed = original.ref.clone_obs();
+    changed.result_present = true;
+    changed.result_digest = Digest128.hash_str("value");
+    std.panic.assert_eq(original.ref.read_hash(), changed.ref.read_hash());
+    log.record(original.ref.clone_obs());
+    log.record(changed.ref.clone_obs());
+    for i in 0u32..64u32 {
+        var distinct = original.ref.clone_obs();
+        distinct.owner_decl = DeclId.new(i);
+        log.record(distinct);
+    }
+    log.record(original.ref.clone_obs());
+    log.record(changed.ref.clone_obs());
+    let rows = log.snapshot();
+    std.panic.assert_eq(rows.len(), 66usize);
+    std.panic.assert(rows[0usize].same_observation(original.ref));
+    std.panic.assert(rows[1usize].same_observation(changed.ref));
+}
 
 test build_values_follow_the_compilation_target_and_profile {
     var target = luna_base.TargetSpec.host_x86_64_linux();

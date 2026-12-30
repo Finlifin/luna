@@ -254,6 +254,86 @@ fn reject_after_wait(key: WaitKey) -> #await_fact GoalStep {
     .rejected(.InvalidCall)
 }
 
+fn record_wake(key: WaitKey, digit: u64, trace: *u64) -> #await_fact GoalStep {
+    let .changed(_) = await_fact(key, 0u64)# else { return .aborted; }
+    trace.* = trace.* * 10u64 + digit;
+    .completed
+}
+
+test scheduler_committed_publications_wake_protected_goals_in_fifo_order {
+    let a = WaitKey.candidate_set(9u32);
+    let b = WaitKey.comptime_val(9u32);
+    var trace = 0u64;
+    let cell = trace.ref;
+    var tasks = LocalScheduler.new();
+    tasks.submit(|| -> #await_fact GoalStep { record_wake(a, 1u64, cell)# }).unwrap();
+    tasks.submit(|| -> #await_fact GoalStep { record_wake(b, 2u64, cell)# }).unwrap();
+    tasks.submit(|| -> #await_fact GoalStep { record_wake(a, 3u64, cell)# }).unwrap();
+    let outer = tasks.checkpoint();
+    tasks.submit(|| -> #await_fact GoalStep { record_wake(a, 4u64, cell)# }).unwrap();
+    let inner = tasks.checkpoint();
+    tasks.producer_failed(a).unwrap();
+    tasks.publish(b).unwrap();
+    tasks.rollback(inner);
+    std.panic.assert_eq(tasks.generation(a), 0u64);
+    std.panic.assert_eq(tasks.generation(b), 0u64);
+    tasks.publish(a).unwrap();
+    std.panic.assert_eq(trace, 4u64);
+    std.panic.assert_eq(tasks.pending(), 3usize);
+    tasks.commit(outer);
+    tasks.publish(b).unwrap();
+    tasks.drain().unwrap();
+    std.panic.assert_eq(trace, 4123u64);
+    std.panic.assert_eq(tasks.active_slots(), 0usize);
+}
+
+test scheduler_rechecks_reparked_goals_and_rolls_back_repeated_publications {
+    let a = WaitKey.meta_var(MetaId.new(2u32).unwrap());
+    let b = WaitKey.call_arg_ty(2u32);
+    var trace = 0u64;
+    let cell = trace.ref;
+    var tasks = LocalScheduler.new();
+    tasks.publish(b).unwrap();
+    let mark = tasks.checkpoint();
+    for i in 0u32..128u32 {
+        tasks.publish(WaitKey.candidate_set(i)).unwrap();
+        tasks.publish(b).unwrap();
+    }
+    tasks.producer_failed(b).unwrap();
+    tasks.rollback(mark);
+    std.panic.assert_eq(tasks.generation(b), 1u64);
+    std.panic.assert_eq(tasks.generation(WaitKey.candidate_set(127u32)), 0u64);
+    tasks.submit(|| -> #await_fact GoalStep { await_twice(a, b, cell)# }).unwrap();
+    tasks.submit(|| -> #await_fact GoalStep { record_wake(a, 2u64, cell)# }).unwrap();
+    tasks.publish(a).unwrap();
+    tasks.drain().unwrap();
+    -- First wake writes 1, the sibling writes 12, and the already
+    -- published second key immediately resumes the first goal.
+    std.panic.assert_eq(trace, 13u64);
+    std.panic.assert_eq(tasks.resumed, 3u64);
+    std.panic.assert_eq(tasks.active_slots(), 0usize);
+}
+
+test scheduler_preserves_shared_subscribers_across_long_repark_chains {
+    var keys = Vec<WaitKey>.new();
+    for i in 0u32..64u32 {
+        keys.push(WaitKey.candidate_set(i));
+    }
+    let chain = keys.as_slice();
+    var count = 0u64;
+    let cell = count.ref;
+    var tasks = LocalScheduler.new();
+    tasks.submit(|| -> #await_fact GoalStep { multi_wait_chain(chain, cell)# }).unwrap();
+    tasks.submit(|| -> #await_fact GoalStep { multi_wait_chain(chain, cell)# }).unwrap();
+    for i in 0usize..chain.len() {
+        std.panic.assert_eq(tasks.pending(), 2usize);
+        tasks.publish(chain[i].*).unwrap();
+        std.panic.assert_eq(count, 2u64 * (i.as(u64) + 1u64));
+    }
+    tasks.drain().unwrap();
+    std.panic.assert_eq(tasks.active_slots(), 0usize);
+}
+
 test scheduler_error_paths_reclaim_all_parked_stacks {
     let k0 = WaitKey.call_arg_ty(10u32);
     let k1 = WaitKey.call_arg_ty(11u32);

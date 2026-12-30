@@ -12,6 +12,7 @@
 -}
 use builtin.mem.{MaybeUninit, ptr_addr}
 use luna_resolution.WaitKey;
+use std.collections.HashMap;
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 use std.runtime.{BoundedStackPool, StackPool, StackPoolErr, TypedContinuation}
@@ -117,21 +118,37 @@ struct Publication {
     key: WaitKey,
     generation: u64,
     failed: bool,
+    previous: ?usize,
 }
 
 derive Clone, Copy for Publication;
 
+-- Positions, never addresses, survive growth. A key owns one FIFO
+-- across nested trials. The floor protects older waiters from a probe.
+struct Cursor {
+    publication: ?usize = null,
+    first: ?usize = null,
+    last: ?usize = null,
+}
+
+derive Clone, Copy for Cursor;
+
 struct Waiter {
     key: WaitKey,
     observed: u64,
-    cont: TypedContinuation<WakeOutcome, GoalStep>,
+    previous: ?usize,
+    next: ?usize = null,
+    active: bool = true,
 }
+
+derive Clone, Copy for Waiter;
 
 pub struct ScheduleMark {
     publications: usize,
     waiters: usize,
     answers: usize,
     floor: usize,
+    recheck: bool,
 }
 
 derive Clone, Copy for ScheduleMark;
@@ -143,9 +160,23 @@ pub struct LocalScheduler {
     publications: Vec<Publication>,
     floor: usize,
     waiters: Vec<Waiter>,
+    stacks: Vec<?TypedContinuation<WakeOutcome, GoalStep>> = Vec<?TypedContinuation<WakeOutcome, GoalStep>>.new(),
+    cursors: HashMap<WaitKey, Cursor> = HashMap<WaitKey, Cursor>.new(),
+    live: usize = 0usize,
+    recheck: bool = false,
+    running: bool = false,
     answers: Vec<Answer> = Vec<Answer>.new(),
     pub fuel: u64,
     resumed: u64 = 0u64,
+}
+
+-- Continuations borrow only the stable slab. Queue growth may move
+-- any of the scheduler's other storage while a step is parked.
+fn stack_pool(slab: *?Box<BoundedStackPool<524288usize>>) -> &slab *BoundedStackPool<524288usize> {
+    if slab is owner? do {
+        return owner.as_ptr();
+    }
+    std.panic.panic("stack requested before first submission")
 }
 
 impl LocalScheduler {
@@ -159,34 +190,33 @@ impl LocalScheduler {
         }
     }
 
-    fn pool(*self) -> &self.slab *BoundedStackPool<524288usize> {
-        if self.slab is owner? do {
-            return owner.as_ptr();
-        }
-        std.panic.panic("stack requested before first submission")
-    }
-
     pub fn active_slots(*self) -> usize {
         if self.slab is owner? do { owner.as_ptr().active_slots() } else { 0usize }
     }
 
-    pub fn pending(*self) -> usize = self.waiters.len();
+    pub fn pending(*self) -> usize = self.live.*;
+
+    fn cursor(*self, key: WaitKey) -> Cursor = self.cursors.get(key).unwrap_or(Cursor {});
+
+    fn update(*self, key: WaitKey, state: Cursor) {
+        if state.last.is_none() and state.publication.is_none() {
+            let _ = self.cursors.remove(key);
+        } else {
+            let _ = self.cursors.insert(key, state);
+        }
+    }
 
     fn waiting_for(*self, key: WaitKey) -> bool {
-        for i in self.floor.*..self.waiters.len() {
-            return true while self.waiters.get_ref(i).unwrap().key.* == key;
-        }
-        false
+        return false while self.live.* == 0usize;
+        let last? = self.cursor(key).last else { return false; }
+        last >= self.floor.*
     }
 
     fn latest(*self, key: WaitKey) -> Publication {
-        var i = self.publications.len();
-        while i != 0usize {
-            i -= 1usize;
-            let row = self.publications.get(i).unwrap();
-            return row while row.key == key;
+        if self.cursor(key).publication is i? do {
+            return self.publications.get(i).unwrap();
         }
-        Publication { key: key, generation: 0u64, failed: false }
+        Publication { key: key, generation: 0u64, failed: false, previous: null }
     }
 
     pub fn generation(*self, key: WaitKey) -> u64 = self.latest(key).generation;
@@ -213,7 +243,18 @@ impl LocalScheduler {
     fn park(*self, result: GoalStep) -> !ScheduleErr void {
         result match {
             .parked { key, observed_gen, cont } => {
-                self.waiters.push(Waiter { key: key, observed: observed_gen, cont: cont });
+                var state = self.cursor(key);
+                let slot = self.waiters.len();
+                if state.last is last? do {
+                    self.waiters[last].next.* = slot;
+                } else {
+                    state.first = slot;
+                }
+                self.waiters.push(Waiter { key: key, observed: observed_gen, previous: state.last });
+                self.stacks.push(cont);
+                self.live.* += 1usize;
+                state.last = slot;
+                let _ = self.cursors.insert(key, state);
             },
             .argument { index, value } => self.answers.push(Answer { index: index, value: value }),
             .rejected(err) => return error ScheduleErr.Rejected(err),
@@ -222,33 +263,150 @@ impl LocalScheduler {
         }
     }
 
-    -- A publication between observe and park must not lose a wakeup.
-    -- Scan again after every enqueue, including a resuspension.
-    fn progress(*self) -> !ScheduleErr void {
-        var i = self.floor.*;
-        while i < self.waiters.len() {
-            let row = self.waiters.get_ref(i).unwrap();
-            let wake? = self.wake(row.key.*, row.observed.*) else {
-                i += 1usize;
-                continue;
+    -- Unlink before resuming. A continuation may recursively park or
+    -- publish, so neither the index nor a borrowed row escapes this step.
+    fn unlink(*self, i: usize) {
+        let row = self.waiters.get(i).unwrap();
+        var state = self.cursor(row.key);
+        if row.previous is prev? do {
+            self.waiters[prev].next.* = row.next;
+        } else {
+            state.first = row.next;
+        }
+        if row.next is after? do {
+            self.waiters[after].previous.* = row.previous;
+        } else {
+            state.last = row.previous;
+        }
+        self.update(row.key, state);
+        self.live.* -= 1usize;
+        self.waiters[i].active.* = false;
+    }
+
+    fn discard_after(*self, limit: usize) {
+        while self.waiters.len() > limit {
+            let i = self.waiters.len() - 1usize;
+            if self.waiters[i].active.* {
+                self.unlink(i);
             }
+            let _ = self.stacks.pop();
+            let _ = self.waiters.pop();
+        }
+    }
+
+    -- Long chains can keep parking at the tail. Reclaim holes in a
+    -- stable pass only when they outnumber live rows, and only when
+    -- no probe or resume holds positions into this region.
+    fn compact(*self) {
+        let n = self.waiters.len();
+        return while self.floor.* != 0usize or self.running.* or n < 32usize or n / 2usize < self.live.*;
+        var dest = 0usize;
+        for i in 0usize..n {
+            let row = self.waiters.get(i).unwrap();
+            continue while not row.active;
+            if dest != i {
+                let _ = self.waiters.swap(dest, i);
+                let _ = self.stacks.swap(dest, i);
+                let state = self.cursors.get_mut(row.key.ref).unwrap();
+                if row.previous is prev? do {
+                    self.waiters[prev].next.* = dest;
+                } else {
+                    state.first.* = dest;
+                }
+                if row.next is after? do {
+                    self.waiters[after].previous.* = dest;
+                } else {
+                    state.last.* = dest;
+                }
+            }
+            dest += 1usize;
+        }
+        self.stacks.truncate(dest);
+        self.waiters.truncate(dest);
+    }
+
+    -- A notification visits only its subscribers in registration order.
+    -- Then recheck every newly parked continuation (even on another key)
+    -- against the latest generation to close the observe/park race.
+    fn progress(*self, start: usize, .published: ?WaitKey = null) -> !ScheduleErr void
+    where
+        outcomes self.mutate_outcomes(),
+    {
+        var tail = start;
+        var cursor: ?usize = null;
+        if published is key? do {
+            if self.waiting_for(key) {
+                cursor = self.cursor(key).first;
+            }
+        }
+        -- Re-entry can change the queue being traversed by the outer
+        -- resume. Re-establish registration order across all affected keys.
+        let nested = self.running.*;
+        if nested {
+            self.recheck.* = true;
+        }
+        while true {
+            if self.recheck.* {
+                self.recheck.* = false;
+                cursor = null;
+                tail = self.floor.*;
+            }
+            let i = if cursor is at? do {
+                cursor = self.waiters[at].next.*;
+                -- A resumed continuation can rejoin this very queue.
+                -- Process those registrations only during the tail pass.
+                if cursor is next? do {
+                    if next >= start {
+                        cursor = null;
+                    }
+                }
+                at
+            } else {
+                break while tail >= self.waiters.len();
+                tail += 1usize;
+                tail - 1usize
+            }
+            continue while i < self.floor.* or not self.waiters[i].active.*;
+            let row = self.waiters.get(i).unwrap();
+            let wake? = self.wake(row.key, row.observed) else { continue; }
             self.spend()!;
-            let waiter = self.waiters.remove(i).unwrap();
+            self.unlink(i);
+            -- Transfer ownership out of the slot before resuming. A
+            -- reentrant goal may resize either vector, and a repeatedly
+            -- stale goal should be able to reuse its own trailing slot.
+            let cont = if not nested and i + 1usize == self.waiters.len() {
+                let _ = self.waiters.pop();
+                tail = tail.min(i);
+                self.stacks.pop().unwrap().unwrap()
+            } else {
+                self.stacks[i].take().unwrap()
+            }
             if wake matches .producer_failed {
-                self.cancel();
                 return error ScheduleErr.ProducerFailed;
             }
-            let step = resume_goal_step(self.pool(), waiter.cont, wake);
+            self.running.* = true;
+            let step = resume_goal_step(stack_pool(self.slab), cont, wake);
+            self.running.* = nested;
             self.resumed.* += 1u64;
             self.park(step)!;
-            i = self.floor.*;
         }
+        if nested {
+            self.recheck.* = true;
+        }
+        while self.waiters.len() > self.floor.* {
+            break while self.waiters[self.waiters.len() - 1usize].active.*;
+            let _ = self.stacks.pop();
+            let _ = self.waiters.pop();
+        }
+        self.compact();
     }
 
     pub spec fn state_view(*self) -> MemoryView {
         union_view(
             self.answers.storage_view(),
             self.waiters.storage_view(),
+            self.stacks.storage_view(),
+            self.cursors.buffer(),
             self.publications.storage_view(),
         )
     }
@@ -256,27 +414,39 @@ impl LocalScheduler {
     spec fn mutate_outcomes(*self) -> MemoryEffect =
         modify(self, .external) and kill(self.state_view()) and heap_effect();
 
+    -- Finish transferring the stack lease to its queue slot before
+    -- progressing any subscriber. No step remains on the submitter frame
+    -- while a resumed goal can re-enter the scheduler.
+    fn start_goal(*self, entry: %c fn() -> #await_fact GoalStep) -> !ScheduleErr void
+    where
+        c: Type.vars.Closure,
+        outcomes self.mutate_outcomes() and modify(entry'cell) and connect(entry'cell, self),
+    {
+        if self.slab is null do {
+            -- A parked continuation must keep the same stack owner when the scheduler moves.
+            let pool = unsafe { BoundedStackPool<524288usize>.new(4usize) }! {
+                _ => return error ScheduleErr.NoStack,
+            }
+            let _ = self.slab.replace(Box<BoundedStackPool<524288usize>>.new(pool));
+        }
+        let result = run_goal_step(stack_pool(self.slab), entry);
+        self.park(result)
+    }
+
     pub fn submit(*self, entry: %c fn() -> #await_fact GoalStep) -> !ScheduleErr void
     where
         c: Type.vars.Closure,
         outcomes self.mutate_outcomes() and modify(entry'cell) and connect(entry'cell, self),
     {
         self.spend()!;
-        if self.slab is null do {
-            -- A parked continuation must keep the same stack owner when the scheduler moves.
-            let pool = unsafe { BoundedStackPool<524288usize>.new(4usize) }! {
-                _ => return error ScheduleErr.NoStack,
-            }
-            self.slab.* = Box<BoundedStackPool<524288usize>>.new(pool);
-        }
-        let result = run_goal_step(self.pool(), entry);
-        self.park(result)! {
+        let start = self.waiters.len();
+        self.start_goal(entry)! {
             err => {
                 self.cancel();
                 return error err;
             },
         }
-        self.progress()! {
+        self.progress(start)! {
             err => {
                 self.cancel();
                 return error err;
@@ -287,8 +457,14 @@ impl LocalScheduler {
     fn notify(*self, key: WaitKey, failed: bool) -> !ScheduleErr void {
         self.spend()!;
         let generation = self.generation(key) + 1u64;
-        self.publications.push(Publication { key: key, generation: generation, failed: failed });
-        self.progress()! {
+        var state = self.cursor(key);
+        let prior = state.publication;
+        state.publication = self.publications.len();
+        self.publications.push(Publication {
+            key: key, generation: generation, failed: failed, previous: prior,
+        });
+        self.update(key, state);
+        self.progress(self.waiters.len(), .published = key)! {
             err => {
                 self.cancel();
                 return error err;
@@ -308,7 +484,7 @@ impl LocalScheduler {
     where
         outcomes self.mutate_outcomes(),
     {
-        self.progress()! {
+        self.progress(self.floor.*)! {
             err => {
                 self.cancel();
                 return error err;
@@ -324,7 +500,8 @@ impl LocalScheduler {
     where
         outcomes self.mutate_outcomes(),
     {
-        self.waiters.truncate(self.floor.*);
+        self.discard_after(self.floor.*);
+        self.recheck.* = self.running.*;
     }
 
     fn checkpoint(*self) -> ScheduleMark {
@@ -333,19 +510,31 @@ impl LocalScheduler {
             publications: self.publications.len(),
             waiters: self.waiters.len(),
             floor: self.floor.*,
+            recheck: self.recheck.*,
         }
+        self.recheck.* = false;
         self.floor.* = mark.waiters;
         mark
     }
 
     fn rollback(*self, mark: ScheduleMark) {
-        self.waiters.truncate(mark.waiters);
+        self.discard_after(mark.waiters);
         self.answers.truncate(mark.answers);
-        self.publications.truncate(mark.publications);
+        while self.publications.len() > mark.publications {
+            let row = self.publications.pop().unwrap();
+            var state = self.cursor(row.key);
+            state.publication = row.previous;
+            self.update(row.key, state);
+        }
+        self.recheck.* = mark.recheck;
         self.floor.* = mark.floor;
     }
 
     fn commit(*self, mark: ScheduleMark) {
+        -- A winning probe may have published a fact watched by a
+        -- protected caller. Never resume it inside the probe itself.
+        self.recheck.* = self.recheck.* or mark.recheck
+            or (mark.waiters > mark.floor and self.publications.len() != mark.publications);
         self.floor.* = mark.floor;
     }
 }
