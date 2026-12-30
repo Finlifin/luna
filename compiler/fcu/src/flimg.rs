@@ -1141,21 +1141,28 @@ impl MappedFlimg {
             local_decl_base,
         };
 
-        // 4. Bind ImportTable (O(|imports|), tiny!).
         if let Some(fcu) = fcu {
-            let imports = mapped.import_decls()?;
-            let mut bound = Vec::with_capacity(imports.len());
-            for entry in imports {
-                let live = fcu
-                    .decls
-                    .lookup_by_stable_hash(StableDefHash128(entry.stable_def_hash))
-                    .unwrap_or(DeclId(entry.local_hint));
-                bound.push(live);
-            }
-            mapped.bound_imports = bound.into_boxed_slice();
+            mapped.bind_imports(fcu, local_decl_base)?;
         }
-
         Ok(mapped)
+    }
+
+    /// Bind a previously probed mapping to the live declaration table.
+    /// Keep its verified chunks and the original backing file even if the
+    /// cache slot has since been atomically replaced.
+    pub fn bind_imports(&mut self, fcu: &Fcu, local_decl_base: u32) -> Result<(), FlimgError> {
+        let imports = self.import_decls()?;
+        let mut bound = Vec::with_capacity(imports.len());
+        for entry in imports {
+            let live = fcu
+                .decls
+                .lookup_by_stable_hash(StableDefHash128(entry.stable_def_hash))
+                .unwrap_or(DeclId(entry.local_hint));
+            bound.push(live);
+        }
+        self.bound_imports = bound.into_boxed_slice();
+        self.local_decl_base = local_decl_base;
+        Ok(())
     }
 
     #[inline]
@@ -1539,9 +1546,14 @@ impl MappedFlimg {
             .map_err(|e| FlimgError::BodyDecodeError(format!("{e:?}")))
     }
 
+    /// Verified Section 12 bytes, as hashed in the candidate filename and package key.
+    pub fn build_observation_bytes(&self) -> Result<&[u8], FlimgError> {
+        self.verified_section(SectionId::BuildObservationsSection)
+    }
+
     /// Demand-paged read of Section 12 (`BuildObservationsSection`) for incremental revalidation.
     pub fn build_observations(&self) -> Result<Vec<BuildObservation>, FlimgError> {
-        let sec = self.verified_section(SectionId::BuildObservationsSection)?;
+        let sec = self.build_observation_bytes()?;
         decode_build_observations(sec).ok_or(FlimgError::CorruptSection(
             "invalid build observations section",
         ))

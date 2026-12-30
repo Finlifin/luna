@@ -10,7 +10,7 @@
 //!    `fcu_elab::elaborate_and_check_fcu_with_executor(..., check_mode = true, jobs)` ->
 //!    atomic `.flimg` export for every upstream package + upstream `resolve::PackageSetBase` cache.
 //! 4. Warm run (e.g., 1-line edit in leaf `main.fl`): mounts ALL unchanged upstream packages
-//!    directly via zero-copy `fcu::MappedFlimg::open_and_bind_with_base` (`fcu_elab::mount_upstream_flimg`),
+//!    directly from the validated mapping (`fcu_elab::mount_mapped_flimg`),
 //!    skipping upstream parsing, HIR lowering, elaboration, AND verification; lowers ONLY the
 //!    dirty leaf package; runs `fcu_elab::elaborate_and_check_fcu_with_executor` with
 //!    `check_mode = true` (streaming `BodyIr` drop); and releases all remaining in-flight `BodyIr`
@@ -32,7 +32,7 @@ use fcu_elab::{
     FLIMG_COMPILER_ABI_HASH, FcuElabExecutor, HirFileInput, IngestReport, PackageInput,
     PackageSource, collect_package_check_roots, default_package_flags,
     elaborate_and_check_fcu_with_executor, export_package_to_flimg_with_exec, ingest_packages_into,
-    mount_upstream_flimg,
+    mount_mapped_flimg,
 };
 use fcu_iir::{
     BehaviorAttributes, CallConv, DropGlueRoot, EnvSlotDeliveryKind, FunctionLinkAttrs,
@@ -1209,7 +1209,7 @@ fn prepare_fcu_session_once(
     let n_pkgs = graph.packages.len();
     let mut pkg_slot_keys: Vec<[u8; 32]> = vec![[0u8; 32]; n_pkgs];
     let mut selected_pkg_digests: Vec<[u8; 32]> = vec![[0u8; 32]; n_pkgs];
-    let mut candidate_flimg_paths: Vec<Option<PathBuf>> = vec![None; n_pkgs];
+    let mut candidates: Vec<Option<FlimgCandidate>> = (0..n_pkgs).map(|_| None).collect();
     let mut evicted_corrupt_flimg = false;
 
     for idx in 0..n_pkgs {
@@ -1221,7 +1221,7 @@ fn prepare_fcu_session_once(
         {
             if let Some(&prov_idx) = res_id_to_idx.get(&edge.provider)
                 && prov_idx < idx
-                && candidate_flimg_paths[prov_idx].is_none()
+                && candidates[prov_idx].is_none()
             {
                 all_deps_hit = false;
             }
@@ -1247,12 +1247,13 @@ fn prepare_fcu_session_once(
             match probe_revalidated_flimg_candidate(
                 &flimg_dir,
                 &slot_key,
+                graph.packages[idx].identity,
                 &pre_mount_instances,
                 verify_all_flimg_chunks,
             ) {
-                CandidateProbeOutcome::Hit { path, merkle_key } => {
-                    candidate_flimg_paths[idx] = Some(path);
-                    selected_pkg_digests[idx] = merkle_key;
+                CandidateProbeOutcome::Hit(candidate) => {
+                    selected_pkg_digests[idx] = candidate.image.header().pkg_merkle_key;
+                    candidates[idx] = Some(candidate);
                 }
                 CandidateProbeOutcome::Miss { evicted_corrupt } => {
                     if evicted_corrupt {
@@ -1274,9 +1275,8 @@ fn prepare_fcu_session_once(
             ) else {
                 continue;
             };
-            if candidate_flimg_paths[req_idx].is_some() && candidate_flimg_paths[prov_idx].is_none()
-            {
-                candidate_flimg_paths[req_idx] = None;
+            if candidates[req_idx].is_some() && candidates[prov_idx].is_none() {
+                candidates[req_idx] = None;
                 changed = true;
             }
         }
@@ -1285,13 +1285,15 @@ fn prepare_fcu_session_once(
         }
     }
 
-    let upstream_flimg_paths: Vec<Option<PathBuf>> =
-        candidate_flimg_paths[..upstream_count].to_vec();
-    let primary_flimg_path: Option<PathBuf> = candidate_flimg_paths[primary_idx].clone();
+    let upstream_hits: Vec<_> = candidates[..upstream_count]
+        .iter()
+        .map(Option::is_some)
+        .collect();
+    let primary_hit = candidates[primary_idx].is_some();
     let upstream_resolve_key =
         compute_upstream_resolve_key(&graph, &selected_pkg_digests, upstream_count);
     let discover_ms = elapsed_ms(t_disc);
-    let all_upstream_flimg_hit = upstream_flimg_paths.iter().all(|p| p.is_some());
+    let all_upstream_flimg_hit = upstream_hits.iter().all(|&hit| hit);
 
     // Check cached upstream `resolve::PackageSetBase` (`.flres`).
     let flres_path = flimg_dir.join(format!(
@@ -1611,7 +1613,7 @@ fn prepare_fcu_session_once(
 
     let mut lowered_packages: Vec<LoweredPackage> = Vec::new();
     for pkg_idx in 0..graph.packages.len() {
-        let is_cached_hit = candidate_flimg_paths[pkg_idx].is_some();
+        let is_cached_hit = candidates[pkg_idx].is_some();
         if is_cached_hit {
             // Skip HIR lowering completely for revalidated `.flimg` hits!
             continue;
@@ -1718,27 +1720,31 @@ fn prepare_fcu_session_once(
         Some(pkg_scope.owner_def.index)
     };
 
-    // First mount all revalidated `.flimg` hits in topological order via zero-copy `open_and_bind_with_base`!
-    for pkg_idx in 0..graph.packages.len() {
-        if let Some(flimg_path) = &candidate_flimg_paths[pkg_idx] {
+    // First mount all revalidated `.flimg` hits in topological order from their original mappings.
+    for (pkg_idx, candidate) in candidates.into_iter().enumerate() {
+        if let Some(FlimgCandidate {
+            path: flimg_path,
+            image,
+        }) = candidate
+        {
             let pkg = &graph.packages[pkg_idx];
             let is_primary = pkg_idx == primary_idx;
             let flags = default_package_flags(&pkg.name, is_primary, !is_primary);
             let def_binding =
                 pkg_def_base_for(pkg.resolution_id).map(|def_base| (pkg.resolution_id, def_base));
-            let fcu_pkg_id = match mount_upstream_flimg(
+            let fcu_pkg_id = match mount_mapped_flimg(
                 &mut fcu,
                 &pkg.name,
                 pkg.identity,
                 flags,
                 selected_pkg_digests[pkg_idx],
-                flimg_path,
+                image,
                 def_binding,
                 &mut ingest_report,
             ) {
                 Ok(id) => id,
                 Err(e) => {
-                    let _ = fs::remove_file(flimg_path);
+                    let _ = fs::remove_file(&flimg_path);
                     let _ = fs::remove_file(&flres_path);
                     if !verify_all_flimg_chunks {
                         return Err(SessionPrepError::CorruptFlimgCache);
@@ -1895,7 +1901,7 @@ fn prepare_fcu_session_once(
 
     // 6a. Elaborate & verify each uncached upstream package in topological order, then write its `.flimg`.
     for pkg_idx in 0..upstream_count {
-        if upstream_flimg_paths[pkg_idx].is_some() {
+        if upstream_hits[pkg_idx] {
             continue;
         }
         let Some(fcu_pkg_id) = pkg_idx_to_fcu_id[pkg_idx] else {
@@ -1928,11 +1934,7 @@ fn prepare_fcu_session_once(
             pkg_slot_keys[pkg_idx] = slot_key;
             let obs = fcu.build_observations.observations_for_pkg(fcu_pkg_id);
             let obs_digest = Sha256::digest(&fcu::encode_build_observations(&obs));
-            let mut merkle_h = Sha256::new();
-            merkle_h.update(b"flurry-flimg-cand-v5:");
-            merkle_h.update(&slot_key);
-            merkle_h.update(&obs_digest);
-            let cand_merkle = merkle_h.finalize();
+            let cand_merkle = flimg_candidate_key(&slot_key, &obs_digest);
             selected_pkg_digests[pkg_idx] = cand_merkle;
 
             let mut builder = {
@@ -1969,7 +1971,7 @@ fn prepare_fcu_session_once(
     // Every upstream package must either have passed the probe or
     // completed verification and publication in this session.
     if let Some(encoded) = pending_resolve
-        && written_flimg_paths.len() == upstream_flimg_paths.iter().filter(|p| p.is_none()).count()
+        && written_flimg_paths.len() == upstream_hits.iter().filter(|&&hit| !hit).count()
     {
         let digest = compute_upstream_resolve_key(&graph, &selected_pkg_digests, upstream_count);
         let path = flimg_dir.join(format!("{}.flres", flurry_hash::hex_encode(&digest)));
@@ -2018,7 +2020,7 @@ fn prepare_fcu_session_once(
     // 6b. Elaborate & verify the primary package (skipping recomputation on a revalidated `.flimg` hit!).
     let primary_fcu_id = pkg_idx_to_fcu_id[primary_idx]
         .ok_or_else(|| "primary package missing from FCU".to_string())?;
-    if primary_flimg_path.is_none() {
+    if !primary_hit {
         let primary_roots = collect_package_check_roots(&fcu, primary_fcu_id);
         total_roots_scheduled += primary_roots.len();
         let primary_report =
@@ -2056,11 +2058,7 @@ fn prepare_fcu_session_once(
             )?;
             let obs = fcu.build_observations.observations_for_pkg(primary_fcu_id);
             let obs_digest = Sha256::digest(&fcu::encode_build_observations(&obs));
-            let mut merkle_h = Sha256::new();
-            merkle_h.update(b"flurry-flimg-cand-v5:");
-            merkle_h.update(&slot_key);
-            merkle_h.update(&obs_digest);
-            let cand_merkle = merkle_h.finalize();
+            let cand_merkle = flimg_candidate_key(&slot_key, &obs_digest);
 
             let mut builder = {
                 let _t = crate::timings::phase("fcu.flimg_export");
@@ -6911,23 +6909,40 @@ fn flimg_slot_dir(flimg_dir: &Path, slot_key: &[u8; 32]) -> PathBuf {
         .join(flurry_hash::hex_encode(slot_key))
 }
 
+fn flimg_candidate_key(slot_key: &[u8; 32], obs_digest: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"flurry-flimg-cand-v5:");
+    h.update(slot_key);
+    h.update(obs_digest);
+    h.finalize()
+}
+
+fn flimg_candidate_filename(obs_digest: &[u8; 32]) -> String {
+    format!("{}.flimg", flurry_hash::hex_encode(obs_digest))
+}
+
 fn flimg_slot_candidate_path(
     flimg_dir: &Path,
     slot_key: &[u8; 32],
     obs_digest: &[u8; 32],
 ) -> PathBuf {
-    flimg_slot_dir(flimg_dir, slot_key)
-        .join(format!("{}.flimg", flurry_hash::hex_encode(obs_digest)))
+    flimg_slot_dir(flimg_dir, slot_key).join(flimg_candidate_filename(obs_digest))
+}
+
+struct FlimgCandidate {
+    path: PathBuf,
+    image: Box<fcu::MappedFlimg>,
 }
 
 enum CandidateProbeOutcome {
-    Hit { path: PathBuf, merkle_key: [u8; 32] },
+    Hit(FlimgCandidate),
     Miss { evicted_corrupt: bool },
 }
 
 fn probe_revalidated_flimg_candidate(
     flimg_dir: &Path,
     slot_key: &[u8; 32],
+    package_identity: u64,
     instances: &fcu::BuildInstanceTable,
     verify_all_chunks: bool,
 ) -> CandidateProbeOutcome {
@@ -6945,33 +6960,40 @@ fn probe_revalidated_flimg_candidate(
 
     let mut evicted_corrupt = false;
     for path in cand_paths {
-        match fcu::MappedFlimg::open_standalone(&path) {
-            Ok(mapped)
-                if mapped.header().format_version == fcu::FLIMG_FORMAT_VERSION
-                    && mapped.header().compiler_abi_hash == FLIMG_COMPILER_ABI_HASH =>
-            {
-                if verify_all_chunks && mapped.verify_all_chunks().is_err() {
-                    let _ = fs::remove_file(&path);
-                    evicted_corrupt = true;
-                    continue;
+        let candidate = fcu::MappedFlimg::open_standalone(&path)
+            .ok()
+            .and_then(|mapped| {
+                let header = mapped.header();
+                if header.format_version != fcu::FLIMG_FORMAT_VERSION
+                    || header.compiler_abi_hash != FLIMG_COMPILER_ABI_HASH
+                    || header.package_identity != package_identity
+                {
+                    return None;
                 }
-                match mapped.build_observations() {
-                    Ok(obs) => {
-                        if fcu::revalidate_build_observations(&obs, instances) {
-                            let merkle_key = mapped.header().pkg_merkle_key;
-                            return CandidateProbeOutcome::Hit { path, merkle_key };
-                        }
-                    }
-                    Err(_) => {
-                        let _ = fs::remove_file(&path);
-                        evicted_corrupt = true;
-                    }
+                let bytes = mapped.build_observation_bytes().ok()?;
+                let digest = Sha256::digest(bytes);
+                let merkle_key = flimg_candidate_key(slot_key, &digest);
+                if header.pkg_merkle_key != merkle_key
+                    || path.file_name()?.to_str()? != flimg_candidate_filename(&digest)
+                {
+                    return None;
                 }
-            }
-            _ => {
-                let _ = fs::remove_file(&path);
-                evicted_corrupt = true;
-            }
+                if verify_all_chunks {
+                    mapped.verify_all_chunks().ok()?;
+                }
+                let obs = fcu::decode_build_observations(bytes)?;
+                Some((Box::new(mapped), obs))
+            });
+        let Some((image, obs)) = candidate else {
+            // Only unlink the misplaced slot entry. Other slots and the object
+            // store may share this inode.
+            let _ = fs::remove_file(&path);
+            evicted_corrupt = true;
+            continue;
+        };
+        // A well-formed sibling for another configuration must remain available.
+        if fcu::revalidate_build_observations(&obs, instances) {
+            return CandidateProbeOutcome::Hit(FlimgCandidate { path, image });
         }
     }
     CandidateProbeOutcome::Miss { evicted_corrupt }
@@ -7166,7 +7188,8 @@ pub(crate) fn prepare_config_eval_session(
     );
 
     let mut selected_pkg_digests: Vec<[u8; 32]> = vec![[0u8; 32]; graph.packages.len()];
-    let mut upstream_flimg_paths: Vec<Option<PathBuf>> = vec![None; sysroot_count];
+    let mut upstream_candidates: Vec<Option<FlimgCandidate>> =
+        (0..sysroot_count).map(|_| None).collect();
     for idx in 0..sysroot_count {
         let mut deps_ok = true;
         for edge in graph
@@ -7176,7 +7199,7 @@ pub(crate) fn prepare_config_eval_session(
         {
             if let Some(&prov_idx) = res_id_to_idx.get(&edge.provider)
                 && prov_idx < idx
-                && upstream_flimg_paths[prov_idx].is_none()
+                && upstream_candidates[prov_idx].is_none()
             {
                 deps_ok = false;
             }
@@ -7194,16 +7217,15 @@ pub(crate) fn prepare_config_eval_session(
         )?;
         selected_pkg_digests[idx] = slot_key;
         if deps_ok {
-            if let CandidateProbeOutcome::Hit { path, merkle_key } =
-                probe_revalidated_flimg_candidate(
-                    &flimg_dir,
-                    &slot_key,
-                    &pre_mount_instances,
-                    false,
-                )
-            {
-                upstream_flimg_paths[idx] = Some(path);
-                selected_pkg_digests[idx] = merkle_key;
+            if let CandidateProbeOutcome::Hit(candidate) = probe_revalidated_flimg_candidate(
+                &flimg_dir,
+                &slot_key,
+                graph.packages[idx].identity,
+                &pre_mount_instances,
+                false,
+            ) {
+                selected_pkg_digests[idx] = candidate.image.header().pkg_merkle_key;
+                upstream_candidates[idx] = Some(candidate);
             }
         }
     }
@@ -7218,10 +7240,10 @@ pub(crate) fn prepare_config_eval_session(
             };
             if req_idx < sysroot_count
                 && prov_idx < sysroot_count
-                && upstream_flimg_paths[req_idx].is_some()
-                && upstream_flimg_paths[prov_idx].is_none()
+                && upstream_candidates[req_idx].is_some()
+                && upstream_candidates[prov_idx].is_none()
             {
-                upstream_flimg_paths[req_idx] = None;
+                upstream_candidates[req_idx] = None;
                 changed = true;
             }
         }
@@ -7230,7 +7252,8 @@ pub(crate) fn prepare_config_eval_session(
         }
     }
 
-    let all_upstream_flimg_hit = upstream_flimg_paths.iter().all(|p| p.is_some());
+    let upstream_hits: Vec<_> = upstream_candidates.iter().map(Option::is_some).collect();
+    let all_upstream_flimg_hit = upstream_hits.iter().all(|&hit| hit);
     let upstream_resolve_key =
         compute_upstream_resolve_key(&graph, &selected_pkg_digests, sysroot_count);
     let flres_path = flimg_dir.join(format!(
@@ -7448,19 +7471,19 @@ pub(crate) fn prepare_config_eval_session(
         Some(pkg_scope.owner_def.index)
     };
 
-    for pkg_idx in 0..sysroot_count {
-        if let Some(flimg_path) = &upstream_flimg_paths[pkg_idx] {
+    for (pkg_idx, candidate) in upstream_candidates.into_iter().enumerate() {
+        if let Some(FlimgCandidate { image, .. }) = candidate {
             let pkg = &graph.packages[pkg_idx];
             let flags = default_package_flags(&pkg.name, false, true);
             let def_binding =
                 pkg_def_base_for(pkg.resolution_id).map(|def_base| (pkg.resolution_id, def_base));
-            let fcu_pkg_id = mount_upstream_flimg(
+            let fcu_pkg_id = mount_mapped_flimg(
                 &mut fcu,
                 &pkg.name,
                 pkg.identity,
                 flags,
                 selected_pkg_digests[pkg_idx],
-                flimg_path,
+                image,
                 def_binding,
                 &mut ingest_report,
             )
@@ -7482,7 +7505,7 @@ pub(crate) fn prepare_config_eval_session(
     }
     let mut lowered_pkgs: Vec<(usize, Vec<CfgLoweredFile>)> = Vec::new();
     for pkg_idx in 0..graph.packages.len() {
-        if pkg_idx < sysroot_count && upstream_flimg_paths[pkg_idx].is_some() {
+        if pkg_idx < sysroot_count && upstream_hits[pkg_idx] {
             continue;
         }
         let vfs_slot = pkg_idx - parse_start_idx;
@@ -7639,7 +7662,7 @@ pub(crate) fn prepare_config_eval_session(
     // directory, so verified base images can serve later manifests without
     // ever consulting or populating the persistent cache.
     for pkg_idx in 0..sysroot_count {
-        if upstream_flimg_paths[pkg_idx].is_some() {
+        if upstream_hits[pkg_idx] {
             continue;
         }
         let Some(fcu_pkg_id) = pkg_idx_to_fcu_id[pkg_idx] else {
@@ -7662,11 +7685,7 @@ pub(crate) fn prepare_config_eval_session(
             )?;
             let obs = fcu.build_observations.observations_for_pkg(fcu_pkg_id);
             let obs_digest = Sha256::digest(&fcu::encode_build_observations(&obs));
-            let mut merkle_h = Sha256::new();
-            merkle_h.update(b"flurry-flimg-cand-v5:");
-            merkle_h.update(&slot_key);
-            merkle_h.update(&obs_digest);
-            let cand_merkle = merkle_h.finalize();
+            let cand_merkle = flimg_candidate_key(&slot_key, &obs_digest);
             selected_pkg_digests[pkg_idx] = cand_merkle;
             let pkg_def_base = pkg_def_base_for(graph.packages[pkg_idx].resolution_id);
             let mut builder = export_package_to_flimg_with_exec(

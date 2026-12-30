@@ -3847,11 +3847,7 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
     builder
 }
 
-/// Mount an immutable `.flimg` package directly into `fcu` via zero-copy `MappedFlimg::open_and_bind_with_base`!
-///
-/// Must be called in topological upstream order before ingesting dirty/source packages so
-/// `ImportTable` bindings resolve against already-mounted upstream `StableDefHash128`s and
-/// `report.def_to_decl` carries every upstream `resolve::DefId -> DeclId` binding.
+/// Open a package from disk and mount it in upstream order.
 pub fn mount_upstream_flimg(
     fcu: &mut Fcu,
     name: &str,
@@ -3862,17 +3858,48 @@ pub fn mount_upstream_flimg(
     def_binding: Option<(u32, u32)>,
     report: &mut IngestReport,
 ) -> Result<PackageId, FlimgError> {
-    let local_decl_base = fcu.decls.decl_count();
-    let flimg = Arc::new(MappedFlimg::open_and_bind_with_base(
-        path,
-        Some(fcu),
-        local_decl_base,
-    )?);
+    mount_mapped_flimg(
+        fcu,
+        name,
+        semantic_id,
+        flags,
+        merkle_key,
+        Box::new(MappedFlimg::open_standalone(path)?),
+        def_binding,
+        report,
+    )
+}
 
+/// Mount the same immutable package selected during cache revalidation.
+/// Must be called in topological upstream order before ingesting dirty/source packages so
+/// `ImportTable` bindings resolve against already-mounted upstream `StableDefHash128`s and
+/// `report.def_to_decl` carries every upstream `resolve::DefId -> DeclId` binding.
+pub fn mount_mapped_flimg(
+    fcu: &mut Fcu,
+    name: &str,
+    semantic_id: u64,
+    flags: PackageFlags,
+    merkle_key: [u8; 32],
+    mut flimg: Box<MappedFlimg>,
+    def_binding: Option<(u32, u32)>,
+    report: &mut IngestReport,
+) -> Result<PackageId, FlimgError> {
     // Reject stale `.flimg` images from an older ABI hash cleanly.
     if flimg.header().compiler_abi_hash != FLIMG_COMPILER_ABI_HASH {
         return Err(FlimgError::CorruptSection("compiler ABI hash mismatch"));
     }
+
+    // Validate this mapping before publishing any part of the package.
+    if flimg.header().package_identity != semantic_id || flimg.header().pkg_merkle_key != merkle_key
+    {
+        return Err(FlimgError::CorruptSection(
+            "package identity or key mismatch",
+        ));
+    }
+    let obs = flimg.build_observations()?;
+    let local_decl_base = fcu.decls.decl_count();
+    flimg.bind_imports(fcu, local_decl_base)?;
+    let flimg: Arc<MappedFlimg> = flimg.into();
 
     let (modules, records) = decode_semantic_meta_blob(
         flimg
@@ -3905,9 +3932,7 @@ pub fn mount_upstream_flimg(
         fcu.protocols.builtin_implementation_packages.insert(pkg_id);
     }
 
-    if let Ok(obs) = flimg.build_observations() {
-        fcu.build_observations.record_pkg_batch(pkg_id, &obs);
-    }
+    fcu.build_observations.record_pkg_batch(pkg_id, &obs);
 
     let local_decl_count = flimg.header().sections[SectionId::DeclTable as usize].elem_count;
     let file_id = FileId(fcu.hir.file_count() as u32);

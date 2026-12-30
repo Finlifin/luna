@@ -1465,3 +1465,95 @@ fn project_discovery_consumes_each_manifest_once_and_refreshes_on_edit() {
     );
     assert_eq!(edited.nodes[0].config.version.as_deref(), Some("0.1.1"));
 }
+
+#[test]
+fn p19_stage_b_warm_build_rejects_misplaced_flimg_e2e() {
+    let dir = TempDir::new("misplaced_flimg");
+    let cache = dir.path().join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    let app = dir.path().join("app/package.fl");
+    let dep = dir.path().join("dep/src/lib.fl");
+    write_file(
+        &dir.path().join("dep/package.fl"),
+        "use build.package.Package;\npub const PACKAGE = Package { name: \"dep\" };\n",
+    );
+    write_file(
+        &app,
+        r#"
+use build.package.{Dependency, Package, PackageKind, Source};
+pub const PACKAGE = Package {
+    name: "app",
+    kind: PackageKind.binary_app,
+    dependencies: [Dependency { alias: "dep", source: Source.path("../dep") }],
+};
+"#,
+    );
+    write_file(
+        &dir.path().join("app/src/main.fl"),
+        "pub fn main() -> i32 { dep.ANSWER }\n",
+    );
+    let check = || {
+        let report = check_path_fcu(&app, &sysroot_dir(), &cache, 4).unwrap();
+        assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+        report
+    };
+    let publish = |value: i32| {
+        write_file(&dep, &format!("pub const ANSWER: i32 = {value}i32;\n"));
+        check()
+            .written_flimg_paths
+            .into_iter()
+            .find(|path| {
+                fcu::MappedFlimg::open_standalone(path)
+                    .unwrap()
+                    .header()
+                    .package_identity
+                    == fcu_elab::ingest::stable_pkg_semantic_id("dep")
+            })
+            .expect("new dep candidate")
+    };
+    let old = publish(17);
+    let current = publish(42);
+    assert_ne!(old.parent(), current.parent());
+    assert_eq!(old.file_name(), current.file_name());
+
+    // A bad filename sorts before the good candidate in the same slot.
+    let stray = current.with_file_name(format!("{}.flimg", "0".repeat(64)));
+    fs::hard_link(&current, &stray).unwrap();
+    let warm = check();
+    assert!(warm.mounted_flimg_packages.iter().any(|p| p == "dep"));
+    assert!(!stray.exists());
+
+    // Wrong source slot, same package and observations, valid image. Never
+    // overwrite an inode shared with the content-addressed object store.
+    let old_bytes = fs::read(&old).unwrap();
+    let current_key = fcu::MappedFlimg::open_standalone(&current)
+        .unwrap()
+        .header()
+        .pkg_merkle_key;
+    fs::remove_file(&current).unwrap();
+    fs::hard_link(&old, &current).unwrap();
+    let bin = dir.path().join("app_bin");
+    build_path_fcu(
+        &app,
+        &sysroot_dir(),
+        &cache,
+        &bin,
+        FcuBuildOptions {
+            // Use the same feature set as check_path_fcu so this build
+            // must probe the deliberately replaced dependency slot.
+            target_spec: Some(fcu::FcuTargetSpec::host()),
+            ..FcuBuildOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(Command::new(&bin).status().unwrap().code(), Some(42));
+    assert_eq!(fs::read(&old).unwrap(), old_bytes);
+    assert_eq!(
+        fcu::MappedFlimg::open_standalone(&current)
+            .unwrap()
+            .header()
+            .pkg_merkle_key,
+        current_key
+    );
+    assert!(check().mounted_flimg_packages.iter().any(|p| p == "dep"));
+}
