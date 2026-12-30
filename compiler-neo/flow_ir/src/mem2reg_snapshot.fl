@@ -227,7 +227,11 @@ where use std.mem.alloc_binding
     let nid? = FlowNodeId.from_index(source.slot_index()) else { return false; }
     let hot? = graph.hot_row(nid) else { return false; }
     return false while hot.flags.is_dead or hot.flags.is_volatile;
-    return true while hot.op == .stack_slot and hot.data >= bytes.as(u64);
+    -- A direct transfer between stack slots has two private access sets.
+    -- Leave it to the construction/slot-copy passes, which check the source
+    -- stores too. Splitting the destination alone would turn the transfer
+    -- into partial reads of the source on the destination's state chain.
+    return false while hot.op == .stack_slot;
     return true while is_sroa_projection_op(hot.op);
     if hot.op == .mem_load or hot.op == .field_get {
         let pkt? = graph.decode_packet(nid) else { return false; }
@@ -289,6 +293,14 @@ where use std.mem.alloc_binding
                 or pkt.val_in.len_usize() != 1usize
                 or pkt.val_out_tys.len_usize() != 1usize;
             let addr? = graph.packet_val_in(pkt, 0usize) else { continue; }
+            -- The preceding copy-field pass owns whole-slot reloads. It
+            -- checks the slot and snapshot together, including escapes,
+            -- full byte coverage and the source's readable extent across
+            -- control edges. A field-only scan cannot recover those proofs.
+            if disp == 0u32 and addr.is_node_out() {
+                let base = graph.hot_row(FlowNodeId.from_index(addr.slot_index()).unwrap()).unwrap();
+                continue while base.op == .stack_slot and base.data == size.as(u64);
+            }
             let (simple, state) = single_state_chain_exact(graph, nid);
             continue while not simple;
             let chain? = state else { continue; }

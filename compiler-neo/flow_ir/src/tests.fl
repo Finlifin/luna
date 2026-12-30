@@ -17071,8 +17071,27 @@ test mem2reg_private_transfer_requires_complete_unobserved_construction {
         expect_flow_void(g.try_update_region_row(root, row));
         let report = promote_stack_slots_to_ssa(g.ref).unwrap();
         verify_flow_graph(g.ref).unwrap();
+        let forwarded = mode == 0usize or mode == 8usize;
+        let expected_stores = if mode == 9usize { 5u32 } else { forwarded.select(1u32, 0u32) }
+        let slot_dead = g.flags_of(slot).unwrap().is_dead;
+        let copy_dead = g.flags_of(copy).unwrap().is_dead;
+        if
+            report.stores_eliminated != expected_stores
+                or ((mode == 8usize or mode == 9usize) and report.loads_eliminated != 1u32)
+                or slot_dead != (mode == 0usize or mode == 9usize)
+                or copy_dead != (forwarded or mode == 9usize)
+        {
+            std.fmt.eprintln(
+                "private transfer mode={} stores={} loads={} slot_dead={} copy_dead={}",
+                mode,
+                report.stores_eliminated,
+                report.loads_eliminated,
+                slot_dead,
+                copy_dead,
+            );
+        }
+        std.panic.assert_eq(report.stores_eliminated, expected_stores);
         if mode == 9usize {
-            std.panic.assert_eq(report.stores_eliminated, 5u32);
             std.panic.assert_eq(report.loads_eliminated, 1u32);
             std.panic.assert(g.flags_of(slot).unwrap().is_dead);
             std.panic.assert(g.flags_of(copy).unwrap().is_dead);
@@ -17080,8 +17099,6 @@ test mem2reg_private_transfer_requires_complete_unobserved_construction {
             std.panic.assert_eq(g.extra_word(results.start_usize()).unwrap(), values[2usize].*.raw_u32());
             continue;
         }
-        let forwarded = mode == 0usize or mode == 8usize;
-        std.panic.assert_eq(report.stores_eliminated, forwarded.select(1u32, 0u32));
         std.panic.assert_eq(g.flags_of(slot).unwrap().is_dead, mode == 0usize);
         std.panic.assert_eq(g.flags_of(copy).unwrap().is_dead, forwarded);
         if mode == 8usize {
@@ -18047,6 +18064,22 @@ test mem2reg_private_copy_fields_across_terminating_switch {
         let report = promote_stack_slots_to_ssa(g.ref).unwrap();
         verify_flow_graph(g.ref).unwrap();
         let split = mode == 0usize or mode == 6usize;
+        let slot_dead = g.flags_of(slot).unwrap().is_dead;
+        let load_dead = g.flags_of(load).unwrap().is_dead;
+        if
+            slot_dead != split
+                or load_dead != split
+                or (split and (report.phi_merges_created != 2u32 or report.stores_eliminated != 2u32))
+        {
+            std.fmt.eprintln(
+                "private switch mode={} stores={} merges={} slot_dead={} load_dead={}",
+                mode,
+                report.stores_eliminated,
+                report.phi_merges_created,
+                slot_dead,
+                load_dead,
+            );
+        }
         std.panic.assert_eq(g.flags_of(slot).unwrap().is_dead, split);
         std.panic.assert_eq(g.flags_of(load).unwrap().is_dead, split);
         if split {
