@@ -733,6 +733,7 @@ impl ManifestGraphBuilder {
         .cycle_path: ?*String = null,
     ) -> !ManifestErr WorkspaceGraph
     where
+        requires separated(self, cycle_path'reach),
         outcomes
             modify(self, cycle_path)
                 and kill(self'reach, cycle_path_view(cycle_path))
