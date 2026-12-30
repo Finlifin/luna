@@ -120,6 +120,8 @@ python3 -B formal/capture/test_record.py
 
 [Located.lower](Flurry/Neo/Lower/Located.lean) 在原有标量构图器上交付诊断位置和区域纯度，重新检查整图。对于无调用、无内存效应、无资源动作且没有易失访问的运行时标量叶函数，从 P5 起按 [验证器的控制规则](../compiler-neo/verify/src/purity_stack.fl) 限制纯度。该片段依赖 IIR 中已有的行为事实，尚未重建前端验证证书。缺少摘要时的回退规则与使用证书的路径分开建模。[recorded_lower](Flurry/Neo/Recorded/Located.lean) 重建了加法和恒等函数在两个架构上的优化前整图。加法的源位置来自 IIR 第 2 行，根区域为 P4。
 
+[DeadUnit.validate](Flurry/Neo/FlowOpt/DeadUnit.lean) 从优化前图自行读取调度表、算术行与末尾返回。它检查单区域的首个 const_unit 未被读取，并要求优化后仅改变该节点的 dead 位、调度与失效 epoch。[ScalarRun.run](Flurry/Neo/FlowOpt/ScalarRun.lean) 逐步证明余下任意长度的标量算术和返回，保留首次失败原因、内存和轨迹。证明允许时钟和寄存器文件不同，因此检查器排除了时钟读取、弱原子操作和其他服务调用。[实测应用与拒绝例](Flurry/Neo/Recorded/Optimized.lean) 覆盖恒等函数与加法，保留整图冷列比较。该结论覆盖两个采集点之间的净变化，未推断中间各个 pass 的图。
+
 要重采集并比较全部受版本控制的样例，可在仓库根目录运行以下命令。可选参数 `--sysroot-cache DIR` 指向一个含各目标配套镜像的只读缓存目录。检查器每次编译使用独立的临时工程缓存。它不会运行生成的程序。
 
 ```sh

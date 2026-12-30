@@ -64,3 +64,10 @@ run_cmd do
 #print axioms Flurry.Neo.Lower.Located.sound
 #print axioms Flurry.Neo.Recorded.leaf_located
 #print axioms Flurry.Neo.Recorded.Sum.recorded_lower
+#print axioms Flurry.Neo.FlowOpt.ScalarRun.run
+#print axioms Flurry.Neo.FlowOpt.DeadUnit.sound
+#print axioms Flurry.Neo.Recorded.leaf_preserved
+#print axioms Flurry.Neo.Recorded.Sum.through_middle
+#print axioms Flurry.Neo.Recorded.Sum.reject_new_operand
+#print axioms Flurry.Neo.Recorded.Sum.reject_cold_change
+#print axioms Flurry.Neo.Recorded.reject_live
