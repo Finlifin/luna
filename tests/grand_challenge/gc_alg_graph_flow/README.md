@@ -146,7 +146,7 @@ Bellman–Ford 校验，最坏额外耗时 O(VE)。`MinCostFlow.certify` 也接�
 每组用基数乘 100 加权值，按千进制拼接成 `207315`。
 随机种子 6，500 步逐例枚举候选集合及非空子集，独立检查环、重色和线性相关性。
 
-[编译期协议复现](../../../issues/gc-matroid-comptime/README.md) 记录了用位置类型形参
+[编译期协议复现](../../../issues/0440-comptime-type-parameter-loses-trait-implementation/README.md) 记录了用位置类型形参
 调用两相协议时的 E2503。金样例使用带 trait 约束的类型子句完成同一协议的泛型分派。
 
 ## ALG-007 · Lengauer–Tarjan 支配树与不可约 CFG 节点分裂

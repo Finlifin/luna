@@ -339,7 +339,7 @@ test finalizing_after_discovery_matches_immediate_optimization_hashes {
 }
 
 test void_direct_effect_inline_with_unit_return_verifies {
-    -- gc-sms-inline-return parity: inlining a direct void effect handler into a
+    -- Issue 0450: inlining a direct void effect handler into a
     -- void computation must produce a valid unit instruction and pass IIR verification.
     var pool = SemanticPool.new();
     let void_ty = TypeId.from_term(pool.ref, TermId.ty_void).unwrap();
@@ -365,7 +365,7 @@ test void_direct_effect_inline_with_unit_return_verifies {
 }
 
 test is_void_term_and_void_unit_effect_inlining_unwrap_computation_and_empty_error_result {
-    -- gc-sms-inline-return parity: `is_void_term` must unwrap `Computation` and
+    -- Issue 0450: `is_void_term` must unwrap `Computation` and
     -- empty `ErrorResult`, and `inline_effects` must inline void/unit-compatible
     -- handlers without failing IIR verification.
     var pool = SemanticPool.new();
@@ -434,7 +434,7 @@ test effect_inlining_cannot_promote_fallthrough_to_divergence {
 }
 
 test remap_type_ref_env_remaps_local_field_rigid_bound_and_keeps_globals {
-    -- gc-blossom-inline-owner parity: inlining must remap `local_slot`, `field_proj`,
+    -- Issue 0449: inlining must remap `local_slot`, `field_proj`,
     -- `rigid_param`, and depth-0 `bound_var` atoms onto destination locals/globals while
     -- leaving `global_addr` and empty environments untouched.
     var pool = SemanticPool.new();

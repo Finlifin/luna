@@ -476,7 +476,7 @@ test closed_identity_decisions_preserve_distinct_carriers {
 }
 
 test instance_evaluates_recursive_comptime_arithmetic_width_div_two {
-    -- gc-veb-recursive-width parity: evaluate comptime integer arithmetic (`width / 2`,
+    -- Issue 0432: evaluate comptime integer arithmetic (`width / 2`,
     -- `width <= 1`, `width == 2`), bitwise shifts (`bitvec` slice + concat), and recursive
     -- `pure comptime fn` helper calls through the unified `luna_comptime` VM!
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());

@@ -2246,7 +2246,7 @@ test cross_allocator_env_param_maps_exact_hole_without_tail_fallback {
 }
 
 test default_alloc_unit_preserves_local_runtime_env_and_option_case_env_count {
-    -- gc-bdd-optional-abi / gc-gsam-niche parity:
+    -- Issues 0444 and 0445:
     -- 1. A unit specialized with a global runtime env (DefaultAllocator) must keep a
     --    separate local-backed RuntimeAtom::local_slot env intact (never clobbering it
     --    with the global singleton id).
@@ -2402,7 +2402,7 @@ test default_alloc_unit_preserves_local_runtime_env_and_option_case_env_count {
 }
 
 test discrete_tag_enum_variant_index_preserves_encoding_and_ordinal_mapping {
-    -- gc-discrete-equality parity: `^attrs.layout.discrete_tag` enum with non-zero
+    -- Issue 0442: `^attrs.layout.discrete_tag` enum with non-zero
     -- raw tags (1..=4) lowers `enum_variant_index`, records the nominal in `ir.nominals`,
     -- and maps raw tags 1..=4 to 0-based variant ordinals 0..4 via `EnumRepr`.
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
@@ -2474,7 +2474,7 @@ test discrete_tag_enum_variant_index_preserves_encoding_and_ordinal_mapping {
 }
 
 test mixed_global_and_local_runtime_env_folds_global_and_preserves_local_hole {
-    -- gc-bdd-optional-abi / gc-gsam-niche parity: a TypeRef carrying both a
+    -- Issues 0444 and 0445: a TypeRef carrying both a
     -- unit-owned global singleton quote and a local-backed runtime atom must
     -- fold the global into `runtime_global_addr` and renumber the local hole to 0.
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
@@ -2577,7 +2577,7 @@ test mixed_global_and_local_runtime_env_folds_global_and_preserves_local_hole {
 }
 
 test large_array_literal_and_repeated_callee_lowering_verifies {
-    -- gc-array-footprint & lowering speed parity: large array construction (256 elems)
+    -- Issue 0464 and lowering speed: large array construction (256 elems)
     -- plus repeated calls to the same callee exercise pre-reserved packets, `resolve_cache`,
     -- `static_pos_cache`, and small-block fast paths cleanly.
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());

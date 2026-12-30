@@ -26,8 +26,8 @@ Wave 1 至 5 分别有 25、27、37、37、24 项。只有已接线的包才列�
 | [科学计算与连续优化](gc_alg_scientific/README.md) | ALG-041、ALG-042、ALG-043、ALG-044、ALG-045、ALG-046、ALG-047、ALG-048、ALG-049、ALG-050 |
 | [并发结构](gc_ds_concurrent/README.md) | DS-38、DS-39、DS-40、DS-41、DS-42、DS-43、DS-44 |
 
-清单中有 26 项要求 [F13 优化属性](../../issues/gc-wavelet-pipeline/README.md)。本次选中且实际挂起的编号见矩阵报告的 `deferred_features`。
-[Stage-1 签名检查](../../issues/gc-stage1-sysroot/README.md) 影响多后端验证。
+清单中有 26 项要求 [F13 优化属性](../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md)。本次选中且实际挂起的编号见矩阵报告的 `deferred_features`。
+[Stage-1 签名检查](../../issues/0467-stage1-rejects-sysroot-signatures-on-empty-main/README.md) 影响多后端验证。
 默认矩阵会如实报告这些失败。仅在本机 `--scope stage0` 下可加 `--defer-f13`。
 驱动会先检查独立复现是否仍只触发指定的 E2001，随后逐项检查真实 Simd 类型应用、
 其他特性、拒绝样例和全部原生结果。缺失的 F13 只出现在 `deferred_features` 中，

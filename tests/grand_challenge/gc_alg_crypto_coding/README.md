@@ -87,7 +87,7 @@ k+m 片等宽字节按行连续存放，`shard` 直接借用其中一片。
 约化多项式为 0x11D。乘加内核为每个系数构造两张半字节表，
 每 16 个字节调用两次 `Simd.swizzle_dyn`，以标量乘法处理尾部。
 本机 x86-64 Stage-0 的 `objdump -d` 显示 accumulate 内的两处调用都进入同一条含 `vpshufb` 的洗牌函数。
-优化属性 F13 仍受[保留键诊断](../../../issues/gc-wavelet-pipeline/README.md)影响。
+优化属性 F13 仍受[保留键诊断](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md)影响。
 
 recover 先验证长度和可用片数，设缺失数据片数为 d。任意 d 个剩余校验行和 d 个
 缺失数据列组成可逆子矩阵。对这个小矩阵原地求逆，直接按逆矩阵组合可用片，
@@ -97,7 +97,7 @@ recover 先验证长度和可用片数，设缺失数据片数为 d。任意 d �
 
 三分配器分别遍历 3+2 片的 32 个丢失集合，过多丢失时原缓冲区保持不变。
 种子 75 的 500 轮使用 6+2 片和 1 至 33 字节片长，以独立多项式长除法及穷举逆元作对照。
-编译期指纹取两个校验片首字节、向量边界和尾字节，另有[列表开销复现](../../../issues/gc-list-budget/README.md)。
+编译期指纹取两个校验片首字节、向量边界和尾字节，另有[列表开销复现](../../../issues/0438-comptime-list-updates-exhaust-memory-budget/README.md)。
 
 ## ALG-076 · 带奇偶预编码的 LT 喷泉码
 

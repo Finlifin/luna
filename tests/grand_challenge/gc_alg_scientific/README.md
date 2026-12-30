@@ -14,7 +14,7 @@
 未做行列平衡，不保证病态或极端尺度下的相对精度。
 种子 41 的 500 个伴随矩阵与 Newton 恒等式对照。三分配器用跨行步长的
 四阶块验证共轭对和特征多项式，另测预算、无效视图和零步收缩。
-[局部优化属性](../../../issues/gc-wavelet-pipeline/README.md) 仍挂起。
+[局部优化属性](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md) 仍挂起。
 
 ## ALG-042 · Golub–Kahan 双对角化与奇异值分解
 
@@ -31,7 +31,7 @@
 
 种子 42 对照 500 个整数矩阵的精确行列式和平方和。另测三分配器矩形矩阵、
 宽秩一矩阵的 Moore–Penrose 逆和 1e−20 量级的非零奇异值。
-[局部优化属性](../../../issues/gc-wavelet-pipeline/README.md) 仍挂起。
+[局部优化属性](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md) 仍挂起。
 
 ## ALG-043 · 4×8 SIMD GEMM 与分块矩阵分解
 
@@ -50,7 +50,7 @@
 
 种子 43 的 500 个不同尾块对照整数乘加和未写区域。三分配器分别重构
 11 阶矩阵并检查 Q 的正交性。另测跨三个打包边界的 33×33×65 乘积及拒绝条件。
-[局部优化档位与调度属性](../../../issues/gc-wavelet-pipeline/README.md) 仍挂起。
+[局部优化档位与调度属性](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md) 仍挂起。
 
 ## ALG-044 · 商图最小度排序与超节点 Cholesky
 
@@ -90,7 +90,7 @@ GMRES(m) 适用于非对称系统，要求 1 ≤ m ≤ n。Arnoldi 正交化执�
 种子 45 的 500 个二阶系统以整数行列式和独立残差复核。四节点环要求
 预处理器丢弃填充，另用重启宽度 2 检查跨周期收敛。三分配器得到相同解，
 由编译期整数枚举验证。已测试零预算、负主元、不对称和重复列。
-SIMD 热路径已运行，[F13 局部优化属性](../../../issues/gc-wavelet-pipeline/README.md) 仍挂起。
+SIMD 热路径已运行，[F13 局部优化属性](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md) 仍挂起。
 
 ## ALG-046 · Bluestein Chirp-Z 与二维余弦变换
 
@@ -106,7 +106,7 @@ SIMD 热路径已运行，[F13 局部优化属性](../../../issues/gc-wavelet-pi
 
 三分配器检查二维直流分量、能量和往返。种子 46 的 500 个复数输入
 逐频点与直接 DFT 对照至小数点后四位，另测 17×3 非整块脉冲的解析系数。
-[局部优化属性](../../../issues/gc-wavelet-pipeline/README.md) 仍挂起。
+[局部优化属性](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md) 仍挂起。
 
 ## ALG-047 · 自适应 Dormand–Prince 与 Rosenbrock 积分
 

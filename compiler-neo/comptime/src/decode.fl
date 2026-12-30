@@ -668,7 +668,7 @@ test caller_assumption_witness_resolves_comptime_method_in_both_tiers {
 }
 
 test positional_type_param_caller_assumption_resolves_in_both_tiers {
-    -- Mirrors `issues/gc-matroid-comptime`: `evaluate(T: Type, x: X) where X, requires T :- Choice<X>`.
+    -- Mirrors issue 0440: `evaluate(T: Type, x: X) where X, requires T :- Choice<X>`.
     -- Clause param `X` is `Bound(0, 0)`, positional `T: Type` is `Bound(0, 1)` -> slot 0.
     let method = execution_tests.projected_method();
     var pool = luna_pool.SemanticPool.new();

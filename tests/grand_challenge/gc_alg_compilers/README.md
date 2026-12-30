@@ -89,7 +89,7 @@ Z 在 0、1、3 使用且在 1 后失效。按 X、Y、Z 分配低三位，块�
 离线值编号合并只有一条复制定义的非取址临时量。运行时每个代表维护非空的 64 位稀疏块链，
 分别保存全集和待传播位。间接读写第一次产生包含边时复制已有全集，后续只传播新位。
 新增边后用 Tarjan 收缩强连通分量，重新激活合并后的间接约束。逻辑对象编号不会随变量代表合并。
-[位集视图复现](../../../issues/gc-andersen-bitvec-view/README.md) 记录了直接投影位集的 E2202。
+[位集视图复现](../../../issues/0435-pattern-view-rejects-equal-bitvec-widths/README.md) 记录了直接投影位集的 E2202。
 这里从四字节块视图投影 u64，集合运算仍使用 BitVec。
 
 种子 63 的 500 个约束系统与反复扫描所有规则的布尔矩阵对照，逐位比较全部 60 个关系。
@@ -208,8 +208,8 @@ ResMII 为 2，RecMII 和实际 II 都是 3。零基动态操作号 k 的初值�
 从零开始按逻辑顺序乘 65537 后加入各结果，u64 回绕得到 `11002552852616734290`。
 
 发射路径使用仅含指令切片和标量的视图，避免携带
-[内联接收者的分配器环境](../../../issues/gc-blossom-inline-owner/README.md)。
-零次迭代使用正向条件分支，[内联效应提前返回](../../../issues/gc-sms-inline-return/README.md)
+[内联接收者的分配器环境](../../../issues/0449-inlined-effect-retains-original-receiver-environment/README.md)。
+零次迭代使用正向条件分支，[内联效应提前返回](../../../issues/0450-inlined-effect-early-return-invalidates-iir-references/README.md)
 仍会在固定 Stage-0 上产生无效 IIR 引用。
 
 ## ALG-068 · Earley、Leo 与共享打包森林
@@ -222,7 +222,7 @@ ResMII 为 2，RecMII 和实际 II 都是 3。零基动态操作号 k 的初值�
 
 `checked_table` 在编译期求 FIRST、FOLLOW、可空性与 LR(1) 闭包，构造规范自动机并尝试合并同核项。合并引起冲突时回到规范表，原表仍冲突则拒绝生成。`S → C C, C → c C | d` 从十个状态合并到七个。使用 `meta.compose_branch` 组合上下文代码 `< cursor: *TokenCursor |- !ParseErr AstId >`，为各个移进、归约和接受动作特化分支。表生成与调度不占运行时堆，解析栈与树节点一次预分配。实例覆盖 500 个 `c*d c*d` 句子、冲突文法、输入边界与解析器复用，节点在下一次解析前有效。
 
-生成器以七条规则、每条至多两个符号及三个终结符编码（含 EOF）为上限，运行时语义动作特化于上述非空文法。合并失败采用完整回退，未做 IELR 的选择性拆分。`gc-cmtt-branch` 记录生成循环中直接捕获局部值的 E7404，分支构造函数显式接收常量。
+生成器以七条规则、每条至多两个符号及三个终结符编码（含 EOF）为上限，运行时语义动作特化于上述非空文法。合并失败采用完整回退，未做 IELR 的选择性拆分。[问题 0437](../../../issues/0437-composed-quote-loses-loop-local-capture/README.md) 记录生成循环中直接捕获局部值的 E7404，分支构造函数显式接收常量。
 
 ## ALG-070 · CEGIS 位程序超优化
 

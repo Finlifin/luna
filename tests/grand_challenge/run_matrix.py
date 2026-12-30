@@ -114,7 +114,7 @@ def check_tests(stage0, package, cache):
 
 
 def pipeline_blocker(stage0, cache):
-    probe = ROOT / "issues/gc-wavelet-pipeline/repro.fl"
+    probe = ROOT / "issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/repro.fl"
     stdout, stderr = invoke(stage0, "check", probe, "--sysroot", "library", "--cache-dir", cache,
                             expected_exit=1)
     log = stderr + stdout.decode(errors="replace")

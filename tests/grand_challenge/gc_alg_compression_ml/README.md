@@ -16,7 +16,7 @@
 
 种子 81 的 500 个块与独立逐路标量模型核对末状态和载荷长度，两模式同时检查往返。
 测试覆盖尾位、截断、非二进制分布、单符号及全字母表。三分配器与编译期参考返回 140 位。
-[F13 优化属性](../../../issues/gc-wavelet-pipeline/README.md)仍挂起。
+[F13 优化属性](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md)仍挂起。
 
 ## ALG-082 · 最优解析 LZ 块与三路 tANS
 
@@ -67,7 +67,7 @@
 金样例为 3 阶 `abracadabra abracadabra!`，独立整数模型给出的十六进制码流为
 `61b10d4f661e8f3be215f51044a6a9039164fd0000`。从零开始每次乘 257 加入一个字节，
 按模 2⁶⁴ 回绕得到 `9615460341315048768`。该样例覆盖三分配器及逐次分配失败。
-[局部视图的标量载荷诊断](../../../issues/gc-ppm-scalar-view/README.md)已单独复现。
+[局部视图的标量载荷诊断](../../../issues/0459-pattern-view-scalar-write-rejected-e7306/README.md)已单独复现。
 
 ## ALG-084 · Leiden 社区发现
 
@@ -162,7 +162,7 @@ O(nk² + P)，总空间 O(nk + P)。
 种子 86 抽取 500 个二状态三步样本，枚举八条路径对照配分函数、最优分数和各步边缘，
 对照时量化到百万分之一。另检查每步对数边缘和偏差小于 10⁻¹²、极低似然、中心差分梯度、
 EM 更新和有监督训练。三分配器与编译期穷举以最优权重和路径交付 729121。
-[F13 优化属性](../../../issues/gc-wavelet-pipeline/README.md)仍挂起。
+[F13 优化属性](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md)仍挂起。
 
 ## ALG-087 · 网格 TRW-S 与原始、对偶证书
 
@@ -196,7 +196,7 @@ min(h) + min(v)。顺序更新后立即向下一点传播，新消息包含当�
 每轮 O(n²)。熵正则参数下限为 10⁻⁹。两侧最大边缘残差达标才交付费用与轮次，
 超出预算返回 IterationLimit。极端代价与小正则组合可能因舍入无法达到所需精度。
 `plan()` 借出最近一次迭代的运输量，下一次迭代会刷新。费用用四路 f64 SIMD 内积及标量尾部求和。
-F13 优化属性受[已知诊断](../../../issues/gc-wavelet-pipeline/README.md)阻塞。
+F13 优化属性受[已知诊断](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md)阻塞。
 
 种子 88 的 500 个方阵逐项枚举排列，对照最优指派、对偶证书、标量运输费用和下界。
 四阶例逐步降低正则并检查目标收敛。三分配器下的循环方阵在直接指数会下溢的温度
@@ -219,7 +219,7 @@ F13 优化属性受[已知诊断](../../../issues/gc-wavelet-pipeline/README.md)
 
 种子 89 的 500 轮在删除后以线性扫描核对前三名。另测 120 点窄束召回、余弦距离和删空重插。
 三分配器与编译期枚举按前三名编号平方和交付 61。
-跨实例删除要求 E2237。[F13 优化属性](../../../issues/gc-wavelet-pipeline/README.md)仍挂起。
+跨实例删除要求 E2237。[F13 优化属性](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md)仍挂起。
 
 ## ALG-090 · 二维复场多极展开和三维 Barnes-Hut
 
@@ -239,7 +239,7 @@ F13 优化属性受[已知诊断](../../../issues/gc-wavelet-pipeline/README.md)
 种子 90 的 500 个八体系统逐点与直接求和对照，要求相对误差不超过 10⁻⁷，
 近零参考向量取 10⁻¹² 为分母下限。另测远距离簇确实经过多极到局部平移、空集、重合和非法输入。
 三分配器与编译期参考对照双体解析值 1020。误差限只覆盖测试输入和相应开角。
-[F13 优化属性](../../../issues/gc-wavelet-pipeline/README.md)仍挂起。
+[F13 优化属性](../../../issues/0466-local-pipeline-profile-rejected-as-unknown-attribute/README.md)仍挂起。
 
 ## 参考来源
 

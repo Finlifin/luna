@@ -58,7 +58,7 @@
 常规修改在发布前发生错误会回滚四列长度，可能已经重新分配存储。
 先 `reserve_append` 再取得视图，`append_reserved` 会在容量足够时原地追加，
 已有视图仍然有效。私有写入函数只接触未初始化的尾部槽，写完再更新长度。
-[编译期未选分支的效果推导](../../../issues/gc-finger-inline-outcomes/README.md)
+[编译期未选分支的效果推导](../../../issues/0451-unselected-inline-branch-invalidates-borrows/README.md)
 仍有保守诊断，扩容与无扩容写入使用不同的函数边界。
 
 种子 17 的 500 步模型独立排列双端序列、按键排名、按优先级降序输出，

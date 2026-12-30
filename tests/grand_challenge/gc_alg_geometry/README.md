@@ -7,7 +7,7 @@
 弧拆分或消失使相邻三元组改变时按实例凭证取消旧事件，堆顶惰性清理。
 `step` 一次处理一个站点或有效圆事件，`pending` 和 `valid` 可观察取消。
 无圆事件返回 MissingEventErr。可选归属句柄的 ABI 问题见
-[独立复现](../../../issues/gc-bdd-optional-abi/README.md)。
+[独立复现](../../../issues/0444-optional-owner-handle-layout-and-error-abi-mismatch/README.md)。
 
 `Voronoi.build(points, bound)` 以扫描中相邻的站点构造精确垂直平分半平面，
 由 ALG-029 裁剪至 [−bound, bound]²。要求输入非空、整数站点严格在框内且
@@ -70,7 +70,7 @@ O((n+K) log(n+1))，K 计所有报告中出现的线段编号数，含多线共�
 稳定模式视图区分点、竖直段和普通段。拒绝例 `reject/alg_023` 在第二个扫描器
 使用第一个扫描器的句柄，预期 E2237。内联事件交付只借用当次交点与编号列表，
 带分配器的求解器负责计算和工作区生命周期。内联带依赖的整个接收者仍有
-[编译器限制](../../../issues/gc-blossom-inline-owner/README.md)。
+[编译器限制](../../../issues/0449-inlined-effect-retains-original-receiver-environment/README.md)。
 
 种子 23 的 500 步对拍每次生成六条线段。独立模型用隐式直线方程逐对求交，
 另查所有端点，重新检查六个包围盒与直线等式，按精确坐标排序后逐点比较全集。
@@ -148,7 +148,7 @@ GJK 从点、线段、三角形各特征到原点的投影中保留最近单纯�
 上时取其法向继续扩张，直到命中支撑平面或得到包围原点的四面体。
 EPA 逐轮取最近面，删除可见面并抵消共边，再沿地平线形成新三角网。
 单纯形离散标签直接存放顶点数。点积和叉积使用 `Simd<f32,4>` 及动态通道重排。
-[派生相等性问题](../../../issues/gc-discrete-equality/README.md) 单独复现，
+[派生相等性问题](../../../issues/0442-derived-discrete-enum-equality-disagrees-with-match/README.md) 单独复现，
 主路径按同一编码匹配变体。F13 的优化属性仍挂起。
 
 适用于尺度接近单位的有限 f32 坐标。容差 10⁻⁵，EPA 以支撑面间隙不超过

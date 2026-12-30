@@ -1,13 +1,13 @@
 //! Regression tests for Grand Challenge Comptime VM / CMTT fixes:
-//! 1. `issues/gc-list-budget`: mark-and-sweep GC reclaims dead intermediate lists & strings while
+//! 1. issue 0438: mark-and-sweep GC reclaims dead intermediate lists & strings while
 //!    keeping retained snapshots intact under tight `max_arena_bytes`.
-//! 2. `issues/gc-fm-comptime-ord`: default trait methods calling sibling trait methods on narrow
+//! 2. issue 0439: default trait methods calling sibling trait methods on narrow
 //!    scalars (`u32`, `u8`, `i32`, `f32`) resolve concrete impls via `infer_vm_val_type` &
 //!    `trait_self_stack`.
-//! 3. `issues/gc-matroid-comptime`: positional `T: Type` parameters constrained by
+//! 3. issue 0440: positional `T: Type` parameters constrained by
 //!    `requires T :- Trait<X>` dispatch both qualified `TraitMethod` and `NamedField` (`T.accepts`)
 //!    to the `comptime impl` of two-phase traits.
-//! 4. `issues/gc-cmtt-branch`: `materialize_captured_comptime_locals` aligns mirrored fragment
+//! 4. issue 0437: `materialize_captured_comptime_locals` aligns mirrored fragment
 //!    locals accurately even when `enclosing_body.locals` contains skipped unreachable synthetic
 //!    loop temporaries.
 
