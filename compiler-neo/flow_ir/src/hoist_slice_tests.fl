@@ -25,6 +25,41 @@ fn theta(g: *FlowGraph, root: FlowRegionId, body: FlowRegionId, ty: TypeId) -> F
     )
 }
 
+test hoist_slice_prices_consumed_constants_but_leaves_unused_materializations {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let bit = tests.test_type_bool(pool.ref);
+    let empty = Slice<u32>.empty();
+    var g = FlowGraph.new(tests.test_phys_key(1974u32), SymId.empty);
+    let root = region(g.ref, .fn_region, null, empty);
+    g.root_region = root;
+    let body = region(g.ref, .theta, root, empty);
+    let owner = theta(g.ref, root, body, word);
+    set_region(g.ref, root, null, [owner.raw_u32()].as_slice(), empty);
+
+    var nodes = Vec<u32>.new();
+    let unused = unroll.try_emit_const_int(g.ref, body, word, 0x8000_0000u64, nodes.ref)! {
+        _ => std.panic.panic("unused constant"),
+    }
+    let input = unroll.try_emit_const_int(g.ref, body, word, 3u64, nodes.ref)! {
+        _ => std.panic.panic("invariant operand"),
+    }
+    let latch = unroll.try_emit_scalar_cmp(g.ref, body, bit, .ult, input, input, nodes.ref)! {
+        _ => std.panic.panic("invariant loop condition"),
+    }
+    set_region(g.ref, body, owner, nodes.as_slice(), [latch.raw_u32()].as_slice());
+    verify_flow_graph(g.ref).unwrap();
+
+    -- The slice only exports the predicate. Neither constant needs a separate
+    -- backedge register, even with room to materialize the unused one.
+    let report = hoist_loop_invariants_with_lospre(g.ref, LospreConfig.X86_64_DEFAULT, 2u16).unwrap();
+    std.panic.assert_eq(report.pure_hoisted, 2u32);
+    std.panic.assert_eq(g.region_of(FlowNodeId.from_index(unused.slot_index()).unwrap()).unwrap(), body);
+    std.panic.assert_eq(g.region_of(FlowNodeId.from_index(input.slot_index()).unwrap()).unwrap(), root);
+    std.panic.assert_eq(g.region_of(FlowNodeId.from_index(latch.slot_index()).unwrap()).unwrap(), root);
+    verify_flow_graph(g.ref).unwrap();
+}
+
 test hoist_slice_prices_a_long_dependency_chain_and_external_uses {
     var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();

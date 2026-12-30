@@ -189,7 +189,6 @@ struct Group {
     outputs: Pressure,
     killed: Pressure,
     accepted: bool,
-    rejected: bool,
 }
 
 derive Clone, Copy for Group;
@@ -263,13 +262,13 @@ fn plan(
                     outputs: Pressure.EMPTY,
                     killed: Pressure.EMPTY,
                     accepted: false,
-                    rejected: false,
                 },
             )!;
         uses[id.index()].produced.* = true;
         uses[id.index()].component.* = index;
         touched.try_push(FlowValId.out_at(id.raw_u32()).unwrap())!;
     }
+    let constant_groups = groups.len();
     for i in 0usize..candidates.len() {
         let id = candidates[i].*;
         let hot = graph.hot_row(id).unwrap();
@@ -295,7 +294,6 @@ fn plan(
                     outputs: Pressure.EMPTY,
                     killed: Pressure.EMPTY,
                     accepted: false,
-                    rejected: false,
                 },
             )!;
         uses[id.index()].produced.* = true;
@@ -339,20 +337,6 @@ fn plan(
         if row.produced {
             -- An unconsumed leaf remains a live root until DCE removes it.
             if row.total == 0usize or row.total > row.inside {
-                let id = FlowNodeId.from_index(v.*.slot_index()).unwrap();
-                let hot = graph.hot_row(id).unwrap();
-                -- Do not hoist small inline `const_int` values that still have
-                -- non-hoisted loop uses (x86/ARM materialize <=31-bit immediates cheaply),
-                -- while allowing them when fully consumed by hoisted ops (e.g. `simd_op.splat`)
-                -- and allowing large 64-bit `movabs` constants (`> 0x7FFF_FFFF`).
-                if
-                    not hot.flags.is_packet
-                        and hot.op == .const_int
-                        and hot.data <= 0x7FFF_FFFFu64
-                        and groups[group].size.* == 1usize
-                {
-                    groups[group].rejected.* = true;
-                }
                 groups[group].outputs.add(cls);
             }
         } else if row.total == row.inside {
@@ -369,7 +353,12 @@ fn plan(
     for pass in 0usize..2usize {
         for i in 0usize..groups.len() {
             let g = groups[i].*;
-            continue while g.parent != i or g.accepted or g.rejected;
+            continue while g.parent != i or g.accepted;
+
+            -- Constants seed the first groups so invariant consumers can
+            -- absorb them. Leave standalone materialization to hoist_opt:
+            -- it checks actual loop uses and reserves extra GPR headroom.
+            continue while i < constant_groups and g.size == 1usize;
             let out = g.outputs;
             let kill = g.killed;
             continue while pass == 0usize and (out.gpr > kill.gpr or out.vec > kill.vec);
