@@ -1,6 +1,7 @@
 import Flurry.Neo.Pipeline.Driver
 import Flurry.Neo.Pipeline.Simulation
 import Flurry.Neo.X86
+import Flurry.Neo.X86.CheckedLeaf
 import Flurry.Neo.ARM
 import Flurry.Neo.Hydrate
 
@@ -40,7 +41,7 @@ def native : (arch : Arch) → ABI.Conv → Bytes → Machine (State arch)
 
 def emit (arch : Arch) (f : Mach.Func) : Option Bytes :=
   match arch with
-  | .x86_64 => (X86.emitLeaf f).map fun bs => bs.map fun b => UInt8.ofNat b.val
+  | .x86_64 => ((X86.emitLeaf f) <|> X86.CheckedLeaf.emit f).map fun bs => bs.map fun b => UInt8.ofNat b.val
   | .aarch64 => (ARM.emitLeaf f).map fun bs => bs.map UInt8.ofNat
 
 def linkLeaf (cfg : Config) (f : Mach.Func) : Option Bytes := do

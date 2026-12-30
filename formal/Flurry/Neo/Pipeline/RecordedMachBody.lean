@@ -40,9 +40,15 @@ def placeRow (f : Mach.Func) (i : Mach.Inst) : Option Mach.Inst := do
   | .x86 .nop | .arm .param_def | .arm .nop | .x86 .mov_rr64
   | .arm .mov_rr64 | .x86 .ret | .arm .ret =>
     return {i with operands := ← i.operands.mapM (place f)}
+  | .x86 .add_checked | .arm .adds_checked =>
+    let d :: l :: r :: constants := i.operands | none
+    guard (d.isDef && l.isUse && r.isUse)
+    guard (constants.length = (if i.op = .x86 .add_checked then 2 else 1))
+    guard (constants.all fun c => c.role == .imm32)
+    return {i with operands := (← place f d) :: (← place f l) :: (← place f r) :: constants}
   | _ => none
 
-/-- A frameless physical interpreter for entry, copies and return. Restrict
+/-- A frameless physical interpreter for entry, copies, checked sums and return. Restrict
 to one block with no edits or successors so that mapping to a register file
 cannot skip any edge transfer, memory access or implicit spill. -/
 def physical (f : Mach.Func) : Option Mach.Func := do

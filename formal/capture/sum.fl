@@ -1,0 +1,4 @@
+^attrs.compilation.inline_never
+fn add_words(x: u64, y: u64) -> u64 { x + y }
+
+pub fn main() -> i32 { add_words(20u64, 22u64).as(i32) }

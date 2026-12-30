@@ -111,3 +111,15 @@ python3 -B formal/capture/test_record.py
 [PrivateStack](Flurry/Neo/X86/PrivateStack.lean) 在调用者已经提供返回地址、私有栈可用的前提下执行无前缀通用寄存器压栈和弹栈。保存槽记录地址、值和来源。弹栈核对栈顶地址，返回要求栈为空。该视图拒绝显式内存寻址，不能证明任意堆栈别名、跨调用访问或系统级栈溢出行为。
 
 [Direct.frame_run](Flurry/Neo/Recorded/Direct/X86Frame.lean) 证明了从 Linux TPDE 产物读回的全部七条指令，包括经过跳转的帧恢复。对所有 64 位初始寄存器值、至少留有 8 字节的栈地址、任意合法 u64 参数和可见内存，RSP、RBP 和内存恢复原值。以 `x86_64 --group Direct --backend tpde -O 0` 重新采集。直接发码证明从实测列和 ELF 字节分别出发，现有无帧 directBytes 仍无法复建这个帧。
+
+## 双参数检查加法
+
+[实测输入](capture/sum.fl) 的两个参数均为 u64。[Source](Flurry/Neo/Recorded/Sum/Source.lean) 证明带块尾表达式的 IIR 执行，保留各目标的符号编号。[Flow](Flurry/Neo/Recorded/Sum/Flow.lean) 检查优化前后的整图列和执行。[Mach](Flurry/Neo/Recorded/Sum/Mach.lean) 逐份解释实测快照，寄存器分配后改用物理位置，立即数仍携带检查宽度和符号属性。[Stages](Flurry/Neo/Recorded/Sum/Stages.lean) 检查 Mach 阶段顺序、ABI、分配和发码。x86-64 的 [CheckedLeaf](Flurry/Neo/X86/CheckedLeaf.lean) 逆序计算到共享 UD2 的跳转距离，保留 ADD 产生的标志，并检查完整字节流可解码。
+
+[verified](Flurry/Neo/Recorded/Sum/Verified.lean) 对任意两个 u64 参数和任意初始内存证明了从 IIR 到实测 Mach 各阶段的精化。相加不溢出时结论延伸至从两个 Linux ELF 和 Darwin ARM64 Mach-O 读回的指令。[raw_iff](Flurry/Neo/Recorded/Sum/Proof.lean) 给出了精确终止原因下该范围前提的必要性。[溢出反例](../tmp/neo-formal-issues/checked-add.md) 包含真机复核和降码元数据差异。这里分别验证了实际图与指令的行为，尚未证明 Lower.lower 能重建本例所有元数据。
+
+要重采集并比较全部受版本控制的样例，可在仓库根目录运行以下命令。可选参数 `--sysroot-cache DIR` 指向一个含各目标配套镜像的只读缓存目录。检查器每次编译使用独立的临时工程缓存。它不会运行生成的程序。
+
+```sh
+python3 -B formal/capture/recheck.py formal/.lake/recording/luna
+```

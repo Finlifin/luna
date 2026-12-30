@@ -54,3 +54,9 @@ run_cmd do
 #print axioms Flurry.Neo.Recorded.Darwin.reject_ambiguous
 #print axioms Flurry.Neo.Recorded.Direct.verified_x86
 #print axioms Flurry.Neo.Recorded.Direct.frame_run
+#print axioms Flurry.Neo.Recorded.Sum.all_snapshots
+#print axioms Flurry.Neo.Recorded.Sum.raw_iff
+#print axioms Flurry.Neo.Recorded.Sum.counterexample
+#print axioms Flurry.Neo.Recorded.Sum.verified
+#print axioms Flurry.Neo.Recorded.Sum.verified_darwin
+#print axioms Flurry.Neo.X86.CheckedLeaf.decoded
