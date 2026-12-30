@@ -4475,6 +4475,9 @@ impl VerifyBodyProvider for ElabVerifyProvider<'_> {
             VerifyKey::Decl(d) => {
                 let h = pt.fcu.decls.bodies.get(d.0);
                 if h.is_live() {
+                    // A ready body must record the same dependency as
+                    // ensure_fn_body, regardless of who won the claim.
+                    pt.record_dep(fcu::Dependee::SrcBodyHash(d));
                     h
                 } else if h == BodyIrHandle::DROPPED {
                     return Ok(None);

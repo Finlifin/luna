@@ -1669,6 +1669,17 @@ fn threads_1_vs_threads_8_bit_identical_body_ir_summaries_and_diagnostics() {
             .map(|(d, s)| (d, s.summary_hash))
             .collect();
 
+        for (decl, _) in &summary_hashes {
+            let unit = AnalUnit::fn_verify(fcu::VerifyKey::Decl(*decl));
+            let slot = fcu.units.lookup(unit).unwrap();
+            assert!(
+                fcu.deps
+                    .dependers_of(fcu::Dependee::SrcBodyHash(*decl))
+                    .contains(&slot),
+                "verification must observe its source body with {jobs} workers: {unit}"
+            );
+        }
+
         (body_dumps, summary_hashes, report.diagnostics_sexpr)
     }
 

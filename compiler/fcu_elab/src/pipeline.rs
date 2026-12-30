@@ -251,6 +251,28 @@ pub fn elaborate_and_check_fcu_with_executor(
         team.drive(wave_layouts);
         let mut generated = Vec::new();
         verify_trait_impls_and_coherence(fcu, exec, roots, &mut generated);
+        // SCC discovery walks other declarations' bodies. Starting that walk
+        // while the same lanes still have bodies to produce can strand every
+        // verifier behind one elaborator. Builds retain the requested bodies
+        // for codegen, so schedule these dependencies before their consumers.
+        // Checks must continue to release opaque bodies as they are verified.
+        if effective_jobs > 1 && !exec.check_mode {
+            let bodies = body_wave
+                .iter()
+                .filter_map(|root| {
+                    let VerifyKey::Decl(decl) = VerifyKey::from_anal_unit(root.unit)? else {
+                        return None;
+                    };
+                    if fcu.decls.verify_summaries.get(decl.0).is_some()
+                        || fcu.decls.bodies.get(decl.0) != fcu::BodyIrHandle::NONE
+                    {
+                        return None;
+                    }
+                    Some(WeightedUnit::new(AnalUnit::fn_body(decl), root.weight))
+                })
+                .collect();
+            team.drive(bodies);
+        }
         team.drive(body_wave);
         elaborate_called_derive_specializations(fcu, exec, generated);
 
