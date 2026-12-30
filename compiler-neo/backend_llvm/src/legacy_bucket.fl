@@ -13,6 +13,10 @@ use luna_pool.{SemanticPool, TermId, TypeId}
 use std.prelude.*;
 
 const LLVM_LEGACY_BUCKET_STRIDE: usize = 256usize;
+-- A declaration may contribute thousands of physical instantiations.
+-- Bound work inside each stable shard, as in the bootstrap CGU planner.
+const MAX_FUNCTIONS: usize = 250usize;
+const MAX_OPS: usize = 8192usize;
 
 fn legacy_bucket_kind(unit: *IirUnit) -> CguKind {
     let link = unit.link_attrs.*;
@@ -46,12 +50,26 @@ fn pack_sorted_units(
     while not sorted.is_empty() {
         let key = legacy_bucket_kind(sorted[sorted.len() - 1usize]);
         var group = empty_bucket(key);
+        var ops = 0usize;
 
         while not sorted.is_empty()
             and (single_module or legacy_bucket_kind(sorted[sorted.len() - 1usize]) == key) {
-            let unit = sorted.pop().unwrap();
             let n = group.units.len();
-            continue while n > 0usize and group.units[n - 1usize].physical_key.* == unit.physical_key;
+            let last = sorted.len() - 1usize;
+            -- Consume duplicates before testing the boundary so a full
+            -- group cannot leave its final definition in the next CGU.
+            if n > 0usize and group.units[n - 1usize].physical_key.* == sorted[last].physical_key.* {
+                let _ = sorted.pop();
+                continue;
+            }
+            let size = sorted[last].inst_count();
+            if not single_module and n > 0usize
+                and (n >= MAX_FUNCTIONS or ops >= MAX_OPS or size > MAX_OPS - ops)
+            {
+                break;
+            }
+            let unit = sorted.pop().unwrap();
+            ops += size;
 
             if unit.behavior.has_capturing_effect {
                 continuation = true;
@@ -153,4 +171,75 @@ test legacy_llvm_bucketing_coalesces_256_decl_shards_deterministically {
     for i in 0usize..5usize {
         std.panic.assert_eq(a.groups[i].cache_key.*, b.groups[i].cache_key.*);
     }
+}
+
+fn bucket_fixture(
+    pool: *SemanticPool,
+    ty: TypeId,
+    count: usize,
+    large: bool,
+    reverse: bool,
+) -> Vec<IirUnit> {
+    let id = DeclId.new(1u32).unwrap();
+    let span = luna_base.ItemRelSpan.direct(1u32, 1u32).unwrap();
+    var units = Vec<IirUnit>.new();
+    -- Two copies of every physical key, including the keys on both sides
+    -- of a split. A changed discovery order must yield the same plan.
+    for i in 0usize..(count * 2usize) {
+        let j = i % count;
+        let index = if reverse { count - j - 1usize } else { j }
+        var unit = IirUnit.new(
+            luna_iir.MonoKey {
+                decl: id,
+                type_args: luna_base.ExtraSlice.EMPTY,
+                env_shape: luna_iir.RuntimeEnvShapeId.empty,
+            },
+            luna_iir.PhysicalCodegenKey {
+                decl: id,
+                erased_abi_args: Digest128.ZERO,
+                env_abi_kind: .empty_env,
+                dispatch_hash: Digest128.hash_bytes(index.as(u32).to_le_bytes().as_slice()),
+            },
+            ty,
+        );
+        let size = if large { MAX_OPS + 1usize } else { 1usize }
+        for _ in 0usize..size {
+            unit.root = unit.append(.lit_u64, index.as(u64), ty, luna_pool.RuntimeEnvId.empty, span);
+        }
+        unit.refresh_hash(pool);
+        units.push(unit);
+    }
+    units
+}
+
+test legacy_llvm_bucketing_bounds_physical_specializations_and_preserves_single_module {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let cfg = CodegenConfig {
+        target: TargetSpec.host_x86_64_linux(),
+        opt_level: 2u8,
+        lto: .none,
+        debug: .none,
+        separate_debug: false,
+        artifact: .native_object,
+    }
+    let count = MAX_FUNCTIONS + 1usize;
+    let fwd = bucket_fixture(pool.ref, ty, count, false, false);
+    let rev = bucket_fixture(pool.ref, ty, count, false, true);
+    let a = bucket_for_llvm(fwd, cfg, pool.ref);
+    let b = bucket_for_llvm(rev, cfg, pool.ref);
+    std.panic.assert_eq(a.groups.len(), 2usize);
+    std.panic.assert_eq(b.groups.len(), 2usize);
+    std.panic.assert_eq(a.groups[0usize].units.len(), MAX_FUNCTIONS);
+    std.panic.assert_eq(a.groups[1usize].units.len(), 1usize);
+    for i in 0usize..2usize {
+        std.panic.assert_eq(a.groups[i].cache_key.*, b.groups[i].cache_key.*);
+    }
+    let large = bucket_fixture(pool.ref, ty, 2usize, true, false);
+    let parts = bucket_for_llvm(large, cfg, pool.ref);
+    std.panic.assert_eq(parts.groups.len(), 2usize);
+    let file = bucket_fixture(pool.ref, ty, 2usize, true, false);
+    let whole = bucket_for_llvm(file, cfg, pool.ref, .single_module = true);
+    std.panic.assert_eq(whole.groups.len(), 1usize);
+    std.panic.assert_eq(whole.groups[0usize].units.len(), 2usize);
 }
