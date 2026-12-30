@@ -638,14 +638,24 @@ fn compute_macho64_link_plan(
     let got_size = got_cur;
 
     -- Build Darwin `_`-normalized Mach-O string table & partitioned `nlist_64` symbol list:
-    --   [extdef symbols..., undef symbols...]
+    --   [local definitions..., external definitions..., undefined symbols...]
+    -- Only the resolved LC_MAIN entry owns its Darwin spelling. A different
+    -- definition with the same ABI spelling (e.g. the Flurry function called
+    -- by the startup wrapper) keeps its own address and a bare local name.
+    let entry_name = if entry_gid is eg? do {
+        let entry = symtab.slot_ref(eg).unwrap();
+        darwin_normalize_symbol(strings.get(entry.name.*).unwrap_or(""))!
+    } else {
+        String.new()
+    }
+    var nlocalsym = 0u32;
     var strtab = Vec<u8>.try_with_capacity(16usize + symtab.len() * 24usize)!;
 
     -- Standard Mach-O string table begins with `" \0"` (0x20, 0x00) so valid offsets start >= 2
     strtab.try_push(0x20u8)!;
     strtab.try_push(0x00u8)!;
 
-    var extdef_sym_indices = Vec<usize>.new();
+    var defined_sym_indices = Vec<usize>.new();
     var undef_sym_indices = Vec<usize>.new();
     var sym_strx = Vec<u32>.try_with_capacity(symtab.len())!;
     for i in 0usize..symtab.len() {
@@ -665,10 +675,22 @@ fn compute_macho64_link_plan(
             let raw_name = strings.get(slot.name.*).unwrap_or("");
             let norm = darwin_normalize_symbol(raw_name)!;
             let off = strtab.len().as(u32);
-            strtab.try_extend_from_slice(str_as_bytes(norm.as_str()))!;
+            let shadows_entry = if entry_gid is eg? do {
+                i != eg.index() and norm.as_str() == entry_name.as_str()
+            } else {
+                false
+            }
+            if shadows_entry {
+                let bare = norm.as_str().strip_prefix("_").unwrap();
+                strtab.try_extend_from_slice(str_as_bytes(bare))!;
+                let _ = defined_sym_indices.try_insert(0usize, i)!;
+                nlocalsym += 1u32;
+            } else {
+                strtab.try_extend_from_slice(str_as_bytes(norm.as_str()))!;
+                defined_sym_indices.try_push(i)!;
+            }
             strtab.try_push(0u8)!;
             sym_strx.try_push(off)!;
-            extdef_sym_indices.try_push(i)!;
         } else if sym_dyn_ordinal.get(i).unwrap().is_some() {
             let raw_name = strings.get(slot.name.*).unwrap_or("");
             let norm = darwin_normalize_symbol(raw_name)!;
@@ -685,10 +707,10 @@ fn compute_macho64_link_plan(
         strtab.try_push(0u8)!;
     }
 
-    let nlocalsym: u32 = 0u32;
-    let nextdefsym: u32 = extdef_sym_indices.len().as(u32);
-    let nundefsym: u32 = undef_sym_indices.len().as(u32);
-    let total_nsyms: u32 = nlocalsym + nextdefsym + nundefsym;
+    let iundefsym = defined_sym_indices.len().as(u32);
+    let nextdefsym = iundefsym - nlocalsym;
+    let nundefsym = undef_sym_indices.len().as(u32);
+    let total_nsyms = iundefsym + nundefsym;
 
     -- Build `MachOImportEntry[]` for `LC_DYLD_CHAINED_FIXUPS` with per-dylib ordinals & weak flags
     var import_entries = Vec<MachOImportEntry>.try_with_capacity(dyn_count)!;
@@ -762,14 +784,14 @@ fn compute_macho64_link_plan(
     var indirect_syms = Vec<u32>.new();
     let stubs_indirect_idx: u32 = 0u32;
     for dj in 0usize..dyn_count {
-        -- Every dynamic import corresponds 1-to-1 with `undef_sym_indices[dj]` at `nextdefsym + dj`
-        indirect_syms.try_push(nextdefsym + dj.as(u32))!;
+        -- Every dynamic import corresponds 1-to-1 with `undef_sym_indices[dj]` at `iundefsym + dj`
+        indirect_syms.try_push(iundefsym + dj.as(u32))!;
     }
     let got_indirect_idx: u32 = indirect_syms.len().as(u32);
     for gi in 0usize..got_sym_indices.len() {
         let si = got_sym_indices.get(gi).unwrap();
         if sym_dyn_ordinal.get(si).unwrap() is ord? do {
-            indirect_syms.try_push(nextdefsym + ord.as(u32))!;
+            indirect_syms.try_push(iundefsym + ord.as(u32))!;
         } else {
             indirect_syms.try_push(0x8000_0000u32)!; -- INDIRECT_SYMBOL_LOCAL
         }
@@ -822,8 +844,8 @@ fn compute_macho64_link_plan(
 
     -- Detect whether any live defined executable symbols exist for `LC_FUNCTION_STARTS`
     var has_exec_funcs = false;
-    for k in 0usize..extdef_sym_indices.len() {
-        let si = extdef_sym_indices.get(k).unwrap();
+    for k in 0usize..defined_sym_indices.len() {
+        let si = defined_sym_indices.get(k).unwrap();
         let slot = symtab.slot_ref(GlobalSymId.from_index(si).unwrap()).unwrap();
         if slot.winner_cgu() is wc? do {
             let gidx = cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
@@ -869,8 +891,8 @@ fn compute_macho64_link_plan(
 
     -- Build exact `LC_FUNCTION_STARTS` table using frozen `__text` & `__text_cold` VAs
     var exec_func_vaddrs = Vec<u64>.new();
-    for k in 0usize..extdef_sym_indices.len() {
-        let si = extdef_sym_indices.get(k).unwrap();
+    for k in 0usize..defined_sym_indices.len() {
+        let si = defined_sym_indices.get(k).unwrap();
         let slot = symtab.slot_ref(GlobalSymId.from_index(si).unwrap()).unwrap();
         if slot.winner_cgu() is wc? do {
             let gidx = cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
@@ -1111,15 +1133,15 @@ fn compute_macho64_link_plan(
         data_rebase_entries.ref,
     )!;
 
-    -- Populate `nlist_64` entries in strict `LC_DYSYMTAB` order (extdefs then undefs)
+    -- Populate `nlist_64` entries in strict `LC_DYSYMTAB` order (locals, extdefs, undefs)
     var macho_syms = Vec<MachO64SymEntry>.try_with_capacity(total_nsyms.as(usize))!;
-    for k in 0usize..extdef_sym_indices.len() {
-        let si = extdef_sym_indices.get(k).unwrap();
+    for k in 0usize..defined_sym_indices.len() {
+        let si = defined_sym_indices.get(k).unwrap();
         macho_syms
             .try_push(
                 MachO64SymEntry {
                     strx: sym_strx.get(si).unwrap(),
-                    n_type: builtin.math.bit_or(N_SECT, N_EXT),
+                    n_type: if k < nlocalsym.as(usize) { N_SECT } else { builtin.math.bit_or(N_SECT, N_EXT) },
                     n_sect: sym_sect_indices.get(si).unwrap(),
                     n_desc: 0u16,
                     n_value: sym_vaddrs.get(si).unwrap(),

@@ -100,6 +100,9 @@ use macho64_emit.{
     MH_PIE,
     MachOArch,
     MachOImportEntry,
+    NLIST_64_SIZE,
+    N_EXT,
+    N_SECT,
     PLATFORM_MACOS,
     SG_READ_ONLY,
     TargetOs,
@@ -995,6 +998,92 @@ test macho64_adhoc_code_signature_sha256_slots_and_tamper_detection {
             )
                 matches error MachOErr.CodeSignatureInvalid,
         );
+}
+
+test macho64_entry_and_user_main_keep_distinct_symbols_and_call_targets {
+    var strings = StringPool.new();
+    var wrapper = Vec<u8>.new();
+    push_u32_insn(wrapper.ref, 0xA9BF_7BFDu32); -- stp x29, x30, [sp, #-16]!
+    push_u32_insn(wrapper.ref, 0x9400_0000u32); -- bl main
+    push_u32_insn(wrapper.ref, 0xA8C1_7BFDu32); -- ldp x29, x30, [sp], #16
+    push_u32_insn(wrapper.ref, 0xD65F_03C0u32); -- ret
+    let target = DiskHandle.imported_at(0u32).unwrap();
+    let entry = make_macho_cgu_product(
+        strings.ref,
+        601u32,
+        "_main",
+        ".text",
+        wrapper.as_slice(),
+        SectionKind.text_hot,
+        4u8,
+        ["main"].as_slice(),
+        [make_macho_compact_reloc(0u32, ARM64_RELOC_BRANCH26, 4u32, target, 0i32)].as_slice(),
+    );
+    let body = 0x1400_0000u32.to_le_bytes(); -- b _getpid@stub
+    let user = make_macho_cgu_product(
+        strings.ref,
+        602u32,
+        "main",
+        ".text",
+        body.as_slice(),
+        SectionKind.text_hot,
+        4u8,
+        ["getpid"].as_slice(),
+        [make_macho_compact_reloc(0u32, ARM64_RELOC_BRANCH26, 0u32, target, 0i32)].as_slice(),
+        .extern_c_imports = true,
+    );
+    let a = encode_cgu(entry.ref, strings.ref);
+    let b = encode_cgu(user.ref, strings.ref);
+    let cfg = LinkConfig.default_macos_arm64();
+    let out = link_macho64_parallel([a.as_slice(), b.as_slice()].as_slice(), strings.ref, cfg)! {
+        _ => std.panic.panic("Darwin startup link failed"),
+    }
+    let raw = out.bytes.as_slice();
+    let layout = out.layout;
+    std.panic.assert_eq(layout.symtab_count, 3u32);
+    let local = layout.symtab_file_off.as(usize);
+    let external = local + NLIST_64_SIZE.as(usize);
+    let names = layout.strtab_file_off.as(usize);
+    let local_name = names + macho_read_u32_le(raw, local).unwrap().as(usize);
+    let entry_name = names + macho_read_u32_le(raw, external).unwrap().as(usize);
+    std.panic.assert_eq(read_fixed_cstr(raw, local_name, 16usize), "main");
+    std.panic.assert_eq(read_fixed_cstr(raw, entry_name, 16usize), "_main");
+    std.panic.assert_eq(raw[local + 4usize].*, N_SECT);
+    std.panic.assert_eq(raw[external + 4usize].*, builtin.math.bit_or(N_SECT, N_EXT));
+    let user_va = macho_read_u64_le(raw, local + 8usize).unwrap();
+    let entry_va = macho_read_u64_le(raw, external + 8usize).unwrap();
+    std.panic.assert_eq(entry_va, layout.entry_vaddr);
+    std.panic.assert(user_va != entry_va);
+    let bl = macho_read_u32_le(raw, layout.entry_off_in_text_seg.as(usize) + 4usize).unwrap();
+    let imm26 = ((user_va - (entry_va + 4u64)) / 4u64).as(u32);
+    std.panic.assert_eq(bl, builtin.math.bit_or(0x9400_0000u32, imm26));
+
+    -- Both the stub and the GOT refer to the undefined symbol after both definitions.
+    let indirect = layout.indirectsym_file_off.as(usize);
+    std.panic.assert_eq(macho_read_u32_le(raw, indirect).unwrap(), 2u32);
+    std.panic.assert_eq(macho_read_u32_le(raw, indirect + 4usize).unwrap(), 2u32);
+    var cur = 32usize;
+    var found = false;
+    for _ in 0u32..layout.ncmds {
+        if macho_read_u32_le(raw, cur).unwrap() == LC_DYSYMTAB {
+            found = true;
+            std.panic.assert_eq(macho_read_u32_le(raw, cur + 12usize).unwrap(), 1u32);
+            std.panic.assert_eq(macho_read_u32_le(raw, cur + 16usize).unwrap(), 1u32);
+            std.panic.assert_eq(macho_read_u32_le(raw, cur + 20usize).unwrap(), 1u32);
+            std.panic.assert_eq(macho_read_u32_le(raw, cur + 24usize).unwrap(), 2u32);
+        }
+        cur += macho_read_u32_le(raw, cur + 4usize).unwrap().as(usize);
+    }
+    std.panic.assert(found);
+    verify_macho_executable_structure(
+        raw,
+        CPU_TYPE_ARM64,
+        CPU_SUBTYPE_ARM64_ALL,
+        MACHO_PAGE_SIZE_ARM64,
+        true,
+        false,
+        entry_va - layout.text_seg_vaddr,
+    );
 }
 
 test macho64_darwin_symbol_underscore_and_dynamic_chained_fixups_arm64_and_x86_64 {
