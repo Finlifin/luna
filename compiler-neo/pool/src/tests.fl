@@ -96,6 +96,40 @@ test local_chunks_and_generic_views {
     std.panic.assert_eq(p.extra_word(nf, 2usize).unwrap(), TermId.ty_bool.raw_u32());
 }
 
+test worker_cache_checks_full_keys_and_pool_identity {
+    var first = SemanticPool.new();
+    var second = SemanticPool.new();
+    var worker = PoolLocal.new();
+    let a = [7u32, 2u32, TermId.ty_i32.raw_u32(), TermId.ty_bool.raw_u32()];
+    let b = [7u32, 2u32, TermId.ty_u32.raw_u32(), TermId.ty_bool.raw_u32()];
+    let tag = RawTermTag.normal_form_type;
+    let shared = first.intern(tag, 0u32, a.as_slice());
+    for _ in 0usize..3usize {
+        std.panic.assert_eq(first.intern(tag, 0u32, a.as_slice(), .local = worker.ref), shared);
+    }
+    -- Read hits must not bind a chunk or affect another pool's allocation.
+    std.panic.assert(worker.chunk_id().is_none());
+    let other = second.intern(tag, 0u32, b.as_slice(), .local = worker.ref);
+    std.panic.assert_eq(worker.chunk_id().unwrap(), 0u32);
+    std.panic.assert_eq(other, shared);
+    let own = second.intern(tag, 0u32, a.as_slice(), .local = worker.ref);
+    std.panic.assert(own != other);
+    let remaining = worker.remaining();
+
+    -- Same prefix and suffix force a probe collision. The middle word
+    -- participates in identity even on a warm worker.
+    let sibling = first.intern(tag, 0u32, b.as_slice(), .local = worker.ref);
+    std.panic.assert(sibling != shared);
+    for _ in 0usize..4usize {
+        std.panic.assert_eq(first.intern(tag, 0u32, a.as_slice(), .local = worker.ref), shared);
+        std.panic.assert_eq(first.intern(tag, 0u32, b.as_slice(), .local = worker.ref), sibling);
+        std.panic.assert_eq(second.intern(tag, 0u32, a.as_slice(), .local = worker.ref), own);
+    }
+    std.panic.assert_eq(worker.remaining(), remaining);
+    std.panic.assert_eq(first.local_term_count(), 66usize);
+    std.panic.assert_eq(second.local_term_count(), 66usize);
+}
+
 test environment_composition_and_alpha_alias_classes {
     var p = SemanticPool.new();
     let a = [RuntimeAtom.local_slot(9u32)];
@@ -308,6 +342,9 @@ test mapped_lane_relocation_and_deduplication {
         let opt = p.mapped_term_in(h0.image_id, 64u32).unwrap();
         std.panic.assert(ty.is_mounted());
         std.panic.assert_eq(p.locate_mounted_term(ty), (0u32, 65u32));
+        let boundary = TermId.from_raw(h0.term_end).unwrap();
+        std.panic.assert(p.locate_mounted_term(boundary).is_none());
+        std.panic.assert(p.extra_word(boundary, 0usize).is_none());
         std.panic.assert_eq(p.content_hash(ty), 4321u64);
         std.panic.assert_eq(p.data_of(opt), TermId.ty_i32.raw_u32());
         std.panic.assert_eq(p.extra_word(ty, 0usize).unwrap(), 5u32);
@@ -330,6 +367,8 @@ test mapped_lane_relocation_and_deduplication {
             _ => std.panic.panic("mount"),
         }
         std.panic.assert_eq(h1.image_id, 1u32);
+        std.panic.assert_eq(p.locate_mounted_term(boundary), (1u32, 64u32));
+        std.panic.assert_eq(p.locate_mounted_term(ty), (0u32, 65u32));
         std.panic.assert_eq(p.mapped_term_in(h1.image_id, 64u32).unwrap(), opt);
         let imported = p.mapped_term_in(h1.image_id, 65u32).unwrap();
         std.panic.assert_eq(p.extra_word(imported, 2usize).unwrap(), ty.raw_u32());
@@ -377,6 +416,11 @@ impl Task for InternBatch {
                 self
                     .target
                     .intern(RawTermTag.normal_form_type, 0u32, payload.as_slice(), .local = local.ref);
+            let repeat =
+                self
+                    .target
+                    .intern(RawTermTag.normal_form_type, 0u32, payload.as_slice(), .local = local.ref);
+            std.panic.assert_eq(repeat, id);
             std.panic.assert_eq(self.target.extra_word(id, 0usize).unwrap(), i);
         }
         Control.proceed

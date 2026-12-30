@@ -242,8 +242,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     -- O(1) lookup from a mounted TermId to `(image_id, disk_idx)`.
     pub fn locate_mounted_term(*self, id: TermId) -> ?Tuple<u32, u32> {
         return null while not id.is_mounted();
-        let idx = self.mounted.find_by_term(id.raw_u32())?;
-        let image = self.mounted.get(idx)?;
+        let (idx, image) = self.mounted.find_by_term(id.raw_u32())?;
         let disk = image.disk_index_of(id)?;
         (idx.as(u32), disk.as(u32))
     }
@@ -416,8 +415,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     }
 
     fn validated_mounted(*self, id: TermId) -> &self ?Tuple<*ReadonlyLane, usize> {
-        let idx = self.mounted.find_by_term(id.raw_u32())?;
-        let image = self.mounted.get(idx)?;
+        let (_, image) = self.mounted.find_by_term(id.raw_u32())?;
         let disk = image.disk_index_of(id)?;
         image.ensure_row(disk)! {
             _ => return null,
@@ -444,8 +442,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn copy_extra_words(*self, id: TermId, r: Info, dest: Slice<u32>) -> usize {
         return 0usize while r.len == 0u32 or id.is_preinterned();
         return self.local.copy_words_in(id, r, dest) while not id.is_mounted();
-        let idx? = self.mounted.find_by_term(id.raw_u32()) else { return 0usize; }
-        let image? = self.mounted.get(idx) else { return 0usize; }
+        let (_, image)? = self.mounted.find_by_term(id.raw_u32()) else { return 0usize; }
         image.copy_relocated_words(r, dest)
     }
 
@@ -497,21 +494,23 @@ impl SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     }
 
     ^attrs.compilation.inline_always
-    fn read_word(*self, id: TermId, r: Info, index: usize, kind: Word) -> ?u32 {
-        return null while index >= r.len.as(usize);
+    fn role_word(*self, id: TermId, r: Info, index: usize, lane: ?*ReadonlyLane) -> ?u32 {
+        if lane is image? do {
+            return image.read(r, index, .scalar);
+        }
         return self.local.word_in(id, r, index) while not id.is_mounted();
-        let idx = self.mounted.find_by_term(id.raw_u32())?;
-        self.mounted.get(idx)?.read(r, index, kind)
+        let (_, image) = self.mounted.find_by_term(id.raw_u32())?;
+        image.read(r, index, .scalar)
     }
 
-    fn word_role(*self, id: TermId, r: Info, index: usize) -> Word {
+    fn word_role(*self, id: TermId, r: Info, index: usize, .lane: ?*ReadonlyLane = null) -> Word {
         return .scalar while index >= r.len.as(usize);
         if r.tag == RawTermTag.val_record {
             return encoding
                 .record_role(
                     index,
-                    self.read_word(id, r, 0usize, .scalar).unwrap(),
-                    self.read_word(id, r, index, .scalar).unwrap(),
+                    self.role_word(id, r, 0usize, lane).unwrap(),
+                    self.role_word(id, r, index, lane).unwrap(),
                 );
         }
         if r.tag == RawTermTag.effect_qualified {
@@ -520,13 +519,13 @@ impl SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
             var op = 2usize;
             while op < index {
                 return .scalar while index == op + 1usize;
-                let count = self.read_word(id, r, op + 1usize, .scalar).unwrap();
+                let count = self.role_word(id, r, op + 1usize, lane).unwrap();
                 op += 2usize + count.as(usize);
             }
             return if index == op { .decl } else { .term }
         }
         let count = if r.tag matches .function or .type_core {
-            self.read_word(id, r, 1usize, .scalar).unwrap_or(0u32)
+            self.role_word(id, r, 1usize, lane).unwrap_or(0u32)
         } else {
             0u32
         }
@@ -549,8 +548,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
             cursor.index.* += 1usize;
             return (kind, raw);
         }
-        let idx = self.mounted.find_by_term(id.raw_u32())?;
-        let image = self.mounted.get(idx)?;
+        let (_, image) = self.mounted.find_by_term(id.raw_u32())?;
         let raw = image.read(row, i, .scalar)?;
         let kind = cursor.roles.step(i, raw);
         cursor.index.* += 1usize;
@@ -579,8 +577,11 @@ impl SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
     pub fn extra_word(*self, id: TermId, index: usize) -> ?u32 {
         return null while id.is_preinterned();
         return self.local.extra_word(id, index) while not id.is_mounted();
-        let r? = self.lookup_mounted(id) else { return null; }
-        self.read_word(id, r, index, self.word_role(id, r, index))
+        -- Validation, role selection and relocation must refer to the same
+        -- lane. Record/effect layouts may inspect several sibling words.
+        let (image, disk) = self.validated_mounted(id)?;
+        let r = image.lookup_disk(disk)?;
+        image.read(r, index, self.word_role(id, r, index, .lane = image))
     }
 
     -- Unbounded mounted image lookup methods indexed by `image_id: u32`.
@@ -661,7 +662,8 @@ impl SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
                     }
                 }
                 if max_mounted is m? do {
-                    if self.mounted.find_by_term(m) is idx? do {
+                    if self.mounted.find_by_term(m) is pair? do {
+                        let (idx, _) = pair;
                         cand = cand match {
                             prev? => prev.max(idx),
                             null => idx,
@@ -828,6 +830,34 @@ impl SemanticPool<.A = A, .allocator = alloc> where use std.mem.alloc_binding {
             }
         }
         self.validate_symbols(tag, data, words)!;
+        let worker? = local else { return self.insert_shared(tag, data, words, local); }
+
+        -- Keep this probe independent of canonical operand hashing and the
+        -- shard lock. Positive local hits remain canonical across mounts.
+        -- The cursor owns no borrowed storage and never caches failures.
+        let first = if words.is_empty() { data } else { words[0usize].* }
+        let last = if words.len() < 2usize { 0u32 } else { words[words.len() - 1usize].* }
+        let probe =
+            first
+                .wrapping_mul(0x9e3779b1u32)
+                .wrapping_add(last.wrapping_mul(0x85ebca77u32))
+                .wrapping_add(tag.code().as(u32).wrapping_mul(0xc2b2ae3du32));
+        let session = self.session.*;
+        if worker.candidate(session, probe) is id? do {
+            return id while self.matches_key(id, tag, data, words);
+        }
+        let id = self.insert_shared(tag, data, words, local)!;
+        worker.remember(session, probe, id);
+        id
+    }
+
+    fn insert_shared(
+        *self,
+        tag: RawTermTag,
+        data: u32,
+        words: Slice<u32>,
+        local: ?*PoolLocal,
+    ) -> ![AllocErr, PoolErr] TermId {
         let digest = self.digest_key(tag, data, words, null);
         let hash = canonical.low(digest);
         let shard = self.shards.get_ref(builtin.math.bit_and(hash, SHARD_MASK).as(usize)).unwrap();

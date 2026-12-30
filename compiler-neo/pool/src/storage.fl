@@ -235,6 +235,13 @@ unsafe impl Send for SharedCursor {}
 -- Affine (non-Copy) so two writers can never alias the same exclusive chunk.
 pub struct PoolLocal {
     pool_session: u64 = 0u64,
+    -- A worker can hit a shared row before claiming its first chunk. Keep
+    -- that session independent of the cursor's first allocating pool.
+    recent_session: u64 = 0u64,
+    recent: Array<u64, 16usize> = [
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    ],
     chunk_id: u32 = u32.MAX,
     cursor: u32 = 0u32,
     limit: u32 = 0u32,
@@ -246,6 +253,27 @@ impl PoolLocal {
     pub pure fn new() -> Self = Self {}
 
     pub pure fn default() -> Self = Self {}
+
+    -- The high half filters misses. Always compare the whole published
+    -- key on a hit, including any operands omitted by this cheap probe.
+    ^attrs.compilation.inline_always
+    fn candidate(*self, session: u64, probe: u32) -> ?TermId {
+        return null while self.recent_session.* != session;
+        let slot = self.recent[probe.wrapping_shr(28u32).as(usize)].*;
+        return null while slot == 0u64 or slot.wrapping_shr(32u32) != probe.as(u64);
+        TermId.from_raw(slot'bitvec[0..32].as(u32))
+    }
+
+    ^attrs.compilation.inline_always
+    fn remember(*self, session: u64, probe: u32, id: TermId) {
+        return while not id.is_local();
+        if self.recent_session.* == 0u64 {
+            self.recent_session.* = session;
+        }
+        return while self.recent_session.* != session;
+        self.recent[probe.wrapping_shr(28u32).as(usize)].* =
+            builtin.math.bit_or(probe.as(u64).wrapping_shl(32u32), id.raw_u32().as(u64));
+    }
 
     pub fn chunk_id(*self) -> ?u32 = if self.chunk_id.* == u32.MAX { null } else { self.chunk_id.* }
 
@@ -738,20 +766,20 @@ impl MountedTable<A, alloc> where use std.mem.alloc_binding {
     -- O(1) lookup via the 64K-term coarse directory, with O(log K) binary
     -- search within the block when multiple tiny images share one 64K span.
     ^attrs.compilation.inline_always
-    fn find_by_term(*self, raw: u32) -> ?usize {
+    fn find_by_term(*self, raw: u32) -> &self ?Tuple<usize, *ReadonlyLane> {
         return null while raw < TermId.MOUNTED_SPACE_BASE or raw >= TermId.MOUNTED_SPACE_LIMIT;
         let n = self.count.load(.acquire).as(usize);
         return null while n == 0usize;
         let block = (raw - TermId.MOUNTED_SPACE_BASE).wrapping_shr(MOUNT_DIR_SHIFT).as(usize);
-        let first = self.dir_get(block);
+        let first = if n == 1usize { 0u32 } else { self.dir_get(block) }
         return null while first == u32.MAX;
         let start = first.as(usize);
         return null while start >= n;
         let img0 = self.get(start)?;
         if raw >= img0.term_base.* and raw < img0.term_end.* {
-            return start;
+            return (start, img0);
         }
-        return null while raw < img0.term_base.*;
+        return null while n == 1usize or raw < img0.term_base.*;
         let next_first = self.dir_get(block + 1usize);
         var hi = if next_first == u32.MAX { n } else { (next_first.as(usize) + 1usize).min(n) }
         var lo = start + 1usize;
@@ -766,7 +794,7 @@ impl MountedTable<A, alloc> where use std.mem.alloc_binding {
         }
         return null while lo >= n;
         let hit = self.get(lo)?;
-        return lo while raw >= hit.term_base.* and raw < hit.term_end.*;
+        return (lo, hit) while raw >= hit.term_base.* and raw < hit.term_end.*;
         null
     }
 
