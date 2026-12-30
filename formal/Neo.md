@@ -82,7 +82,7 @@ lake env lean -j1 -M3072 -DwarningAsError=true NeoAudit.lean
 
 ## 从同一次 Neo 编译读回产物
 
-在仓库根目录运行以下命令。构建脚本复制私有源码树，在已提交的列上采样。它会检查插入点，保留生产编译器源码，使用 luna_safe.py 限制内存与运行时间。
+在仓库根目录运行以下命令。构建脚本复制私有源码树，在已提交的列上采样。它会检查插入点，保留生产编译器源码，使用 luna_safe.py 限制内存与运行时间。采集器构建和单个样例编译均使用一个作业。构建采集器要求可用内存至少 12288 MiB，进程树上限 9216 MiB。采集叶函数要求可用内存至少 8192 MiB，进程树上限 2048 MiB。两种作业在运行中可用内存低于 6144 MiB 时均会终止。
 
 ```sh
 python3 -B formal/capture/build.py target/cargo/release/luna formal/.lake/recording
@@ -128,7 +128,9 @@ python3 -B formal/capture/test_record.py
 
 [Sum.all_words](Flurry/Neo/Recorded/Sum/Attribution.lean) 另外证明了带外部故障位置表的观察结果。x86-64 的 UD2 在偏移 9，模型完成解码后 PC 为 11。ARM64 的 BRK #1 在偏移 8，PC 保持为 8。只有终止原因、指令和位置同时匹配时，观察器才交付 overflow。此时任意两个 u64 参数均可沿所有实测 Mach 步骤精化至读回的指令。截断指令及错误位置保留原始原因。这个表只用于证明，未假定操作系统或运行时自带该表。
 
-要重采集并比较当前版本的 12 个样例，可在仓库根目录运行以下命令。可选参数 `--sysroot-cache DIR` 指向一个含各目标配套镜像的只读缓存目录。检查器每次编译使用独立的临时工程缓存。它不会运行生成的程序。
+[Recovery.recover](Flurry/Neo/Recorded/Recovery.lean) 只接收单次采集、驱动选项和 IIR 递归深度。它解码两张图和有序 Mach 路径，重新发码，再检查全部输入和目标文件。sound、complete 与 unique 证明在默认分配和调度参数下，重建与检查一致，合格的计划唯一。identity 和 sum 分别覆盖三个目标。from_recording 使用恢复出的字节连接两种终止观察。
+
+要重采集并比较当前版本的 12 个样例，可在仓库根目录运行以下命令。可选参数 `--sysroot-cache DIR` 指向一个含各目标配套镜像的只读缓存目录。每个批次会创建私有的 sysroot 缓存。单个样例采集成功后，仅把 sysroot 的 .up.flimg、.up.flres 和 .sysroot.flst 复制回该缓存。每次编译仍使用独立的临时工程缓存，防止工程回执跳过采集。检查器不会运行生成的程序。
 
 ```sh
 python3 -B formal/capture/recheck.py formal/.lake/recording/luna

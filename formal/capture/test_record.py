@@ -1,11 +1,54 @@
 """Negative tests for the boundaries between the independent column readers."""
 from collections import deque
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import record
 
 
 class CaptureTests(unittest.TestCase):
+    def test_isolated_sysroot_reuse(self):
+        calls = []
+
+        def compile_leaf(compiler, args, stderr, *, leaf):
+            self.assertTrue(leaf)
+            cache = args[args.index('--cache-dir') + 1]
+            target = args[args.index('-o') + 1]
+            calls.append({f.name: f.read_bytes() for f in cache.iterdir()})
+            (cache / 'platform.sysroot.flst').write_bytes(b'index')
+            (cache / 'platform.up.flimg').write_bytes(b'image')
+            (cache / 'platform.up.flres').write_bytes(b'result')
+            (cache / 'flnative.receipt').write_bytes(b'skip')
+            (cache / 'project.flinc').write_bytes(b'skip')
+            target.write_bytes(b'text')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'input'
+            seed = Path(tmp) / 'private'
+            src.mkdir()
+            seed.mkdir()
+            (src / 'other.up.flimg').write_bytes(b'old')
+            (src / 'old.flinc').write_bytes(b'skip')
+            record.copy_sysroot(src, seed)
+            with patch.object(record, 'guarded', compile_leaf), patch.object(record, 'render') as render:
+                def collect():
+                    return record.record('neo', 'leaf.fl', 'identity', 'x86_64', 'max-opt', 1,
+                                         sysroot_cache=seed, collect_sysroot=seed)
+                render.side_effect = ValueError('incomplete capture')
+                with self.assertRaises(ValueError):
+                    collect()
+                render.side_effect = None
+                collect()
+                collect()
+            self.assertEqual(calls[0], {'other.up.flimg': b'old'})
+            self.assertEqual(calls[0], calls[1])
+            self.assertEqual(calls[2], {**calls[0], 'platform.sysroot.flst': b'index',
+                                       'platform.up.flimg': b'image', 'platform.up.flres': b'result'})
+            self.assertEqual({f.name: f.read_bytes() for f in src.iterdir()},
+                             {'other.up.flimg': b'old', 'old.flinc': b'skip'})
+
     def test_distinct_phases(self):
         rows = record.sections('diagnostic\nNEO lower 4 f\nNEO i.header\nNEO end\n'
                                'NEO emit 4 1\nNEO byte 192\nNEO end')

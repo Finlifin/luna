@@ -3,8 +3,9 @@ import argparse
 import difflib
 from pathlib import Path
 import sys
+import tempfile
 
-from record import ROOT, record
+from record import ROOT, copy_sysroot, record
 
 HERE = Path(__file__).resolve().parent
 ARTIFACTS = ROOT / 'formal' / 'Flurry' / 'Neo' / 'Recorded'
@@ -26,14 +27,24 @@ def main():
     parser.add_argument('--sysroot-cache', type=Path,
                         help='read-only directory containing Neo sysroot images')
     args = parser.parse_args()
+    lake = ROOT / 'formal/.lake'
+    lake.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='neo-sysroot-', dir=lake) as tmp:
+        seed = Path(tmp)
+        if args.sysroot_cache is not None:
+            copy_sysroot(args.sysroot_cache, seed)
+        compare(args.compiler.resolve(), seed)
+
+
+def compare(compiler, seed):
     failed = []
     for arch, system, group, symbol, backend, level in cases():
         name = 'AMD64' if arch == 'x86_64' else 'ARM64'
         dest = ARTIFACTS / (group or '') / (name + '.lean')
         source = HERE / ('leaf.fl' if symbol == 'identity' else 'sum.fl')
         print('Checking', dest.relative_to(ROOT), flush=True)
-        fresh = record(args.compiler.resolve(), source, symbol, arch, backend, level,
-                       group, args.sysroot_cache, system)
+        fresh = record(compiler, source, symbol, arch, backend, level,
+                       group, seed, system, collect_sysroot=seed)
         original = dest.read_text()
         if fresh != original:
             failed.append(dest.relative_to(ROOT))

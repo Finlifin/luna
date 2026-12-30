@@ -167,8 +167,15 @@ end {ns}
 '''
 
 
+def copy_sysroot(source, destination):
+    # Never transfer project receipts. A receipt can skip the codegen hooks.
+    for item in source.iterdir():
+        if item.name.endswith(('.up.flimg', '.up.flres', '.sysroot.flst')) and item.is_file():
+            shutil.copyfile(item, destination / item.name)
+
+
 def record(compiler, source, symbol, arch, backend, level, group=None, sysroot_cache=None,
-           system="linux"):
+           system="linux", *, collect_sysroot=None):
     (ROOT / 'formal/.lake').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="neo-record-", dir=ROOT / 'formal/.lake') as tmp:
         # Project receipts can bypass the instrumented code generator.
@@ -176,22 +183,23 @@ def record(compiler, source, symbol, arch, backend, level, group=None, sysroot_c
         cache = Path(tmp) / 'cache'
         cache.mkdir()
         if sysroot_cache is not None:
-            for item in sysroot_cache.iterdir():
-                if item.name.endswith(('.up.flimg', '.up.flres', '.sysroot.flst')):
-                    shutil.copyfile(item, cache / item.name)
+            copy_sysroot(sysroot_cache, cache)
         dest = Path(tmp) / f'{system}-{backend}-{level}'
         log = Path(tmp) / 'trace'
         with log.open('wb') as stream:
             try:
                 guarded(compiler, ['build', source, '-Z', f'backend={backend}', '-O', str(level),
                         '-j', '1', '--target', arch + '-' + system, '--sysroot', ROOT / 'library',
-                        '--cache-dir', cache, '-o', dest], stderr=stream)
+                        '--cache-dir', cache, '-o', dest], leaf=True, stderr=stream)
             finally:
                 import sys
                 for line in log.read_text().splitlines():
                     if not line.startswith('NEO '):
                         print(line, file=sys.stderr)
-        return render(log.read_text(), dest.read_bytes(), symbol, arch, group, system)
+        result = render(log.read_text(), dest.read_bytes(), symbol, arch, group, system)
+        if collect_sysroot is not None:
+            copy_sysroot(cache, collect_sysroot)
+        return result
 
 
 if __name__ == '__main__':

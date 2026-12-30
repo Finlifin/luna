@@ -66,9 +66,12 @@ def prepare(directory):
     return tree
 
 
-def guarded(compiler, args, **kwargs):
+def guarded(compiler, args, *, leaf=False, **kwargs):
+    # Single-function recordings need much less RAM than the stage-zero build.
+    # Reserve the entire leaf budget above the same runtime cutoff.
+    rss, start = (2048, 8192) if leaf else (9216, 12288)
     subprocess.run([sys.executable, '-B', ROOT / 'development/luna_safe.py',
-                    '--timeout', '1200', '--max-rss-mib', '9216', '--min-avail-mib', '12288',
+                    '--timeout', '1200', '--max-rss-mib', str(rss), '--min-avail-mib', str(start),
                     '--kill-avail-mib', '6144', '--luna-bin', compiler, '--', *args],
                    cwd=ROOT, check=True, stdin=subprocess.DEVNULL, **kwargs)
 
@@ -124,5 +127,5 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(dir=out, prefix="source-") as source:
         project = prepare(Path(source)) / 'luna'
         guarded(args.stage0.resolve(), ['check' if args.check else 'build', project,
-            '--sysroot', ROOT / 'library', '--cache-dir', out / 'cache', '-j', '2',
+            '--sysroot', ROOT / 'library', '--cache-dir', out / 'cache', '-j', '1',
             *([] if args.check else ['--opt-level', '0', '-o', out / 'luna'])])
