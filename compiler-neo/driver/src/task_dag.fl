@@ -237,7 +237,8 @@ impl GeneratedRegistry {
 
     pub fn register(*self, entry: GeneratedEntry) -> !TaskDagErr void
     where
-        outcomes modify(self) and kill(self.entries.buffer()) and heap_effect(),
+        outcomes
+            modify(self) and kill(self.entries.buffer()) and connect(entry'cell, self.entries) and heap_effect(),
     {
         let _ = validate_sandbox_relative_path(entry.relative_out_path.as_str())!;
         if entry.kind matches .flurry_source or .config_module {
@@ -402,7 +403,8 @@ impl BuildDag {
 
     pub fn add_task(*self, task_spec: TaskSpec) -> !TaskDagErr void
     where
-        outcomes modify(self) and kill(self.tasks.buffer()) and heap_effect(),
+        outcomes
+            modify(self) and kill(self.tasks.buffer()) and connect(task_spec'cell, self.tasks) and heap_effect(),
     {
         return error TaskDagErr.EmptyTaskId while task_spec.id.is_empty();
         return error TaskDagErr.DuplicateTaskId while self.index_of(task_spec.id.as_str()).is_some();
@@ -1711,7 +1713,10 @@ fn run_single_action(
     Validate, schedule, cache-check, and execute a `BuildDag` with strict
     upstream-to-downstream failure propagation and zero stale artifact fallback.
 -}
-pub fn execute_dag(dag: *BuildDag, ctx: *ExecutionContext) -> DagExecutionReport {
+pub fn execute_dag(dag: *BuildDag, ctx: *ExecutionContext) -> DagExecutionReport
+where
+    outcomes read(dag, ctx) and io_effect() and std.sync.thread.thread_id_effect(),
+{
     var report = DagExecutionReport {
         ok: false,
         validation_error: null,

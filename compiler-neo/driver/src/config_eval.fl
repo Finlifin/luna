@@ -1857,7 +1857,11 @@ fn try_evaluate_flurry_const_mounted(
     target_const_name: str,
     fc: *Fcu,
     .detail: ?*String = null,
-) -> !ManifestErr ?Tuple<TermId, TermId> {
+) -> !ManifestErr ?Tuple<TermId, TermId>
+where
+    -- The caller owns the diagnostic text across FCU interning and cache hydration.
+    requires separated(detail'reach, fc),
+{
     return null while cache_dir.is_empty();
     let sys5_key = compute_cfg5_key(sysroot_dir, opts)!;
     let flres_path = cfg5_flres_path(cache_dir, sys5_key);
@@ -2277,7 +2281,11 @@ fn evaluate_flurry_const(
     target_const_name: str,
     fc: *Fcu,
     .detail: ?*String = null,
-) -> !ManifestErr Tuple<TermId, TermId> {
+) -> !ManifestErr Tuple<TermId, TermId>
+where
+    -- Both manifest readers create a fresh FCU independently of the detail sink.
+    requires separated(detail'reach, fc),
+{
     if
         try_evaluate_flurry_const_mounted(
             source,
@@ -2576,7 +2584,10 @@ fn evaluate_flurry_package_manifest(
     .vfs: ?*Vfs = null,
     .inputs: ?*GraphInputs = null,
     .detail: ?*String = null,
-) -> !ManifestErr PackageManifest {
+) -> !ManifestErr PackageManifest
+where
+    requires separated(detail'reach, inputs'reach),
+{
     let _ = vfs;
     if inputs is track? do {
         track.record_manifest(manifest_path, source);
@@ -2608,7 +2619,10 @@ fn evaluate_flurry_umbrella_manifest(
     .vfs: ?*Vfs = null,
     .inputs: ?*GraphInputs = null,
     .detail: ?*String = null,
-) -> !ManifestErr UmbrellaManifest {
+) -> !ManifestErr UmbrellaManifest
+where
+    requires separated(detail'reach, inputs'reach),
+{
     let _ = vfs;
     if inputs is track? do {
         track.record_manifest(manifest_path, source);
@@ -2674,7 +2688,17 @@ fn resolve_flurry_workspace_graph(
     .cycle_path: ?*String = null,
     .conflict_detail: ?*String = null,
     .force_flurry: bool = false,
-) -> !ManifestErr WorkspaceGraph {
+) -> !ManifestErr WorkspaceGraph
+where
+    -- Caller-owned diagnostic strings survive manifest tracking, cache
+    -- replacement and the graph builder's final cycle check.
+    requires separated(
+        union_view(cycle_path'reach, conflict_detail'reach),
+        union_view(inputs'reach, config_cache'reach, vfs'reach),
+    ),
+    requires separated(cycle_path'reach, conflict_detail'reach),
+    requires separated(config_cache'reach, union_view(inputs'reach, vfs'reach)),
+{
     var local_cache = ConfigEvalCache.new();
     let cache = config_cache.unwrap_or(local_cache.ref);
 

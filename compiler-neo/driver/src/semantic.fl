@@ -277,6 +277,56 @@ fn encode_upstream_templates(
     words
 }
 
+-- Own the frozen descriptor buffer for the entire analysis. Its
+-- borrowed source tables outlive policy publication in the caller.
+fn analyze_upstream(
+    fc: *Fcu,
+    frozen: Vec<UnitInput>,
+    scope: *luna_resolve.ResolvedPackageSet,
+    protocols: *Vec<luna_resolve.FlresProtocolEntry>,
+    jobs: u16,
+    fuel: u64,
+    cancel: ?*cancellation.Token,
+) -> !DriverErr bool {
+    var inputs = frozen;
+    analyze(
+        fc,
+        inputs.ref,
+        jobs,
+        fuel,
+        false,
+        .cancel = cancel,
+        .test_roots = Slice<luna_base.PackageId>.empty(),
+    )!;
+    -- Strategy declarations have no signature job. Freeze their
+    -- checked attributes into the final FCU with real symbol IDs.
+    do {
+        var worker = luna_fcu.PerThread<fc>.new(0u16);
+        for i in 0usize..inputs.len() {
+            let input = inputs.get(i).unwrap();
+            for j in 0usize..input.range.len_usize() {
+                continue while input.hir.owners_slice()[j].item_tag.* != .deriver_def;
+                let _ = luna_elab.derivation_default(worker.ref, input, input.decl(j).unwrap())! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+            }
+        }
+    }
+    let pipeline = pipeline_session.discover(fc, inputs.ref, scope)!;
+    -- A policy record cannot deliver a callback's artifacts. Keep its
+    -- executable owner in the ordinary request until it can be mounted.
+    return false while pipeline.has_callbacks;
+    for i in 0usize..inputs.len() {
+        let input = inputs.get(i).unwrap();
+        for j in 0usize..input.range.len_usize() {
+            let d = input.decl(j).unwrap();
+            let policy? = pipeline.policies.get(d) else { continue; }
+            native_attrs.publish_policy(fc, protocols, d, policy)!;
+        }
+    }
+    true
+}
+
 fn publish_upstream_cache(
     project: *Project,
     sources: *SourceMap,
@@ -528,59 +578,22 @@ fn publish_upstream_cache(
             input.module_names = modules.ref;
             input.package_name = packages.values.get(up_files[i].pkg.*.index());
             input.module_name = modules.values.get(up_files[i].module.*.index());
+            -- The first complete view covers every file and interval.
+            -- Freeze shared tables before publishing descriptor borrows.
+            if i == 0usize {
+                host_intrinsics.collect_into(up_fc.ref, input);
+                items = luna_elab.LanguageItems.collect(up_fc.ref, input);
+                up_fc.async_spawn_task = items.ref.async_spawn_task();
+            }
+            input.language_items = items.ref;
             inputs.push(input);
         }
 
-        -- Collect once from the complete file list. All workers borrow
-        -- the same finalized table through the last joined analysis.
-        if inputs.get(0usize) is first? do {
-            host_intrinsics.collect_into(up_fc.ref, first);
-            items = luna_elab.LanguageItems.collect(up_fc.ref, first);
-            up_fc.async_spawn_task = items.ref.async_spawn_task();
-        }
-        for i in 0usize..inputs.len() {
-            inputs[i].language_items.* = items.ref;
-        }
-
-        analyze(
-            up_fc.ref,
-            inputs.ref,
-            opts.jobs,
-            fuel,
-            false,
-            .cancel = cancel,
-            .test_roots = Slice<luna_base.PackageId>.empty(),
-        )! {
-            _ => return false,
-        }
-        -- Strategy declarations have no signature job. Freeze their
-        -- checked attributes into the final FCU with real symbol IDs.
-        var worker = luna_fcu.PerThread<up_fc.ref>.new(0u16);
-        for i in 0usize..inputs.len() {
-            let input = inputs[i].*;
-            for j in 0usize..input.range.len_usize() {
-                continue while input.hir.owners_slice()[j].item_tag.* != .deriver_def;
-                let _ = luna_elab.derivation_default(worker.ref, input, input.decl(j).unwrap())! {
-                    _ => return false,
-                }
+        let ready =
+            analyze_upstream(up_fc.ref, inputs, up_scope.ref, protocols.ref, opts.jobs, fuel, cancel)! {
+                _ => return false,
             }
-        }
-        let pipeline = pipeline_session.discover(up_fc.ref, inputs.ref, up_scope.ref)! {
-            _ => return false,
-        }
-        -- A policy record cannot deliver a callback's artifacts. Keep its
-        -- executable owner in the ordinary request until it can be mounted.
-        return false while pipeline.has_callbacks;
-        for i in 0usize..inputs.len() {
-            let input = inputs[i].*;
-            for j in 0usize..input.range.len_usize() {
-                let d = input.decl(j).unwrap();
-                let policy? = pipeline.policies.get(d) else { continue; }
-                native_attrs.publish_policy(up_fc.ref, protocols.ref, d, policy)! {
-                    _ => return false,
-                }
-            }
-        }
+        return false while not ready;
     }
 
     var up_reported = up_fc.ref.take_diagnostics().sorted(sources);
@@ -2195,18 +2208,21 @@ fn process(
     } else {
         String.new()
     }
-    var build_req = req;
-    if not artifact_dir.is_empty() {
-        build_req.cache_dir = artifact_dir.as_str();
-    }
+    process_request(cmd, req, artifact_dir.as_str(), opts, backend, vfs, state)
+}
 
-    process_request(cmd, req, build_req, opts, backend, vfs, state)
+fn artifact_request(req: SemanticRequest, directory: str) -> SemanticRequest {
+    var request = req;
+    if not directory.is_empty() {
+        request.cache_dir = directory;
+    }
+    request
 }
 
 fn process_request(
     cmd: DriverCommand,
     req: SemanticRequest,
-    build_req: SemanticRequest,
+    artifact_dir: str,
     opts: SessionOptions,
     backend: ?*luna_backend_llvm.LlvmBackend,
     vfs: ?*vfs_kit.Vfs,
@@ -2248,12 +2264,14 @@ fn process_request(
 
     timings.analysis_boundary("project");
     let t_read = prof.ref.mark();
-    let cfg_cache: ?*config_eval.ConfigEvalCache = if state is shared? do {
-        shared.config_cache
-    } else {
-        null
+    -- The two slots are initialized and disjoint. No pointer into the
+    -- private cache escapes a request. Exchange ownership while reading
+    -- the project so the session cannot alias the evaluator's buffers.
+    var cfg_cache = config_eval.ConfigEvalCache.new();
+    if state is shared? do {
+        unsafe { builtin.mem.swap(shared.config_cache, cfg_cache.ref); }
     }
-    let project = read_project(
+    let reading = read_project(
         req,
         opts,
         sources.ref,
@@ -2263,8 +2281,13 @@ fn process_request(
         .diagnostics = diags.ref,
         .watch = if editor { watch.ref } else { null },
         .cancel = cancel,
-        .config_cache = cfg_cache,
-    )! {
+        .config_cache = cfg_cache.ref,
+    );
+    -- Restore the cache before propagating cancellation or diagnostics.
+    if state is shared? do {
+        unsafe { builtin.mem.swap(shared.config_cache, cfg_cache.ref); }
+    }
+    let project = reading! {
         .CompilationFailed
             if has_errors(
                 diags.ref,
@@ -2281,6 +2304,8 @@ fn process_request(
     prof.project_read_us = timings.PhaseTimings.elapsed_us(t_read);
     timings.analysis_boundary("returned");
 
+    let probe_req = artifact_request(req, artifact_dir);
+
     -- Wave-5 `< 5ms` Path-1 incremental hot-patch fast path: skip lexing/parsing/elaborating
     -- untouched modules when a verified `.flpatch` + workspace snapshot matches on disk.
     cancellation.checkpoint(cancel)!;
@@ -2288,16 +2313,16 @@ fn process_request(
     let cache_executable =
         vfs.is_none()
             and diags.is_empty()
-            and native_hotpatch.can_reuse_executable(project.ref, cmd, build_req, opts);
+            and native_hotpatch.can_reuse_executable(project.ref, cmd, probe_req, opts);
     if
         (cache_executable
-            and native_hotpatch.matches_executable(project.ref, build_req, opts, sources.ref, diags.ref))
+            and native_hotpatch.matches_executable(project.ref, probe_req, opts, sources.ref, diags.ref))
             or native_hotpatch
                 .try_fast_incremental_hotpatch(
                     project.ref,
                     sources.ref,
                     cmd,
-                    build_req,
+                    probe_req,
                     opts,
                     .prof = prof.ref,
                 )
@@ -2321,7 +2346,7 @@ fn process_request(
                 .try_exact_bundle_hydrate(
                     project.ref,
                     cmd,
-                    build_req,
+                    probe_req,
                     opts,
                     fc.ref,
                     if cache_executable { exact_digest.ref } else { null },
@@ -2333,7 +2358,7 @@ fn process_request(
                 native_hotpatch
                     .persist_executable(
                         project.ref,
-                        build_req,
+                        probe_req,
                         opts,
                         exact_digest,
                         diags.ref,
@@ -2475,6 +2500,8 @@ fn process_request(
         }
     }
 
+    -- The resident lookup and revision adoption have finished.
+    let build_req = artifact_request(req, artifact_dir);
     var code = 0i32;
     let entry: str = if req.expression.is_empty() { req.entry } else { project.eval_name.as_str() }
     let p13_dump =

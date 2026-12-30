@@ -931,8 +931,10 @@ impl Revision {
         .sources: ?*source_map.SourceMap = null,
     ) {
         self.source_count.* = count;
-        let old_sources = self.saved_sources.take();
-        return while self.changed.is_empty();
+        if self.changed.is_empty() {
+            let _ = self.saved_sources.take();
+            return;
+        }
         var renames = Vec<Tuple<DeclId, luna_base.SymId>>.new();
         self
             .incremental
@@ -946,7 +948,7 @@ impl Revision {
                 self.changed.push(dirty);
             }
 
-            let prev_opt: ?*source_map.SourceMap = if old_sources.ref is prev? do { prev } else { null }
+            let prev_opt: ?*source_map.SourceMap = if self.saved_sources is prev? do { prev } else { null }
             if self.all_dirty_trivia_only(fc, files, renames.as_slice(), prev_opt, sources) {
                 self.span_shifted.clear();
                 for i in 0usize..files.len() {
@@ -958,6 +960,9 @@ impl Revision {
                 }
             }
 
+            -- Retire the old map after the final comparison, before
+            -- reclaiming any of the previous revision's products.
+            let _ = self.saved_sources.take();
             -- The previous synchronous analysis has joined all workers.
             unsafe {
                 fc.decls.reclaim_headers();
@@ -967,6 +972,7 @@ impl Revision {
 
         -- All HIR symbols were interned against this world. Keep that
         -- interner, but drop products whose declaration namespace changed.
+        let _ = self.saved_sources.take();
         clear_products(fc);
     }
 

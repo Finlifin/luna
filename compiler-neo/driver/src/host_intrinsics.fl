@@ -45,9 +45,9 @@ fn collect_into(fc: *Fcu, input: luna_elab.UnitInput) {
     let ranges = input.ranges.unwrap();
     for i in 0usize..files.len() {
         let file = files[i];
-        let owners = file.owners_slice();
-        for j in 0usize..owners.len() {
-            let owner = owners[j].*;
+        for j in 0usize..file.owner_count() {
+            -- Keep only a copied record across host binding insertion.
+            let owner = file.owners_slice()[j].*;
             continue while owner.item_tag != .enum_def;
             let decl = DeclId.new(ranges[i].start() + j.as(u32)).unwrap();
             let anchor? = luna_elab.decl_builtin_id(fc, input, decl) else { continue; }

@@ -725,18 +725,27 @@ fn register_layout_decl(fc: *Fcu, world: *PoolLayoutWorld, decl: DeclId) -> bool
     true
 }
 
-fn compute_target_layout(fc: *Fcu, world: *PoolLayoutWorld, core: TermId) -> ?TypeLayout {
-    return null while not fc.pool.contains(core);
-    return null while not luna_pool.all_closed(fc.pool, [core].as_slice());
-    for _ in 0usize..256usize {
-        let attempt = world.layout_of(core);
-        if attempt is layout! do {
-            return layout;
+-- Layout can grow the FCU's own term pool. Keep its owner and the
+-- layout cache together and reacquire metadata after each query.
+struct EditorLayout {
+    fc: *Fcu,
+    world: PoolLayoutWorld,
+}
+
+impl EditorLayout {
+    fn compute_target_layout(*self, core: TermId) -> ?TypeLayout {
+        return null while not self.fc.*.pool.contains(core);
+        return null while not luna_pool.all_closed(self.fc.*.pool, [core].as_slice());
+        for _ in 0usize..256usize {
+            let attempt = self.world.layout_of(core);
+            if attempt is layout! do {
+                return layout;
+            }
+            let missing? = self.world.missing_definition() else { return null; }
+            return null while not register_layout_decl(self.fc.*, self.world, missing);
         }
-        let missing? = world.missing_definition() else { return null; }
-        return null while not register_layout_decl(fc, world, missing);
+        null
     }
-    null
 }
 
 fn classify_type_resources(fc: *Fcu, tree: *ModuleTree, core: TermId) -> ?ResourceTraits {
@@ -800,8 +809,11 @@ fn append_type_semantics(
     }
 
     let ptr_bytes = fc.target.pointer_bytes().as(u32);
-    var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
-    let layout? = compute_target_layout(fc, world.ref, core) else {
+    var query = EditorLayout {
+        fc: fc,
+        world: PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes),
+    }
+    let layout? = query.ref.compute_target_layout(core) else {
         if decl.is_some() {
             notes.push(String.from_str("Layout: unavailable"));
         }
@@ -838,7 +850,7 @@ fn append_type_semantics(
                 line.push_str(", `transparent`");
             } else if md.kind == .packed_bit {
                 line.push_str(", `bit-packed`");
-                if world.ref.try_bit_width(core) is bw! do {
+                if query.ref.world.try_bit_width(core) is bw! do {
                     std.fmt.format_into(line.ref, " (`{} bits`)", bw);
                 }
             } else if md.kind matches .structure or .packed_byte {
@@ -852,13 +864,13 @@ fn append_type_semantics(
                             all_sized = false;
                             continue;
                         }
-                        if compute_target_layout(fc, world.ref, fty) is fl? do {
+                        if query.ref.compute_target_layout(fty) is fl? do {
                             sum_fields = sum_fields.saturating_add(fl.size);
                         } else {
                             all_sized = false;
                         }
                         continue while j >= show_count;
-                        if world.ref.field_offset(layout, j) is off? do {
+                        if query.ref.world.field_offset(layout, j) is off? do {
                             if not field_summary.is_empty() {
                                 field_summary.push_str(", ");
                             }

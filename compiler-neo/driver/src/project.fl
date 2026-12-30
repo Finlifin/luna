@@ -1073,7 +1073,10 @@ fn read_graph(
     .vfs: ?*Vfs = null,
     .inputs: ?*luna_resolve.GraphInputs = null,
     .config_cache: ?*config_eval.ConfigEvalCache = null,
-) -> !DriverErr Tuple<luna_resolve.WorkspaceGraph, bool> {
+) -> !DriverErr Tuple<luna_resolve.WorkspaceGraph, bool>
+where
+    requires separated(config_cache'reach, union_view(inputs'reach, vfs'reach)),
+{
     let target_override = resolve_named_target_path(req.path, req.bin_target, req.example_target);
     let effective_input = if target_override is ov? do { ov.as_str() } else { req.path }
     let leaf = Path.new(effective_input).file_name().unwrap_or("");
@@ -1245,23 +1248,29 @@ fn read_project(
 ) -> !DriverErr Project
 where
     requires separated(vfs'reach, watch'reach),
+    requires separated(config_cache'reach, union_view(vfs'reach, req'reach)),
 {
-    let inputs: ?*luna_resolve.GraphInputs = if watch is tracking? do {
-        if tracking.enabled.* { tracking.graph } else { null }
-    } else {
-        null
+    -- Both observation buffers can grow during discovery. Publish
+    -- their contents after the last use of the borrowed request.
+    let observe = if watch is tracking? do { tracking.enabled.* } else { false }
+    var witness = luna_resolve.GraphInputs.new();
+    let (graph, single) = read_graph(
+        req,
+        opts,
+        map,
+        tests,
+        diagnostics,
+        .vfs = vfs,
+        .inputs = if observe { witness.ref } else { null },
+        .config_cache = config_cache,
+    )! {
+        err => {
+            if observe {
+                watch.unwrap().graph.* = witness;
+            }
+            return error err;
+        },
     }
-    let (graph, single) =
-        read_graph(
-            req,
-            opts,
-            map,
-            tests,
-            diagnostics,
-            .vfs = vfs,
-            .inputs = inputs,
-            .config_cache = config_cache,
-        )!;
     if watch is tracking? do {
         tracking.begin(opts, req);
     }
@@ -1328,6 +1337,9 @@ where
     let expression = String.from_str(req.expression);
     let default_dir = req.cache_dir.is_empty();
     let cache_dir = if before > 0i64 { semantic.effective_cache_dir(req, opts) } else { null }
+    if observe {
+        watch.unwrap().graph.* = witness;
+    }
     var primary_start = 0usize;
     var primary_end = 0usize;
     var boundaries = HashMap<str, usize>.new();
