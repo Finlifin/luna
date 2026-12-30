@@ -110,7 +110,8 @@ struct FlowBatch {
     syms: *UnitSymTable,
     info: *luna_iir.CodegenInfo,
     rodata: *RodataTable,
-    worlds: Vec<PoolLayoutWorld>,
+    worlds: Vec<?PoolLayoutWorld>,
+    ptr_bytes: u32,
     results: *Vec<?LowerResult>,
     tuning: luna_pipeline.TuningSnapshot,
     isa: luna_pipeline.IsaFeatureMask,
@@ -125,12 +126,14 @@ struct FlowJob {
 -- during the batch. The pool publishes interned terms under its locks.
 unsafe impl Send for FlowJob {}
 
-fn is_option_case_helper(info: *luna_iir.CodegenInfo, key: luna_iir.PhysicalCodegenKey) -> bool {
+fn option_case_helpers(info: *luna_iir.CodegenInfo) -> std.collections.HashSet<PhysicalCodegenKey> {
+    var helpers = std.collections.HashSet<PhysicalCodegenKey>.new();
     for i in 0usize..info.option_cases.len() {
         let row = info.option_cases.get(i).unwrap();
-        return true while row.is_some == key or row.make_null == key;
+        let _ = helpers.insert(row.is_some);
+        let _ = helpers.insert(row.make_null);
     }
-    false
+    helpers
 }
 
 fn lower_ready(
@@ -177,6 +180,15 @@ impl Task for FlowJob {
     fn run(self, worker: usize) -> Control {
         let batch = self.batch;
         let i = self.index;
+        -- Populate only the lanes that receive work. Registrations
+        -- use the frozen snapshot and mutate this worker's cache alone.
+        let initialized = if batch.worlds[worker] is _? do { true } else { false }
+        if not initialized {
+            var fresh = PoolLayoutWorld.new(batch.fc.*.pool, .pointer_bytes = batch.ptr_bytes.*);
+            populate_layout_world(fresh.ref, batch.info.*);
+            batch.worlds[worker].* = fresh;
+        }
+        let world? = batch.worlds[worker] else { return Control.proceed; }
         var synth = EffectSynthContext.new();
         synth.frozen = true;
         let output = lower_ready(
@@ -185,7 +197,7 @@ impl Task for FlowJob {
             batch.syms.*,
             batch.info.*,
             batch.ready.*[i],
-            batch.worlds[worker],
+            world,
             batch.rodata.*,
             synth.ref,
             batch.tuning.*,
@@ -222,9 +234,13 @@ fn dispatch_flow(batch: *FlowBatch, workers: usize) -> !DriverErr void {
     var pool = ThreadPool<FlowJob>.new(effective, .stack_size = flow_stack_bytes)! {
         _ => return,
     }
-    let _ = pool.run_lpt(tasks, weights.as_slice())! {
+    for _ in 0usize..effective {
+        batch.worlds.push(null);
+    }
+    let stats = pool.run_lpt(tasks, weights.as_slice())! {
         _ => return error DriverErr.CompilationFailed,
     }
+    return error DriverErr.CompilationFailed while stats.completed() != count;
 }
 
 fn lower_batch(
@@ -250,15 +266,11 @@ fn lower_batch(
             syms: syms,
             info: info,
             rodata: rodata,
-            worlds: Vec<PoolLayoutWorld>.new(),
+            worlds: Vec<?PoolLayoutWorld>.new(),
+            ptr_bytes: ptr_bytes,
             results: results,
             tuning: tuning,
             isa: isa,
-        }
-        for _ in 0usize..workers {
-            var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
-            populate_layout_world(world.ref, info);
-            batch.worlds.push(world);
         }
         dispatch_flow(batch.ref, workers)!;
     }
@@ -709,7 +721,7 @@ fn order_inline_sites(
     sites: Slice<Tuple<u32, SymId>>,
     count: usize,
     frequencies: *Vec<u32>,
-) -> !DriverErr luna_hydrate.SccDecomposition {
+) -> !DriverErr Tuple<luna_hydrate.SccDecomposition, Vec<Vec<usize>>> {
     var edges = Vec<Tuple<u32, u32>>.with_capacity(sites.len());
     for _ in 0usize..count {
         frequencies.push(0u32);
@@ -724,9 +736,11 @@ fn order_inline_sites(
     let calls = luna_hydrate.CallGraphCsr.from_edge_pairs(count, edges.as_slice())! {
         _ => return error DriverErr.CompilationFailed,
     }
-    luna_hydrate.compute_tarjan_scc(calls.ref)! {
-        _ => error DriverErr.CompilationFailed,
+    let schedule = luna_hydrate.compute_tarjan_scc(calls.ref)! {
+        _ => return error DriverErr.CompilationFailed,
     }
+    let waves = compute_scc_waves(calls.ref, schedule.ref);
+    (schedule, waves)
 }
 
 test inline_order_visits_callees_before_recursive_components {
@@ -739,7 +753,11 @@ test inline_order_visits_callees_before_recursive_components {
     let _ = positions.insert(leaf, 2usize);
     let sites = [(0u32, b), (1u32, a), (1u32, leaf), (1u32, leaf), (0u32, SymId.empty)];
     var uses = Vec<u32>.new();
-    let plan = order_inline_sites(positions.ref, sites.as_slice(), 3usize, uses.ref).unwrap();
+    let (plan, waves) = order_inline_sites(positions.ref, sites.as_slice(), 3usize, uses.ref).unwrap();
+    std.panic.assert_eq(waves.len(), 2usize);
+    std.panic.assert_eq(waves[0usize].len(), 1usize);
+    std.panic.assert_eq(waves[0usize].get(0usize), 2usize);
+    std.panic.assert_eq(waves[1usize].len(), 2usize);
     std.panic.assert_eq(plan.node_to_scc[0usize].*, plan.node_to_scc[1usize].*);
     std.panic.assert_eq(plan.scc_members[0usize].*, 2u32);
     std.panic.assert_eq(uses[2usize].*, 2u32);
@@ -1149,44 +1167,26 @@ impl Task for InlineWaveJob {
 }
 
 fn compute_scc_waves(
-    positions: *std.collections.HashMap<SymId, usize>,
-    sites: Slice<Tuple<u32, SymId>>,
+    calls: *luna_hydrate.CallGraphCsr,
     schedule: *luna_hydrate.SccDecomposition,
 ) -> Vec<Vec<usize>> {
     let n = schedule.scc_members.len();
-    var scc_count = 0usize;
-    for i in 0usize..schedule.node_to_scc.len() {
-        let s = schedule.node_to_scc[i].*.as(usize) + 1usize;
-        if s > scc_count {
-            scc_count = s;
-        }
-    }
+    let scc_count = schedule.scc_count();
     var scc_levels = Vec<u32>.with_capacity(scc_count);
     for _ in 0usize..scc_count {
         scc_levels.push(0u32);
     }
 
-    -- Build per-caller outgoing edges once so levels compute in O(V + E) in Tarjan order.
-    var out_edges = Vec<Vec<usize>>.with_capacity(n);
-    for _ in 0usize..n {
-        out_edges.push(Vec<usize>.new());
-    }
-    for i in 0usize..sites.len() {
-        let (from, sym) = sites[i].*;
-        let dest? = positions.get(sym) else { continue; }
-        let fi = from.as(usize);
-        if fi < n and dest < n {
-            out_edges[fi].push(dest);
-        }
-    }
+    -- Reuse the exact CSR used for SCC decomposition. Its edge order
+    -- already preserves the caller order and all duplicate call sites.
     var max_level = 0u32;
     for step in 0usize..n {
         let caller = schedule.scc_members[step].*.as(usize);
         let c_scc = schedule.node_to_scc[caller].*.as(usize);
         var lvl = scc_levels[c_scc].*;
-        let callees = out_edges[caller];
-        for ci in 0usize..callees.len() {
-            let callee = callees.get(ci).unwrap();
+        let (start, end) = calls.callees_range(caller);
+        for ci in start..end {
+            let callee = calls.edges[ci].*.as(usize);
             let d_scc = schedule.node_to_scc[callee].*.as(usize);
             continue while d_scc == c_scc;
             let cand = scc_levels[d_scc].* + 1u32;
@@ -1213,22 +1213,23 @@ fn compute_scc_waves(
     waves
 }
 
-fn dispatch_inline_wave(batch: *InlineWaveBatch, weights: Slice<u32>, workers: usize) -> !DriverErr bool {
+fn dispatch_inline_wave(
+    batch: *InlineWaveBatch,
+    threads: *ThreadPool<InlineWaveJob>,
+    weights: Slice<u32>,
+) -> !DriverErr void
+where
+    outcomes modify(threads, batch) and kill(threads) and read(weights) and io_effect(),
+{
     let count = batch.slots.*.len();
-    return false while workers <= 1usize or count < 2usize;
-    let eff = workers.min(count);
-    if ThreadPool<InlineWaveJob>.new(eff, .stack_size = FLOW_OPT_STACK_BYTES) is pool! do {
-        var tasks = TaskGroup<InlineWaveJob>.new();
-        for k in 0usize..count {
-            tasks.push(InlineWaveJob { batch: batch, index: k });
-        }
-        let stats = pool.run_lpt(tasks, weights)! {
-            _ => return error DriverErr.CompilationFailed,
-        }
-        return error DriverErr.CompilationFailed while stats.completed() != count;
-        return true;
+    var tasks = TaskGroup<InlineWaveJob>.new();
+    for k in 0usize..count {
+        tasks.push(InlineWaveJob { batch: batch, index: k });
     }
-    false
+    let stats = threads.try_run_batch_lpt(tasks.ref, weights)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    return error DriverErr.CompilationFailed while stats.completed() != count;
 }
 
 fn run_inline_wave_parallel(
@@ -1246,8 +1247,8 @@ fn run_inline_wave_parallel(
     early: Slice<luna_flow_ir.native_inline.EarlyBody>,
     slots: *Vec<InlineWaveSlot>,
     weights: Slice<u32>,
-    workers: usize,
-) -> !DriverErr bool {
+    workers: *codegen.WavePool<InlineWaveJob>,
+) -> !DriverErr void {
     var batch = InlineWaveBatch {
         fc: fc,
         ptr_bytes: ptr_bytes,
@@ -1263,7 +1264,8 @@ fn run_inline_wave_parallel(
         early: early,
         slots: slots,
     }
-    dispatch_inline_wave(batch.ref, weights, workers)
+    let threads? = workers.threads else { return error DriverErr.CompilationFailed; }
+    dispatch_inline_wave(batch.ref, threads, weights)
 }
 
 fn run_inlining_rounds(
@@ -1311,12 +1313,12 @@ where
     -- Process callees before callers in every round without changing the
     -- physical unit order. Do not expand edges within a recursive SCC.
     var uses = Vec<u32>.with_capacity(metas.len());
-    let schedule = order_inline_sites(positions.ref, sites, metas.len(), uses.ref)!;
+    let (schedule, waves) = order_inline_sites(positions.ref, sites, metas.len(), uses.ref)!;
     for i in 0usize..metas.len() {
         metas[i].component.* = schedule.node_to_scc[i].*;
         metas[i].direct_calls.* = uses[i].*;
     }
-    let waves = compute_scc_waves(positions.ref, sites, schedule.ref);
+    var wave_pool = codegen.WavePool<InlineWaveJob> { limit: workers, stack_bytes: FLOW_OPT_STACK_BYTES }
 
     -- Prefer optimized leaves before exposing nested calls in the caller.
     -- Switching eligibility invalidates every cached rejection once.
@@ -1346,16 +1348,14 @@ where
             }
             continue while active.is_empty();
 
-            var ran_parallel = false;
-            if workers > 1usize and active.len() >= 2usize {
+            -- A startup failure must leave the scan frontier untouched
+            -- so the serial path visits the same sites.
+            if wave_pool.ref.prepare(active.len()) {
                 var slots = Vec<InlineWaveSlot>.with_capacity(active.len());
                 var weights = Vec<u32>.with_capacity(active.len());
                 for k in 0usize..active.len() {
                     let i = active.get(k).unwrap();
-                    flows.push(null);
-                    let _ = flows.swap(i, flows.len() - 1usize);
-                    let slot_opt? = flows.pop() else { return error DriverErr.CompilationFailed; }
-                    let caller_val? = slot_opt else { return error DriverErr.CompilationFailed; }
+                    let caller_val? = flows[i].take() else { return error DriverErr.CompilationFailed; }
                     let previous_end = if round == wrapper_start or changed_at.get(i).unwrap() >= round {
                         0usize
                     } else {
@@ -1373,102 +1373,82 @@ where
                             },
                         );
                 }
-                let dispatched =
-                    run_inline_wave_parallel(
-                        fc,
-                        ptr_bytes,
-                        inline_scale,
-                        flow_features,
-                        round,
-                        round >= wrapper_start,
-                        units,
-                        metas.as_slice(),
-                        positions.ref,
-                        flows.as_slice(),
-                        summaries.as_slice(),
-                        early.as_slice(),
-                        slots.ref,
-                        weights.as_slice(),
-                        workers,
-                    )!;
-                if dispatched {
-                    -- Deterministically merge wave outputs in exact wave order.
-                    slots.reverse();
-                    while slots.pop() is raw_slot? do {
-                        var s = raw_slot;
-                        let i = s.caller_idx;
-                        let m = metas[i];
-                        let u = units[m.unit_idx.*];
-                        let caller_val? = s.caller_flow.take() else {
-                            return error DriverErr.CompilationFailed;
-                        }
-                        var caller_flow = caller_val;
-                        if s.err.take() is err? do {
-                            return error codegen.failure(fc, u.key.decl.*, err.stage, err.detail.as_str());
-                        }
-                        m.import_syms.append(s.pending.ref);
-                        m.dep_summary_hashes.append(s.deps.ref);
-                        m.inlined_callees.append(s.inlined_callees.ref);
-                        m.frame_est_bytes.* = s.frame_est;
-                        if s.inlined_count > 0u32 {
-                            any_inlined = true;
-                            changed_at[i].* = round + 1u32;
-                            m.changed_at.* = round + 1u32;
-                            let prof = m.plan.profile.*.unwrap_or(.debug);
-                            var refreshed = s.refreshed.take().unwrap();
-                            if prof != .debug {
-                                let before_nodes = caller_flow.node_count();
-                                fold_byte_predicate(fc, u, caller_flow.ref, m.import_syms, data, features)!;
-                                if caller_flow.node_count() != before_nodes {
-                                    refreshed =
-                                        build_unit_summary(
-                                            u,
-                                            caller_flow.ref,
-                                            m.inline_hint.*,
-                                            flow_features,
-                                            m.frame_est_bytes.*,
-                                        );
-                                }
-                            }
-                            summaries.push(refreshed);
-                            let _ = summaries.swap(i, summaries.len() - 1usize);
-                            let previous = summaries.pop().unwrap();
-                            if s.seed.take() is body? do {
-                                m.early_idx.* = early.len();
-                                early
-                                    .push(
-                                        luna_flow_ir
-                                            .native_inline
-                                            .EarlyBody { graph: body, summary: previous },
+                run_inline_wave_parallel(
+                    fc,
+                    ptr_bytes,
+                    inline_scale,
+                    flow_features,
+                    round,
+                    round >= wrapper_start,
+                    units,
+                    metas.as_slice(),
+                    positions.ref,
+                    flows.as_slice(),
+                    summaries.as_slice(),
+                    early.as_slice(),
+                    slots.ref,
+                    weights.as_slice(),
+                    wave_pool.ref,
+                )!;
+                -- Deterministically merge wave outputs in exact wave order.
+                slots.reverse();
+                while slots.pop() is raw_slot? do {
+                    var s = raw_slot;
+                    let i = s.caller_idx;
+                    let m = metas[i];
+                    let u = units[m.unit_idx.*];
+                    let caller_val? = s.caller_flow.take() else {
+                        return error DriverErr.CompilationFailed;
+                    }
+                    var caller_flow = caller_val;
+                    if s.err.take() is err? do {
+                        return error codegen.failure(fc, u.key.decl.*, err.stage, err.detail.as_str());
+                    }
+                    m.import_syms.append(s.pending.ref);
+                    m.dep_summary_hashes.append(s.deps.ref);
+                    m.inlined_callees.append(s.inlined_callees.ref);
+                    m.frame_est_bytes.* = s.frame_est;
+                    if s.inlined_count > 0u32 {
+                        any_inlined = true;
+                        changed_at[i].* = round + 1u32;
+                        m.changed_at.* = round + 1u32;
+                        let prof = m.plan.profile.*.unwrap_or(.debug);
+                        var refreshed = s.refreshed.take().unwrap();
+                        if prof != .debug {
+                            let before_nodes = caller_flow.node_count();
+                            fold_byte_predicate(fc, u, caller_flow.ref, m.import_syms, data, features)!;
+                            if caller_flow.node_count() != before_nodes {
+                                refreshed =
+                                    build_unit_summary(
+                                        u,
+                                        caller_flow.ref,
+                                        m.inline_hint.*,
+                                        flow_features,
+                                        m.frame_est_bytes.*,
                                     );
                             }
                         }
-                        flows.push(caller_flow);
-                        let _ = flows.swap(i, flows.len() - 1usize);
-                        let _ = flows.pop();
-                    }
-                    ran_parallel = true;
-                } else {
-                    slots.reverse();
-                    while slots.pop() is raw_slot? do {
-                        var s = raw_slot;
-                        let i = s.caller_idx;
-                        if s.caller_flow.take() is caller_flow? do {
-                            flows.push(caller_flow);
-                            let _ = flows.swap(i, flows.len() - 1usize);
-                            let _ = flows.pop();
+                        summaries.push(refreshed);
+                        let _ = summaries.swap(i, summaries.len() - 1usize);
+                        let previous = summaries.pop().unwrap();
+                        if s.seed.take() is body? do {
+                            m.early_idx.* = early.len();
+                            early
+                                .push(
+                                    luna_flow_ir
+                                        .native_inline
+                                        .EarlyBody { graph: body, summary: previous },
+                                );
                         }
                     }
+                    flows[i].* = caller_flow;
                 }
+                continue;
             }
-            continue while ran_parallel;
 
             for k in 0usize..active.len() {
                 let i = active.get(k).unwrap();
-                flows.push(null);
-                let _ = flows.swap(i, flows.len() - 1usize);
-                let slot_opt? = flows.pop() else { return error DriverErr.CompilationFailed; }
-                let caller_val? = slot_opt else { return error DriverErr.CompilationFailed; }
+                let caller_val? = flows[i].take() else { return error DriverErr.CompilationFailed; }
                 var caller_flow = caller_val;
                 let m = metas[i];
                 let u = units[m.unit_idx.*];
@@ -1559,9 +1539,7 @@ where
                         early.push(luna_flow_ir.native_inline.EarlyBody { graph: body, summary: previous });
                     }
                 }
-                flows.push(caller_flow);
-                let _ = flows.swap(i, flows.len() - 1usize);
-                let _ = flows.pop();
+                flows[i].* = caller_flow;
             }
         }
         if not any_inlined {
@@ -1666,6 +1644,7 @@ where
     var flows = Vec<?FlowGraph>.with_capacity(units.len());
     var unit_syms = Vec<SymId>.with_capacity(if run_inlining { units.len() } else { 0usize });
     var summaries = Vec<InlineSummary>.with_capacity(if run_inlining { units.len() } else { 0usize });
+    let option_helpers = option_case_helpers(info.ref);
     var plans = Vec<ReadyUnit>.with_capacity(units.len());
     var effect_synth = EffectSynthContext.new();
 
@@ -1675,7 +1654,7 @@ where
 
         let resolved_attrs = resolve_item_attrs(fc, u, bindings, backend, opts, groups.ref)!;
         let effective_hint = if
-            resolved_attrs.inline_hint == .normal and is_option_case_helper(info.ref, u.physical_key.*)
+            resolved_attrs.inline_hint == .normal and option_helpers.contains(u.physical_key.*)
         {
             InlineHint.always
         } else {
@@ -2333,7 +2312,8 @@ where
             collect_call_sites(item.graph, i, item.import_syms, producer_sites.ref);
         }
         var counts = Vec<u32>.new();
-        let order = order_inline_sites(loop_positions.ref, producer_sites.as_slice(), count, counts.ref)!;
+        let (order, _) =
+            order_inline_sites(loop_positions.ref, producer_sites.as_slice(), count, counts.ref)!;
         for index in 0usize..count {
             let i = order.scc_members.get(index).unwrap().as(usize);
             let host_unit = effect_synth.synth_units[i];
@@ -3278,13 +3258,6 @@ where
         let u = dedup_units[i];
         let decl = u.key.decl.*;
         let resolved_attrs = resolve_item_attrs(fc, u, bindings, backend, opts, groups.ref)!;
-        let effective_hint = if
-            resolved_attrs.inline_hint == .normal and is_option_case_helper(info.ref, u.physical_key.*)
-        {
-            InlineHint.always
-        } else {
-            resolved_attrs.inline_hint
-        }
         var item_plan = resolved_attrs.plan;
         let plan_hash = item_plan.compute_augment_hash(fc.strings);
         let _rep = run_compliance_gate(u, fc.pool, layout_spec.ref, req_features)! {

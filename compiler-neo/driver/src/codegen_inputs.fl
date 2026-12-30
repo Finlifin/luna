@@ -48,9 +48,12 @@ fn snapshot(
     var selected = Vec<DeclId>.new();
     var positions = std.collections.HashMap<DeclId, usize>.new();
     var reach = luna_iir.CodegenReach.new();
+    var host_ends = Vec<usize>.new();
     if not compute_digest {
+        host_ends = Vec<usize>.with_capacity(units.len());
         for i in 0usize..units.len() {
             reach.unit(fc.pool, units[i]);
+            host_ends.push(reach.host_sites().len());
         }
         for i in 0usize..methods.len() {
             reach.method(fc.pool, methods[i]);
@@ -234,9 +237,18 @@ fn snapshot(
     var intrinsics = Vec<CodegenIntrinsic>.new();
     var debug = DebugTable {}
 
+    var host_start = 0usize;
     for i in 0usize..units.len() {
         var needs_context = false;
-        collect_intrinsics(units[i], intrinsics.ref, .needs_context = needs_context.ref)!;
+        let sites: ?Slice<IirInstId> = if compute_digest {
+            null
+        } else {
+            let end = host_ends[i].*;
+            let range = reach.host_sites().slice(host_start, end).ok_or(DriverErr.CompilationFailed)!;
+            host_start = end;
+            range
+        }
+        collect_intrinsics(units[i], intrinsics.ref, .needs_context = needs_context.ref, .sites = sites)!;
         if sources is map? do {
             collect_debug(fc, units[i], map, debug.ref, hash.ref, full_debug)!;
         }
@@ -348,10 +360,17 @@ fn collect_intrinsics(
     unit: *IirUnit,
     out: *Vec<CodegenIntrinsic>,
     .needs_context: ?*bool = null,
+    .sites: ?Slice<IirInstId> = null,
 ) -> !DriverErr void {
-    for i in 0usize..unit.inst_count() {
-        let id = IirInstId.new(i.as(u32)).unwrap();
-        continue while unit.op_of(id) != RawIirOp.host_op;
+    let count = if sites is ids? do { ids.len() } else { unit.inst_count() }
+    for i in 0usize..count {
+        let id = if sites is ids? do {
+            ids[i].*
+        } else {
+            let index = IirInstId.new(i.as(u32)).unwrap();
+            continue while unit.op_of(index) != RawIirOp.host_op;
+            index
+        }
 
         let view = IirInstView<.unit = unit> { id: id }
         let .host_call(call) = view else { return error DriverErr.CompilationFailed; }
@@ -368,12 +387,15 @@ fn collect_intrinsics(
         }
         let row = CodegenIntrinsic { family: call.target, variant: variant, operation: operation }
         var at = 0usize;
-
-        while at < out.len() {
-            let item = out.get(at).unwrap();
-            break while item.family > call.target
-                or (item.family == call.target and item.variant >= variant);
-            at += 1usize;
+        var end = out.len();
+        while at < end {
+            let mid = at + (end - at) / 2usize;
+            let item = out.get(mid).unwrap();
+            if item.family > call.target or (item.family == call.target and item.variant >= variant) {
+                end = mid;
+            } else {
+                at = mid + 1usize;
+            }
         }
 
         if out.get(at) is item? do {
@@ -418,11 +440,21 @@ test resolved_intrinsics_collapse_duplicates_and_reject_conflicting_bindings {
         unit.root = unit.append(RawIirOp.host_op, data, ty, env, span);
         var rows = Vec<CodegenIntrinsic>.new();
         let result = collect_intrinsics(unit.ref, rows.ref);
+        var reach = luna_iir.CodegenReach.new();
+        reach.unit(pool.ref, unit.ref);
+        var sparse = Vec<CodegenIntrinsic>.new();
+        let indexed = collect_intrinsics(unit.ref, sparse.ref, .sites = reach.host_sites());
         if i == 3usize {
             std.panic.assert(result matches error DriverErr.CompilationFailed);
+            std.panic.assert(indexed matches error DriverErr.CompilationFailed);
         } else {
             result.unwrap();
+            indexed.unwrap();
             std.panic.assert_eq(rows.len(), (i + 1usize).min(2usize));
+            std.panic.assert_eq(sparse.len(), rows.len());
+            for j in 0usize..rows.len() {
+                std.panic.assert_eq(sparse[j].*, rows[j].*);
+            }
             std.panic.assert_eq(rows[rows.len() - 1usize].operation.*, HostOperation.count_ones);
         }
     }

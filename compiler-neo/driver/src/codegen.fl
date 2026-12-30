@@ -1110,6 +1110,59 @@ fn gate(fc: *Fcu, unit: *IirUnit, stage: str) -> !DriverErr void {
 
 const INSTANCE_STACK_BYTES: usize = 16usize * 1024usize * 1024usize;
 
+-- Batches are synchronous. No task or borrowed input survives run_lpt.
+-- Allocate on the first nontrivial wave, grow geometrically under the
+-- caller's worker limit and join the old workers before resizing.
+struct WavePool where T :- Task {
+    limit: usize,
+    stack_bytes: usize,
+    threads: ?ThreadPool<T> = null,
+}
+
+impl WavePool<T> where T :- Task {
+    fn prepare(*self, count: usize) -> bool {
+        let wanted = self.limit.*.min(count);
+        return false while wanted < 2usize;
+        let current = if self.threads is group? do { group.workers() } else { 0usize }
+        return true while current >= wanted;
+        self.threads.* = null;
+        let size = wanted.max((2usize * current).min(self.limit.*));
+        self.threads.* = ThreadPool<T>.new(size, .stack_size = self.stack_bytes.*)! {
+            _ => return false,
+        }
+        true
+    }
+
+    fn submit(*self, group: TaskGroup<T>, weights: Slice<u32>) -> !DriverErr void {
+        let n = group.len();
+        let threads? = self.threads else { return error DriverErr.CompilationFailed; }
+        let stats = threads.run_lpt(group, weights)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        return error DriverErr.CompilationFailed while stats.completed() != n;
+    }
+}
+
+-- Only one kind of job is submitted per barrier. Each variant follows
+-- the exclusive output-slot discipline of its underlying task.
+enum InstanceJob {
+    replay(ReplayJob),
+    optimize(IirOptJob),
+    fingerprint(Fingerprint),
+}
+
+unsafe impl Send for InstanceJob {}
+
+impl Task for InstanceJob {
+    fn run(self, worker: usize) -> Control {
+        self match {
+            .replay(job) => job.run(worker),
+            .optimize(job) => job.run(worker),
+            .fingerprint(job) => job.run(worker),
+        }
+    }
+}
+
 enum ReplayStage {
     specialization,
     verification,
@@ -1276,22 +1329,25 @@ impl Task for ReplayJob {
     }
 }
 
-fn dispatch_replay_batch(batch: *ReplayBatch, weights: Slice<u32>, workers: usize) -> !DriverErr bool {
+-- Keep the borrowed batch and its result slots in the caller's
+-- frame. Submission joins all jobs before that frame can be reused.
+fn dispatch_replay_batch(
+    batch: *ReplayBatch,
+    threads: *ThreadPool<InstanceJob>,
+    weights: Slice<u32>,
+) -> !DriverErr void
+where
+    outcomes modify(threads, batch) and kill(threads) and read(weights) and io_effect(),
+{
     let n = batch.tasks.*.len();
-    return false while workers <= 1usize or n < 2usize;
-    let eff = workers.min(n);
-    if ThreadPool<ReplayJob>.new(eff, .stack_size = INSTANCE_STACK_BYTES) is pool! do {
-        var tasks = TaskGroup<ReplayJob>.new();
-        for ri in 0usize..n {
-            tasks.push(ReplayJob { batch: batch, index: ri });
-        }
-        let stats = pool.run_lpt(tasks, weights)! {
-            _ => return error DriverErr.CompilationFailed,
-        }
-        return error DriverErr.CompilationFailed while stats.completed() != n;
-        return true;
+    var tasks = TaskGroup<InstanceJob>.new();
+    for ri in 0usize..n {
+        tasks.push(.replay(ReplayJob { batch: batch, index: ri }));
     }
-    false
+    let stats = threads.try_run_batch_lpt(tasks.ref, weights)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    return error DriverErr.CompilationFailed while stats.completed() != n;
 }
 
 fn run_replay_wave(
@@ -1300,11 +1356,16 @@ fn run_replay_wave(
     memo: *luna_comptime.ComptimeMemo,
     replay_tasks: Slice<PreparedReplay>,
     replay_outputs: *Vec<ReplayOutput>,
-    weights: Slice<u32>,
-    workers: usize,
-) -> !DriverErr void where quote fc: *Fcu {
+    weights: *Vec<u32>,
+    workers: *WavePool<InstanceJob>,
+) -> !DriverErr void
+where
+    quote fc: *Fcu,
+    requires separated(workers, weights),
+    requires separated(workers, replay_tasks),
+{
     let n = replay_tasks.len();
-    if workers > 1usize and n >= 2usize {
+    if workers.prepare(n) {
         var batch = ReplayBatch {
             fc: fc,
             world: world,
@@ -1313,7 +1374,8 @@ fn run_replay_wave(
             tasks: replay_tasks,
             outputs: replay_outputs,
         }
-        return while dispatch_replay_batch(batch.ref, weights, workers)!;
+        let threads? = workers.threads else { return error DriverErr.CompilationFailed; }
+        return dispatch_replay_batch(batch.ref, threads, weights.as_slice());
     }
     for ri in 0usize..n {
         replay_outputs[ri].* = run_replay_task<fc>(world, sources, memo, replay_tasks[ri], 0u16);
@@ -1321,6 +1383,7 @@ fn run_replay_wave(
 }
 
 struct IirOptError {
+    decl: DeclId,
     reason: String,
     code: DiagCode,
     span: ItemRelSpan,
@@ -1330,7 +1393,7 @@ struct IirOptBatch {
     units: Slice<IirUnit>,
     pool: *luna_pool.SemanticPool,
     opt_level: u8,
-    errs: Vec<?IirOptError>,
+    errs: *Vec<?IirOptError>,
 }
 
 struct IirOptJob {
@@ -1354,8 +1417,9 @@ impl Task for IirOptJob {
             luna_iir.verify_iir_unit(unit, pool, .site = cursor.ref)! {
                 e => {
                     batch
-                        .errs[idx]
+                        .errs.*[idx]
                         .* = IirOptError {
+                        decl: unit.key.decl.*,
                         reason: String.from_str(e.description()),
                         code: e.diagnostic_code(),
                         span: cursor.span,
@@ -1368,54 +1432,61 @@ impl Task for IirOptJob {
     }
 }
 
-fn dispatch_iir_opt_batch(batch: *IirOptBatch, workers: usize) -> !DriverErr bool {
+fn dispatch_iir_opt_batch(
+    batch: *IirOptBatch,
+    threads: *ThreadPool<InstanceJob>,
+) -> !DriverErr void
+where
+    outcomes modify(threads, batch) and kill(threads) and io_effect(),
+{
     let n = batch.units.*.len();
-    return false while workers <= 1usize or n < 2usize;
-    let eff = workers.min(n);
-    if ThreadPool<IirOptJob>.new(eff) is pool! do {
-        var tasks = TaskGroup<IirOptJob>.new();
-        var weights = Vec<u32>.with_capacity(n);
-        for ui in 0usize..n {
-            weights.push(batch.units.*[ui].inst_count().max(1usize).as(u32));
-            tasks.push(IirOptJob { batch: batch, index: ui });
-        }
-        let stats = pool.run_lpt(tasks, weights.as_slice())! {
-            _ => return error DriverErr.CompilationFailed,
-        }
-        return error DriverErr.CompilationFailed while stats.completed() != n;
-        return true;
+    var tasks = TaskGroup<InstanceJob>.new();
+    var weights = Vec<u32>.with_capacity(n);
+    for ui in 0usize..n {
+        weights.push(batch.units.*[ui].inst_count().max(1usize).as(u32));
+        tasks.push(.optimize(IirOptJob { batch: batch, index: ui }));
     }
-    false
+    let stats = threads.try_run_batch_lpt(tasks.ref, weights.as_slice())! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    return error DriverErr.CompilationFailed while stats.completed() != n;
 }
 
 fn optimize_iir_wave(
-    units: Slice<IirUnit>,
+    emitted: Slice<IirUnit>,
+    start: usize,
     opt_level: u8,
-    workers: usize,
-) -> !DriverErr void where quote fc: *Fcu {
+    workers: *WavePool<InstanceJob>,
+) -> !DriverErr void
+where
+    quote fc: *Fcu,
+    requires separated(workers, emitted),
+{
+    -- Slice bounds are absolute. A short tail wave still needs
+    -- optimization and verification for every newly emitted unit.
+    let units = emitted.slice(start, emitted.len()).ok_or(DriverErr.CompilationFailed)!;
     let n = units.len();
-    if workers > 1usize and n >= 2usize {
+    if workers.prepare(n) {
         var errs = Vec<?IirOptError>.with_capacity(n);
         for _ in 0usize..n {
             errs.push(null);
         }
-        var batch = IirOptBatch { units: units, pool: fc.pool, opt_level: opt_level, errs: errs }
-        let dispatched = dispatch_iir_opt_batch(batch.ref, workers)!;
-        if dispatched {
-            for ui in 0usize..n {
-                if batch.errs[ui].take() is e? do {
-                    return error failure(
-                        fc,
-                        units[ui].key.decl.*,
-                        "optimized IIR verification",
-                        e.reason.as_str(),
-                        .code = e.code,
-                        .at = e.span,
-                    );
-                }
+        var batch = IirOptBatch { units: units, pool: fc.pool, opt_level: opt_level, errs: errs.ref }
+        let threads? = workers.threads else { return error DriverErr.CompilationFailed; }
+        dispatch_iir_opt_batch(batch.ref, threads)!;
+        for ui in 0usize..n {
+            if errs[ui].take() is e? do {
+                return error failure(
+                    fc,
+                    e.decl,
+                    "optimized IIR verification",
+                    e.reason.as_str(),
+                    .code = e.code,
+                    .at = e.span,
+                );
             }
-            return;
         }
+        return;
     }
     for ui in 0usize..n {
         let changed =
@@ -1517,22 +1588,20 @@ impl Task for Fingerprint {
     }
 }
 
-fn hash_instances(units: Slice<IirUnit>, pool: *luna_pool.SemanticPool, jobs: u16) -> !DriverErr void {
-    let workers = requests.effective_workers(jobs)!.min(1usize + units.len() / 32usize);
-    if workers > 1usize {
-        if ThreadPool<Fingerprint>.new(workers) is group! do {
-            var tasks = TaskGroup<Fingerprint>.new();
-            var weights = Vec<u32>.with_capacity(units.len());
-            for i in 0usize..units.len() {
-                weights.push(units[i].inst_count().max(1usize).as(u32));
-                tasks.push(Fingerprint { unit: units[i], pool: pool });
-            }
-            let stats = group.run_lpt(tasks, weights.as_slice())! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-            return error DriverErr.CompilationFailed while stats.completed() != units.len();
-            return;
+fn hash_instances(
+    units: Slice<IirUnit>,
+    pool: *luna_pool.SemanticPool,
+    workers: *WavePool<InstanceJob>,
+) -> !DriverErr void {
+    if workers.prepare(1usize + units.len() / 32usize) {
+        var tasks = TaskGroup<InstanceJob>.new();
+        var weights = Vec<u32>.with_capacity(units.len());
+        for i in 0usize..units.len() {
+            weights.push(units[i].inst_count().max(1usize).as(u32));
+            tasks.push(.fingerprint(Fingerprint { unit: units[i], pool: pool }));
         }
+        workers.submit(tasks, weights.as_slice())!;
+        return;
     }
     for i in 0usize..units.len() {
         units[i].refresh_hash(pool);
@@ -1640,7 +1709,10 @@ where
     var dispatch = dynamic_methods.Discovery {}
     var proofs = DeclarationProofs {}
     var late_drops = Vec<LateDropCheck>.new();
-    let workers = requests.effective_workers(opts.jobs)!;
+    var workers = WavePool<InstanceJob> {
+        limit: requests.effective_workers(opts.jobs)!,
+        stack_bytes: INSTANCE_STACK_BYTES,
+    }
 
     -- Process ready monomorphization instances in deterministic waves.
     -- Coordinator assigns identities, hydrates sources, and registers new edges
@@ -1753,8 +1825,8 @@ where
                     bindings.memo,
                     replay_tasks.as_slice(),
                     replay_outputs.ref,
-                    replay_weights.as_slice(),
-                    workers,
+                    replay_weights.ref,
+                    workers.ref,
                 )!;
             }
             timings.add_iir_inst_specialize_us(prof, t_spec);
@@ -1836,9 +1908,7 @@ where
         let wave_unit_count = units.len() - wave_unit_start;
         if opts.opt_level > 0u8 and wave_unit_count > 0usize {
             let t_opt = timings.mark_opt(prof);
-            if units.as_slice().slice(wave_unit_start, wave_unit_count) is wave_units? do {
-                optimize_iir_wave<fc>(wave_units, opts.opt_level, workers)!;
-            }
+            optimize_iir_wave<fc>(units.as_slice(), wave_unit_start, opts.opt_level, workers.ref)!;
             timings.add_iir_inst_opt_us(prof, t_opt);
         }
 
@@ -1925,7 +1995,8 @@ where
         }
     }
     let t_hash = timings.mark_opt(prof);
-    hash_instances(units.as_slice(), fc.pool, opts.jobs)!;
+    hash_instances(units.as_slice(), fc.pool, workers.ref)!;
+    workers.threads = null;
     timings.add_iir_inst_hash_us(prof, t_hash);
     if not batch_hash {
         for i in 0usize..units.len() {
@@ -1978,6 +2049,53 @@ fn render(
     text.push_str(luna_iir.dump_cgu_plan(plan.ref).as_str());
     text.push_str(")\n");
     text
+}
+
+test parallel_instance_waves_optimize_only_new_units_and_preserve_short_tails {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let wide = fc.ref.pool.alloc_term(luna_pool.RawTermTag.primitive_bitvec, 32u32);
+    let byte = fc.ref.pool.alloc_term(luna_pool.RawTermTag.primitive_bitvec, 8u32);
+    let input = luna_pool.TypeId.from_term(fc.ref.pool, wide).unwrap();
+    let ret = luna_pool.TypeId.from_term(fc.ref.pool, byte).unwrap();
+    let env = luna_pool.RuntimeEnvId.empty;
+    let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    for limit in [1usize, 2usize] {
+        var workers = WavePool<InstanceJob> { limit: limit, stack_bytes: INSTANCE_STACK_BYTES }
+        var units = Vec<IirUnit>.new();
+        for i in 0usize..6usize {
+            let decl = fc.ref.decls.add();
+            let key = luna_iir.MonoKey {
+                decl: decl,
+                type_args: luna_base.ExtraSlice.EMPTY,
+                env_shape: luna_iir.RuntimeEnvShapeId.empty,
+            }
+            let physical = luna_iir.PhysicalCodegenKey {
+                decl: decl,
+                erased_abi_args: luna_base.Digest128.ZERO,
+                env_abi_kind: .empty_env,
+                dispatch_hash: luna_base.Digest128.ZERO,
+            }
+            var unit = IirUnit.new(key, physical, ret);
+            let source = unit.append(.lit_u64, 0x1234u64, input, env, span);
+            let data = unit.encode([source].as_slice(), [8u32, 16u32].as_slice());
+            unit.root = unit.append(.bit_slice, data, ret, env, span);
+            units.push(unit);
+            -- Keep the first unit as an unoptimized sentinel. The next
+            -- two pairs and final singleton are distinct discovery waves.
+            if i == 2usize or i == 4usize or i == 5usize {
+                let start = if i == 5usize { i } else { i - 1usize }
+                optimize_iir_wave<fc.ref>(units.as_slice(), start, 1u8, workers.ref).unwrap();
+            }
+        }
+        for i in 0usize..units.len() {
+            let u = units[i];
+            let op = u.op_of(u.root.*.unwrap()).unwrap();
+            let expected = if i == 0usize { luna_iir.RawIirOp.bit_slice } else { luna_iir.RawIirOp.lit_u64 }
+            std.panic.assert_eq(op, expected);
+        }
+        let invalid = optimize_iir_wave<fc.ref>(units.as_slice(), units.len() + 1usize, 1u8, workers.ref);
+        std.panic.assert(invalid matches error DriverErr.CompilationFailed);
+    }
 }
 
 test external_declaration_cannot_supply_a_codegen_root {
