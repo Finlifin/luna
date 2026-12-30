@@ -64,6 +64,9 @@ inductive Inst where
   | wide (op : WideOp) (w : Width) (d part imm16 : Nat)
   | mulAcc (sub : Bool) (d n m a : Nat)
   | highMul (isSigned : Bool) (d n m : Nat)
+  | mulLong (isSigned : Bool) (d n m : Nat)
+  | cmpExt (isSigned : Bool) (sizeLog n m : Nat)
+  | cmpAsr (n m shift : Nat)
   | select (op : SelectOp) (d n m cc : Nat)
   | bitfield (isSigned : Bool) (d n r s : Nat)
   | access (load : Bool) (sizeLog rt rn : Nat) (disp : Int) (scaled : Bool)
@@ -138,6 +141,10 @@ def word : Inst → Nat
   | .wide op w d part imm => w.sf + op.base + part * 2097152 + imm * 32 + d
   | .mulAcc sub d n m a => three (0x9b000000 + flag sub 0x8000 + a * 1024) d n m
   | .highMul sg d n m => three (if sg then 0x9b407c00 else 0x9bc07c00) d n m
+  | .mulLong sg d n m => three (if sg then 0x9b207c00 else 0x9ba07c00) d n m
+  | .cmpExt sg size n m =>
+    three (0xeb200000 + flag sg 0x8000 + size * 8192) 31 n m
+  | .cmpAsr n m shift => three (0xeb800000 + shift * 1024) 31 n m
   | .select op d n m cc => three (op.base + 4096 * cc) d n m
   | .bitfield sg d n r s =>
     (if sg then 0x93400000 else 0xd3400000) + 65536 * r + s * 1024 + n * 32 + d
@@ -234,6 +241,10 @@ def decodeOther (v : Nat) : Option Inst := do
   if v / 0x200000 == 0x4d8 then return .mulAcc (v.testBit 15) d n m arg
   if v &&& 0xffe0fc00 == 0x9b407c00 then return .highMul true d n m
   if v &&& 0xffe0fc00 == 0x9bc07c00 then return .highMul false d n m
+  if v &&& 0xffe0fc00 == 0x9b207c00 then return .mulLong true d n m
+  if v &&& 0xffe0fc00 == 0x9ba07c00 then return .mulLong false d n m
+  if v &&& 0xffe01c1f == 0xeb20001f then return .cmpExt (v.testBit 15) (v / 8192 % 4) n m
+  if v &&& 0xffe0001f == 0xeb80001f then return .cmpAsr n m (v / 1024 % 64)
   if v &&& 0xbfe00800 == 0x9a800000 then
     let op := if v.testBit 30 then
                 if v.testBit 10 then SelectOp.csneg else .csinv

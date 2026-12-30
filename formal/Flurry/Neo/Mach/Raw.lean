@@ -76,6 +76,42 @@ structure MachFunc where
   edits : List EditMove := []
   edgeCopies : List EdgeCopy := []
 
+/-- Neo's `try_new_vreg` extends every per-register column except the
+    lazily allocated assignments. `try_assign_vreg` catches that column up
+    on demand. The committed wire count is checked *before* completing
+    the missing suffix, so a truncated capture cannot invent a null home.
+    The ordinary dense decoder below remains strict. -/
+def MachFunc.completeAssignments (f : MachFunc) (count : Nat)
+    (_checked : f.vregAssigned.length = count ∧ count ≤ f.vregClasses.length) : MachFunc :=
+  { f with vregAssigned :=
+      f.vregAssigned ++ List.replicate (f.vregClasses.length - count) none }
+
+theorem MachFunc.complete_length (f : MachFunc) (count : Nat)
+    (h : f.vregAssigned.length = count ∧ count ≤ f.vregClasses.length) :
+    (f.completeAssignments count h).vregAssigned.length = f.vregClasses.length := by
+  simp only [completeAssignments, List.length_append, List.length_replicate]
+  omega
+
+/-- `assigned_loc` reads a missing index as null, including registers
+    appended after an earlier allocation. This agrees pointwise with the
+    home lookup used by the allocation checker. -/
+theorem MachFunc.complete_lookup (f : MachFunc) (count i : Nat)
+    (h : f.vregAssigned.length = count ∧ count ≤ f.vregClasses.length) :
+    (f.completeAssignments count h).vregAssigned[i]?.join =
+      f.vregAssigned[i]?.join := by
+  unfold completeAssignments
+  by_cases hi : i < f.vregAssigned.length
+  · simp only [List.getElem?_append_left hi]
+  · have le := Nat.le_of_not_lt hi
+    simp only [List.getElem?_append_right le, List.getElem?_replicate,
+      List.getElem?_eq_none_iff.mpr le]
+    split <;> rfl
+
+theorem MachFunc.complete_dense (f : MachFunc)
+    (h : f.vregAssigned.length = f.vregClasses.length) :
+    f.completeAssignments f.vregClasses.length ⟨h, Nat.le_refl _⟩ = f := by
+  simp [completeAssignments]
+
 def MachFunc.readInst (f : MachFunc) (id : Nat) : Option Inst := do
   let row ← f.hot[id]?
   let op ← Opcode.decode f.arch row.opcode

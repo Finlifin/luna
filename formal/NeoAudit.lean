@@ -33,3 +33,15 @@ run_cmd do
 #print axioms Flurry.Neo.Concurrency.History.Consistent.serial_interleaving
 #print axioms Flurry.Neo.TPDE.certified_flow
 #print axioms Flurry.Neo.Allocation.inferred_equivalence
+#print axioms Flurry.Neo.Pipeline.Optimizing.source_to_fetched
+#print axioms Flurry.Neo.Lower.Tree.sound
+#print axioms Flurry.Neo.Pipeline.Projection.replayed
+#print axioms Flurry.Neo.X86.Tpde.callee_saved
+#print axioms Flurry.Neo.TPDE.ArmRun.implements_product
+#print axioms Flurry.Neo.Pipeline.CheckedSteps.discharge
+#print axioms Flurry.Neo.ARM.CheckedMul.leaf_correct
+#print axioms Flurry.Neo.ARM.CheckedMul.overflow_reason
+#print axioms Flurry.Neo.ARM.CheckedMul.raw_refines_iff
+#print axioms Flurry.Neo.Pipeline.finish_refines
+#print axioms Flurry.Neo.Hydrate.ELFRead.fetch_mapped
+#print axioms Flurry.Neo.Hydrate.ELFRead.fetch_origin

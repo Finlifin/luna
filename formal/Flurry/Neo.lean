@@ -21,3 +21,10 @@ import Flurry.Neo.Pipeline.Preservation
 import Flurry.Neo.Pipeline.Identity
 import Flurry.Neo.Pipeline.Agreement
 import Flurry.Neo.Pipeline.Capture
+import Flurry.Neo.Pipeline.Optimizing
+import Flurry.Neo.Lower.Preserve
+import Flurry.Neo.Pipeline.ProjectionNative
+import Flurry.Neo.Schedule.Semantics
+import Flurry.Neo.ARM.CheckedMulRefinement
+import Flurry.Neo.Flow.Capture
+import Flurry.Neo.Hydrate.ELFRead

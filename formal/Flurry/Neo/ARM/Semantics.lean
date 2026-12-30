@@ -253,6 +253,19 @@ def execute (s : State) : Inst → Trace × State
     let y := s.zr m
     let v := if sg then signedField (u64 * u64) (signed .w64 x * signed .w64 y) else x * y
     ([], s.next.write .w64 d (v / u64))
+  | .mulLong sg d n m =>
+    let x := s.zr n
+    let y := s.zr m
+    let r := if sg then signedField u64 (signed .w32 x * signed .w32 y)
+             else (x % 2^32) * (y % 2^32)
+    ([], s.next.write .w64 d r)
+  | .cmpExt sg size n m =>
+    -- The first register denotes SP for encoding 31, the second denotes ZR.
+    let y := fieldValue sg (s.zr m) 0 (8 * 2^size - 1)
+    ([], { s.next with flags := sumFlags .w64 true (s.regs n) y })
+  | .cmpAsr n m shift =>
+    let y := signedField u64 (signed .w64 (s.zr m) / 2^shift)
+    ([], { s.next with flags := sumFlags .w64 true (s.zr n) y })
   | .select op d n m cc =>
     let yes := s.flags.holds cc
     let y := s.zr m

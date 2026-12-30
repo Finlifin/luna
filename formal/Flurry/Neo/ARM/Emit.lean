@@ -58,6 +58,25 @@ def checkedMach (sub : Bool) (d n m bits : Nat) : List Inst :=
   checked w sub sg d n m ++
     (if w = .w32 ∧ sg = true then [.bitfield true d d 0 31] else [])
 
+/-- The checked paths in target_aarch64/src/encode_alu.fl. X16/X17 are
+reserved scratch locations. The result can alias either source. Only the
+four integer widths supported by Mach.checkedResult are admitted. -/
+def checkedMul (w : Nat) (sg : Bool) (d n m : Nat) : Option (List Inst) := do
+  guard (d ≠ 16 ∧ d ≠ 17 ∧ n ≠ 16 ∧ n ≠ 17 ∧ m ≠ 16 ∧ m ≠ 17)
+  if w = 8 ∨ w = 16 then
+    let extend := fun dst src => if sg then Inst.bitfield true dst src 0 (w-1)
+                                else .narrow dst src w
+    return [extend 16 n, extend 17 m, .mulAcc false d 16 17 31,
+            .cmpExt sg (if w = 8 then 0 else 1) d d, .bcond 0 8, .brk 1]
+  if w = 32 then
+    if sg then return [.mulLong true d n m, .cmpExt true 2 d d, .bcond 0 8, .brk 1]
+    return [.mulLong false d n m, .bitfield false 17 d 32 63, .cb false .w64 17 8, .brk 1]
+  guard (w = 64)
+  if sg then
+    return [.highMul true 17 n m, .mulAcc false d n m 31, .cmpAsr 17 d 63,
+            .bcond 0 8, .brk 1]
+  return [.highMul false 17 n m, .mulAcc false d n m 31, .cb false .w64 17 8, .brk 1]
+
 def mulHi32 (sg : Bool) (d n m : Nat) : List Inst :=
   let ext := fun dst src => if sg then Inst.bitfield true dst src 0 31
                             else .reg .orr .w32 dst 31 src
@@ -149,6 +168,9 @@ def emitInst (f : Mach.Func) (i : Mach.Inst) (lse : Bool := false) : Option (Lis
       addOffset (← r 0) (← r 1) (if op = .sub_ri12 then -off else off)
     | .adds_checked | .subs_checked =>
       return checkedMach (op == .subs_checked) (← r 0) (← r 1) (← r 2) (← imm 3)
+    | .muls_checked =>
+      let bits ← imm 3
+      checkedMul (bits / 2) (bits % 2 == 1) (← r 0) (← r 1) (← r 2)
     | .mul_rr64 => return [.mulAcc false (← r 0) (← r 1) (← r 2) 31]
     | .madd_rrr64 | .msub_rrr64 =>
       return [.mulAcc (op == .msub_rrr64) (← r 0) (← r 1) (← r 2) (← r 3)]
