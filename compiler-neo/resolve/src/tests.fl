@@ -92,7 +92,8 @@ test manifest_real_umbrella_and_members {
         _ => std.panic.panic("workspace parse"),
     }
     std.panic.assert_eq(ws.ref.name.as_str(), "luna");
-    std.panic.assert_eq(ws.ref.members.len(), 26usize);
+    std.panic.assert_eq(ws.ref.members.len(), 27usize);
+    var host_ops = false;
     for i in 0usize..ws.ref.members.len() {
         let root = std.path.join_paths("compiler-neo", ws.ref.members[i].as_str());
         let path = root.join("package.fl");
@@ -102,10 +103,15 @@ test manifest_real_umbrella_and_members {
         let pkg = parse_package_manifest(source.as_str(), path.as_str())! {
             _ => std.panic.panic("member parse"),
         }
+        if ws.ref.members[i].as_str() == "host_ops" {
+            std.panic.assert_eq(pkg.ref.name.as_str(), "luna_host_ops");
+            host_ops = true;
+        }
         std.panic.assert(not pkg.ref.name.is_empty());
         std.panic.assert(pkg.ref.dependencies.len() > 0usize);
         std.panic.assert(pkg.ref.dependencies[0usize].is_sysroot_std.*);
     }
+    std.panic.assert(host_ops);
 }
 
 test manifest_constants_and_constraints {

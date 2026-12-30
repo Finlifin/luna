@@ -315,14 +315,17 @@ test project_metadata_keeps_manifest_fields_and_workspace_selection {
     std.panic.assert_eq(graph.sysroot_count, 0usize);
     std.panic.assert(graph.umbrella_file.is_some());
     var members = 0usize;
+    var host_ops = false;
     for i in 0usize..graph.packages.len() {
         let pkg = graph.packages[i];
         if pkg.selected_root.* {
             members += 1usize;
+            if pkg.name.as_str() == "luna_host_ops" { host_ops = true; }
         }
         std.panic.assert_eq(pkg.dep_ids.len(), pkg.dep_dev.len());
     }
-    std.panic.assert_eq(members, 26usize);
+    std.panic.assert_eq(members, 27usize);
+    std.panic.assert(host_ops);
     let selection = manifest.resolve_workspace_graph("compiler-neo/luna", "library").unwrap();
     std.panic.assert_eq(selection.packages[selection.primary_index].name.as_str(), "luna");
     let manifest_text =

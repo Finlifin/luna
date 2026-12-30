@@ -39,7 +39,7 @@ use fcu_elab::flimg_codec::FLIMG_COMPILER_ABI_HASH;
 use flurry_hash::Sha256;
 use pkg_manifest::manifest::{
     IMPLICIT_BUILTIN_PACKAGES, TargetSelection, canonical_or_absolute, find_nearest_manifest,
-    normalize_lexical_path,
+    is_umbrella_manifest_candidate, normalize_lexical_path,
 };
 use semantic_pool::{DeclId, SymId, TermData, TermId};
 
@@ -1233,7 +1233,7 @@ fn discover_enclosing_umbrella(
     let mut dir = manifest_path.parent().map(Path::to_path_buf);
     while let Some(cur) = dir {
         let umb_fl = cur.join("umbrella.fl");
-        if umb_fl.is_file() {
+        if is_umbrella_manifest_candidate(&umb_fl) {
             return evaluate_umbrella_manifest(&umb_fl, options).map(Some);
         }
         let pkg_fl = cur.join("package.fl");

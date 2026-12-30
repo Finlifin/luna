@@ -1798,6 +1798,24 @@ fn build_loaded_umbrella(
     })
 }
 
+/// An ordinary module named `umbrella.fl` may sit between a source entry and
+/// its package root. Only skip a successfully parsed module without any
+/// manifest declaration. Unreadable or malformed candidates must still reach
+/// the manifest loader so discovery never hides a configuration error.
+pub fn is_umbrella_manifest_candidate(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return true;
+    };
+    let Ok((ast, source_map)) = parse_manifest_ast(path, &text) else {
+        return true;
+    };
+    let consts = collect_top_level_consts(&ast, &source_map);
+    consts.contains_key("UMBRELLA") || consts.contains_key("PACKAGE")
+}
+
 /// Discover the nearest enclosing Umbrella workspace starting from `start`
 /// (a file or directory). If `start` belongs to a member directory, returns
 /// the ancestor Umbrella only if that member is actually included (not excluded).
@@ -1821,7 +1839,7 @@ pub fn discover_umbrella(start: &Path) -> Result<Option<LoadedUmbrella>, String>
     let mut cursor = Some(start_dir.as_path());
     while let Some(dir) = cursor {
         let umbrella_file = dir.join("umbrella.fl");
-        if umbrella_file.is_file() {
+        if is_umbrella_manifest_candidate(&umbrella_file) {
             let umbrella = load_umbrella_from_manifest(&umbrella_file)?;
             if dir == start_dir
                 || nearest_pkg_dir
@@ -1867,7 +1885,7 @@ pub fn find_nearest_manifest(start_dir: &Path) -> Option<PathBuf> {
             return Some(pkg);
         }
         let umb = dir.join("umbrella.fl");
-        if umb.is_file() {
+        if is_umbrella_manifest_candidate(&umb) {
             return Some(umb);
         }
         cursor = dir.parent();
@@ -2656,6 +2674,38 @@ pub const PACKAGE = {
         .unwrap();
         let pkg = parse_package_manifest(&manifest_path).unwrap();
         assert_eq!(pkg.entry, PathBuf::from("src/main.fl"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn umbrella_module_does_not_shadow_the_package_manifest() {
+        let dir = scratch_dir("umbrella-module");
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let pkg = dir.join("package.fl");
+        fs::write(&pkg, r#"pub const PACKAGE = { name: "app" }"#).unwrap();
+        fs::write(src.join("lib.fl"), "pub use umbrella.value;").unwrap();
+        let module = src.join("umbrella.fl");
+        fs::write(
+            &module,
+            "-- pub const UMBRELLA = {}\npub const value = 7u32;",
+        )
+        .unwrap();
+        assert_eq!(
+            find_nearest_manifest(&src),
+            Some(canonical_or_absolute(&pkg))
+        );
+        assert!(discover_umbrella(&src).unwrap().is_none());
+
+        // A real declaration remains a boundary even if its value is invalid.
+        fs::write(&module, "pub const UMBRELLA = false;").unwrap();
+        assert_eq!(
+            find_nearest_manifest(&src),
+            Some(canonical_or_absolute(&module))
+        );
+        assert!(discover_umbrella(&src).is_err());
+        fs::write(&module, "pub const UMBRELLA = {").unwrap();
+        assert!(discover_umbrella(&src).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

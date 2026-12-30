@@ -373,6 +373,42 @@ test diamond_sum {
 }
 
 #[test]
+fn package_test_imports_dependencies_from_an_umbrella_module() {
+    let (dir, luna) = scratch_dir("umbrella-module");
+    let app = dir.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::create_dir_all(dir.join("helper/src")).unwrap();
+    fs::write(
+        dir.join("helper/package.fl"),
+        r#"pub const PACKAGE = { name: "helper", version: "0.1.0" }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("helper/src/lib.fl"),
+        "pub pure fn answer() -> u32 { 42u32 }",
+    )
+    .unwrap();
+    fs::write(
+        app.join("package.fl"),
+        r#"pub const PACKAGE = {
+    name: "app",
+    version: "0.1.0",
+    dependencies: { helper: { path: "../helper" } },
+}"#,
+    )
+    .unwrap();
+    fs::write(app.join("src/umbrella.fl"), "pub use helper.answer;").unwrap();
+    fs::write(
+        app.join("src/lib.fl"),
+        "use umbrella.answer;\ntest imported_answer { assumes answer() == 42u32; }\n",
+    )
+    .unwrap();
+    let report = luna(&["test"], &app);
+    assert_ok(&report, "luna test with an umbrella.fl module");
+    assert!(String::from_utf8_lossy(&report.stdout).contains("test imported_answer ... ok"));
+}
+
+#[test]
 fn umbrella_workspace_check_test_build_dev_deps_and_sibling_isolation() {
     let (dir, luna) = scratch_dir("umbrella-e2e");
     fs::create_dir_all(dir.join("crates/core/src")).unwrap();
