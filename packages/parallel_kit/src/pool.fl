@@ -175,6 +175,7 @@ where
     pub fn run_batch(*self, group: *TaskGroup<T, .A = G, .allocator = ga>, .ranked: bool = false) -> !PoolErr GroupStats
     where
         use std.mem.alloc_binding as { A = G, alloc = ga },
+        requires separated(self, group),
         outcomes self.submit_effect(ga, group, group'reach) and kill(group.jobs.live_view()),
     {
         let count = group.jobs.len();
